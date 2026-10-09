@@ -1,0 +1,114 @@
+# codebase-memory-mcp exclusions beyond .gitignore (ADR-0002 context: cognee
+# owns prose/document knowledge; this file keeps codebase-memory-mcp scoped
+# to code it can actually parse structurally)
+#
+# Extensions are listed in both cases as a precaution — case-sensitivity of
+# .cbmignore matching is unverified (see guide note below).
+
+# macOS metadata, resource forks, and volume artifacts
+.DS_Store
+.localized
+._*
+.AppleDouble/
+__MACOSX/
+.LSOverride
+.Spotlight-V100/
+.fseventsd/
+.Trashes/
+.TemporaryItems/
+.DocumentRevisions-V100/
+.AppleDB
+.AppleDesktop
+.apdisk
+Network Trash Folder/
+
+# Windows thumbnail caches, folder settings, and volume artifacts
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+System Volume Information/
+
+# Documents (no symbols/calls to resolve; cognee's docs extra handles these)
+*.pdf
+*.PDF
+*.doc
+*.DOC
+*.docx
+*.DOCX
+*.ppt
+*.PPT
+*.pptx
+*.PPTX
+*.xls
+*.XLS
+*.xlsx
+*.XLSX
+*.odt
+*.ODT
+*.ods
+*.ODS
+*.odp
+*.ODP
+*.csv
+*.CSV
+
+# Media / diagrams
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.mkv
+*.MKV
+*.webm
+*.WEBM
+*.mp3
+*.MP3
+*.wav
+*.WAV
+*.vsdx
+*.VSDX
+
+# Images
+*.png
+*.PNG
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.gif
+*.GIF
+*.webp
+*.WEBP
+*.svg
+*.SVG
+
+# Non-code fixture/demo data (no .py inside; verified)
+cognee/tests/test_data/*
+!cognee/tests/test_data/code_repo_fixture/
+examples/demos/**/data/
+
+# Anchored to repo root — unanchored `data/` matches ANY directory named
+# `data` at any depth (gitignore semantics: no slash except trailing = any
+# depth), which would silently exclude real source under
+# cognee/infrastructure/data/chunking/*.py, cognee/modules/data/, and
+# cognee-frontend/src/data/prompts.ts. Caught via bug-report.md §9 and
+# independently confirmed before applying.
+/data/
+
+# Notebooks (code lives inside JSON cells, not parseable as source)
+*.ipynb
+*.IPYNB
+
+# Backup/renamed files — generic suffixes, not per-extension wildcards.
+# *.doc* etc. would also match .dockerignore (".doc" is a substring of
+# "dockerignore"), confirmed against this repo's actual tracked files before
+# rejecting that approach. These four are extension-agnostic suffixes and
+# already match this repo's own .gitignore idiom (env.bak/, venv.bak/, .tmp/).
+*.bak
+*~
+*.orig
+*.old
+*-bk

@@ -1,0 +1,14 @@
+[project]
+name = "cognee-mcp-launch"
+version = "0.1.0"
+description = "Keyring-backed launcher for cognee-mcp in stdio mode"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["keyring>=25,<26"]
+
+[project.scripts]
+cognee-mcp-launch = "cognee_mcp_launch.__main__:main"
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"

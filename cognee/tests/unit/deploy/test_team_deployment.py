@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+COMPOSE_PATH = REPO_ROOT / "distributed" / "deploy" / "team" / "docker-compose.yml"
+
+
+def load_compose() -> dict[str, Any]:
+    return yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+
+
+def env_to_dict(raw_env: Any) -> dict[str, str | None]:
+    if isinstance(raw_env, dict):
+        return {str(k): (None if v is None else str(v)) for k, v in raw_env.items()}
+
+    if isinstance(raw_env, list):
+        mapped: dict[str, str | None] = {}
+        for entry in raw_env:
+            key, _, value = str(entry).partition("=")
+            mapped[key] = value or None
+        return mapped
+
+    raise AssertionError("Unexpected environment definition type.")
+
+
+def test_compose_binds_only_on_loopback() -> None:
+    compose = load_compose()
+
+    cognee_ports = compose["services"]["cognee"]["ports"]
+    frontend = compose["services"]["frontend"]
+
+    assert cognee_ports
+    assert all(str(port).startswith("127.0.0.1:") for port in cognee_ports)
+    # The UI shares the API container's network, so it publishes nothing itself and its
+    # port (3000) is published, on loopback only, by the API service.
+    assert "ports" not in frontend
+    assert frontend["network_mode"] == "service:cognee"
+    assert any(str(port).startswith("127.0.0.1:3000:3000") for port in cognee_ports)
+
+
+def test_compose_mounts_three_read_only_sources_and_no_root_env_bind() -> None:
+    compose = load_compose()
+    volumes = compose["services"]["cognee"]["volumes"]
+
+    assert all("./cognee:/app/cognee" not in str(volume) for volume in volumes)
+    assert all(".env:/app/.env" not in str(volume) for volume in volumes)
+
+    source_mounts = [volume for volume in volumes if str(volume).startswith("${COGNEE_SOURCE_")]
+    assert len(source_mounts) == 3
+    assert all(str(volume).endswith(":ro") for volume in source_mounts)
+
+    assert "./global.cogneeignore:/app/.cognee/.cogneeignore:ro" in volumes
+
+
+def test_compose_pins_required_environment_values() -> None:
+    compose = load_compose()
+    cognee_env = env_to_dict(compose["services"]["cognee"]["environment"])
+
+    expected_values = {
+        "REQUIRE_AUTHENTICATION": "true",
+        "ENABLE_BACKEND_ACCESS_CONTROL": "true",
+        "HASH_API_KEY": "true",
+        "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
+        "CORS_ALLOWED_ORIGINS": "http://127.0.0.1:3000",
+        "ALLOWED_HOSTS": "localhost,127.0.0.1,[::1],cognee",
+        "EMBEDDING_PROVIDER": "fastembed",
+        "EMBEDDING_MODEL": "BAAI/bge-small-en-v1.5",
+        "STRUCTURED_OUTPUT_FRAMEWORK": "litellm_native",
+        "GRAPH_EXTRACTOR": "auto",
+        "ALLOW_CYPHER_QUERY": "false",
+        "TELEMETRY_DISABLED": "1",
+        "FALLBACK_LLM_PROVIDER": "",
+        "FALLBACK_LLM_MODEL": "",
+    }
+
+    for key, expected in expected_values.items():
+        assert cognee_env.get(key, "") == expected
+
+    # Secret-bearing values must be pass-through only (no committed literals).
+    assert cognee_env.get("DEFAULT_USER_PASSWORD") is None
+    assert cognee_env.get("API_KEY_HASH_SALT") is None
+
+
+def test_frontend_has_no_default_user_password_env() -> None:
+    compose = load_compose()
+    frontend_env = env_to_dict(compose["services"]["frontend"]["environment"])
+
+    assert "DEFAULT_USER_PASSWORD" not in frontend_env
+    # One address serves the browser and the UI's own server routes: loopback, shared network.
+    assert frontend_env["COGNEE_BACKEND_URL"] == "http://127.0.0.1:${HTTP_PORT:-8000}"
+
+
+def test_compose_has_no_committed_absolute_laptop_paths() -> None:
+    text = COMPOSE_PATH.read_text(encoding="utf-8")
+
+    assert "/Users/" not in text
+    assert "C:\\\\" not in text
+
+
+def test_compose_persists_model_caches_outside_the_container() -> None:
+    compose = load_compose()
+    cognee = compose["services"]["cognee"]
+    cognee_env = env_to_dict(cognee["environment"])
+
+    # Both model caches (Hugging Face and fastembed) live under /app/.cache and must survive
+    # a container re-create, or every re-create downloads about 750 MB again.
+    assert "${COGNEE_CACHE_DIR:-cognee_cache}:/app/.cache" in cognee["volumes"]
+    assert cognee_env["FASTEMBED_CACHE_PATH"] == "/app/.cache/fastembed"
+    assert "cognee_cache" in compose["volumes"]

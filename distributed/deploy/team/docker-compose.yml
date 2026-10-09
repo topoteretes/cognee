@@ -1,0 +1,85 @@
+services:
+  cognee:
+    container_name: cognee-team
+    restart: unless-stopped
+    image: ${COGNEE_IMAGE:-ghcr.io/topoteretes/cognee@sha256:1111111111111111111111111111111111111111111111111111111111111111}
+    env_file:
+      - ./.env
+    environment:
+      DEBUG: ${DEBUG:-false}
+      DEBUG_PORT: ${DEBUG_PORT:-5678}
+      ENV: ${ENV:-team}
+      HTTP_PORT: ${HTTP_PORT:-8000}
+      BIND_ADDRESS: 0.0.0.0
+      LOG_LEVEL: INFO
+      SYSTEM_ROOT_DIRECTORY: /cognee-storage/system
+      DATA_ROOT_DIRECTORY: /cognee-storage/data
+      COGNEE_ALLOWED_LOCAL_FILE_ROOTS: /sources
+      REQUIRE_AUTHENTICATION: "true"
+      ENABLE_BACKEND_ACCESS_CONTROL: "true"
+      HASH_API_KEY: "true"
+      API_KEY_HASH_SALT:
+      CORS_ALLOWED_ORIGINS: http://127.0.0.1:3000
+      # Host-header allowlist (DNS rebinding). Anything else gets 400.
+      ALLOWED_HOSTS: "localhost,127.0.0.1,[::1],cognee"
+      DEFAULT_USER_PASSWORD:
+      EMBEDDING_PROVIDER: fastembed
+      EMBEDDING_MODEL: BAAI/bge-small-en-v1.5
+      FASTEMBED_CACHE_PATH: /app/.cache/fastembed
+      STRUCTURED_OUTPUT_FRAMEWORK: litellm_native
+      GRAPH_EXTRACTOR: auto
+      FALLBACK_LLM_PROVIDER: ""
+      FALLBACK_LLM_MODEL: ""
+      ALLOW_CYPHER_QUERY: "false"
+      TELEMETRY_DISABLED: "1"
+      LLM_PROVIDER:
+      LLM_MODEL:
+      LLM_ENDPOINT:
+      LLM_API_KEY:
+    volumes:
+      - ${COGNEE_SYSTEM_DIR}:/cognee-storage/system
+      - ${COGNEE_DATA_DIR}:/cognee-storage/data
+      - ${COGNEE_HOME_DIR}:/app/.cognee
+      - ${COGNEE_CACHE_DIR:-cognee_cache}:/app/.cache
+      - ${COGNEE_SOURCE_1:-cognee_src_empty_1}:/sources/1:ro
+      - ${COGNEE_SOURCE_2:-cognee_src_empty_2}:/sources/2:ro
+      - ${COGNEE_SOURCE_3:-cognee_src_empty_3}:/sources/3:ro
+      - ./global.cogneeignore:/app/.cognee/.cogneeignore:ro
+    ports:
+      - 127.0.0.1:${HTTP_PORT:-8000}:${HTTP_PORT:-8000}
+      - 127.0.0.1:${DEBUG_PORT:-5678}:${DEBUG_PORT:-5678}
+      - 127.0.0.1:3000:3000 # the UI shares this container's network; published here
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://localhost:'+str(__import__('os').environ.get('HTTP_PORT','8000'))+'/health',timeout=5).status==200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+
+  frontend:
+    container_name: cognee-team-frontend
+    restart: unless-stopped
+    image: cognee/cognee-ui:${COGNEE_UI_TAG:-latest}
+    profiles: [ui]
+    depends_on:
+      cognee:
+        condition: service_healthy
+    # Share the API container's network namespace. The UI publishes COGNEE_BACKEND_URL to the
+    # browser and also uses it for its own server routes, so one address has to work for both:
+    # 127.0.0.1:<port> is the published API port for the browser and the local port for the UI.
+    network_mode: "service:cognee"
+    environment:
+      COGNEE_BACKEND_URL: http://127.0.0.1:${HTTP_PORT:-8000}
+      ALLOWED_HOSTS: "localhost,127.0.0.1,[::1],cognee"
+
+volumes:
+  cognee_cache:
+  cognee_src_empty_1:
+  cognee_src_empty_2:
+  cognee_src_empty_3:

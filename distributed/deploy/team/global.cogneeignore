@@ -1,0 +1,21 @@
+# Team-wide deny list for local ingestion roots.
+.env
+.env.*
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+*_credentials*
+*_secrets*
+*_token*
+*api_key*
+secrets.json
+secrets.yaml
+.vault-token
+terraform.tfvars
+id_rsa*
+id_ed25519*
+.netrc
+.npmrc
+.pypirc
