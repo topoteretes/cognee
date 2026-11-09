@@ -1271,6 +1271,8 @@ async def main():
     if not args.no_migration and not is_remote:
         from cognee.run_migrations import run_migrations
 
+import utils.transport
+import utils.session
         logger.info("Running database migrations...")
 
         # Migrations print progress and "table already exists" notices to
