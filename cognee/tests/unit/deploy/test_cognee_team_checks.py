@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -158,3 +160,52 @@ def test_key_with_approved_provider_and_no_key_are_accepted() -> None:
         team.collect_llm_provider_mismatches({}, {"LLM_API_KEY": "", "LLM_PROVIDER": "openai"})
         == []
     )
+
+
+class _HealthyResponse:
+    status = 200
+
+
+@pytest.mark.parametrize(
+    "startup_error",
+    [
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ConnectionResetError("reset"),
+        TimeoutError("timed out"),
+    ],
+)
+def test_wait_for_health_retries_while_the_container_is_starting(
+    monkeypatch: pytest.MonkeyPatch, startup_error: Exception
+) -> None:
+    attempts: list[int] = []
+
+    def fake_urlopen(*_: object, **__: object) -> nullcontext[_HealthyResponse]:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise startup_error
+        return nullcontext(_HealthyResponse())
+
+    monkeypatch.setattr(team, "urlopen", fake_urlopen)
+    monkeypatch.setattr(team.time, "sleep", lambda _: None)
+
+    team.wait_for_health(http_port=8000, timeout_seconds=30)
+
+    assert len(attempts) == 2
+
+
+def test_wait_for_health_gives_up_after_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts: list[int] = []
+    clock = iter(range(1000))
+
+    def always_drops(*_: object, **__: object) -> None:
+        attempts.append(1)
+        raise http.client.RemoteDisconnected("dropped")
+
+    monkeypatch.setattr(team, "urlopen", always_drops)
+    monkeypatch.setattr(team.time, "sleep", lambda _: None)
+    monkeypatch.setattr(team.time, "time", lambda: next(clock))
+
+    with pytest.raises(team.TeamDeployError, match="did not become healthy"):
+        team.wait_for_health(http_port=8000, timeout_seconds=3)
+
+    assert attempts

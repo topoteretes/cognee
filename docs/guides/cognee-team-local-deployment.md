@@ -14,6 +14,29 @@ with ingestion restricted to mounted source windows and keyring-backed credentia
 - Python 3.10+ and `uv` are installed.
 - `gitleaks` is installed and on `PATH`.
 - This fork is checked out locally.
+- The API image is built locally from this checkout (see below).
+
+## Build the Images
+
+The team compose file defaults to a placeholder digest
+(`ghcr.io/topoteretes/cognee@sha256:1111…`) that no registry serves, so `up` fails with
+`error from registry: denied` unless `COGNEE_IMAGE` names a local build. Build from the repository
+root:
+
+```bash
+docker build -t cognee-team:dev .
+```
+
+The UI image defaults to upstream `cognee/cognee-ui:latest`, which lacks this fork's UI changes
+(FR-0006). To run the fork's UI, build it and set `COGNEE_UI_TAG` on `up`:
+
+```bash
+docker build -t cognee/cognee-ui:fork cognee-frontend
+```
+
+Rebuild both after every upstream sync (see
+[cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md)). Check what you have with
+`docker image ls cognee-team`.
 
 ## Install Tooling
 
@@ -47,6 +70,7 @@ python -m keyring set cognee-team COGNEE_WRITE_API_KEY
 Use `cognee_team.py` to generate the local `.env`, validate source windows, and start Compose.
 
 ```bash
+COGNEE_IMAGE=cognee-team:dev COGNEE_UI_TAG=fork \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
   --with-ui \
   --source ~/Documents/team-docs \
@@ -59,6 +83,55 @@ What this does:
 - Writes `distributed/deploy/team/.env` with only non-secret runtime values.
 - Starts `distributed/deploy/team/docker-compose.yml`.
 - Waits for `/health` and runs `check`.
+
+### Shell-only settings
+
+`up` rewrites `.env` from a fixed key list every time, so these settings are never persisted and
+must be set in the shell for each `up`:
+
+| Variable | Purpose |
+| -------- | ------- |
+| `COGNEE_IMAGE` | Local API image tag, for example `cognee-team:dev`. Required. |
+| `COGNEE_UI_TAG` | UI image tag used with `--with-ui`. Defaults to upstream `latest`. |
+| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode. |
+
+Add `export COGNEE_IMAGE=cognee-team:dev` to your shell profile to avoid the registry error.
+
+### Source windows
+
+Each `--source` mounts one host directory read-only. The order of the flags sets the slot:
+
+| Flag position | Container path |
+| ------------- | -------------- |
+| first `--source` | `/sources/1` |
+| second `--source` | `/sources/2` |
+| third `--source` | `/sources/3` |
+
+- Every `up` replaces all three slots. A slot you omit becomes empty, so pass every source you
+  still need, not only the new one.
+- Slot numbers move when you reorder or add flags. Update any ingest commands that use
+  `/sources/<n>`.
+- Mounting a parent directory exposes all of its children to the container (read-only). Mount the
+  narrowest directory that covers what you plan to ingest.
+- Data already ingested is stored under `~/.cognee/team-local/`, not in the source window, so
+  remounting does not remove it.
+
+### LLM credentials
+
+With no LLM credentials the stack runs keyless: `cognify` extracts the graph with the local
+GLiNER demo model and `recall` returns chunks. To use an LLM, pass the provider, model and key in
+the same `up` command:
+
+```bash
+COGNEE_IMAGE=cognee-team:dev \
+LLM_PROVIDER=anthropic LLM_MODEL=anthropic/claude-haiku-4-5-20251001 LLM_API_KEY=<key> \
+uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+```
+
+Always set `LLM_PROVIDER` with the key. Without it the container holds the key under the default
+`openai` provider until `check` rejects it, and `check` runs only after the container starts.
+Approved providers come from `COGNEE_APPROVED_LLM_PROVIDERS` (default `anthropic`). Key setup is
+in [cognee-anthropic-enterprise-api-setup.md](cognee-anthropic-enterprise-api-setup.md).
 
 Stop the stack:
 
@@ -156,19 +229,34 @@ loaded.
 
 ## Ingest Data Safely
 
-Always ingest directories through `scripts/cognee_ingest.py`.
+Always ingest directories through `scripts/cognee_ingest.py`. Run it from the repository root.
 
 ```bash
 uv run --with keyring scripts/cognee_ingest.py /sources/1/project-docs --dataset team_docs
 ```
 
+Arguments:
+
+| Argument | Required | Default | Purpose |
+| -------- | -------- | ------- | ------- |
+| `path` | yes | | Directory under `/sources/<1\|2\|3>/`, as seen inside the container |
+| `--dataset` | yes | | Dataset to create or extend |
+| `--http-port` | no | `HTTP_PORT` from `.env`, else 8000 | API port |
+| `--timeout` | no | 1800 | Seconds to wait for the API |
+| `--background` | no | off | Return once files are stored; cognify continues on the server |
+
+The script exits 0 on success and 1 on any refusal or failed request.
+
 Preflight behavior:
 
 - Runs `cognee_team.py check`.
-- Refuses paths outside `/sources/<1|2|3>/`.
+- Refuses paths outside `/sources/<1|2|3>/`, and paths that resolve outside the slot's host
+  directory.
 - Refuses file paths (directories only).
 - Scans host content with `gitleaks detect --source <path> --no-git`.
-- Rejects `.cogneeignore` re-includes that clash with `global.cogneeignore` deny patterns.
+- Rejects `.cogneeignore` re-includes that clash with `global.cogneeignore` deny patterns. Only
+  the `.cogneeignore` in the target directory is checked.
+- Reads the owner key from the keyring item `COGNEE_WRITE_API_KEY`.
 
 The call waits for the whole add and cognify run. Options:
 
@@ -179,6 +267,17 @@ The call waits for the whole add and cognify run. Options:
 
 After the call, the script prints the files the server skipped. The API response has no skip
 list, so the script reads the new lines the server wrote to `~/.cognee/team-local/home/logs/`.
+
+### Verify an ingest
+
+- `curl -s http://127.0.0.1:8000/health` returns `"health":"healthy"`.
+- `curl -s -H "X-Api-Key: <key>" http://127.0.0.1:8000/api/v1/datasets` lists the dataset.
+- The UI at `http://127.0.0.1:3000` (started with `--with-ui`) shows the dataset and its graph.
+- From an MCP client, `cognify_status` reports the run and `recall` scoped to the dataset returns
+  its content.
+
+A dataset created with a local `cognee-cli remember` lives in a different database and does not
+appear here (see "Where the data lives").
 
 ## Backup and Restore
 
@@ -195,8 +294,8 @@ delete it to force a fresh download.
 
 ## Model Cache
 
-The first `cognify` downloads the GLiNER model (about 750 MB) and the embedding model (about
-64 MB). Allow several minutes. The models are stored in `~/.cognee/team-local/cache`, which is
+In keyless mode the first `cognify` downloads the GLiNER model (about 750 MB). Every mode
+downloads the embedding model (about 64 MB). Allow several minutes. The models are stored in `~/.cognee/team-local/cache`, which is
 mounted at `/app/.cache`, so re-creating the container (`down` then `up`) does not download
 them again. If `COGNEE_CACHE_DIR` is missing from `.env`, Compose falls back to a named volume
 (`cognee_cache`), which also survives a re-create; running `cognee_team.py up` writes the
@@ -236,3 +335,18 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
   it is running its own `cognee-mcp` against a local database. Switch it to `cognee-mcp-launch`.
 - `cognee-cli recall` fails with `RecallPreconditionError` (422): it ran against the empty
   embedded database. Add `--api-url`.
+- `up` fails with `error from registry: denied` for `ghcr.io/topoteretes/cognee@sha256:1111…`:
+  `COGNEE_IMAGE` is not set in this shell. See "Build the Images".
+- `up` stops with `RemoteDisconnected` while waiting for health (older copies of
+  `cognee_team.py`): Docker dropped the connection before the API listened. The container is
+  usually fine. Confirm with `docker ps --filter name=cognee-team`, then run `check` by hand.
+- Ingest refuses with `Target must be an existing directory`: the path does not exist inside that
+  slot. Check which host directory the slot maps to (`COGNEE_SOURCE_<n>` in `.env`) and remount
+  if needed.
+- Ingest times out: the server keeps working. Check `cognify_status` or the server log, or rerun
+  with `--background` or a larger `--timeout`.
+- Ingest reports the server closed the connection: the container restarted or ran out of memory.
+  Check `docker logs cognee-team` and `docker inspect cognee-team` (`OOMKilled`), then rerun with
+  `--background`. Files stored before the drop stay in the dataset.
+- The UI stops loading after `up` re-created the API container: the UI container still holds the
+  old container's network. Run `docker restart cognee-team-frontend`.

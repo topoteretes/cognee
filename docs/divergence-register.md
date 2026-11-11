@@ -1,43 +1,139 @@
 # Divergence Register
 
-This register tracks fork-only changes related to the team-local deployment plan and marks each
-item as `proprietary` or `upstream-candidate`.
+This register lists every change this fork carries on top of upstream `topoteretes/cognee`, tags
+each work order `proprietary` or `upstream-candidate`, and names the upstream files the fork edits.
+Those edited files are where conflicts appear when merging upstream; the merge workflow is in
+[guides/cognee-fork-upstream-sync.md](guides/cognee-fork-upstream-sync.md).
+
+## Fork Base
+
+| Item | Value |
+| ---- | ----- |
+| Upstream base | `b32d8afc5` (2026-10-01, "fix(ci): Publish cognee-mcp with a token (SDK-898) (#5310)") |
+| Fork import commit | `12a91fb3c` "Import cognee (single linear commit)", 2026-10-08 |
+| Shared history with upstream | None until the one-time link in the sync guide is merged |
+
+Regenerate the file lists below with:
+
+```bash
+git diff --name-status b32d8afc5 main   # before the one-time link
+git diff --name-status upstream/main...main   # after it
+```
 
 ## Work Orders
 
-| ID | File | Tag | Notes |
-| -- | ---- | --- | ----- |
-| FR-0001 | work-orders/feature-request/FR-0001-*.md | proprietary | Existing fork policy workstream (tracked by ID only in this branch set) |
-| FR-0002 | work-orders/feature-request/FR-0002-*.md | proprietary | Existing fork policy workstream (tracked by ID only in this branch set) |
-| FR-0003 | work-orders/feature-request/FR-0003-*.md | proprietary | Existing fork policy workstream (tracked by ID only in this branch set) |
-| FR-0004 | work-orders/feature-request/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md | proprietary | Team-local deployment baseline in this fork |
-| FR-0005 | work-orders/feature-request/FR-0005-cognee-mcp-dataset-ids-for-read-only-keys.md | upstream-candidate | Improves least-privilege read-only key behavior |
-| FR-0006 | work-orders/feature-request/FR-0006-host-allowlist-and-ui-default-login-removal.md | upstream-candidate | Host-header hardening and UI auth fallback removal |
+| ID | Title | Status | Tag |
+| -- | ----- | ------ | --- |
+| FR-0001 | Keyed telemetry pseudonymization | implemented | proprietary |
+| FR-0002 | Make bare pytest collect cleanly | implemented | proprietary |
+| FR-0003 | `.cogneeignore` directory ingestion filter | implemented | proprietary |
+| FR-0004 | Team-local service, Compose launcher and runbook | implemented | proprietary |
+| FR-0005 | cognee-mcp dataset IDs for read-only keys | implemented | upstream-candidate |
+| FR-0006 | Host allow-list and UI default-login removal | implemented | upstream-candidate |
+| FR-0007 | Server-side ingest path and ignore enforcement | draft | unresolved (gaps 1 and 3 upstream-candidate, gap 2 proprietary) |
+| FR-0008 | UI session address and logout handling | draft | unresolved (route fix upstream-candidate, compose pins proprietary) |
+| FR-0009 | Restrict dataset creation for read-only users | draft | upstream-candidate |
+| FR-0010 | Local extraction Apple GPU (MPS) option | draft | unresolved |
+| FR-0011 | Git repository markdown ingestion and ignore rules | draft | unresolved |
+| FR-0012 | Startup recovery must not mask a newer completed run | draft | unresolved |
+| FR-0013 | Duplicate PDF and markdown copies investigation | draft | unresolved |
+| FR-0014 | Uncategorized source bucket in UI mind map | draft | unresolved |
+| FR-0015 | MCP launcher Windows process handling | draft | unresolved |
+| FR-0016 | cognee-mcp API mode without importing the SDK | draft (code already in `main`) | unresolved |
 
-## FR-0004 File Inventory
+Work orders live in `work-orders/feature-request/`.
 
-| File | Tag | Reason |
-| ---- | --- | ------ |
-| distributed/deploy/team/docker-compose.yml | proprietary | Team-owned local deployment recipe with branch-specific policy pins |
-| distributed/deploy/team/cognee_team.py | proprietary | Team operational wrapper around compose lifecycle and policy checks |
-| distributed/deploy/team/global.cogneeignore | proprietary | Team deny-list for ingestion windows |
-| distributed/deploy/team/.gitignore | proprietary | Prevents committing team-local `.env` |
-| scripts/cognee-mcp-launch/pyproject.toml | proprietary | Standalone local launcher package metadata |
-| scripts/cognee-mcp-launch/src/cognee_mcp_launch/__main__.py | proprietary | Keyring-backed stdio launcher for local MCP |
-| scripts/cognee-mcp-launch/src/cognee_mcp_launch/__init__.py | proprietary | Package marker |
-| scripts/cognee-mcp-launch/README.md | proprietary | Launcher usage instructions |
-| scripts/cognee_ingest.py | proprietary | Guarded ingestion workflow with gitleaks preflight |
-| docs/guides/cognee-team-local-deployment.md | proprietary | Team-local runbook |
-| cognee/tests/unit/deploy/test_team_deployment.py | proprietary | Safety assertions for team compose configuration |
+## Edited Upstream Files (Conflict Hotspots)
+
+These files exist upstream and the fork changes them. A merge from upstream can conflict here.
+Resolve by taking upstream's version and reapplying the change described in the FR.
+
+| File | FR | Fork change |
+| ---- | -- | ----------- |
+| `.env.template` | FR-0001, FR-0006 | `TELEMETRY_PSEUDONYM_KEY`, deprecated salt note, `ALLOWED_HOSTS` |
+| `.gitignore` | chore | OS metadata files, local scratch dirs (`.tmp/`, `.local-cache/`, `.venv-runtime`) |
+| `pyproject.toml` | chore | sdist excludes for local scratch dirs |
+| `cognee/shared/utils.py` | FR-0001 | HMAC-SHA256 pseudonyms, `TELEMETRY_CLEARTEXT_KEYS` allow-list, fail-closed send |
+| `cognee/__init__.py` | FR-0001 | Exports `telemetry_pseudonym` |
+| `cognee/cli/_cognee.py` | FR-0001 | Registers the `telemetry` command |
+| `cognee/cli/config.py` | FR-0001 | `telemetry` command description |
+| `cognee/api/v1/improve/improve.py` | FR-0001 | Comment only |
+| `cognee/api/v1/remember/remember.py` | FR-0001, FR-0003 | `exclude` option; comment |
+| `cognee/api/v1/add/add.py` | FR-0003 | `exclude` and `use_default_ignores` options |
+| `cognee/cli/api_dispatch.py` | FR-0003 | Refuses `--exclude` in `--api-url` mode |
+| `cognee/cli/commands/add_command.py` | FR-0003 | `--exclude`, `--no-default-ignores` |
+| `cognee/cli/commands/remember_command.py` | FR-0003 | `--exclude`, `--no-default-ignores` |
+| `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0003 | `.cogneeignore` filtering in directory walks |
+| `cognee/tasks/ingestion/refuse_changed_existing_documents.py` | FR-0003 | Passes ignore options through |
+| `cognee/api/client.py` | FR-0006 | Host-header middleware |
+| `cognee-frontend/src/middleware.ts` | FR-0006 | Host allow-list check |
+| `cognee-frontend/src/app/api/visualize/route.ts` | FR-0006 | No built-in default password |
+| `cognee-frontend/src/app/api/schema/inventory/route.ts` | FR-0006 | No built-in default password |
+| `cognee-frontend/src/app/api/schema/provenance/route.ts` | FR-0006 | No built-in default password |
+| `cognee-frontend/src/app/api/schema-provenance/route.ts` | FR-0006 | No built-in default password |
+| `cognee-frontend/src/app/(auth)/local-login/partials/LocalSignInForm.tsx` | FR-0006 | No prefilled password |
+| `cognee-mcp/src/cognee_client.py` | FR-0005, FR-0016 | Sends `dataset_ids`; light imports |
+| `cognee-mcp/src/server.py` | FR-0016 | Imports through `_deps` in API mode |
+| `cognee-mcp/src/tool_registry.py` | FR-0016 | Imports through `_deps` |
+| `cognee/tests/conftest.py` | FR-0006 | Adds `testserver` to `ALLOWED_HOSTS` for tests |
+| `cognee/tests/README.md` | FR-0002 | Collection notes |
+| `cognee/tests/test_neptune_analytics_graph.py` | FR-0002 | Module-level skip without `GRAPH_ID` |
+| `cognee/tests/test_neptune_analytics_hybrid.py` | FR-0002 | Module-level skip without `GRAPH_ID` |
+| `cognee/tests/tasks/summarization/summarize_code_test.py` | FR-0002 | Deleted (modify/delete conflict if upstream edits it) |
+| `cognee/tests/test_telemetry.py` | FR-0001 | Pseudonym assertions |
+| `cognee/tests/unit/shared/test_telemetry_dataset_names.py` | FR-0001 | Pseudonym assertions |
+| `cognee/tests/unit/shared/test_telemetry_identity.py` | FR-0001 | Pseudonym assertions |
+| `cognee/tests/unit/shared/test_telemetry_tracking.py` | FR-0001 | Pseudonym assertions |
+| `cognee/tests/unit/api/v1/improve/test_improve_orchestration.py` | FR-0001 | Session-id pseudonym test |
+| `cognee/tests/unit/api/v1/remember/test_remember_improve_result.py` | FR-0001 | Session-id pseudonym test |
+| `cognee/tests/cli_tests/cli_unit_tests/test_cli_main.py` | FR-0001 | Expects the `telemetry` command |
+| `examples/README.md` | FR-0001 | Lists `telemetry_pseudonym.py` |
+
+## Fork-Only Files (No Conflict Risk)
+
+These paths do not exist upstream.
+
+| Path | FR | Purpose |
+| ---- | -- | ------- |
+| `distributed/deploy/team/` (`docker-compose.yml`, `cognee_team.py`, `global.cogneeignore`, `.gitignore`) | FR-0004 | Team-local stack and lifecycle wrapper |
+| `scripts/cognee_ingest.py` | FR-0004 | Guarded ingestion with gitleaks preflight |
+| `scripts/cognee-mcp-launch/` | FR-0004 | Keyring-backed stdio MCP launcher |
+| `scripts/macos_psycopg2_env.sh`, `scripts/pypdf-search.py` | none | Local helper scripts |
+| `cognee/api/trusted_hosts.py` | FR-0006 | Host-header allow-list |
+| `cognee-frontend/src/modules/config/hostAllowlist.ts`, `defaultUserPassword.ts` and tests | FR-0006 | UI host allow-list and password handling |
+| `cognee-frontend/src/app/api/__tests__/defaultUserLogin.test.ts` | FR-0006 | UI login tests |
+| `cognee/tasks/ingestion/ignore.py` | FR-0003 | `CogneeIgnore` matcher |
+| `cognee/cli/commands/telemetry_command.py` | FR-0001 | `cognee-cli telemetry pseudonym` |
+| `cognee-mcp/src/_deps.py`, `cognee-mcp/src/_mode.py` | FR-0016 | Light imports in API mode |
+| `cognee-mcp/tests/test_cognee_client_dataset_ids.py` | FR-0005 | Tests |
+| `cognee-mcp/tests/test_api_mode_import_light.py` | FR-0016 | Tests |
+| `cognee/tests/unit/deploy/` | FR-0004 | Team stack, check and ingest tests |
+| `cognee/tests/unit/api/test_trusted_hosts.py` | FR-0006 | Tests |
+| `cognee/tests/unit/tasks/ingestion/test_cogneeignore.py`, `test_resolve_data_directories_os_metadata.py` | FR-0003, chore | Tests |
+| `cognee/tests/cli_tests/cli_unit_tests/test_cli_ignore_flags.py` | FR-0003 | Tests |
+| `cognee/tests/cli_tests/cli_unit_tests/test_telemetry_command.py`, `cognee/tests/unit/shared/test_telemetry_pseudonymization.py` | FR-0001 | Tests |
+| `__init__.py` files under `cognee/tests/unit/` and `cognee/tests/integration/` | FR-0002 | Package markers that prevent basename collisions |
+| `examples/guides/telemetry_pseudonym.py` | FR-0001 | Example |
+| `docs/divergence-register.md` | none | This register |
+| `docs/guides/cognee-team-local-deployment.md` | FR-0004 | Team runbook |
+| `docs/guides/cognee-fork-upstream-sync.md` | none | Upstream merge workflow |
+| `docs/guides/cognee-anthropic-enterprise-api-setup.md` | none | Anthropic key setup |
+| `docs/guides/local-macos-securityreview-setup.md` | none | macOS developer setup |
+| `docs/guides/integrations/` | FR-0004 | MCP client setup guides |
+| `docs/adr/` | none | Fork ADRs |
+| `docs/code-review/cognee-fork-security-review.md` | none | Security review of the import |
+| `work-orders/` | all | Work orders, bug report, MCP test report |
+| `.cbmignore` | none | Codebase-memory index exclusions |
 
 ## Upstream Candidate Notes
 
-Potential upstream candidates identified in FR-0004:
+- FR-0005: send dataset IDs from `cognee-mcp` so read-only keys resolve shared datasets.
+- FR-0006: `ALLOWED_HOSTS` Host-header allow-list (API and UI) and no built-in default-user
+  password in the UI. The default list is loopback plus `cognee`, so a deployment reached by
+  another host name must set `ALLOWED_HOSTS` or `*`.
+- FR-0009: refuse dataset creation for read-only users.
+- From FR-0004: loopback-only defaults for local Compose publishes, `DEBUG` as an explicit
+  toggle, `redisinsight` behind a profile, documented empty `CORS_ALLOWED_ORIGINS` fallback, and
+  local auth-scheme defaults for `cognee-mcp` against loopback APIs.
 
-- Loopback-only defaults for local Compose publishes.
-- `DEBUG` as an explicit environment toggle.
-- `redisinsight` behind an explicit profile.
-- Clear documentation for empty `CORS_ALLOWED_ORIGINS` fallback behavior.
-- Local auth-scheme defaults for `cognee-mcp` when targeting loopback APIs.
-
-Upstream candidate from FR-0006: `ALLOWED_HOSTS` (Host-header allow-list, API and UI) and no built-in default-user password in the UI. The default list is loopback plus `cognee`, so a deployment reached by another host name must set `ALLOWED_HOSTS` or `*`.
+Each candidate accepted upstream removes its rows from the hotspot table at the next sync.

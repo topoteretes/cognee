@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import secrets
@@ -175,7 +176,8 @@ def wait_for_health(http_port: int, timeout_seconds: int) -> None:
             with urlopen(request, timeout=5) as response:
                 if response.status == 200:
                     return
-        except URLError:
+        # Docker's port proxy accepts and then drops connections until the app listens.
+        except (URLError, ConnectionError, http.client.HTTPException, TimeoutError):
             pass
         time.sleep(2)
 
