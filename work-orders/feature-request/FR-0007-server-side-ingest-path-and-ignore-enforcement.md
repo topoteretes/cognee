@@ -6,7 +6,7 @@ skills: cognee-ingestion, cognee-server, cognee-permissions
 status: draft
 priority: High
 sprint: Q4-October-2026
-assignee: John Castano
+assignee: 
 completed_on:
 completion_evidence:
 workstream_action_item_ref:
@@ -16,7 +16,7 @@ workstream_action_item_ref:
 **ID:** FR-0007
 **Status:** Draft
 **Priority:** High
-**Raised by:** John Castano
+**Raised by:** 
 **Date:** 2026-10-06
 **Target milestone:** Q4-2026
 **Sprint:** Q4-October-2026
