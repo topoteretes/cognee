@@ -11,7 +11,6 @@ completed_on:
 completion_evidence:
 workstream_action_item_ref:
 ---
-
 # Feature Request: Enforce ingest path and ignore rules on the server, opt-in for the team deployment
 
 **ID:** FR-0007
@@ -101,25 +100,25 @@ The work starts with a short proof phase. Before changing code, show gaps 1 and 
 
 ## Affected Components
 
-| File or module | Change type | Notes |
-|----------------|-------------|-------|
-| `cognee/infrastructure/files/utils/local_path_safety.py` | Modify | Add the strict flag and a helper for the roots a caller may ingest from. Keep `get_allowed_local_file_roots` for internal reads. |
-| `cognee/tasks/ingestion/save_data_item_to_storage.py` | Modify | `_resolve_local_file_uri`: raise instead of falling through to text when strict. |
-| `cognee/tasks/ingestion/resolve_data_directories.py` | Modify | `_resolve_existing_local_path` and the named-file branch: apply deny rules and raise when strict. |
-| `cognee/tasks/ingestion/ignore.py` | Modify | A way to test one path against the built-in and global rules without a directory root. |
-| `cognee/api/v1/remember/routers/get_remember_router.py` | Modify | Confirm the new error maps to 400 and document the setting in the endpoint docs. |
-| `cognee/modules/presort/local_paths.py` | Verify | Consumes `get_allowed_local_file_roots`; must keep working. |
-| `cognee/infrastructure/files/utils/open_data_file.py`, `get_file_content_hash.py`, `cognee/tasks/ingestion/refuse_changed_existing_documents.py` | Verify | Internal reads and checks; must not be restricted. |
-| `distributed/deploy/team/docker-compose.yml` | Modify | Set the variable. |
-| `distributed/deploy/team/cognee_team.py` | Modify | `collect_pin_mismatches` pins it. |
-| `cognee/tests/unit/deploy/test_team_deployment.py` | Modify | Assert the compose pin. |
-| `cognee/tests/unit/infrastructure/files/test_local_path_safety.py` | Modify | Strict-mode root tests. |
-| `cognee/tests/unit/tasks/ingestion/test_save_data_item_to_storage.py` | Modify | Strict-mode fallback tests. |
-| `cognee/tests/unit/tasks/ingestion/test_cogneeignore.py` | Modify | Named-file deny tests; leave the existing bypass test unmodified. |
-| `cognee/tests/unit/tasks/ingestion/test_strict_ingest_paths.py` | New | End-to-end style tests across the three behaviors. |
-| `docs/guides/cognee-team-local-deployment.md` | Modify | Say what the server enforces and what the script enforces. |
-| `docs/divergence-register.md` | Modify | List this FR; tag `upstream-candidate` for gaps 1 and 3 [TBD: confirm]. |
-| `work-orders/feature-request/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md` | Modify | Pointer to FR-0007 and the D-5 correction. |
+| File or module                                                                                                                                         | Change type | Notes                                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `cognee/infrastructure/files/utils/local_path_safety.py`                                                                                             | Modify      | Add the strict flag and a helper for the roots a caller may ingest from. Keep `get_allowed_local_file_roots` for internal reads. |
+| `cognee/tasks/ingestion/save_data_item_to_storage.py`                                                                                                | Modify      | `_resolve_local_file_uri`: raise instead of falling through to text when strict.                                                 |
+| `cognee/tasks/ingestion/resolve_data_directories.py`                                                                                                 | Modify      | `_resolve_existing_local_path` and the named-file branch: apply deny rules and raise when strict.                                |
+| `cognee/tasks/ingestion/ignore.py`                                                                                                                   | Modify      | A way to test one path against the built-in and global rules without a directory root.                                             |
+| `cognee/api/v1/remember/routers/get_remember_router.py`                                                                                              | Modify      | Confirm the new error maps to 400 and document the setting in the endpoint docs.                                                   |
+| `cognee/modules/presort/local_paths.py`                                                                                                              | Verify      | Consumes `get_allowed_local_file_roots`; must keep working.                                                                      |
+| `cognee/infrastructure/files/utils/open_data_file.py`, `get_file_content_hash.py`, `cognee/tasks/ingestion/refuse_changed_existing_documents.py` | Verify      | Internal reads and checks; must not be restricted.                                                                                 |
+| `distributed/deploy/team/docker-compose.yml`                                                                                                         | Modify      | Set the variable.                                                                                                                  |
+| `distributed/deploy/team/cognee_team.py`                                                                                                             | Modify      | `collect_pin_mismatches` pins it.                                                                                                |
+| `cognee/tests/unit/deploy/test_team_deployment.py`                                                                                                   | Modify      | Assert the compose pin.                                                                                                            |
+| `cognee/tests/unit/infrastructure/files/test_local_path_safety.py`                                                                                   | Modify      | Strict-mode root tests.                                                                                                            |
+| `cognee/tests/unit/tasks/ingestion/test_save_data_item_to_storage.py`                                                                                | Modify      | Strict-mode fallback tests.                                                                                                        |
+| `cognee/tests/unit/tasks/ingestion/test_cogneeignore.py`                                                                                             | Modify      | Named-file deny tests; leave the existing bypass test unmodified.                                                                  |
+| `cognee/tests/unit/tasks/ingestion/test_strict_ingest_paths.py`                                                                                      | New         | End-to-end style tests across the three behaviors.                                                                                 |
+| `docs/guides/cognee-team-local-deployment.md`                                                                                                        | Modify      | Say what the server enforces and what the script enforces.                                                                         |
+| `docs/divergence-register.md`                                                                                                                        | Modify      | List this FR; tag `upstream-candidate` for gaps 1 and 3 [TBD: confirm].                                                          |
+| `work-orders/feature-request/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md`                                                      | Modify      | Pointer to FR-0007 and the D-5 correction.                                                                                         |
 
 ---
 
@@ -176,16 +175,16 @@ The work starts with a short proof phase. Before changing code, show gaps 1 and 
 
 ## Open Questions
 
-| Question | Best guess / status |
-|----------|---------------------|
-| Name of the setting. | `COGNEE_STRICT_INGEST_PATHS`. [unresolved] |
-| Which internal roots to deny at ingest. | `system` and `logs` for certain. `data`, `cache` and `repos` [unresolved]: cognee's clone-then-ingest flow uses `repos`, and stored data is read back from `data`. Check each caller before deciding. |
-| How to tell a path from text that begins with `/`. | Treat a single-line string with no whitespace that starts with `/` or a drive letter as a path. [unresolved]; wrong guesses either block legitimate text or leave the fallback open. |
-| Should a directory's own `.cogneeignore` apply to a named file in that directory? | No; global and built-in rules only, to keep the rule simple. [unresolved] |
-| Should strict mode refuse every directly named file over REST, as the ingest script already does? | More restrictive than needed; not proposed. [unresolved] |
-| Does the stored text for a refused path hold the path string or the file content? | Path string, from reading the code. Unproven until the proof phase. |
-| Does anything else in the fork call ingestion with a path under `system` or `logs`? | [unresolved] — search call sites before the change. |
-| Upstream tagging for each gap. | Gaps 1 and 3 `upstream-candidate`; gap 2 `proprietary`. [unresolved] |
+| Question                                                                                          | Best guess / status                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Name of the setting.                                                                              | `COGNEE_STRICT_INGEST_PATHS`. [unresolved]                                                                                                                                                                        |
+| Which internal roots to deny at ingest.                                                           | `system` and `logs` for certain. `data`, `cache` and `repos` [unresolved]: cognee's clone-then-ingest flow uses `repos`, and stored data is read back from `data`. Check each caller before deciding. |
+| How to tell a path from text that begins with `/`.                                              | Treat a single-line string with no whitespace that starts with `/` or a drive letter as a path. [unresolved]; wrong guesses either block legitimate text or leave the fallback open.                              |
+| Should a directory's own `.cogneeignore` apply to a named file in that directory?               | No; global and built-in rules only, to keep the rule simple. [unresolved]                                                                                                                                           |
+| Should strict mode refuse every directly named file over REST, as the ingest script already does? | More restrictive than needed; not proposed. [unresolved]                                                                                                                                                            |
+| Does the stored text for a refused path hold the path string or the file content?                 | Path string, from reading the code. Unproven until the proof phase.                                                                                                                                                 |
+| Does anything else in the fork call ingestion with a path under `system` or `logs`?           | [unresolved] — search call sites before the change.                                                                                                                                                                |
+| Upstream tagging for each gap.                                                                    | Gaps 1 and 3 `upstream-candidate`; gap 2 `proprietary`. [unresolved]                                                                                                                                            |
 
 ---
 
