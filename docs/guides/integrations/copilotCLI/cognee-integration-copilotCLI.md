@@ -1,12 +1,12 @@
 # Connect GitHub Copilot CLI to the team Cognee service
 
 This guide connects GitHub Copilot CLI, the `copilot` command in a terminal, to the local team
-Cognee service run from this fork. When you finish, Copilot CLI can call four Cognee tools:
-`recall`, `remember`, `forget` and `cognify_status`.
+Cognee service run from this fork. When you finish, Copilot CLI can call the four standard Cognee MCP
+tools: `recall`, `remember`, `forget` and `cognify_status`.
 
 | | macOS | Windows |
 | --- | --- | --- |
-| Status | Verified 2026-10-08 (Copilot CLI 1.0.93) with option B. Option A did not work | **Not verified.** See the warning in the Windows section |
+| Status | Verified 2026-10-08 (Copilot CLI 1.0.93) with option B. Option A did not work | **Implemented, not verified.** See the note in the Windows section |
 
 ## How it connects
 
@@ -45,6 +45,10 @@ You need these, on either operating system:
 4. **`uv`** installed.
 5. **This fork checked out locally.**
 
+The service, key, Python-version and tool prerequisites are shared by every client. They are
+listed in [Shared prerequisites](../README.md#shared-prerequisites) and are not repeated
+here.
+
 If you already set up [Claude Code](../claudeCode/cognee-integration-claudeCode.md) or
 [Claude Desktop](../claudeDesktop/cognee-integration-claudeDesktop.md), Steps 1 and 2 are done.
 All clients use the same tools and the same keyring entry.
@@ -62,9 +66,12 @@ separate local database and bypass the service and the API key. Do not pass the 
 From the fork's root folder:
 
 ```bash
-uv tool install ./cognee-mcp
+uv tool install --python 3.13 ./cognee-mcp
 uv tool install ./scripts/cognee-mcp-launch
 ```
+
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
 
 Both land in `~/.local/bin`. Check:
 
@@ -161,7 +168,7 @@ Logs: `~/.copilot/logs/`, one file per `copilot` process.
 | `cognee-mcp is not installed or not on PATH` | The terminal started before Step 1, or `~/.local/bin` is not on `PATH` | Run `uv tool update-shell`, open a new terminal, and start `copilot` again |
 | `Missing COGNEE_API_KEY in keyring` | Step 2 not done, or stored under another name | Repeat Step 2 exactly. The service name is `cognee-team` |
 | `Missing COGNEE_API_KEY in keyring`, and `/mcp list` shows `connected (sandboxed)` | Copilot's optional sandbox blocks Keychain access by default | In `/sandbox`, allow Keychain access (Auth tab), or turn the sandbox off for this session |
-| `cognee` times out while loading tools | Tool discovery waits 30 seconds by default. Installs older than FR-0016 took 5 to 34 seconds to start | Reinstall `cognee-mcp` as in [After you change the fork](#after-you-change-the-fork) |
+| `cognee` times out while loading tools | Tool discovery waits 30 seconds by default. Installs that predate the FR-0016 change took 5 to 34 seconds to start | Reinstall `cognee-mcp` as in [After you change the fork](#after-you-change-the-fork) |
 | `recall` fails with `LLMAPIKeyNotSetError` | The team stack has no LLM key, so search types that write an answer fail | Ask for `search_type` `CHUNKS`, `CHUNKS_LEXICAL` or `SUMMARIES` |
 | `forget` or `remember` returns 403 | Expected with a reader key on the owner's datasets | Ingest with `scripts/cognee_ingest.py` instead |
 | Results differ from the Cognee UI | The client runs its own database (direct mode) | Remove any `cognee` entry that runs `uv run ... cognee-mcp`. Keep only `cognee-mcp-launch` |
@@ -170,21 +177,29 @@ Logs: `~/.copilot/logs/`, one file per `copilot` process.
 
 ## Windows
 
-> **Not verified.** Nobody has run this setup on Windows yet. The launcher uses `os.execvpe`,
-> which behaves differently on Windows: the launcher may exit as soon as `cognee-mcp` starts, and
-> Copilot CLI may then report the server as disconnected (FR-0015). Record the result when you
-> try it.
+> **Implemented, not verified.** Nobody has run this setup on Windows yet. On Windows
+> the launcher runs `cognee-mcp` as a child process with inherited stdio, waits for it,
+> and returns its exit code, because `os.execvpe` cannot keep a stdio session alive there
+> (FR-0015, still draft). Two things are unverified: whether Copilot CLI keeps the server
+> connected, and whether `cognee-mcp` exits when Copilot CLI closes stdin or is killed. A
+> leftover `cognee-mcp` process keeps the API key in its environment, so after you close
+> Copilot CLI run `Get-Process cognee-mcp`; stop leftovers with
+> `Get-Process cognee-mcp | Stop-Process`.
+> Record the result when you try it.
 
 ### Step 1. Install the two command-line tools (Windows)
 
 In PowerShell, from the fork's root folder:
 
 ```powershell
-uv tool install .\cognee-mcp
+uv tool install --python 3.13 .\cognee-mcp
 uv tool install .\scripts\cognee-mcp-launch
 ```
 
-Both land in `%USERPROFILE%\.local\bin`. Check:
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
+
+Both land in `$env:USERPROFILE\.local\bin`. Check:
 
 ```powershell
 Get-Command cognee-mcp, cognee-mcp-launch
@@ -239,15 +254,25 @@ Run `/mcp list` in the session. Expected: `cognee` is listed as connected.
 
 <!-- screenshot: images/windows-06-recall-result.png -->
 
+After you close the session (`/exit`), check that no `cognee-mcp` process is left running:
+
+```powershell
+Get-Process cognee-mcp
+```
+
+Expected: no output. If a process remains, report it against FR-0015 and stop it with
+`Get-Process cognee-mcp | Stop-Process`.
+
 ### Troubleshooting (Windows)
 
-Logs: `%USERPROFILE%\.copilot\logs\` (not verified).
+Logs: `$env:USERPROFILE\.copilot\logs\` (not verified).
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| The server connects, then drops at once | Possibly the `os.execvpe` behaviour in the warning above | Keep the log and report it against FR-0015. No workaround is documented yet |
+| The server connects, then drops at once | Unknown. The launcher now keeps a child process alive on Windows (FR-0015), so check whether `cognee-mcp` exited | Run `Get-Process cognee-mcp`, keep the log and report it against FR-0015. No workaround is documented yet |
+| `Get-Process cognee-mcp` lists a process after the session ends | `cognee-mcp` did not exit when its parent stopped | Stop it with `Get-Process cognee-mcp \| Stop-Process` and report it against FR-0015 |
 | `cognee` missing from `/mcp list` inside ProjectMeta | Workspace `.mcp.json` not loaded (seen on macOS; ProjectMeta FR-0203) | Use option B |
-| `cognee-mcp is not installed or not on PATH` | `%USERPROFILE%\.local\bin` is not on `PATH` | Run `uv tool update-shell`, open a new PowerShell window, start `copilot` again |
+| `cognee-mcp is not installed or not on PATH` | `$env:USERPROFILE\.local\bin` is not on `PATH` | Run `uv tool update-shell`, open a new PowerShell window, start `copilot` again |
 | `Missing COGNEE_API_KEY in keyring` | Step 2 not done | Repeat Step 2. Check Credential Manager for `cognee-team` |
 | `recall` fails with `LLMAPIKeyNotSetError` | No LLM key on the team stack | Use `search_type` `CHUNKS`, `CHUNKS_LEXICAL` or `SUMMARIES` |
 
@@ -275,7 +300,7 @@ Logs: `%USERPROFILE%\.copilot\logs\` (not verified).
 - **`cognee-mcp/` code** runs on your machine. Reinstall it, then start a new `copilot` session:
 
   ```bash
-  uv tool install --reinstall ./cognee-mcp
+  uv tool install --reinstall --python 3.13 ./cognee-mcp
   ```
 
 - The launcher runs the first `cognee-mcp` on `PATH`. A terminal with the fork's `.venv`

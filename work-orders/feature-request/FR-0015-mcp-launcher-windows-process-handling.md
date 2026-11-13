@@ -1,7 +1,7 @@
 ---
 name: FR-0015-mcp-launcher-windows-process-handling
 primary: scripts/cognee-mcp-launch/src/cognee_mcp_launch/__main__.py
-tests: scripts/cognee-mcp-launch/tests/test_launcher.py
+tests: cognee/tests/unit/deploy/test_mcp_launcher.py
 skills: cognee-server
 status: draft
 priority:
@@ -67,13 +67,13 @@ First reproduce on Windows with the current launcher, and record what Claude Cod
 ## Acceptance Criteria
 
 - [ ] A Windows reproduction with the current launcher is recorded in this FR under "Windows reproduction": Windows version, client and version, what the client showed, and whether a `cognee-mcp` process remained afterwards.
-- [ ] On POSIX, `main()` still calls `os.execvpe` with the same arguments and environment as today (unit test with `os.execvpe` patched).
-- [ ] On Windows (`os.name == "nt"`, patched in unit tests), `main()` starts `cognee-mcp` with `subprocess` and the same arguments and environment. It passes stdio through, waits, and returns the child's exit code.
+- [x] On POSIX, `main()` still calls `os.execvpe` with the same arguments and environment as today (unit test with `os.execvpe` patched).
+- [x] On Windows (`os.name == "nt"`, patched in unit tests), `main()` starts `cognee-mcp` with `subprocess` and the same arguments and environment. It passes stdio through, waits, and returns the child's exit code.
 - [ ] On Windows, after the client closes the session, no `cognee-mcp` process started by the launcher remains (checked with `Get-Process cognee-mcp` or Task Manager).
 - [ ] On a Windows machine, Steps 1 to 6 of `docs/guides/integrations/claudeCode/cognee-integration-claudeCode.md` pass: `claude mcp get cognee` shows `Connected` and `recall` with `search_type` `CHUNKS` returns results or the "warming up" message.
 - [ ] The Windows section of that guide is updated with the tested result: the status table shows the date and versions, and the warning and the "connects, then drops" troubleshooting row are removed or corrected.
-- [ ] The existing error paths are unchanged on both platforms: missing `cognee-mcp` prints `cognee-mcp is not installed or not on PATH.` and returns 1; a missing key prints the keyring message and returns 1.
-- [ ] `ruff check` and `ruff format` are clean on changed files, and the new unit tests pass.
+- [x] The existing error paths are unchanged on both platforms: missing `cognee-mcp` prints `cognee-mcp is not installed or not on PATH.` and returns 1; a missing key prints the keyring message and returns 1.
+- [x] `ruff check` and `ruff format` are clean on changed files, and the new unit tests pass.
 
 ---
 
@@ -169,6 +169,22 @@ First reproduce on Windows with the current launcher, and record what Claude Cod
 Skip: `workstream_action_item_ref` is empty and this work-order is not part of a named MVP sprint.
 
 ---
+
+## Implementation note (FR-0022, 2026-11-13)
+
+Status stays `draft`: the Windows criteria need a real Windows run.
+
+- Landed: `_is_windows()` seam and a Windows branch in `cognee_mcp_launch/__main__.py` that runs
+  `cognee-mcp` with `subprocess.run(args, env=launch_env, check=False)` (inherited stdio) and
+  returns the child's exit code. POSIX still calls `os.execvpe` once. `subprocess.run` kills the
+  child if the launcher is interrupted; a hard kill of the launcher is the untested gap.
+- Tests live in `cognee/tests/unit/deploy/test_mcp_launcher.py` (not `scripts/.../tests/`) so the
+  root pytest run collects them. Tests patch `_is_windows`, not `os.name`, because patching
+  `os.name` to `"nt"` breaks `pathlib` on POSIX. Evidence: `uv run pytest cognee/tests/unit/deploy -q` -> 96 passed.
+- Still open (unchecked above): Windows reproduction, no-orphan check after the client closes,
+  Steps 1 to 6 of the Claude Code guide on Windows, and the guide status table update.
+- Open question carried over: whether `cognee-mcp` exits on stdin EOF on Windows, or a Job object is
+  needed. No Job object was added without a Windows run.
 
 ## References
 

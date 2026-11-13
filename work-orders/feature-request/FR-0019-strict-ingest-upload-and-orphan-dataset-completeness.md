@@ -257,6 +257,13 @@ Strict mode stays opt-in and off by default. Non-strict behavior is unchanged.
 
 ---
 
+## Metadata note (FR-0022, 2026-11-13)
+
+Metadata only; nothing in this FR is implemented and it stays `draft`. The upload filename
+denial, preflight validation and orphan-dataset cleanup remain open, and fork docs must not
+describe them as covered. Its proposed edit to `cognee-mcp/README.md` conflicts with the fork
+policy of not editing upstream documentation in place; reconcile that before implementing.
+
 ## References
 
 - `work-orders/feature-request/archive/FR-0007-server-side-ingest-path-and-ignore-enforcement.md`

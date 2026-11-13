@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,6 +11,11 @@ from keyring import errors as keyring_errors
 
 KEYRING_SERVICE_ENV = "COGNEE_KEYRING_SERVICE"
 KEYRING_KEY_NAME = "COGNEE_API_KEY"
+
+
+def _is_windows() -> bool:
+    # A seam so tests can select the Windows path without patching os.name globally.
+    return os.name == "nt"
 
 
 def build_api_url() -> str:
@@ -81,6 +87,13 @@ def main() -> int:
         "--api-url",
         build_api_url(),
     ]
+
+    if _is_windows():
+        # os.execvpe on Windows starts a new process and ends this one, so the MCP client sees
+        # its stdio server exit. Keep this process alive as the parent instead. The child
+        # inherits stdin/stdout/stderr, and subprocess.run kills it if this process is
+        # interrupted. The API key travels in the child's environment only, never in argv.
+        return subprocess.run(args, env=launch_env, check=False).returncode
 
     os.execvpe(binary, args, launch_env)
     return 0

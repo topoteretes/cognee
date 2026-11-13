@@ -249,3 +249,174 @@ def test_wait_for_health_gives_up_after_the_timeout(monkeypatch: pytest.MonkeyPa
         team.wait_for_health(http_port=8000, timeout_seconds=3)
 
     assert attempts
+
+
+# --- FR-0020: explicit team image, precedence, persistence, teardown ------------------------
+
+
+@pytest.fixture
+def image_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    env_file = tmp_path / ".env"
+    monkeypatch.setattr(team, "ENV_FILE", env_file)
+    monkeypatch.delenv("COGNEE_IMAGE", raising=False)
+    return env_file
+
+
+def test_image_resolution_prefers_flag_then_environment_then_env_file(
+    image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image_env.write_text("COGNEE_IMAGE=from-file:1\n", encoding="utf-8")
+    assert team.resolve_image(None) == "from-file:1"
+
+    monkeypatch.setenv("COGNEE_IMAGE", "from-env:2")
+    assert team.resolve_image(None) == "from-env:2"
+    assert team.resolve_image("from-flag:3") == "from-flag:3"
+
+
+def test_image_resolution_ignores_blank_values(
+    image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image_env.write_text("COGNEE_IMAGE=\n", encoding="utf-8")
+    monkeypatch.setenv("COGNEE_IMAGE", "   ")
+
+    assert team.resolve_image("") is None
+
+
+def test_image_with_whitespace_is_rejected_so_it_cannot_inject_env_lines(
+    image_env: Path,
+) -> None:
+    with pytest.raises(team.TeamDeployError):
+        team.resolve_image("cognee-team:dev\nFASTAPI_USERS_JWT_SECRET=x")
+
+
+def test_require_image_raises_with_build_and_flag_guidance(image_env: Path) -> None:
+    with pytest.raises(team.TeamDeployError) as excinfo:
+        team.require_image(None)
+
+    assert "docker build" in str(excinfo.value)
+    assert "--image" in str(excinfo.value)
+
+
+def test_write_env_file_persists_the_image_in_stable_order_without_secrets(
+    tmp_path: Path,
+) -> None:
+    env_file = tmp_path / ".env"
+    team.write_env_file(env_file, {"ENV": "team", "COGNEE_IMAGE": "cognee-team:dev"})
+
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+    keys = [line.split("=", 1)[0] for line in lines if "=" in line]
+
+    assert "COGNEE_IMAGE=cognee-team:dev" in lines
+    assert keys[:2] == ["ENV", "COGNEE_IMAGE"]
+    assert not any(secret in "\n".join(lines) for secret in team.AUTH_SIGNING_SECRETS)
+    assert "DEFAULT_USER_PASSWORD" not in "\n".join(lines)
+
+
+def test_env_file_round_trips_a_windows_style_path(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    windows_path = "C:\\Users\\dev\\.cognee\\team-local\\system"
+    team.write_env_file(env_file, {"COGNEE_SYSTEM_DIR": windows_path})
+
+    assert team.parse_env_file(env_file)["COGNEE_SYSTEM_DIR"] == windows_path
+
+
+class _Completed:
+    def __init__(self, returncode: int = 0, stderr: str = "") -> None:
+        self.returncode = returncode
+        self.stderr = stderr
+        self.stdout = ""
+
+
+@pytest.fixture
+def stubbed_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, image_env: Path) -> dict[str, Any]:
+    source = tmp_path / "docs"
+    source.mkdir()
+    calls: dict[str, Any] = {"compose": [], "source": str(source)}
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(team, "get_or_create_keyring_value", lambda *a, **k: "kr-value")
+    monkeypatch.setattr(team, "ensure_docker_running", lambda: None)
+    monkeypatch.setattr(team, "wait_for_health", lambda **_: None)
+
+    def fake_compose(args: list[str], env: dict[str, str], capture_output: bool = False):
+        calls["compose"].append((args, dict(env)))
+        return _Completed()
+
+    monkeypatch.setattr(team, "run_compose", fake_compose)
+    return calls
+
+
+def _up_args(source: str, image: str | None) -> Any:
+    return types.SimpleNamespace(
+        sources=[source],
+        env_name="team-local",
+        http_port=8000,
+        debug_port=5678,
+        with_ui=False,
+        skip_check=True,
+        timeout_seconds=1,
+        image=image,
+    )
+
+
+def test_up_with_image_flag_persists_it_and_pins_it_for_compose(
+    stubbed_up: dict[str, Any], image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNEE_IMAGE", "stale-shell:1")
+
+    team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev"))
+
+    assert team.parse_env_file(image_env)["COGNEE_IMAGE"] == "cognee-team:dev"
+    args, env = stubbed_up["compose"][0]
+    assert args == ["up", "-d"]
+    assert env["COGNEE_IMAGE"] == "cognee-team:dev"
+    assert team.TEARDOWN_PLACEHOLDER_IMAGE not in env.values()
+
+
+def test_up_without_any_image_fails_before_compose_and_before_writing_env(
+    stubbed_up: dict[str, Any], image_env: Path
+) -> None:
+    with pytest.raises(team.TeamDeployError):
+        team.command_up(_up_args(stubbed_up["source"], None))
+
+    assert stubbed_up["compose"] == []
+    assert not image_env.exists()
+
+
+def test_up_reuses_the_image_saved_in_a_previous_env_file(
+    stubbed_up: dict[str, Any], image_env: Path
+) -> None:
+    image_env.write_text("COGNEE_IMAGE=saved:7\n", encoding="utf-8")
+
+    team.command_up(_up_args(stubbed_up["source"], None))
+
+    assert stubbed_up["compose"][0][1]["COGNEE_IMAGE"] == "saved:7"
+    assert team.parse_env_file(image_env)["COGNEE_IMAGE"] == "saved:7"
+
+
+def test_down_succeeds_with_no_image_by_using_the_teardown_placeholder(
+    stubbed_up: dict[str, Any], image_env: Path
+) -> None:
+    team.command_down(types.SimpleNamespace())
+
+    args, env = stubbed_up["compose"][0]
+    assert args == ["down", "--remove-orphans"]
+    assert env["COGNEE_IMAGE"] == team.TEARDOWN_PLACEHOLDER_IMAGE
+
+
+def test_down_prefers_a_real_image_over_the_placeholder(
+    stubbed_up: dict[str, Any], image_env: Path
+) -> None:
+    image_env.write_text("COGNEE_IMAGE=saved:7\n", encoding="utf-8")
+
+    team.command_down(types.SimpleNamespace())
+
+    assert stubbed_up["compose"][0][1]["COGNEE_IMAGE"] == "saved:7"
+
+
+def test_build_parser_accepts_image_on_up_only() -> None:
+    parser = team.build_parser()
+
+    assert parser.parse_args(["up", "--image", "cognee-team:dev"]).image == "cognee-team:dev"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["down", "--image", "cognee-team:dev"])

@@ -9,12 +9,21 @@ losing fork changes. The list of fork changes and conflict hotspots is in
 | Remote | URL | Use |
 | ------ | --- | --- |
 | `upstream` | `https://github.com/topoteretes/cognee.git` | Fetch only. Push is disabled (`pushurl = DISABLED`). |
-| `origin` | `git@github-work:US-CHI-EVDN-MSP/cognee.git` | Team fork. `main` tracks `origin/main`. |
+| `origin` | `git@github-work:US-CHI-EVDN-MSP/sandbox-cognee.git` | Team fork. `main` tracks `origin/main`. |
 | `origin-fork` | `git@github-personal:gh-jcastano/cognee.git` | Personal fork. |
+
+Check your clone against this table with `git remote -v`. The repository name on `origin` is
+`sandbox-cognee`, not `cognee`; an `origin` that points at `US-CHI-EVDN-MSP/cognee.git` is wrong
+for this fork.
 
 Track `upstream/main` (released code). Upstream's `dev` branch is ahead of `main` and less stable.
 
 ## One-Time Setup: Link the Fork to Upstream History
+
+> **Status: not done.** FR-0018 (unify fork git history and two-remote sync workflow) is still a
+> draft. It will supersede this one-time link workflow, so do not treat the procedure below as
+> completed or as the final design. Until FR-0018 lands, `main` and `upstream/main` share no
+> history, and the merge-base check below will fail.
 
 `main` is a single squashed commit, `12a91fb3c` "Import cognee (single linear commit)". It shares
 no history with upstream, so a plain `git pull upstream main` stops with
@@ -92,16 +101,20 @@ uv run pytest cognee/tests/unit/deploy -q
 (cd cognee-frontend && npm ci && npm test)
 ```
 
-Then rebuild the images and run the team stack end to end:
+Then rebuild the API image and run the team stack end to end. The default check is headless: it
+needs no Web UI. See the [canonical guide](cognee-team-local-deployment.md) for the full setup,
+including the first-run API key bootstrap.
 
 ```bash
 docker build -t cognee-team:dev .
-docker build -t cognee/cognee-ui:fork cognee-frontend
-COGNEE_IMAGE=cognee-team:dev COGNEE_UI_TAG=fork \
-  uv run --with keyring distributed/deploy/team/cognee_team.py up --with-ui --source <dir>
+uv run --with keyring distributed/deploy/team/cognee_team.py up --image cognee-team:dev --source <dir>
 uv run --with keyring distributed/deploy/team/cognee_team.py check
 uv run --with keyring scripts/cognee_ingest.py /sources/1/<subdir> --dataset sync_canary --background
 ```
+
+Optional, only if the merge touched `cognee-frontend`: also build the UI image
+(`docker build -t cognee/cognee-ui:fork cognee-frontend`) and add `--with-ui` to `up` with
+`COGNEE_UI_TAG=fork` set in the shell. The UI is not required to validate a sync.
 
 Delete the `sync_canary` dataset afterwards. Update the register if the merge changed the fork
 delta.
@@ -117,8 +130,10 @@ lands, before their next pull request.
 - Put new fork behavior in new files (new modules, new tests, new docs under `docs/guides/`)
   rather than editing upstream files.
 - Do not edit upstream documentation (`README.md`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`,
-  `cognee-mcp/README.md`, `docs/how-to-guides/`). Document fork behavior in fork-only guides and
-  link to them.
+  `cognee-mcp/README.md`, `docs/minimal-docker-compose.md`, `docs/docker-colima-setup.md`,
+  `docs/how-to-guides/`). Document fork behavior in fork-only guides and link to them. The one
+  exception is the short fork pointer at the top of `CLAUDE.md` (FR-0022); keep it small and
+  registered in the divergence register as a conflict hotspot.
 - When an edit to an upstream file is unavoidable, keep it small, record it in the register, and
   reference the FR.
 - Offer `upstream-candidate` changes upstream. Each one accepted upstream removes a hotspot.

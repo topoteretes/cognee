@@ -1,12 +1,12 @@
 # Connect GitHub Copilot Chat in VS Code to the team Cognee service
 
 This guide connects GitHub Copilot Chat in VS Code to the local team Cognee service run from this
-fork. When you finish, Copilot Chat in **Agent** mode can call four Cognee tools: `recall`,
-`remember`, `forget` and `cognify_status`.
+fork. When you finish, Copilot Chat in **Agent** mode can call the four standard Cognee MCP tools:
+`recall`, `remember`, `forget` and `cognify_status`.
 
 | | macOS | Windows |
 | --- | --- | --- |
-| Status | Verified 2026-10-08 (VS Code 1.133.0, in ProjectMeta with option A, Agent mode) | **Not verified.** See the warning in the Windows section |
+| Status | Verified 2026-10-08 (VS Code 1.133.0, in ProjectMeta with option A, Agent mode) | **Implemented, not verified.** See the note in the Windows section |
 
 ## How it connects
 
@@ -24,9 +24,10 @@ Two things decide whether Copilot Chat can use `cognee`:
 
 - **The chat mode must be Agent.** Ask mode does not call MCP tools. In Ask mode Copilot answers
   that the `cognee` tool "isn't available", even when the server runs.
-- **VS Code reads MCP servers from more than one file.** In a workspace it reads
-  `.vscode/mcp.json` and also a root `.mcp.json`, and lists a server from each. In ProjectMeta
-  every server therefore appears twice.
+- **`.vscode/mcp.json` is the VS Code file this guide uses.** VS Code also reads a root
+  `.mcp.json` (the file Claude Code and Copilot CLI use) and lists a server from each. Where both
+  files register `cognee`, it appears twice: keep the `.vscode/mcp.json` entry and disable the
+  other (Step 5). Do not create a new config file.
 
 ## Before you start
 
@@ -42,6 +43,10 @@ You need these, on either operating system:
    Copilot Enterprise seat.
 4. **`uv`** installed.
 5. **This fork checked out locally.**
+
+The service, key, Python-version and tool prerequisites are shared by every client. They are
+listed in [Shared prerequisites](../README.md#shared-prerequisites) and are not repeated
+here.
 
 If you already set up another client, such as
 [Claude Code](../claudeCode/cognee-integration-claudeCode.md), Steps 1 and 2 are done. All
@@ -60,9 +65,12 @@ block: it would be stored in plain text in the config file.
 From the fork's root folder:
 
 ```bash
-uv tool install ./cognee-mcp
+uv tool install --python 3.13 ./cognee-mcp
 uv tool install ./scripts/cognee-mcp-launch
 ```
+
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
 
 Both land in `~/.local/bin`. Check:
 
@@ -107,8 +115,8 @@ Quit VS Code fully (Cmd+Q) and reopen it, so it picks up the `PATH` from Step 1.
 ### Step 5. Keep one `cognee` and switch to Agent mode (macOS)
 
 1. Open the Command Palette (Cmd+Shift+P) and run **MCP: List Servers**.
-2. In ProjectMeta you see two `cognee` entries: one from `.vscode/mcp.json`, one from `.mcp.json`.
-   Keep the `.vscode/mcp.json` entry. Choose the `.mcp.json` entry and **Disable** it. Both run
+2. If both files register `cognee`, you see two entries: one from `.vscode/mcp.json`, one from
+   `.mcp.json`. Keep the `.vscode/mcp.json` entry. Choose the `.mcp.json` entry and **Disable** it. Both run
    the same command, so this only avoids a second process.
 3. In the Chat view, set the mode selector at the bottom left of the chat box to **Agent**.
 4. Open the tools picker (the icon beside the model selector) and check that the `cognee` tools
@@ -159,19 +167,28 @@ Optional check: in **MCP: List Servers**, choose `cognee`, then **Show Output**.
 
 ## Windows
 
-> **Not verified.** Nobody has run this setup on Windows yet. The launcher uses `os.execvpe`,
-> which behaves differently on Windows: the launcher may exit as soon as `cognee-mcp` starts, and
-> VS Code may then report the server as stopped (FR-0015). Record the result when you try it.
+> **Implemented, not verified.** Nobody has run this setup on Windows yet. On Windows
+> the launcher runs `cognee-mcp` as a child process with inherited stdio, waits for it,
+> and returns its exit code, because `os.execvpe` cannot keep a stdio session alive there
+> (FR-0015, still draft). Two things are unverified: whether VS Code keeps the server
+> connected, and whether `cognee-mcp` exits when VS Code closes stdin or is killed. A
+> leftover `cognee-mcp` process keeps the API key in its environment, so after you close
+> VS Code run `Get-Process cognee-mcp`; stop leftovers with
+> `Get-Process cognee-mcp | Stop-Process`.
+> Record the result when you try it.
 
 ### Step 1. Install the two command-line tools (Windows)
 
 In PowerShell, from the fork's root folder:
 
 ```powershell
-uv tool install .\cognee-mcp
+uv tool install --python 3.13 .\cognee-mcp
 uv tool install .\scripts\cognee-mcp-launch
 Get-Command cognee-mcp, cognee-mcp-launch
 ```
+
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
 
 If either is missing, run `uv tool update-shell` and open a new PowerShell window.
 
@@ -208,13 +225,23 @@ and results, or the "Memory is still warming up" message on an empty graph.
 
 <!-- screenshot: images/windows-06-recall-result.png -->
 
+After you close every VS Code window, check that no `cognee-mcp` process is left running:
+
+```powershell
+Get-Process cognee-mcp
+```
+
+Expected: no output. If a process remains, report it against FR-0015 and stop it with
+`Get-Process cognee-mcp | Stop-Process`.
+
 ### Troubleshooting (Windows)
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| The server starts, then stops at once | Possibly the `os.execvpe` behaviour in the warning above | Keep the **Show Output** log and report it against FR-0015 |
+| The server starts, then stops at once | Unknown. The launcher now keeps a child process alive on Windows (FR-0015), so check whether `cognee-mcp` exited | Run `Get-Process cognee-mcp`, keep the **Show Output** log and report it against FR-0015 |
+| `Get-Process cognee-mcp` lists a process after VS Code is closed | `cognee-mcp` did not exit when its parent stopped | Stop it with `Get-Process cognee-mcp \| Stop-Process` and report it against FR-0015 |
 | "isn't available" in Ask mode | Ask mode does not call MCP tools | Switch to **Agent** mode |
-| `cognee-mcp is not installed or not on PATH` | `%USERPROFILE%\.local\bin` is not on `PATH` | Run `uv tool update-shell`, then restart VS Code |
+| `cognee-mcp is not installed or not on PATH` | `$env:USERPROFILE\.local\bin` is not on `PATH` | Run `uv tool update-shell`, then restart VS Code |
 | `Missing COGNEE_API_KEY in keyring` | Step 2 not done | Repeat Step 2. Check Credential Manager for `cognee-team` |
 
 ---
@@ -237,7 +264,7 @@ and results, or the "Memory is still warming up" message on an empty graph.
   **MCP: List Servers** → `cognee` → **Restart Server**:
 
   ```bash
-  uv tool install --reinstall ./cognee-mcp
+  uv tool install --reinstall --python 3.13 ./cognee-mcp
   ```
 
 ## Remove the integration

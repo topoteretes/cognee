@@ -215,6 +215,26 @@ the image is not present locally.
 
 ---
 
+## Implementation evidence (FR-0022, 2026-11-13)
+
+Status stays `draft`: the first acceptance criterion needs Docker, which is unavailable.
+
+Criteria met (evidence: `uv run pytest cognee/tests/unit/deploy -q` -> 96 passed; `ruff check` and
+`ruff format --check` clean):
+
+- Compose uses `${COGNEE_IMAGE:?...}` and the fake `sha256:1111...` digest is gone (static test).
+- `up --image` persists `COGNEE_IMAGE` to `.env`; precedence is `--image` > environment > saved
+  `.env`; `up` raises `TeamDeployError` before any state or Compose call when no image resolves.
+- `down` and `check` (which uses `compose exec`) use `COGNEE_IMAGE=cognee-team:teardown-placeholder`
+  only when no real image resolves, because Compose interpolates the required variable for every
+  subcommand. `up` never uses the placeholder.
+- `write_env_file` writes `COGNEE_IMAGE` second, in stable order; no secret is written to `.env`.
+- Image values containing whitespace or control characters are rejected so they cannot add lines
+  to `.env`.
+
+Blocked: `docker compose -f distributed/deploy/team/docker-compose.yml config` without and with
+`COGNEE_IMAGE` (no Docker here). Run it, record the result, then mark this FR implemented.
+
 ## References
 
 - `work-orders/feature-request/archive/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md`

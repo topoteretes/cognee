@@ -2,13 +2,13 @@
 
 This guide connects Claude Code to the local team Cognee service run from this fork. One setup
 covers both ways of running Claude Code: the **VS Code extension** and the **`claude` command in
-a terminal**. When you finish, Claude Code can call four Cognee tools: `recall`, `remember`,
-`forget` and `cognify_status`.
+a terminal**. When you finish, Claude Code can call the four standard Cognee MCP tools: `recall`,
+`remember`, `forget` and `cognify_status`.
 
 | | macOS | Windows |
 | --- | --- | --- |
-| VS Code extension | Verified 2026-10-08 (extension 2.1.292) | **Not verified.** See the warning in the Windows section |
-| Terminal (`claude`) | Verified 2026-10-08 (Claude Code 2.1.285, in ProjectMeta with option A) | **Not verified** |
+| VS Code extension | Verified 2026-10-08 (extension 2.1.292) | **Implemented, not verified.** See the note in the Windows section |
+| Terminal (`claude`) | Verified 2026-10-08 (Claude Code 2.1.285, in ProjectMeta with option A) | **Implemented, not verified** |
 
 Not covered: the Code tab inside the Claude Desktop app. Which configuration it reads has not been
 checked. For the Claude Desktop chat, see the
@@ -53,6 +53,10 @@ You need these, on either operating system:
 4. **`uv`** installed.
 5. **This fork checked out locally.**
 
+The service, key, Python-version and tool prerequisites are shared by every client. They are
+listed in [Shared prerequisites](../README.md#shared-prerequisites) and are not repeated
+here.
+
 Do not register `cognee` with HTTP transport or with `uv run ... cognee-mcp`. Both run a
 separate local database and bypass the service and the API key.
 
@@ -65,9 +69,12 @@ separate local database and bypass the service and the API key.
 From the fork's root folder:
 
 ```bash
-uv tool install ./cognee-mcp
+uv tool install --python 3.13 ./cognee-mcp
 uv tool install ./scripts/cognee-mcp-launch
 ```
+
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
 
 Both land in `~/.local/bin`. Check:
 
@@ -149,7 +156,7 @@ Expected: `Status: ✔ Connected` and `Command: cognee-mcp-launch`.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `claude mcp get cognee` shows `Failed to connect` / `Request timed out` | Start-up exceeded the check's time limit. Installs older than FR-0016 took 5 to 34 seconds; the first start after a reinstall can take about 11 | Reinstall `cognee-mcp` as in "After you change the fork" if it predates FR-0016. Otherwise run `MCP_TIMEOUT=60000 claude mcp get cognee`. If the panel also fails, add `export MCP_TIMEOUT=60000` to `~/.zshrc` and restart VS Code |
+| `claude mcp get cognee` shows `Failed to connect` / `Request timed out` | Start-up exceeded the check's time limit. Installs that predate the FR-0016 change took 5 to 34 seconds; the first start after a reinstall can take about 11 | Reinstall `cognee-mcp` as in "After you change the fork" if it predates FR-0016. Otherwise run `MCP_TIMEOUT=60000 claude mcp get cognee`. If the panel also fails, add `export MCP_TIMEOUT=60000` to `~/.zshrc` and restart VS Code |
 | `cognee-mcp is not installed or not on PATH` | VS Code or the terminal started before Step 1, or `~/.local/bin` is not on `PATH` | Run `uv tool update-shell`, then quit and reopen VS Code, or open a new terminal |
 | `Missing COGNEE_API_KEY in keyring` | Step 2 not done, or stored under another name | Repeat Step 2 exactly. The service name is `cognee-team` |
 | `recall` fails with `LLMAPIKeyNotSetError` | The team stack has no LLM key, so search types that write an answer fail | Ask for `search_type` `CHUNKS`, `CHUNKS_LEXICAL` or `SUMMARIES` |
@@ -160,22 +167,30 @@ Expected: `Status: ✔ Connected` and `Command: cognee-mcp-launch`.
 
 ## Windows
 
-> **Not verified.** Nobody has run this setup on Windows yet. Team rollout step 12 (Windows
-> QA) has not started. The launcher uses `os.execvpe`, which behaves differently on Windows: the
-> launcher may exit as soon as `cognee-mcp` starts, and Claude Code may then report the server as
-> disconnected (FR-0015). This applies to the extension and the terminal alike. Record the
-> result when you try it.
+> **Implemented, not verified.** Nobody has run this setup on Windows yet. On Windows
+> the launcher runs `cognee-mcp` as a child process with inherited stdio, waits for it,
+> and returns its exit code, because `os.execvpe` cannot keep a stdio session alive there
+> (FR-0015, still draft). Two things are unverified: whether Claude Code keeps the server
+> connected, and whether `cognee-mcp` exits when Claude Code closes stdin or is killed. A
+> leftover `cognee-mcp` process keeps the API key in its environment, so after you close
+> Claude Code run `Get-Process cognee-mcp`; stop leftovers with
+> `Get-Process cognee-mcp | Stop-Process`.
+> This applies to the extension and the terminal alike.
+> Record the result when you try it.
 
 ### Step 1. Install the two command-line tools (Windows)
 
 In PowerShell, from the fork's root folder:
 
 ```powershell
-uv tool install .\cognee-mcp
+uv tool install --python 3.13 .\cognee-mcp
 uv tool install .\scripts\cognee-mcp-launch
 ```
 
-Both land in `%USERPROFILE%\.local\bin`. Check:
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
+
+Both land in `$env:USERPROFILE\.local\bin`. Check:
 
 ```powershell
 Get-Command cognee-mcp, cognee-mcp-launch
@@ -240,13 +255,23 @@ Optional check in PowerShell:
 claude mcp get cognee
 ```
 
+After you close Claude Code (close the VS Code window, or exit `claude`), check that no `cognee-mcp` process is left running:
+
+```powershell
+Get-Process cognee-mcp
+```
+
+Expected: no output. If a process remains, report it against FR-0015 and stop it with
+`Get-Process cognee-mcp | Stop-Process`.
+
 ### Troubleshooting (Windows)
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| The server connects, then drops at once | Possibly the `os.execvpe` behaviour in the warning above | Record the Claude Code log and report it. No workaround is documented yet |
+| The server connects, then drops at once | Unknown. The launcher now keeps a child process alive on Windows (FR-0015), so check whether `cognee-mcp` exited | Run `Get-Process cognee-mcp`, record the Claude Code log and report it against FR-0015. No workaround is documented yet |
+| `Get-Process cognee-mcp` lists a process after Claude Code is closed | `cognee-mcp` did not exit when its parent stopped | Stop it with `Get-Process cognee-mcp \| Stop-Process` and report it against FR-0015 |
 | `Request timed out` | Slow start-up | In PowerShell: `$env:MCP_TIMEOUT = "60000"; claude mcp get cognee`. For VS Code, set `MCP_TIMEOUT` = `60000` as a user environment variable and restart VS Code |
-| `cognee-mcp is not installed or not on PATH` | `%USERPROFILE%\.local\bin` is not on `PATH` | Run `uv tool update-shell`, then restart VS Code or open a new PowerShell window |
+| `cognee-mcp is not installed or not on PATH` | `$env:USERPROFILE\.local\bin` is not on `PATH` | Run `uv tool update-shell`, then restart VS Code or open a new PowerShell window |
 | `Missing COGNEE_API_KEY in keyring` | Step 2 not done | Repeat Step 2. Check Credential Manager for `cognee-team` |
 | `recall` fails with `LLMAPIKeyNotSetError` | No LLM key on the team stack | Use `search_type` `CHUNKS`, `CHUNKS_LEXICAL` or `SUMMARIES` |
 
@@ -268,7 +293,7 @@ claude mcp get cognee
   `claude` session:
 
   ```bash
-  uv tool install --reinstall ./cognee-mcp
+  uv tool install --reinstall --python 3.13 ./cognee-mcp
   ```
 
 - The launcher runs the first `cognee-mcp` on `PATH`. An activated fork `.venv` puts the fork's

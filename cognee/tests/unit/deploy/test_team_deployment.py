@@ -119,3 +119,14 @@ def test_compose_persists_model_caches_outside_the_container() -> None:
     assert "${COGNEE_CACHE_DIR:-cognee_cache}:/app/.cache" in cognee["volumes"]
     assert cognee_env["FASTEMBED_CACHE_PATH"] == "/app/.cache/fastembed"
     assert "cognee_cache" in compose["volumes"]
+
+
+def test_compose_requires_an_explicit_image_and_has_no_fallback_digest() -> None:
+    compose = load_compose()
+    image = compose["services"]["cognee"]["image"]
+
+    # `${VAR:?message}` makes Compose fail before any registry contact when the variable is unset.
+    assert image.startswith("${COGNEE_IMAGE:?")
+    assert "docs/guides/cognee-team-local-deployment.md" in image
+    assert "sha256:" not in COMPOSE_PATH.read_text(encoding="utf-8")
+    assert ":-" not in image

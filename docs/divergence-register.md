@@ -11,7 +11,8 @@ Those edited files are where conflicts appear when merging upstream; the merge w
 | ---- | ----- |
 | Upstream base | `b32d8afc5` (2026-10-01, "fix(ci): Publish cognee-mcp with a token (SDK-898) (#5310)") |
 | Fork import commit | `12a91fb3c` "Import cognee (single linear commit)", 2026-10-08 |
-| Shared history with upstream | None until the one-time link in the sync guide is merged |
+| Shared history with upstream | None until the one-time link in the sync guide is merged (FR-0018, still draft) |
+| Remotes | `origin` = `git@github-work:US-CHI-EVDN-MSP/sandbox-cognee.git`; `origin-fork` = `git@github-personal:gh-jcastano/cognee.git`; `upstream` = `https://github.com/topoteretes/cognee.git` (push disabled) |
 
 Regenerate the file lists below with:
 
@@ -31,15 +32,22 @@ git diff --name-status upstream/main...main   # after it
 | FR-0005 | cognee-mcp dataset IDs for read-only keys | implemented | upstream-candidate |
 | FR-0006 | Host allow-list and UI default-login removal | implemented | upstream-candidate |
 | FR-0007 | Server-side ingest path and ignore enforcement | implemented | gaps 1,3 upstream-candidate; gap 2 proprietary |
-| FR-0008 | UI session address and logout handling | implemented (part 1; Docker validation pending in part 2) | upstream-candidate (route fix), proprietary (compose pins and keyring) |
+| FR-0008 | UI session address and logout handling | implemented (part 1 merged in #8: session and logout fixes; three live-stack criteria blocked, no Docker or WSL) | upstream-candidate (route fix), proprietary (compose pins and keyring) |
 | FR-0009 | Restrict dataset creation for read-only users | draft | upstream-candidate |
 | FR-0010 | Local extraction Apple GPU (MPS) option | draft | unresolved |
 | FR-0011 | Git repository markdown ingestion and ignore rules | draft | unresolved |
 | FR-0012 | Startup recovery must not mask a newer completed run | implemented | upstream-candidate |
 | FR-0013 | Duplicate PDF and markdown copies investigation | draft | unresolved |
 | FR-0014 | Uncategorized source bucket in UI mind map | draft | unresolved |
-| FR-0015 | MCP launcher Windows process handling | draft | unresolved |
-| FR-0016 | cognee-mcp API mode without importing the SDK | draft (code already in `main`) | unresolved |
+| FR-0015 | MCP launcher Windows process handling | draft (Windows child-process code and unit tests landed; Windows QA and no-orphan check pending) | proprietary |
+| FR-0016 | cognee-mcp API mode without importing the SDK | implemented (`test_api_mode_import_light.py` passes) | unresolved |
+| FR-0017 | Fork-specific agent guidance | draft (partial: `.github/copilot-instructions.md` exists; `docs/fork-agent-guide.md` and its test are missing) | proprietary |
+| FR-0018 | Unify fork git history and two-remote sync workflow | draft (history link not done; sync guide describes the planned workflow) | proprietary |
+| FR-0019 | Strict-ingest upload and orphan-dataset completeness | draft (not implemented) | unresolved |
+| FR-0020 | Team deployment image fail-fast and persistence | draft (code and unit tests landed; Docker `compose config` check pending) | proprietary |
+| FR-0021 | Cognee fork status-masking fix | superseded by FR-0012 | n/a |
+| FR-0022 | Reconcile fork installation docs and deployment contracts | draft (in progress) | proprietary |
+| FR-0023 | Team helper `mint-key` subcommand | draft (follow-up from FR-0022; not started) | proprietary |
 
 Work orders live in `work-orders/feature-request/`.
 
@@ -50,6 +58,7 @@ Resolve by taking upstream's version and reapplying the change described in the 
 
 | File | FR | Fork change |
 | ---- | -- | ----------- |
+| `CLAUDE.md` | FR-0022 | One-line fork pointer to `FORK-SETUP.md` under the standard header (upstream edits this file often; FR-0017 plans one more line directly after it) |
 | `.env.template` | FR-0001, FR-0006 | `TELEMETRY_PSEUDONYM_KEY`, deprecated salt note, `ALLOWED_HOSTS` |
 | `.gitignore` | chore | OS metadata files, local scratch dirs (`.tmp/`, `.local-cache/`, `.venv-runtime`) |
 | `pyproject.toml` | chore | sdist excludes for local scratch dirs |
@@ -77,8 +86,8 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/tasks/ingestion/save_data_item_to_storage.py` | FR-0007 | Refuse disallowed/path-shaped caller ingest in strict mode (no text fallback), 400 |
 | `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0007 | Strict named-file built-in+global deny and refuse path-shaped unresolved/outside entries |
 | `cognee/tasks/ingestion/ignore.py` | FR-0007 | Single-path deny helper for direct named files |
-| `distributed/deploy/team/docker-compose.yml` | FR-0007 | Pin `COGNEE_STRICT_INGEST_PATHS=true` |
-| `distributed/deploy/team/cognee_team.py` | FR-0007 | Check pin for strict ingest |
+| `distributed/deploy/team/docker-compose.yml` | FR-0007, FR-0020 | Pin `COGNEE_STRICT_INGEST_PATHS=true`; required `COGNEE_IMAGE` (no fallback digest) |
+| `distributed/deploy/team/cognee_team.py` | FR-0007, FR-0020 | Check pin for strict ingest; `up --image`, image precedence, `.env` persistence, teardown placeholder |
 | `docs/guides/cognee-team-local-deployment.md` | FR-0007 | Document server-enforced strict boundary |
 | `cognee-mcp/src/cognee_client.py` | FR-0005, FR-0016 | Sends `dataset_ids`; light imports |
 | `cognee-mcp/src/server.py` | FR-0016 | Imports through `_deps` in API mode |
@@ -105,7 +114,9 @@ These paths do not exist upstream.
 | ---- | -- | ------- |
 | `distributed/deploy/team/` (`docker-compose.yml`, `cognee_team.py`, `global.cogneeignore`, `.gitignore`) | FR-0004, FR-0008 | Team-local stack and lifecycle wrapper; session lifetime pin and stable auth secrets |
 | `scripts/cognee_ingest.py` | FR-0004 | Guarded ingestion with gitleaks preflight |
-| `scripts/cognee-mcp-launch/` | FR-0004 | Keyring-backed stdio MCP launcher |
+| `scripts/cognee-mcp-launch/` | FR-0004, FR-0015 | Keyring-backed stdio MCP launcher; Windows child-process hand-over (unverified on Windows) |
+| `FORK-SETUP.md` | FR-0022 | Fork-only setup entry point and status matrix |
+| `docs/guides/README.md` | FR-0022 | Fork docs index; labels upstream install docs as upstream-only |
 | `scripts/macos_psycopg2_env.sh`, `scripts/pypdf-search.py` | none | Local helper scripts |
 | `cognee/api/trusted_hosts.py` | FR-0006 | Host-header allow-list |
 | `cognee-frontend/src/modules/config/hostAllowlist.ts`, `defaultUserPassword.ts` and tests | FR-0006 | UI host allow-list and password handling |
@@ -116,7 +127,7 @@ These paths do not exist upstream.
 | `cognee-mcp/src/_deps.py`, `cognee-mcp/src/_mode.py` | FR-0016 | Light imports in API mode |
 | `cognee-mcp/tests/test_cognee_client_dataset_ids.py` | FR-0005 | Tests |
 | `cognee-mcp/tests/test_api_mode_import_light.py` | FR-0016 | Tests |
-| `cognee/tests/unit/deploy/` | FR-0004, FR-0008 | Team stack, check and ingest tests |
+| `cognee/tests/unit/deploy/` | FR-0004, FR-0008, FR-0015, FR-0020 | Team stack, check, ingest and launcher tests |
 | `cognee/tests/unit/api/test_trusted_hosts.py` | FR-0006 | Tests |
 | `cognee/tests/unit/tasks/ingestion/test_cogneeignore.py`, `test_resolve_data_directories_os_metadata.py` | FR-0003, chore | Tests |
 | `cognee/tests/cli_tests/cli_unit_tests/test_cli_ignore_flags.py` | FR-0003 | Tests |
@@ -127,7 +138,7 @@ These paths do not exist upstream.
 | `docs/guides/cognee-team-local-deployment.md` | FR-0004, FR-0008 | Team runbook |
 | `docs/guides/cognee-fork-upstream-sync.md` | none | Upstream merge workflow |
 | `docs/guides/cognee-anthropic-enterprise-api-setup.md` | none | Anthropic key setup |
-| `docs/guides/local-macos-securityreview-setup.md` | none | macOS developer setup |
+| `docs/guides/local-macos-securityreview-setup.md` | none | Optional macOS developer setup (not the team setup) |
 | `docs/guides/integrations/` | FR-0004 | MCP client setup guides |
 | `docs/adr/` | none | Fork ADRs |
 | `docs/code-review/cognee-fork-security-review.md` | none | Security review of the import |

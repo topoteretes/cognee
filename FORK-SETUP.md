@@ -1,0 +1,37 @@
+# Fork Setup
+
+This repository is a team fork of [topoteretes/cognee](https://github.com/topoteretes/cognee).
+The upstream `README.md` and its installation guides describe upstream's setup, not this fork's
+secure local deployment.
+
+**Start here:** [docs/guides/cognee-team-local-deployment.md](docs/guides/cognee-team-local-deployment.md)
+is the canonical guide. It runs the API headless in Docker and connects MCP clients to it. The Web
+UI is optional and is not needed to set up or verify the service.
+
+Other fork guides are indexed in [docs/guides/README.md](docs/guides/README.md). Fork changes and
+upstream conflict hotspots are listed in [docs/divergence-register.md](docs/divergence-register.md).
+
+## Status
+
+Status words are used strictly: "documented, unverified" means the steps are written but nobody has
+run them on that platform, and "code landed" means the change is in the tree but a check is still
+open.
+
+| Area | Status | Notes |
+| ---- | ------ | ----- |
+| macOS team service (Docker, headless API + MCP) | Documented | Docker was not available when this documentation was reconciled, so Compose rendering and the live stack were not re-run. |
+| Windows team service | Documented, unverified | PowerShell steps only. No Windows host has run them. |
+| Windows MCP launcher | Documented, unverified | Implemented as a child process with inherited stdio. FR-0015 stays draft until a Windows run confirms the client session and that no `cognee-mcp` process is left behind. |
+| Web UI (`--with-ui`, `http://127.0.0.1:3000/local-login`) | Optional, unverified | Not part of the primary flow. Not exercised when this documentation was reconciled. |
+| FR-0015 Windows launcher process handling | Draft | Windows manual criteria are open. |
+| FR-0016 `cognee-mcp` API mode import cost | Code landed | The targeted MCP test (`cognee-mcp/tests/test_api_mode_import_light.py`) passed. |
+| FR-0017 Fork-specific Claude Code guidance | Partial | `.github/copilot-instructions.md` exists. `docs/fork-agent-guide.md` and its test do not exist yet. |
+| FR-0018 Unified fork history and two-remote sync | Draft | The one-time upstream history link has not been made. See the [sync guide](docs/guides/cognee-fork-upstream-sync.md). |
+| FR-0019 Strict upload and orphan-dataset completeness | Draft, not implemented | Upload filename denial and orphan-dataset cleanup are not in the tree. |
+| FR-0020 Team image fail-fast and persistence | Draft | Code landed. The `docker compose config` check is pending because Docker was unavailable. |
+
+## For agents
+
+Agent-instruction files in this repository (for example `CLAUDE.md`) point to this file. Treat the
+canonical guide and the divergence register as the fork's source of truth over upstream
+installation docs.

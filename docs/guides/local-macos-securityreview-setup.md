@@ -1,11 +1,17 @@
-# Local Setup Runbook: securityReview on macOS (Apple Silicon)
+# Optional Developer Setup: Build and Test the Fork on macOS (Apple Silicon)
 
 Date: 2026-10-02
-Updated: 2026-10-02
+Updated: 2026-11-13
 
-This runbook compiles, installs, and tests the customized cognee branch with
-telemetry pseudonymization (FR-0001) and test-collection fixes (FR-0002) on a
-local Mac laptop.
+> **This is an optional developer runbook, not the team setup.** To run the team service
+> (headless API in Docker plus MCP clients), follow
+> [cognee-team-local-deployment.md](cognee-team-local-deployment.md). Use this runbook only to
+> build the fork from source, run its test suites, or work on the code. The file name is kept so
+> existing links still work.
+
+This runbook compiles, installs, and tests this fork's checkout, including telemetry
+pseudonymization (FR-0001) and test-collection fixes (FR-0002), on a local Mac laptop. Run every
+command from the root of your own clone, on the branch you are working on.
 
 ## 1) Capacity check (your machine)
 
@@ -37,7 +43,7 @@ Install system tools:
 - Xcode Command Line Tools
 - Homebrew
 - uv
-- Python 3.14 (this repo supports 3.10 to 3.14)
+- Python 3.14 (the root project supports 3.10 to 3.14)
 
 ```bash
 xcode-select --install
@@ -47,13 +53,23 @@ uv --version
 python3 --version
 ```
 
-## 4) Checkout the customized branch
+Python versions differ by component. The root project (`requires-python = ">=3.10,<3.15"`) works
+on 3.10 to 3.14, so this runbook uses 3.14 for core development. `cognee-mcp`
+(`requires-python = ">=3.10,<3.14"`) supports 3.13 at most. If you install or run `cognee-mcp`, use
+Python 3.13 or lower, for example `uv tool install --python 3.13 ./cognee-mcp`. Operators who only
+run the team service should follow the canonical guide's Python range instead.
+
+## 4) Check out your working branch
 
 ```bash
-cd /Users/johncastano/Documents/GIT-HOME/OPENSRC/cognee
+cd <path-to-your-cognee-clone>   # the directory that contains pyproject.toml
 git fetch --all --prune
-git checkout securityReview
+git branch --show-current        # confirm which branch you are on
+git switch <your-branch>         # or stay on the current one
 ```
+
+Use `origin` (the team fork) for fetch and push; `upstream` is fetch-only. See
+[cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md) for the remotes.
 
 If your branch already contains staged work, do not reset it.
 
@@ -95,7 +111,7 @@ start.
 3. Delete the environment from the repo root:
 
    ```bash
-   cd /Users/johncastano/Documents/GIT-HOME/OPENSRC/cognee
+   cd "$(git rev-parse --show-toplevel)"
    rm -rf .venv
    ```
 
@@ -169,14 +185,15 @@ environment before continuing:
 source .venv/bin/activate
 ```
 
-## 8b) Install cognee-cli globally (recommended)
+## 8b) Install cognee-cli globally from your build (optional)
 
 By default `cognee-cli` is only available inside the project `.venv`. To make
 it available system-wide — across all workspaces, IDEs, and terminals
-regardless of which virtual environment is active:
+regardless of which virtual environment is active — install it from the wheel
+you built in step 7:
 
 ```bash
-uv tool install cognee
+uv tool install dist/cognee-*.whl --force-reinstall
 ```
 
 This installs `cognee-cli` into `~/.local/bin/` (uv adds this to `PATH`
@@ -187,8 +204,9 @@ which cognee-cli
 cognee-cli --version
 ```
 
-To upgrade later: `uv tool upgrade cognee`. To install from the local build
-instead of PyPI: `uv tool install dist/cognee-*.whl --force-reinstall`.
+Do not run `uv tool install cognee` here: that installs the upstream package
+from PyPI, which does not contain this fork's changes. To pick up later
+changes, rebuild with `uv build` and rerun the install command above.
 
 ## 8c) Install document ingestion support (`docs` extra)
 
@@ -446,8 +464,8 @@ Cause:
 
 Actions:
 
-1. Pull the branch changes that exclude `.local-cache`, `.tmp` and `.venv*` in
-   `pyproject.toml`.
+1. Update your branch so it includes the `pyproject.toml` entries that exclude `.local-cache`,
+   `.tmp` and `.venv*` from the sdist.
 2. Prefer a cache outside the repo:
 
    ```bash
@@ -464,7 +482,7 @@ Actions:
    uv build
    ```
 
-## 15) SecurityReview branch validation checklist
+## 15) Validation checklist (FR-0001, FR-0002)
 
 - [ ] Build artifacts present in `dist/`
 - [ ] `cognee-cli telemetry pseudonym <value>` prints `hmac:<32 hex>`

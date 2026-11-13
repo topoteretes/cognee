@@ -1,12 +1,12 @@
 # Connect Claude Desktop to the team Cognee service
 
 This guide connects the Claude Desktop app to the local team Cognee service run from this fork.
-When you finish, Claude Desktop can call four Cognee tools: `recall`, `remember`, `forget` and
-`cognify_status`.
+When you finish, Claude Desktop can call the four standard Cognee MCP tools: `recall`, `remember`, `forget`
+and `cognify_status`.
 
 | | macOS | Windows |
 | --- | --- | --- |
-| Status | Verified 2026-10-08 (Claude Desktop 2.26454.0) | **Not verified.** See the warning in the Windows section |
+| Status | Verified 2026-10-08 (Claude Desktop 2.26454.0) | **Implemented, not verified.** See the note in the Windows section |
 
 ## How it connects
 
@@ -37,6 +37,10 @@ You need these, on either operating system:
 4. **`uv`** installed.
 5. **This fork checked out locally.**
 
+The service, key, Python-version and tool prerequisites are shared by every client. They are
+listed in [Shared prerequisites](../README.md#shared-prerequisites) and are not repeated
+here.
+
 If you already set up [Claude Code](../claudeCode/cognee-integration-claudeCode.md), Steps 1 and 2
 are done. Both clients use the same tools and the same keyring entry.
 
@@ -53,9 +57,12 @@ bypasses the service and the API key.
 From the fork's root folder:
 
 ```bash
-uv tool install ./cognee-mcp
+uv tool install --python 3.13 ./cognee-mcp
 uv tool install ./scripts/cognee-mcp-launch
 ```
+
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
 
 Both land in `~/.local/bin`. Check:
 
@@ -118,9 +125,9 @@ enough, because the app keeps running and does not reread the config.
 ### Step 5. Wait for start-up and approve the Keychain prompt (macOS)
 
 1. Claude Desktop gives up on a server that has not started within 60 seconds. With
-   `cognee-mcp` installed from this fork (FR-0016 or later), start-up measured 1 second on
-   2026-10-08 when the files were cached. The first start after a reinstall took 11 seconds.
-   Older installs took 34 to more than 60 seconds. If you set up before FR-0016, reinstall as in
+   `cognee-mcp` installed from this fork (it has the FR-0016 light-import change), start-up
+   measured 1 second on 2026-10-08 when the files were cached. The first start after a reinstall took 11 seconds.
+   Installs that predate the FR-0016 change took 34 to more than 60 seconds. If you set up before FR-0016, reinstall as in
    [After you change the fork](#after-you-change-the-fork).
 2. If macOS asks for Keychain access, choose **Always Allow**. You will not see the prompt if you
    already allowed it for Claude Code.
@@ -159,7 +166,7 @@ Logs: `~/Library/Logs/Claude/mcp-server-cognee.log` (this server) and
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `cognee` fails to start; `mcp.log` shows `Request timed out`, or the server log shows `notifications/cancelled` 60 seconds after `initialize` | Start-up took longer than Claude Desktop's 60-second limit. Installs older than FR-0016 took 34 to more than 60 seconds | Reinstall: `uv tool install --reinstall ./cognee-mcp` from the fork, then Cmd+Q and reopen. If it still fails, keep the log and report it. I know of no setting that raises the limit |
+| `cognee` fails to start; `mcp.log` shows `Request timed out`, or the server log shows `notifications/cancelled` 60 seconds after `initialize` | Start-up took longer than Claude Desktop's 60-second limit. Installs that predate the FR-0016 change took 34 to more than 60 seconds | Reinstall: `uv tool install --reinstall --python 3.13 ./cognee-mcp` from the fork, then Cmd+Q and reopen. If it still fails, keep the log and report it. I know of no setting that raises the limit |
 | `cognee-mcp is not installed or not on PATH` | `env.PATH` is missing, or lacks `~/.local/bin` | Fix `env.PATH` as in Step 3, then Cmd+Q and reopen |
 | The log says the command could not be started (for example `ENOENT`) | The `command` path is wrong, or `<you>` was not replaced | Run `which cognee-mcp-launch` and paste that exact path |
 | `cognee` is missing from Settings > Developer | The file is invalid JSON, or the app was not fully restarted | Run the JSON check in Step 3, then Cmd+Q and reopen |
@@ -172,26 +179,32 @@ Logs: `~/Library/Logs/Claude/mcp-server-cognee.log` (this server) and
 
 ## Windows
 
-> **Not verified.** Nobody has run this setup on Windows yet. Two known risks:
->
-> - The launcher uses `os.execvpe`, which behaves differently on Windows. The launcher may exit
->   as soon as `cognee-mcp` starts, and Claude Desktop may then report the server as
->   disconnected (FR-0015).
-> - Claude Desktop gives up on a server after 60 seconds. Start-up took about 1 second on a Mac
->   after FR-0016. It is unknown on Windows.
->
+> **Implemented, not verified.** Nobody has run this setup on Windows yet. On Windows
+> the launcher runs `cognee-mcp` as a child process with inherited stdio, waits for it,
+> and returns its exit code, because `os.execvpe` cannot keep a stdio session alive there
+> (FR-0015, still draft). Two things are unverified: whether Claude Desktop keeps the server
+> connected, and whether `cognee-mcp` exits when Claude Desktop closes stdin or is killed. A
+> leftover `cognee-mcp` process keeps the API key in its environment, so after you close
+> Claude Desktop run `Get-Process cognee-mcp`; stop leftovers with
+> `Get-Process cognee-mcp | Stop-Process`.
 > Record the result when you try it.
+>
+> Also unknown on Windows: Claude Desktop gives up on a server after 60 seconds. Start-up took
+> about 1 second on a Mac with the FR-0016 change.
 
 ### Step 1. Install the two command-line tools (Windows)
 
 In PowerShell, from the fork's root folder:
 
 ```powershell
-uv tool install .\cognee-mcp
+uv tool install --python 3.13 .\cognee-mcp
 uv tool install .\scripts\cognee-mcp-launch
 ```
 
-Both land in `%USERPROFILE%\.local\bin`. Check:
+`--python 3.13` is needed because `cognee-mcp` supports Python 3.10 to 3.13 only. It
+installs `cognee` core from PyPI, not from this checkout.
+
+Both land in `$env:USERPROFILE\.local\bin`. Check:
 
 ```powershell
 Get-Command cognee-mcp, cognee-mcp-launch | Select-Object Source
@@ -213,7 +226,7 @@ Credential Manager under `cognee-team`. Never put it in `claude_desktop_config.j
 
 1. Open Claude Desktop. Go to **Settings > Developer > Edit Config**. This opens the folder
    that holds `claude_desktop_config.json`, normally
-   `%APPDATA%\Claude\claude_desktop_config.json`.
+   `$env:APPDATA\Claude\claude_desktop_config.json`.
 2. Open the file in a text editor. Add a `cognee` entry inside `mcpServers`. Keep any other
    servers already there. If the file is empty, use this whole block:
 
@@ -270,15 +283,25 @@ Optional log check in PowerShell:
 Select-String -Path "$env:APPDATA\Claude\logs\mcp-server-cognee.log" -Pattern "API mode|advertising all" | Select-Object -Last 2
 ```
 
+After you quit Claude Desktop from the system tray, check that no `cognee-mcp` process is left running:
+
+```powershell
+Get-Process cognee-mcp
+```
+
+Expected: no output. If a process remains, report it against FR-0015 and stop it with
+`Get-Process cognee-mcp | Stop-Process`.
+
 ### Troubleshooting (Windows)
 
-Logs: `%APPDATA%\Claude\logs\mcp-server-cognee.log` and `%APPDATA%\Claude\logs\mcp.log`.
+Logs: `$env:APPDATA\Claude\logs\mcp-server-cognee.log` and `$env:APPDATA\Claude\logs\mcp.log`.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| The server connects, then drops at once | Possibly the `os.execvpe` behaviour in the warning above | Keep the log and report it against FR-0015. No workaround is documented yet |
+| The server connects, then drops at once | Unknown. The launcher now keeps a child process alive on Windows (FR-0015), so check whether `cognee-mcp` exited | Run `Get-Process cognee-mcp`, keep the log and report it against FR-0015. No workaround is documented yet |
+| `Get-Process cognee-mcp` lists a process after Claude Desktop is closed | `cognee-mcp` did not exit when its parent stopped | Stop it with `Get-Process cognee-mcp \| Stop-Process` and report it against FR-0015 |
 | `Request timed out`, or `notifications/cancelled` 60 seconds after `initialize` | Start-up took longer than 60 seconds | Quit and reopen Claude Desktop. If it keeps failing, keep the log and report it |
-| `cognee-mcp is not installed or not on PATH` | Claude Desktop started without `%USERPROFILE%\.local\bin` on `PATH` | Sign out of Windows and back in, then reopen Claude Desktop |
+| `cognee-mcp is not installed or not on PATH` | Claude Desktop started without `$env:USERPROFILE\.local\bin` on `PATH` | Sign out of Windows and back in, then reopen Claude Desktop |
 | The log says the command could not be started (for example `ENOENT`) | The `command` path is wrong, or a backslash is not doubled | Paste the path from Step 1 with every `\` written as `\\` |
 | `Missing COGNEE_API_KEY in keyring` | Step 2 not done | Repeat Step 2. Check Credential Manager for `cognee-team` |
 | `recall` fails with `LLMAPIKeyNotSetError` | No LLM key on the team stack | Use `search_type` `CHUNKS`, `CHUNKS_LEXICAL` or `SUMMARIES` |
@@ -300,7 +323,7 @@ Logs: `%APPDATA%\Claude\logs\mcp-server-cognee.log` and `%APPDATA%\Claude\logs\m
 - **`cognee-mcp/` code** runs on your machine. Reinstall it, then quit and reopen Claude Desktop:
 
   ```bash
-  uv tool install --reinstall ./cognee-mcp
+  uv tool install --reinstall --python 3.13 ./cognee-mcp
   ```
 
 - Claude Desktop runs the installed copy in `~/.local/bin`, never the fork's `.venv`, because

@@ -1,101 +1,91 @@
 # Team-Local Cognee Deployment Guide
 
-This guide is the team-safe deployment flow for a shared local cognee service on macOS and
-Windows clones of this fork.
+This is the canonical setup guide for the shared local cognee service on clones of this fork. It
+is headless first: you build one image, start the API in Docker, mint an API key, and connect MCP
+clients. The web UI is optional and is not needed for setup or verification (see
+[Optional: Web UI](#optional-web-ui)).
+
+Upstream installation material (the root `README.md`, `docs/minimal-docker-compose.md`,
+`docs/docker-colima-setup.md`, `cognee-mcp/README.md`) describes upstream cognee, not this
+deployment. Use this guide, and see [README.md](README.md) for the index of fork guides.
 
 ## Scope
 
-Use this guide when colleagues run one local cognee API and optional UI from this repository,
-with ingestion restricted to mounted source windows and keyring-backed credentials.
+Use this guide when colleagues run one local cognee API from this repository, with ingestion
+restricted to mounted source windows and keyring-backed credentials.
+
+## Status and Limitations
+
+| Area | State |
+| ---- | ----- |
+| macOS service, ingest and MCP flow | Documented below. Compose and live-stack checks were not run in the work order that rewrote this guide (no Docker available); the unit tests cover the helper. |
+| Windows service | Documented, unverified. No Windows host has run these steps. |
+| Windows MCP launcher | Implemented, unverified. The launcher runs `cognee-mcp` as a child process on Windows; whether the child exits with the client, or leaves an orphan, is not tested. |
+| First-run API key bootstrap | Verified against the router code only. It has not been executed against a running stack. |
+| Web UI | Optional. Not verified in the work order that rewrote this guide. |
+| Strict ingest of uploads and orphan datasets (FR-0019) | Not implemented. Upload filename denial, preflight validation and orphan-dataset cleanup are still open. |
+| Git history link between this fork and upstream (FR-0018) | Pending. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
 
 ## Prerequisites
 
 - Docker Desktop is installed and running.
-- Python 3.10+ and `uv` are installed.
-- `gitleaks` is installed and on `PATH`.
-- This fork is checked out locally.
-- The API image is built locally from this checkout (see below).
+- `uv` is installed, and Python 3.10 to 3.13 is available for everything you install on the host
+  (the helper script, `cognee-mcp`, the launcher). `cognee-mcp` does not support Python 3.14, so
+  pass `--python 3.13` when you install it. The API itself runs inside the Docker image, so its
+  Python version does not matter to you.
+- `gitleaks` is installed and on `PATH` (used by the ingest script).
+- This fork is checked out locally and you run commands from its repository root.
 
-## Build the Images
+## Concepts
 
-The team compose file defaults to a placeholder digest
-(`ghcr.io/topoteretes/cognee@sha256:1111…`) that no registry serves, so `up` fails with
-`error from registry: denied` unless `COGNEE_IMAGE` names a local build. Build from the repository
-root:
+### The team image
+
+The team Compose file requires `COGNEE_IMAGE`. It has no default and never pulls an image you did
+not name. Build one from this checkout (the same command on macOS and Windows):
 
 ```bash
 docker build -t cognee-team:dev .
 ```
 
-The UI image defaults to upstream `cognee/cognee-ui:latest`, which lacks this fork's UI changes
-(FR-0006, FR-0008). To run the fork's UI, build it and set `COGNEE_UI_TAG` on `up`:
-
-```bash
-docker build -t cognee/cognee-ui:fork cognee-frontend
-```
-
-Rebuild both after every upstream sync (see
+Rebuild after every upstream sync (see
 [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md)). Check what you have with
 `docker image ls cognee-team`.
 
-## Install Tooling
+`cognee_team.py up` resolves the image in this order and stops at the first value found:
 
-Install `cognee-mcp` and the local launcher from this checkout:
+1. `--image <tag-or-digest>`
+2. the `COGNEE_IMAGE` environment variable
+3. the `COGNEE_IMAGE` value saved in `distributed/deploy/team/.env` by an earlier `up`
+4. otherwise it stops with an error that explains how to build and pass an image
 
-```bash
-# install cognee-mcp from this branch
-cd cognee-mcp
-uv tool install .
+`up` resolves the image before it creates state folders, rewrites `.env`, or calls Docker, so a
+missing image never reaches a registry. The resolved value is written to `.env`
+(`COGNEE_IMAGE=...`, never a secret), so later `up` runs and raw `docker compose` commands run
+from the same directory reuse it. A value that contains whitespace is rejected.
 
-# install the launcher package from this branch
-cd ../
-uv tool install ./scripts/cognee-mcp-launch
-```
+`down` and `check` never start or pull the service. If no image resolves, they pass the stand-in
+`cognee-team:teardown-placeholder` to Compose so the required-image rule does not block teardown.
+`up` never uses the stand-in.
 
-## Seed Required Keyring Values
+A tag such as `cognee-team:dev` is fine for local development. For anything shared or long-lived,
+pin a digest (`--image <name>@sha256:<digest>`) so the image cannot change under you.
 
-Run these commands as a human operator. Do not commit outputs.
+### Keyring items
 
-If `python` is not available on your shell (common on macOS), use `python3`.
+All credentials live in the OS keyring (macOS Keychain, Windows Credential Manager) under the
+service name `cognee-team`. They are injected into Compose at runtime and are never written to
+`.env`.
 
-```bash
-python -m keyring set cognee-team COGNEE_DEFAULT_USER_PASSWORD
-python -m keyring set cognee-team COGNEE_API_KEY_HASH_SALT
-python -m keyring set cognee-team COGNEE_API_KEY
-python -m keyring set cognee-team COGNEE_WRITE_API_KEY
-```
+| Item | Purpose | Created by |
+| ---- | ------- | ---------- |
+| `COGNEE_DEFAULT_USER_PASSWORD` | Password of the default (owner) user | `up` generates it if absent, or you seed it |
+| `COGNEE_API_KEY_HASH_SALT` | Salt for hashed API keys | `up` generates it if absent, or you seed it |
+| `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET`, `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` | Stable session-signing secrets | `up` generates each if absent |
+| `COGNEE_WRITE_API_KEY` | Owner API key. `scripts/cognee_ingest.py` reads it. | First-run bootstrap |
+| `COGNEE_API_KEY` | API key for the MCP launcher, and the key `cognee_team.py check` sends. | First-run bootstrap (an owner key at first; replace it with a reader key, see below) |
 
-## Bring the Service Up
-
-Use `cognee_team.py` to generate the local `.env`, validate source windows, and start Compose.
-
-```bash
-COGNEE_IMAGE=cognee-team:dev COGNEE_UI_TAG=fork \
-uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --with-ui \
-  --source ~/Documents/team-docs \
-  --source ~/Documents/team-notes
-```
-
-What this does:
-
-- Creates state folders under `~/.cognee/team-local/`.
-- Writes `distributed/deploy/team/.env` with only non-secret runtime values.
-- Starts `distributed/deploy/team/docker-compose.yml`.
-- Waits for `/health` and runs `check`.
-
-### Shell-only settings
-
-`up` rewrites `.env` from a fixed key list every time, so these settings are never persisted and
-must be set in the shell for each `up`:
-
-| Variable | Purpose |
-| -------- | ------- |
-| `COGNEE_IMAGE` | Local API image tag, for example `cognee-team:dev`. Required. |
-| `COGNEE_UI_TAG` | UI image tag used with `--with-ui`. Defaults to upstream `latest`. |
-| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode. |
-
-Add `export COGNEE_IMAGE=cognee-team:dev` to your shell profile to avoid the registry error.
+You cannot seed the two API keys before the service exists: the service stores only hashed keys
+and mints them itself, so the first key has to come from the running API (the bootstrap below).
 
 ### Source windows
 
@@ -113,73 +103,379 @@ Each `--source` mounts one host directory read-only. The order of the flags sets
   `/sources/<n>`.
 - Mounting a parent directory exposes all of its children to the container (read-only). Mount the
   narrowest directory that covers what you plan to ingest.
-- Data already ingested is stored under `~/.cognee/team-local/`, not in the source window, so
-  remounting does not remove it.
+- Data already ingested is stored in the state folder (`~/.cognee/team-local/` on macOS,
+  `$HOME\.cognee\team-local\` on Windows), not in the source window, so remounting does not
+  remove it.
+
+### Settings that are not saved
+
+`up` rewrites `.env` from a fixed key list every time. The image is on that list. These settings
+are not, so set them in the shell for each `up`:
+
+| Variable | Purpose |
+| -------- | ------- |
+| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode. |
+| `COGNEE_UI_TAG` | UI image tag, only for the optional UI. |
 
 ### LLM credentials
 
 With no LLM credentials the stack runs keyless: `cognify` extracts the graph with the local
 GLiNER demo model and `recall` returns chunks. To use an LLM, pass the provider, model and key in
-the same `up` command:
-
-```bash
-COGNEE_IMAGE=cognee-team:dev \
-LLM_PROVIDER=anthropic LLM_MODEL=anthropic/claude-haiku-4-5-20251001 LLM_API_KEY=<key> \
-uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
-```
+the same `up` command (the per-OS sections show the shell form).
 
 Always set `LLM_PROVIDER` with the key. Without it the container holds the key under the default
 `openai` provider until `check` rejects it, and `check` runs only after the container starts.
 Approved providers come from `COGNEE_APPROVED_LLM_PROVIDERS` (default `anthropic`). Key setup is
 in [cognee-anthropic-enterprise-api-setup.md](cognee-anthropic-enterprise-api-setup.md).
 
-Stop the stack:
+### MCP and the local checkout
+
+`cognee-mcp` is an API-mode client of the service. Installing it from this checkout installs the
+MCP server code from this branch, but its `cognee` dependency comes from PyPI
+(`cognee[postgres-binary,docs,neo4j]>=1.5.0,<2.0.0`), not from this checkout's core. The service
+in Docker is what runs this checkout's core. `cognee-mcp` requires Python `>=3.10,<3.14`.
+
+## macOS
+
+Run every command from the repository root in a terminal (zsh or bash).
+
+### 1. Build the image
 
 ```bash
-uv run --with keyring distributed/deploy/team/cognee_team.py down
+docker build -t cognee-team:dev .
 ```
 
-Run policy checks only:
+### 2. Install tooling
+
+```bash
+# MCP server (Python 3.13 or older)
+uv tool install --python 3.13 ./cognee-mcp
+
+# keyring-backed launcher
+uv tool install ./scripts/cognee-mcp-launch
+```
+
+### 3. Optionally seed keyring values
+
+`up` generates the password and salt if they are absent, so this step is only for choosing your
+own values. Run it yourself and do not commit or paste the output.
+
+```bash
+uv run --with keyring python -m keyring set cognee-team COGNEE_DEFAULT_USER_PASSWORD
+uv run --with keyring python -m keyring set cognee-team COGNEE_API_KEY_HASH_SALT
+```
+
+The service sets the default user's password from this value once, at first start, and never
+changes a password the account already has. If you start over with an existing state folder and a
+different password, login in step 5 fails with `LOGIN_BAD_CREDENTIALS`.
+
+### 4. Start the service (first run)
+
+```bash
+uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --image cognee-team:dev \
+  --skip-check \
+  --source ~/Documents/team-docs \
+  --source ~/Documents/team-notes
+```
+
+`--skip-check` is needed on the first run only: `check` needs an API key, and you mint the first
+key in the next step. What `up` does:
+
+- Resolves the image (see "The team image") and saves it in `.env`.
+- Creates state folders under `~/.cognee/team-local/`.
+- Writes `distributed/deploy/team/.env` with only non-secret runtime values. Do not commit it.
+- Starts `distributed/deploy/team/docker-compose.yml`.
+- Waits for `/health` (and, without `--skip-check`, runs `check`).
+
+Other `up` options: `--http-port`, `--debug-port`, `--env-name` (state folder name under
+`~/.cognee/`), `--timeout-seconds`.
+
+To pass LLM credentials, set them in the same shell command:
+
+```bash
+LLM_PROVIDER=anthropic LLM_MODEL=anthropic/claude-haiku-4-5-20251001 LLM_API_KEY=<key> \
+uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+```
+
+### 5. Mint the first API key
+
+This logs in as the default user, mints one key, and stores it in the keyring. The password is
+read from the keyring inside the process, and the key is written to the keyring without being
+printed or passed on a command line.
+
+```bash
+uv run --with keyring python - <<'PY'
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+import keyring
+
+SERVICE = "cognee-team"
+BASE = f"http://127.0.0.1:{os.environ.get('COGNEE_HTTP_PORT', '8000')}"
+EMAIL = os.environ.get("DEFAULT_USER_EMAIL", "default_user@example.com")
+
+password = keyring.get_password(SERVICE, "COGNEE_DEFAULT_USER_PASSWORD")
+if not password:
+    sys.exit("COGNEE_DEFAULT_USER_PASSWORD is not in the keyring. Run 'up' first.")
+
+# Loopback only: ignore any proxy settings in the environment.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def post(path, body, headers):
+    request = urllib.request.Request(BASE + path, data=body, headers=headers, method="POST")
+    with opener.open(request, timeout=30) as response:
+        return json.load(response)
+
+
+login = post(
+    "/api/v1/auth/login",
+    urllib.parse.urlencode({"username": EMAIL, "password": password}).encode(),
+    {"Content-Type": "application/x-www-form-urlencoded"},
+)
+minted = post(
+    "/api/v1/auth/api-keys",
+    json.dumps({"name": "team-owner"}).encode(),
+    {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + login["access_token"],
+    },
+)
+for item in ("COGNEE_WRITE_API_KEY", "COGNEE_API_KEY"):
+    keyring.set_password(SERVICE, item, minted["key"])
+print("Stored the owner API key in COGNEE_WRITE_API_KEY and COGNEE_API_KEY.")
+PY
+```
+
+If you started `up` with `--http-port`, set `COGNEE_HTTP_PORT` to the same number first
+(`export COGNEE_HTTP_PORT=9000`). The default user's email is `default_user@example.com` unless the
+service was started with `DEFAULT_USER_EMAIL`; the team Compose file does not set it.
+
+The key is an owner key. Keep it for the helper and the ingest script. Before you connect an MCP
+client, replace `COGNEE_API_KEY` with a reader key (see "Read-only keys for MCP clients").
+
+### 6. Verify
 
 ```bash
 uv run --with keyring distributed/deploy/team/cognee_team.py check
+curl -s http://127.0.0.1:8000/health
+uv run --with keyring python -c "import keyring; print('X-Api-Key: ' + keyring.get_password('cognee-team', 'COGNEE_API_KEY'))" \
+  | curl -s -H @- http://127.0.0.1:8000/api/v1/datasets
 ```
 
-## Sign-in and Logout
+`/health` returns `"health":"healthy"`. The last command sends the key from a pipe, so it never
+appears in your shell history or a process list. A fresh service lists no datasets.
 
-Use one browser address for the UI: `http://127.0.0.1:<port>` (default `http://127.0.0.1:3000`).
-Do not open it as `http://0.0.0.0:3000` or `http://localhost:3000`. `0.0.0.0` is the container's
-bind address, not a browser address, and `localhost` is a different site from `127.0.0.1` for the
-API's `SameSite=Lax` cookie, so sign-in reports a failure even when the password is correct.
+### 7. Connect an MCP client
 
-Session lifetime is pinned to 15 minutes:
+Follow [Configure MCP Clients](#configure-mcp-clients) and the per-client guides in
+[integrations/README.md](integrations/README.md).
 
-- `docker-compose.yml` sets `JWT_LIFETIME_SECONDS: "900"` and `cognee_team.py check` fails if the
-  container reports any other value, including a missing or empty one.
-- After 900 seconds the API rejects the token and the dashboard asks for the password again.
-- The issued token is not revoked server-side, so a copied token stays valid until expiry; the
-  short lifetime bounds that.
+### Day-to-day commands
 
-The API signs sessions with three stable secrets: `FASTAPI_USERS_JWT_SECRET`,
-`FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET` and `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET`.
-`up` generates each into the keyring (item name equals the variable name) when absent and passes
-it to Compose at runtime. The values are never printed and never written to `.env`, so sessions
-survive a restart. Rotate one with:
+Later `up` runs reuse the saved image, so `--image` is optional:
 
 ```bash
-python -m keyring set cognee-team FASTAPI_USERS_JWT_SECRET
+uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+uv run --with keyring distributed/deploy/team/cognee_team.py check
+uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
 
-With the fork UI image (`COGNEE_UI_TAG=fork`), Logout ends the session immediately: the UI route
-forwards the API's cookie deletion to the browser and redirects to a relative `/local-login`, so
-the browser stays on the address it used. With upstream `cognee/cognee-ui:latest`, Logout still
-clears the wrong cookie and can land on `http://0.0.0.0:3000/local-login`; retype
-`http://127.0.0.1:3000` after Logout and the pinned lifetime ends the session.
+### Desktop apps on macOS
+
+Apps started from the Dock or Spotlight (for example Claude Desktop) do not inherit your shell
+`PATH`, so a bare `cognee-mcp-launch` is not found. The launcher also finds `cognee-mcp` through
+`PATH`. Use the absolute launcher path and set `env.PATH` so it includes `~/.local/bin`. The
+exact entry is in
+[the Claude Desktop guide](integrations/claudeDesktop/cognee-integration-claudeDesktop.md#step-3-add-the-server-to-the-claude-desktop-config-macos).
+
+## Windows
+
+> **Documented, unverified.** No Windows host has run the service steps or the MCP launcher in
+> this section. Treat every command as untested and record what you see. Open questions for the
+> first real run: whether Docker accepts the drive-letter paths that `up` writes into `.env` for
+> the state and source folders, whether the source-overlap guard handles differently spelled
+> Windows paths, and whether `cognee-mcp` exits with its client or leaves an orphan.
+
+Run every command from the repository root in PowerShell.
+
+### 1. Build the image
+
+```powershell
+docker build -t cognee-team:dev .
+```
+
+### 2. Install tooling
+
+```powershell
+# MCP server (Python 3.13 or older)
+uv tool install --python 3.13 .\cognee-mcp
+
+# keyring-backed launcher
+uv tool install .\scripts\cognee-mcp-launch
+uv tool update-shell
+```
+
+Open a new PowerShell window after `uv tool update-shell` so the tool directory is on `PATH`.
+
+### 3. Optionally seed keyring values
+
+`up` generates the password and salt if they are absent, so this step is only for choosing your
+own values. Run it yourself and do not commit or paste the output.
+
+```powershell
+uv run --with keyring python -m keyring set cognee-team COGNEE_DEFAULT_USER_PASSWORD
+uv run --with keyring python -m keyring set cognee-team COGNEE_API_KEY_HASH_SALT
+```
+
+The service sets the default user's password from this value once, at first start, and never
+changes a password the account already has. If you start over with an existing state folder and a
+different password, login in step 5 fails with `LOGIN_BAD_CREDENTIALS`.
+
+### 4. Start the service (first run)
+
+```powershell
+uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
+  --image cognee-team:dev `
+  --skip-check `
+  --source "$HOME\Documents\team-docs" `
+  --source "$HOME\Documents\team-notes"
+```
+
+`--skip-check` is needed on the first run only: `check` needs an API key, and you mint the first
+key in the next step. `up` resolves and saves the image, creates state folders under
+`$HOME\.cognee\team-local\`, writes `distributed\deploy\team\.env` (do not commit it), starts
+Compose, and waits for `/health`. The other `up` options are listed in the macOS section.
+
+To pass LLM credentials, set them in the same PowerShell session before `up`:
+
+```powershell
+$env:LLM_PROVIDER = "anthropic"
+$env:LLM_MODEL = "anthropic/claude-haiku-4-5-20251001"
+$env:LLM_API_KEY = Read-Host "LLM API key"
+uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
+  --source "$HOME\Documents\team-docs"
+```
+
+Remove the variables afterwards (`Remove-Item Env:LLM_API_KEY, Env:LLM_PROVIDER, Env:LLM_MODEL`).
+
+### 5. Mint the first API key
+
+This logs in as the default user, mints one key, and stores it in Windows Credential Manager. The
+password is read from the keyring inside the process, and the key is written to the keyring
+without being printed or passed on a command line.
+
+```powershell
+@'
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+import keyring
+
+SERVICE = "cognee-team"
+BASE = f"http://127.0.0.1:{os.environ.get('COGNEE_HTTP_PORT', '8000')}"
+EMAIL = os.environ.get("DEFAULT_USER_EMAIL", "default_user@example.com")
+
+password = keyring.get_password(SERVICE, "COGNEE_DEFAULT_USER_PASSWORD")
+if not password:
+    sys.exit("COGNEE_DEFAULT_USER_PASSWORD is not in the keyring. Run 'up' first.")
+
+# Loopback only: ignore any proxy settings in the environment.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def post(path, body, headers):
+    request = urllib.request.Request(BASE + path, data=body, headers=headers, method="POST")
+    with opener.open(request, timeout=30) as response:
+        return json.load(response)
+
+
+login = post(
+    "/api/v1/auth/login",
+    urllib.parse.urlencode({"username": EMAIL, "password": password}).encode(),
+    {"Content-Type": "application/x-www-form-urlencoded"},
+)
+minted = post(
+    "/api/v1/auth/api-keys",
+    json.dumps({"name": "team-owner"}).encode(),
+    {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + login["access_token"],
+    },
+)
+for item in ("COGNEE_WRITE_API_KEY", "COGNEE_API_KEY"):
+    keyring.set_password(SERVICE, item, minted["key"])
+print("Stored the owner API key in COGNEE_WRITE_API_KEY and COGNEE_API_KEY.")
+'@ | uv run --with keyring python -
+```
+
+If you started `up` with `--http-port`, set `$env:COGNEE_HTTP_PORT = "9000"` (your port) first. The
+default user's email is `default_user@example.com` unless the service was started with
+`DEFAULT_USER_EMAIL`; the team Compose file does not set it.
+
+The key is an owner key. Keep it for the helper and the ingest script. Before you connect an MCP
+client, replace `COGNEE_API_KEY` with a reader key (see "Read-only keys for MCP clients").
+
+### 6. Verify
+
+```powershell
+uv run --with keyring .\distributed\deploy\team\cognee_team.py check
+Invoke-RestMethod -Uri http://127.0.0.1:8000/health
+$key = uv run --with keyring python -c "import keyring; print(keyring.get_password('cognee-team', 'COGNEE_API_KEY'))"
+Invoke-RestMethod -Uri http://127.0.0.1:8000/api/v1/datasets -Headers @{ "X-Api-Key" = $key }
+Remove-Variable key
+```
+
+`/health` returns `"health":"healthy"`. A fresh service lists no datasets.
+
+### 7. Connect an MCP client
+
+Follow [Configure MCP Clients](#configure-mcp-clients) and the Windows notes in the per-client
+guides in [integrations/README.md](integrations/README.md). The launcher is `cognee-mcp-launch`
+(installed under `$HOME\.local\bin`). On Windows it starts `cognee-mcp` as a child process with
+inherited stdio, waits for it, and returns its exit code; on macOS it replaces itself with
+`cognee-mcp`. Claude Desktop and other apps that do not inherit your shell `PATH` need the
+absolute launcher path; that entry has not been tested on Windows.
+
+After you close the client, confirm no `cognee-mcp` process was left behind:
+
+```powershell
+Get-Process cognee-mcp -ErrorAction SilentlyContinue
+```
+
+If one remains, stop it:
+
+```powershell
+Get-Process cognee-mcp | Stop-Process
+```
+
+Record the result when you run this for the first time. A leftover process keeps its API key in
+its environment. The exposure is bounded by the reader-key policy below (a reader key can only
+read the datasets it was granted, and the API listens on loopback), but it is not verified to be
+absent.
+
+### Day-to-day commands
+
+Later `up` runs reuse the saved image, so `--image` is optional:
+
+```powershell
+uv run --with keyring .\distributed\deploy\team\cognee_team.py up --source "$HOME\Documents\team-docs"
+uv run --with keyring .\distributed\deploy\team\cognee_team.py check
+uv run --with keyring .\distributed\deploy\team\cognee_team.py down
+```
 
 ## Configure MCP Clients
 
-Step-by-step setup for each client (Claude Code, Copilot Chat, Claude Desktop, Kiro Crew) is in
-[integrations/README.md](integrations/README.md). This section describes the launcher they all use.
+Step-by-step setup for each client (Claude Code, Copilot CLI, Copilot Chat, Claude Desktop, Kiro
+Crew) is in [integrations/README.md](integrations/README.md). This section describes the launcher
+they all use.
 
 Launch `cognee-mcp` through the wrapper so it always uses `X-Api-Key` auth and local loopback.
 
@@ -191,17 +487,10 @@ The launcher enforces:
 
 - `--transport stdio`
 - `--tool-mode all`
-- `--api-url http://127.0.0.1:${COGNEE_HTTP_PORT:-8000}`
+- `--api-url http://127.0.0.1:${COGNEE_HTTP_PORT:-8000}` (or `COGNEE_MCP_API_URL` when set)
 - `COGNEE_API_AUTH_SCHEME=x-api-key`
+- `TELEMETRY_DISABLED=1`
 - proxy vars cleared (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`)
-
-### Desktop apps on macOS
-
-Apps started from the Dock or Spotlight (for example Claude Desktop) do not inherit your shell
-`PATH`, so a bare `cognee-mcp-launch` is not found. The launcher also finds `cognee-mcp` through
-`PATH`. Use the absolute launcher path and set `env.PATH` so it includes `~/.local/bin`. The
-exact entry is in
-[the Claude Desktop guide](integrations/claudeDesktop/cognee-integration-claudeDesktop.md#step-3-add-the-server-to-the-claude-desktop-config-macos).
 
 Replace any older `cognee` entry that runs `cognee-mcp` directly (for example `uv run ...
 cognee-mcp` with `SYSTEM_ROOT_DIRECTORY` or `DATA_ROOT_DIRECTORY`). That form runs in direct
@@ -222,9 +511,14 @@ datasets.
 2. As the owner, grant `read` on each dataset to the reader's user id:
    `POST /api/v1/permissions/datasets/<reader-id>?permission_name=read` with the dataset ids as
    the JSON body. Leave sensitive datasets ungranted.
-3. Sign in as the reader and mint a key with `POST /api/v1/auth/api-keys`.
-4. Store that key in the keyring item `COGNEE_API_KEY`. Keep the owner key in
-   `COGNEE_WRITE_API_KEY`, which `cognee_ingest.py` and `cognee_team.py check` use.
+3. Sign in as the reader (`POST /api/v1/auth/login`, form fields `username` and `password`) and
+   mint a key with `POST /api/v1/auth/api-keys`. Adapt the bootstrap script above for this: log in
+   with the reader's credentials and store the result in `COGNEE_API_KEY` only.
+4. Keep the owner key in `COGNEE_WRITE_API_KEY`, which `scripts/cognee_ingest.py` reads.
+
+`cognee_team.py check` reads `COGNEE_API_KEY` and calls `/api/v1/settings` with it. This guide has
+not verified that a reader key is accepted by that endpoint. If `check` fails after you switch
+`COGNEE_API_KEY` to a reader key, that is the first thing to look at.
 
 `cognee-mcp` sends dataset IDs, not names, so shared datasets resolve for the reader. An
 unscoped `recall` searches every dataset the key can read. If two readable datasets share a
@@ -236,27 +530,46 @@ owner dataset: names resolve among the reader's own datasets only, so it creates
 reader-owned dataset with that name and leaves the owner's untouched. Those datasets are invisible
 to other users. This is an accepted risk (FR-0005).
 
-### Host-header allow-list
+## Sessions and Signing Secrets
 
-The API and the UI refuse any request whose `Host` header is not in `ALLOWED_HOSTS` (HTTP 400,
-`Invalid host header`). This stops DNS rebinding: a web page you visit cannot make your browser
-talk to `127.0.0.1` under another name. The team compose file pins it to
+Session lifetime is pinned to 15 minutes:
+
+- `docker-compose.yml` sets `JWT_LIFETIME_SECONDS: "900"` and `cognee_team.py check` fails if the
+  container reports any other value, including a missing or empty one.
+- After 900 seconds the API rejects the token. API keys are not sessions and are not affected.
+- The issued token is not revoked server-side, so a copied token stays valid until expiry; the
+  short lifetime bounds that.
+
+The API signs sessions with three stable secrets: `FASTAPI_USERS_JWT_SECRET`,
+`FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET` and `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET`.
+`up` generates each into the keyring (item name equals the variable name) when absent and passes
+it to Compose at runtime. The values are never printed and never written to `.env`, so sessions
+survive a restart. Rotate one with:
+
+```bash
+uv run --with keyring python -m keyring set cognee-team FASTAPI_USERS_JWT_SECRET
+```
+
+The command is the same in PowerShell.
+
+## Host-header Allow-list
+
+The API (and the optional UI) refuses any request whose `Host` header is not in `ALLOWED_HOSTS`
+(HTTP 400, `Invalid host header`). This stops DNS rebinding: a web page you visit cannot make your
+browser talk to `127.0.0.1` under another name. The team compose file pins it to
 `localhost,127.0.0.1,[::1],cognee`, and `cognee_team.py check` fails if the API container differs.
 
 - Use `127.0.0.1` or `localhost` in URLs. A LAN address or another host name gets 400 until you
   add it to `ALLOWED_HOSTS` in the compose file (and in the `check` pin).
-- The UI has no built-in password. Its server routes sign in as the default user only when
-  `DEFAULT_USER_PASSWORD` is set, and the sign-in form starts with an empty password. The team
-  file leaves the variable unset in the UI container, so the UI always uses your own login.
 
-### Where the data lives
+## Where the Data Lives
 
-The Docker service owns its own stores under `~/.cognee/team-local/`. `cognee-cli` run without
-`--api-url` uses a separate embedded database (inside the tool install, or the repository's
-`.cognee_system` when run from a checkout), so its datasets do not appear in the service and the
-service's datasets do not appear there. Pass `--api-url http://127.0.0.1:8000` and the API key
-to read the service, and set `COGNEE_ENV_FILE` to an empty file so a repository `.env` is not
-loaded.
+The Docker service owns its own stores under `~/.cognee/team-local/` (`$HOME\.cognee\team-local\`
+on Windows). `cognee-cli` run without `--api-url` uses a separate embedded database (inside the
+tool install, or the repository's `.cognee_system` when run from a checkout), so its datasets do
+not appear in the service and the service's datasets do not appear there. Pass
+`--api-url http://127.0.0.1:8000` and the API key to read the service, and set `COGNEE_ENV_FILE`
+to an empty file so a repository `.env` is not loaded.
 
 ## Ingest Data Safely
 
@@ -266,9 +579,12 @@ file inputs outside configured external roots are refused with HTTP 400, cognee-
 (`data`, `system`, `cache`, `logs`, `repos`) are denied as caller-supplied ingest sources,
 and directly named local files are denied when they match built-in or global
 `~/.cognee/.cogneeignore` rules. Directory walks keep normal `.cogneeignore`/skip behavior,
-and internal cognee reads are unaffected.
+and internal cognee reads are unaffected. Upload filename denial and orphan-dataset cleanup are
+not part of this enforcement (FR-0019, not implemented).
 
-Always ingest directories through `scripts/cognee_ingest.py`. Run it from the repository root.
+Always ingest directories through `scripts/cognee_ingest.py`. Run it from the repository root
+(the command is the same in PowerShell; the path is the container path, so it uses forward
+slashes on every OS).
 
 ```bash
 uv run --with keyring scripts/cognee_ingest.py /sources/1/project-docs --dataset team_docs
@@ -305,18 +621,18 @@ The call waits for the whole add and cognify run. Options:
   progress with the MCP `cognify_status` tool.
 
 After the call, the script prints the files the server skipped. The API response has no skip
-list, so the script reads the new lines the server wrote to `~/.cognee/team-local/home/logs/`.
+list, so the script reads the new lines the server wrote to `~/.cognee/team-local/home/logs/`
+(`$HOME\.cognee\team-local\home\logs\` on Windows).
 
 ### Verify an ingest
 
-- `curl -s http://127.0.0.1:8000/health` returns `"health":"healthy"`.
-- `curl -s -H "X-Api-Key: <key>" http://127.0.0.1:8000/api/v1/datasets` lists the dataset.
-- The UI at `http://127.0.0.1:3000` (started with `--with-ui`) shows the dataset and its graph.
+- The `/health` and `/api/v1/datasets` checks in step 6 of your OS section return a healthy
+  response and list the dataset.
 - From an MCP client, `cognify_status` reports the run and `recall` scoped to the dataset returns
   its content.
 
 A dataset created with a local `cognee-cli remember` lives in a different database and does not
-appear here (see "Where the data lives").
+appear here (see "Where the Data Lives").
 
 ### Read dataset status versus per-item state
 
@@ -332,25 +648,26 @@ dataset because it shows `ERRORED`, check the latest run and the per-item state.
 
 ## Backup and Restore
 
-Backup state from `~/.cognee/team-local/`:
+Back up state from the state folder (`~/.cognee/team-local/` on macOS, `$HOME\.cognee\team-local\`
+on Windows):
 
-- `~/.cognee/team-local/system`
-- `~/.cognee/team-local/data`
-- `~/.cognee/team-local/home`
+- `system`
+- `data`
+- `home`
 
 Restore by stopping the stack, replacing these directories, then starting the stack again.
 
-`~/.cognee/team-local/cache` holds the downloaded models and is not state. Do not back it up;
-delete it to force a fresh download.
+The `cache` folder holds the downloaded models and is not state. Do not back it up; delete it to
+force a fresh download.
 
 ## Model Cache
 
 In keyless mode the first `cognify` downloads the GLiNER model (about 750 MB). Every mode
-downloads the embedding model (about 64 MB). Allow several minutes. The models are stored in `~/.cognee/team-local/cache`, which is
-mounted at `/app/.cache`, so re-creating the container (`down` then `up`) does not download
-them again. If `COGNEE_CACHE_DIR` is missing from `.env`, Compose falls back to a named volume
-(`cognee_cache`), which also survives a re-create; running `cognee_team.py up` writes the
-variable.
+downloads the embedding model (about 64 MB). Allow several minutes. The models are stored in the
+`cache` folder of the state folder, which is mounted at `/app/.cache`, so re-creating the
+container (`down` then `up`) does not download them again. If `COGNEE_CACHE_DIR` is missing from
+`.env`, Compose falls back to a named volume (`cognee_cache`), which also survives a re-create;
+running `cognee_team.py up` writes the variable.
 
 ## Approved Clients Policy
 
@@ -365,9 +682,91 @@ Only connect employer-approved AI clients to this local service.
 Use a separate dataset per sensitive document set (for example, one dataset per team or data
 classification boundary).
 
+## Optional: Web UI
+
+> **Optional and not verified in the work order that rewrote this guide.** Setup, ingest and MCP
+> do not need the UI. The material below is kept from the earlier guide and was not re-run.
+
+The UI is a separate container that shares the API container's network. The team Compose file
+publishes its loopback port from the API service, so the port is reserved even when the UI is not
+running.
+
+### Build and start
+
+The UI image defaults to upstream `cognee/cognee-ui:latest`, which lacks this fork's UI changes
+(FR-0006, FR-0008). To run the fork's UI, build it, then pass its tag and the UI flag to `up`.
+Neither `up` nor this guide builds or pins the UI image for you.
+
+```bash
+docker build -t cognee/cognee-ui:fork cognee-frontend
+COGNEE_UI_TAG=fork uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --image cognee-team:dev --with-ui --source ~/Documents/team-docs
+```
+
+In PowerShell (documented, unverified):
+
+```powershell
+docker build -t cognee/cognee-ui:fork cognee-frontend
+$env:COGNEE_UI_TAG = "fork"
+uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
+  --image cognee-team:dev --with-ui --source "$HOME\Documents\team-docs"
+```
+
+Rebuild the UI after every upstream sync, as for the API image. With the UI running, open
+`http://127.0.0.1:3000` and sign in at `http://127.0.0.1:3000/local-login`; the dataset and its
+graph appear there after an ingest.
+
+### Sign-in and logout
+
+Use one browser address for the UI: `http://127.0.0.1:<port>` (default `http://127.0.0.1:3000`).
+Do not open it as `http://0.0.0.0:3000` or `http://localhost:3000`. `0.0.0.0` is the container's
+bind address, not a browser address, and `localhost` is a different site from `127.0.0.1` for the
+API's `SameSite=Lax` cookie, so sign-in reports a failure even when the password is correct.
+
+The session lifetime is the 15 minutes described under "Sessions and Signing Secrets"; after 900
+seconds the dashboard asks for the password again.
+
+With the fork UI image (`COGNEE_UI_TAG=fork`), Logout ends the session immediately: the UI route
+forwards the API's cookie deletion to the browser and redirects to a relative `/local-login`, so
+the browser stays on the address it used. With upstream `cognee/cognee-ui:latest`, Logout still
+clears the wrong cookie and can land on `http://0.0.0.0:3000/local-login`; retype
+`http://127.0.0.1:3000` after Logout and the pinned lifetime ends the session.
+
+The UI has no built-in password. Its server routes sign in as the default user only when
+`DEFAULT_USER_PASSWORD` is set, and the sign-in form starts with an empty password. The team file
+leaves the variable unset in the UI container, so the UI always uses your own login.
+
+### UI troubleshooting
+
+- UI shows "Cannot connect to local Cognee backend at http://cognee:8000": the page handed your
+  browser a Docker-only name. The UI container must share the API container's network and use
+  `http://127.0.0.1:<port>`, which is how the team file sets it. Re-run `cognee_team.py up` with
+  the UI flag so both containers are re-created. The UI is published on `127.0.0.1:3000` by the
+  API service, not by the UI container.
+- Logout lands on `http://0.0.0.0:3000/local-login`, or the dashboard opens without a password
+  after Logout: the upstream UI image is in use. Build the fork UI and start with
+  `COGNEE_UI_TAG=fork` (see "Build and start"). If sign-in fails after opening the UI at
+  `0.0.0.0` or `localhost`, reopen it at `http://127.0.0.1:3000`.
+- The UI stops loading after `up` re-created the API container: the UI container still holds the
+  old container's network. Run `docker restart cognee-team-frontend`.
+
 ## Troubleshooting
 
-- `check` fails with missing API key: seed `COGNEE_API_KEY` in keyring.
+- `up` stops with "No team image is set": no `--image`, no `COGNEE_IMAGE` variable and no saved
+  `.env` value. Build the image (`docker build -t cognee-team:dev .`) and pass
+  `--image cognee-team:dev`. Nothing was pulled and `.env` was not changed.
+- Raw `docker compose` stops with "Set COGNEE_IMAGE to a built image tag or pinned digest": the
+  Compose file requires the variable and there is no `distributed/deploy/team/.env` with it. Run
+  `up --image ...` once, or set `COGNEE_IMAGE` in the shell. `cognee_team.py down` and `check`
+  do not need this; they use the stand-in image when none resolves.
+- `up` fails with `error from registry: denied` or `pull access denied`: the image you named is
+  not built locally and is not in a registry you can reach. Check `docker image ls cognee-team`.
+- `check` fails with missing API key: run the first-run bootstrap for your OS (step 5), which
+  stores `COGNEE_API_KEY`. `check` reads `COGNEE_API_KEY`, not `COGNEE_WRITE_API_KEY`.
+- Login in the bootstrap returns `LOGIN_BAD_CREDENTIALS` (HTTP 400): the keyring password does
+  not match the default user's stored password. The service only sets that password once, so a
+  state folder from an earlier run keeps its old one. Use the earlier password, or start from a
+  new `--env-name`.
 - `gitleaks` missing: install gitleaks and rerun ingest.
 - Service not healthy: inspect container logs with:
 
@@ -375,23 +774,12 @@ classification boundary).
 docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
 ```
 
-- UI shows "Cannot connect to local Cognee backend at http://cognee:8000": the page handed your
-  browser a Docker-only name. The UI container must share the API container's network and use
-  `http://127.0.0.1:<port>`, which is how the team file sets it. Re-run `cognee_team.py up
-  --with-ui` so both containers are re-created. The UI is published on `127.0.0.1:3000` by the API
-  service, not by the UI container.
-- Logout lands on `http://0.0.0.0:3000/local-login`, or the dashboard opens without a password
-  after Logout: the upstream UI image is in use. Build the fork UI and start with
-  `COGNEE_UI_TAG=fork` (see "Build the Images"). If sign-in fails after opening the UI at
-  `0.0.0.0` or `localhost`, reopen it at `http://127.0.0.1:3000`.
 - A desktop app reports `cognee-mcp is not installed or not on PATH`: set `env.PATH` in the
   client entry as described under "Desktop apps on macOS".
 - A client returns data the service does not hold, or `recall` shows `direct mode` in its log:
   it is running its own `cognee-mcp` against a local database. Switch it to `cognee-mcp-launch`.
 - `cognee-cli recall` fails with `RecallPreconditionError` (422): it ran against the empty
   embedded database. Add `--api-url`.
-- `up` fails with `error from registry: denied` for `ghcr.io/topoteretes/cognee@sha256:1111…`:
-  `COGNEE_IMAGE` is not set in this shell. See "Build the Images".
 - `up` stops with `RemoteDisconnected` while waiting for health (older copies of
   `cognee_team.py`): Docker dropped the connection before the API listened. The container is
   usually fine. Confirm with `docker ps --filter name=cognee-team`, then run `check` by hand.
@@ -403,5 +791,5 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
 - Ingest reports the server closed the connection: the container restarted or ran out of memory.
   Check `docker logs cognee-team` and `docker inspect cognee-team` (`OOMKilled`), then rerun with
   `--background`. Files stored before the drop stay in the dataset.
-- The UI stops loading after `up` re-created the API container: the UI container still holds the
-  old container's network. Run `docker restart cognee-team-frontend`.
+- Windows: a `cognee-mcp` process remains after the client closes. See step 7 of the Windows
+  section for the check and the cleanup command.

@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+> **Fork:** this checkout is a fork. For setup, deployment and MCP client work start at [FORK-SETUP.md](FORK-SETUP.md); the fork docs there override the upstream setup instructions below.
+
 ## Project Overview
 
 Cognee is an open-source AI memory platform that transforms raw data into persistent knowledge graphs for AI agents. It replaces traditional RAG (Retrieval-Augmented Generation) with an ECL (Extract, Cognify, Load) pipeline combining vector search, graph databases, and LLM-powered entity extraction.

@@ -260,6 +260,15 @@ Mark the module as fork-only in `docs/divergence-register.md`, the way FR-0004 r
 
 ---
 
+## Partial delivery note (FR-0022, 2026-11-13)
+
+Metadata only; nothing here is implemented by FR-0022. `.github/copilot-instructions.md` exists
+from merged work, but `docs/fork-agent-guide.md` and
+`cognee/tests/unit/docs/test_fork_agent_guide.py` do not, so this FR stays `draft`.
+FR-0022 added one plain-text fork pointer line to `CLAUDE.md` (to `FORK-SETUP.md`) directly under
+the header. When this FR lands its `@docs/fork-agent-guide.md` import, the acceptance criterion
+that `git diff -- CLAUDE.md` shows only that one line must be amended to allow both lines.
+
 ## References
 
 - `CLAUDE.md` § "Branching Strategy" and § "Commit & PR Title Style": the upstream rules being

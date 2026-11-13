@@ -3,12 +3,12 @@ name: FR-0016-cognee-mcp-api-mode-import-cost
 primary: cognee-mcp/src/server.py
 tests: cognee-mcp/tests/test_api_mode_import_light.py
 skills: cognee-server
-status: draft
+status: implemented
 priority:
 sprint:
 assignee:
-completed_on:
-completion_evidence:
+completed_on: 2026-11-13
+completion_evidence: "Code was already in main; all acceptance criteria were checked earlier. Re-verified 2026-11-13 from cognee-mcp/: uv run pytest tests/test_api_mode_import_light.py -q -> 8 passed in 12.09s."
 workstream_action_item_ref:
 ---
 

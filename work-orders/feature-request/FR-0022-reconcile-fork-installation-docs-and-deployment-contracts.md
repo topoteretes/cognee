@@ -1,7 +1,7 @@
 ---
 name: FR-0022-reconcile-fork-installation-docs-and-deployment-contracts
 primary: docs/guides/cognee-team-local-deployment.md
-tests: cognee/tests/unit/deploy/test_cognee_team_checks.py, scripts/cognee-mcp-launch/tests/test_launcher.py
+tests: cognee/tests/unit/deploy/test_cognee_team_checks.py, cognee/tests/unit/deploy/test_team_deployment.py, cognee/tests/unit/deploy/test_mcp_launcher.py
 skills: cognee-server, cognee-docker, documentation-writer
 status: draft
 priority: Critical
@@ -80,8 +80,20 @@ Locked decisions from planning:
 - Do not edit upstream documentation. The fork-only index and warnings must carry fork-specific
   guidance.
 - The WebUI is optional and is not required for setup or verification.
-- Windows service setup is documented as a supported path; Windows MCP is described as
-  **implemented, unverified** until real Windows QA passes.
+- Windows service setup **and** Windows MCP are documented as **documented, unverified** until real
+  Windows QA passes. Neither is called "supported".
+- The Web UI stays available as a labelled `## Optional: Web UI` section (`--with-ui`,
+  `127.0.0.1:3000/local-login`, logout behavior), marked unverified. It is never required.
+- Exception to "do not edit upstream documentation": one plain-text fork pointer line in
+  `CLAUDE.md` directly under the header, registered as a merge hotspot. FR-0017 plans one more
+  line there.
+- The first-run API key bootstrap is documentation only (`up --skip-check`, log in as the default
+  user, mint a key, store it in the keyring, then `check`). A `mint-key` subcommand is a separate
+  follow-up FR.
+- Python statements: the canonical guide says 3.10-3.13 (host tooling and `cognee-mcp`); the
+  developer runbook keeps 3.10-3.14 for core work and says `cognee-mcp` supports 3.13 at most.
+- Delivery is two stacked PRs: PR-A (code, tests, FR-0015/FR-0020 metadata) then PR-B (docs,
+  register, remaining metadata). This FR stays `draft` until both merge.
 - FR-0018 history linking and FR-0019 upload/orphan hardening are not implemented in this work
   order.
 
@@ -117,7 +129,11 @@ Locked decisions from planning:
       which beats an existing generated `.env` value.
 - [ ] `up` raises `TeamDeployError` with build and `--image` guidance before invoking
       `docker compose up` when no image can be resolved.
-- [ ] `down` succeeds when `COGNEE_IMAGE` is absent from both the environment and `.env`.
+- [ ] `down` succeeds when `COGNEE_IMAGE` is absent from both the environment and `.env`, by
+      injecting `COGNEE_IMAGE=cognee-team:teardown-placeholder` only when no real image resolves
+      (Compose interpolates the required variable for every subcommand). `check`, which runs
+      `compose exec`, uses the same fallback. `up` never uses the placeholder.
+- [ ] Image values containing whitespace or control characters are rejected.
 - [ ] `write_env_file` includes `COGNEE_IMAGE` in a stable order and writes no keyring secret to
       `.env`.
 - [ ] Deployment unit tests cover compose requirements, precedence, persistence, missing-image
@@ -127,14 +143,16 @@ Locked decisions from planning:
 
 - [ ] On POSIX, `main()` still calls `os.execvpe` once with the same binary, arguments, and
       environment as the current implementation.
-- [ ] On Windows (`os.name == "nt"` in tests), `main()` starts `cognee-mcp` with `subprocess`,
+- [ ] On Windows (`_is_windows()` true in tests, patched at that seam rather than `os.name`,
+      which breaks `pathlib` on POSIX), `main()` starts `cognee-mcp` with `subprocess.run`,
       passes inherited stdio, waits, and returns the child's exit code. `os.execvpe` is not called.
 - [ ] The Windows branch preserves `COGNEE_API_AUTH_SCHEME=x-api-key`, the keyring API key,
       `TELEMETRY_DISABLED=1`, `COGNEE_ENV_FILE`, and proxy-variable removal.
 - [ ] Missing `cognee-mcp` and missing keyring values return `1` with the existing messages on
       both paths.
-- [ ] Launcher unit tests cover POSIX hand-over, Windows child handling, return codes, missing
-      binary, missing keyring value, and API URL precedence.
+- [ ] Launcher unit tests live in `cognee/tests/unit/deploy/test_mcp_launcher.py` (collected by
+      root pytest and CI) and cover POSIX hand-over, Windows child handling, return codes,
+      missing binary, missing keyring value, and API URL precedence.
 - [ ] Windows manual verification remains unchecked until a real Windows run records the client
       result and confirms no orphaned `cognee-mcp` process.
 
@@ -148,6 +166,17 @@ Locked decisions from planning:
 - [ ] The canonical guide has complete `## macOS` and `## Windows` sections. Windows commands use
       PowerShell forms (`$HOME`, `$env:...`, `Invoke-RestMethod`, `.\` paths) and do not embed
       bash-only constructs.
+- [ ] The canonical guide documents the first-run bootstrap without the UI: `up --skip-check`,
+      log in as the default user, `POST /api/v1/auth/api-keys`, store the key in the keyring
+      without printing it, then `check`.
+- [ ] The canonical guide keeps the Web UI in a labelled `## Optional: Web UI` section, marked
+      unverified.
+- [ ] The canonical guide states Python 3.10-3.13; the developer runbook states 3.10-3.14 and
+      that `cognee-mcp` supports 3.13 at most.
+- [ ] `CLAUDE.md` carries exactly one added fork pointer line (to `FORK-SETUP.md`) under the
+      header, and `docs/divergence-register.md` lists `CLAUDE.md` as a hotspot.
+- [ ] Windows service and Windows MCP are labelled "documented, unverified" everywhere; no
+      document says "supported" or "verified" for Windows.
 - [ ] The canonical guide states the current limitations without overstating them: Windows MCP is
       implemented but unverified; FR-0019 upload/orphan coverage is not implemented; FR-0018
       history linking is pending.
@@ -222,8 +251,8 @@ Locked decisions from planning:
 | `cognee/tests/unit/deploy/test_team_deployment.py` | Modify | Static Compose contract checks. |
 | `cognee/tests/unit/deploy/test_cognee_team_checks.py` | Modify | Image resolution, persistence, failure, and teardown tests. |
 | `scripts/cognee-mcp-launch/src/cognee_mcp_launch/__main__.py` | Modify | Platform-specific process hand-over. |
-| `scripts/cognee-mcp-launch/tests/test_launcher.py` | New | POSIX and Windows launcher tests. |
-| `scripts/cognee-mcp-launch/pyproject.toml` | Modify | Add a test dev group only if required. |
+| `cognee/tests/unit/deploy/test_mcp_launcher.py` | New | POSIX and Windows launcher tests, loaded by path with `keyring` stubbed. |
+| `CLAUDE.md` | Modify | One-line fork pointer to `FORK-SETUP.md` (exception to the upstream-docs rule). |
 | `scripts/cognee-mcp-launch/README.md` | Modify | One-line Windows behavior note. |
 | `FORK-SETUP.md` | New | Root fork-only setup pointer and status matrix. |
 | `docs/guides/README.md` | New | Fork docs index and upstream-only warnings. |
@@ -284,9 +313,11 @@ Upstream documentation that must remain untouched:
 - **Secrets.** `COGNEE_IMAGE` is not sensitive. Keyring-injected secrets must stay runtime-only and
   must never be written to `.env` or printed. The Windows child receives the API key only through
   its environment, never the command line.
-- **Process lifetime.** An orphaned Windows `cognee-mcp` retains a valid API key in its
-  environment. Preventing orphans is a security requirement, not just cleanup. If stdin EOF does
-  not terminate the child, record the gap and do not mark Windows verified.
+- **Process lifetime.** An orphaned Windows `cognee-mcp` retains an API key in its environment.
+  `subprocess.run` kills the child when the launcher is interrupted; a hard kill of the launcher
+  relies on stdin EOF, which is untested. Exposure is bounded by the reader-key policy (read-only
+  key, same user, loopback API). Verification is pending; if stdin EOF does not terminate the
+  child, record the gap and do not mark Windows verified.
 - **Input and path handling.** This work order does not change strict-ingest path enforcement.
   FR-0019's upload filename and orphan-dataset gaps remain open; documentation must not imply
   they are covered.
@@ -425,6 +456,17 @@ will review it independently. Do not assume access to the planning conversation.
 
 ---
 
+## Delivery Plan (two stacked PRs)
+
+- **PR-A, code:** `docker-compose.yml`, `cognee_team.py`, launcher `__main__.py` and README, the
+  three deploy test files, FR-0015 and FR-0020 metadata.
+- **PR-B, docs and metadata** (based on PR-A): the canonical guide, `FORK-SETUP.md`,
+  `docs/guides/README.md`, sync guide, macOS runbook, integration guides, `CLAUDE.md` pointer,
+  divergence register, FR-0016/0017/0018/0019 metadata.
+- Review PR-A for process hand-over and image-resolution correctness; review PR-B for
+  overstatement (Windows, FR-0018, FR-0019, UI).
+- FR-0018 is excluded locally via `.git/info/exclude`; its metadata note does not appear in any PR.
+
 ## Peer Review Brief
 
 The reviewer must independently assess whether the implementation reconciles the fork's actual
@@ -494,3 +536,49 @@ state rather than merely making the docs internally consistent.
 - Launcher: `scripts/cognee-mcp-launch/src/cognee_mcp_launch/__main__.py`
 - MCP test report: `work-orders/COGNEE_MCP_TEST_REPORT.md`
 - Bug report: `work-orders/bug-report.md`
+
+---
+
+## Reconciliation Log (2026-11-13)
+
+Status: **draft**. Implemented in the working tree on branch
+`feat/fr-0022-reconcile-fork-installation-docs` (based on `992a5f8ca`, which already contains this
+work order); nothing committed.
+
+### Interview decisions applied
+
+1. `down` (and `check`) use a named teardown placeholder only when no image resolves.
+2. Launcher tests live in `cognee/tests/unit/deploy/test_mcp_launcher.py`.
+3. `_is_windows()` seam instead of patching `os.name`.
+4. Python: canonical guide 3.10-3.13; developer runbook 3.10-3.14 plus the `cognee-mcp` cap.
+5. Windows service and MCP are "documented, unverified".
+6. First-run bootstrap is documented only; `mint-key` subcommand is a follow-up FR.
+7. FR-0020 stays `draft` (Docker criterion blocked).
+8. Two stacked PRs (see Delivery Plan).
+9. Plain `subprocess.run`, no Job object; orphan wording softened.
+10. `CLAUDE.md` pointer line, registered as a hotspot.
+11. Web UI kept as `## Optional: Web UI`, unverified.
+
+### Evidence
+
+- `uv run pytest cognee/tests/unit/deploy -q` -> 96 passed.
+- `uv run pytest tests/test_api_mode_import_light.py -q` from `cognee-mcp/` -> 8 passed (FR-0016
+  marked implemented).
+- `ruff check` and `ruff format --check` clean on `cognee_team.py`, the launcher and
+  `cognee/tests/unit/deploy`.
+- Stale-string scan: no `securityReview`, `FR-0016 or later`, fake digest or bare
+  `python -m keyring` in fork docs; the one `US-CHI-EVDN-MSP/cognee.git` match is the sentence
+  saying that URL is wrong.
+- `git diff --name-only` for `README.md`, `docs/minimal-docker-compose.md`,
+  `docs/docker-colima-setup.md`, `cognee-mcp/README.md` -> none changed.
+- Canonical guide: no `--with-ui` or `:3000` outside the Optional section.
+
+### Blocked or open
+
+- Docker: `docker compose config` with and without `COGNEE_IMAGE` not run (FR-0020 AC#1).
+- Windows: service, launcher client behavior, and no-orphan check not run (FR-0015).
+- First-run bootstrap commands are checked against router code, not executed.
+- `/api/v1/settings` acceptance of a reader key (for `check`) is unverified.
+- The integration guides still carry pre-existing ProjectMeta references (about 30 at HEAD).
+- The `mint-key` subcommand follow-up is filed as
+  `work-orders/feature-request/FR-0023-team-helper-mint-key-subcommand.md` (draft).

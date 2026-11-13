@@ -38,6 +38,13 @@ TEAM_DIR = Path(__file__).resolve().parent
 COMPOSE_FILE = TEAM_DIR / "docker-compose.yml"
 ENV_FILE = TEAM_DIR / ".env"
 
+IMAGE_ENV_KEY = "COGNEE_IMAGE"
+
+# Compose interpolates the whole file for every subcommand, so the required-image expression
+# also fires for `down` and `exec`. Those commands never pull or start the service, so they get
+# this clearly named stand-in when no real image resolves. `up` never uses it.
+TEARDOWN_PLACEHOLDER_IMAGE = "cognee-team:teardown-placeholder"
+
 
 class TeamDeployError(RuntimeError):
     """Raised when the team deployment workflow cannot continue safely."""
@@ -60,6 +67,7 @@ def parse_env_file(path: Path) -> dict[str, str]:
 def write_env_file(path: Path, values: dict[str, str]) -> None:
     ordered_keys = [
         "ENV",
+        IMAGE_ENV_KEY,
         "HTTP_PORT",
         "DEBUG",
         "DEBUG_PORT",
@@ -149,6 +157,43 @@ def compose_runtime_env() -> dict[str, str]:
     for secret_name in AUTH_SIGNING_SECRETS:
         runtime_env[secret_name] = get_or_create_keyring_value(secret_name, num_bytes=64)
 
+    return runtime_env
+
+
+def validate_image(image: str, source: str) -> str:
+    """Reject values that would corrupt the generated .env or the Compose image reference."""
+    if any(char.isspace() or ord(char) < 32 for char in image):
+        raise TeamDeployError(f"Invalid {IMAGE_ENV_KEY} from {source}: whitespace is not allowed.")
+    return image
+
+
+def resolve_image(cli_image: str | None = None) -> str | None:
+    """Return the team image: --image, then COGNEE_IMAGE, then the generated .env, else None."""
+    sources = (
+        ("--image", cli_image),
+        (f"the {IMAGE_ENV_KEY} environment variable", os.environ.get(IMAGE_ENV_KEY)),
+        (str(ENV_FILE), parse_env_file(ENV_FILE).get(IMAGE_ENV_KEY)),
+    )
+    for source, value in sources:
+        if value is not None and value.strip():
+            return validate_image(value.strip(), source)
+    return None
+
+
+def require_image(cli_image: str | None = None) -> str:
+    image = resolve_image(cli_image)
+    if image is None:
+        raise TeamDeployError(
+            f"No team image is set. Build one (docker build -t cognee-team:dev .) and pass it "
+            f"with --image cognee-team:dev, or set {IMAGE_ENV_KEY}. See "
+            "docs/guides/cognee-team-local-deployment.md."
+        )
+    return image
+
+
+def image_or_placeholder(runtime_env: dict[str, str]) -> dict[str, str]:
+    """For commands that never pull or start the service (down, exec)."""
+    runtime_env[IMAGE_ENV_KEY] = resolve_image() or TEARDOWN_PLACEHOLDER_IMAGE
     return runtime_env
 
 
@@ -294,7 +339,7 @@ def run_checks(http_port: int) -> None:
             "Missing COGNEE_API_KEY in keyring. Mint a key first, then retry check."
         )
 
-    runtime_env = compose_runtime_env()
+    runtime_env = image_or_placeholder(compose_runtime_env())
     settings_payload = check_settings_endpoint(http_port=http_port, api_key=api_key)
     container_env = collect_container_env(runtime_env)
 
@@ -318,6 +363,9 @@ def detect_http_port(cli_port: int | None) -> int:
 
 
 def command_up(args: argparse.Namespace) -> None:
+    # Resolve before any state is created or .env is rewritten: a missing image is a usage error.
+    image = require_image(args.image)
+
     sources = args.sources or prompt_sources()
     if len(sources) > 3:
         raise TeamDeployError("At most three --source values are allowed.")
@@ -344,6 +392,7 @@ def command_up(args: argparse.Namespace) -> None:
 
     env_values = {
         "ENV": "team",
+        IMAGE_ENV_KEY: image,
         "HTTP_PORT": str(args.http_port),
         "DEBUG": "false",
         "DEBUG_PORT": str(args.debug_port),
@@ -366,6 +415,8 @@ def command_up(args: argparse.Namespace) -> None:
     ensure_docker_running()
 
     runtime_env = compose_runtime_env()
+    # The shell value beats a stale .env for Compose interpolation, so pin the resolved image.
+    runtime_env[IMAGE_ENV_KEY] = image
     compose_args = ["up", "-d"]
     if args.with_ui:
         compose_args = ["--profile", "ui", *compose_args]
@@ -382,7 +433,7 @@ def command_up(args: argparse.Namespace) -> None:
 
 def command_down(_: argparse.Namespace) -> None:
     ensure_docker_running()
-    runtime_env = compose_runtime_env()
+    runtime_env = image_or_placeholder(compose_runtime_env())
     down_result = run_compose(["down", "--remove-orphans"], env=runtime_env, capture_output=True)
     if down_result.returncode != 0:
         raise TeamDeployError("docker compose down failed:\n" + down_result.stderr.strip())
@@ -423,6 +474,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="sources",
         help="Host directory mounted read-only into /sources/<n>.",
+    )
+    up_parser.add_argument(
+        "--image",
+        default=None,
+        help=(
+            "Team API image tag or pinned digest (for example cognee-team:dev). Beats the "
+            "COGNEE_IMAGE environment variable, which beats the value saved in .env."
+        ),
     )
     up_parser.add_argument(
         "--with-ui",

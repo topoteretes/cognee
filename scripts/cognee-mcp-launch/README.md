@@ -1,7 +1,9 @@
 # cognee-mcp-launch
 
 Small wrapper that reads `COGNEE_API_KEY` from the system keyring and then
-execs `cognee-mcp` in stdio mode.
+execs `cognee-mcp` in stdio mode. On Windows, where `exec` cannot keep a stdio session alive,
+it runs `cognee-mcp` as a child process with inherited stdio and returns its exit code. Windows
+behavior is implemented but not verified on a real Windows host.
 
 ## Install
 
