@@ -1,5 +1,5 @@
 ---
-name: FR-0012-cognee-fork-status-masking-fix
+name: FR-0021-cognee-fork-status-masking-fix
 primary: "External Cognee fork: https://github.com/gh-jcastano/cognee/blob/12a91fb3c"
 tests: "cognee/tests/integration/tasks/test_cognify_rollback_recovery.py:488-565"
 skills:
@@ -15,7 +15,7 @@ destination: "https://github.com/gh-jcastano/cognee"
 Fix the recovery behavior that masks a newer completed dataset processing run
 with an older abandoned run's error status.
 
-**ID:** FR-0012 (Cognee fork scope)
+**ID:** FR-0021 (Cognee fork scope)
 **Status:** Draft
 **Destination:** External Cognee fork
 **Date identified:** 2026-11 (via ProjectMeta TD-0066 investigation)
