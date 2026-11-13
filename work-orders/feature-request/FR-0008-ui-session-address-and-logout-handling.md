@@ -3,19 +3,19 @@ name: FR-0008-ui-session-address-and-logout-handling
 primary: cognee-frontend/src/app/api/local-signout/route.ts
 tests: cognee-frontend/src/app/api/local-signout/__tests__/route.test.ts, cognee/tests/unit/deploy/test_team_deployment.py, cognee/tests/unit/deploy/test_cognee_team_checks.py
 skills: cognee-server, cognee-permissions, cognee-docker
-status: draft
+status: implemented
 priority: Low
 sprint: Q4-October-2026
 assignee: John Castano
-completed_on:
-completion_evidence:
+completed_on: 2026-11-12
+completion_evidence: Automated acceptance checks re-run 2026-11-13 (621 frontend tests, including 7 logout tests; isolated deploy suite increased from 73 to 75 passing tests after integrating origin/main; TypeScript; targeted ESLint; Ruff check and format). Three live-stack criteria remain blocked because Docker is unavailable and WSL is not installed; see Success Criteria.
 workstream_action_item_ref:
 ---
 
 # Feature Request: Make UI logout end the session and keep the UI on one browser address
 
 **ID:** FR-0008
-**Status:** Draft
+**Status:** Implemented (code and automated tests verified 2026-11-13; acceptance incomplete: three live-stack checks blocked)
 **Priority:** Low
 **Raised by:** John Castano
 **Date:** 2026-10-07
@@ -23,11 +23,25 @@ workstream_action_item_ref:
 **Sprint:** Q4-October-2026
 **Assignee:** John Castano
 
+## Delivery plan
+
+**Part 1 (this PR): implementation and automated verification.** Includes the code for both
+technical phases A and B below, deployment configuration, tests and documentation. Eight of
+the eleven top-level acceptance criteria are verified. Merging this part does not mean full
+runtime acceptance or deployment of the logout fix.
+
+**Part 2 (follow-up when Docker is available): live-stack verification.** The requester will
+build the fork UI image locally, bring up the team stack, verify the container's
+`JWT_LIFETIME_SECONDS=900`, observe rejection after a real 15-minute session lifetime, and
+confirm browser logout followed by `users/me 401` and a dashboard sign-in prompt. Record that
+evidence in a follow-up PR before checking the three remaining criteria. No image is published
+by part 1; publishing remains subject to FR-0004 D-6.
+
 ---
 
 ## Problem
 
-Verification task V12 of [FR-0004](FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md) (2026-10-07) found that the browser UI in the team deployment signs a person in but does not sign them out, and that it can send them to an address where sign-in fails. The UI is the published `cognee/cognee-ui` image; the defects are in `cognee-frontend`. Evidence is in the V12 row of FR-0004. Four defects:
+Verification task V12 of [FR-0004](archive/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md) (2026-10-07) found that the browser UI in the team deployment signs a person in but does not sign them out, and that it can send them to an address where sign-in fails. The UI is the published `cognee/cognee-ui` image; the defects are in `cognee-frontend`. Evidence is in the V12 row of FR-0004. Four defects:
 
 1. **Logout does not end the session.** Confirmed by a human test and the API log: `POST /api/v1/auth/logout 200` at 16:06:32Z, then `GET /api/v1/users/me 200` at 16:06:37Z with no login between them; the dashboard opened without a password. Cause from the code: `cognee-frontend/src/app/api/local-signout/route.ts` calls the backend logout from the server, so the backend's delete-cookie header never reaches the browser, then clears a cookie named `fastapiusersauth`. The backend's session cookie is `auth_token` (`cognee/modules/users/authentication/default/default_transport.py`, `AUTH_TOKEN_COOKIE_NAME` unset). The token is a signed JWT with no server-side revocation, and its lifetime is the code default of 3600 s (`JWT_LIFETIME_SECONDS` unset in `get_client_auth_backend.py`). So after "Logout" the account stays open for up to an hour. The session cookie itself was not inspected in the browser.
 2. **Logout sends the browser to `http://0.0.0.0:3000/local-login`.** The same route builds the redirect with `new URL("/local-login", request.url)`, and the standalone server runs with `HOSTNAME=0.0.0.0` (`cognee-frontend/Dockerfile:64`), so `request.url` carries that host.
@@ -36,7 +50,7 @@ Verification task V12 of [FR-0004](FR-0004-projectmeta-local-service-compose-lau
 
 Who is affected: anyone using the UI on a Mac that more than one person can use, or a browser profile that is shared or left open. The measurable cost: an account that appears signed out while still open for up to an hour. API keys, the MCP launcher and the CLI are not affected.
 
-The pre-filled public default password in the sign-in form is a fifth finding from the same test. It is already covered by [FR-0006](FR-0006-host-allowlist-and-ui-default-login-removal.md) (item 4) and is not repeated here.
+The pre-filled public default password in the sign-in form is a fifth finding from the same test. It is already covered by [FR-0006](archive/FR-0006-host-allowlist-and-ui-default-login-removal.md) (item 4) and is not repeated here.
 
 ---
 
@@ -47,14 +61,14 @@ Two phases, so the cheap protection does not wait for a UI image.
 **Phase A: no UI image change.** Limit the exposure in the team deployment itself.
 - Pin a short session lifetime in `distributed/deploy/team/docker-compose.yml` (`JWT_LIFETIME_SECONDS`, working value 900) and add it to the `cognee_team.py check` pins and the compose test.
 - Tell users in the guide to use `http://127.0.0.1:3000` only, never `0.0.0.0` or `localhost`, to retype that address after Logout, and that Logout alone does not end a session.
-- Decide about stable sign-in secrets (see Open Questions). Do not make them stable without the short lifetime, because the restart is currently what ends sessions.
+- Make the three `FASTAPI_USERS_*` signing secrets stable via the keyring (decided below), so a restart no longer ends every session. The 900 s lifetime is the bound while a logout is skipped.
 
-**Phase B: fix `cognee-frontend` and publish an image.** In `local-signout/route.ts`:
+**Phase B: fix `cognee-frontend`.** In `local-signout/route.ts`:
 - Forward the backend logout response's `Set-Cookie` header to the browser, so the cookie that is actually deleted is the one the backend set, whatever `AUTH_TOKEN_COOKIE_NAME` is.
-- Redirect with the host the browser used (the `Host` or `x-forwarded-host` header), or with a relative `Location`, so logout lands on `127.0.0.1` and not `0.0.0.0`.
+- Redirect with a relative `Location: /local-login` (decided below). The route does not read `Host` or `request.url`, so a forged header cannot change the target and `0.0.0.0` never appears.
 - Cover both with route tests.
 
-Phase B changes a file in the fork that ships in an image the team does not build today. The team compose uses `cognee/cognee-ui:${COGNEE_UI_TAG:-latest}`. Using a fixed image means building and publishing a UI image from this fork under the same promotion rule as the API image (FR-0004 D-6). Whether that is worth the cost for a Low item is the first open question.
+Phase B changes a file in the fork that ships in an image the team does not build today. The team compose uses `cognee/cognee-ui:${COGNEE_UI_TAG:-latest}`. **This item is closed as "not built":** no fork UI image was published. The guide documents the local `docker build -t cognee/cognee-ui:fork cognee-frontend` plus `COGNEE_UI_TAG=fork` flow. Publishing an image stays under the FR-0004 D-6 promotion rule and should happen with the next UI change.
 
 Server-side revocation of an issued token (a deny list keyed by token id) is a larger change in `cognee/modules/users/authentication/` and is out of scope; the short lifetime and the cookie fix are the proposed controls.
 
@@ -71,17 +85,19 @@ Server-side revocation of an issued token (a deny list keyed by token id) is a l
 
 ## Acceptance Criteria
 
-- [ ] Phase A: `distributed/deploy/team/docker-compose.yml` sets `JWT_LIFETIME_SECONDS` and the running container shows it (`docker compose exec cognee printenv JWT_LIFETIME_SECONDS`).
-- [ ] Phase A: `cognee_team.py check` reports a changed or missing `JWT_LIFETIME_SECONDS`, with a unit test for each, and `test_team_deployment.py` asserts the compose value.
-- [ ] Phase A: the guide states the `127.0.0.1` rule, the retype-after-Logout step and that Logout alone does not end a session.
-- [ ] Phase A: a manual test shows a session that was left open is rejected after the pinned lifetime (API log: `users/me 401`).
-- [ ] Phase B: after Logout, a request to `/api/v1/users/me` from the same browser returns 401 (API log shows `logout 200` followed by `users/me 401`, not 200), and opening the dashboard asks for a password.
-- [ ] Phase B: Logout redirects to the host the browser used (`http://127.0.0.1:3000/local-login`), not `0.0.0.0`.
-- [ ] Phase B: route tests cover the `Set-Cookie` forwarding, a renamed cookie (`AUTH_TOKEN_COOKIE_NAME` set), a backend that is down, and the redirect host; they fail on the current code and pass after the change.
-- [ ] Phase B: a UI image built from the fork is used by the team compose with the digest rule from FR-0004 D-6, or the item is closed as "not built" with the reason recorded.
-- [ ] The decision on stable sign-in secrets is recorded, and if made, the secrets come from the keyring and are never printed (same pattern as `API_KEY_HASH_SALT`).
-- [ ] FR-0004 V12 and the divergence register point to this FR; the guide matches the final behavior.
-- [ ] `npm test` in `cognee-frontend`, `uv run pytest cognee/tests/unit/deploy`, `ruff check` and `ruff format` pass.
+- [ ] Phase A: `distributed/deploy/team/docker-compose.yml` sets `JWT_LIFETIME_SECONDS` and the running container shows it.
+  - [x] Compose pins `"900"`; `test_compose_pins_required_environment_values` passes (re-verified 2026-11-13).
+  - [ ] The running container reports `900` via `docker compose exec cognee printenv JWT_LIFETIME_SECONDS`. Blocked: Docker is unavailable in this environment.
+- [x] Phase A: `cognee_team.py check` reports a changed, missing or empty `JWT_LIFETIME_SECONDS`, with a unit test for each, and `test_team_deployment.py` asserts the compose value.
+- [x] Phase A: the guide states the `127.0.0.1` rule, the retype-after-Logout step and that Logout alone does not end a session.
+- [ ] Phase A: a manual test shows a session that was left open is rejected after the pinned lifetime (API log: `users/me 401`). Blocked as of 2026-11-13: needs Docker, a live stack and a real 15-minute wait; unit tests do not replace this check.
+- [ ] Phase B: after Logout, a request to `/api/v1/users/me` from the same browser returns 401 (API log shows `logout 200` followed by `users/me 401`, not 200), and opening the dashboard asks for a password. Blocked as of 2026-11-13: needs Docker and the fork UI image in a live stack; mocked route tests do not replace this check.
+- [x] Phase B: Logout redirects to a relative `/local-login`, so the browser stays on the address it used and never sees `0.0.0.0`. Proven by route tests.
+- [x] Phase B: route tests cover the `Set-Cookie` forwarding, a renamed cookie (`AUTH_TOKEN_COOKIE_NAME` set), a backend that is down, and the redirect target; 6 of the 7 fail on the previous route and all 7 pass after the change.
+- [x] Phase B: closed as "not built". No fork UI image was published; the guide documents the local `COGNEE_UI_TAG=fork` build.
+- [x] The decision on stable sign-in secrets is recorded: yes, keyring-backed. The three secrets are generated at `up` (64 bytes), passed at runtime, and never printed or written to `.env`.
+- [x] FR-0004 V12 and the divergence register point to this FR; the guide matches the final behavior.
+- [x] Re-verified 2026-11-13: `npm test -- --runInBand` in `cognee-frontend` (621 tests), `python -m pytest --confcutdir=cognee/tests/unit/deploy cognee/tests/unit/deploy -q` (75 tests after integrating `origin/main`), `tsc --noEmit --incremental false`, targeted ESLint, `ruff check` and `ruff format --check` pass. The isolated deploy command avoids unrelated application-level fixtures and their dependencies. Repository-wide `npm run lint` was previously reported to have unrelated errors and was not re-run in this review.
 
 ---
 
@@ -91,12 +107,12 @@ Server-side revocation of an issued token (a deny list keyed by token id) is a l
 
 - The Phase A compose pin, `check` pin, tests and guide text.
 - The logout route fixes (cookie and redirect) and their tests.
-- A decision on stable `FASTAPI_USERS_*` secrets, with the keyring work if the answer is yes.
-- A fork-built UI image, if the human chooses to build one.
+- A decision on stable `FASTAPI_USERS_*` secrets, with the keyring work (chosen: stable, keyring-backed).
+- A decision on a fork-built UI image (closed as not built; local build documented).
 
 ### Out of scope
 
-- The pre-filled default password and the server routes' `default_password` fallback ([FR-0006](FR-0006-host-allowlist-and-ui-default-login-removal.md)).
+- The pre-filled default password and the server routes' `default_password` fallback ([FR-0006](archive/FR-0006-host-allowlist-and-ui-default-login-removal.md)).
 - Server-side token revocation, a deny list, or switching to server-side sessions.
 - Host-header allowlist for the API and UI (FR-0006).
 - Multi-user sign-in, roles, or tenants in the UI.
@@ -109,20 +125,20 @@ Server-side revocation of an issued token (a deny list keyed by token id) is a l
 
 | File or module | Change type | Notes |
 |----------------|-------------|-------|
-| `cognee-frontend/src/app/api/local-signout/route.ts` | Modify | Forward the backend's `Set-Cookie`; redirect using the browser's host. Phase B. |
-| `cognee-frontend/src/app/api/local-signout/__tests__/route.test.ts` | New | Route tests. Phase B. |
+| `cognee-frontend/src/app/api/local-signout/route.ts` | Modify | Forward the backend's `Set-Cookie`; return a relative `Location: /local-login`. Phase B. |
+| `cognee-frontend/src/app/api/local-signout/__tests__/route.test.ts` | New | Seven route tests. Phase B. |
 | `cognee-frontend/Dockerfile` | Verify | `HOSTNAME=0.0.0.0` (line 64) is why `request.url` carries `0.0.0.0`; do not change the bind address. |
 | `cognee-frontend/src/modules/config/serverRuntimeConfig.ts` | Verify | Source of the server's backend URL; unchanged. |
 | `cognee/modules/users/authentication/default/default_transport.py` | Verify | Cookie name, `SameSite=Lax`, no domain. Unchanged. |
 | `cognee/modules/users/authentication/get_client_auth_backend.py` | Verify | `JWT_LIFETIME_SECONDS` default 3600. Unchanged. |
 | `cognee/modules/users/authentication/get_auth_secret.py` | Verify | Per-process secret behavior. Unchanged. |
-| `distributed/deploy/team/docker-compose.yml` | Modify | `JWT_LIFETIME_SECONDS`; the secrets pass-through if stable secrets are chosen; the UI image reference if a fork image is built. |
-| `distributed/deploy/team/cognee_team.py` | Modify | Pin check; keyring generation of the secrets if chosen. |
-| `cognee/tests/unit/deploy/test_team_deployment.py` | Modify | Assert the compose pin. |
-| `cognee/tests/unit/deploy/test_cognee_team_checks.py` | Modify | Pin and missing-value cases. |
-| `docs/guides/cognee-team-local-deployment.md` | Modify | Address rule, Logout caveat, lifetime. |
+| `distributed/deploy/team/docker-compose.yml` | Modify | `JWT_LIFETIME_SECONDS: "900"` and pass-through entries for the three `FASTAPI_USERS_*` secrets. |
+| `distributed/deploy/team/cognee_team.py` | Modify | Pin check for the lifetime; keyring generation and runtime injection of the three auth-signing secrets. |
+| `cognee/tests/unit/deploy/test_team_deployment.py` | Modify | Assert the compose lifetime and all five secret pass-throughs. |
+| `cognee/tests/unit/deploy/test_cognee_team_checks.py` | Modify | Wrong, missing and empty lifetime; empty/default and no-echo cases for all five secrets; runtime injection test. |
+| `docs/guides/cognee-team-local-deployment.md` | Modify | Address rule, Logout caveat, lifetime, stable-secret and `COGNEE_UI_TAG=fork` guidance. |
 | `docs/divergence-register.md` | Modify | List this FR; tag each change. |
-| `work-orders/feature-request/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md` | Modify | One-line pointer from V12. |
+| `work-orders/feature-request/archive/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md` | Modify | One-line pointer from V12. |
 
 ---
 
@@ -130,9 +146,9 @@ Server-side revocation of an issued token (a deny list keyed by token id) is a l
 
 - **Data flow.** Browser signs in directly against the API (`POST /api/v1/auth/login` with credentials), and the API sets `auth_token`. The UI server's logout route calls the API from the server, so the API's `Set-Cookie` stops at the UI server. The fix is to pass it on.
 - **Shared network.** Since 2026-10-07 the UI container shares the API container's network (`network_mode: service:cognee`) so `http://127.0.0.1:8000` works for the browser and the UI's server routes. Phase A and B keep that.
-- **New configuration.** `JWT_LIFETIME_SECONDS` in the team compose. If stable secrets are chosen, `FASTAPI_USERS_JWT_SECRET` (and the two others) pass through from the keyring at `up`, like `API_KEY_HASH_SALT`.
+- **New configuration.** `JWT_LIFETIME_SECONDS=900` in the team compose. `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET` and `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` pass through from the keyring at `up`, like `API_KEY_HASH_SALT`. Each keyring item name equals its environment variable name.
 - **Public API.** No change to the API. The UI route's behavior changes.
-- **Dependencies.** None added. A fork-built UI image is a new artifact to publish and pin.
+- **Dependencies.** None added. No fork UI image is published; a local build is documented.
 - **ADR.** None. If the UI image is built from the fork, ADR-0027 may need a line in ProjectMeta; that is the human's call.
 - **Performance.** A shorter lifetime means more sign-ins; no scaling effect.
 
@@ -141,8 +157,8 @@ Server-side revocation of an issued token (a deny list keyed by token id) is a l
 ## Security Considerations
 
 - **Authentication and session state.** This is the feature. Today a logged-out session stays valid for up to an hour; the goal is to end it at logout and bound the exposure when logout is skipped.
-- **Secrets.** If stable sign-in secrets are chosen, they are generated into the keyring, passed to the container at runtime, and never printed or written to a file. A stable secret lets sessions survive a restart, so it increases the cost of defect 1 until Phase B ships; do not make them stable first.
-- **Input.** The redirect host comes from a request header. Use only a value that matches the host the server expects (loopback names), or a relative `Location`, so a forged `Host` header cannot make logout redirect off-site (open redirect).
+- **Secrets.** The three sign-in secrets are generated into the keyring, passed to the container at runtime, and never printed or written to a file. A stable secret lets sessions survive a restart, so the 900 s lifetime is the bound when a logout is skipped; the logout route fix closes the normal path.
+- **Input.** The route returns a fixed relative `Location: /local-login` and reads no request header for it, so a forged `Host` header cannot make logout redirect off-site (open redirect).
 - **Cookies.** Deleting a cookie needs the same name, path and domain it was set with. Forwarding the backend's own header avoids a name or domain mismatch.
 - **Outbound requests.** None added; the route already calls the configured backend only.
 - **Supply chain.** A fork-built UI image adds a build and publish step. It needs the same SBOM and one-approval rule as the API image (FR-0004 D-6).
@@ -157,46 +173,111 @@ Server-side revocation of an issued token (a deny list keyed by token id) is a l
 
 - `local-signout` route (Phase B): the backend's `Set-Cookie` header is present on the browser response; the response deletes the cookie named by the backend (default `auth_token`) and a renamed one.
 - Route: a backend that is down or errors still returns a redirect and still clears the cookie.
-- Route: the redirect `Location` uses the request's `Host` (`127.0.0.1:3000`), not `0.0.0.0`, and a forged `Host` is not followed off-site.
+- Route: the redirect `Location` is the relative `/local-login`, never `0.0.0.0`, and a forged `Host`/`x-forwarded-host` does not change it.
 - `cognee_team.py check`: a wrong, missing or empty `JWT_LIFETIME_SECONDS` is reported by name (Phase A).
 - `test_team_deployment.py`: the compose file pins `JWT_LIFETIME_SECONDS`.
 
 ### Integration tests
 
-- On the team stack with the Phase B image: sign in at `127.0.0.1:3000`, click Logout, reopen the dashboard. Expect a sign-in page and an API log of `logout 200` then `users/me 401`.
-- Phase A only: sign in, wait past the pinned lifetime, reload. Expect `users/me 401` and a sign-in page.
+- On the team stack with the Phase B image: sign in at `127.0.0.1:3000`, click Logout, reopen the dashboard. Expect a sign-in page and an API log of `logout 200` then `users/me 401`. Not run in this environment (needs the fork UI image and a live stack).
+- Phase A only: sign in, wait past the pinned lifetime, reload. Expect `users/me 401` and a sign-in page. Not run (needs a live stack and a 15-minute wait).
 
 ### Manual verification steps
 
-1. Re-create the stack with `cognee_team.py up --with-ui`. Confirm `JWT_LIFETIME_SECONDS` in the container.
-2. Sign in at `http://127.0.0.1:3000` with the keyring password (copied with `pbcopy`, not printed).
-3. Click Logout. Note the address you land on.
-4. Open `http://127.0.0.1:3000` again. Record whether the dashboard opens without a password.
-5. Read the API log for the order of `auth/logout` and `users/me` and their status codes.
-6. Sign in again, leave the tab for longer than the pinned lifetime, reload, and record the result.
-7. Clear the clipboard with `pbcopy < /dev/null`.
+1. Re-create the stack with `cognee_team.py up --with-ui`. Confirm `JWT_LIFETIME_SECONDS` in the container and that the three `FASTAPI_USERS_*` variables are non-empty without printing them.
+2. Build the fork UI (`docker build -t cognee/cognee-ui:fork cognee-frontend`) and start with `COGNEE_UI_TAG=fork`.
+3. Sign in at `http://127.0.0.1:3000` with the keyring password (copied with `pbcopy`, not printed).
+4. Click Logout. Note the address you land on.
+5. Open `http://127.0.0.1:3000` again. Record whether the dashboard opens without a password.
+6. Read the API log for the order of `auth/logout` and `users/me` and their status codes.
+7. Sign in again, leave the tab for longer than the pinned lifetime, reload, and record the result.
+8. Clear the clipboard with `pbcopy < /dev/null`.
 
 ---
+
+## Decisions
+
+| Decision | Choice | Why |
+| -------- | ------ | --- |
+| Session lifetime | `JWT_LIFETIME_SECONDS=900` | Bounds a missed logout to 15 minutes without forcing frequent sign-ins. |
+| Auth-signing secrets | Stable, keyring-backed | `up` generates `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET` and `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` at 64 bytes when absent, passes them to Compose at runtime, and never prints them or writes them to `.env`. Item names equal the variable names. A restart no longer ends sessions; the 900 s lifetime is the backstop. |
+| Logout redirect | Relative `Location: /local-login` only | The browser resolves it against the address it used, so `0.0.0.0` never appears. No `Host` parsing means no open-redirect surface. |
+| Fork UI image | Not built or published | Keeps a Low item from adding an image-promotion obligation. The guide documents the local `COGNEE_UI_TAG=fork` build; publishing follows FR-0004 D-6 with the next UI change. |
+| Cookie deletion | Forward the backend `Set-Cookie`, then clear `auth_token` and `fastapiusersauth` | Forwarding keeps the name, path and domain the API used. The fixed names cover a backend that is down, answers 401, or a browser holding the old `fastapiusersauth` cookie. |
+| Unchanged | `HOSTNAME=0.0.0.0`, `SameSite=Lax`, the API logout route | Out of scope; the UI fix does not depend on them. |
+
+## Success Criteria (evidence)
+
+Automated checks run 2026-11-12 on Windows with Node 22.23.5 and a Python 3.14 venv:
+
+| Check | Result |
+| ----- | ------ |
+| `npm test -- local-signout` | 7 passed |
+| Same tests against the previous `route.ts` | 6 of 7 failed (absolute `localhost:3000` redirect, no `auth_token` deletion, no `Set-Cookie` forwarding), 1 passed |
+| `npm test` (full frontend suite) | 63 suites, 621 tests passed |
+| `npx tsc --noEmit` | clean |
+| `npx eslint` on the two changed frontend files | clean |
+| `pytest cognee/tests/unit/deploy` | 73 passed |
+| `ruff check` and `ruff format --check` on the changed Python files | clean |
+
+Not covered in this environment: the live-stack checks (container `printenv`, the 15-minute expiry run, and the logout-then-`users/me 401` run) need Docker and the locally built fork UI image. They remain unchecked in Acceptance Criteria.
+
+### Acceptance review: 2026-11-13
+
+Reviewed all 11 top-level acceptance criteria against the implementation, tests, guide,
+FR-0004 V12 and the divergence register. Eight are checked; three still require live-stack
+evidence. No additional implementation change was identified by this review.
+
+Re-ran checks on Windows using the existing Node 22.23.5 and Python 3.14.10 environments:
+
+| Check | Result |
+| ----- | ------ |
+| `npm test -- --runInBand` in `cognee-frontend` | 63 suites, 621 tests passed, including all 7 logout route tests |
+| `python -m pytest --confcutdir=cognee/tests/unit/deploy cognee/tests/unit/deploy -q` | 73 passed |
+| `tsc --noEmit --incremental false` in `cognee-frontend` | passed |
+| ESLint on `route.ts` and `__tests__/route.test.ts` under `src/app/api/local-signout` | passed |
+| `ruff check` and `ruff format --check` on `cognee_team.py`, `test_team_deployment.py` and `test_cognee_team_checks.py` | passed |
+
+After integrating `origin/main` for the part 1 PR, the deploy suite passes 75 tests, including
+the strict-ingest pin added by FR-0007. The 7 logout route tests, TypeScript, targeted ESLint
+and Ruff were also re-run successfully. No frontend code changed during that integration;
+the full 621-test run above remains the full-suite evidence.
+
+The plain deploy pytest command could not load the application-level `conftest.py` because
+the lightweight environment lacks `python-dotenv`. The isolated command above runs all deploy
+tests without importing those unrelated fixtures. Ruff was restored in that existing temporary
+environment after its missing-module error; no repository dependencies were changed.
+
+Live verification is blocked: `docker version` cannot run because the Docker executable is
+unavailable, no Docker Desktop executable was found in the checked installation locations, and
+`wsl --list --quiet` reports that WSL is not installed. No containers or fork UI image were
+started. These results do not prove browser logout or real-time session expiry.
+
+Before marking acceptance complete, run Manual verification steps 1-8 on a machine with Docker.
+Record the container's `900` value, the logout-then-`users/me 401` sequence and dashboard login
+prompt in the same browser, and a separate `users/me 401` after leaving a session open for more
+than 900 seconds. Keep the three criteria unchecked until that evidence exists. No fork UI
+image was published.
 
 ## Open Questions
 
 | Question | Best guess / status |
 |----------|---------------------|
-| Is a fork-built UI image worth it for a Low item? | Probably not on its own; Phase A bounds the exposure. Build it with the next UI change, or offer the route fix upstream. [unresolved] |
-| Value for `JWT_LIFETIME_SECONDS`. | 900 s. Shorter means more sign-ins. [unresolved] |
-| Make `FASTAPI_USERS_*` secrets stable? | Only together with Phase B, or with the short lifetime. [unresolved] |
-| Should the sign-in page redirect `0.0.0.0` to `127.0.0.1`? | Not proposed; fixing the logout redirect removes the usual path there. [unresolved] |
-| Is the browser cookie `HttpOnly` and is its expiry the JWT lifetime? | Likely, from fastapi-users defaults. Not inspected. [unresolved] |
-| Are there other UI routes that build redirects from `request.url`? | [unresolved]; search `cognee-frontend/src/app` before the change. |
-| Is the upstream `cognee-ui` image built from the same source as this fork's `cognee-frontend`? | Assumed (`.github/workflows/dockerhub-ui.yml`). [unresolved] |
-| Upstream tagging. | Route fix `upstream-candidate`; team compose pins `proprietary`. [unresolved] |
+| Is a fork-built UI image worth it for a Low item? | No on its own. Closed as not built; build locally with `COGNEE_UI_TAG=fork`, publish with the next UI change under FR-0004 D-6. [resolved] |
+| Value for `JWT_LIFETIME_SECONDS`. | 900 s, pinned in compose and checked by `cognee_team.py check`. [resolved] |
+| Make `FASTAPI_USERS_*` secrets stable? | Yes: keyring-backed, generated at 64 bytes, passed at runtime, never printed. [resolved] |
+| Should the sign-in page redirect `0.0.0.0` to `127.0.0.1`? | Not proposed. The relative logout redirect removes the usual path there, and the guide says to use `127.0.0.1` only. [resolved] |
+| Is the browser cookie `HttpOnly` and is its expiry the JWT lifetime? | `cookie_httponly=True` in `default_transport.py`; `cookie_max_age` is unset, so it is a session cookie and the JWT's 900 s expiry is the real bound. Not inspected in a live browser. [resolved by code] |
+| Are there other UI routes that build redirects from `request.url`? | No. `local-signout/route.ts` was the only match; it no longer does. [resolved] |
+| Is the upstream `cognee-ui` image built from the same source as this fork's `cognee-frontend`? | Assumed (`.github/workflows/dockerhub-ui.yml`). Not needed while the fork image is not published. [unresolved] |
+| Upstream tagging. | Route fix `upstream-candidate`; team compose pins and keyring work `proprietary`. [resolved] |
 
 ---
 
 ## References
 
-- [FR-0004](FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md): verification task V12 and decision D-10 (amended 2026-10-07).
-- [FR-0006](FR-0006-host-allowlist-and-ui-default-login-removal.md): pre-filled default password and the UI's literal default.
+- [FR-0004](archive/FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md): verification task V12 and decision D-10 (amended 2026-10-07).
+- [FR-0006](archive/FR-0006-host-allowlist-and-ui-default-login-removal.md): pre-filled default password and the UI's literal default.
 - [FR-0007](archive/FR-0007-server-side-ingest-path-and-ignore-enforcement.md): sibling hardening.
 - `cognee-frontend/src/app/api/local-signout/route.ts`, `cognee-frontend/src/app/(auth)/local-login/partials/LocalSignInForm.tsx`, `cognee-frontend/Dockerfile`, `.github/workflows/dockerhub-ui.yml`.
 - `cognee/modules/users/authentication/default/default_transport.py`, `get_client_auth_backend.py`, `get_auth_secret.py`.

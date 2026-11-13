@@ -31,7 +31,7 @@ git diff --name-status upstream/main...main   # after it
 | FR-0005 | cognee-mcp dataset IDs for read-only keys | implemented | upstream-candidate |
 | FR-0006 | Host allow-list and UI default-login removal | implemented | upstream-candidate |
 | FR-0007 | Server-side ingest path and ignore enforcement | implemented | gaps 1,3 upstream-candidate; gap 2 proprietary |
-| FR-0008 | UI session address and logout handling | draft | unresolved (route fix upstream-candidate, compose pins proprietary) |
+| FR-0008 | UI session address and logout handling | implemented (part 1; Docker validation pending in part 2) | upstream-candidate (route fix), proprietary (compose pins and keyring) |
 | FR-0009 | Restrict dataset creation for read-only users | draft | upstream-candidate |
 | FR-0010 | Local extraction Apple GPU (MPS) option | draft | unresolved |
 | FR-0011 | Git repository markdown ingestion and ignore rules | draft | unresolved |
@@ -72,6 +72,7 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee-frontend/src/app/api/schema/provenance/route.ts` | FR-0006 | No built-in default password |
 | `cognee-frontend/src/app/api/schema-provenance/route.ts` | FR-0006 | No built-in default password |
 | `cognee-frontend/src/app/(auth)/local-login/partials/LocalSignInForm.tsx` | FR-0006 | No prefilled password |
+| `cognee-frontend/src/app/api/local-signout/route.ts` | FR-0008 | Forward API cookie deletion; relative `/local-login` redirect |
 | `cognee/infrastructure/files/utils/local_path_safety.py` | FR-0007 | Strict ingest flag, path-shaped classifier, caller-ingest root policy (internal allowlist unchanged) |
 | `cognee/tasks/ingestion/save_data_item_to_storage.py` | FR-0007 | Refuse disallowed/path-shaped caller ingest in strict mode (no text fallback), 400 |
 | `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0007 | Strict named-file built-in+global deny and refuse path-shaped unresolved/outside entries |
@@ -102,19 +103,20 @@ These paths do not exist upstream.
 
 | Path | FR | Purpose |
 | ---- | -- | ------- |
-| `distributed/deploy/team/` (`docker-compose.yml`, `cognee_team.py`, `global.cogneeignore`, `.gitignore`) | FR-0004 | Team-local stack and lifecycle wrapper |
+| `distributed/deploy/team/` (`docker-compose.yml`, `cognee_team.py`, `global.cogneeignore`, `.gitignore`) | FR-0004, FR-0008 | Team-local stack and lifecycle wrapper; session lifetime pin and stable auth secrets |
 | `scripts/cognee_ingest.py` | FR-0004 | Guarded ingestion with gitleaks preflight |
 | `scripts/cognee-mcp-launch/` | FR-0004 | Keyring-backed stdio MCP launcher |
 | `scripts/macos_psycopg2_env.sh`, `scripts/pypdf-search.py` | none | Local helper scripts |
 | `cognee/api/trusted_hosts.py` | FR-0006 | Host-header allow-list |
 | `cognee-frontend/src/modules/config/hostAllowlist.ts`, `defaultUserPassword.ts` and tests | FR-0006 | UI host allow-list and password handling |
 | `cognee-frontend/src/app/api/__tests__/defaultUserLogin.test.ts` | FR-0006 | UI login tests |
+| `cognee-frontend/src/app/api/local-signout/__tests__/route.test.ts` | FR-0008 | Logout cookie and redirect tests |
 | `cognee/tasks/ingestion/ignore.py` | FR-0003 | `CogneeIgnore` matcher |
 | `cognee/cli/commands/telemetry_command.py` | FR-0001 | `cognee-cli telemetry pseudonym` |
 | `cognee-mcp/src/_deps.py`, `cognee-mcp/src/_mode.py` | FR-0016 | Light imports in API mode |
 | `cognee-mcp/tests/test_cognee_client_dataset_ids.py` | FR-0005 | Tests |
 | `cognee-mcp/tests/test_api_mode_import_light.py` | FR-0016 | Tests |
-| `cognee/tests/unit/deploy/` | FR-0004 | Team stack, check and ingest tests |
+| `cognee/tests/unit/deploy/` | FR-0004, FR-0008 | Team stack, check and ingest tests |
 | `cognee/tests/unit/api/test_trusted_hosts.py` | FR-0006 | Tests |
 | `cognee/tests/unit/tasks/ingestion/test_cogneeignore.py`, `test_resolve_data_directories_os_metadata.py` | FR-0003, chore | Tests |
 | `cognee/tests/cli_tests/cli_unit_tests/test_cli_ignore_flags.py` | FR-0003 | Tests |
@@ -122,7 +124,7 @@ These paths do not exist upstream.
 | `__init__.py` files under `cognee/tests/unit/` and `cognee/tests/integration/` | FR-0002 | Package markers that prevent basename collisions |
 | `examples/guides/telemetry_pseudonym.py` | FR-0001 | Example |
 | `docs/divergence-register.md` | none | This register |
-| `docs/guides/cognee-team-local-deployment.md` | FR-0004 | Team runbook |
+| `docs/guides/cognee-team-local-deployment.md` | FR-0004, FR-0008 | Team runbook |
 | `docs/guides/cognee-fork-upstream-sync.md` | none | Upstream merge workflow |
 | `docs/guides/cognee-anthropic-enterprise-api-setup.md` | none | Anthropic key setup |
 | `docs/guides/local-macos-securityreview-setup.md` | none | macOS developer setup |
@@ -139,6 +141,10 @@ These paths do not exist upstream.
   password in the UI. The default list is loopback plus `cognee`, so a deployment reached by
   another host name must set `ALLOWED_HOSTS` or `*`.
 - FR-0009: refuse dataset creation for read-only users.
+- FR-0008: forward the API's logout `Set-Cookie` to the browser and return a relative
+  `/local-login` redirect, so Logout ends the session and keeps the browser on the address it
+  used. The 900-second lifetime and keyring-backed auth secrets are team-compose policy, not
+  upstream candidates.
 - From FR-0004: loopback-only defaults for local Compose publishes, `DEBUG` as an explicit
   toggle, `redisinsight` behind a profile, documented empty `CORS_ALLOWED_ORIGINS` fallback, and
   local auth-scheme defaults for `cognee-mcp` against loopback APIs.

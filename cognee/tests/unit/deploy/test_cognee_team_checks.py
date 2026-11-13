@@ -37,7 +37,13 @@ def load_team_module() -> types.ModuleType:
 
 team = load_team_module()
 
-GOOD_SECRETS = {"API_KEY_HASH_SALT": "a-long-random-salt", "DEFAULT_USER_PASSWORD": "a-long-pass"}
+GOOD_SECRETS = {
+    "API_KEY_HASH_SALT": "a-long-random-salt",
+    "DEFAULT_USER_PASSWORD": "a-long-pass",
+    "FASTAPI_USERS_JWT_SECRET": "a-long-jwt-secret",
+    "FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET": "a-long-reset-secret",
+    "FASTAPI_USERS_VERIFICATION_TOKEN_SECRET": "a-long-verification-secret",
+}
 
 
 def good_env() -> dict[str, str]:
@@ -45,6 +51,7 @@ def good_env() -> dict[str, str]:
         "REQUIRE_AUTHENTICATION": "true",
         "ENABLE_BACKEND_ACCESS_CONTROL": "true",
         "HASH_API_KEY": "true",
+        "JWT_LIFETIME_SECONDS": "900",
         "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
         "COGNEE_STRICT_INGEST_PATHS": "true",
         "CORS_ALLOWED_ORIGINS": "http://127.0.0.1:3000",
@@ -67,6 +74,7 @@ WRONG_VALUES = {
     "REQUIRE_AUTHENTICATION": "false",
     "ENABLE_BACKEND_ACCESS_CONTROL": "false",
     "HASH_API_KEY": "false",
+    "JWT_LIFETIME_SECONDS": "3600",
     "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/",
     "COGNEE_STRICT_INGEST_PATHS": "false",
     "CORS_ALLOWED_ORIGINS": "*",
@@ -115,7 +123,7 @@ def test_a_missing_pin_is_reported(key: str) -> None:
         assert any(item.startswith(key) for item in mismatches)
 
 
-@pytest.mark.parametrize("secret_key", ["API_KEY_HASH_SALT", "DEFAULT_USER_PASSWORD"])
+@pytest.mark.parametrize("secret_key", sorted(GOOD_SECRETS))
 @pytest.mark.parametrize("bad_value", ["", "cognee-api-key-v1", "default_password"])
 def test_empty_or_published_default_secret_is_reported_without_echoing_it(
     secret_key: str, bad_value: str
@@ -130,11 +138,41 @@ def test_empty_or_published_default_secret_is_reported_without_echoing_it(
     assert bad_value == "" or bad_value not in mismatches[0]
 
 
+def test_an_empty_jwt_lifetime_is_reported() -> None:
+    env = good_env()
+    env["JWT_LIFETIME_SECONDS"] = ""
+
+    mismatches = team.collect_pin_mismatches(env)
+
+    assert len(mismatches) == 1
+    assert mismatches[0].startswith("JWT_LIFETIME_SECONDS")
+
+
 def test_real_secret_values_are_never_echoed() -> None:
     env = good_env()
     env["HASH_API_KEY"] = "false"
 
-    assert all("a-long-random-salt" not in item for item in team.collect_pin_mismatches(env))
+    mismatches = team.collect_pin_mismatches(env)
+    for secret_value in GOOD_SECRETS.values():
+        assert all(secret_value not in item for item in mismatches)
+
+
+def test_compose_runtime_env_injects_every_auth_signing_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: dict[str, int | None] = {}
+
+    def fake_keyring_value(key_name: str, num_bytes: int = 24) -> str:
+        requested[key_name] = num_bytes
+        return f"value-for-{key_name}"
+
+    monkeypatch.setattr(team, "get_or_create_keyring_value", fake_keyring_value)
+
+    runtime_env = team.compose_runtime_env()
+
+    for secret_name in team.AUTH_SIGNING_SECRETS:
+        assert runtime_env[secret_name] == f"value-for-{secret_name}"
+        assert requested[secret_name] == 64
 
 
 def test_check_pins_agree_with_the_literal_values_in_the_compose_file() -> None:

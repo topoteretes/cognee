@@ -64,6 +64,7 @@ def test_compose_pins_required_environment_values() -> None:
         "REQUIRE_AUTHENTICATION": "true",
         "ENABLE_BACKEND_ACCESS_CONTROL": "true",
         "HASH_API_KEY": "true",
+        "JWT_LIFETIME_SECONDS": "900",
         "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
         "COGNEE_STRICT_INGEST_PATHS": "true",
         "CORS_ALLOWED_ORIGINS": "http://127.0.0.1:3000",
@@ -82,8 +83,14 @@ def test_compose_pins_required_environment_values() -> None:
         assert cognee_env.get(key, "") == expected
 
     # Secret-bearing values must be pass-through only (no committed literals).
-    assert cognee_env.get("DEFAULT_USER_PASSWORD") is None
-    assert cognee_env.get("API_KEY_HASH_SALT") is None
+    for secret_key in (
+        "DEFAULT_USER_PASSWORD",
+        "API_KEY_HASH_SALT",
+        "FASTAPI_USERS_JWT_SECRET",
+        "FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET",
+        "FASTAPI_USERS_VERIFICATION_TOKEN_SECRET",
+    ):
+        assert cognee_env.get(secret_key) is None, secret_key
 
 
 def test_frontend_has_no_default_user_password_env() -> None:

@@ -22,6 +22,15 @@ KEY_WRITE_API_KEY = "COGNEE_WRITE_API_KEY"
 KEY_DEFAULT_USER_PASSWORD = "COGNEE_DEFAULT_USER_PASSWORD"
 KEY_API_KEY_HASH_SALT = "COGNEE_API_KEY_HASH_SALT"
 
+# Stable auth-signing secrets. Generated into the keyring if absent and passed
+# to Compose at runtime, so sessions survive a restart without the values ever
+# being written to .env or printed.
+AUTH_SIGNING_SECRETS = (
+    "FASTAPI_USERS_JWT_SECRET",
+    "FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET",
+    "FASTAPI_USERS_VERIFICATION_TOKEN_SECRET",
+)
+
 # Published defaults; a deployment that still uses one has no secret at all (D-3).
 PUBLIC_DEFAULT_SECRETS = {"", "cognee-api-key-v1", "default_password"}
 
@@ -137,6 +146,8 @@ def compose_runtime_env() -> dict[str, str]:
     # Secrets stay in the keyring and are injected into Compose at runtime only.
     runtime_env["DEFAULT_USER_PASSWORD"] = get_or_create_keyring_value(KEY_DEFAULT_USER_PASSWORD)
     runtime_env["API_KEY_HASH_SALT"] = get_or_create_keyring_value(KEY_API_KEY_HASH_SALT)
+    for secret_name in AUTH_SIGNING_SECRETS:
+        runtime_env[secret_name] = get_or_create_keyring_value(secret_name, num_bytes=64)
 
     return runtime_env
 
@@ -224,6 +235,7 @@ def collect_pin_mismatches(container_env: dict[str, str]) -> list[str]:
         "REQUIRE_AUTHENTICATION": "true",
         "ENABLE_BACKEND_ACCESS_CONTROL": "true",
         "HASH_API_KEY": "true",
+        "JWT_LIFETIME_SECONDS": "900",
         "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
         "COGNEE_STRICT_INGEST_PATHS": "true",
         "CORS_ALLOWED_ORIGINS": "http://127.0.0.1:3000",
@@ -245,7 +257,7 @@ def collect_pin_mismatches(container_env: dict[str, str]) -> list[str]:
             mismatches.append(f"{key} expected {expected_value!r}, got {(actual or '')!r}")
 
     # Never echo these values: report only that they are empty or a published default.
-    for secret_key in ("API_KEY_HASH_SALT", "DEFAULT_USER_PASSWORD"):
+    for secret_key in ("API_KEY_HASH_SALT", "DEFAULT_USER_PASSWORD", *AUTH_SIGNING_SECRETS):
         if container_env.get(secret_key, "") in PUBLIC_DEFAULT_SECRETS:
             mismatches.append(f"{secret_key} is empty or a published default value")
     return mismatches
@@ -348,6 +360,8 @@ def command_up(args: argparse.Namespace) -> None:
     # Ensure required keyring entries exist before the stack starts.
     get_or_create_keyring_value(KEY_DEFAULT_USER_PASSWORD)
     get_or_create_keyring_value(KEY_API_KEY_HASH_SALT)
+    for secret_name in AUTH_SIGNING_SECRETS:
+        get_or_create_keyring_value(secret_name, num_bytes=64)
 
     ensure_docker_running()
 

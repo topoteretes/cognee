@@ -28,7 +28,7 @@ docker build -t cognee-team:dev .
 ```
 
 The UI image defaults to upstream `cognee/cognee-ui:latest`, which lacks this fork's UI changes
-(FR-0006). To run the fork's UI, build it and set `COGNEE_UI_TAG` on `up`:
+(FR-0006, FR-0008). To run the fork's UI, build it and set `COGNEE_UI_TAG` on `up`:
 
 ```bash
 docker build -t cognee/cognee-ui:fork cognee-frontend
@@ -144,6 +144,37 @@ Run policy checks only:
 ```bash
 uv run --with keyring distributed/deploy/team/cognee_team.py check
 ```
+
+## Sign-in and Logout
+
+Use one browser address for the UI: `http://127.0.0.1:<port>` (default `http://127.0.0.1:3000`).
+Do not open it as `http://0.0.0.0:3000` or `http://localhost:3000`. `0.0.0.0` is the container's
+bind address, not a browser address, and `localhost` is a different site from `127.0.0.1` for the
+API's `SameSite=Lax` cookie, so sign-in reports a failure even when the password is correct.
+
+Session lifetime is pinned to 15 minutes:
+
+- `docker-compose.yml` sets `JWT_LIFETIME_SECONDS: "900"` and `cognee_team.py check` fails if the
+  container reports any other value, including a missing or empty one.
+- After 900 seconds the API rejects the token and the dashboard asks for the password again.
+- The issued token is not revoked server-side, so a copied token stays valid until expiry; the
+  short lifetime bounds that.
+
+The API signs sessions with three stable secrets: `FASTAPI_USERS_JWT_SECRET`,
+`FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET` and `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET`.
+`up` generates each into the keyring (item name equals the variable name) when absent and passes
+it to Compose at runtime. The values are never printed and never written to `.env`, so sessions
+survive a restart. Rotate one with:
+
+```bash
+python -m keyring set cognee-team FASTAPI_USERS_JWT_SECRET
+```
+
+With the fork UI image (`COGNEE_UI_TAG=fork`), Logout ends the session immediately: the UI route
+forwards the API's cookie deletion to the browser and redirects to a relative `/local-login`, so
+the browser stays on the address it used. With upstream `cognee/cognee-ui:latest`, Logout still
+clears the wrong cookie and can land on `http://0.0.0.0:3000/local-login`; retype
+`http://127.0.0.1:3000` after Logout and the pinned lifetime ends the session.
 
 ## Configure MCP Clients
 
@@ -337,6 +368,10 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
   `http://127.0.0.1:<port>`, which is how the team file sets it. Re-run `cognee_team.py up
   --with-ui` so both containers are re-created. The UI is published on `127.0.0.1:3000` by the API
   service, not by the UI container.
+- Logout lands on `http://0.0.0.0:3000/local-login`, or the dashboard opens without a password
+  after Logout: the upstream UI image is in use. Build the fork UI and start with
+  `COGNEE_UI_TAG=fork` (see "Build the Images"). If sign-in fails after opening the UI at
+  `0.0.0.0` or `localhost`, reopen it at `http://127.0.0.1:3000`.
 - A desktop app reports `cognee-mcp is not installed or not on PATH`: set `env.PATH` in the
   client entry as described under "Desktop apps on macOS".
 - A client returns data the service does not hold, or `recall` shows `direct mode` in its log:
