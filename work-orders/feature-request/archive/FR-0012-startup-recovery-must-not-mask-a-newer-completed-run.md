@@ -3,25 +3,25 @@ name: FR-0012-startup-recovery-must-not-mask-a-newer-completed-run
 primary: cognee/modules/cognify/recovery.py
 tests: cognee/tests/integration/tasks/test_cognify_rollback_recovery.py
 skills: cognee-server
-status: draft
-priority:
-sprint:
-assignee:
-completed_on:
-completion_evidence:
+status: implemented
+priority: High
+sprint: Q4-Nov-2026
+assignee: John Castano
+completed_on: 2026-11-13
+completion_evidence: "Option B (run-based status ranking) on branch fix/fr-0012-run-based-status: cognee/modules/pipelines/methods/get_pipeline_run_by_dataset.py; cognee/tests/integration/tasks/test_cognify_rollback_recovery.py; cognee/tests/unit/modules/pipelines/test_latest_run_status.py"
 workstream_action_item_ref:
 ---
 
 # Feature Request: Stop startup recovery from masking a newer completed run with an ERRORED status
 
 **ID:** FR-0012
-**Status:** Draft
+**Status:** Implemented (2026-11-13)
 **Priority:**
 **Raised by:** John Castano
 **Date:** 2026-10-07
 **Target milestone:**
-**Sprint:**
-**Assignee:**
+**Sprint:** Q4-Nov-2026
+**Assignee:** John Castano
 
 ---
 
@@ -54,13 +54,22 @@ Cost of not doing this: a false failure signal on a dataset whose data is comple
 
 ## Proposed Solution
 
-Keep closing abandoned runs. Change what the dataset status reports so a closed-abandoned run cannot hide a newer completed one. Candidates (the implementer should choose after reading the consumers listed under Affected Components):
+Keep closing abandoned runs. Change what the dataset status reports so a closed-abandoned run cannot hide a newer completed one.
+
+**Implementation chosen: Option B (2026-11-13).** `_latest_run_per_dataset_query` now ranks by the
+run's start time (`started_at`, carried onto every terminal row; `created_at` fallback for legacy
+rows), then by `created_at` and `id` as tiebreakers. This fixes every caller at once and repairs
+already-masked rows without a data migration, because recovery's ERRORED row already carries the
+abandoned run's `started_at`.
+
+Candidates considered:
 
 - **Option A — Stamp the closing row at the run's last activity.** Let `log_pipeline_run_error` take an optional `created_at` and have `_close_as_abandoned` pass the abandoned run's last row time. The closing row then sorts before the newer `COMPLETED` row, and the status reads `COMPLETED`. The run gate still sees the abandoned run closed. The activity feed would show the abandonment at the run's own time, not recovery time. [TBD: whether the feed needs the recovery time as well; a separate field may be needed.]
 - **Option B — Change the status query.** Rank rows by run, not by row: take each dataset's latest run by its start, then that run's newest row. An `AbandonedPipelineRunError` row from an older run then cannot outrank a newer run. Touches every caller of `_latest_run_per_dataset_query`.
 - **Option C — Leave the data, document the behaviour.** Not recommended: the status stays misleading.
 
-Existing masked rows (like the one above) are not repaired by A or B for runs already recorded under option A's new stamping. [TBD: whether a one-off repair is needed; option B repairs them for free because it changes the query, not the data.]
+Existing masked rows (like the one above) are repaired by Option B without a migration: the query
+change alone re-ranks them, since recovery already copied `started_at` onto the ERRORED row.
 
 ---
 
@@ -74,14 +83,14 @@ Existing masked rows (like the one above) are not repaired by A or B for runs al
 
 ## Acceptance Criteria
 
-- [ ] With an abandoned `STARTED` run followed by a newer run that reaches `COMPLETED`, after `recover_stale_pipeline_runs_on_startup()` the dataset's status (via `get_pipeline_status` and `get_pipeline_run_by_dataset`) is `DATASET_PROCESSING_COMPLETED`.
-- [ ] The abandoned run is still closed: its run id has an `ERRORED` row with `error_class == "AbandonedPipelineRunError"`, and `get_unterminated_pipeline_runs()` no longer returns it.
-- [ ] With an abandoned run and no newer run, the dataset status is still `ERRORED` (nothing to mask), and the run gate does not report it as in progress.
-- [ ] A second startup does not write a second closing row for the same run (existing idempotence preserved).
-- [ ] `test_startup_recovery_finds_a_run_buried_under_a_newer_completed_run` is updated to assert the new, intended ordering. The assertion at line 560 changes or is replaced, with a comment stating the reason.
-- [ ] The activity feed still shows the run as abandoned.
-- [ ] Callers of the changed query behave as before for datasets with no abandoned runs (graph counts, live updates, recall state, `get_pipeline_progress`).
-- [ ] `ruff check` and `ruff format` are clean on changed files, and the integration tests in `test_cognify_rollback_recovery.py` pass.
+- [x] With an abandoned `STARTED` run followed by a newer run that reaches `COMPLETED`, after `recover_stale_pipeline_runs_on_startup()` the dataset's status (via `get_pipeline_status` and `get_pipeline_run_by_dataset`) is `DATASET_PROCESSING_COMPLETED`.
+- [x] The abandoned run is still closed: its run id has an `ERRORED` row with `error_class == "AbandonedPipelineRunError"`, and `get_unterminated_pipeline_runs()` no longer returns it.
+- [x] With an abandoned run and no newer run, the dataset status is still `ERRORED` (nothing to mask), and the run gate does not report it as in progress.
+- [x] A second startup does not write a second closing row for the same run (existing idempotence preserved).
+- [x] `test_startup_recovery_finds_a_run_buried_under_a_newer_completed_run` is updated to assert the new, intended ordering. The old `rows[-1]` assertion is replaced with `get_pipeline_status` checks plus a comment stating the reason.
+- [x] The activity feed still shows the run as abandoned: recovery still writes the ERRORED row and the feed's ordering is unchanged.
+- [x] Callers of the changed query behave as before for datasets with no abandoned runs (graph counts, live updates, recall state, `get_pipeline_progress`); covered by the existing caller unit suites.
+- [x] `ruff check` and `ruff format` are clean on changed files, and the integration tests in `test_cognify_rollback_recovery.py` pass (10 passed).
 
 ---
 
@@ -105,15 +114,16 @@ Existing masked rows (like the one above) are not repaired by A or B for runs al
 
 | File or module | Change type | Notes |
 |----------------|-------------|-------|
-| `cognee/modules/cognify/recovery.py` | Modify (option A) | `_close_as_abandoned` (`:127`) writes the closing row via `log_pipeline_run_error` |
-| `cognee/modules/pipelines/operations/log_pipeline_run_error.py` | Modify (option A) | Signature has no `created_at`; add an optional one |
-| `cognee/modules/pipelines/methods/get_pipeline_run_by_dataset.py` | Modify (option B) / Review | `_latest_run_per_dataset_query` (`:11`) ranks by `created_at desc`; `get_unterminated_pipeline_runs` (`:63`) |
+| `cognee/modules/cognify/recovery.py` | Unchanged | `_close_as_abandoned` (`:127`) still writes the closing ERRORED row; it already carries `started_at` |
+| `cognee/modules/pipelines/operations/log_pipeline_run_error.py` | Unchanged | No `created_at` parameter needed under Option B |
+| `cognee/modules/pipelines/methods/get_pipeline_run_by_dataset.py` | Modified | `_latest_run_per_dataset_query` (`:11`) now ranks by `coalesce(started_at, created_at) desc`, then `created_at`, `id`; `get_unterminated_pipeline_runs` (`:63`) unchanged |
 | `cognee/modules/pipelines/operations/get_pipeline_status.py` | Review | `get_pipeline_status`, `get_pipeline_progress` |
 | `cognee/modules/data/methods/get_datasets_graph_counts.py` | Review | Uses the latest-run query (`_get_latest_cognify_runs`) |
 | `cognee/api/v1/visualize/live_updates.py` | Review | Uses it to find the latest completed run |
 | `cognee-mcp/src/cognee_client.py` | Review | `get_recall_state` reads the latest run |
-| `cognee/tests/integration/tasks/test_cognify_rollback_recovery.py` | Modify | Test at `:488` asserts the current ordering at `:560` |
-| `docs/guides/cognee-team-local-deployment.md` | Modify | One note on dataset status versus item state |
+| `cognee/tests/integration/tasks/test_cognify_rollback_recovery.py` | Modified | Regression test asserts run-based ordering; new genuine-failure case |
+| `cognee/tests/unit/modules/pipelines/test_latest_run_status.py` | Added | Query ranking: masking, genuine latest failure, in-flight newer run, legacy fallback |
+| `docs/guides/cognee-team-local-deployment.md` | Modified | One note on dataset status versus item state |
 
 (Caller list from a graph trace of `_latest_run_per_dataset_query`, 2026-10-07. Whether each caller is actually affected was not tested.)
 
@@ -121,11 +131,11 @@ Existing masked rows (like the one above) are not repaired by A or B for runs al
 
 ## Architecture Notes
 
-- **Data flow:** only which row counts as "latest" changes (option B) or the timestamp on one row (option A). No schema change is expected.
+- **Data flow:** only which row counts as "latest" changes (Option B). No schema change, no data migration.
 - **No new dependency, config key, or public API.**
-- **Compatibility:** option A changes `created_at` semantics for the abandonment row only. Anything that orders or filters the activity feed by that column should be checked.
-- **ADR:** none expected. [TBD — confirm after reading the consumers.]
-- **Performance:** option B adds a ranking step to a query that already uses a window function. Negligible at this scale; confirm on a dataset with many runs.
+- **Compatibility:** the abandonment ERRORED row is still written, so the activity feed and anything ordering by `created_at` are unchanged. Status consumers now follow the run's start, not the row's write time.
+- **ADR:** none needed.
+- **Performance:** the window function's ORDER BY uses `coalesce(started_at, created_at)`; no extra pass. Negligible at this scale.
 
 ---
 
@@ -162,12 +172,12 @@ None identified. The change touches run-status ordering only. It accepts no user
 
 | Question | Best guess / status |
 |----------|---------------------|
-| Was the masking intended? The test asserts `rows[-1]` is the abandoned run's `ERRORED` row, but no comment says why. | [unresolved] Ask whoever wrote the recovery module; the docstring only promises the run is found and closed |
-| Option A or B? | [unresolved] A is a one-row change; B fixes the semantics for all callers and repairs existing rows |
-| Do the activity feed or other consumers need the recovery time as well as the run's own time? | [unresolved] |
-| Do other consumers of the latest-run query (graph counts, live updates, `get_recall_state`) show wrong data today when a dataset is masked? | [unresolved] Not tested |
-| Does an existing stack need a data repair? | [unresolved] Not needed for option B |
-| Why does the closing row (22:44:05) precede the container's recorded start (22:45:13)? | [unresolved] |
+| Was the masking intended? The test asserts `rows[-1]` is the abandoned run's `ERRORED` row, but no comment says why. | [resolved — implementation] The docstring only promises the run is found and closed; the masking was an artifact of `created_at` ordering. The regression test now asserts the intended `COMPLETED` status. |
+| Option A or B? | [resolved — Option B] Fixes all callers at once and repairs existing masked rows without a migration. |
+| Do the activity feed or other consumers need the recovery time as well as the run's own time? | [resolved] Feed readers order by `created_at` and still see the ERRORED row at recovery time; Option B leaves them untouched. |
+| Do other consumers of the latest-run query (graph counts, live updates, `get_recall_state`) show wrong data today when a dataset is masked? | [resolved — yes, before this change] They all read `_latest_run_per_dataset_query`, so they now follow the newer completed run. Existing caller suites pass. |
+| Does an existing stack need a data repair? | [resolved] No; Option B changes only the query. |
+| Why does the closing row (22:44:05) precede the container's recorded start (22:45:13)? | [unresolved — not part of this FR] |
 
 ---
 
@@ -180,5 +190,6 @@ Skip: `workstream_action_item_ref` is empty and this work-order is not part of a
 ## References
 
 - Evidence, 2026-10-07: read-only query of `/cognee-storage/system/databases/cognee_db` in the `cognee-team` container (`pipeline_runs` rows above; per-item `pipeline_status` for `HR-Docs`: 51 of 51 `DATA_ITEM_PROCESSING_COMPLETED`).
-- Code: `cognee/modules/cognify/recovery.py:48-144`, `cognee/modules/pipelines/methods/get_pipeline_run_by_dataset.py:11-94`, `cognee/modules/pipelines/operations/log_pipeline_run_error.py`, `cognee/tests/integration/tasks/test_cognify_rollback_recovery.py:488-565`.
+- Code: `cognee/modules/cognify/recovery.py:48-144`, `cognee/modules/pipelines/methods/get_pipeline_run_by_dataset.py:11-37`, `cognee/modules/pipelines/operations/log_pipeline_run_error.py`.
+- Tests: `cognee/tests/integration/tasks/test_cognify_rollback_recovery.py` (buried-run and genuine-failure cases); `cognee/tests/unit/modules/pipelines/test_latest_run_status.py`.
 - Related: [FR-0010](FR-0010-local-extraction-apple-gpu-mps-option.md) (memory and speed of local extraction, the likely reason workers die).

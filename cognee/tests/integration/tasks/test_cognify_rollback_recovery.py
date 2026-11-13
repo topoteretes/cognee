@@ -26,7 +26,9 @@ from cognee.modules.data.methods import create_authorized_dataset
 from cognee.modules.data.models import Data
 from cognee.modules.engine.operations.setup import setup as engine_setup
 from cognee.modules.graph.models import Edge, Node
+from cognee.modules.pipelines.methods import get_pipeline_run_by_dataset
 from cognee.modules.pipelines.models import PipelineContext, PipelineRun, PipelineRunStatus
+from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_status
 from cognee.modules.pipelines.tasks.task import Task
 from cognee.modules.users.methods import create_user, get_default_user
 from cognee.tasks.storage.add_data_points import add_data_points
@@ -417,6 +419,10 @@ async def test_cognify_startup_recovery_rolls_back_stale_started_runs(clean_test
     assert newest.status == PipelineRunStatus.DATASET_PROCESSING_ERRORED
     assert newest.error_class == "AbandonedPipelineRunError"
 
+    # With no newer run to mask, the abandoned run is the dataset status.
+    statuses = await get_pipeline_status([dataset.id], "cognify_pipeline")
+    assert statuses[str(dataset.id)] == PipelineRunStatus.DATASET_PROCESSING_ERRORED
+
 
 @pytest.mark.asyncio
 async def test_startup_recovery_closes_stale_runs_of_every_pipeline(clean_test_environment):
@@ -521,6 +527,7 @@ async def test_startup_recovery_finds_a_run_buried_under_a_newer_completed_run(
                     run_info={},
                     user_id=user.id,
                     created_at=two_hours_ago + timedelta(minutes=30),
+                    started_at=two_hours_ago + timedelta(minutes=30),
                 ),
                 PipelineRun(
                     pipeline_run_id=completed_run_id,
@@ -531,6 +538,7 @@ async def test_startup_recovery_finds_a_run_buried_under_a_newer_completed_run(
                     run_info={},
                     user_id=user.id,
                     created_at=two_hours_ago + timedelta(minutes=40),
+                    started_at=two_hours_ago + timedelta(minutes=30),
                 ),
             ]
         )
@@ -557,12 +565,82 @@ async def test_startup_recovery_finds_a_run_buried_under_a_newer_completed_run(
         PipelineRunStatus.DATASET_PROCESSING_STARTED,
         PipelineRunStatus.DATASET_PROCESSING_ERRORED,
     ]
-    assert rows[-1].pipeline_run_id == abandoned_run_id
-    assert rows[-1].error_class == "AbandonedPipelineRunError"
     assert by_run[completed_run_id] == [
         PipelineRunStatus.DATASET_PROCESSING_STARTED,
         PipelineRunStatus.DATASET_PROCESSING_COMPLETED,
     ]
+
+    # The recovery ERRORED row is written at recovery time, but it carries the
+    # abandoned run's own started_at. It must not outrank the newer run that
+    # completed, so the dataset status follows that newer run.
+    abandoned_errored = next(
+        row
+        for row in rows
+        if row.pipeline_run_id == abandoned_run_id
+        and row.status == PipelineRunStatus.DATASET_PROCESSING_ERRORED
+    )
+    assert abandoned_errored.error_class == "AbandonedPipelineRunError"
+    # SQLite returns naive datetimes; the value is the abandoned run's own start.
+    assert abandoned_errored.started_at.replace(tzinfo=timezone.utc) == two_hours_ago
+
+    statuses = await get_pipeline_status([dataset.id], "add_pipeline")
+    assert statuses[str(dataset.id)] == PipelineRunStatus.DATASET_PROCESSING_COMPLETED
+    latest_run = await get_pipeline_run_by_dataset(dataset.id, "add_pipeline")
+    assert latest_run.pipeline_run_id == completed_run_id
+    assert latest_run.status == PipelineRunStatus.DATASET_PROCESSING_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_status_reports_errored_when_the_latest_run_genuinely_failed(
+    clean_test_environment,
+):
+    """Ranking by run must not erase a real failure: an older completed run
+    stays completed, but a newer run that failed inline is the dataset status."""
+    user = await get_default_user()
+    dataset = await create_authorized_dataset("recovery_latest_run_failed_dataset", user)
+
+    completed_run_id = uuid4()
+    failed_run_id = uuid4()
+    pipeline_id = uuid4()
+    two_hours_ago = datetime.now(timezone.utc) - timedelta(hours=2)
+    db_engine = get_relational_engine()
+    async with db_engine.get_async_session() as session:
+        session.add_all(
+            [
+                PipelineRun(
+                    pipeline_run_id=completed_run_id,
+                    pipeline_name="add_pipeline",
+                    pipeline_id=pipeline_id,
+                    status=PipelineRunStatus.DATASET_PROCESSING_COMPLETED,
+                    dataset_id=dataset.id,
+                    run_info={},
+                    user_id=user.id,
+                    created_at=two_hours_ago,
+                    started_at=two_hours_ago,
+                ),
+                PipelineRun(
+                    pipeline_run_id=failed_run_id,
+                    pipeline_name="add_pipeline",
+                    pipeline_id=pipeline_id,
+                    status=PipelineRunStatus.DATASET_PROCESSING_ERRORED,
+                    dataset_id=dataset.id,
+                    run_info={},
+                    user_id=user.id,
+                    created_at=two_hours_ago + timedelta(minutes=30),
+                    started_at=two_hours_ago + timedelta(minutes=30),
+                    error_class="RuntimeError",
+                ),
+            ]
+        )
+        await session.commit()
+
+    await recover_stale_pipeline_runs_on_startup()
+
+    statuses = await get_pipeline_status([dataset.id], "add_pipeline")
+    assert statuses[str(dataset.id)] == PipelineRunStatus.DATASET_PROCESSING_ERRORED
+    latest_run = await get_pipeline_run_by_dataset(dataset.id, "add_pipeline")
+    assert latest_run.pipeline_run_id == failed_run_id
+    assert latest_run.error_class == "RuntimeError"
 
 
 @pytest.mark.asyncio

@@ -35,7 +35,7 @@ git diff --name-status upstream/main...main   # after it
 | FR-0009 | Restrict dataset creation for read-only users | draft | upstream-candidate |
 | FR-0010 | Local extraction Apple GPU (MPS) option | draft | unresolved |
 | FR-0011 | Git repository markdown ingestion and ignore rules | draft | unresolved |
-| FR-0012 | Startup recovery must not mask a newer completed run | draft | unresolved |
+| FR-0012 | Startup recovery must not mask a newer completed run | implemented | upstream-candidate |
 | FR-0013 | Duplicate PDF and markdown copies investigation | draft | unresolved |
 | FR-0014 | Uncategorized source bucket in UI mind map | draft | unresolved |
 | FR-0015 | MCP launcher Windows process handling | draft | unresolved |

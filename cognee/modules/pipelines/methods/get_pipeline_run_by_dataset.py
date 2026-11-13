@@ -9,16 +9,28 @@ from ..models import PipelineRun, PipelineRunStatus
 
 
 def _latest_run_per_dataset_query(dataset_ids: list[UUID] | None, pipeline_name: str):
-    """The newest PipelineRun row per dataset, ranked by created_at desc.
+    """The newest row of each dataset's latest run.
+
+    A run, not a row, decides what is latest: rows are ranked by the run's
+    start time (``started_at``, carried onto every terminal row) and then, on a
+    tie, by ``created_at``. Startup recovery closes an abandoned run by writing
+    an ERRORED row at recovery time; that row carries the abandoned run's own
+    ``started_at``, so it cannot mask a newer run that already completed. A
+    legacy row without ``started_at`` falls back to its own ``created_at``.
 
     dataset_ids=None means every dataset, not none of them.
     """
+    run_started_at = func.coalesce(PipelineRun.started_at, PipelineRun.created_at)
     query = select(
         PipelineRun,
         func.row_number()
         .over(
             partition_by=PipelineRun.dataset_id,
-            order_by=PipelineRun.created_at.desc(),
+            order_by=(
+                run_started_at.desc(),
+                PipelineRun.created_at.desc(),
+                PipelineRun.id.desc(),
+            ),
         )
         .label("rn"),
     ).filter(PipelineRun.pipeline_name == pipeline_name)

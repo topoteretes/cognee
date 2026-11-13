@@ -318,6 +318,18 @@ list, so the script reads the new lines the server wrote to `~/.cognee/team-loca
 A dataset created with a local `cognee-cli remember` lives in a different database and does not
 appear here (see "Where the data lives").
 
+### Read dataset status versus per-item state
+
+`cognify_status` and `GET /api/v1/datasets/status` report the dataset's latest **run**, ranked by
+when that run started (falling back to row creation for older rows). Use them to answer "is the
+dataset's most recent processing finished, running, or failed?", not "did every file succeed?".
+
+Per-item `pipeline_status` answers the second question. A dataset can report `COMPLETED` while
+individual items show an error, and `ERRORED` is only meaningful for the latest run. Startup
+recovery closes abandoned runs as `ERRORED` with their original start time, so an abandoned run
+that was followed by a newer completed run no longer masks it (FR-0012). Before re-running a
+dataset because it shows `ERRORED`, check the latest run and the per-item state.
+
 ## Backup and Restore
 
 Backup state from `~/.cognee/team-local/`:

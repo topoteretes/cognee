@@ -1,24 +1,30 @@
 ---
 name: FR-0021-cognee-fork-status-masking-fix
-primary: "External Cognee fork: https://github.com/gh-jcastano/cognee/blob/12a91fb3c"
-tests: "cognee/tests/integration/tasks/test_cognify_rollback_recovery.py:488-565"
+primary: "cognee/modules/pipelines/methods/get_pipeline_run_by_dataset.py"
+tests: "cognee/tests/integration/tasks/test_cognify_rollback_recovery.py"
 skills:
   - cognee
-status: draft
+status: superseded
 priority: High
 sprint: Q4-2026
-destination: "https://github.com/gh-jcastano/cognee"
+destination: "https://github.com/US-CHI-EVDN-MSP/sandbox-cognee"
+superseded_by: FR-0012
 ---
+
+> **Superseded by `FR-0012-startup-recovery-must-not-mask-a-newer-completed-run.md`.**
+> This fork-scope duplicate pointed at the wrong repository (`gh-jcastano/cognee@12a91fb3c`)
+> and a nonexistent ticket (`TD-0066`). FR-0012 is the canonical work order and was
+> implemented via run-based status ranking on 2026-11-13.
 
 # Feature Request: Status-Masking Fix (Cognee Fork)
 
 Fix the recovery behavior that masks a newer completed dataset processing run
 with an older abandoned run's error status.
 
-**ID:** FR-0021 (Cognee fork scope)
-**Status:** Draft
-**Destination:** External Cognee fork
-**Date identified:** 2026-11 (via ProjectMeta TD-0066 investigation)
+**ID:** FR-0021 (superseded)
+**Status:** Superseded by FR-0012 (2026-11-13)
+**Destination:** `US-CHI-EVDN-MSP/sandbox-cognee`
+**Date identified:** 2026-11 (via ProjectMeta TD-0069 investigation)
 
 ---
 
@@ -28,8 +34,8 @@ This work order belongs in the external Cognee fork repository. It addresses
 fork implementation defects that affect ProjectMeta's MCP integration but are
 not ProjectMeta's responsibility to fix.
 
-**ProjectMeta's integration verification is tracked separately under
-TD-0066-projectmeta-verify-cognee-cli-mcp-integration.**
+**ProjectMeta's tracking is under
+TD-0069-reconcile-cognee-dataset-context-and-status-diagnostics.**
 
 ---
 
@@ -43,7 +49,7 @@ succeeded.
 
 ### Root Cause Implementation
 
-**Confirmed at fork commit `12a91fb3c`:**
+**Confirmed in the sandbox repository before the fix (base `main`, `b0d7b1ab6`):**
 
 - `cognee/modules/cognify/recovery.py:127-144`: Writes an errored row when
   closing an abandoned run, with `created_at = now()`
@@ -83,7 +89,7 @@ succeeded.
 
 ---
 
-## Proposed Solutions
+## Proposed Solutions (historical)
 
 1. **Option A:** Do not write new `created_at` for recovery rows; preserve the
    abandoned run's original timestamp
@@ -92,18 +98,19 @@ succeeded.
 3. **Option C:** Use a separate error table for recovery diagnostics; do not
    interleave error rows with pipeline run rows
 
-Choose the approach that aligns with the Cognee data model and recovery
-semantics.
+**Implemented instead (FR-0012, Option B there):** rank each dataset's latest
+run by its start (`coalesce(started_at, created_at)`), so a recovery row cannot
+outrank a newer run. No schema field and no new table were needed.
 
 ---
 
 ## Acceptance Criteria
 
-- [ ] Status query returns the correct completion state for a dataset with both
+- [x] Status query returns the correct completion state for a dataset with both
   abandoned and completed runs
-- [ ] Recovery error diagnostics remain available (not discarded)
-- [ ] Integration test reflects corrected behavior
-- [ ] No regression in other recovery or status-query scenarios
+- [x] Recovery error diagnostics remain available (not discarded)
+- [x] Integration test reflects corrected behavior
+- [x] No regression in other recovery or status-query scenarios
 
 ---
 
@@ -117,12 +124,14 @@ However, it means that:
 - Agents retrieving dataset status via MCP may see stale or incorrect statuses
   if abandoned runs are in the history
 
-ProjectMeta's integration verification (TD-0066) proceeds independently; this
-fix is a fork-owner responsibility and need not block ProjectMeta's work.
+The earlier claim that this "need not block ProjectMeta's work" was superseded
+by TD-0069, which tracks this fix as a prerequisite. With FR-0012 implemented,
+that prerequisite is met.
 
 ---
 
 ## Related Work
 
-- **ProjectMeta TD-0066:** Integration verification and safe diagnostics
-- **External fork source:** `gh-jcastano/cognee@12a91fb3c`
+- **ProjectMeta TD-0069:** Reconcile Cognee dataset context and status diagnostics
+- **Canonical work order:** `FR-0012-startup-recovery-must-not-mask-a-newer-completed-run.md`
+- **Repository:** `US-CHI-EVDN-MSP/sandbox-cognee`
