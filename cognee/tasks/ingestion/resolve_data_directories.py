@@ -3,10 +3,21 @@ from typing import BinaryIO
 from urllib.parse import urlparse
 
 from cognee.infrastructure.files.storage.s3_config import get_s3_config
-from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+from cognee.infrastructure.files.utils.local_path_safety import (
+    is_path_shaped_ingest_input,
+    is_strict_ingest_paths_enabled,
+    resolve_caller_ingest_path,
+    resolve_local_path,
+)
+from cognee.modules.ingestion.exceptions import IngestionError
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.exceptions import S3FileSystemNotFoundError
-from cognee.tasks.ingestion.ignore import IGNORE_FILE_NAME, CogneeIgnore, scoped_ignore_options
+from cognee.tasks.ingestion.ignore import (
+    IGNORE_FILE_NAME,
+    CogneeIgnore,
+    check_named_file_deny_rules,
+    scoped_ignore_options,
+)
 
 logger = get_logger(__name__)
 
@@ -86,6 +97,18 @@ def _filter_s3_files(
 
 
 def _resolve_existing_local_path(item: str) -> Path | None:
+    strict_ingest = is_strict_ingest_paths_enabled()
+    if strict_ingest and is_path_shaped_ingest_input(item):
+        try:
+            return resolve_caller_ingest_path(item, must_exist=True)
+        except FileNotFoundError:
+            return None
+        except ValueError as error:
+            raise IngestionError(
+                message="Local path is outside allowed ingest roots or targets a managed cognee root.",
+                status_code=400,
+            ) from error
+
     try:
         return resolve_local_path(item, must_exist=True)
     except FileNotFoundError:
@@ -239,8 +262,26 @@ async def resolve_data_directories(
                         list_local_directory_files(local_path, False, exclude, use_default_ignores)
                     )
             elif local_path and local_path.is_file():
+                if is_strict_ingest_paths_enabled():
+                    denied, reason, detail = check_named_file_deny_rules(local_path)
+                    if denied:
+                        raise IngestionError(
+                            message=(
+                                "Directly named file is denied by ingest rules "
+                                f"({reason}: {detail})."
+                            ),
+                            status_code=400,
+                        )
                 resolved_data.append(str(local_path))
             else:  # If it's a file or text add it directly
+                if is_strict_ingest_paths_enabled() and is_path_shaped_ingest_input(item):
+                    raise IngestionError(
+                        message=(
+                            "Path-shaped input is outside allowed ingest roots, "
+                            "missing, or not an allowed ingest target."
+                        ),
+                        status_code=400,
+                    )
                 resolved_data.append(item)
         else:  # If it's not a string add it directly
             resolved_data.append(item)

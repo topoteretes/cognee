@@ -197,7 +197,7 @@ Server-side revocation of an issued token (a deny list keyed by token id) is a l
 
 - [FR-0004](FR-0004-projectmeta-local-service-compose-launcher-and-runbook.md): verification task V12 and decision D-10 (amended 2026-10-07).
 - [FR-0006](FR-0006-host-allowlist-and-ui-default-login-removal.md): pre-filled default password and the UI's literal default.
-- [FR-0007](FR-0007-server-side-ingest-path-and-ignore-enforcement.md): sibling hardening.
+- [FR-0007](archive/FR-0007-server-side-ingest-path-and-ignore-enforcement.md): sibling hardening.
 - `cognee-frontend/src/app/api/local-signout/route.ts`, `cognee-frontend/src/app/(auth)/local-login/partials/LocalSignInForm.tsx`, `cognee-frontend/Dockerfile`, `.github/workflows/dockerhub-ui.yml`.
 - `cognee/modules/users/authentication/default/default_transport.py`, `get_client_auth_backend.py`, `get_auth_secret.py`.
 - `distributed/deploy/team/docker-compose.yml`, `distributed/deploy/team/cognee_team.py`.

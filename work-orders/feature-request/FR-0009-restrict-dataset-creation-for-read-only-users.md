@@ -171,5 +171,5 @@ Proof phase first: write down which write routes reach `create_authorized_datase
 
 - [FR-0005](FR-0005-cognee-mcp-dataset-ids-for-read-only-keys.md) — read-only keys; accepted-risk decision and the live evidence.
 - [FR-0006](FR-0006-host-allowlist-and-ui-default-login-removal.md) — hardening; where open registration belongs.
-- [FR-0007](FR-0007-server-side-ingest-path-and-ignore-enforcement.md) — same pattern: an opt-in server setting with the default unchanged.
+- [FR-0007](archive/FR-0007-server-side-ingest-path-and-ignore-enforcement.md) — same pattern: an opt-in server setting with the default unchanged.
 - `docs/guides/cognee-team-local-deployment.md` — "Read-only keys for MCP clients".

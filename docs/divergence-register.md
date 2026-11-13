@@ -30,7 +30,7 @@ git diff --name-status upstream/main...main   # after it
 | FR-0004 | Team-local service, Compose launcher and runbook | implemented | proprietary |
 | FR-0005 | cognee-mcp dataset IDs for read-only keys | implemented | upstream-candidate |
 | FR-0006 | Host allow-list and UI default-login removal | implemented | upstream-candidate |
-| FR-0007 | Server-side ingest path and ignore enforcement | draft | unresolved (gaps 1 and 3 upstream-candidate, gap 2 proprietary) |
+| FR-0007 | Server-side ingest path and ignore enforcement | implemented | gaps 1,3 upstream-candidate; gap 2 proprietary |
 | FR-0008 | UI session address and logout handling | draft | unresolved (route fix upstream-candidate, compose pins proprietary) |
 | FR-0009 | Restrict dataset creation for read-only users | draft | upstream-candidate |
 | FR-0010 | Local extraction Apple GPU (MPS) option | draft | unresolved |
@@ -72,6 +72,13 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee-frontend/src/app/api/schema/provenance/route.ts` | FR-0006 | No built-in default password |
 | `cognee-frontend/src/app/api/schema-provenance/route.ts` | FR-0006 | No built-in default password |
 | `cognee-frontend/src/app/(auth)/local-login/partials/LocalSignInForm.tsx` | FR-0006 | No prefilled password |
+| `cognee/infrastructure/files/utils/local_path_safety.py` | FR-0007 | Strict ingest flag, path-shaped classifier, caller-ingest root policy (internal allowlist unchanged) |
+| `cognee/tasks/ingestion/save_data_item_to_storage.py` | FR-0007 | Refuse disallowed/path-shaped caller ingest in strict mode (no text fallback), 400 |
+| `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0007 | Strict named-file built-in+global deny and refuse path-shaped unresolved/outside entries |
+| `cognee/tasks/ingestion/ignore.py` | FR-0007 | Single-path deny helper for direct named files |
+| `distributed/deploy/team/docker-compose.yml` | FR-0007 | Pin `COGNEE_STRICT_INGEST_PATHS=true` |
+| `distributed/deploy/team/cognee_team.py` | FR-0007 | Check pin for strict ingest |
+| `docs/guides/cognee-team-local-deployment.md` | FR-0007 | Document server-enforced strict boundary |
 | `cognee-mcp/src/cognee_client.py` | FR-0005, FR-0016 | Sends `dataset_ids`; light imports |
 | `cognee-mcp/src/server.py` | FR-0016 | Imports through `_deps` in API mode |
 | `cognee-mcp/src/tool_registry.py` | FR-0016 | Imports through `_deps` |

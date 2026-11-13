@@ -132,3 +132,66 @@ async def test_genuine_windows_absolute_path_returns_file_uri(tmp_path):
     result = await save_data_item_to_storage(str(file_path))
 
     assert result == file_path.as_uri()
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_path_outside_allowed_roots(monkeypatch, tmp_path):
+    from cognee.infrastructure.files.utils.local_path_safety import (
+        ALLOWED_LOCAL_FILE_ROOTS_ENV,
+        STRICT_INGEST_PATHS_ENV,
+    )
+
+    allowed = tmp_path / "sources"
+    allowed.mkdir()
+    outside = tmp_path / "outside" / "secret.txt"
+    outside.parent.mkdir()
+    outside.write_text("secret", encoding="utf-8")
+
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(allowed))
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "true")
+
+    with pytest.raises(IngestionError) as exc:
+        await save_data_item_to_storage(str(outside))
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_v13_probe_paths_without_text_fallback(monkeypatch, tmp_path):
+    from cognee.infrastructure.files.utils.local_path_safety import (
+        ALLOWED_LOCAL_FILE_ROOTS_ENV,
+        STRICT_INGEST_PATHS_ENV,
+    )
+
+    allowed = tmp_path / "sources"
+    (allowed / "1").mkdir(parents=True)
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(allowed))
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "true")
+    save_mock = AsyncMock(return_value=StoredFile(file_path="text-file-path"))
+    monkeypatch.setattr(mod, "save_data_to_file_detailed", save_mock)
+
+    for probe in ["/etc/hostname", "/app/entrypoint.sh", f"{allowed}/1/../../etc/hostname"]:
+        with pytest.raises(IngestionError) as exc:
+            await save_data_item_to_storage(probe)
+        assert exc.value.status_code == 400
+    save_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_preserves_non_path_text(monkeypatch, tmp_path):
+    from cognee.infrastructure.files.utils.local_path_safety import (
+        ALLOWED_LOCAL_FILE_ROOTS_ENV,
+        STRICT_INGEST_PATHS_ENV,
+    )
+
+    allowed = tmp_path / "sources"
+    allowed.mkdir()
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(allowed))
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "true")
+    save_mock = AsyncMock(return_value=StoredFile(file_path="text-file-path"))
+    monkeypatch.setattr(mod, "save_data_to_file_detailed", save_mock)
+
+    text = "/ remember to call Bob about the meeting"
+    result = await save_data_item_to_storage(text)
+
+    assert result == "text-file-path"
+    save_mock.assert_awaited_once_with(text)

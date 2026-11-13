@@ -60,6 +60,8 @@ BUILT_IN_PATTERNS = (
     # Environment files and secrets
     ".env",
     ".env.*",
+    "*.pem",
+    "*_credentials*",
     # Virtual environments and dependency trees
     ".venv/",
     "venv/",
@@ -159,6 +161,10 @@ def _read_ignore_file(path: Path) -> str:
         return ""
 
 
+def _global_ignore_text() -> str:
+    return _read_ignore_file(Path.home() / ".cognee" / IGNORE_FILE_NAME)
+
+
 class CogneeIgnore:
     """Decides which files discovered by a directory walk are skipped, and why."""
 
@@ -177,7 +183,7 @@ class CogneeIgnore:
         if directory_ignore_text is None and isinstance(ingestion_root, Path):
             directory_ignore_text = _read_ignore_file(ingestion_root / IGNORE_FILE_NAME)
 
-        global_text = _read_ignore_file(Path.home() / ".cognee" / IGNORE_FILE_NAME)
+        global_text = _global_ignore_text()
 
         self._rules: list[_Rule] = []
         if use_default_ignores:
@@ -252,3 +258,27 @@ def ingest_ignore_scope(exclude: list[str] | None, use_default_ignores: bool) ->
 
 def scoped_ignore_options() -> tuple[list[str] | None, bool]:
     return _scoped_options.get()
+
+
+def check_named_file_deny_rules(file_path: str | Path) -> tuple[bool, str, str]:
+    """Evaluate strict-ingest deny rules for a directly named local file.
+
+    Applies built-in and global ``~/.cognee/.cogneeignore`` rules only.
+    Returns ``(denied, reason, detail)``.
+    """
+    path = Path(file_path)
+    global_text = _global_ignore_text()
+    rules = _parse_rules(list(BUILT_IN_PATTERNS), REASON_BUILT_IN, ignore_case=True)
+    rules += _parse_rules(global_text.splitlines(), REASON_GLOBAL)
+
+    parts = path.parts
+    for depth in range(1, len(parts) + 1):
+        prefix = parts[:depth]
+        is_dir = depth < len(parts)
+        decision = None
+        for rule in rules:
+            if rule.matches(prefix, is_dir):
+                decision = rule
+        if decision is not None and not decision.negated:
+            return True, decision.source, decision.text
+    return False, "", ""

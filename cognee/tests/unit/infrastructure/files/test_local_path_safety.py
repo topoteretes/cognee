@@ -6,6 +6,12 @@ import pytest
 from cognee.infrastructure.files.storage.LocalFileStorage import LocalFileStorage
 from cognee.infrastructure.files.utils.local_path_safety import (
     ALLOWED_LOCAL_FILE_ROOTS_ENV,
+    STRICT_INGEST_PATHS_ENV,
+    get_allowed_local_file_roots,
+    get_caller_ingest_roots,
+    is_path_shaped_ingest_input,
+    is_strict_ingest_paths_enabled,
+    resolve_caller_ingest_path,
     resolve_local_path,
 )
 
@@ -87,3 +93,76 @@ def test_repos_root_is_always_allowed(monkeypatch, tmp_path: Path):
     readme = repos_root / "github.com-org-repo" / "README.md"
 
     assert resolve_local_path(readme) == Path(os.path.realpath(readme))
+
+
+def test_strict_ingest_flag_and_caller_roots(monkeypatch, tmp_path: Path):
+    allowed = tmp_path / "sources"
+    allowed.mkdir()
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(allowed))
+    monkeypatch.delenv(STRICT_INGEST_PATHS_ENV, raising=False)
+
+    assert is_strict_ingest_paths_enabled() is False
+    assert get_caller_ingest_roots() is None
+
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "true")
+    assert is_strict_ingest_paths_enabled() is True
+    caller_roots = get_caller_ingest_roots()
+    assert caller_roots is not None
+    assert Path(os.path.realpath(allowed)) in caller_roots
+
+    # Internal allowlist still includes managed roots.
+    roots = get_allowed_local_file_roots()
+    assert roots is not None
+    from cognee.base_config import get_base_config
+
+    base_config = get_base_config()
+    assert Path(os.path.realpath(base_config.system_root_directory)) in roots
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("/etc/hostname", True),
+        ("file:///tmp/x.txt", True),
+        ("/sources/1/../../etc/hostname", True),
+        ("C:\\Windows\\System32\\drivers\\etc\\hosts", True),
+        ("/ remember to call Bob", False),
+        ("just plain text", False),
+        ("relative/path.txt", False),
+        ("/path/with\nnewline", False),
+    ],
+)
+def test_is_path_shaped_ingest_input(value: str, expected: bool):
+    assert is_path_shaped_ingest_input(value) is expected
+
+
+def test_resolve_caller_ingest_path_strict_policy(monkeypatch, tmp_path: Path):
+    allowed = tmp_path / "sources"
+    allowed.mkdir()
+    inside = allowed / "doc.txt"
+    inside.write_text("ok", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("no", encoding="utf-8")
+
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(allowed))
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "true")
+
+    assert resolve_caller_ingest_path(str(inside), must_exist=True) == Path(
+        os.path.realpath(inside)
+    )
+    with pytest.raises(ValueError, match="outside allowed roots|allowed ingest roots"):
+        resolve_caller_ingest_path(str(outside), must_exist=True)
+
+    from cognee.base_config import get_base_config
+
+    system_root = Path(get_base_config().system_root_directory)
+    managed_target = system_root / "marker.txt"
+    managed_target.parent.mkdir(parents=True, exist_ok=True)
+    managed_target.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="managed cognee root"):
+        resolve_caller_ingest_path(str(managed_target), must_exist=True)
+
+
+def test_resolve_caller_ingest_path_allows_when_not_strict(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv(STRICT_INGEST_PATHS_ENV, raising=False)
+    assert resolve_caller_ingest_path("/etc/hostname") is None

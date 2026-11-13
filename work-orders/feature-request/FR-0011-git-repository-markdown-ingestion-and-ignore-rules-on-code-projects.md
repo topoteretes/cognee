@@ -215,7 +215,7 @@ Skip: `workstream_action_item_ref` is empty and this work-order is not part of a
 - Code reading, 2026-10-07: `cognee/tasks/code_graph/code_repo.py` (`PROJECT_MARKERS` `:58`, `partition_repo_files` `:165`, no-LLM-key rule `:269`), `cognee/tasks/ingestion/resolve_data_directories.py` (`:202`, `:224`), `cognee/tasks/ingestion/ignore.py`, `cognee/infrastructure/loaders/core/text_loader.py:24`, `cognee/infrastructure/loaders/core/code_loader.py:21`, `pyproject.toml:114` (`enola-cli==0.4.26`).
 - Matcher test, 2026-10-07: stdlib-only run of `ignore.py` against a temp tree with the recipe `*`, `!*/`, `!*.md`, `node_modules/`, `.git/`, `.venv/`, `venv/`, `dist/`, `build/`, `target/`. Not an end-to-end ingest.
 - [FR-0003](FR-0003-cogneeignore-directory-ingestion-filter.md): the `.cogneeignore` filter this FR extends.
-- [FR-0007](FR-0007-server-side-ingest-path-and-ignore-enforcement.md): server-side path and ignore enforcement on the team stack.
+- [FR-0007](archive/FR-0007-server-side-ingest-path-and-ignore-enforcement.md): server-side path and ignore enforcement on the team stack.
 - [FR-0010](FR-0010-local-extraction-apple-gpu-mps-option.md): related ingest-performance FR (out of scope here).
 - ADR-0027 (ProjectMeta `docs/adr/0027-adr-cognee-vendor-mcp-exception.md`): containment decisions.
 - `topoteretes/cognee-community` (GitHub): no repository-markdown guidance found.

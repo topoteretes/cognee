@@ -350,6 +350,27 @@ async def test_explicitly_named_files_bypass_all_filters(tree):
 
 
 @pytest.mark.asyncio
+async def test_strict_mode_denies_explicitly_named_sensitive_files(tree, monkeypatch):
+    from cognee.infrastructure.files.utils.local_path_safety import (
+        ALLOWED_LOCAL_FILE_ROOTS_ENV,
+        STRICT_INGEST_PATHS_ENV,
+    )
+    from cognee.modules.ingestion.exceptions import IngestionError
+
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(tree.parent))
+    monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "true")
+
+    for name in (".env", ".DS_Store"):
+        with pytest.raises(IngestionError) as exc:
+            await resolve_data_directories(str(tree / name))
+        assert exc.value.status_code == 400
+
+    # Non-denied named file under allowed root remains allowed in strict mode.
+    resolved = await resolve_data_directories(str(tree / "report.pdf"))
+    assert str(Path(tree / "report.pdf").resolve()) in [str(Path(p).resolve()) for p in resolved]
+
+
+@pytest.mark.asyncio
 async def test_auto_skip_drops_files_without_a_loader(root):
     # A zip's magic number is recognised by content sniffing, and no loader handles it.
     _touch(root, "a.md")

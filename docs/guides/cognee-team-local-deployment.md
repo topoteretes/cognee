@@ -229,6 +229,14 @@ loaded.
 
 ## Ingest Data Safely
 
+The team deployment enables `COGNEE_STRICT_INGEST_PATHS=true`, so the API server enforces
+caller-ingest boundaries (not just `scripts/cognee_ingest.py`): path-shaped `raw_data`/local
+file inputs outside configured external roots are refused with HTTP 400, cognee-managed roots
+(`data`, `system`, `cache`, `logs`, `repos`) are denied as caller-supplied ingest sources,
+and directly named local files are denied when they match built-in or global
+`~/.cognee/.cogneeignore` rules. Directory walks keep normal `.cogneeignore`/skip behavior,
+and internal cognee reads are unaffected.
+
 Always ingest directories through `scripts/cognee_ingest.py`. Run it from the repository root.
 
 ```bash

@@ -65,6 +65,7 @@ def test_compose_pins_required_environment_values() -> None:
         "ENABLE_BACKEND_ACCESS_CONTROL": "true",
         "HASH_API_KEY": "true",
         "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
+        "COGNEE_STRICT_INGEST_PATHS": "true",
         "CORS_ALLOWED_ORIGINS": "http://127.0.0.1:3000",
         "ALLOWED_HOSTS": "localhost,127.0.0.1,[::1],cognee",
         "EMBEDDING_PROVIDER": "fastembed",

@@ -15,6 +15,7 @@ services:
       SYSTEM_ROOT_DIRECTORY: /cognee-storage/system
       DATA_ROOT_DIRECTORY: /cognee-storage/data
       COGNEE_ALLOWED_LOCAL_FILE_ROOTS: /sources
+      COGNEE_STRICT_INGEST_PATHS: "true"
       REQUIRE_AUTHENTICATION: "true"
       ENABLE_BACKEND_ACCESS_CONTROL: "true"
       HASH_API_KEY: "true"

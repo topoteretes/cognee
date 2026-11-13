@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -6,7 +8,12 @@ from urllib.request import url2pathname
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+from cognee.infrastructure.files.utils.local_path_safety import (
+    is_path_shaped_ingest_input,
+    is_strict_ingest_paths_enabled,
+    resolve_caller_ingest_path,
+    resolve_local_path,
+)
 from cognee.modules.ingestion import StoredFile, save_data_to_file_detailed
 from cognee.modules.ingestion.exceptions import IngestionError
 from cognee.shared.logging_utils import get_logger
@@ -26,9 +33,34 @@ class SaveDataSettings(BaseSettings):
 settings = SaveDataSettings()
 
 
+def _strict_ingest_refusal(message: str, error: Exception | None = None) -> IngestionError:
+    refusal = IngestionError(message=message, status_code=400)
+    if error is not None:
+        refusal.__cause__ = error
+    return refusal
+
+
 def _resolve_local_file_uri(
     data_item: str | Path, *, must_exist: bool = True, strict: bool = False
 ) -> str | None:
+    strict_ingest = strict or is_strict_ingest_paths_enabled()
+
+    if strict_ingest and is_path_shaped_ingest_input(data_item):
+        try:
+            local_path = resolve_caller_ingest_path(data_item, must_exist=must_exist)
+        except FileNotFoundError as error:
+            if must_exist or isinstance(data_item, str) and data_item.startswith("file://"):
+                raise _strict_ingest_refusal(
+                    "Local file does not exist or is not an allowed ingest file.", error
+                ) from error
+            return None
+        except ValueError as error:
+            raise _strict_ingest_refusal(
+                "Local file path is outside allowed ingest roots.", error
+            ) from error
+        if local_path is not None:
+            return local_path.as_uri() if local_path.is_file() else None
+
     try:
         local_path = resolve_local_path(data_item, must_exist=must_exist)
     except FileNotFoundError:
@@ -90,35 +122,29 @@ async def save_data_item_to_storage_detailed(
         # data is local file path
         elif parsed_url.scheme == "file":
             if settings.accept_local_file_path:
-                local_uri = _resolve_local_file_uri(url2pathname(parsed_url.path), strict=True)
+                local_uri = _resolve_local_file_uri(
+                    url2pathname(parsed_url.path), must_exist=True, strict=True
+                )
                 if local_uri:
                     return StoredFile(file_path=local_uri)
-                raise IngestionError(message="Local file does not exist or is not a file.")
-            else:
-                raise IngestionError(message="Local files are not accepted.")
+                raise IngestionError(
+                    message="Local file does not exist or is not a file.",
+                    status_code=400 if is_strict_ingest_paths_enabled() else 415,
+                )
+            raise IngestionError(message="Local files are not accepted.")
 
         # data is an absolute file path that points at an existing file
-        elif (
-            data_item.startswith("/")
-            or (os.name == "nt" and len(data_item) > 1 and data_item[1] == ":")
-        ) and Path(os.path.normpath(data_item)).is_absolute():
-            # Handle both Unix absolute paths (/path) and Windows absolute paths (C:\path).
-            #
-            # is_absolute() guard: on Windows a POSIX-style "/path" (or a drive-relative
-            # "C:path") normalizes to a *drive-relative* WindowsPath, and Path.as_uri()
-            # raises ValueError for it. Such strings are not usable file paths on this
-            # platform and continue to the relative-path/text handling below.
-            #
-            # _resolve_local_file_uri returns a URI only for an existing allowed file,
-            # mirroring the relative-path branch below. A "/"-prefixed string that is
-            # not an existing allowed file (e.g. a plain text note such as "/remember
-            # to call Bob") falls through to text ingestion on every platform instead
-            # of becoming a broken file:// URI.
+        elif is_path_shaped_ingest_input(data_item):
             local_uri = _resolve_local_file_uri(data_item)
             if local_uri:
                 if settings.accept_local_file_path:
                     return StoredFile(file_path=local_uri)
                 raise IngestionError(message="Local files are not accepted.")
+            if is_strict_ingest_paths_enabled():
+                raise IngestionError(
+                    message="Path-shaped input is outside allowed ingest roots or not an allowed file.",
+                    status_code=400,
+                )
         # Data is a relative file path
         local_uri = _resolve_local_file_uri(data_item)
         if local_uri:
