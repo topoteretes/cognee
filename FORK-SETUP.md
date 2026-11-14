@@ -27,7 +27,7 @@ open.
 | FR-0016 `cognee-mcp` API mode import cost | Code landed | The targeted MCP test (`cognee-mcp/tests/test_api_mode_import_light.py`) passed. |
 | FR-0017 Fork-specific Claude Code guidance | Partial | `.github/copilot-instructions.md` exists. `docs/fork-agent-guide.md` and its test do not exist yet. |
 | FR-0018 Unified fork history and two-remote sync | Draft | The one-time upstream history link has not been made. See the [sync guide](docs/guides/cognee-fork-upstream-sync.md). |
-| FR-0019 Strict upload and orphan-dataset completeness | Draft, not implemented | Upload filename denial and orphan-dataset cleanup are not in the tree. |
+| FR-0019 Strict upload and orphan-dataset completeness | Implemented | All acceptance criteria are met by unit and integration tests. The manual Docker image check (8 steps in the work order) was run on 2026-11-14 and passed. |
 | FR-0020 Team image fail-fast and persistence | Draft | Code landed. The `docker compose config` check is pending because Docker was unavailable. |
 
 ## For agents

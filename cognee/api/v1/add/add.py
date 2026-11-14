@@ -32,6 +32,7 @@ from cognee.tasks.ingestion.refuse_changed_existing_documents import (
     refuse_changed_existing_documents,
 )
 from cognee.tasks.ingestion.resolve_dlt_sources import resolve_dlt_sources
+from cognee.tasks.ingestion.strict_ingest_preflight import preflight_strict_ingest
 from cognee.tasks.ingestion.utils import materialize_stream_for_background
 
 logger = get_logger()
@@ -234,6 +235,10 @@ async def add(
         from types import SimpleNamespace
 
         return SimpleNamespace(**result)
+
+    # Strict ingest (COGNEE_STRICT_INGEST_PATHS): refuse the whole request before
+    # anything is created, so a refused request leaves no empty dataset behind.
+    preflight_strict_ingest(data)
 
     if preferred_loaders is not None:
         transformed = {}

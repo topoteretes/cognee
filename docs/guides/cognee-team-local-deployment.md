@@ -23,7 +23,7 @@ restricted to mounted source windows and keyring-backed credentials.
 | Windows MCP launcher | Implemented, unverified. The launcher runs `cognee-mcp` as a child process on Windows; whether the child exits with the client, or leaves an orphan, is not tested. |
 | First-run API key bootstrap | Verified against the router code only. It has not been executed against a running stack. |
 | Web UI | Optional. Not verified in the work order that rewrote this guide. |
-| Strict ingest of uploads and orphan datasets (FR-0019) | Not implemented. Upload filename denial, preflight validation and orphan-dataset cleanup are still open. |
+| Strict ingest of uploads and orphan datasets (FR-0019) | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope. |
 | Git history link between this fork and upstream (FR-0018) | Pending. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
 
 ## Prerequisites
@@ -579,8 +579,26 @@ file inputs outside configured external roots are refused with HTTP 400, cognee-
 (`data`, `system`, `cache`, `logs`, `repos`) are denied as caller-supplied ingest sources,
 and directly named local files are denied when they match built-in or global
 `~/.cognee/.cogneeignore` rules. Directory walks keep normal `.cogneeignore`/skip behavior,
-and internal cognee reads are unaffected. Upload filename denial and orphan-dataset cleanup are
-not part of this enforcement (FR-0019, not implemented).
+and internal cognee reads are unaffected.
+
+Strict mode also covers uploads (FR-0019). An uploaded file whose filename matches a built-in or
+global `~/.cognee/.cogneeignore` rule (for example `.env`, `.env.*`, `*.pem`, `*_credentials*`;
+`../../.env` is judged as `.env`) is refused with HTTP 400 naming the rule source and pattern.
+Uploads have no server-side path, so the path-root rules do not apply to them, and directory-level
+or inline `exclude` patterns apply only to directory walks. Every strict check runs before the
+dataset is created, so a refused `/api/v1/add` or `/api/v1/remember` request, including one
+refused item in a mixed request, leaves no empty dataset. `content_type='code'` checks local
+repository paths the same way; remote git URLs are not local paths. Session memory
+(`session_id`) stores text and is not checked. Datasets that earlier refused requests already
+left empty are not cleaned up; remove them with `forget()`.
+
+`cognee-mcp` in API mode reads a local file and uploads its bytes, so it relies on this
+server-side check (the MCP client has no policy of its own). `cognee-mcp` in local mode is a
+trusted local process and stays outside the server path policy. Strict mode is opt-in
+(`COGNEE_STRICT_INGEST_PATHS`, off by default) and non-strict behaviour is unchanged.
+
+When you change cognee source in a checkout, run it with `uv run` (or reinstall the tool): an
+installed `cognee-cli` can lag the checkout and will not show the change.
 
 Always ingest directories through `scripts/cognee_ingest.py`. Run it from the repository root
 (the command is the same in PowerShell; the path is the container path, so it uses forward

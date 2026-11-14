@@ -1397,6 +1397,21 @@ async def _remember_inner(
             **kwargs,
         )
 
+    # Strict ingest (COGNEE_STRICT_INGEST_PATHS): refuse a disallowed request
+    # before anything is created, so it leaves no empty dataset behind. Session
+    # memory stores text, never files, so it is not preflighted; skills and
+    # archive materialization are not ingest paths.
+    from cognee.tasks.ingestion.strict_ingest_preflight import (
+        preflight_strict_code_repos,
+        preflight_strict_ingest,
+    )
+
+    preflight_content_type = kwargs.get("content_type") or None
+    if preflight_content_type == "code":
+        preflight_strict_code_repos(data)
+    elif preflight_content_type is None and session_id is None:
+        preflight_strict_ingest(data)
+
     # Fail loudly on inconsistent LLM/embedding provider config before any DB
     # or ingestion work — otherwise the mismatch surfaces minutes later as an
     # opaque auth error mid-cognify. Cheap (no network), once per process.

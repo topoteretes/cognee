@@ -282,3 +282,19 @@ def check_named_file_deny_rules(file_path: str | Path) -> tuple[bool, str, str]:
         if decision is not None and not decision.negated:
             return True, decision.source, decision.text
     return False, "", ""
+
+
+def check_upload_filename_deny_rules(filename: str) -> tuple[bool, str, str]:
+    """Evaluate strict-ingest deny rules for the filename of an uploaded file.
+
+    An upload has no server-side path, so only the name the client chose can be
+    judged, by the same built-in and global ``~/.cognee/.cogneeignore`` rules a
+    directly named local file meets. Backslashes count as separators and ``.``/``..``
+    segments are dropped, so ``..\\..\\.env`` is judged as ``.env``.
+    Returns ``(denied, reason, detail)``.
+    """
+    segments = [segment for segment in filename.replace("\\", "/").split("/") if segment]
+    segments = [segment for segment in segments if segment not in (".", "..")]
+    if not segments:
+        return False, "", ""
+    return check_named_file_deny_rules("/".join(segments))

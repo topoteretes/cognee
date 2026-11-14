@@ -96,6 +96,21 @@ def _filter_s3_files(
     return kept
 
 
+def refuse_denied_named_file(local_path: Path) -> None:
+    """Strict mode: refuse (400) a directly named file the built-in/global rules deny.
+
+    Shared by the resolver and the pre-dataset preflight so both apply one rule.
+    """
+    if not is_strict_ingest_paths_enabled():
+        return
+    denied, reason, detail = check_named_file_deny_rules(local_path)
+    if denied:
+        raise IngestionError(
+            message=f"Directly named file is denied by ingest rules ({reason}: {detail}).",
+            status_code=400,
+        )
+
+
 def _resolve_existing_local_path(item: str) -> Path | None:
     strict_ingest = is_strict_ingest_paths_enabled()
     if strict_ingest and is_path_shaped_ingest_input(item):
@@ -262,16 +277,7 @@ async def resolve_data_directories(
                         list_local_directory_files(local_path, False, exclude, use_default_ignores)
                     )
             elif local_path and local_path.is_file():
-                if is_strict_ingest_paths_enabled():
-                    denied, reason, detail = check_named_file_deny_rules(local_path)
-                    if denied:
-                        raise IngestionError(
-                            message=(
-                                "Directly named file is denied by ingest rules "
-                                f"({reason}: {detail})."
-                            ),
-                            status_code=400,
-                        )
+                refuse_denied_named_file(local_path)
                 resolved_data.append(str(local_path))
             else:  # If it's a file or text add it directly
                 if is_strict_ingest_paths_enabled() and is_path_shaped_ingest_input(item):

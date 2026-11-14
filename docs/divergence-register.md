@@ -43,7 +43,7 @@ git diff --name-status upstream/main...main   # after it
 | FR-0016 | cognee-mcp API mode without importing the SDK | implemented (`test_api_mode_import_light.py` passes) | unresolved |
 | FR-0017 | Fork-specific agent guidance | draft (partial: `.github/copilot-instructions.md` exists; `docs/fork-agent-guide.md` and its test are missing) | proprietary |
 | FR-0018 | Unify fork git history and two-remote sync workflow | draft (history link not done; sync guide describes the planned workflow) | proprietary |
-| FR-0019 | Strict-ingest upload and orphan-dataset completeness | draft (not implemented) | unresolved |
+| FR-0019 | Strict-ingest upload and orphan-dataset completeness | implemented (automated tests pass; manual Docker verification passed 2026-11-14) | unresolved |
 | FR-0020 | Team deployment image fail-fast and persistence | draft (code and unit tests landed; Docker `compose config` check pending) | proprietary |
 | FR-0021 | Cognee fork status-masking fix | superseded by FR-0012 | n/a |
 | FR-0022 | Reconcile fork installation docs and deployment contracts | draft (in progress) | proprietary |
@@ -88,7 +88,9 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/tasks/ingestion/ignore.py` | FR-0007 | Single-path deny helper for direct named files |
 | `distributed/deploy/team/docker-compose.yml` | FR-0007, FR-0020 | Pin `COGNEE_STRICT_INGEST_PATHS=true`; required `COGNEE_IMAGE` (no fallback digest) |
 | `distributed/deploy/team/cognee_team.py` | FR-0007, FR-0020 | Check pin for strict ingest; `up --image`, image precedence, `.env` persistence, teardown placeholder |
-| `docs/guides/cognee-team-local-deployment.md` | FR-0007 | Document server-enforced strict boundary |
+| `cognee/tasks/ingestion/strict_ingest_preflight.py` | FR-0019 | New: pre-dataset strict preflight (strings, uploads, code repos) and upload filename policy |
+| `cognee/api/v1/add/add.py`, `cognee/api/v1/remember/remember.py` | FR-0019 | Call the strict preflight before dataset resolution |
+| `docs/guides/cognee-team-local-deployment.md` | FR-0007, FR-0019 | Document server-enforced strict boundary, upload coverage, MCP boundary |
 | `cognee-mcp/src/cognee_client.py` | FR-0005, FR-0016 | Sends `dataset_ids`; light imports |
 | `cognee-mcp/src/server.py` | FR-0016 | Imports through `_deps` in API mode |
 | `cognee-mcp/src/tool_registry.py` | FR-0016 | Imports through `_deps` |
