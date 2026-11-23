@@ -78,7 +78,7 @@ RUN addgroup -g 1001 -S nodejs \
 # actually reaches: no dev dependencies, no npm install in this stage.
 RUN mkdir .next && chown nextjs:nodejs .next
 
-COPY --from=builder /app/public ./public
+COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 

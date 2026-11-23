@@ -32,7 +32,7 @@ git diff --name-status upstream/main...main   # after it
 | FR-0005 | cognee-mcp dataset IDs for read-only keys | implemented | upstream-candidate |
 | FR-0006 | Host allow-list and UI default-login removal | implemented | upstream-candidate |
 | FR-0007 | Server-side ingest path and ignore enforcement | implemented | gaps 1,3 upstream-candidate; gap 2 proprietary |
-| FR-0008 | UI session address and logout handling | implemented (part 1 merged in #8: session and logout fixes; three live-stack criteria blocked, no Docker or WSL) | upstream-candidate (route fix), proprietary (compose pins and keyring) |
+| FR-0008 | UI session address and logout handling | in progress (implementation and automated tests complete; 15-minute session check passed; logout-to-401 sequence pending) | upstream-candidate (route fix), proprietary (compose pins and keyring) |
 | FR-0009 | Restrict dataset creation for read-only users | draft | upstream-candidate |
 | FR-0010 | Local extraction Apple GPU (MPS) option | draft | unresolved |
 | FR-0011 | Git repository markdown ingestion and ignore rules | draft | unresolved |
