@@ -62,6 +62,7 @@ async def test_code_search_schema_is_available_in_default_mode():
         "insights",
         "architecture",
         "delta",
+        "review",
         "capabilities",
         "search",
         "neighbors",

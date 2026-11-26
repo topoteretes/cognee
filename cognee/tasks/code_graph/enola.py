@@ -19,6 +19,7 @@ import shutil
 import sysconfig
 import tempfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,25 @@ class EnolaSnapshotError(CogneeSystemError):
         super().__init__(message, name, status_code)
 
 
+class EnolaCommandError(CogneeSystemError):
+    """An enola command other than generate could not run.
+
+    Raised for an exit code that is no answer to the question asked: enola's
+    own "could not run" (2: a target that matches nothing, a ref git does not
+    know, no snapshot to read) and any other code the command gives no
+    meaning to. The message carries the tail of enola's stderr, which says
+    which it was.
+    """
+
+    def __init__(
+        self,
+        message: str = "enola could not run the command.",
+        name: str = "EnolaCommandError",
+        status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT,
+    ):
+        super().__init__(message, name, status_code)
+
+
 def _environment_scripts_binary() -> str | None:
     """The enola binary the ``enola-cli`` wheel installs next to this interpreter.
 
@@ -121,17 +141,18 @@ def find_enola_binary() -> str:
     raise EnolaNotInstalledError()
 
 
-async def _run_enola(
+async def _communicate(
     command: list[str],
     cwd: Path,
     timeout: float,
     subject: str,
     stdin_data: bytes | None = None,
-) -> None:
-    """Run one enola generate command to completion; raise EnolaSnapshotError on failure.
+) -> tuple[int, str, str]:
+    """Run one enola command to completion: (exit code, stdout, stderr).
 
     ``stdin_data`` is fed to the process on its standard input (a cluster
     config passed as ``/dev/stdin``); without it stdin is left unconnected.
+    A run past ``timeout`` is killed and raises EnolaSnapshotError.
     """
     logger.info("Running enola: %s (cwd=%s)", " ".join(command), cwd)
 
@@ -148,30 +169,101 @@ async def _run_enola(
         communicating = (
             process.communicate(stdin_data) if stdin_data is not None else process.communicate()
         )
-        _stdout, stderr = await asyncio.wait_for(communicating, timeout=timeout)
+        stdout, stderr = await asyncio.wait_for(communicating, timeout=timeout)
     except asyncio.TimeoutError:
         process.kill()
         await process.wait()
         raise EnolaSnapshotError(message=f"enola timed out after {timeout} seconds on {subject}.")
 
-    stderr_text = stderr.decode(errors="replace") if stderr else ""
-    if process.returncode != 0:
+    return (
+        process.returncode,
+        stdout.decode(errors="replace") if stdout else "",
+        stderr.decode(errors="replace") if stderr else "",
+    )
+
+
+def _log_resolved_config(stderr_text: str) -> None:
+    """Log the configuration enola says it resolved.
+
+    enola reports it on stderr ("enola: using config ..." / "enola: no
+    mcp-arch.yaml in ..., using built-in defaults"). A config decides which
+    extractors run and which paths are ignored, so the line belongs in the
+    log next to the run it shaped.
+    """
+    for line in stderr_text.splitlines():
+        if line.startswith("enola:"):
+            logger.info("%s", line.strip())
+
+
+async def _run_enola(
+    command: list[str],
+    cwd: Path,
+    timeout: float,
+    subject: str,
+    stdin_data: bytes | None = None,
+) -> None:
+    """Run one enola generate command to completion; raise EnolaSnapshotError on failure."""
+    returncode, _stdout, stderr_text = await _communicate(
+        command, cwd, timeout, subject, stdin_data
+    )
+    if returncode != 0:
         # Artifacts already in .enola/ may be from an earlier run; callers
         # must not ingest them (the error propagates before parsing).
         raise EnolaSnapshotError(
             message=(
-                f"enola exited with code {process.returncode} on {subject}. "
+                f"enola exited with code {returncode} on {subject}. "
                 f"stderr tail: {stderr_text[-2000:]}"
             )
         )
+    _log_resolved_config(stderr_text)
 
-    # enola reports the configuration it resolved on stderr ("enola: using
-    # config ..." / "enola: no mcp-arch.yaml in ..., using built-in defaults").
-    # A config decides which extractors run and which paths are ignored, so
-    # the line belongs in the ingestion log next to the snapshot it shaped.
-    for line in stderr_text.splitlines():
-        if line.startswith("enola:"):
-            logger.info("%s", line.strip())
+
+@dataclass(frozen=True)
+class EnolaCommandResult:
+    """What an enola command answered: its exit code and what it printed."""
+
+    returncode: int
+    stdout: str
+
+
+async def run_enola_command(
+    arguments: list[str],
+    cwd: Path,
+    timeout: float,
+    subject: str,
+    answer_exit_codes: frozenset[int] = frozenset(),
+    stdin_data: bytes | None = None,
+) -> EnolaCommandResult:
+    """Run ``enola <arguments>`` and return its exit code and stdout.
+
+    For the commands whose answer is printed, not written (``check``,
+    ``impact``, ...). Exit 0 is an answer, and so is every code in
+    ``answer_exit_codes``: ``check`` exits 1 for a regression and 3 for a
+    baseline it declines to grade, and both come with a verdict. Any other
+    code means the command could not run and raises EnolaCommandError with
+    the tail of stderr. A timeout raises EnolaSnapshotError, as for generate.
+    """
+    returncode, stdout, stderr_text = await _communicate(
+        [find_enola_binary(), *arguments], cwd, timeout, subject, stdin_data
+    )
+    if returncode != 0 and returncode not in answer_exit_codes:
+        # Some commands say why on stdout ("No baseline pinned"), so both tails go.
+        raise EnolaCommandError(
+            message=(
+                f"enola exited with code {returncode} on {subject}. "
+                f"stderr tail: {stderr_text[-2000:]} stdout tail: {stdout[-2000:]}"
+            )
+        )
+    _log_resolved_config(stderr_text)
+    return EnolaCommandResult(returncode=returncode, stdout=stdout)
+
+
+async def enola_version() -> str:
+    """The version of the enola binary cognee runs (``enola --version --json``)."""
+    result = await run_enola_command(
+        ["--version", "--json"], Path(tempfile.gettempdir()), 60.0, "its version"
+    )
+    return json.loads(result.stdout)["version"]
 
 
 async def run_enola_generate(
@@ -240,6 +332,31 @@ def render_cluster_config(repo_paths: list[Path], output_dir: str, cluster_dir: 
     return "\n".join(lines) + "\n"
 
 
+@contextmanager
+def cluster_config_input(config_text: str) -> Iterator[tuple[str, bytes | None]]:
+    """How a cluster config reaches enola: (the config path to pass, the bytes for stdin).
+
+    enola reads the config once, at start, so it is handed over on standard
+    input (``/dev/stdin``) and nothing is written to disk for it. Windows has
+    no ``/dev/stdin``; there the config is a temporary file, removed when the
+    block ends.
+    """
+    if _config_via_stdin():
+        yield _STDIN_CONFIG_PATH, config_text.encode("utf-8")
+        return
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", prefix="cognee-enola-cluster-", suffix=".yaml", delete=False
+    ) as config_file:
+        config_file.write(config_text)
+    try:
+        yield config_file.name, None
+    finally:
+        try:
+            os.unlink(config_file.name)
+        except OSError:
+            pass
+
+
 async def run_enola_cluster(
     repo_paths: list[Path],
     output_dir: str,
@@ -271,25 +388,9 @@ async def run_enola_cluster(
     subject = f"the {len(repo_paths)}-repository cluster {[path.name for path in repo_paths]}"
     cwd = Path(tempfile.gettempdir())
 
-    if not _config_via_stdin():
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", prefix="cognee-enola-cluster-", suffix=".yaml", delete=False
-        ) as config_file:
-            config_file.write(config_text)
-        try:
-            await _run_enola([binary, "--generate", config_file.name], cwd, timeout, subject)
-        finally:
-            try:
-                os.unlink(config_file.name)
-            except OSError:
-                pass
-    else:
+    with cluster_config_input(config_text) as (config_path, stdin_data):
         await _run_enola(
-            [binary, "--generate", _STDIN_CONFIG_PATH],
-            cwd,
-            timeout,
-            subject,
-            stdin_data=config_text.encode("utf-8"),
+            [binary, "--generate", config_path], cwd, timeout, subject, stdin_data=stdin_data
         )
 
     if not (cluster_dir / "facts.jsonl").is_file():

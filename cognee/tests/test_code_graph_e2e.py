@@ -22,6 +22,9 @@ Verifies:
   forget(data_id=...) removes exactly that repository's graph (SDK-783)
 - add(<project dir>) + cognify() routes the repo down the CODE_REPO route and
   produces the same typed graph
+- analyze_code_repo("check") grades a new import in the working tree against
+  HEAD, names the edge it adds and stores the verdict, which the CODE `review`
+  operation returns, a reload of the graph keeps and forget(data_id=...) removes
 - forget(everything=True) leaves no datasets or graph state behind
 
 The fixture lives in tests/test_data/code_repo_fixture and is COPIED before
@@ -34,6 +37,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import tempfile
 from uuid import UUID
 
@@ -60,6 +64,7 @@ FIXTURE_DIR = TESTS_DIR / "test_data" / "code_repo_fixture"
 
 REMEMBER_DATASET = "code_graph_e2e_remember"
 COGNIFY_DATASET = "code_graph_e2e_cognify"
+ANALYSIS_DATASET = "code_graph_e2e_analysis"
 
 # --- Known answers, pinned to the fixture + ENOLA_PINNED_VERSION ------------
 # If enola is bumped and these change, update them deliberately. Last
@@ -353,6 +358,106 @@ def _single_code_payload(result, dataset_name: str):
 # --- Scenario ----------------------------------------------------------------
 
 
+def _git(repo_path: pathlib.Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=e2e", "-c", "user.email=e2e@example.com", *args],
+        cwd=repo_path,
+        check=True,
+        capture_output=True,
+    )
+
+
+async def _stored_reviews() -> list:
+    result = await cognee.search(
+        query_type=SearchType.CODE,
+        query_text="",
+        datasets=[ANALYSIS_DATASET],
+        code_query={"operation": "review"},
+    )
+    payload = _single_code_payload(result, ANALYSIS_DATASET)
+    assert payload["operation"] == "review", payload
+    return payload["reviews"]
+
+
+async def _assert_code_analysis(scratch_root: str) -> None:
+    """enola analyses on an indexed repository: check, its stored verdict, and one other."""
+    repo_path = _copy_fixture(os.path.join(scratch_root, "analysis"), name="analysis_fixture")
+    _git(repo_path, "init", "-q", "-b", "main")
+    _git(repo_path, "add", "-A")
+    _git(repo_path, "commit", "-q", "-m", "init")
+
+    result = await cognee.remember(
+        str(repo_path), dataset_name=ANALYSIS_DATASET, content_type="code"
+    )
+    assert result.status == "completed", result.error
+    data_id = UUID(result.items[0]["id"])
+    assert await _stored_reviews() == [], "a repository never checked has a stored review"
+
+    # A new dependency in the working tree, not committed.
+    with open(repo_path / "inventory" / "pricing.py", "a", encoding="utf-8") as pricing:
+        pricing.write("\nfrom inventory import store as _store\n")
+
+    checked = await cognee.analyze_code_repo("check", {"base": "HEAD"}, dataset=ANALYSIS_DATASET)
+    assert checked.analysis == "check" and checked.data_ids == [data_id], checked
+    assert checked.enola_version == ENOLA_PINNED_VERSION, checked.enola_version
+    assert checked.exit_code == 0 and checked.output["status"] == "clean", checked.output
+    assert checked.output["diff"]["edges_added"] == [
+        {
+            "source": "inventory/pricing -> inventory",
+            "kind": "imports",
+            "target": "inventory",
+            "repo": "analysis_fixture",
+        }
+    ], f"check did not name the new import edge: {checked.output['diff']}"
+    assert checked.review.rule_files_changed == [], checked.review
+
+    (review,) = await _stored_reviews()
+    assert review["verdict"] == checked.output, "the stored verdict differs from the answer"
+    assert review["repo"] == "analysis_fixture" and review["base"] == "HEAD", review
+    assert review["enola_version"] == ENOLA_PINNED_VERSION and review["exit_code"] == 0, review
+    assert review["reviewed_at"] == checked.review.reviewed_at, review
+    assert review["graph_snapshot_id"] == review["current_graph_snapshot_id"], review
+    assert review["graph_snapshot_id"] == checked.review.graph_snapshot_id, review
+    loaded_snapshot_id = review["graph_snapshot_id"]
+
+    # A change that touches a rule file is flagged; the newer verdict replaces the stored one.
+    (repo_path / "enola-intent.yaml").write_text("version: 1\n", encoding="utf-8")
+    checked = await cognee.analyze_code_repo("check", {"base": "HEAD"}, dataset=ANALYSIS_DATASET)
+    assert checked.review.rule_files_changed == ["enola-intent.yaml"], checked.review
+    (review,) = await _stored_reviews()
+    assert review["rule_files_changed"] == ["enola-intent.yaml"], review
+    os.remove(repo_path / "enola-intent.yaml")
+
+    # Another analysis, on the same working tree; nothing is stored for it.
+    impact = await cognee.analyze_code_repo(
+        "impact", {"target": "compute_total"}, dataset=ANALYSIS_DATASET, data_id=data_id
+    )
+    assert impact.review is None and impact.exit_code == 0, impact
+    assert impact.output["target"] == "inventory/pricing.compute_total", impact.output
+
+    # Reloading the changed repository keeps the review, now of an older graph.
+    result = await cognee.remember(
+        str(repo_path), dataset_name=ANALYSIS_DATASET, content_type="code"
+    )
+    assert result.status == "completed", result.error
+    (review,) = await _stored_reviews()
+    assert review["graph_snapshot_id"] == loaded_snapshot_id, review
+    assert review["current_graph_snapshot_id"] != loaded_snapshot_id, (
+        "the reload did not change the repository's snapshot id"
+    )
+
+    # The review belongs to the repository's Data row and goes with it.
+    await cognee.forget(data_id=data_id, dataset=ANALYSIS_DATASET)
+    user = await get_default_user()
+    dataset = next(
+        ds for ds in await datasets.list_datasets(user=user) if ds.name == ANALYSIS_DATASET
+    )
+    async with set_database_global_context_variables(dataset.id, user.id):
+        nodes, _edges = await _graph_snapshot()
+    assert _by_type(nodes, "CodeReview") == {}, "forget(data_id) left the stored review behind"
+    assert _by_type(nodes, "CodeRepository") == {}, "forget(data_id) left the repository node"
+
+
 async def main():
     data_directory_path = str((TESTS_DIR / ".data_storage" / "test_code_graph_e2e").resolve())
     cognee_directory_path = str((TESTS_DIR / ".cognee_system" / "test_code_graph_e2e").resolve())
@@ -592,6 +697,9 @@ async def main():
         assert "inventory/audit.audit" in _named(_by_type(nodes, "CodeSymbol")), (
             "add() of a changed code project kept its old manifest and graph"
         )
+
+        # --- 4b. enola analyses and the stored review verdict ------------------
+        await _assert_code_analysis(scratch_root)
 
         # --- 5. Teardown leaves nothing behind --------------------------------
         await cognee.forget(everything=True)

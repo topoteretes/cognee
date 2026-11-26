@@ -80,6 +80,8 @@ from .api.v1 import (
     recall,
     improve,
     forget,
+    analyze_code_repo,
+    CodeAnalysisResult,
     serve,
     disconnect,
     visualize,
