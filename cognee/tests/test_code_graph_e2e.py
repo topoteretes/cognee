@@ -22,6 +22,8 @@ Verifies:
   forget(data_id=...) removes exactly that repository's graph (SDK-783)
 - add(<project dir>) + cognify() routes the repo down the CODE_REPO route and
   produces the same typed graph
+- the CODE `locate` operation returns the innermost symbols at file lines with
+  enola's span and body hash, and tells a stamp that still exists from one gone
 - analyze_code_repo("check") grades a new import in the working tree against
   HEAD, names the edge it adds and stores the verdict, which the CODE `review`
   operation returns, a reload of the graph keeps and forget(data_id=...) removes
@@ -258,6 +260,54 @@ def _assert_typed_code_graph(nodes: dict, edges: list, repo_name: str) -> None:
     assert not entities_without_repo, (
         f"Code entities not linked to their repository via part_of: {entities_without_repo[:5]}"
     )
+
+
+async def _assert_code_locate(dataset_name: str, repo_path: pathlib.Path) -> None:
+    """Known-answer `locate`: the symbols at file lines, with enola's span and body hash."""
+    repo = repo_path.name
+    total = {
+        "repo": repo,
+        "file": "inventory/store.py",
+        "name": "inventory/store.InventoryStore.total",
+        "kind": "method",
+        "line": 15,
+        "end_line": 16,
+        "body_hash": "db8386bb94180d82",
+    }
+    discounted_total = {
+        **total,
+        "name": "inventory/store.InventoryStore.discounted_total",
+        "line": 18,
+        "end_line": 19,
+        "body_hash": "5a6ab3c2d0ed9639",
+    }
+    stamp = {key: total[key] for key in ("repo", "file", "name", "kind")}
+    gone = {**stamp, "name": "inventory/store.InventoryStore.removed"}
+    result = await cognee.search(
+        query_type=SearchType.CODE,
+        query_text="",
+        datasets=[dataset_name],
+        code_query={
+            "operation": "locate",
+            "repo": repo,
+            "locations": [
+                # Line 16 is inside the class and inside total(): the method wins.
+                {"file": "inventory/store.py", "start": 16},
+                # An absolute path, over the blank line between two methods.
+                {"file": str(repo_path / "inventory" / "store.py"), "start": 16, "end": 18},
+                # The import block is inside no symbol.
+                {"file": "inventory/store.py", "start": 3, "end": 5},
+            ],
+            "symbols": [stamp, gone],
+        },
+    )
+    payload = _single_code_payload(result, dataset_name)
+    assert payload == {
+        "operation": "locate",
+        "symbols": [total, discounted_total],
+        "unmatched": [{"file": "inventory/store.py", "start": 3, "end": 5}],
+        "missing": [gone],
+    }, payload
 
 
 async def _assert_code_search(dataset_name: str) -> None:
@@ -499,6 +549,7 @@ async def main():
 
         # --- 2. Known-answer CODE searches ------------------------------------
         await _assert_code_search(REMEMBER_DATASET)
+        await _assert_code_locate(REMEMBER_DATASET, repo_path)
 
         # --- 3. Re-ingest the unchanged repo: must be a no-op -----------------
         result = await cognee.remember(
@@ -686,6 +737,7 @@ async def main():
         nodes, edges = await _graph_snapshot()
         _assert_typed_code_graph(nodes, edges, repo_name=cognify_repo_path.name)
         await _assert_code_search(COGNIFY_DATASET)
+        await _assert_code_locate(COGNIFY_DATASET, cognify_repo_path)
 
         # Re-adding the changed project reaches ingestion's content check, so the
         # next cognify() rebuilds its graph instead of skipping it as done.

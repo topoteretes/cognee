@@ -6,6 +6,7 @@ lesson document, the pitfall session count and the State-Key replacement on publ
 The default path is asserted unchanged where the two diverge.
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -74,11 +75,16 @@ def _written(
     state_key="",
     statement="MarkTaskCommand lives in cli/tasks.py.",
     context=None,
+    symbols=(),
 ):
     lesson = CodingWrittenLesson(
         accept=True, statement=statement, lesson_type=lesson_type, state_key=state_key
     )
-    return lesson.with_turn_context(context or {})
+    return lesson.with_turn_context(context or {}, list(symbols))
+
+
+def _stamp(file, name, kind="function", body_hash="h1", repo="repo"):
+    return {"repo": repo, "file": file, "name": name, "kind": kind, "body_hash": body_hash}
 
 
 def _row(qa_id, question, time, answer="Done.", context=""):
@@ -538,11 +544,81 @@ def test_lesson_metadata_reads_the_plugins_qa_context():
         "git_commit": "abc123",
         "git_branch": "dev",
         "files": ["cli/tasks.py"],
+        "symbols": [],
         "project_node_sets": [],
     }
     bare = lesson_metadata(_written("pitfall", "pitfall:Bash:x:cat"), scope, {}, ["s-0", "s-1"])
     assert bare["session_date"] == "" and bare["git_commit"] == ""
     assert bare["seen_sessions"] == ["s-0", "s-1"] and bare["seen_in_sessions"] == 2
+
+
+def test_lesson_turn_symbols_are_the_stamps_of_every_turn_of_its_members():
+    mark = _stamp("cli/tasks.py", "cli/tasks.MarkTaskCommand", "class")
+    route = _stamp("api/routes.py", "api/routes.health")
+    newer_route = _stamp("api/routes.py", "api/routes.health", body_hash="h2")
+    qa_rows = [
+        _row("q1", "First", "2026-11-03T08:00:00", context=json.dumps({"symbols": [mark]})),
+        _row("q2", "Second", "2026-11-03T09:00:00", context=json.dumps({"symbols": [route]})),
+        _row(
+            "q3",
+            "Third",
+            "2026-11-03T10:00:00",
+            context=json.dumps({"symbols": [mark, newer_route]}),
+        ),
+        _row("q4", "Fourth", "2026-11-03T11:00:00", context='{"symbols": "cli/tasks.py"}'),
+    ]
+    one_turn = [_entry("a", source_qa_ids=["q2"])]
+    assert distill_module.lesson_turn_symbols(one_turn, qa_rows) == [route]
+    # Several turns: oldest first, one stamp once, a changed body is another stamp.
+    several = [_entry("a", source_qa_ids=["q3"]), _entry("b", source_qa_ids=["q1", "q2"])]
+    assert distill_module.lesson_turn_symbols(several, qa_rows) == [mark, route, newer_route]
+    # No linked turn: the newest turn, whose malformed value is no stamps.
+    assert distill_module.lesson_turn_symbols([_entry("a")], qa_rows) == []
+    assert distill_module.lesson_turn_symbols([_entry("a")], qa_rows[:3]) == [mark, newer_route]
+    assert distill_module.lesson_turn_symbols(several, []) == []
+
+
+def test_lesson_metadata_carries_the_stamps_of_the_files_the_statement_names():
+    scope = SimpleNamespace(session_id="s-1")
+    mark = _stamp("src/cli/tasks.py", "cli/tasks.MarkTaskCommand", "class")
+    route = _stamp("api/routes.py", "api/routes.health")
+    # The default statement names cli/tasks.py: only that file's stamps stay.
+    named = lesson_metadata(_written("location", symbols=[mark, route]), scope, {}, None)
+    assert named["files"] == ["cli/tasks.py"] and named["symbols"] == [mark]
+    # A statement naming no file keeps every stamp of its turns.
+    unnamed = _written("change", statement="Health checks answer 200.", symbols=[mark, route])
+    assert lesson_metadata(unnamed, scope, {}, None)["symbols"] == [mark, route]
+    # A named file no stamp is in leaves none.
+    other = _written("location", statement="See README.md.", symbols=[mark, route])
+    assert lesson_metadata(other, scope, {}, None)["symbols"] == []
+    # A path longer than the stored one names the same file; a mere name suffix does not.
+    longer = _written("location", statement="Fix app/api/routes.py.", symbols=[route, mark])
+    assert lesson_metadata(longer, scope, {}, None)["symbols"] == [route]
+    suffix = _written("location", statement="Edit subtasks.py.", symbols=[mark])
+    assert lesson_metadata(suffix, scope, {}, None)["symbols"] == []
+
+
+def test_stamps_change_neither_the_document_nor_the_row_id():
+    lesson = _written("state", "test-baseline", "pytest -q: 40 passed.")
+    stamped = _written(
+        "state",
+        "test-baseline",
+        "pytest -q: 40 passed.",
+        symbols=[_stamp("cli/tasks.py", "cli/tasks.MarkTaskCommand", "class")],
+    )
+
+    def render(written):
+        return render_coding_lesson_document(
+            written.statement,
+            session_id="s-1",
+            lesson_type=written.lesson_type,
+            state_key=written.state_key,
+        )
+
+    assert render(lesson) == render(stamped)
+    assert lesson_store.lesson_data_id(DATASET.id, render(lesson)) == lesson_store.lesson_data_id(
+        DATASET.id, render(stamped)
+    )
 
 
 def test_lesson_metadata_names_the_project_scope_without_the_distillation_sets():
@@ -636,12 +712,23 @@ async def test_publish_stores_typed_items_and_replaces_the_older_state_key(publi
     accepted = [
         _written("state", "test-baseline", "pytest -q: 40 passed, 0 failed.", context),
         _written("pitfall", "pitfall:Edit:no-changes-to-make:py", "Edit fails → script.", context),
-        _written("location", "", "Routes live in api/routes.py.", context),
+        _written(
+            "location",
+            "",
+            "Routes live in api/routes.py.",
+            context,
+            symbols=[_stamp("api/routes.py", "api/routes.health")],
+        ),
     ]
 
     documents = await publish_distilled_lessons(scope, accepted, coding=True)
 
     items = publish_env.added
+    assert [item.system_metadata["symbols"] for item in items] == [
+        [],
+        [],
+        [_stamp("api/routes.py", "api/routes.health")],
+    ]
     # The lesson store reads the copy users cannot write.
     assert all(item.system_metadata == item.external_metadata for item in items)
     assert [item.external_metadata["lesson_type"] for item in items] == [

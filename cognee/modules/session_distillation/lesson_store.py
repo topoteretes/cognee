@@ -11,7 +11,8 @@ A coding lesson is one document with two header lines, a title and the statement
 Its ``Data`` row carries the same facts in ``external_metadata`` (the column the
 dataset listing exposes, which is how the Claude Code plugin reads them, SDK-1336):
 ``lesson_type``, ``state_key``, ``session_id``, ``session_date``, ``git_commit``,
-``git_branch``, ``files``, ``project_node_sets``, ``seen_sessions`` and ``seen_in_sessions``.
+``git_branch``, ``files``, ``symbols``, ``project_node_sets``, ``seen_sessions`` and
+``seen_in_sessions``.
 The same dict is stored in ``system_metadata``, and that copy is the one this module
 reads: ``external_metadata`` is the user's free-form field, which anyone who may write
 to the dataset can set on a document of their own, so a row is a coding lesson, and its

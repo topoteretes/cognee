@@ -97,7 +97,8 @@ _SWEEP_CHUNK_SIZE = 2000
 # Bump it whenever that mapping changes, so a repository whose snapshot did not
 # change is still loaded again by the new mapping instead of being skipped.
 # 1: doc fields, CodeFlow nodes and declaration-view resolution (SDK-1119).
-CODE_GRAPH_MAPPING_VERSION = 1
+# 2: CodeSymbol.body_hash.
+CODE_GRAPH_MAPPING_VERSION = 2
 
 
 def _is_mappable_fact(kind: Any, name: Any) -> bool:
@@ -289,6 +290,10 @@ def iter_fact_data_points(
         fields["part_of"] = _get_repository(repo)
         if model is CodeSymbol:
             fields["symbol_kind"] = props.get("symbol_kind")
+            body_hash = props.get("body_hash")
+            if isinstance(body_hash, str) and body_hash:
+                # Only a symbol with a hash gains the key, like doc below.
+                fields["body_hash"] = body_hash
         if doc is not None:
             # Only a documented fact gains the key, so an undocumented fact's
             # fact_hash stays byte-identical to before docs were read.

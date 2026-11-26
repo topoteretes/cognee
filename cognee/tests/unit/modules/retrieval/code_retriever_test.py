@@ -1497,3 +1497,234 @@ async def test_architecture_respects_filters_bounds_and_opt_out():
         ).get_retrieved_objects("")
     assert other_repo["nodes"] == [] and other_repo["edges"] == []
     assert other_repo["diagram"]["source"].startswith("digraph code_graph {")
+
+
+# --- locate: the symbols at source lines, and the symbols stamps still name -----
+
+
+def _span_symbol(name, kind, line, end_line, *, file="inventory/store.py", repo="shop", **extra):
+    properties = {
+        "name": name,
+        "type": "CodeSymbol",
+        "file_path": file,
+        "repo": repo,
+        "symbol_kind": kind,
+        "line": line,
+        "end_line": end_line,
+        "body_hash": f"hash-{name}",
+        **extra,
+    }
+    return (f"{repo}:{name}", {key: value for key, value in properties.items() if value})
+
+
+LOCATE_NODES = [
+    ("shop", {"name": "shop", "type": "CodeRepository"}),
+    _span_symbol("store.InventoryStore", "class", 8, 22),
+    _span_symbol("store.InventoryStore.add_line", "method", 12, 13),
+    _span_symbol("store.InventoryStore.total", "method", 15, 16, body_hash=None),
+    _span_symbol("pricing.line_total", "function", 12, 13, file="inventory/pricing.py"),
+    _span_symbol("pricing.compute_total", "function", 16, 18, file="inventory/pricing.py"),
+    # No span: a markdown page, and a symbol an older load stored without end_line.
+    _span_symbol("README.md", "document", 1, None, file="README.md"),
+    _span_symbol("main.main", "function", 6, None, file="main.py"),
+    # The same relative path in another repository.
+    _span_symbol("store.other", "function", 10, 40, repo="shop-admin"),
+]
+
+
+def _located(name, kind, line, end_line, *, file="inventory/store.py", repo="shop", **extra):
+    return {
+        "repo": repo,
+        "file": file,
+        "name": name,
+        "kind": kind,
+        "line": line,
+        "end_line": end_line,
+        "body_hash": f"hash-{name}",
+        **extra,
+    }
+
+
+async def _locate(**arguments):
+    engine = AsyncMock()
+    engine.get_filtered_graph_data = AsyncMock(return_value=(LOCATE_NODES, []))
+    with patch(
+        "cognee.modules.retrieval.code_retriever.get_graph_engine",
+        AsyncMock(return_value=engine),
+    ):
+        return await CodeRetriever(
+            config={"operation": "locate", **arguments}
+        ).get_retrieved_objects("")
+
+
+@pytest.mark.asyncio
+async def test_locate_returns_the_innermost_symbol_of_a_line():
+    result = await _locate(repo="shop", locations=[{"file": "inventory/store.py", "start": 12}])
+    # Line 12 is inside the class and inside add_line: the method wins, in both repos
+    # the substring "shop" names.
+    assert result == {
+        "operation": "locate",
+        "symbols": [
+            _located("store.InventoryStore.add_line", "method", 12, 13),
+            _located("store.other", "function", 10, 40, repo="shop-admin"),
+        ],
+        "unmatched": [],
+        "missing": [],
+    }
+    # A class line outside every method is the class itself.
+    in_class = await _locate(locations=[{"file": "inventory/store.py", "start": 9, "end": None}])
+    assert [symbol["name"] for symbol in in_class["symbols"]] == ["store.InventoryStore"]
+
+
+@pytest.mark.asyncio
+async def test_locate_returns_every_symbol_a_range_spans_once_in_a_stable_order():
+    result = await _locate(
+        repo="SHOP",
+        locations=[
+            {"file": "inventory/pricing.py", "start": 13, "end": 16},
+            {"file": "inventory/store.py", "start": 13, "end": 15},
+            {"file": "inventory/pricing.py", "start": 17},
+            {"file": "inventory/pricing.py", "start": 17, "end": 17},
+        ],
+    )
+    names = [symbol["name"] for symbol in result["symbols"]]
+    assert names == [
+        "pricing.line_total",
+        "pricing.compute_total",
+        "store.InventoryStore.add_line",
+        "store.InventoryStore.total",
+        "store.other",
+    ]
+    assert result["symbols"][3]["body_hash"] is None
+    assert result["unmatched"] == []
+
+
+@pytest.mark.asyncio
+async def test_locate_accepts_an_absolute_path_ending_with_a_stored_one():
+    absolute = await _locate(
+        repo="shop",
+        locations=[{"file": "/work/shop/inventory/pricing.py", "start": 17}],
+    )
+    assert [symbol["name"] for symbol in absolute["symbols"]] == ["pricing.compute_total"]
+    windows = await _locate(locations=[{"file": "C:\\work\\inventory\\pricing.py", "start": 12}])
+    assert [symbol["name"] for symbol in windows["symbols"]] == ["pricing.line_total"]
+    # A relative path is the stored path or nothing; so is a path ending mid-name.
+    for file in ("shop/inventory/pricing.py", "/work/my-inventory/pricing.py", "pricing.py"):
+        missed = await _locate(locations=[{"file": file, "start": 17}])
+        assert missed["symbols"] == [] and missed["unmatched"] == [
+            {"file": file, "start": 17, "end": 17}
+        ]
+
+
+@pytest.mark.asyncio
+async def test_locate_reports_a_location_no_span_overlaps_as_unmatched():
+    result = await _locate(
+        repo="shop",
+        locations=[
+            {"file": "inventory/pricing.py", "start": 14, "end": 15},
+            {"file": "inventory/pricing.py", "start": 40},
+            # Symbols without an end line have no span, whatever their line.
+            {"file": "README.md", "start": 1},
+            {"file": "main.py", "start": 6, "end": 9},
+            {"file": "inventory/unknown.py", "start": 1},
+        ],
+    )
+    assert result["symbols"] == []
+    assert result["unmatched"] == [
+        {"file": "inventory/pricing.py", "start": 14, "end": 15},
+        {"file": "inventory/pricing.py", "start": 40, "end": 40},
+        {"file": "README.md", "start": 1, "end": 1},
+        {"file": "main.py", "start": 6, "end": 9},
+        {"file": "inventory/unknown.py", "start": 1, "end": 1},
+    ]
+    # The repo filter leaves the other repository's file out.
+    narrowed = await _locate(
+        repo="admin", locations=[{"file": "inventory/pricing.py", "start": 17}]
+    )
+    assert narrowed["symbols"] == [] and len(narrowed["unmatched"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_locate_finds_the_symbols_stamps_still_name_and_lists_the_rest_as_missing():
+    kept = {
+        "repo": "shop",
+        "file": "inventory/store.py",
+        "name": "store.InventoryStore.total",
+        "kind": "method",
+    }
+    spanless = {"repo": "shop", "file": "main.py", "name": "main.main", "kind": "function"}
+    gone = {**kept, "name": "store.InventoryStore.removed"}
+    moved = {**kept, "file": "inventory/pricing.py"}
+    retyped = {**kept, "kind": "function"}
+    other_repo = {**kept, "repo": "sho"}
+    result = await _locate(
+        # A stamp carries its own repository: the filter does not apply to it.
+        repo="admin",
+        symbols=[{**kept, "body_hash": "old"}, gone, moved, kept, retyped, other_repo, spanless],
+    )
+    assert result["symbols"] == [
+        _located("store.InventoryStore.total", "method", 15, 16, body_hash=None),
+        {**_located("main.main", "function", 6, None, file="main.py")},
+    ]
+    assert result["missing"] == [gone, moved, retyped, other_repo]
+    assert result["unmatched"] == []
+
+
+@pytest.mark.asyncio
+async def test_locate_on_a_dataset_without_a_code_graph_matches_nothing():
+    engine = AsyncMock()
+    engine.get_filtered_graph_data = AsyncMock(return_value=([], []))
+    stamp = {"repo": "shop", "file": "a.py", "name": "a.f", "kind": "function"}
+    with patch(
+        "cognee.modules.retrieval.code_retriever.get_graph_engine",
+        AsyncMock(return_value=engine),
+    ):
+        result = await CodeRetriever(
+            config={"operation": "locate", "locations": [{"file": "a.py", "start": 1}]},
+            symbols=[stamp],
+        ).get_retrieved_objects("")
+    assert result == {
+        "operation": "locate",
+        "symbols": [],
+        "unmatched": [{"file": "a.py", "start": 1, "end": 1}],
+        "missing": [stamp],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments, param",
+    [
+        ({}, "locations"),
+        ({"locations": [], "symbols": []}, "locations"),
+        ({"locations": "inventory/store.py"}, "locations"),
+        ({"locations": ["inventory/store.py:12"]}, "locations"),
+        ({"locations": [{"file": "", "start": 1}]}, "locations"),
+        ({"locations": [{"start": 1}]}, "locations"),
+        ({"locations": [{"file": "a.py"}]}, "locations"),
+        ({"locations": [{"file": "a.py", "start": "12"}]}, "locations"),
+        ({"locations": [{"file": "a.py", "start": True}]}, "locations"),
+        ({"locations": [{"file": "a.py", "start": 0}]}, "locations"),
+        ({"locations": [{"file": "a.py", "start": 5, "end": 4}]}, "locations"),
+        ({"symbols": {"repo": "shop"}}, "symbols"),
+        ({"symbols": ["store.InventoryStore"]}, "symbols"),
+        ({"symbols": [{"repo": "shop", "file": "a.py", "name": "a.f"}]}, "symbols"),
+        (
+            {"symbols": [{"repo": "shop", "file": "a.py", "name": "", "kind": "function"}]},
+            "symbols",
+        ),
+        ({"symbols": [{"repo": 1, "file": "a.py", "name": "a.f", "kind": "function"}]}, "symbols"),
+        ({"locations": [{"file": "a.py", "start": 1}], "repo": ["shop"]}, "repo"),
+    ],
+)
+async def test_locate_rejects_malformed_arguments(arguments, param):
+    with pytest.raises(CodeSearchValidationError) as raised:
+        await _locate(**arguments)
+    assert raised.value.error_code == "invalid_argument"
+    assert raised.value.error_param == param
+
+
+def test_locate_draws_no_diagram():
+    with pytest.raises(CodeSearchValidationError) as raised:
+        CodeRetriever(config={"operation": "locate", "diagram": "mermaid"})
+    assert raised.value.error_param == "diagram"

@@ -45,7 +45,8 @@ def parse_qa_context(context: str | None) -> dict:
     """The structured context a coding plugin stores on its Q&A entry, or ``{}``.
 
     SDK-1336 sends ``{"cwd", "transcript_path", "date", "start_commit", "end_commit",
-    "branch"}`` as the entry's ``context``; any other text is not an error.
+    "branch"}`` as the entry's ``context``, and may add ``"symbols"`` (see
+    ``turn_symbols``); any other text is not an error.
     """
     if not context or not isinstance(context, str):
         return {}
@@ -54,6 +55,39 @@ def parse_qa_context(context: str | None) -> dict:
     except ValueError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+SYMBOL_STAMP_IDENTITY = ("repo", "file", "name", "kind")
+
+
+def turn_symbols(qa_context: dict) -> list[dict]:
+    """The symbol stamps of a turn: the code symbols its edits touched, as the CODE
+    ``locate`` operation returned them.
+
+    ``qa_context["symbols"]`` is a list of ``{"repo", "file", "name", "kind",
+    "body_hash"}``: four non-empty strings naming the symbol, and the hash of its body
+    at that turn (a string, or null or absent when the code graph had none). Each stamp
+    is returned with exactly those five keys, deduplicated, in the given order. A value
+    of any other shape is no stamps at all, like context text that is not JSON.
+    """
+    value = qa_context.get("symbols")
+    if not isinstance(value, list):
+        return []
+    stamps: dict[tuple, dict] = {}
+    for item in value:
+        if not isinstance(item, dict):
+            return []
+        identity = tuple(item.get(key) for key in SYMBOL_STAMP_IDENTITY)
+        body_hash = item.get("body_hash")
+        if not all(isinstance(part, str) and part for part in identity):
+            return []
+        if body_hash is not None and not isinstance(body_hash, str):
+            return []
+        stamps[(*identity, body_hash)] = {
+            **dict(zip(SYMBOL_STAMP_IDENTITY, identity)),
+            "body_hash": body_hash,
+        }
+    return list(stamps.values())
 
 
 def parse_event_time(value) -> datetime | None:
