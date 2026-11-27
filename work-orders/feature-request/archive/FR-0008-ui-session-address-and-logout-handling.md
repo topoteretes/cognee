@@ -271,16 +271,18 @@ uv run --with keyring python -c 'import keyring; print(keyring.get_password("cog
    Record the relevant paths, status codes, and observation time; redact credentials, cookies,
    tokens, and unrelated personal data. This completes the Phase B live criterion only if the
    sign-in prompt was also observed.
+
 8. [X] **Verify expiry in a separate fresh session.** Sign in again at the same `127.0.0.1` address.
-   Note the login time and leave the session untouched for more than 900 seconds (15 minutes);
-   do not click Logout during this interval. Then reload the authenticated dashboard and check
-   the Network panel and API logs. The session must be rejected: `GET /api/v1/users/me` returns
-   `401` and the UI presents the sign-in page. Record the elapsed time, result, and relevant log
-   statuses. On 2026-11-23 the tester reported waiting at least 15 minutes and the browser
-   automatically signing out. A subsequent same-browser request returned `401` at 20:02:07 UTC,
-   about 18 minutes 52 seconds after login, with no intervening login or logout in the
-   timestamped API logs. This confirms the browser was unauthenticated; if the cookie was
-   cleared, the request does not independently prove rejection of the expired JWT itself.
+    Note the login time and leave the session untouched for more than 900 seconds (15 minutes);
+    do not click Logout during this interval. Then reload the authenticated dashboard and check
+    the Network panel and API logs. The session must be rejected: `GET /api/v1/users/me` returns
+    `401` and the UI presents the sign-in page. Record the elapsed time, result, and relevant log
+    statuses. On 2026-11-23 the tester reported waiting at least 15 minutes and the browser
+    automatically signing out. A subsequent same-browser request returned `401` at 20:02:07 UTC,
+    about 18 minutes 52 seconds after login, with no intervening login or logout in the
+    timestamped API logs. This confirms the browser was unauthenticated; if the cookie was
+    cleared, the request does not independently prove rejection of the expired JWT itself.
+
 9. **Clean up and record evidence.** Close the test browser session and clear the clipboard if
    used:
 
@@ -327,25 +329,25 @@ Automated checks run 2026-11-12 on Windows with Node 22.23.5 and a Python 3.14 v
 
 ### Current verification: 2026-11-23
 
-| Check                                                                                                                     | Result                                                                               |
-| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `docker compose -f distributed/deploy/team/docker-compose.yml exec -T cognee printenv JWT_LIFETIME_SECONDS`             | `900`                                                                              |
-| Same container: check that all three `FASTAPI_USERS_*` signing secrets are present without printing their values        | All three reported `set`                                                           |
-| `docker build -t cognee/cognee-ui:fork cognee-frontend`                                                                 | passed after adding `--chown=nextjs:nodejs` to the `/app/public` copy            |
-| `docker compose -f distributed/deploy/team/docker-compose.yml --profile ui ps`                                          | API and frontend healthy                                                             |
-| `curl -sS -o /dev/null -w 'UI HTTP %{http_code}\n' --max-time 10 http://127.0.0.1:3000`                                 | HTTP 200                                                                             |
-| `curl -fsS --max-time 10 http://127.0.0.1:3000/api/runtime-config`                                                      | `{"backendUrl":"http://127.0.0.1:8000"}`                                           |
-| Browser logout redirect (manual, 2026-11-23)                                                                              | Landed at `http://127.0.0.1:3000/local-login`                                      |
-| Browser dashboard after logout (manual, 2026-11-23)                                                                       | Required re-entering the password; browser back/previous-page check was inconclusive |
-| Browser session expiry (tester report, 2026-11-23)                                                                       | Waited at least 15 minutes and observed automatic sign-out; same-browser `users/me` returned `401` |
-| API log excerpt provided 2026-11-23                                                                                       | `POST /api/v1/auth/logout` returned `200`; excerpt contains no subsequent `GET /api/v1/users/me` response |
-| Additional API log excerpt provided 2026-11-23                                                                           | No `auth/logout` or `users/me 401` entry shown; does not establish expiry |
-| `docker logs --timestamps --since=45m cognee-team` (filtered to auth and `users/me` status lines, 2026-11-23)             | Login `200` at 19:41:44 UTC, logout `200` at 19:41:50 UTC, then another login `200` at 19:43:14 UTC; no `users/me 401` in the inspected logs |
-| `docker logs --timestamps --since=30m cognee-team` (filtered to auth and `users/me` status lines, 2026-11-23)             | Login `200` at 19:43:14 UTC; `users/me 401` at 20:02:07 UTC and 20:02:08 UTC, with no intervening login or logout |
-| `cd cognee-frontend && npm test -- --runInBand src/app/api/local-signout/__tests__/route.test.ts`                       | 7 passed                                                                             |
-| `uv run pytest --confcutdir=cognee/tests/unit/deploy cognee/tests/unit/deploy -q`                                       | 96 passed                                                                            |
-| `cd cognee-frontend && npx tsc --noEmit --incremental false`                                                            | passed                                                                               |
-| `cd cognee-frontend && npx eslint src/app/api/local-signout/route.ts src/app/api/local-signout/__tests__/route.test.ts` | passed                                                                               |
+| Check                                                                                                                     | Result                                                                                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `docker compose -f distributed/deploy/team/docker-compose.yml exec -T cognee printenv JWT_LIFETIME_SECONDS`             | `900`                                                                                                                                              |
+| Same container: check that all three `FASTAPI_USERS_*` signing secrets are present without printing their values        | All three reported `set`                                                                                                                           |
+| `docker build -t cognee/cognee-ui:fork cognee-frontend`                                                                 | passed after adding `--chown=nextjs:nodejs` to the `/app/public` copy                                                                            |
+| `docker compose -f distributed/deploy/team/docker-compose.yml --profile ui ps`                                          | API and frontend healthy                                                                                                                             |
+| `curl -sS -o /dev/null -w 'UI HTTP %{http_code}\n' --max-time 10 http://127.0.0.1:3000`                                 | HTTP 200                                                                                                                                             |
+| `curl -fsS --max-time 10 http://127.0.0.1:3000/api/runtime-config`                                                      | `{"backendUrl":"http://127.0.0.1:8000"}`                                                                                                           |
+| Browser logout redirect (manual, 2026-11-23)                                                                              | Landed at `http://127.0.0.1:3000/local-login`                                                                                                      |
+| Browser dashboard after logout (manual, 2026-11-23)                                                                       | Required re-entering the password; browser back/previous-page check was inconclusive                                                                 |
+| Browser session expiry (tester report, 2026-11-23)                                                                        | Waited at least 15 minutes and observed automatic sign-out; same-browser `users/me` returned `401`                                               |
+| API log excerpt provided 2026-11-23                                                                                       | `POST /api/v1/auth/logout` returned `200`; excerpt contains no subsequent `GET /api/v1/users/me` response                                      |
+| Additional API log excerpt provided 2026-11-23                                                                            | No `auth/logout` or `users/me 401` entry shown; does not establish expiry                                                                        |
+| `docker logs --timestamps --since=45m cognee-team` (filtered to auth and `users/me` status lines, 2026-11-23)         | Login `200` at 19:41:44 UTC, logout `200` at 19:41:50 UTC, then another login `200` at 19:43:14 UTC; no `users/me 401` in the inspected logs |
+| `docker logs --timestamps --since=30m cognee-team` (filtered to auth and `users/me` status lines, 2026-11-23)         | Login `200` at 19:43:14 UTC; `users/me 401` at 20:02:07 UTC and 20:02:08 UTC, with no intervening login or logout                                |
+| `cd cognee-frontend && npm test -- --runInBand src/app/api/local-signout/__tests__/route.test.ts`                       | 7 passed                                                                                                                                             |
+| `uv run pytest --confcutdir=cognee/tests/unit/deploy cognee/tests/unit/deploy -q`                                       | 96 passed                                                                                                                                            |
+| `cd cognee-frontend && npx tsc --noEmit --incremental false`                                                            | passed                                                                                                                                               |
+| `cd cognee-frontend && npx eslint src/app/api/local-signout/route.ts src/app/api/local-signout/__tests__/route.test.ts` | passed                                                                                                                                               |
 
 Docker is available. The first local UI image crashed because the source checkout's public asset
 directories were mode `700` and the image copied them as root, while Next runs as `nextjs`.

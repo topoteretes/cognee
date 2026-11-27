@@ -33,6 +33,10 @@ services:
       FASTEMBED_CACHE_PATH: /app/.cache/fastembed
       STRUCTURED_OUTPUT_FRAMEWORK: litellm_native
       GRAPH_EXTRACTOR: auto
+      # Cognify concurrency default (FR-0025). `sequential` runs one data item, one chunk batch
+      # and one GLiNER runtime batch at a time, for low-memory hosts. Set it in the shell that
+      # runs `cognee_team.py up`; a per-call processing_mode overrides it. Not a security pin.
+      COGNIFY_PROCESSING_MODE: ${COGNIFY_PROCESSING_MODE:-parallel}
       FALLBACK_LLM_PROVIDER: ""
       FALLBACK_LLM_MODEL: ""
       ALLOW_CYPHER_QUERY: "false"

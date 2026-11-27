@@ -143,6 +143,48 @@ def get_write_api_key() -> str:
     return token
 
 
+PROCESSING_MODES = ("parallel", "sequential")
+
+
+def positive_int(value: str) -> int:
+    """argparse ``type=`` for controls that must be a positive integer."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value}")
+    return number
+
+
+def check_processing_options(
+    processing_mode: str | None,
+    data_per_batch: int | None,
+    chunks_per_batch: int | None,
+) -> None:
+    """Reject a conflicting combination before gitleaks, the stack check, or any request.
+
+    Mirrors ``cognee.modules.cognify.processing_mode.check_processing_request``, which the
+    server applies again (HTTP 400). This script stays stdlib-only, so it cannot import it.
+    """
+    if processing_mode != "sequential":
+        return
+    conflicts = [
+        f"{name}={value}"
+        for name, value in (
+            ("--data-per-batch", data_per_batch),
+            ("--chunks-per-batch", chunks_per_batch),
+        )
+        if value is not None and value > 1
+    ]
+    if conflicts:
+        raise IngestError(
+            "--processing-mode sequential processes one data item and one chunk batch at a "
+            f"time, so it cannot be combined with {', '.join(conflicts)}. Drop the numeric "
+            "value (or pass 1), or use --processing-mode parallel."
+        )
+
+
 def post_remember_request(
     http_port: int,
     container_path: str,
@@ -150,11 +192,23 @@ def post_remember_request(
     api_key: str,
     timeout_seconds: int,
     background: bool,
+    documents_only: bool = False,
+    processing_mode: str | None = None,
+    data_per_batch: int | None = None,
+    chunks_per_batch: int | None = None,
 ) -> dict[str, object]:
     endpoint = f"http://127.0.0.1:{http_port}/api/v1/remember"
     fields: dict[str, object] = {"raw_data": [container_path], "datasetName": dataset_name}
     if background:
         fields["run_in_background"] = "true"
+    if documents_only:
+        fields["documents_only"] = "true"
+    if processing_mode is not None:
+        fields["processing_mode"] = processing_mode
+    if data_per_batch is not None:
+        fields["data_per_batch"] = str(data_per_batch)
+    if chunks_per_batch is not None:
+        fields["chunks_per_batch"] = str(chunks_per_batch)
     form_data = urlencode(fields, doseq=True).encode("utf-8")
 
     request = Request(endpoint, data=form_data, method="POST")
@@ -166,6 +220,25 @@ def post_remember_request(
             payload = response.read().decode("utf-8")
             return json.loads(payload)
     except HTTPError as exc:
+        if exc.code in (400, 422):
+            # Show the server's message only when it is one of ours about the processing
+            # options: it names no secret or host path. Other 400s (strict ingest, uploads)
+            # can mention paths, so they keep the generic message below.
+            detail = ""
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+                raw = body.get("detail") if isinstance(body, dict) else None
+                if isinstance(raw, str) and any(
+                    name in raw
+                    for name in ("processing_mode", "data_per_batch", "chunks_per_batch")
+                ):
+                    detail = f": {raw}"[:400]
+            except (OSError, ValueError):
+                pass
+            if detail:
+                raise IngestError(
+                    f"Remember request rejected with HTTP {exc.code}{detail}"
+                ) from exc
         raise IngestError(f"Remember request failed with HTTP {exc.code}.") from exc
     except (TimeoutError, URLError) as exc:
         reason = exc.reason if isinstance(exc, URLError) else exc
@@ -274,9 +347,38 @@ def main() -> int:
         action="store_true",
         help="Return once the files are stored; cognify continues on the server",
     )
+    parser.add_argument(
+        "--documents-only",
+        action="store_true",
+        help="Ingest only .md, .mdx, and .html files from the repository.",
+    )
+    parser.add_argument(
+        "--processing-mode",
+        choices=PROCESSING_MODES,
+        default=None,
+        help=(
+            "'sequential' makes cognify process one data item, one chunk batch and one GLiNER "
+            "runtime batch at a time (for 16 GB hosts). Default: the server's "
+            "COGNIFY_PROCESSING_MODE (parallel). Not combinable with --data-per-batch or "
+            "--chunks-per-batch above 1."
+        ),
+    )
+    parser.add_argument(
+        "--data-per-batch",
+        type=positive_int,
+        default=None,
+        help="Maximum data items cognify processes concurrently (server default 20).",
+    )
+    parser.add_argument(
+        "--chunks-per-batch",
+        type=positive_int,
+        default=None,
+        help="Chunks per cognify task batch (server default 36).",
+    )
     args = parser.parse_args()
 
     try:
+        check_processing_options(args.processing_mode, args.data_per_batch, args.chunks_per_batch)
         env_values = parse_env_file(TEAM_ENV_FILE)
         http_port = detect_http_port(args.http_port, env_values)
 
@@ -303,6 +405,10 @@ def main() -> int:
                 api_key=api_key,
                 timeout_seconds=args.timeout,
                 background=args.background,
+                documents_only=args.documents_only,
+                processing_mode=args.processing_mode,
+                data_per_batch=args.data_per_batch,
+                chunks_per_batch=args.chunks_per_batch,
             )
         except IngestError as exc:
             # Skips are logged before cognify starts, so show them even when the call fails.

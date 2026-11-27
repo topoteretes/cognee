@@ -48,6 +48,9 @@ git diff --name-status upstream/main...main   # after it
 | FR-0021 | Cognee fork status-masking fix | superseded by FR-0012 | n/a |
 | FR-0022 | Reconcile fork installation docs and deployment contracts | draft (in progress) | proprietary |
 | FR-0023 | Team helper `mint-key` subcommand | draft (follow-up from FR-0022; not started) | proprietary |
+| FR-0025 | Sequential cognify mode, GLiNER schema-probe memory cap, progress heartbeat and stalled hint | implemented (completed 2026-11-25 with bounded evidence: crash fix proven over a 113-minute real run; the full 6455-row pass was not completed) | sketch cap and `processing_mode` upstream-candidate; compose pass-through and team helper flags proprietary |
+| FR-0026 | Cognify storage throughput and LLM-offload experiments | draft (not started; follow-up from FR-0025's real run) | unresolved |
+| FR-0027 | Cognify run lifecycle: background recovery, orphaned-run sweep, cancel | draft (not started; follow-up from FR-0025's real run) | unresolved |
 
 Work orders live in `work-orders/feature-request/`.
 
@@ -59,19 +62,27 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | File | FR | Fork change |
 | ---- | -- | ----------- |
 | `CLAUDE.md` | FR-0022 | One-line fork pointer to `FORK-SETUP.md` under the standard header (upstream edits this file often; FR-0017 plans one more line directly after it) |
-| `.env.template` | FR-0001, FR-0006 | `TELEMETRY_PSEUDONYM_KEY`, deprecated salt note, `ALLOWED_HOSTS` |
+| `.env.template` | FR-0001, FR-0006, FR-0025 | `TELEMETRY_PSEUDONYM_KEY`, deprecated salt note, `ALLOWED_HOSTS`; `COGNIFY_PROCESSING_MODE`, `PIPELINE_*` timing |
 | `.gitignore` | chore | OS metadata files, local scratch dirs (`.tmp/`, `.local-cache/`, `.venv-runtime`) |
 | `pyproject.toml` | chore | sdist excludes for local scratch dirs |
 | `cognee/shared/utils.py` | FR-0001 | HMAC-SHA256 pseudonyms, `TELEMETRY_CLEARTEXT_KEYS` allow-list, fail-closed send |
 | `cognee/__init__.py` | FR-0001 | Exports `telemetry_pseudonym` |
 | `cognee/cli/_cognee.py` | FR-0001 | Registers the `telemetry` command |
-| `cognee/cli/config.py` | FR-0001 | `telemetry` command description |
+| `cognee/cli/config.py` | FR-0001, FR-0025 | `telemetry` command description; `PROCESSING_MODE_CHOICES`, `positive_int` |
 | `cognee/api/v1/improve/improve.py` | FR-0001 | Comment only |
 | `cognee/api/v1/remember/remember.py` | FR-0001, FR-0003 | `exclude` option; comment |
 | `cognee/api/v1/add/add.py` | FR-0003 | `exclude` and `use_default_ignores` options |
-| `cognee/cli/api_dispatch.py` | FR-0003 | Refuses `--exclude` in `--api-url` mode |
+| `cognee/cli/api_dispatch.py` | FR-0003, FR-0025 | Refuses `--exclude` in `--api-url` mode; forwards `--processing-mode`, `--data-per-batch` |
 | `cognee/cli/commands/add_command.py` | FR-0003 | `--exclude`, `--no-default-ignores` |
-| `cognee/cli/commands/remember_command.py` | FR-0003 | `--exclude`, `--no-default-ignores` |
+| `cognee/cli/commands/remember_command.py` | FR-0003, FR-0025 | `--exclude`, `--no-default-ignores`; `--processing-mode`, `--data-per-batch` |
+| `cognee/cli/commands/cognify_command.py`, `cognee/cli/api_client.py` | FR-0025 | `--processing-mode`, `--data-per-batch`; remote request fields |
+| `cognee/api/v1/cognify/cognify.py`, `cognee/api/v1/cognify/routers/get_cognify_router.py` | FR-0025 | `processing_mode`; `data_per_batch` resolves from None (default 20); DTO validation (HTTP 400 via the global handler) |
+| `cognee/api/v1/remember/routers/get_remember_router.py` | FR-0025 | `processing_mode`, `data_per_batch` form fields; `chunks_per_batch` default 36 resolved in parallel mode only |
+| `cognee/api/v1/serve/cloud_client.py` | FR-0025 | Forwards explicit `processing_mode`, `data_per_batch` |
+| `cognee/modules/cognify/config.py` | FR-0025 | `COGNIFY_PROCESSING_MODE` setting |
+| `cognee/modules/pipelines/operations/run_tasks.py`, `run_tasks_data_item.py`, `log_pipeline_run_progress.py`, `get_pipeline_status.py` | FR-0025 | Time-based progress writes, `active_items`/`last_progress_at`, read-time `stalled` |
+| `cognee/api/v1/datasets/routers/get_datasets_router.py` | FR-0025 | Optional `stalled` in `/status/progress` (unset fields excluded) |
+| `cognee/tasks/graph/gliner_demo/schema.py` | FR-0025 | Schema-probe sketch capped at 384 words / 3,000 characters (was 3,000 words / 12,000 characters) |
 | `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0003 | `.cogneeignore` filtering in directory walks |
 | `cognee/tasks/ingestion/refuse_changed_existing_documents.py` | FR-0003 | Passes ignore options through |
 | `cognee/api/client.py` | FR-0006 | Host-header middleware |
@@ -86,7 +97,7 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/tasks/ingestion/save_data_item_to_storage.py` | FR-0007 | Refuse disallowed/path-shaped caller ingest in strict mode (no text fallback), 400 |
 | `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0007 | Strict named-file built-in+global deny and refuse path-shaped unresolved/outside entries |
 | `cognee/tasks/ingestion/ignore.py` | FR-0007 | Single-path deny helper for direct named files |
-| `distributed/deploy/team/docker-compose.yml` | FR-0007, FR-0020 | Pin `COGNEE_STRICT_INGEST_PATHS=true`; required `COGNEE_IMAGE` (no fallback digest) |
+| `distributed/deploy/team/docker-compose.yml` | FR-0007, FR-0020, FR-0025 | Pin `COGNEE_STRICT_INGEST_PATHS=true`; required `COGNEE_IMAGE` (no fallback digest); `COGNIFY_PROCESSING_MODE` pass-through, default parallel |
 | `distributed/deploy/team/cognee_team.py` | FR-0007, FR-0020 | Check pin for strict ingest; `up --image`, image precedence, `.env` persistence, teardown placeholder |
 | `cognee/tasks/ingestion/strict_ingest_preflight.py` | FR-0019 | New: pre-dataset strict preflight (strings, uploads, code repos) and upload filename policy |
 | `cognee/api/v1/add/add.py`, `cognee/api/v1/remember/remember.py` | FR-0019 | Call the strict preflight before dataset resolution |
@@ -118,6 +129,7 @@ These paths do not exist upstream.
 | `scripts/cognee_ingest.py` | FR-0004 | Guarded ingestion with gitleaks preflight |
 | `scripts/cognee-mcp-launch/` | FR-0004, FR-0015 | Keyring-backed stdio MCP launcher; Windows child-process hand-over (unverified on Windows) |
 | `FORK-SETUP.md` | FR-0022 | Fork-only setup entry point and status matrix |
+| `cognee/tasks/graph/gliner_demo/memory_check.py`, `cognee/modules/cognify/processing_mode.py`, `cognee/modules/pipelines/operations/progress_settings.py` | FR-0025 | New modules: guarded schema-probe memory check shipped in the image, the shared processing-mode resolver, and progress timing settings |
 | `docs/guides/README.md` | FR-0022 | Fork docs index; labels upstream install docs as upstream-only |
 | `scripts/macos_psycopg2_env.sh`, `scripts/pypdf-search.py` | none | Local helper scripts |
 | `cognee/api/trusted_hosts.py` | FR-0006 | Host-header allow-list |

@@ -29,8 +29,15 @@ logger = get_logger("gliner.schema")
 # Upper bound on the number of entity types (and, separately, relation types)
 # sent to GLiNER in one schema. Label quality drops as the closed set grows.
 MAX_TYPES = 20
-MAX_SKETCH_CHARS = 12_000
-MAX_SKETCH_WORDS = 3_000
+# Schema discovery runs the whole label bank over ONE unbatched ``extract`` call, and
+# GLiNER's memory for that call grows roughly with the square of the sketch length
+# (measured on the 4096-token fastino/gliner2.5-base-v1: 500 words peak +0.8 GiB over the
+# 1.6 GiB model baseline, 800 words +1.9 GiB, 1200 words more than +3 GiB, which takes a
+# 12 GiB Docker VM down). These caps must therefore track the window the model handles
+# cheaply, NOT the model's advertised ``max_len``. 384 words equals the extraction window
+# (``DEFAULT_WINDOW_WORDS`` in extractor.py); the character cap is its ordinary-prose size.
+MAX_SKETCH_WORDS = 384
+MAX_SKETCH_CHARS = 3_000
 
 LabelSpec = Sequence[str] | Mapping[str, str | None]
 

@@ -637,6 +637,29 @@ The call waits for the whole add and cognify run. Options:
   working.
 - `--background` returns once the files are stored and cognify continues on the server. Check
   progress with the MCP `cognify_status` tool.
+- `--documents-only` ingests only repository prose with `.md`, `.mdx`, or `.html` extensions.
+  Extensions are matched case-insensitively. Source code, lockfiles, JSON/YAML/log files, images,
+  `.git/`, `node_modules/`, and other excluded file types are not emitted.
+
+`--documents-only` is opt-in. Without it, an existing code-project route keeps its current
+behavior: it creates the code-repo manifest and also emits loader-claimed document files,
+subject to the existing key and loader behavior. `documents_only=True` is available directly on
+the SDK `add()`/`remember()` calls and as `documents_only=true` on `POST /api/v1/add` and
+`POST /api/v1/remember`.
+
+Repository documents-only ingest accepts local directories and GitHub/GitLab repository URLs.
+It applies the built-in skips, the global `~/.cognee/.cogneeignore`, the target directory's
+`.cogneeignore`, and inline `exclude` patterns in the normal last-match-wins order. As in a
+plain directory walk, ignored directories cannot be re-included below that ignored directory.
+The allow-list is then applied after ignore rules. It works with a keyless stack; markdown,
+MDX, and HTML are stored through the normal keyless document pipeline. The server logs bounded
+skip summaries by ignore source and allow-list exclusion.
+
+Linked Git worktrees are also pruned independently of folder-name conventions. Cognee detects
+a linked checkout by its `.git` file pointing into the primary repository's
+`.git/worktrees/<name>` directory, so renaming or changing a `*-worktrees` prefix does not
+change the result. A normal primary checkout remains eligible; linked worktrees are skipped as
+redundant duplicate checkouts.
 
 After the call, the script prints the files the server skipped. The API response has no skip
 list, so the script reads the new lines the server wrote to `~/.cognee/team-local/home/logs/`
@@ -663,6 +686,94 @@ individual items show an error, and `ERRORED` is only meaningful for the latest 
 recovery closes abandoned runs as `ERRORED` with their original start time, so an abandoned run
 that was followed by a newer completed run no longer masks it (FR-0012). Before re-running a
 dataset because it shows `ERRORED`, check the latest run and the per-item state.
+
+### Low-memory hosts: recover a stuck cognify and run it sequentially
+
+Use this when ingest finished (the files are stored) but `GET /api/v1/datasets/status` keeps
+reporting `DATASET_PROCESSING_STARTED` and `processing-status` shows few or no completed items.
+
+**Recognize the failure.** A run killed for lack of memory leaves its row `STARTED` and says
+nothing more. Look for these:
+
+- `docker logs cognee-team` contains `Worker (pid:N) was sent SIGKILL! Perhaps out of memory?`.
+  Gunicorn then boots a new worker and the container itself does not restart, so `RestartCount`
+  stays `0`. `docker inspect cognee-team` reports `OOMKilled=true` from then on.
+- `GET /api/v1/datasets/status/progress` returns `"stalled": true` once the run has shown no
+  progress for `PIPELINE_STALLED_AFTER_SECONDS` (default 900). `stalled` is derived on every
+  read and changes no run state; it means "no progress for a while", not "failed". A run that
+  never recorded progress is judged from when it started.
+- `progress` carries `completed_items`, `total_items`, `current_stage`, and, from this version
+  on, `active_items`, `queued_items`, `pending_items` and `last_progress_at` (the time of the
+  last item start, item finish or stage tick). The server writes a snapshot at most every
+  `PIPELINE_PROGRESS_INTERVAL_SECONDS` (default 30), on top of the existing per-item ticks.
+
+**Fix the cause first.** The measured cause of one such incident was GLiNER schema discovery:
+it probed up to 3000 words of a document in one unbatched call, and memory grew roughly with the
+square of that length (500 words about +0.8 GiB, 800 words +1.9 GiB, 1200 words over +3 GiB, on
+the 1.6 GiB model baseline). Any document of about 1500 words or more could kill the worker at
+any concurrency. The probe is now capped at 384 words. This needs a rebuilt image
+(`docker build -t cognee-team:dev .`); sequential mode alone would not have helped.
+
+**Retry without re-running `/remember`.** The rows are already stored, and cognify skips items
+that finished. Restart so the dead run is closed and the process is clean:
+
+```bash
+uv run --with keyring distributed/deploy/team/cognee_team.py down
+uv run --with keyring distributed/deploy/team/cognee_team.py up --env-name team-local \
+  --image cognee-team:dev --source <slot 1> --source <slot 2> --source <slot 3>
+```
+
+Every `up` replaces all source slots, so pass each one again. On start, the API closes runs left
+`STARTED` by a stopped process as `ERRORED` (`AbandonedPipelineRunError`) and rolls back their
+unfinished work; documents the run had already completed are kept. A run younger than
+`COGNEE_STALE_RUN_RECOVERY_MIN_AGE_SECONDS` (default 3600) is left alone, so a run killed within
+the last hour is only closed by a restart after that hour. That rollback runs before the API
+answers `/health`; on a large graph it took about 3.5 minutes, and `up` can report "container is
+unhealthy" for a stack that comes up fine a minute later. Run `check` once `/health` answers.
+
+Then start cognify directly, one data item and one chunk batch at a time, in the background:
+
+```bash
+API_KEY="$(uv run --with keyring python -c 'import keyring; print(keyring.get_password("cognee-team", "COGNEE_API_KEY") or "")')"
+DS_ID="$(curl -fsS -H "X-Api-Key: $API_KEY" http://127.0.0.1:8000/api/v1/datasets |
+  jq -r '.[] | select(.name=="<dataset name>") | .id')"
+test -n "$DS_ID" || echo "dataset not found: stop"
+
+curl -fsS -X POST -H "X-Api-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d "{\"dataset_ids\": [\"$DS_ID\"], \"run_in_background\": true, \"processing_mode\": \"sequential\"}" \
+  http://127.0.0.1:8000/api/v1/cognify
+```
+
+Poll `GET /api/v1/datasets/$DS_ID/processing-status?pipeline=cognify_pipeline` (`completed`
+should rise) and `GET /api/v1/datasets/status/progress?dataset=$DS_ID&pipeline=cognify_pipeline`.
+Rerun only after a terminal failure or a `stalled: true` that also shows no CPU and no new log
+lines. Never run `forget` or delete the dataset to recover.
+
+**What `processing_mode` does.** `sequential` makes the cognify stage process one data item, one
+chunk batch and, on the GLiNER extractor, one runtime batch at a time. It reuses the existing
+controls: it sets `data_per_batch=1` and `chunks_per_batch=1` and passes a GLiNER runtime batch of
+1 internally. `parallel` (the default) changes nothing. On `remember`, it applies to the cognify
+stage only; the add stage keeps its own `data_per_batch`.
+
+| Where | How |
+| ----- | --- |
+| Team ingest helper | `scripts/cognee_ingest.py <path> --dataset <name> --processing-mode sequential` |
+| CLI | `cognee-cli cognify --processing-mode sequential`, `cognee-cli remember ... --processing-mode sequential` |
+| HTTP | `processing_mode` on `POST /api/v1/cognify` (JSON) and `POST /api/v1/remember` (form) |
+| SDK | `cognee.cognify(processing_mode="sequential")`, `cognee.remember(..., processing_mode="sequential")` |
+| Whole stack | `COGNIFY_PROCESSING_MODE=sequential uv run ... cognee_team.py up ...` in the shell that runs `up` |
+
+An explicit `sequential` combined with `data_per_batch` or `chunks_per_batch` above 1 is rejected
+before any work starts (HTTP 400, this API's answer to invalid input); `1` is allowed.
+`COGNIFY_PROCESSING_MODE` is only a default: a per-call mode or numeric value overrides it and never causes that error. The `remember` HTTP
+default of 36 chunks per batch applies in parallel mode only. The mode is rejected for
+`session_id` and `content_type` calls, which never reach cognify.
+
+**Memory and time.** Docker Desktop's VM memory, not the Mac's, is the container's ceiling (about
+11.7 GiB on a 16 GB Mac in one measurement); the API worker already holds about 3.8 GiB after
+`recall` has loaded its engines. GLiNER extraction ran at roughly 5 seconds per 380-word window
+on CPU at every batch size, so a large corpus takes many hours; that figure is an estimate from
+one measurement, not a promise.
 
 ## Backup and Restore
 
@@ -806,6 +917,12 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
   if needed.
 - Ingest times out: the server keeps working. Check `cognify_status` or the server log, or rerun
   with `--background` or a larger `--timeout`.
+- Cognify stays `DATASET_PROCESSING_STARTED` with no progress, or `/datasets/status/progress`
+  shows `"stalled": true`: see "Low-memory hosts: recover a stuck cognify and run it sequentially".
+  Do not rerun `/remember`; the rows are already stored.
+- `up` reports "container cognee-team is unhealthy" right after a restart: startup recovery was
+  rolling back an abandoned run before the API answered. Wait for `/health` (a few minutes on a
+  large graph), then run `check`.
 - Ingest reports the server closed the connection: the container restarted or ran out of memory.
   Check `docker logs cognee-team` and `docker inspect cognee-team` (`OOMKilled`), then rerun with
   `--background`. Files stored before the drop stay in the dataset.

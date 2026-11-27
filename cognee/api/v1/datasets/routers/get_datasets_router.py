@@ -77,8 +77,23 @@ class PipelineRunStatusWithProgress(BaseModel):
     # predate this field.
     progress: dict[str, Any] | None = Field(
         default=None,
-        examples=[{"completed_items": 3, "total_items": 10, "current_stage": "extract_graph"}],
+        examples=[
+            {
+                "completed_items": 3,
+                "total_items": 10,
+                "current_stage": "extract_graph",
+                "active_items": 1,
+                "queued_items": 6,
+                "pending_items": 7,
+                "last_progress_at": "2026-11-24T22:53:10+00:00",
+            }
+        ],
     )
+    # Derived at read time, never stored: True when a STARTED run has shown no progress event
+    # for longer than PIPELINE_STALLED_AFTER_SECONDS (default 900), measured from the last
+    # progress event or, with none recorded, from when the run started. It means "no progress
+    # for a while", not "failed". Omitted by responders that do not compute it.
+    stalled: bool | None = Field(default=None, examples=[False])
 
 
 class DataItemProcessingStatusDTO(OutDTO):
@@ -642,6 +657,9 @@ def get_datasets_router() -> APIRouter:
         "/status/progress",
         response_model=dict[str, PipelineRunStatusWithProgress]
         | dict[str, dict[str, PipelineRunStatusWithProgress]],
+        # `stalled` is only present when the responder computed it; keep the rest of the
+        # shape exactly as before for clients that compare bodies.
+        response_model_exclude_unset=True,
     )
     async def get_dataset_progress(
         datasets: StatusDatasetIdsQuery = [],
@@ -670,7 +688,15 @@ def get_datasets_router() -> APIRouter:
         **progress** is `null` until the first in-flight progress tick, then an
         object with `completed_items`, `total_items`, and `current_stage` —
         present only while the pipeline is running; terminal runs (completed/
-        errored) do not carry a progress snapshot.
+        errored) do not carry a progress snapshot. Snapshots written by newer servers also
+        carry `active_items`, `queued_items`, `pending_items` and `last_progress_at` (the time
+        of the last progress event).
+
+        **stalled** is `true` when a STARTED run has shown no progress event for longer than
+        `PIPELINE_STALLED_AFTER_SECONDS` (default 900), measured from `last_progress_at` or,
+        with none recorded, from when the run started. It means "no progress for a while",
+        not "failed": a run killed by an out-of-memory error leaves its row `STARTED`, and
+        this is how it shows up. It is derived on every read and changes no run state.
 
         ## Error Codes
         - **409 Conflict**: Error retrieving status (e.g. requesting a dataset you don't have

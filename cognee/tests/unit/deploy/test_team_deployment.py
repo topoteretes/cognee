@@ -130,3 +130,12 @@ def test_compose_requires_an_explicit_image_and_has_no_fallback_digest() -> None
     assert "docs/guides/cognee-team-local-deployment.md" in image
     assert "sha256:" not in COMPOSE_PATH.read_text(encoding="utf-8")
     assert ":-" not in image
+
+
+def test_cognify_processing_mode_defaults_to_parallel_and_is_overridable() -> None:
+    # FR-0025: the team stack ships parallel (today's behaviour) and lets an operator opt in
+    # to sequential from the shell that runs `cognee_team.py up`.
+    compose = load_compose()
+    cognee_env = env_to_dict(compose["services"]["cognee"]["environment"])
+
+    assert cognee_env["COGNIFY_PROCESSING_MODE"] == "${COGNIFY_PROCESSING_MODE:-parallel}"

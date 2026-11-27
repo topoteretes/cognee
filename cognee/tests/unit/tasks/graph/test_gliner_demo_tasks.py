@@ -652,6 +652,64 @@ async def test_schema_sketch_is_bounded_while_reading_document():
     assert len(extractor.calls) == 1
 
 
+def test_sketch_caps_track_the_extraction_window_not_the_model_max_len():
+    # FR-0025 item 12: schema discovery is ONE unbatched extract over the whole label bank,
+    # and its memory grows roughly with the square of the sketch. A sketch cap derived from
+    # the model's advertised max_len (4096) let 3000-word sketches OOM-kill the API worker.
+    from cognee.tasks.graph.gliner_demo.extractor import DEFAULT_WINDOW_WORDS
+
+    assert schema_module.MAX_SKETCH_WORDS <= DEFAULT_WINDOW_WORDS
+    assert schema_module.MAX_SKETCH_CHARS <= 4_000
+
+
+@pytest.mark.asyncio
+async def test_schema_probe_text_stays_within_cap_for_a_long_context_model():
+    # The extractor advertises max_len=4096 (as fastino/gliner2.5-base-v1 does). The probe
+    # must still be capped by MAX_SKETCH_WORDS, and the document must be far larger than it.
+    extractor = FakeExtractor()
+    extractor.config = SimpleNamespace(max_len=4096)
+    document = TextDocument(name="big.txt", raw_data_location="big.txt", external_metadata=None)
+    parts = [" ".join(f"Sentence {index} about the project." for index in range(900))] * 3
+
+    async def read(_document, **_kwargs):
+        for part in parts:
+            yield SimpleNamespace(text=part)
+
+    with (
+        patch.object(TextDocument, "read", read),
+        patch.object(tasks_module, "get_extractor", AsyncMock(return_value=extractor)),
+    ):
+        await tasks_module.prepare_gliner_schema(
+            [document], schema=GlinerSchema(), max_chunk_size=512
+        )
+
+    assert sum(len(part.split()) for part in parts) > 10 * schema_module.MAX_SKETCH_WORDS
+    assert len(extractor.calls) == 1
+    probe_text = extractor.calls[0]["text"]
+    assert len(probe_text.split()) <= schema_module.MAX_SKETCH_WORDS
+    assert len(probe_text) <= schema_module.MAX_SKETCH_CHARS
+
+
+@pytest.mark.asyncio
+async def test_schema_probe_respects_a_smaller_model_window():
+    extractor = FakeExtractor()
+    extractor.config = SimpleNamespace(max_len=100)
+    document = TextDocument(name="d.txt", raw_data_location="d.txt", external_metadata=None)
+
+    async def read(_document, **_kwargs):
+        yield SimpleNamespace(text="word " * 1000)
+
+    with (
+        patch.object(TextDocument, "read", read),
+        patch.object(tasks_module, "get_extractor", AsyncMock(return_value=extractor)),
+    ):
+        await tasks_module.prepare_gliner_schema(
+            [document], schema=GlinerSchema(), max_chunk_size=512
+        )
+
+    assert len(extractor.calls[0]["text"].split()) <= 100
+
+
 @pytest.mark.asyncio
 async def test_explicit_schema_is_attached_without_reading_or_probing():
     schema = GlinerSchema({"person": ""}, source="caller")

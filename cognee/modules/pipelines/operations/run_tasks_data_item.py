@@ -59,8 +59,9 @@ def _push_stage_progress(
     is a no-op when no queue exists for this pipeline_run_id (blocking mode),
     so this is safe to call unconditionally.
 
-    ``progress_state`` (when given) is a dict owned by run_tasks.py, holding
-    only ``current_stage`` — this function is its sole writer. run_tasks.py
+    ``progress_state`` (when given) is a dict owned by run_tasks.py. This function is the
+    sole writer of its ``current_stage`` key; the other keys (``last_progress_at``,
+    ``notify``) belong to run_tasks.py. run_tasks.py
     reads it back (alongside its own separately-tracked completed_items/
     total_items counters) when calling log_pipeline_run_progress, so /status
     (not just the WebSocket) can surface the current stage too.
@@ -102,6 +103,14 @@ async def _drain_item_events(
     async for item in events:
         if isinstance(item, PipelineRunYield):
             _push_stage_progress(item, ctx, tasks, pipeline_run_id, progress_state)
+            # run_tasks.py's callback: stamps last_progress_at and writes a snapshot when
+            # one is due. A progress callback must never fail the item.
+            notify = progress_state.get("notify") if progress_state else None
+            if notify is not None:
+                try:
+                    await notify()
+                except Exception:
+                    logger.exception("Progress notification failed")
         else:
             result = item
     return result

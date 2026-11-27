@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import JSONResponse
-from pydantic import Field
+from pydantic import Field, model_validator
 from starlette.status import (
     WS_1000_NORMAL_CLOSURE,
     WS_1008_POLICY_VIOLATION,
@@ -14,6 +14,11 @@ from cognee import __version__ as cognee_version
 from cognee.api.DTO import ErrorResponse, InDTO
 from cognee.exceptions import CogneeApiError
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
+from cognee.modules.cognify.processing_mode import (
+    ProcessingMode,
+    ProcessingModeError,
+    check_processing_request,
+)
 from cognee.modules.data.exceptions.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_dataset
 from cognee.modules.graph.methods import get_formatted_graph_data
@@ -112,10 +117,38 @@ class CognifyPayloadDTO(InDTO):
         ),
     )
     data_per_batch: int | None = Field(
-        default=20,
-        examples=[20],
-        description="Maximum number of data items to process concurrently within a dataset.",
+        default=None,
+        examples=[None],
+        description=(
+            "Maximum number of data items to process concurrently within a dataset. Null "
+            "means 20, or 1 when the effective processing mode is sequential. Must be a "
+            "positive integer."
+        ),
     )
+    processing_mode: ProcessingMode | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "'sequential' processes one data item, one chunk batch and (with the GLiNER "
+            "extractor) one runtime batch at a time, for low-memory hosts. 'parallel' keeps "
+            "the existing behaviour. Null uses the server's COGNIFY_PROCESSING_MODE setting "
+            "(parallel by default). 'sequential' combined with data_per_batch or "
+            "chunks_per_batch above 1 is rejected before any work starts (HTTP 400: this "
+            "server reports request validation errors as 400)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_processing_controls(self):
+        try:
+            check_processing_request(
+                self.processing_mode, self.data_per_batch, self.chunks_per_batch
+            )
+        except ProcessingModeError as error:
+            # Raised as ValueError so pydantic reports it as a validation error (the app's
+            # global handler turns those into HTTP 400; a bare router without it gives 422).
+            raise ValueError(str(error)) from error
+        return self
 
 
 def get_cognify_router() -> APIRouter:
@@ -160,7 +193,8 @@ def get_cognify_router() -> APIRouter:
           a size from the configured LLM and embedding limits.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **chunks_per_batch** (Optional[int]): Number of chunks to process per task batch in Cognify. Uses the pipeline default when omitted.
-        - **data_per_batch** (Optional[int]): Maximum number of data items to process concurrently within a dataset. Defaults to 20.
+        - **data_per_batch** (Optional[int]): Maximum number of data items to process concurrently within a dataset. Defaults to 20 (1 in sequential mode).
+        - **processing_mode** (Optional[str]): `"sequential"` for low-memory hosts (one data item, one chunk batch and one GLiNER runtime batch at a time) or `"parallel"`. Omitted uses the `COGNIFY_PROCESSING_MODE` server setting, `parallel` by default. `"sequential"` with `data_per_batch` or `chunks_per_batch` above 1 returns 400 (validation error) before any work starts.
 
         ## Response
         - **Blocking execution**: Complete pipeline run information with entity counts, processing duration, and success/failure status
@@ -250,6 +284,7 @@ def get_cognify_router() -> APIRouter:
                 chunk_size=payload.chunk_size,
                 chunks_per_batch=payload.chunks_per_batch,
                 data_per_batch=payload.data_per_batch,
+                processing_mode=payload.processing_mode,
                 # HTTP contract: clients poll run status from the returned run
                 # info (and /datasets/status); an errored run is a valid
                 # response body here, not an exception.

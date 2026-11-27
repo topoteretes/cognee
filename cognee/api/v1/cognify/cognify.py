@@ -16,6 +16,10 @@ from cognee.modules.cognify.config import (
     get_cognify_config,
     resolve_extractor,
 )
+from cognee.modules.cognify.processing_mode import (
+    ProcessingMode,
+    resolve_processing_plan,
+)
 from cognee.modules.cognify.rollback import cognify_rollback_handler
 from cognee.modules.cognify.routing import CognifyRoute, cognify_route_for
 from cognee.modules.observability import (
@@ -122,7 +126,7 @@ async def cognify(
     custom_prompt: str | None = None,
     temporal_cognify: bool = False,
     functional_relationships: Collection[str] | None = None,
-    data_per_batch: int = 20,
+    data_per_batch: int | None = None,
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
     data_cache: bool = True,
@@ -131,6 +135,7 @@ async def cognify(
     chunk_attachment: Literal["direct", "all"] | None = None,
     extractor: Literal["llm", "gliner_demo", "gliner"] | None = None,
     ontology_file_path: str | None = None,
+    processing_mode: ProcessingMode | None = None,
     **kwargs,
 ):
     """
@@ -191,6 +196,19 @@ async def cognify(
                    Default limits: ~512-8192 tokens depending on models.
                    Smaller chunks = more granular but potentially fragmented knowledge.
         chunks_per_batch: Number of chunks to be processed in a single batch in Cognify tasks.
+                   None keeps each pipeline's own default (the CHUNKS_PER_BATCH setting, else
+                   2000 for the GLiNER pipeline). Must be a positive integer.
+        data_per_batch: Maximum number of data items processed concurrently within a dataset.
+                   None means 20, or 1 when the effective processing mode is sequential.
+                   Must be a positive integer.
+        processing_mode: "parallel", "sequential", or None. Low-memory hosts should use
+                   "sequential": one data item, one chunk batch and (on the GLiNER extractor)
+                   one runtime batch at a time. None resolves to the COGNIFY_PROCESSING_MODE
+                   setting ("parallel" by default), so existing behaviour is unchanged. An
+                   explicit "sequential" combined with data_per_batch or chunks_per_batch
+                   above 1 raises ValueError before any work starts (an explicit 1 is
+                   allowed). The setting is only a default: with it at "sequential", an
+                   explicit numeric value wins and the mode fills in what you left unset.
         vector_db_config: Custom vector database configuration for embeddings storage.
         graph_db_config: Custom graph database configuration for relationship storage.
         run_in_background: If True, starts processing asynchronously and returns immediately.
@@ -315,6 +333,20 @@ async def cognify(
         - LLM_RATE_LIMIT_REQUESTS: Max requests per interval (default: 60)
     """
     cognify_config = get_cognify_config()
+    # Validate and resolve the concurrency controls before any branch, so a bad or
+    # conflicting combination fails here, before a single data item is scheduled.
+    processing_plan = resolve_processing_plan(
+        processing_mode, data_per_batch, chunks_per_batch, config=cognify_config
+    )
+    # A remote instance resolves its own environment default, so it only receives what the
+    # caller passed explicitly, never values resolved from this process's settings.
+    explicit_controls = {
+        "processing_mode": processing_mode,
+        "data_per_batch": data_per_batch,
+        "chunks_per_batch": chunks_per_batch,
+    }
+    chunks_per_batch = processing_plan.chunks_per_batch
+    data_per_batch = processing_plan.data_per_batch
     # The extractor decision is made once, here, before any branch. Branches
     # that cannot honour it raise below instead of silently running something
     # other than what the caller selected.
@@ -374,9 +406,9 @@ async def cognify(
         return await client.cognify(
             datasets,
             chunk_size=chunk_size,
-            chunks_per_batch=chunks_per_batch,
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
+            **explicit_controls,
         )
 
     # After the argument checks and the remote route: a cognify that raises above,
@@ -451,6 +483,13 @@ async def cognify(
                 chunker=chunker,
                 chunk_size=chunk_size,
                 chunks_per_batch=chunks_per_batch,
+                # Sequential mode drops GLiNER's runtime batch to 1 (internal only). The
+                # keyword is left out otherwise so the extractor keeps its own default.
+                **(
+                    {"gliner_batch_size": processing_plan.gliner_batch_size}
+                    if processing_plan.gliner_batch_size is not None
+                    else {}
+                ),
                 config=config,
                 chunk_attachment=chunk_attachment,
                 embed_triplets=cognify_config.triplet_embedding,

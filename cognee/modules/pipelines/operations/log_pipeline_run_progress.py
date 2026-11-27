@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy import select
@@ -14,6 +15,8 @@ async def log_pipeline_run_progress(
     completed_items: int,
     total_items: int,
     current_stage: str | None = None,
+    active_items: int | None = None,
+    last_progress_at: datetime | None = None,
 ):
     """Persist an in-flight progress snapshot for this run.
 
@@ -24,6 +27,13 @@ async def log_pipeline_run_progress(
     run in run_tasks.py, but still N per batch); inserting a fresh row per
     tick would grow pipeline_runs without bound as batches accumulate over
     the table's lifetime, not just within one run.
+
+    ``active_items`` and ``last_progress_at`` are optional so older callers keep the
+    three-key snapshot. When ``active_items`` is given the snapshot also carries
+    ``queued_items`` (not started yet), ``pending_items`` (not completed: queued plus
+    active), and, with ``last_progress_at``, the UTC ISO timestamp of the last progress EVENT
+    (item start, item finish or stage tick; not the time of this write), which is what the
+    read-time ``stalled`` hint compares against.
 
     Concurrent ticks for the same run may race (read-modify-write on the
     same row from different sessions) — last write wins, no locking. That's
@@ -37,6 +47,14 @@ async def log_pipeline_run_progress(
         "total_items": total_items,
         "current_stage": current_stage,
     }
+    if active_items is not None:
+        progress["active_items"] = active_items
+        progress["queued_items"] = max(0, total_items - completed_items - active_items)
+        progress["pending_items"] = max(0, total_items - completed_items)
+    if last_progress_at is not None:
+        if last_progress_at.tzinfo is None:
+            last_progress_at = last_progress_at.replace(tzinfo=timezone.utc)
+        progress["last_progress_at"] = last_progress_at.astimezone(timezone.utc).isoformat()
 
     async with db_engine.get_async_session() as session:
         pipeline_run = (

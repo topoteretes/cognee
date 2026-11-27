@@ -1,5 +1,7 @@
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -24,6 +26,7 @@ from cognee.modules.pipelines.operations import (
     log_pipeline_run_progress,
     log_pipeline_run_start,
 )
+from cognee.modules.pipelines.operations.progress_settings import get_progress_interval_seconds
 from cognee.modules.pipelines.utils import generate_pipeline_id
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
@@ -144,7 +147,60 @@ async def run_tasks(
                 # best-effort "what stage are things at" signal, not a per-item
                 # value — good enough to answer /status without adding one DB
                 # write per stage per item.
-                progress_state = {"current_stage": None}
+                #
+                # It also carries last_progress_at (the time of the last progress EVENT:
+                # an item starting, an item finishing, or a stage tick) and "notify", the
+                # callback run_tasks_data_item awaits on every stage tick. Together they
+                # let a run that is alive but stuck be told apart from one that is working:
+                # a hung item emits no events, so last_progress_at stops moving.
+                progress_state = {"current_stage": None, "last_progress_at": None, "notify": None}
+
+                # Time-based write rule, on top of the count rule above. With one item at a
+                # time (sequential mode) a count rule alone writes once per ~total/20 items,
+                # which for thousands of slow items is hours between updates. The first time
+                # write is one interval after the run starts, so short runs behave exactly as
+                # before. Events may arrive concurrently, so one write at a time.
+                progress_interval = get_progress_interval_seconds()
+                last_flush_at = time.monotonic()
+                flush_running = False
+                active_items = 0
+
+                async def _flush_progress(progress_count: int):
+                    nonlocal last_flush_at, flush_running
+                    flush_running = True
+                    last_flush_at = time.monotonic()
+                    try:
+                        await log_pipeline_run_progress(
+                            pipeline_run_id=pipeline_run_id,
+                            pipeline_id=pipeline_id,
+                            pipeline_name=pipeline_name,
+                            dataset_id=dataset.id,
+                            completed_items=progress_count,
+                            total_items=total_items,
+                            current_stage=progress_state["current_stage"],
+                            active_items=active_items,
+                            last_progress_at=progress_state["last_progress_at"],
+                        )
+                    except Exception:
+                        # Progress reporting must never fail the pipeline run.
+                        logger.exception(
+                            "Failed to log pipeline run progress",
+                        )
+                    finally:
+                        flush_running = False
+
+                def _time_write_due() -> bool:
+                    return (
+                        not flush_running and time.monotonic() - last_flush_at >= progress_interval
+                    )
+
+                async def _note_progress_event():
+                    """Record that the run made progress; write a snapshot if one is due."""
+                    progress_state["last_progress_at"] = datetime.now(timezone.utc)
+                    if _time_write_due():
+                        await _flush_progress(completed_items)
+
+                progress_state["notify"] = _note_progress_event
 
                 async def _record_item_progress():
                     # An item that hard-raised (e.g. incremental loading with
@@ -159,51 +215,48 @@ async def run_tasks(
                         completed_items += 1
                         progress_count = completed_items
 
+                    progress_state["last_progress_at"] = datetime.now(timezone.utc)
                     is_first_or_last = progress_count == 1 or progress_count == total_items
-                    if not (is_first_or_last or progress_count % progress_log_every == 0):
+                    if not (
+                        is_first_or_last
+                        or progress_count % progress_log_every == 0
+                        or _time_write_due()
+                    ):
                         return
 
-                    try:
-                        await log_pipeline_run_progress(
-                            pipeline_run_id=pipeline_run_id,
-                            pipeline_id=pipeline_id,
-                            pipeline_name=pipeline_name,
-                            dataset_id=dataset.id,
-                            completed_items=progress_count,
-                            total_items=total_items,
-                            current_stage=progress_state["current_stage"],
-                        )
-                    except Exception:
-                        # Progress reporting must never fail the pipeline run.
-                        logger.exception(
-                            "Failed to log pipeline run progress",
-                        )
+                    await _flush_progress(progress_count)
 
                 async def _run_item(data_item, item_tasks):
+                    nonlocal active_items
                     try:
                         async with semaphore:
-                            return await run_tasks_data_item(
-                                data_item,
-                                dataset,
-                                item_tasks,
-                                pipeline_name,
-                                pipeline_id,
-                                pipeline_run_id,
-                                PipelineContext(
-                                    user=user,
-                                    data_item=data_item,
-                                    dataset=dataset,
-                                    pipeline_run_id=pipeline_run_id,
-                                    pipeline_name=pipeline_name,
-                                    # Copy per item: a shared dict would let one item's
-                                    # ctx.extras mutations leak into every other item.
-                                    extras=dict(extras) if isinstance(extras, dict) else {},
-                                ),
-                                user,
-                                incremental_loading,
-                                data_cache,
-                                progress_state,
-                            )
+                            active_items += 1
+                            try:
+                                await _note_progress_event()
+                                return await run_tasks_data_item(
+                                    data_item,
+                                    dataset,
+                                    item_tasks,
+                                    pipeline_name,
+                                    pipeline_id,
+                                    pipeline_run_id,
+                                    PipelineContext(
+                                        user=user,
+                                        data_item=data_item,
+                                        dataset=dataset,
+                                        pipeline_run_id=pipeline_run_id,
+                                        pipeline_name=pipeline_name,
+                                        # Copy per item: a shared dict would let one item's
+                                        # ctx.extras mutations leak into every other item.
+                                        extras=dict(extras) if isinstance(extras, dict) else {},
+                                    ),
+                                    user,
+                                    incremental_loading,
+                                    data_cache,
+                                    progress_state,
+                                )
+                            finally:
+                                active_items -= 1
                     finally:
                         await _record_item_progress()
 

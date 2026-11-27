@@ -126,6 +126,8 @@ def _dispatch_cognify(client: CogneeApiClient, args: argparse.Namespace) -> None
         datasets=datasets,
         run_in_background=getattr(args, "background", False),
         chunks_per_batch=getattr(args, "chunks_per_batch", None),
+        data_per_batch=getattr(args, "data_per_batch", None),
+        processing_mode=getattr(args, "processing_mode", None),
     )
     if getattr(args, "background", False):
         fmt.success("Cognification started in background!")
@@ -283,6 +285,8 @@ def _dispatch_remember(client: CogneeApiClient, args: argparse.Namespace) -> Non
         dataset_name=args.dataset_name,
         chunk_size=getattr(args, "chunk_size", None),
         chunks_per_batch=getattr(args, "chunks_per_batch", None),
+        data_per_batch=getattr(args, "data_per_batch", None),
+        processing_mode=getattr(args, "processing_mode", None),
         run_in_background=getattr(args, "background", False),
     )
     if getattr(args, "background", False):

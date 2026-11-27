@@ -4,7 +4,7 @@ import os
 
 import cognee.cli.echo as fmt
 from cognee.cli import DEFAULT_DOCS_URL
-from cognee.cli.config import CHUNKER_CHOICES
+from cognee.cli.config import CHUNKER_CHOICES, PROCESSING_MODE_CHOICES, positive_int
 from cognee.cli.exceptions import CliCommandException, CliCommandInnerException
 from cognee.cli.hints import hint_recall
 from cognee.cli.reference import SupportsCliCommand
@@ -67,8 +67,23 @@ After successful cognify processing, use `cognee search` to query the knowledge 
         )
         parser.add_argument(
             "--chunks-per-batch",
-            type=int,
+            type=positive_int,
             help="Number of chunks to process per task batch (try 50 for large single documents).",
+        )
+        parser.add_argument(
+            "--data-per-batch",
+            type=positive_int,
+            help="Maximum data items processed concurrently within a dataset (default: 20).",
+        )
+        parser.add_argument(
+            "--processing-mode",
+            choices=PROCESSING_MODE_CHOICES,
+            help=(
+                "'sequential' processes one data item, one chunk batch and one GLiNER runtime "
+                "batch at a time, for low-memory hosts. Default: the COGNIFY_PROCESSING_MODE "
+                "setting (parallel). Cannot be combined with --chunks-per-batch or "
+                "--data-per-batch above 1."
+            ),
         )
         parser.add_argument(
             "--dry-run",
@@ -152,6 +167,12 @@ After successful cognify processing, use `cognee search` to query the knowledge 
                             }
                         }
 
+                    processing_kwargs = {}
+                    if getattr(args, "data_per_batch", None) is not None:
+                        processing_kwargs["data_per_batch"] = args.data_per_batch
+                    if getattr(args, "processing_mode", None) is not None:
+                        processing_kwargs["processing_mode"] = args.processing_mode
+
                     result = await cognee.cognify(
                         datasets=datasets,
                         user=user,
@@ -161,6 +182,8 @@ After successful cognify processing, use `cognee search` to query the knowledge 
                         run_in_background=args.background,
                         chunks_per_batch=getattr(args, "chunks_per_batch", None),
                         dry_run=dry_run,
+                        # Only when set, so an omitted flag leaves the call unchanged.
+                        **processing_kwargs,
                     )
                     return result
                 except Exception as e:

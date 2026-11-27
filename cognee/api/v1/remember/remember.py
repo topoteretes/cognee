@@ -96,10 +96,15 @@ class RememberKwargs(TypedDict, total=False):
     preferred_loaders: list
     exclude: list[str]
     use_default_ignores: bool
+    documents_only: bool
     incremental_loading: bool
     data_cache: bool
     data_per_batch: int
     chunks_per_batch: int
+    # Cognify stage only: "sequential" = one data item, one chunk batch and one GLiNER
+    # runtime batch at a time. add() is untouched (see data_per_batch, which still reaches
+    # both stages). None resolves to COGNIFY_PROCESSING_MODE, "parallel" by default.
+    processing_mode: Literal["parallel", "sequential"]
     user: object
     vector_db_config: dict
     graph_db_config: dict
@@ -141,6 +146,7 @@ _ADD_ONLY = frozenset(
         "preferred_loaders",
         "exclude",
         "use_default_ignores",
+        "documents_only",
         "importance_weight",
         "primary_key",
         "write_disposition",
@@ -149,7 +155,14 @@ _ADD_ONLY = frozenset(
     }
 )
 _COGNIFY_ONLY = frozenset(
-    {"graph_model", "extractor", "chunks_per_batch", "config", "temporal_cognify"}
+    {
+        "graph_model",
+        "extractor",
+        "chunks_per_batch",
+        "processing_mode",
+        "config",
+        "temporal_cognify",
+    }
 )
 _SHARED = frozenset(
     {
@@ -1264,6 +1277,22 @@ async def remember(
     if session_id is not None and kwargs.get("extractor") is not None:
         raise ValueError("extractor is not supported when session_id is provided.")
 
+    # Fail before add() stores anything: an invalid or conflicting processing_mode /
+    # data_per_batch / chunks_per_batch would otherwise surface only inside cognify(),
+    # after the files were ingested.
+    from cognee.modules.cognify.processing_mode import check_processing_request
+
+    check_processing_request(
+        kwargs.get("processing_mode"), kwargs.get("data_per_batch"), kwargs.get("chunks_per_batch")
+    )
+    if kwargs.get("processing_mode") is not None and (
+        session_id is not None or kwargs.get("content_type")
+    ):
+        raise ValueError(
+            "processing_mode only applies to the cognify stage of normal ingestion; it is not "
+            "supported with session_id or content_type."
+        )
+
     data_size = _estimate_data_size(data)
     item_count = len(data) if isinstance(data, list) else 1
     mode = "session" if session_id else "permanent"
@@ -1479,6 +1508,16 @@ async def _remember_inner(
         raise ValueError("index_vectors is supported only for content_type='code'.")
     if repo_credentials is not None and content_type != "code":
         raise ValueError("repo_credentials is supported only for content_type='code'.")
+    if kwargs.get("documents_only") and session_id is not None:
+        raise ValueError(
+            "documents_only is applicable only to permanent add/cognify ingestion, "
+            "not session memory."
+        )
+    if kwargs.get("documents_only") and content_type == "code":
+        raise ValueError(
+            "documents_only cannot be combined with content_type='code'; "
+            "choose documents-only repository ingest or code-only ingest."
+        )
     if content_type == "code" and session_id is not None:
         raise ValueError(
             "session_id is not applicable to content_type='code'; code graphs are "

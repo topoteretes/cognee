@@ -105,6 +105,13 @@ def get_add_router() -> APIRouter:
         ),
         node_set: list[str] | None = Form(default=[""], example=[""]),
         run_in_background: bool | None = Form(default=False),
+        documents_only: bool = Form(
+            default=False,
+            description=(
+                "If true, repository directory or URL inputs emit only .md, .mdx, "
+                "and .html files and skip code and unrelated file types."
+            ),
+        ),
         user: User = Depends(get_authenticated_user),
     ):
         """
@@ -210,6 +217,7 @@ def get_add_router() -> APIRouter:
                 user=user,
                 dataset_id=datasetId,
                 run_in_background=run_in_background or False,
+                documents_only=documents_only,
                 node_set=node_set
                 if node_set != [""]
                 else None,  # Transform default node_set endpoint value to None

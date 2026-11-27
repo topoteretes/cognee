@@ -12,6 +12,7 @@ something" is never a pass here.
 | `test_session_journey.py` | Remember in a session, recall from cache, bridge into the graph with improve, delete the session | Session cache, keyword session search, improve bridging, cache deletion |
 | `test_data_lifecycle.py` | remember, update, forget one item, forget dataset, forget everything, remember again; snapshot all three stores after each step | Stale vectors or graph nodes after update/delete, deletion leaving zombies |
 | `test_idempotency_and_recovery.py` | Same content twice, explicit cognify re-run, injected LLM outage, retry | Duplicate ingestion, half-written graphs, dishonest pipeline status |
+| `test_sequential_processing.py` | Cognify stored rows with `processing_mode="sequential"`, rerun it, resume after new rows, poll progress, read `stalled` from a real run row | A "sequential" mode that still overlaps items, a rerun that re-extracts, progress fields or `stalled` drifting from the stored run |
 | `test_http_api_journey.py` | Register, login, add, cognify (blocking + background polling), search, remember/recall, isolation between users, delete; route-table snapshot | Wire-shape drift, auth holes, 500s on bad input, polling contract |
 
 ## Modes

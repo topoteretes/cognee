@@ -11,6 +11,12 @@ from cognee import __version__ as cognee_version
 from cognee.api.upload_fields import OptionalUploadFile, drop_blank_uploads
 from cognee.exceptions import CogneeApiError
 from cognee.memory import FeedbackEntry, QAEntry, SkillRunEntry, TraceEntry
+from cognee.modules.cognify.processing_mode import (
+    ProcessingMode,
+    ProcessingModeError,
+    check_processing_request,
+    resolve_processing_mode,
+)
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
@@ -211,6 +217,13 @@ def get_remember_router() -> APIRouter:
                 "for large files."
             ),
         ),
+        documents_only: bool = Form(
+            default=False,
+            description=(
+                "If true, repository directory or URL inputs emit only .md, .mdx, "
+                "and .html files and skip code and unrelated file types."
+            ),
+        ),
         custom_prompt: str | None = Form(
             default="",
             description=(
@@ -230,10 +243,33 @@ def get_remember_router() -> APIRouter:
             ),
         ),
         chunks_per_batch: int | None = Form(
-            default=36,
+            default=None,
+            ge=1,
             description=(
-                "Number of chunks processed per cognify task batch (default: 36). Controls "
-                "ingestion parallelism/throughput; rarely needs changing."
+                "Number of chunks processed per cognify task batch (default: 36, or 1 when "
+                "the effective processing mode is sequential). Controls ingestion "
+                "parallelism/throughput; rarely needs changing."
+            ),
+        ),
+        data_per_batch: int | None = Form(
+            default=None,
+            ge=1,
+            description=(
+                "Maximum data items cognify processes concurrently (default: 20, or 1 when "
+                "the effective processing mode is sequential). Also bounds the add stage, "
+                "as it does for the SDK's remember(data_per_batch=...)."
+            ),
+        ),
+        processing_mode: ProcessingMode | None = Form(
+            default=None,
+            description=(
+                "'sequential' makes the cognify stage process one data item, one chunk batch "
+                "and (with the GLiNER extractor) one runtime batch at a time, for low-memory "
+                "hosts. 'parallel' keeps the existing behaviour. Omit to use the server's "
+                "COGNIFY_PROCESSING_MODE setting (parallel by default). Does not change the "
+                "add stage. 'sequential' with chunks_per_batch or data_per_batch above 1 is "
+                "rejected with 400 before anything is stored; not supported with session_id or "
+                "content_type."
             ),
         ),
         ontology_key: list[EmptyExampleStr] | None = Form(
@@ -339,7 +375,9 @@ def get_remember_router() -> APIRouter:
           (default: True). False gives a plain add + cognify ingestion.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction.
         - **chunk_size** (Optional[int]): Maximum tokens per chunk (default: 4096).
-        - **chunks_per_batch** (Optional[int]): Chunks per cognify batch.
+        - **chunks_per_batch** (Optional[int]): Chunks per cognify batch (default 36; 1 in sequential mode).
+        - **data_per_batch** (Optional[int]): Data items cognify processes concurrently (default 20; 1 in sequential mode).
+        - **processing_mode** (Optional[str]): `sequential` or `parallel`; see the field description. Applies to the cognify stage only.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **graph_model** (Optional[str]): JSON-serialised graph model schema (same dict format accepted by the cognify endpoint).
         - **content_type** (Optional[str]): Set to "skills" to ingest SKILL.md files as
@@ -444,6 +482,30 @@ def get_remember_router() -> APIRouter:
                     "remove session_id to ground extraction with an ontology."
                 ),
             )
+
+        # processing_mode / data_per_batch / chunks_per_batch shape the cognify stage. Reject
+        # an invalid or conflicting combination here, before any file is stored. Outside the
+        # try below, which rewraps raised errors as a 409.
+        try:
+            check_processing_request(processing_mode, data_per_batch, chunks_per_batch)
+        except ProcessingModeError as error:
+            # 400, like every other bad-input answer of this app (its global handler reports
+            # request validation errors as 400), and like /cognify's answer to the same mistake.
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if (session_id or content_type) and (
+            processing_mode is not None or data_per_batch is not None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "processing_mode and data_per_batch only apply to normal ingestion — "
+                    "remove session_id and content_type to use them."
+                ),
+            )
+        # The 36 default belongs to parallel mode: it must not mask sequential mode (or a
+        # COGNIFY_PROCESSING_MODE=sequential deployment) by being passed as an explicit value.
+        if chunks_per_batch is None and resolve_processing_mode(processing_mode) == "parallel":
+            chunks_per_batch = 36
 
         # Labels and metadata ride on DataItems, which ingestion unwraps to
         # store them on each file's Data record. A count mismatch raises a
@@ -602,10 +664,13 @@ def get_remember_router() -> APIRouter:
                 dataset_id=datasetId if datasetId else None,
                 node_set=[tag for tag in (node_set or []) if tag] or None,
                 run_in_background=run_in_background or False,
+                documents_only=documents_only,
                 **({"self_improvement": self_improvement} if self_improvement is not None else {}),
                 custom_prompt=custom_prompt or None,
                 chunk_size=chunk_size,
                 chunks_per_batch=chunks_per_batch,
+                **({"data_per_batch": data_per_batch} if data_per_batch is not None else {}),
+                **({"processing_mode": processing_mode} if processing_mode is not None else {}),
                 # Swagger UI submits every rendered form field, so an untouched
                 # content_type arrives as "" — treat it as omitted.
                 content_type=content_type or None,

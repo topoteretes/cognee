@@ -509,6 +509,10 @@ class CloudClient:
             payload["chunk_size"] = kwargs["chunk_size"]
         if kwargs.get("chunks_per_batch") is not None:
             payload["chunks_per_batch"] = kwargs["chunks_per_batch"]
+        if kwargs.get("data_per_batch") is not None:
+            payload["data_per_batch"] = kwargs["data_per_batch"]
+        if kwargs.get("processing_mode") is not None:
+            payload["processing_mode"] = kwargs["processing_mode"]
 
         async with session.post(
             f"{self.service_url}/api/v1/cognify",

@@ -1,6 +1,8 @@
 import os
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cognee.exceptions import CogneeConfigurationError
@@ -12,6 +14,15 @@ class CognifyConfig(BaseSettings):
     summarization_model: object = SummarizedContent
     triplet_embedding: bool = False
     chunks_per_batch: int | None = None
+    # Deployment-wide default for cognify's processing mode (env: COGNIFY_PROCESSING_MODE).
+    # "parallel" (default) is today's behaviour; "sequential" runs one data item and one
+    # chunk batch at a time for low-memory hosts. It is a DEFAULT, not a promise: a per-call
+    # processing_mode, data_per_batch or chunks_per_batch overrides it. See
+    # cognee/modules/cognify/processing_mode.py.
+    processing_mode: Literal["parallel", "sequential"] = Field(
+        default="parallel",
+        validation_alias=AliasChoices("COGNIFY_PROCESSING_MODE", "processing_mode"),
+    )
     # Opt-in contradiction detection (issue #3699). Default OFF so the standard
     # cognify pipeline is unchanged. Tunables gate the verdict and the LLM payload.
     contradiction_detection: bool = False
@@ -41,6 +52,7 @@ class CognifyConfig(BaseSettings):
             "summarization_model": self.summarization_model,
             "triplet_embedding": self.triplet_embedding,
             "chunks_per_batch": self.chunks_per_batch,
+            "processing_mode": self.processing_mode,
             "contradiction_detection": self.contradiction_detection,
             "contradiction_confidence_threshold": self.contradiction_confidence_threshold,
             "contradiction_max_facts": self.contradiction_max_facts,

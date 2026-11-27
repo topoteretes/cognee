@@ -36,6 +36,25 @@ COMMAND_DESCRIPTIONS = {
     "telemetry": "Generate local telemetry pseudonyms for sensitive values",
 }
 
+# Cognify processing modes (FR-0025). "sequential" = one data item, one chunk batch and one
+# GLiNER runtime batch at a time, for low-memory hosts. Kept in sync with
+# cognee.modules.cognify.processing_mode.PROCESSING_MODES by a unit test.
+PROCESSING_MODE_CHOICES = ["parallel", "sequential"]
+
+
+def positive_int(value: str) -> int:
+    """argparse ``type=`` for controls that must be a positive integer."""
+    import argparse
+
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value}")
+    return number
+
+
 # Search type choices
 SEARCH_TYPE_CHOICES = [
     "GRAPH_COMPLETION",

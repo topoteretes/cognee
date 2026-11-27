@@ -66,6 +66,11 @@ After adding data, use `cognee cognify` to process it into knowledge graphs.
                 "node_modules/, ...) when walking a directory"
             ),
         )
+        parser.add_argument(
+            "--documents-only",
+            action="store_true",
+            help="Repository inputs emit only .md, .mdx, and .html files.",
+        )
 
     def execute(self, args: argparse.Namespace) -> None:
         try:
@@ -93,6 +98,8 @@ After adding data, use `cognee cognify` to process it into knowledge graphs.
                         ignore_kwargs["exclude"] = args.exclude
                     if getattr(args, "no_default_ignores", False):
                         ignore_kwargs["use_default_ignores"] = False
+                    if getattr(args, "documents_only", False):
+                        ignore_kwargs["documents_only"] = True
                     await cognee.add(
                         data=data_to_add,
                         dataset_name=args.dataset_name,

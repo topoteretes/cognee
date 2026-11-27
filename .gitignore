@@ -1,3 +1,7 @@
+# Remove me after FR-0024
+.gitleaksignore
+.gitleaks.toml
+
 .data
 .env
 .local.env

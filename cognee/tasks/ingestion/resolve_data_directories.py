@@ -1,3 +1,4 @@
+import os
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from urllib.parse import urlparse
@@ -20,6 +21,50 @@ from cognee.tasks.ingestion.ignore import (
 )
 
 logger = get_logger(__name__)
+
+REPOSITORY_PROSE_EXTENSIONS = frozenset({"md", "mdx", "html"})
+
+
+def is_linked_git_worktree(directory: Path) -> bool:
+    """Detect a Git linked-worktree checkout from its .git file.
+
+    Linked worktrees use a .git file (for example ``gitdir:
+    /repo/.git/worktrees/topic``), unlike a normal checkout whose .git entry
+    is a directory. Folder names and prefixes are intentionally irrelevant.
+    """
+    git_marker = directory / ".git"
+    if not git_marker.is_file():
+        return False
+    try:
+        first_line = git_marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not first_line.startswith("gitdir:"):
+        return False
+    git_dir_text = first_line.partition(":")[2].strip()
+    git_dir = Path(git_dir_text)
+    if not git_dir.is_absolute():
+        git_dir = (directory / git_dir).resolve()
+    return git_dir.parent.name == "worktrees" and git_dir.parent.parent.name == ".git"
+
+
+def iter_repository_files(directory: Path, include_subdirectories: bool = True):
+    """Walk a repository while pruning linked Git worktrees and their contents."""
+    if not include_subdirectories:
+        yield from (path for path in directory.iterdir() if path.is_file())
+        return
+
+    for root, dirnames, filenames in os.walk(directory):
+        root_path = Path(root)
+        pruned: list[str] = []
+        for dirname in list(dirnames):
+            child = root_path / dirname
+            if is_linked_git_worktree(child):
+                pruned.append(dirname)
+        for dirname in pruned:
+            dirnames.remove(dirname)
+        for filename in filenames:
+            yield root_path / filename
 
 
 def _has_registered_loader(path: Path) -> bool:
@@ -50,11 +95,62 @@ def list_local_directory_files(
         use_default_ignores=use_default_ignores,
         has_loader=_has_registered_loader if ingesting else None,
     )
-    candidates = directory.rglob("*") if include_subdirectories else directory.iterdir()
+    candidates = iter_repository_files(directory, include_subdirectories)
     files = [str(path) for path in candidates if path.is_file() and not ignore.should_skip(path)[0]]
     if ingesting and (summary := ignore.summary()) is not None:
         logger.info(summary)
     return files
+
+
+def list_repository_documents(
+    directory: Path,
+    include_subdirectories: bool = True,
+    exclude: list[str] | None = None,
+    use_default_ignores: bool = True,
+) -> list[str]:
+    """Return only Markdown/MDX/HTML files under a repository."""
+    if is_linked_git_worktree(directory):
+        logger.info(
+            "Documents-only repository filter skipped linked Git worktree %s.",
+            directory,
+        )
+        return []
+    ignore = CogneeIgnore(
+        directory,
+        exclude=exclude,
+        use_default_ignores=use_default_ignores,
+    )
+    candidates = iter_repository_files(directory, include_subdirectories)
+    kept: list[str] = []
+    allowlist_skipped = 0
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        if path.is_symlink():
+            allowlist_skipped += 1
+            continue
+        skipped, _reason = ignore.should_skip(path)
+        if skipped:
+            continue
+        if path.suffix.lstrip(".").lower() not in REPOSITORY_PROSE_EXTENSIONS:
+            allowlist_skipped += 1
+            continue
+        kept.append(str(path))
+
+    if (summary := ignore.summary()) is not None:
+        logger.info(summary)
+    if allowlist_skipped:
+        logger.info(
+            "Documents-only repository filter skipped %d file(s) outside .md/.mdx/.html.",
+            allowlist_skipped,
+        )
+    logger.info(
+        "Documents-only repository filter kept %d .md/.mdx/.html file(s) under %s.",
+        len(kept),
+        directory,
+    )
+    return kept
 
 
 def _filter_s3_files(
@@ -144,6 +240,7 @@ async def resolve_data_directories(
     dataset_id=None,
     exclude: list[str] | None = None,
     use_default_ignores: bool | None = None,
+    documents_only: bool = False,
 ):
     """
     Resolves directories by replacing them with their contained files.
@@ -238,6 +335,19 @@ async def resolve_data_directories(
             from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
 
             if code_repo_clone_url(item) is not None:
+                if documents_only:
+                    from cognee.tasks.code_graph.resolve_repo import resolve_repo_source
+
+                    cloned = await resolve_repo_source(item)
+                    resolved_data.extend(
+                        list_repository_documents(
+                            cloned,
+                            include_subdirectories=True,
+                            exclude=exclude,
+                            use_default_ignores=use_default_ignores,
+                        )
+                    )
+                    continue
                 from cognee.tasks.code_graph.code_repo import resolve_code_repository_url
 
                 manifest_item, document_paths, _skipped = await resolve_code_repository_url(
@@ -250,7 +360,24 @@ async def resolve_data_directories(
             local_path = _resolve_existing_local_path(item)
 
             if local_path and local_path.is_dir():  # If it's a directory
+                if is_linked_git_worktree(local_path):
+                    logger.info(
+                        "Skipping linked Git worktree %s; worktrees are redundant with "
+                        "their primary checkout.",
+                        local_path,
+                    )
+                    continue
                 if include_subdirectories:
+                    if documents_only:
+                        resolved_data.extend(
+                            list_repository_documents(
+                                local_path,
+                                include_subdirectories=True,
+                                exclude=exclude,
+                                use_default_ignores=use_default_ignores,
+                            )
+                        )
+                        continue
                     # A code project resolves to one repo item + its documents
                     # instead of a flat file list. Deferred import: code_repo
                     # reaches back into this package (dlt_utils).
@@ -273,11 +400,30 @@ async def resolve_data_directories(
                     )
                 else:
                     # Add all files (not subdirectories) in the directory
+                    if documents_only:
+                        resolved_data.extend(
+                            list_repository_documents(
+                                local_path,
+                                include_subdirectories=False,
+                                exclude=exclude,
+                                use_default_ignores=use_default_ignores,
+                            )
+                        )
+                        continue
                     resolved_data.extend(
                         list_local_directory_files(local_path, False, exclude, use_default_ignores)
                     )
             elif local_path and local_path.is_file():
                 refuse_denied_named_file(local_path)
+                if (
+                    documents_only
+                    and local_path.suffix.lstrip(".").lower() not in REPOSITORY_PROSE_EXTENSIONS
+                ):
+                    logger.info(
+                        "Documents-only repository filter skipped %s outside .md/.mdx/.html.",
+                        local_path,
+                    )
+                    continue
                 resolved_data.append(str(local_path))
             else:  # If it's a file or text add it directly
                 if is_strict_ingest_paths_enabled() and is_path_shaped_ingest_input(item):

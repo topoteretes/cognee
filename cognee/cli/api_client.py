@@ -166,12 +166,18 @@ class CogneeApiClient:
         datasets: list[str] | None = None,
         run_in_background: bool = False,
         chunks_per_batch: int | None = None,
+        data_per_batch: int | None = None,
+        processing_mode: str | None = None,
     ) -> dict:
         payload: dict[str, Any] = {"run_in_background": run_in_background}
         if datasets:
             payload["datasets"] = datasets
         if chunks_per_batch is not None:
             payload["chunks_per_batch"] = chunks_per_batch
+        if data_per_batch is not None:
+            payload["data_per_batch"] = data_per_batch
+        if processing_mode is not None:
+            payload["processing_mode"] = processing_mode
         r = self._get_client().post(self._url("/api/v1/cognify"), json=payload)
         self._raise_for_status(r)
         return r.json()
@@ -269,6 +275,8 @@ class CogneeApiClient:
         chunk_size: int | None = None,
         chunks_per_batch: int | None = None,
         custom_prompt: str | None = None,
+        data_per_batch: int | None = None,
+        processing_mode: str | None = None,
     ) -> dict:
         files = []
         opened = []
@@ -298,6 +306,10 @@ class CogneeApiClient:
                 form_data["chunk_size"] = str(chunk_size)
             if chunks_per_batch is not None:
                 form_data["chunks_per_batch"] = str(chunks_per_batch)
+            if data_per_batch is not None:
+                form_data["data_per_batch"] = str(data_per_batch)
+            if processing_mode is not None:
+                form_data["processing_mode"] = processing_mode
             if custom_prompt:
                 form_data["custom_prompt"] = custom_prompt
             if node_set:

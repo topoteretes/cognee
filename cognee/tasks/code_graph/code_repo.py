@@ -315,7 +315,8 @@ async def resolve_code_repository(
     )
 
     logger.info(
-        "Code project detected: 1 repo item covering %d file(s), %d document(s), %d skipped.",
+        "Code project detected: 1 repo item covering %d file(s), %d document(s), "
+        "%d skipped (hidden/dot, VCS, build/cache, symlink, media, or unclaimed extension).",
         len(covered),
         len(documents),
         len(skipped),

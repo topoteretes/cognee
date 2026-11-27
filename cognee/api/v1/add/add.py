@@ -57,6 +57,7 @@ async def add(
     skip_connection_test: bool = False,
     exclude: list[str] | None = None,
     use_default_ignores: bool = True,
+    documents_only: bool = False,
     **kwargs,
 ):
     """
@@ -289,7 +290,12 @@ async def add(
     # every item (the pipeline also passes the dataset via ctx — this keeps the
     # non-pipeline fallback on the cheap branch too).
     tasks = [
-        Task(resolve_data_directories, include_subdirectories=True, needs_llm=False),
+        Task(
+            resolve_data_directories,
+            include_subdirectories=True,
+            needs_llm=False,
+            documents_only=documents_only,
+        ),
         Task(
             ingest_data,
             dataset_name,

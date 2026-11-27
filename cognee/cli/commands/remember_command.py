@@ -4,7 +4,7 @@ from importlib import resources
 
 import cognee.cli.echo as fmt
 from cognee.cli import DEFAULT_DOCS_URL
-from cognee.cli.config import CHUNKER_CHOICES
+from cognee.cli.config import CHUNKER_CHOICES, PROCESSING_MODE_CHOICES, positive_int
 from cognee.cli.exceptions import CliCommandException, CliCommandInnerException
 from cognee.cli.hints import hint_recall
 from cognee.cli.reference import SupportsCliCommand
@@ -76,8 +76,23 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
         )
         parser.add_argument(
             "--chunks-per-batch",
-            type=int,
+            type=positive_int,
             help="Number of chunks to process per task batch",
+        )
+        parser.add_argument(
+            "--data-per-batch",
+            type=positive_int,
+            help="Maximum data items processed concurrently (default: 20).",
+        )
+        parser.add_argument(
+            "--processing-mode",
+            choices=PROCESSING_MODE_CHOICES,
+            help=(
+                "'sequential' makes the cognify step process one data item, one chunk batch "
+                "and one GLiNER runtime batch at a time, for low-memory hosts. The add step is "
+                "unchanged. Default: the COGNIFY_PROCESSING_MODE setting (parallel). Cannot be "
+                "combined with --chunks-per-batch or --data-per-batch above 1."
+            ),
         )
         parser.add_argument(
             "--exclude",
@@ -95,6 +110,11 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
                 "Do not skip the built-in junk (.DS_Store, .git/, .env, __pycache__/, "
                 "node_modules/, ...) when walking a directory"
             ),
+        )
+        parser.add_argument(
+            "--documents-only",
+            action="store_true",
+            help="Repository inputs emit only .md, .mdx, and .html files.",
         )
         modes = parser.add_mutually_exclusive_group()
         modes.add_argument(
@@ -394,6 +414,12 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
                         ignore_kwargs["exclude"] = args.exclude
                     if getattr(args, "no_default_ignores", False):
                         ignore_kwargs["use_default_ignores"] = False
+                    if getattr(args, "documents_only", False):
+                        ignore_kwargs["documents_only"] = True
+                    if getattr(args, "data_per_batch", None) is not None:
+                        ignore_kwargs["data_per_batch"] = args.data_per_batch
+                    if getattr(args, "processing_mode", None) is not None:
+                        ignore_kwargs["processing_mode"] = args.processing_mode
 
                     result = await cognee.remember(
                         data=data_to_add,
