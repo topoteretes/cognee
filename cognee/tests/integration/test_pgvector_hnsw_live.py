@@ -168,7 +168,8 @@ async def _assert_search_uses_index(adapter: PGVectorAdapter, collection: str, q
         await conn.execute(text("SET LOCAL hnsw.ef_search = 100"))
         plan = await conn.exec_driver_sql("EXPLAIN " + statement, parameters)
         plan_text = "\n".join(row[0] for row in plan)
-    assert f'Index Scan using "{hnsw_index_name(collection)}"' in plan_text, plan_text
+    # One index scan for a plain table, one per partition for a partitioned one.
+    assert "Index Scan using" in plan_text and "Seq Scan" not in plan_text, plan_text
     return results
 
 

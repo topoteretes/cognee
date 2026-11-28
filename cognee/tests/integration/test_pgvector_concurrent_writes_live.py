@@ -88,9 +88,7 @@ async def _deadlocks(adapter: PGVectorAdapter) -> int:
         ).scalar_one()
 
 
-@pytest_asyncio.fixture
-async def collection():
-    adapter = _adapter()
+async def _created_collection(adapter: PGVectorAdapter):
     async with adapter.engine.begin() as conn:
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     name = f"ConcurrentLive_{uuid4().hex[:8]}_text"
@@ -99,6 +97,23 @@ async def collection():
     async with adapter.engine.begin() as conn:
         await conn.execute(text(f'DROP TABLE IF EXISTS "{name}"'))
     await adapter.engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def collection():
+    async for created in _created_collection(_adapter()):
+        yield created
+
+
+@pytest_asyncio.fixture
+async def plain_collection():
+    """A collection of one plain table. The deadlock tests build their deadlock from the
+    order in which a statement locks the rows of one table; the rows of a partitioned
+    collection are in several tables, locked in another order."""
+    adapter = _adapter()
+    adapter.collection_partitions = 1
+    async for created in _created_collection(adapter):
+        yield created
 
 
 async def test_upserts_in_different_orders_deadlock(collection):
@@ -195,9 +210,9 @@ async def _hold_then_take(adapter, name: str, held: str, wanted: str, both_start
         await conn.execute(upsert, {"id": wanted, "vector": vector})
 
 
-async def test_delete_racing_an_upsert_is_retried(collection):
+async def test_delete_racing_an_upsert_is_retried(plain_collection):
     """A delete meets an upsert holding one of its rows; Postgres aborts the delete."""
-    adapter, name = collection
+    adapter, name = plain_collection
     first, second = sorted(str(uuid4()) for _ in range(2))
     await adapter.create_data_points(
         name, [_Point(id=first, text="a"), _Point(id=second, text="b")]
@@ -215,9 +230,9 @@ async def test_delete_racing_an_upsert_is_retried(collection):
     assert await adapter.retrieve(name, [first, second]) == []
 
 
-async def test_tag_removal_racing_an_upsert_is_retried(collection):
+async def test_tag_removal_racing_an_upsert_is_retried(plain_collection):
     """The detag sweep meets an upsert holding one of its rows; Postgres aborts the sweep."""
-    adapter, name = collection
+    adapter, name = plain_collection
     first, second = sorted(str(uuid4()) for _ in range(2))
     tag = f"set_{uuid4().hex[:8]}"
     await adapter.create_data_points(

@@ -4,7 +4,7 @@ With ``PGVECTOR_COLLECTION_PARTITIONS`` above 1 a new collection's table is crea
 ``PARTITION BY HASH (id)``. These tests check what that has to keep true: every
 partition has its own valid HNSW index, rows are written, found, replaced and removed
 as in a plain table, the collection is one collection wherever collections are listed,
-dropping it drops its partitions, and with the default of 1 the table is the plain one
+dropping it drops its partitions, and with the setting at 1 the table is the plain one
 it always was.
 
 No LLM or embedding calls: the embedding engine is a deterministic stub. Skipped unless
@@ -264,6 +264,32 @@ async def test_one_partition_is_the_plain_table_it_always_was(cleanup):
 
     assert await _relkind(adapter, collection) == "r"
     assert await _partitions(adapter, collection) == {}
+
+
+async def test_an_existing_plain_collection_keeps_its_layout_under_the_default(cleanup):
+    """A collection created as one table stays one table when the setting is the default
+    of 16: it is written, replaced, searched and read by id as before."""
+    before, collection = _adapter(partitions=1), _collection()
+    cleanup.append((before, f'DROP TABLE IF EXISTS "{collection}"'))
+    old = [_Point(text=f"old {i}") for i in range(20)]
+    await before.create_data_points(collection, old)
+
+    after = PGVectorAdapter(
+        connection_string=PG_URL, api_key=None, embedding_engine=_Embeddings(8), schema=""
+    )
+    cleanup.append((after, "SELECT 1"))
+    assert after.collection_partitions == 16
+    new = [_Point(text=f"new {i}") for i in range(20)]
+    await after.create_data_points(collection, [*old[:5], *new])
+
+    assert await _relkind(after, collection) == "r"
+    assert await _partitions(after, collection) == {}
+    found = await after.search(
+        collection, query_vector=after.embedding_engine.vector("new 3"), limit=None
+    )
+    assert {result.id for result in found} == {point.id for point in [*old, *new]}
+    assert found[0].id == new[3].id
+    assert len(await after.retrieve(collection, [str(point.id) for point in old])) == 20
 
 
 async def test_the_setting_decides_how_a_new_collection_is_created(monkeypatch, cleanup):

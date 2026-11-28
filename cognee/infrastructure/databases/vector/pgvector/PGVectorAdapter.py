@@ -855,9 +855,9 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
     async def create_collection(self, collection_name: str, payload_schema=None):
         """Create the pgvector table for `collection_name` if it does not already exist.
 
-        With ``PGVECTOR_COLLECTION_PARTITIONS`` above 1 the table is hash-partitioned
-        by ``id`` into that many partitions, and Postgres builds the HNSW index once
-        per partition. Concurrent inserts are then spread over that many index graphs
+        With ``PGVECTOR_COLLECTION_PARTITIONS`` above 1 (the default is 16) the table is
+        hash-partitioned by ``id`` into that many partitions, and Postgres builds the HNSW
+        index once per partition. Concurrent inserts are then spread over that many index graphs
         instead of meeting on the pages of one, which is what limits many writers of
         one collection. The price is on the read side: a search reads every
         partition's index. The setting only decides how a new collection is created;
