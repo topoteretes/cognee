@@ -1375,6 +1375,8 @@ async def main():
         logger.info("Skipping DB migrations")
 
     if args.transport != "stdio":
+        if cognee_client.use_api:
+            await cognee_client.require_api_authentication()
         mcp.auth = _network_auth(host, port, serve_url=serve_url, serve_api_key=serve_api_key)
         if isinstance(mcp.auth, CogneeOAuthProvider):
             from cognee.base_config import get_base_config

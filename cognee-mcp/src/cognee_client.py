@@ -162,21 +162,45 @@ class CogneeClient:
             return headers
         return {"Authorization": f"Bearer {credential}"}
 
-    async def credential_is_valid(self, credential: str) -> bool:
-        """Whether the API accepts ``credential`` (API mode).
+    async def get_credential_owner(self, credential: str) -> str | None:
+        """The email of the API user ``credential`` belongs to, or None (API mode).
 
         Asked of the API on every MCP request: the API owns the users, and a
-        key revoked there stops working here at once.
+        key revoked there stops working here at once. A redirect is not
+        followed: only the API's own answer says whose credential it is.
         """
         response = await self.client.get(
             f"{self.api_url}/api/v1/auth/me",
             headers=self._auth_headers(credential),
             timeout=READ_TIMEOUT_SECONDS,
+            follow_redirects=False,
         )
         if response.status_code in (401, 403):
-            return False
+            return None
         response.raise_for_status()
-        return True
+        return response.json()["email"]
+
+    async def require_api_authentication(self) -> None:
+        """Raise unless the API turns away a request that carries no credential.
+
+        An API with authentication off answers every request as its default
+        user, whatever credential comes with it, so it cannot say who a caller
+        of this server is and every caller would get that user's data.
+        """
+        response = await self.client.get(
+            f"{self.api_url}/api/v1/auth/me",
+            timeout=READ_TIMEOUT_SECONDS,
+            follow_redirects=False,
+        )
+        if response.status_code in (401, 403):
+            return
+        response.raise_for_status()
+        raise ValueError(
+            f"The cognee API at {self.api_url} answers requests that carry no credential, "
+            "so it cannot tell this server's callers apart and each would act as its default "
+            "user. The sse and http transports are not served through such an API: turn "
+            "authentication on there (REQUIRE_AUTHENTICATION=true), or use the stdio transport."
+        )
 
     @staticmethod
     def _json_or_success(response: httpx.Response) -> dict[str, Any]:

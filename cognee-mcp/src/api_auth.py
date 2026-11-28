@@ -2,8 +2,10 @@
 
 In API mode the cognee API owns the users, so the caller presents a credential
 of that API (an API key or an access token) as ``Authorization: Bearer`` and
-the API decides whether it is valid. Every tool call is then made to the API
-with the caller's credential, never with the server's own ``--api-token``.
+the API decides whether it is valid and whose it is. Every tool call is then
+made to the API with the caller's credential, never with the server's own
+``--api-token``. The server starts only against an API that requires
+authentication (``CogneeClient.require_api_authentication``).
 """
 
 import hmac
@@ -19,9 +21,12 @@ class ApiCredentialVerifier(TokenVerifier):
         self._cognee_client = cognee_client
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if not await self._cognee_client.credential_is_valid(token):
+        email = await self._cognee_client.get_credential_owner(token)
+        if email is None:
             return None
-        return AccessToken(token=token, client_id="cognee-api", scopes=[])
+        # The subject is what tells two callers apart: the transport binds an
+        # MCP session to it, and per-caller state is kept under it.
+        return AccessToken(token=token, client_id="cognee-api", scopes=[], subject=email)
 
 
 class CloudKeyVerifier(TokenVerifier):

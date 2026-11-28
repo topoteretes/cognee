@@ -8,8 +8,11 @@ key in direct mode, an API credential in API mode, the cloud key under
 import asyncio
 import base64
 import hashlib
+import importlib
 import json
 import secrets
+import threading
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -17,6 +20,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastmcp.server.auth import AccessToken
+from pwdlib.exceptions import UnknownHashError
 from starlette.testclient import TestClient
 
 from cognee.modules.operations import remote_caller_scope
@@ -26,6 +30,8 @@ REDIRECT_URI = "http://127.0.0.1:9999/callback"
 ACCEPT = {"Accept": "application/json, text/event-stream"}
 ALICE = str(uuid4())
 BOB = str(uuid4())
+# User ids the `provider` fixture reports as deactivated accounts.
+DEACTIVATED: set[str] = set()
 
 
 @pytest.fixture
@@ -39,8 +45,13 @@ def provider(monkeypatch, tmp_path):
     async def user_id_for_api_key(api_key):
         return {"bob-api-key": BOB}.get(api_key)
 
+    async def user_is_active(user_id):
+        return user_id not in DEACTIVATED
+
+    DEACTIVATED.clear()
     monkeypatch.setattr(oauth, "_user_id_for_password", user_id_for_password)
     monkeypatch.setattr(oauth, "_user_id_for_api_key", user_id_for_api_key)
+    monkeypatch.setattr(oauth, "_user_is_active", user_is_active)
     for name in ("MCP_BASE_URL", "MCP_ALLOWED_HOSTS", "MCP_DISABLE_DNS_REBINDING_PROTECTION"):
         monkeypatch.delenv(name, raising=False)
 
@@ -57,6 +68,21 @@ def http(provider):
         server._build_http_app("http", "127.0.0.1"), base_url=BASE_URL, follow_redirects=False
     ) as client:
         yield client
+
+
+def _authorize(http, client_id, challenge, **extra):
+    return http.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "client-state",
+            **extra,
+        },
+    )
 
 
 def _start_sign_in(http, client_name="Test Client"):
@@ -77,17 +103,7 @@ def _start_sign_in(http, client_name="Test Client"):
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     )
-    authorize = http.get(
-        "/authorize",
-        params={
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": REDIRECT_URI,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "state": "client-state",
-        },
-    )
+    authorize = _authorize(http, client_id, challenge)
     assert authorize.status_code == 302, authorize.text
     login_url = urlsplit(authorize.headers["location"])
     assert login_url.path == "/oauth/login"
@@ -288,6 +304,89 @@ def test_refresh_rotates_both_tokens(http):
     assert http.post("/token", data=refresh_form).status_code == 401
 
 
+def test_replayed_refresh_token_ends_the_whole_login(http):
+    """A refresh token is used once. One seen twice means a copy is in someone
+    else's hands, and there is no telling which holder is the user: both lose."""
+    client_id, tokens = _sign_in(http)
+
+    def renew(refresh_token):
+        return http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            },
+        )
+
+    renewed = renew(tokens["refresh_token"]).json()
+    assert _mcp(http, renewed["access_token"], "tools/list").status_code == 400
+
+    assert renew(tokens["refresh_token"]).status_code == 401
+
+    assert _mcp(http, renewed["access_token"], "tools/list").status_code == 401
+    assert renew(renewed["refresh_token"]).status_code == 401
+
+
+def test_deactivated_account_loses_its_tokens_and_keys(http):
+    """Signing in proves who you were; every request asks whether you still are."""
+    client_id, tokens = _sign_in(http)
+    assert _mcp(http, tokens["access_token"], "tools/list").status_code == 400
+
+    DEACTIVATED.add(ALICE)
+
+    assert _mcp(http, tokens["access_token"], "tools/list").status_code == 401
+    assert (
+        http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tokens["refresh_token"],
+                "client_id": client_id,
+            },
+        ).status_code
+        == 401
+    )
+
+
+def test_token_is_issued_for_this_server_only(http):
+    """RFC 8707: a client that names another server as the token's audience gets
+    no login page, and one that names this server is served."""
+    registration = http.post(
+        "/register",
+        json={
+            "client_name": "Test Client",
+            "redirect_uris": [REDIRECT_URI],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    client_id = registration.json()["client_id"]
+
+    elsewhere = _authorize(http, client_id, "c" * 43, resource="https://other.example/mcp")
+    here = _authorize(http, client_id, "c" * 43, resource=f"{BASE_URL}/mcp")
+
+    assert "error=invalid_target" in elsewhere.headers["location"]
+    assert elsewhere.headers["location"].startswith(REDIRECT_URI)
+    assert urlsplit(here.headers["location"]).path == "/oauth/login"
+
+
+def test_sign_in_removes_expired_entries_from_disk(http, provider, tmp_path):
+    """Nothing reads an expired code or token again, so nothing else removes it."""
+
+    def files():
+        return {p.name for p in (tmp_path / "oauth").rglob("*") if p.is_file()}
+
+    http.portal.call(
+        lambda: provider._store.put("stale", {"a": 1}, collection="access_tokens", ttl=0.01)
+    )
+    before = files()
+    http.portal.call(asyncio.sleep, 0.05)
+
+    _sign_in(http)
+
+    assert before - files(), "the expired entry is still on disk"
+
+
 def test_revoking_the_refresh_token_ends_the_login(http):
     client_id, tokens = _sign_in(http)
 
@@ -326,6 +425,7 @@ async def test_login_ends_at_the_maximum_lifetime(provider, monkeypatch):
             scopes=[],
             resource=None,
             login_started_at=started,
+            grant_id="grant",
         )
 
 
@@ -339,6 +439,84 @@ def test_a_lifetime_that_is_not_a_positive_whole_number_stops_the_server(
 
     with pytest.raises(ValueError, match="REFRESH_TOKEN_LIFETIME_SECONDS"):
         oauth.CogneeOAuthProvider(base_url=BASE_URL, storage_directory=tmp_path)
+
+
+class FakePasswordHelper:
+    """Verifies against a stored "hash:<password>" and records where it ran."""
+
+    def __init__(self):
+        self.threads = []
+
+    def hash(self, password):
+        self.threads.append(threading.get_ident())
+        return f"hash:{password}"
+
+    def verify_and_update(self, password, hashed_password):
+        self.threads.append(threading.get_ident())
+        if not hashed_password.startswith(("hash:", "old:")):
+            raise UnknownHashError(hashed_password)
+        stored = hashed_password.split(":", 1)[1]
+        rehashed = f"hash:{password}" if hashed_password.startswith("old:") else None
+        return password == stored, rehashed
+
+
+@pytest.mark.asyncio
+async def test_password_check_runs_off_the_event_loop(monkeypatch):
+    """The login page is open to anyone who can reach the server, and hashing is
+    slow by design: on the event loop each attempt would stall every request."""
+    from src import oauth
+
+    from cognee.infrastructure.databases import relational
+
+    # import_module: the package re-exports functions under these module names.
+    get_user_db = importlib.import_module("cognee.modules.users.get_user_db")
+    get_user_manager = importlib.import_module("cognee.modules.users.get_user_manager")
+    helper = FakePasswordHelper()
+    users = {
+        "alice@example.com": SimpleNamespace(id=ALICE, hashed_password="hash:pw", is_active=True),
+        "old@example.com": SimpleNamespace(id=BOB, hashed_password="old:pw", is_active=True),
+        "gone@example.com": SimpleNamespace(id=BOB, hashed_password="hash:pw", is_active=False),
+        "nopw@example.com": SimpleNamespace(id=BOB, hashed_password="!", is_active=True),
+    }
+    updates = []
+
+    class UserDb:
+        async def get_by_email(self, email):
+            return users.get(email)
+
+        async def update(self, user, values):
+            updates.append((user.id, values))
+
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    @asynccontextmanager
+    async def user_db_context(session):
+        yield UserDb()
+
+    @asynccontextmanager
+    async def user_manager_context(user_db):
+        yield SimpleNamespace(password_helper=helper)
+
+    monkeypatch.setattr(
+        relational, "get_relational_engine", lambda: SimpleNamespace(get_async_session=session)
+    )
+    monkeypatch.setattr(get_user_db, "get_user_db_context", user_db_context)
+    monkeypatch.setattr(get_user_manager, "get_user_manager_context", user_manager_context)
+
+    assert await oauth._user_id_for_password("alice@example.com", "pw") == ALICE
+    assert await oauth._user_id_for_password("alice@example.com", "wrong") is None
+    assert await oauth._user_id_for_password("gone@example.com", "pw") is None
+    assert await oauth._user_id_for_password("nopw@example.com", "pw") is None
+    # An unknown email costs a hash too, so the delay does not reveal accounts.
+    assert await oauth._user_id_for_password("nobody@example.com", "pw") is None
+    assert len(helper.threads) == 5
+    assert threading.get_ident() not in helper.threads
+
+    # A hash in an outdated format is upgraded on a successful login, as cognee does.
+    assert await oauth._user_id_for_password("old@example.com", "pw") == BOB
+    assert updates == [(BOB, {"hashed_password": "hash:pw"})]
 
 
 # ── A tool call runs as its caller ──────────────────────────────────────────
@@ -530,29 +708,100 @@ def _api_client(handler, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_api_mode_asks_the_api_whether_a_credential_is_valid():
+async def test_api_mode_asks_the_api_whose_credential_it_is():
     from src.api_auth import ApiCredentialVerifier
 
     seen = []
+    owners = {"Bearer alice-key": "alice@example.com", "Bearer bob-key": "bob@example.com"}
 
     def handler(request):
         seen.append((request.url.path, request.headers.get("authorization")))
-        return httpx.Response(200 if request.headers["authorization"] == "Bearer good" else 401)
+        email = owners.get(request.headers["authorization"])
+        return httpx.Response(200, json={"email": email}) if email else httpx.Response(401)
 
     verifier = ApiCredentialVerifier(_api_client(handler))
 
-    assert (await verifier.verify_token("good")).token == "good"
+    alice = await verifier.verify_token("alice-key")
+    bob = await verifier.verify_token("bob-key")
+
+    # Two users are two principals: the transport binds a session to the
+    # subject, and per-caller state is kept under it, not under the credential.
+    assert (alice.subject, bob.subject) == ("alice@example.com", "bob@example.com")
     assert await verifier.verify_token("bad") is None
     # Asked with the caller's credential, never the server's own token.
-    assert seen == [("/api/v1/auth/me", "Bearer good"), ("/api/v1/auth/me", "Bearer bad")]
+    assert seen == [
+        ("/api/v1/auth/me", "Bearer alice-key"),
+        ("/api/v1/auth/me", "Bearer bob-key"),
+        ("/api/v1/auth/me", "Bearer bad"),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_api_mode_does_not_read_an_api_outage_as_a_bad_credential():
-    client = _api_client(lambda request: httpx.Response(503))
+@pytest.mark.parametrize("status", [307, 503])
+async def test_api_mode_takes_only_the_apis_own_answer(status):
+    """An outage is not a bad credential, and a redirect is not followed to
+    whatever would answer 200 in the API's place."""
+    followed = []
+
+    def handler(request):
+        followed.append(request.url.path)
+        if request.url.path == "/elsewhere":
+            return httpx.Response(200, json={"email": "anyone@example.com"})
+        return httpx.Response(status, headers={"location": "http://api.test/elsewhere"})
+
+    client = _api_client(handler)
 
     with pytest.raises(httpx.HTTPStatusError):
-        await client.credential_is_valid("anything")
+        await client.get_credential_owner("anything")
+    assert followed == ["/api/v1/auth/me"]
+
+
+@pytest.mark.asyncio
+async def test_api_mode_is_refused_against_an_api_without_authentication():
+    """Such an API answers every request as its default user, whatever the
+    credential, so any bearer string would pass as that user."""
+    seen = []
+
+    def open_api(request):
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"email": "default_user@example.com"})
+
+    with pytest.raises(ValueError, match="carry no credential"):
+        await _api_client(open_api).require_api_authentication()
+    # Asked with no credential at all, not with the server's own token.
+    assert seen == [None]
+
+    await _api_client(lambda request: httpx.Response(401)).require_api_authentication()
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _api_client(lambda request: httpx.Response(503)).require_api_authentication()
+
+
+@pytest.mark.asyncio
+async def test_network_start_in_api_mode_checks_the_api_first(monkeypatch):
+    from src import server
+
+    class OpenApiClient:
+        use_api = True
+
+        def __init__(self, **kwargs):
+            pass
+
+        async def require_api_authentication(self):
+            raise ValueError("answers requests that carry no credential")
+
+    monkeypatch.setattr(server, "CogneeClient", OpenApiClient)
+    # main() also selects the tool mode, which would outlive this test.
+    monkeypatch.setattr(server, "apply_tool_mode", lambda mode: None)
+    monkeypatch.setattr(server.mcp, "auth", None)
+    monkeypatch.delenv("COGNEE_SERVICE_URL", raising=False)
+    monkeypatch.setattr(
+        "sys.argv", ["cognee-mcp", "--transport", "http", "--api-url", "http://api.test"]
+    )
+
+    with pytest.raises(ValueError, match="carry no credential"):
+        await asyncio.create_task(server.main())
+    assert server.mcp.auth is None
 
 
 def test_api_mode_calls_the_api_as_the_caller_not_as_the_server():

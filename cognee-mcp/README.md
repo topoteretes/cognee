@@ -140,6 +140,7 @@ If you'd rather run cognee-mcp in a container, you have two options:
       # Install a single optional dependency group at runtime
       docker run \
         -e TRANSPORT_MODE=http \
+        -e MCP_BASE_URL=http://localhost:8000 \
         -e EXTRAS=aws \
         --env-file ./.env \
         -p 8000:8000 \
@@ -148,6 +149,7 @@ If you'd rather run cognee-mcp in a container, you have two options:
       # Install multiple optional dependency groups at runtime (comma-separated)
       docker run \
         -e TRANSPORT_MODE=sse \
+        -e MCP_BASE_URL=http://localhost:8000 \
         -e EXTRAS=aws,postgres,neo4j \
         --env-file ./.env \
         -p 8000:8000 \
@@ -196,6 +198,7 @@ If you'd rather run cognee-mcp in a container, you have two options:
    # Install optional dependencies from Docker Hub image
    docker run \
      -e TRANSPORT_MODE=http \
+     -e MCP_BASE_URL=http://localhost:8000 \
      -e EXTRAS=aws,postgres \
      --env-file ./.env \
      -p 8000:8000 \
@@ -212,6 +215,10 @@ If you'd rather run cognee-mcp in a container, you have two options:
 - ❌ Direct: `-e TRANSPORT_MODE=http` (won't work)
 
 ### **Docker API Mode**
+
+> Over `sse` and `http` each MCP client sends its own API credential (see
+> [Authentication](#-authentication-http-and-sse-transports)); the `API_TOKEN` in the
+> examples below is used by the `stdio` transport only.
 
 To connect the MCP Docker container to a Cognee API server running on your host machine:
 
@@ -286,7 +293,7 @@ What a caller authenticates with depends on the connection mode:
 | Mode | The caller presents | Tool calls run as |
 | --- | --- | --- |
 | Direct (default) | A sign-in with a cognee account, or one of that account's API keys | That user |
-| API (`--api-url`) | An API key or access token of the cognee API | That user, checked by the API |
+| API (`--api-url`) | An API key or access token of the cognee API | That user, checked by the API on every request |
 | Cloud (`--serve-url`) | The Cognee Cloud API key the server itself uses | The server's cloud account |
 
 **Signing in (direct mode).** An MCP client that supports sign-in (OAuth) needs only the
@@ -337,7 +344,16 @@ Its host and origin pass the Host/Origin guard below without also being listed i
 
 **In API mode `API_TOKEN` is not lent to network callers.** Each caller's own credential
 is sent to the API, in the scheme `--api-auth-scheme` selects. `API_TOKEN` is used over
-stdio only.
+stdio only. API and Cloud modes take a credential in the header; they have no sign-in page.
+
+**API mode needs an API that requires authentication.** An API with authentication off
+answers every request as its default user, so it cannot tell this server's callers apart.
+Over http and sse the server checks this at start and refuses to run against such an API:
+set `REQUIRE_AUTHENTICATION=true` there, or use stdio.
+
+**A login ends when the account does.** A deactivated account's tokens and API keys stop
+working at the next request. A refresh token is good for one use: if a used one shows up
+again, the whole login is ended and the client has to sign in again.
 
 > ### ⚠️ Host/Origin protection (why you might get HTTP 421 or 403)
 >

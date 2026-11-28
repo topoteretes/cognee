@@ -44,15 +44,20 @@ services:
       # it here or in the environment. The server sets it once on a default
       # user that has no password yet; it never changes an existing password.
       # Do NOT reuse this value on a server reachable from a network -- there,
-      # leave it unset and no default-user login exists.
+      # leave it unset and no default-user login exists. The ports below are
+      # published on loopback only for that reason: the cognee-mcp service
+      # shares this user store, so its sign-in accepts this password too.
       - DEFAULT_USER_PASSWORD=${DEFAULT_USER_PASSWORD:-default_password}
       - DEFAULT_USER_EMAIL=${DEFAULT_USER_EMAIL:-}
     extra_hosts:
       # Allows the container to reach your local machine using "host.docker.internal" instead of "localhost"
       - "host.docker.internal:host-gateway"
     ports:
-      - 8000:8000
-      - 5678:5678 # Debugger port
+      # Loopback only: this stack signs the default user in with a well-known
+      # password (above). To serve other machines, set your own
+      # DEFAULT_USER_PASSWORD first, then publish as "8000:8000".
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:5678:5678" # Debugger port
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s
@@ -123,8 +128,11 @@ services:
     ports:
       # Host ports differ from the main `cognee` service so both can run together
       # (the MCP server still listens on 8000 inside the container).
-      - "8001:8000" # MCP port
-      - "5679:5678" # MCP debugger port
+      # Loopback only, like the `cognee` service and for the same reason. To
+      # serve other machines, set your own DEFAULT_USER_PASSWORD, publish as
+      # "8001:8000", and set MCP_BASE_URL to the address they use.
+      - "127.0.0.1:8001:8000" # MCP port
+      - "127.0.0.1:5679:5678" # MCP debugger port
     healthcheck:
       # The MCP runtime image is python-slim (no curl), so probe with urllib.
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=5).status==200 else 1)"]

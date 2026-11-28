@@ -51,8 +51,9 @@ def get_caller_token() -> AccessToken | None:
 def get_caller_id() -> str | None:
     """The caller's identity, for state this process keeps per caller.
 
-    The cognee user id where the token names one; in API mode the credential
-    itself, since the user behind it is known only to the API.
+    The cognee user id in direct mode and the API user's email in API mode.
+    The Cognee Cloud key names no user: its callers all share the server's one
+    cloud account, and the key itself identifies them.
     """
     token = get_caller_token()
     if token is None:
@@ -66,7 +67,8 @@ async def get_caller_user():
 
     token = get_caller_token()
     # No subject: the token is the server's own Cognee Cloud key, which names
-    # no local user (see ``CloudKeyVerifier``).
+    # no local user (see ``CloudKeyVerifier``). API mode never gets here: its
+    # calls go to the API, which resolves the user from the credential.
     if token is None or token.subject is None:
         return await get_default_user()
     return await get_user(UUID(token.subject))

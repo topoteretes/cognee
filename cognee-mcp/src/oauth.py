@@ -16,6 +16,7 @@ directory, not in cognee's relational database: the MCP server is pinned to a
 released cognee and cannot add tables to it.
 """
 
+import asyncio
 import hashlib
 import html
 import os
@@ -23,9 +24,8 @@ import secrets
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from fastapi import HTTPException
-from fastapi_users.exceptions import UserNotExists
 from fastmcp.server.auth import AccessToken, OAuthProvider
 from key_value.aio.stores.filetree import (
     FileTreeStore,
@@ -35,12 +35,15 @@ from key_value.aio.stores.filetree import (
 from mcp.server.auth.provider import (
     AuthorizationCode,
     AuthorizationParams,
+    AuthorizeError,
     RefreshToken,
     TokenError,
     construct_redirect_uri,
 )
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth_utils import check_resource_allowed
+from pwdlib.exceptions import UnknownHashError
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
@@ -62,6 +65,10 @@ _PENDING_LOGINS = "pending_logins"
 _CODES = "authorization_codes"
 _ACCESS_TOKENS = "access_tokens"
 _REFRESH_TOKENS = "refresh_tokens"
+# One entry per sign-in, naming its current refresh token, so the whole login
+# can be ended from any token that ever belonged to it.
+_GRANTS = "grants"
+_SPENT_REFRESH_TOKENS = "spent_refresh_tokens"
 
 
 def _seconds_setting(name: str, default: str) -> int:
@@ -82,15 +89,54 @@ def _hash(token: str) -> str:
 
 
 async def _user_id_for_password(email: str, password: str) -> str | None:
-    from cognee.modules.users.authentication.methods.authenticate_user import authenticate_user
+    """The id of the active user with this email and password, or None.
 
-    try:
-        user = await authenticate_user(email, password)
-    except (UserNotExists, HTTPException):
-        # No such user, or a user without a password (the default user before
-        # DEFAULT_USER_PASSWORD is set). The page says the same for both.
-        return None
-    return str(user.id) if user else None
+    The same check as cognee's ``authenticate_user``, with the password hashing
+    in a worker thread: it is slow by design, and this page is open to anyone
+    who can reach the server, so hashing on the event loop would let login
+    attempts stall every other request.
+    """
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.users.get_user_db import get_user_db_context
+    from cognee.modules.users.get_user_manager import get_user_manager_context
+
+    async with (
+        get_relational_engine().get_async_session() as session,
+        get_user_db_context(session) as user_db,
+        get_user_manager_context(user_db) as user_manager,
+    ):
+        password_helper = user_manager.password_helper
+        user = await user_db.get_by_email(email)
+        if user is None:
+            # Spend the time of a real check, so the delay does not tell which
+            # emails have an account.
+            await asyncio.to_thread(password_helper.hash, password)
+            return None
+        try:
+            verified, updated_hash = await asyncio.to_thread(
+                password_helper.verify_and_update, password, user.hashed_password
+            )
+        except UnknownHashError:
+            # A user without a password: the default user before
+            # DEFAULT_USER_PASSWORD is set. The page says the same as for a
+            # wrong one.
+            return None
+        if not verified or not user.is_active:
+            return None
+        if updated_hash is not None:
+            await user_db.update(user, {"hashed_password": updated_hash})
+        return str(user.id)
+
+
+async def _user_is_active(user_id: str) -> bool:
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.users.models import User
+
+    async with get_relational_engine().get_async_session() as session:
+        is_active = await session.execute(select(User.is_active).where(User.id == UUID(user_id)))
+        return bool(is_active.scalar())
 
 
 async def _user_id_for_api_key(api_key: str) -> str | None:
@@ -149,6 +195,18 @@ class CogneeOAuthProvider(OAuthProvider):
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
         """Park the authorization request and send the browser to the login page."""
+        # RFC 8707: a client names the server its token is for. A token asked
+        # for another server is not issued here.
+        if params.resource is not None and not check_resource_allowed(
+            requested_resource=params.resource, configured_resource=str(self.base_url)
+        ):
+            raise AuthorizeError(
+                error="invalid_target",
+                error_description=(
+                    f"This server issues tokens for {self.base_url} only, not for "
+                    f"{params.resource}. Connect to the server at the address in MCP_BASE_URL."
+                ),
+            )
         login_id = secrets.token_urlsafe(32)
         await self._store.put(
             login_id,
@@ -217,6 +275,9 @@ class CogneeOAuthProvider(OAuthProvider):
             ttl=AUTHORIZATION_CODE_LIFETIME_SECONDS,
         )
         logger.info("MCP sign-in: user %s authorized client %s", user_id, pending["client_id"])
+        # Nothing else removes what expired unread: the code of a client that
+        # never came back, the tokens of a login nobody renewed.
+        await self._store.cull()
         return RedirectResponse(
             construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state),
             status_code=302,
@@ -244,13 +305,26 @@ class CogneeOAuthProvider(OAuthProvider):
             scopes=authorization_code.scopes,
             resource=authorization_code.resource,
             login_started_at=int(time.time()),
+            grant_id=secrets.token_urlsafe(16),
         )
 
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
-        stored = await self._store.get(_hash(refresh_token), collection=_REFRESH_TOKENS)
-        if stored is None or stored["client_id"] != client.client_id:
+        key = _hash(refresh_token)
+        stored = await self._store.get(key, collection=_REFRESH_TOKENS)
+        if stored is None:
+            spent = await self._store.get(key, collection=_SPENT_REFRESH_TOKENS)
+            if spent is not None:
+                # A refresh token is used once. Seeing one again means two
+                # parties hold tokens of this login, and one of them is not
+                # the user's client: end the login for both.
+                logger.warning("MCP sign-in: a spent refresh token was presented; login ended")
+                await self._end_grant(spent["grant_id"])
+            return None
+        if stored["client_id"] != client.client_id:
+            return None
+        if not await _user_is_active(stored["token"]["subject"]):
             return None
         return RefreshToken.model_validate({**stored["token"], "token": refresh_token})
 
@@ -266,13 +340,33 @@ class CogneeOAuthProvider(OAuthProvider):
         if stored is None or not await self._store.delete(key, collection=_REFRESH_TOKENS):
             raise TokenError("invalid_grant", "Refresh token was already used.")
         await self._store.delete(stored["access_token_hash"], collection=_ACCESS_TOKENS)
+        # Remembered for as long as the login can last, to recognise a replay.
+        await self._store.put(
+            key,
+            {"grant_id": stored["grant_id"]},
+            collection=_SPENT_REFRESH_TOKENS,
+            ttl=stored["login_started_at"] + self.refresh_token_max_lifetime - time.time(),
+        )
         return await self._issue_tokens(
             client_id=client.client_id,
             user_id=refresh_token.subject,
             scopes=scopes or refresh_token.scopes,
             resource=refresh_token.resource,
             login_started_at=stored["login_started_at"],
+            grant_id=stored["grant_id"],
         )
+
+    async def _end_grant(self, grant_id: str) -> None:
+        """End a login: its current refresh token and access token stop working."""
+        grant = await self._store.get(grant_id, collection=_GRANTS)
+        if grant is None:
+            return
+        refresh_key = grant["refresh_token_hash"]
+        refresh = await self._store.get(refresh_key, collection=_REFRESH_TOKENS)
+        if refresh is not None:
+            await self._store.delete(refresh["access_token_hash"], collection=_ACCESS_TOKENS)
+            await self._store.delete(refresh_key, collection=_REFRESH_TOKENS)
+        await self._store.delete(grant_id, collection=_GRANTS)
 
     async def _issue_tokens(
         self,
@@ -282,6 +376,7 @@ class CogneeOAuthProvider(OAuthProvider):
         scopes: list[str],
         resource: str | None,
         login_started_at: int,
+        grant_id: str,
     ) -> OAuthToken:
         """Issue an access token and the refresh token that renews it.
 
@@ -314,8 +409,15 @@ class CogneeOAuthProvider(OAuthProvider):
                 "token": {**owner, "token": "", "expires_at": now + refresh_ttl},
                 "access_token_hash": _hash(access_token),
                 "login_started_at": login_started_at,
+                "grant_id": grant_id,
             },
             collection=_REFRESH_TOKENS,
+            ttl=refresh_ttl,
+        )
+        await self._store.put(
+            grant_id,
+            {"refresh_token_hash": _hash(refresh_token)},
+            collection=_GRANTS,
             ttl=refresh_ttl,
         )
         return OAuthToken(
@@ -326,9 +428,14 @@ class CogneeOAuthProvider(OAuthProvider):
         )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        """Resolve a bearer token: an access token issued here, or a cognee API key."""
+        """Resolve a bearer token: an access token issued here, or a cognee API key.
+
+        Either way the account has to be active now, not only when it signed in.
+        """
         stored = await self._store.get(_hash(token), collection=_ACCESS_TOKENS)
         if stored is not None:
+            if not await _user_is_active(stored["subject"]):
+                return None
             return AccessToken.model_validate({**stored, "token": token})
 
         user_id = await _user_id_for_api_key(token)
@@ -340,8 +447,7 @@ class CogneeOAuthProvider(OAuthProvider):
         key = _hash(token.token)
         refresh = await self._store.get(key, collection=_REFRESH_TOKENS)
         if refresh is not None:
-            await self._store.delete(refresh["access_token_hash"], collection=_ACCESS_TOKENS)
-            await self._store.delete(key, collection=_REFRESH_TOKENS)
+            await self._end_grant(refresh["grant_id"])
         await self._store.delete(key, collection=_ACCESS_TOKENS)
 
 
