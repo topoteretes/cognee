@@ -42,6 +42,7 @@ async def test_code_search_forwards_a_code_scoped_structured_query(monkeypatch):
         },
         "include_references": False,
         "only_context": False,
+        "retriever_specific_config": None,
     }
 
 

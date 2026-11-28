@@ -531,7 +531,7 @@ The MCP server exposes its functionality through tools. Call them from any MCP c
 The MCP server exposes five tools (three memory tools pinned in `tools/list`, plus `cognify_status` and `improve`):
 
 - **remember**: Store data in memory. Pass `data` for text, or `filename` + `content_base64` to ingest an uploaded file (up to 10 MB). With `session_id`: fast session cache (text only). Without `session_id`: permanent graph memory
-- **recall**: Search memory with auto-routing. Searches session cache first when `session_id` is provided, then falls through to the permanent graph. `only_context=True` returns the retrieved context instead of the answer
+- **recall**: Search memory with auto-routing. Searches session cache first when `session_id` is provided, then falls through to the permanent graph. `only_context=True` returns the retrieved context instead of the answer. `retriever_specific_config` passes retriever options such as `max_subqueries` for `HYBRID_COMPLETION_DECOMPOSITION`; see [Recall defaults](#recall-defaults) for server-side defaults
 - **forget**: Delete memory by dataset name or id, a single data item by `data_id` (paired with its `dataset_id`, both shown by `recall` with `include_references=True`), or delete all owned memory with `everything=True`
 - **cognify_status**: Check the progress of background ingestion started by `remember(background=True)`. Unadvertised by default; discoverable via `search_tools` and callable by name
 - **improve**: Run the improve loop over a dataset and report each stage. With `session_ids` it writes those sessions into the graph. Pass `dataset_id` for a dataset shared with you, since a name resolves only among the datasets you own. Unadvertised by default; discoverable via `search_tools` and callable by name
@@ -574,6 +574,53 @@ can read `content[0]._meta["cognee/memory"]`, containing `count` and `state`.
 
 `indexing` additionally carries `completed`/`total` when the pipeline reports
 them. Tool errors retain their existing `Error:` response.
+
+### Recall defaults
+
+In chat apps the model writes the `recall` call itself and rarely sets more than the
+query. These server-side settings fill in what a call leaves out; anything the call
+sends wins. All are optional, and with none set `recall` behaves as before.
+
+| Variable | Used when the call sends no |
+| --- | --- |
+| `COGNEE_MCP_RECALL_SEARCH_TYPE` | `search_type` and no `session_id` (otherwise auto-routing) |
+| `COGNEE_MCP_RECALL_TOP_K` | `top_k` (otherwise 15) |
+| `COGNEE_MCP_RECALL_SYSTEM_PROMPT` / `_FILE` | `system_prompt` |
+| `COGNEE_MCP_RECALL_RETRIEVER_CONFIG` / `_FILE` | `retriever_specific_config` keys (merged; keys the call sends win) |
+| `COGNEE_MCP_RECALL_FRESH_SESSION=true` | `session_id`: the call gets a new session of its own instead of the default session |
+
+Without a `session_id`, a call runs in the default session, which every call made with the
+same API key shares, so earlier questions and answers come back as conversation history.
+`COGNEE_MCP_RECALL_FRESH_SESSION` keeps each such call separate. Leave it off when the
+assistant should build on earlier questions.
+
+For example, to answer every question with decomposition search and a planning prompt
+of your own:
+
+```bash
+COGNEE_MCP_RECALL_SEARCH_TYPE=HYBRID_COMPLETION_DECOMPOSITION
+COGNEE_MCP_RECALL_TOP_K=20
+COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE=/path/to/recall.json
+```
+
+```json
+{
+  "max_subqueries": 4,
+  "chunks_top_k": 20,
+  "entities_top_k": 20,
+  "facts_top_k": 20,
+  "decomposition_system_prompt_file": "decomposition_prompt.txt"
+}
+```
+
+`decomposition_system_prompt_file` is read relative to the JSON file and sent as
+`decomposition_system_prompt`. Keys the chosen search type does not read are ignored,
+so the defaults do not affect calls that ask for another search type. A setting that
+cannot be read is logged and skipped.
+
+The default search type is not applied to a call that sends a `session_id`: cognee
+reads the session cache only when no search type is given, so filling one in would
+turn off session recall for that caller.
 
 ### Tool surface (`COGNEE_MCP_TOOL_MODE`)
 
