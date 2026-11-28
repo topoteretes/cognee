@@ -586,6 +586,12 @@ sends wins. All are optional, and with none set `recall` behaves as before.
 | `COGNEE_MCP_RECALL_TOP_K` | `top_k` (otherwise 15) |
 | `COGNEE_MCP_RECALL_SYSTEM_PROMPT` / `_FILE` | `system_prompt` |
 | `COGNEE_MCP_RECALL_RETRIEVER_CONFIG` / `_FILE` | `retriever_specific_config` keys (merged; keys the call sends win) |
+| `COGNEE_MCP_RECALL_FRESH_SESSION=true` | `session_id`: the call gets a new session of its own instead of the default session |
+
+Without a `session_id`, a call runs in the default session, which every call made with the
+same API key shares, so earlier questions and answers come back as conversation history.
+`COGNEE_MCP_RECALL_FRESH_SESSION` keeps each such call separate. Leave it off when the
+assistant should build on earlier questions.
 
 For example, to answer every question with decomposition search and a planning prompt
 of your own:
