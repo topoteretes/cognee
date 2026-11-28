@@ -89,8 +89,13 @@ async def stored(dataset) -> dict:
             database=database,
         )
         try:
+            # A partitioned vector collection is counted once, as its parent table:
+            # which partition a row is in follows from its id, and ids differ by run.
             tables = await connection.fetch(
-                "select table_name from information_schema.tables where table_schema = 'public'"
+                "select c.relname as table_name from pg_class c "
+                "join pg_namespace n on n.oid = c.relnamespace "
+                "where n.nspname = 'public' and c.relkind in ('r', 'p') "
+                "and not c.relispartition"
             )
             for table in sorted(record["table_name"] for record in tables):
                 rows[table] = await connection.fetchval(f'select count(*) from "{table}"')
