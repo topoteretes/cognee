@@ -69,6 +69,7 @@ async def test_mcp_improve_forwards_every_option(monkeypatch):
         session_ids="s1, s2",
         build_global_context_index=True,
         build_truth_subspace=True,
+        run_in_background=True,
     )
 
     assert fake_client.calls == [
@@ -78,6 +79,7 @@ async def test_mcp_improve_forwards_every_option(monkeypatch):
             "build_global_context_index": True,
             "build_truth_subspace": True,
             "dataset_id": None,
+            "run_in_background": True,
         }
     ]
 
@@ -159,6 +161,7 @@ def test_format_improve_result_handles_running_and_legacy_payloads():
     )
     assert "running" in running.splitlines()[0]
     assert "background" in running
+    assert str(server.get_log_file_location()) in running
 
     legacy = server.format_improve_result({"some-uuid": {"status": "completed"}}, "ds")
     assert legacy.startswith("Improve completed for dataset 'ds'.")
@@ -185,6 +188,7 @@ async def test_cognee_client_api_improve_sends_every_option():
             session_ids=["s1"],
             build_global_context_index=True,
             build_truth_subspace=True,
+            run_in_background=True,
         )
     finally:
         await client.close()
@@ -196,6 +200,7 @@ async def test_cognee_client_api_improve_sends_every_option():
         "session_ids": ["s1"],
         "build_global_context_index": True,
         "build_truth_subspace": True,
+        "run_in_background": True,
     }
     assert result["status"] == "completed"
     assert [stage["stage"] for stage in result["stages"]] == [
@@ -278,6 +283,7 @@ async def test_cognee_client_local_improve_returns_the_result_as_json_dict():
         session_ids=["s1"],
         build_global_context_index=True,
         build_truth_subspace=True,
+        run_in_background=True,
     )
 
     assert fake.calls == [
@@ -286,6 +292,7 @@ async def test_cognee_client_local_improve_returns_the_result_as_json_dict():
             "session_ids": ["s1"],
             "build_global_context_index": True,
             "build_truth_subspace": True,
+            "run_in_background": True,
         }
     ]
     assert result["status"] == "skipped"
