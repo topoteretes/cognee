@@ -207,6 +207,7 @@ class GraphSnapshot(BaseModel):
         instance on it — turning the two lists into a traversable object graph.
         """
         by_id: dict[str, DataPoint] = {str(node.id): node for node in self.nodes}
+        seen_targets: dict[tuple[Any, str], set[Any]] = {}
         for edge in self.edges:
             source = by_id.get(edge.source_id)
             target = by_id.get(edge.target_id)
@@ -218,8 +219,13 @@ class GraphSnapshot(BaseModel):
             current = getattr(source, field_name, None)
             if current is None:
                 object.__setattr__(source, field_name, target)
-            elif isinstance(current, list) and target not in current:
-                current.append(target)
+            elif isinstance(current, list):
+                key = (source.id, field_name)
+                if key not in seen_targets:
+                    seen_targets[key] = {item.id for item in current if hasattr(item, "id")}
+                if target.id not in seen_targets[key]:
+                    seen_targets[key].add(target.id)
+                    current.append(target)
         return self
 
     def save(self, path) -> None:
