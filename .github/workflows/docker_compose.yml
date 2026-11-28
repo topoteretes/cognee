@@ -154,10 +154,10 @@ jobs:
         # The suite is decoupled from the `cognee` package: --confcutdir keeps
         # pytest from loading the heavy ancestor conftests, and --no-project
         # keeps uv from syncing the whole project on the runner.
-        # The `mcp` client is pinned to match the server's own
-        # `mcp>=1.24.0,<2.0.0`: unpinned it resolves to 2.x, which dropped the
-        # `streamablehttp_client` alias and yields a 2-tuple of streams rather
-        # than 3, so the e2e client cannot talk to a 1.x server image.
+        # The `mcp` client stays on 1.x although the server image runs the
+        # 2.x SDK: mcp_client.py is written against the 1.x client API
+        # (`streamablehttp_client`, a 3-tuple of streams), and a 1.x client
+        # proves that clients older than the server still connect.
         uv run --no-project \
           --with pytest \
           --with pytest-timeout \

@@ -12,11 +12,17 @@ dependencies = [
     # For local cognee repo usage remove comment below and add absolute path to cognee. Then run `uv sync --reinstall` in the mcp folder on local cognee changes.
     #"cognee[postgres,docs,neo4j] @ file:/Users/igorilic/Desktop/cognee",
     "cognee[postgres-binary,docs,neo4j]==1.6.11",
-    # FastMCP 3 ships tag-based visibility and the tool-search transform this
+    # FastMCP 4 ships tag-based visibility and the tool-search transform this
     # server relies on; the FastMCP vendored in the `mcp` SDK is an older fork
     # that has neither. `mcp` is still a direct dependency for its wire types.
-    "fastmcp>=3.4.0,<4.0.0",
-    "mcp>=1.24.0,<2.0.0",
+    # FastMCP 4 needs the MCP SDK 2.x, whose Streamable HTTP transport speaks
+    # the MCP 2026-07-28 revision: `server/discover` is answered, so current
+    # clients do not fall back to the legacy protocol (#6831).
+    "fastmcp>=4.0.0,<5.0.0",
+    "mcp>=2.3.0,<3.0.0",
+    # File store for the sign-in state (src/oauth.py). FastMCP depends on it
+    # too; declared because this server imports it directly.
+    "py-key-value-aio[filetree]>=0.4.6,<1.0.0",
     "uv>=0.6.3,<1.0.0",
     "httpx>=0.27.0,<1.0.0",
     # Same floor as cognee core, declared here until a cognee release that

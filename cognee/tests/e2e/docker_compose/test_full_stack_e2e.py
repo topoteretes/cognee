@@ -42,8 +42,10 @@ def test_golden_flow_api(api_ready):
         assert result.searched, "LLM run requested but search leg did not execute"
 
 
-def test_mcp_health_and_tool_call(mcp_ready):
-    """MCP service is healthy and a real tool call round-trips."""
+def test_mcp_health_and_tool_call(api_ready, mcp_ready):
+    """MCP service is healthy and a real, authenticated tool call round-trips.
+
+    The API is needed too: the call authenticates with an API key created there."""
     health = wait_for_http_ok(CONFIG.mcp_health_url, name="cognee-mcp /health")
     assert health.json().get("status") == "ok", health.text
 

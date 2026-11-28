@@ -689,6 +689,9 @@ def _start_ui(
                 cwd = os.getcwd()
                 env_file = os.path.join(cwd, ".env")
                 docker_cmd.extend(["--env-file", env_file])
+                # Direct mode signs callers in with a cognee account and needs
+                # the address it is published at, which sign-in redirects to.
+                docker_cmd.extend(["-e", f"MCP_BASE_URL=http://localhost:{mcp_port}"])
 
             docker_cmd.append(image)
 

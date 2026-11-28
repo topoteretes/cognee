@@ -8,7 +8,10 @@ import sys
 from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from ipaddress import ip_address
+from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import fastmcp
 import uvicorn
@@ -40,6 +43,15 @@ try:
     from .cognee_client import CogneeClient
 except ImportError:
     from cognee_client import CogneeClient
+
+try:
+    from .api_auth import ApiCredentialVerifier, CloudKeyVerifier
+    from .caller import CallerMiddleware, get_caller_id, get_caller_user
+    from .oauth import CogneeOAuthProvider
+except ImportError:
+    from api_auth import ApiCredentialVerifier, CloudKeyVerifier
+    from caller import CallerMiddleware, get_caller_id, get_caller_user
+    from oauth import CogneeOAuthProvider
 
 try:
     from .tool_registry import DEFAULT_TAG, MEMORY_TAG, ToolRegistry
@@ -75,6 +87,7 @@ except importlib.metadata.PackageNotFoundError:  # running from a source tree
 # serverInfo, so every client showed "Cognee v3.4.6" (the FastMCP version)
 # and there was no way to tell which cognee-mcp build was running.
 mcp = FastMCP("Cognee", version=__version__)
+mcp.add_middleware(CallerMiddleware())
 
 # Tools register through this rather than @mcp.tool directly, so each one
 # declares its tier at the definition site (see apply_tool_mode()).
@@ -101,9 +114,10 @@ def _tool_error_text(prefix: str, error: Exception) -> str:
 
 
 # Per-dataset error ring buffer (bounded so long-running servers don't accumulate
-# unbounded memory). Each entry is (iso_timestamp, error_message).
+# unbounded memory). Each entry is (iso_timestamp, error_message). Keyed by the
+# caller too: dataset names repeat across users, and an error names its data.
 _TASK_ERROR_HISTORY = 50
-_task_errors: dict[str, deque[tuple[str, str]]] = {}
+_task_errors: dict[tuple[str | None, str], deque[tuple[str, str]]] = {}
 _MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 # Total budget for empty-recall diagnostics. get_recall_state derives every hop's
 # timeout from this, so it bounds the work rather than cancelling it mid-flight.
@@ -115,7 +129,7 @@ _RECALL_STATE_TIMEOUT_SECONDS = 5.0
 # done_callback removes them on completion. See:
 # https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task
 _background_tasks: set[asyncio.Task] = set()
-_background_task_datasets: dict[asyncio.Task, str] = {}
+_background_task_datasets: dict[asyncio.Task, tuple[str | None, str]] = {}
 
 
 def _track_background(coro, *, dataset: str | None = None) -> asyncio.Task:
@@ -124,14 +138,14 @@ def _track_background(coro, *, dataset: str | None = None) -> asyncio.Task:
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     if dataset is not None:
-        _background_task_datasets[task] = dataset
+        _background_task_datasets[task] = (get_caller_id(), dataset)
         task.add_done_callback(lambda done: _background_task_datasets.pop(done, None))
     return task
 
 
 def _record_task_error(dataset: str, error: str) -> None:
     """Append a background task error, bounded per-dataset."""
-    bucket = _task_errors.setdefault(dataset, deque(maxlen=_TASK_ERROR_HISTORY))
+    bucket = _task_errors.setdefault((get_caller_id(), dataset), deque(maxlen=_TASK_ERROR_HISTORY))
     bucket.append((datetime.now(timezone.utc).isoformat(), error))
 
 
@@ -147,6 +161,8 @@ def _transport_security_kwargs(host: str) -> dict:
         MCP_ALLOWED_HOSTS: Comma-separated additional Host header patterns
             (e.g. "192.168.1.50:*,myserver.local:*"). Appended to the
             localhost defaults. Requires the ":*" port glob suffix.
+        MCP_BASE_URL: The server's public address (see _public_base_url). Its
+            host and origin are admitted without listing them again.
     """
     disable = os.getenv("MCP_DISABLE_DNS_REBINDING_PROTECTION", "false").lower() == "true"
 
@@ -155,6 +171,7 @@ def _transport_security_kwargs(host: str) -> dict:
         return {"host_origin_protection": False}
 
     extra_hosts = [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    public_url = urlsplit(os.getenv("MCP_BASE_URL", ""))
 
     # "auto" only guards loopback binds and explicit allowlists. When the user
     # binds to 0.0.0.0 or a LAN IP, we must provide the full allowed list
@@ -165,8 +182,13 @@ def _transport_security_kwargs(host: str) -> dict:
     allowed_hosts = localhost_hosts + extra_hosts
     # Derive origins from extra hosts so users don't need to set both.
     allowed_origins = localhost_origins + [f"http://{h}" for h in extra_hosts]
+    if public_url.netloc:
+        # The address clients and the login page's browser use. Its origin is
+        # taken as written, so an https address is admitted as https.
+        allowed_hosts.append(public_url.netloc)
+        allowed_origins.append(f"{public_url.scheme}://{public_url.netloc}")
 
-    if host not in ("127.0.0.1", "localhost", "::1") or extra_hosts:
+    if host not in ("127.0.0.1", "localhost", "::1") or extra_hosts or public_url.netloc:
         logger.info(
             "MCP transport security: allowed_hosts=%s",
             allowed_hosts,
@@ -285,6 +307,62 @@ class RemoteCallerMiddleware:
             await self.app(scope, receive, send)
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _public_base_url(host: str, port: int) -> str:
+    """The address clients reach this server at, which sign-in redirects to.
+
+    ``MCP_BASE_URL`` when set. A loopback bind is reachable only at its own
+    address, so that is the default; behind any other bind (Docker's 0.0.0.0, a
+    reverse proxy, a published port) the address cannot be known from here.
+    """
+    base_url = os.getenv("MCP_BASE_URL", "").strip()
+    if base_url:
+        return base_url.rstrip("/")
+    if _is_loopback(host):
+        return f"http://{'[' + host + ']' if ':' in host else host}:{port}"
+    raise ValueError(
+        f"MCP_BASE_URL is required when the server binds {host}: set it to the address "
+        "clients use to reach this server, e.g. MCP_BASE_URL=http://localhost:8001 or "
+        "https://mcp.example.com. Sign-in redirects the browser to it."
+    )
+
+
+def _network_auth(host: str, port: int, *, serve_url: str, serve_api_key: str):
+    """Who may call the sse / streamable http transports.
+
+    No network caller is served without proving who they are. What they prove
+    it with depends on where the users live:
+
+    - API mode: a credential of the cognee API, checked by that API.
+    - Cognee Cloud (--serve-url): the cloud API key this server uses.
+    - Direct mode: a sign-in with a cognee account, or one of its API keys.
+    """
+    if cognee_client.use_api:
+        return ApiCredentialVerifier(cognee_client)
+    if serve_url:
+        if not serve_api_key:
+            raise ValueError(
+                "The sse and http transports need the Cognee Cloud API key "
+                "(--serve-api-key or COGNEE_API_KEY): callers authenticate with it."
+            )
+        return CloudKeyVerifier(serve_api_key)
+
+    from cognee.base_config import get_base_config
+
+    return CogneeOAuthProvider(
+        base_url=_public_base_url(host, port),
+        storage_directory=Path(get_base_config().system_root_directory) / "mcp_oauth",
+    )
+
+
 def _build_http_app(transport: str, host: str, path: str | None = None):
     """Build the ASGI app for an HTTP-family transport, guard and CORS included.
 
@@ -295,6 +373,9 @@ def _build_http_app(transport: str, host: str, path: str | None = None):
     without it the app always mounted at the FastMCP default while the startup
     banner advertised the requested path, so the logged URL 404'd.
     """
+    if mcp.auth is None:
+        raise RuntimeError("The sse and http transports are not served without authentication.")
+
     security_kwargs = _transport_security_kwargs(host)
     extra_middleware: list[Middleware] = []
 
@@ -659,9 +740,12 @@ async def recall(
             )
             empty_state = recall_marker_state(results)
             items = recall_items(results)
+            caller_id = get_caller_id()
             queued = any(
-                not task.done() and (not dataset_list or dataset in dataset_list)
-                for task, dataset in _background_task_datasets.items()
+                not task.done()
+                and owner == caller_id
+                and (not dataset_list or dataset in dataset_list)
+                for task, (owner, dataset) in _background_task_datasets.items()
             )
             if not items and queued:
                 empty_state = RecallState("indexing")
@@ -1027,9 +1111,8 @@ async def cognify_status(
                     ]
             else:
                 from cognee.modules.data.methods.get_unique_dataset_id import get_unique_dataset_id
-                from cognee.modules.users.methods import get_default_user
 
-                user = await get_default_user()
+                user = await get_caller_user()
                 dataset_id = await get_unique_dataset_id(dataset_name, user)
 
             requested_pipelines = list(dict.fromkeys(pipelines or ["cognify_pipeline"]))
@@ -1049,7 +1132,7 @@ async def cognify_status(
 
             # Append any background task errors
             status_text = str(status)
-            dataset_errors = _task_errors.get(dataset_name, [])
+            dataset_errors = _task_errors.get((get_caller_id(), dataset_name), [])
             if dataset_errors:
                 error_lines = ["\n\nBackground task errors:"]
                 for ts, err in sorted(dataset_errors, reverse=True):
@@ -1064,7 +1147,7 @@ async def cognify_status(
         except Exception as e:
             error_msg = f"❌ Failed to get cognify status: {e!s}"
             # Still report background errors even if pipeline status fails
-            dataset_errors = _task_errors.get(dataset_name, [])
+            dataset_errors = _task_errors.get((get_caller_id(), dataset_name), [])
             if dataset_errors:
                 error_lines = ["\n\nBackground task errors:"]
                 for ts, err in sorted(dataset_errors, reverse=True):
@@ -1097,7 +1180,7 @@ def _is_agent_scoping_enabled() -> bool:
 def _agent_scoped_default_dataset() -> str:
     """Return the default dataset for the current MCP request.
 
-    With agent scoping enabled (default), reads clientInfo.name from the
+    With agent scoping enabled (default), reads client_info.name from the
     active request context and returns '{sanitized}_memory' (e.g.
     'cursor_vscode_memory'). Falls back to 'main_dataset' when:
       - agent scoping is disabled via COGNEE_MCP_AGENT_SCOPED=false, or
@@ -1110,15 +1193,16 @@ def _agent_scoped_default_dataset() -> str:
     if not _is_agent_scoping_enabled():
         return "main_dataset"
 
-    from mcp.server.lowlevel.server import request_ctx
+    from fastmcp.server.dependencies import get_context
 
+    # Outside a request there is no context and no session; both raise
+    # RuntimeError, which is the "no client identity" case.
     try:
-        ctx = request_ctx.get()
-        params = getattr(ctx.session, "client_params", None)
-        if params and params.clientInfo and params.clientInfo.name:
-            return f"{_sanitize_client_name(params.clientInfo.name)}_memory"
-    except LookupError:
-        pass
+        params = get_context().session.client_params
+    except RuntimeError:
+        return "main_dataset"
+    if params and params.client_info and params.client_info.name:
+        return f"{_sanitize_client_name(params.client_info.name)}_memory"
     return "main_dataset"
 
 
@@ -1289,6 +1373,28 @@ async def main():
         logger.info("Database migrations done.")
     elif not is_remote:
         logger.info("Skipping DB migrations")
+
+    if args.transport != "stdio":
+        mcp.auth = _network_auth(host, port, serve_url=serve_url, serve_api_key=serve_api_key)
+        if isinstance(mcp.auth, CogneeOAuthProvider):
+            from cognee.base_config import get_base_config
+            from cognee.modules.users.methods import get_default_user
+            from cognee.modules.users.methods.set_default_user_password_if_unset import (
+                set_default_user_password_if_unset,
+            )
+
+            # Sign-in is with a cognee account. Like the API server, make the
+            # default user loginable only when the operator configured its
+            # password: it is created if missing, and a password it already
+            # has is never replaced.
+            if get_base_config().default_user_password:
+                await get_default_user()
+                await set_default_user_password_if_unset()
+            logger.info(
+                "MCP callers sign in with a cognee account at %s, or send a cognee API key "
+                "as 'Authorization: Bearer <key>'.",
+                mcp.auth.base_url,
+            )
 
     try:
         match args.transport.lower():

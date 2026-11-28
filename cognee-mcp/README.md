@@ -126,9 +126,9 @@ If you'd rather run cognee-mcp in a container, you have two options:
    3. Run it:
       ```bash
       # For HTTP transport (recommended for web deployments)
-      docker run -e TRANSPORT_MODE=http --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+      docker run -e TRANSPORT_MODE=http -e MCP_BASE_URL=http://localhost:8000 --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
       # For SSE transport
-      docker run -e TRANSPORT_MODE=sse --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+      docker run -e TRANSPORT_MODE=sse -e MCP_BASE_URL=http://localhost:8000 --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
       # For stdio transport (default)
       docker run -e TRANSPORT_MODE=stdio --env-file ./.env --rm -it cognee/cognee-mcp:main
       ```
@@ -184,9 +184,9 @@ If you'd rather run cognee-mcp in a container, you have two options:
    ```
    ```bash
    # With HTTP transport (recommended for web deployments)
-   docker run -e TRANSPORT_MODE=http --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+   docker run -e TRANSPORT_MODE=http -e MCP_BASE_URL=http://localhost:8000 --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
    # With SSE transport
-   docker run -e TRANSPORT_MODE=sse --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+   docker run -e TRANSPORT_MODE=sse -e MCP_BASE_URL=http://localhost:8000 --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
    # With stdio transport (default)
    docker run -e TRANSPORT_MODE=stdio --env-file ./.env --rm -it cognee/cognee-mcp:main
    ```
@@ -274,6 +274,71 @@ docker run \
 
 After starting your Cognee MCP server with Docker, you need to configure your MCP client to connect to it.
 
+### 🔐 Authentication (HTTP and SSE transports)
+
+Over **http** and **sse** the server answers no caller that has not authenticated: a
+request without a valid `Authorization: Bearer` token gets **`401 Unauthorized`** and no
+tool runs. The **stdio** transport is unchanged, since its only caller is the local
+process that started it. `/health` stays open.
+
+What a caller authenticates with depends on the connection mode:
+
+| Mode | The caller presents | Tool calls run as |
+| --- | --- | --- |
+| Direct (default) | A sign-in with a cognee account, or one of that account's API keys | That user |
+| API (`--api-url`) | An API key or access token of the cognee API | That user, checked by the API |
+| Cloud (`--serve-url`) | The Cognee Cloud API key the server itself uses | The server's cloud account |
+
+**Signing in (direct mode).** An MCP client that supports sign-in (OAuth) needs only the
+server URL. On first use it opens a browser on the server's login page, you enter your
+cognee email and password, and the client keeps you signed in. The login lasts as long as
+a browser login to the cognee API: `REFRESH_TOKEN_LIFETIME_SECONDS` after its last use
+(7 days by default) and `REFRESH_TOKEN_MAX_LIFETIME_SECONDS` in total (30 days).
+
+The account is a cognee user. On a fresh install set `DEFAULT_USER_PASSWORD` (and
+optionally `DEFAULT_USER_EMAIL`, default `default_user@example.com`) to make the default
+user loginable; without it that user has no password and cannot sign in.
+
+**Using an API key.** For scripts, CI, and clients that cannot open a browser, send a
+key as a header:
+
+```bash
+claude mcp add cognee-http -t http http://localhost:8000/mcp \
+  --header "Authorization: Bearer <your cognee API key>"
+```
+
+```json
+{
+  "mcpServers": {
+    "cognee": {
+      "type": "http",
+      "url": "http://localhost:8000/mcp",
+      "headers": { "Authorization": "Bearer <your cognee API key>" }
+    }
+  }
+}
+```
+
+Create a key in the cognee UI, or with `POST /api/v1/auth/api-keys` on a cognee API
+server that uses the same databases.
+
+**`MCP_BASE_URL`.** In direct mode, sign-in redirects the browser to the server's own
+address, so the server has to know the address clients reach it at. Bound to loopback
+(the default, `--host 127.0.0.1`) that is the bind address. Behind any other bind, which
+includes the Docker image (`0.0.0.0`), set it or the server refuses to start:
+
+```bash
+-e MCP_BASE_URL=http://localhost:8000        # the published host port
+-e MCP_BASE_URL=https://mcp.example.com      # behind a reverse proxy
+```
+
+Its host and origin pass the Host/Origin guard below without also being listed in
+`MCP_ALLOWED_HOSTS`.
+
+**In API mode `API_TOKEN` is not lent to network callers.** Each caller's own credential
+is sent to the API, in the scheme `--api-auth-scheme` selects. `API_TOKEN` is used over
+stdio only.
+
 > ### ⚠️ Host/Origin protection (why you might get HTTP 421 or 403)
 >
 > Both the **http** and **sse** transports validate the `Host` and `Origin` headers to
@@ -306,10 +371,10 @@ After starting your Cognee MCP server with Docker, you need to configure your MC
 
 **Start the server with SSE transport:**
 ```bash
-docker run -e TRANSPORT_MODE=sse --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+docker run -e TRANSPORT_MODE=sse -e MCP_BASE_URL=http://localhost:8000 --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
 ```
 
-**Configure your MCP client:**
+**Configure your MCP client** (it signs in on first use, see [Authentication](#-authentication-http-and-sse-transports)):
 
 #### **Claude CLI (Easiest)**
 ```bash
@@ -357,10 +422,10 @@ cognee-sse: http://localhost:8000/sse (SSE) - ✓ Connected
 
 **Start the server with HTTP transport:**
 ```bash
-docker run -e TRANSPORT_MODE=http --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+docker run -e TRANSPORT_MODE=http -e MCP_BASE_URL=http://localhost:8000 --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
 ```
 
-**Configure your MCP client:**
+**Configure your MCP client** (it signs in on first use, see [Authentication](#-authentication-http-and-sse-transports)):
 
 #### **Claude CLI (Easiest)**
 ```bash
@@ -509,11 +574,11 @@ docker run \
 
 **Command-line arguments for API mode:**
 - `--api-url`: Base URL of the running Cognee FastAPI server (e.g., `http://localhost:8000`)
-- `--api-token`: Authentication token for the API (optional, required if API has authentication enabled)
+- `--api-token`: Authentication token for the API, used over stdio (optional, required if API has authentication enabled). Over http and sse each caller sends their own credential.
 
 **Docker environment variables for API mode:**
 - `API_URL`: Base URL of the running Cognee FastAPI server
-- `API_TOKEN`: Authentication token (optional, required if API has authentication enabled)
+- `API_TOKEN`: Authentication token, used over stdio (optional, required if API has authentication enabled)
 
 **API Mode behavior:**
 The MCP server intentionally exposes only the memory API: `remember`, `recall`, and `forget` (plus the `cognify_status` progress check).

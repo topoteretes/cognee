@@ -2,23 +2,33 @@
 
 Drive the built ``cognee-mcp`` image over HTTP (Docker CLI + httpx + mcp): image
 availability, a free-port picker, a health poller, a container context manager
-with guaranteed teardown, and an MCP streamable-HTTP client session.
+with guaranteed teardown, the sign-in an MCP client performs, and an MCP
+streamable-HTTP client session.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import logging
+import secrets
 import shutil
 import socket
 import subprocess
 import time
 from collections.abc import AsyncIterator, Iterator
+from urllib.parse import parse_qs, urlsplit
 
 logger = logging.getLogger(__name__)
 
 # Port the MCP server listens on inside the container (entrypoint default).
 CONTAINER_HTTP_PORT = 8000
+
+# The account the suite signs in with: the container gives the default user
+# this password at start, like any deployment that sets DEFAULT_USER_PASSWORD.
+USER_EMAIL = "default_user@example.com"
+USER_PASSWORD = "mcp-e2e-password"
 
 
 def docker_available() -> bool:
@@ -95,6 +105,64 @@ class MCPContainer:
     def mcp_url(self) -> str:
         return f"{self.base_url}/mcp"
 
+    def sign_in(self, email: str = USER_EMAIL, password: str = USER_PASSWORD) -> str:
+        """Sign in the way an MCP client does and return the access token.
+
+        Registers a client, follows ``/authorize`` to the login page, posts the
+        credentials a user would type, and exchanges the returned code.
+        """
+        import httpx
+
+        redirect_uri = "http://127.0.0.1:1/callback"
+        verifier = secrets.token_urlsafe(48)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .rstrip(b"=")
+            .decode()
+        )
+        with httpx.Client(base_url=self.base_url, timeout=30) as http:
+            registration = http.post(
+                "/register",
+                json={
+                    "client_name": "cognee deployment tests",
+                    "redirect_uris": [redirect_uri],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                },
+            )
+            registration.raise_for_status()
+            client_id = registration.json()["client_id"]
+            authorize = http.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                },
+            )
+            assert authorize.status_code == 302, authorize.text
+            login_id = parse_qs(urlsplit(authorize.headers["location"]).query)["login"][0]
+            login = http.post(
+                "/oauth/login", data={"login": login_id, "email": email, "password": password}
+            )
+            assert login.status_code == 302, f"sign-in failed ({login.status_code}): {login.text}"
+            code = parse_qs(urlsplit(login.headers["location"]).query)["code"][0]
+            tokens = http.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": client_id,
+                    "code_verifier": verifier,
+                },
+            )
+            tokens.raise_for_status()
+            return tokens.json()["access_token"]
+
     def logs(self) -> str:
         """Return combined stdout+stderr from ``docker logs`` (for debugging)."""
         result = subprocess.run(
@@ -127,6 +195,9 @@ def run_mcp_http_container(
         "TRANSPORT_MODE": "http",
         "LLM_API_KEY": "mock-key",
         "ENV": "local",
+        # The published address, which sign-in redirects the browser to.
+        "MCP_BASE_URL": f"http://127.0.0.1:{port}",
+        "DEFAULT_USER_PASSWORD": USER_PASSWORD,
     }
     if extra_env:
         env.update(extra_env)
@@ -169,13 +240,17 @@ def run_mcp_http_container(
 
 
 @contextlib.asynccontextmanager
-async def mcp_client_session(mcp_url: str) -> AsyncIterator[object]:
-    """Open an initialized MCP client session over streamable HTTP at ``/mcp``."""
+async def mcp_client_session(mcp_url: str, access_token: str) -> AsyncIterator[object]:
+    """Open an initialized, authenticated MCP client session over streamable HTTP."""
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
     async with (
-        streamablehttp_client(mcp_url) as (read_stream, write_stream, _get_session_id),
+        streamablehttp_client(mcp_url, headers={"Authorization": f"Bearer {access_token}"}) as (
+            read_stream,
+            write_stream,
+            _get_session_id,
+        ),
         ClientSession(read_stream, write_stream) as session,
     ):
         await session.initialize()

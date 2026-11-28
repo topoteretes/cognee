@@ -34,6 +34,11 @@ try:
 except ImportError:
     from retrieval_utils import get_chunk_neighbors_from_graph, get_document_from_graph
 
+try:
+    from .caller import caller_user_kwargs, get_caller_token, get_caller_user
+except ImportError:
+    from caller import caller_user_kwargs, get_caller_token, get_caller_user
+
 logger = get_logger()
 
 # Read-only GETs (dataset list/status) should fail fast rather than inherit the
@@ -131,23 +136,47 @@ class CogneeClient:
     def _get_headers(self, include_content_type: bool = True) -> dict[str, str]:
         """Get headers for API requests.
 
-        Uses X-Api-Key (+ optional X-Tenant-Id) when api_auth_scheme is "x-api-key"
-        or for tenant APIs (cloud), and falls back to Bearer token when
-        api_auth_scheme is "bearer" or by default for local/self-hosted backends.
+        The credential is the caller's own over sse / streamable http, where
+        every caller presents one, and the configured api_token over stdio.
         """
         headers: dict[str, str] = {}
         if include_content_type:
             headers["Content-Type"] = "application/json"
-        if self.api_token:
-            if self.api_auth_scheme == "x-api-key" or (
-                self.api_auth_scheme is None and self.tenant_id
-            ):
-                headers["X-Api-Key"] = self.api_token
-                if self.tenant_id:
-                    headers["X-Tenant-Id"] = self.tenant_id
-            else:
-                headers["Authorization"] = f"Bearer {self.api_token}"
+        caller_token = get_caller_token()
+        headers.update(self._auth_headers(caller_token.token if caller_token else self.api_token))
         return headers
+
+    def _auth_headers(self, credential: str | None) -> dict[str, str]:
+        """Headers that present ``credential`` to the API.
+
+        Uses X-Api-Key (+ optional X-Tenant-Id) when api_auth_scheme is "x-api-key"
+        or for tenant APIs (cloud), and falls back to Bearer token when
+        api_auth_scheme is "bearer" or by default for local/self-hosted backends.
+        """
+        if not credential:
+            return {}
+        if self.api_auth_scheme == "x-api-key" or (self.api_auth_scheme is None and self.tenant_id):
+            headers = {"X-Api-Key": credential}
+            if self.tenant_id:
+                headers["X-Tenant-Id"] = self.tenant_id
+            return headers
+        return {"Authorization": f"Bearer {credential}"}
+
+    async def credential_is_valid(self, credential: str) -> bool:
+        """Whether the API accepts ``credential`` (API mode).
+
+        Asked of the API on every MCP request: the API owns the users, and a
+        key revoked there stops working here at once.
+        """
+        response = await self.client.get(
+            f"{self.api_url}/api/v1/auth/me",
+            headers=self._auth_headers(credential),
+            timeout=READ_TIMEOUT_SECONDS,
+        )
+        if response.status_code in (401, 403):
+            return False
+        response.raise_for_status()
+        return True
 
     @staticmethod
     def _json_or_success(response: httpx.Response) -> dict[str, Any]:
@@ -274,7 +303,9 @@ class CogneeClient:
             return response.json()
         else:
             with redirect_stdout(sys.stderr):
-                await self.cognee.add(data, dataset_name=dataset_name, node_set=node_set)
+                await self.cognee.add(
+                    data, dataset_name=dataset_name, node_set=node_set, **await caller_user_kwargs()
+                )
                 return {"status": "success", "message": "Data added successfully"}
 
     async def cognify(
@@ -320,7 +351,7 @@ class CogneeClient:
         else:
             # Direct mode: Call cognee directly
             with redirect_stdout(sys.stderr):
-                kwargs = {}
+                kwargs = await caller_user_kwargs()
                 if datasets:
                     kwargs["datasets"] = datasets
                 if custom_prompt:
@@ -391,6 +422,7 @@ class CogneeClient:
                     "query_type": SearchType[query_type.upper()],
                     "query_text": query_text,
                     "top_k": top_k,
+                    **await caller_user_kwargs(),
                 }
                 if datasets:
                     search_kwargs["datasets"] = datasets
@@ -437,10 +469,8 @@ class CogneeClient:
             return self._json_or_success(response)
         else:
             # Direct mode: Call cognee directly
-            from cognee.modules.users.methods import get_default_user
-
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
+                user = await get_caller_user()
                 result = await self.cognee.datasets.delete_data(
                     dataset_id=dataset_id,
                     data_id=data_id,
@@ -564,10 +594,9 @@ class CogneeClient:
         else:
             # Direct mode: Call cognee directly
             from cognee.modules.data.methods import get_datasets
-            from cognee.modules.users.methods import get_default_user
 
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
+                user = await get_caller_user()
                 datasets = await get_datasets(user.id)
                 return [
                     {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
@@ -756,17 +785,17 @@ class CogneeClient:
                     from cognee.modules.ontology.rdf_xml.RDFLibOntologyResolver import (
                         RDFLibOntologyResolver,
                     )
-                    from cognee.modules.users.methods import get_default_user
 
-                    # Look the ontology up under the same user the write will use.
-                    # remember() resolves `user` to get_default_user() when it is not
-                    # passed, so resolving it here and NOT pinning it on the call keeps
-                    # one user-resolution path; pinning it only on this branch gave the
-                    # same tool call two, differing on an unrelated argument.
-                    # setup() first -- get_default_user() queries the database, and
+                    # Look the ontology up under the same user the write will use:
+                    # the network caller, or over stdio the default user, which
+                    # remember() resolves itself when no user is passed. Pinning
+                    # the default user only on this branch gave the same tool
+                    # call two user-resolution paths, differing on an unrelated
+                    # argument.
+                    # setup() first -- the user lookup queries the database, and
                     # remember() is careful to initialise before resolving a user.
                     await setup()
-                    user = await get_default_user()
+                    user = await get_caller_user()
                     # Same loader as the REST cognify/remember routers: the stored
                     # upload keeps its detected format, filename and content type,
                     # so Turtle/JSON-LD ontologies are parsed with the right parser.
@@ -786,6 +815,7 @@ class CogneeClient:
                 kwargs = {
                     "data": remember_data,
                     "dataset_name": dataset_name,
+                    **await caller_user_kwargs(),
                 }
                 if ontology_config is not None:
                     kwargs["config"] = {"ontology_config": ontology_config}
@@ -854,9 +884,8 @@ class CogneeClient:
 
         from cognee.modules.data.methods import get_authorized_existing_datasets
         from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_progress
-        from cognee.modules.users.methods import get_default_user
 
-        user = await get_default_user()
+        user = await get_caller_user()
         selected = await get_authorized_existing_datasets(datasets, "read", user)
         if not selected:
             return RecallState("none")
@@ -930,7 +959,9 @@ class CogneeClient:
                     kwargs["code_query"] = code_query
                 if include_references:
                     kwargs["include_references"] = True
-                return await self.cognee.recall(query_text=query_text, **kwargs)
+                return await self.cognee.recall(
+                    query_text=query_text, **kwargs, **await caller_user_kwargs()
+                )
 
     async def forget(
         self,
@@ -964,6 +995,7 @@ class CogneeClient:
         else:
             with redirect_stdout(sys.stderr):
                 return await self.cognee.forget(
+                    **await caller_user_kwargs(),
                     dataset=dataset,
                     everything=everything,
                     data_id=data_id,
@@ -998,7 +1030,7 @@ class CogneeClient:
             return response.json()
         else:
             with redirect_stdout(sys.stderr):
-                kwargs: dict[str, Any] = {"dataset": dataset_name}
+                kwargs: dict[str, Any] = {"dataset": dataset_name, **await caller_user_kwargs()}
                 if session_ids:
                     kwargs["session_ids"] = session_ids
                 if build_global_context_index:

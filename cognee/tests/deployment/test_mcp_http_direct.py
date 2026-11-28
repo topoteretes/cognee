@@ -90,6 +90,19 @@ def _post_initialize_status(client: httpx.Client, url: str, host: str):
     return response.status_code
 
 
+def test_request_without_a_token_is_refused(mcp_http_container):
+    """No tool is reachable over HTTP before the caller has authenticated."""
+    with httpx.Client(timeout=10) as client:
+        anonymous = client.post(
+            mcp_http_container.mcp_url,
+            headers=_MCP_POST_HEADERS,
+            json=_initialize_body("t3-anonymous"),
+        )
+
+    assert anonymous.status_code == 401
+    assert "resource_metadata=" in anonymous.headers["www-authenticate"]
+
+
 def test_health_endpoint(mcp_http_container):
     """The container boots in HTTP mode and serves ``/health``."""
     response = httpx.get(mcp_http_container.health_url, timeout=10)
@@ -100,7 +113,9 @@ def test_health_endpoint(mcp_http_container):
 @pytest.mark.asyncio
 async def test_list_tools_over_http(mcp_http_container):
     """A real MCP client at ``/mcp`` lists exactly the expected tool surface."""
-    async with mcp_client_session(mcp_http_container.mcp_url) as session:
+    async with mcp_client_session(
+        mcp_http_container.mcp_url, mcp_http_container.sign_in()
+    ) as session:
         tools = await session.list_tools()
 
     names = {tool.name for tool in tools.tools}
@@ -118,7 +133,9 @@ async def test_hidden_tools_stay_reachable_over_http(mcp_http_container):
     Unadvertised tools stay callable by name, so a tool that stopped being
     callable would break callers without failing the surface assertion above.
     """
-    async with mcp_client_session(mcp_http_container.mcp_url) as session:
+    async with mcp_client_session(
+        mcp_http_container.mcp_url, mcp_http_container.sign_in()
+    ) as session:
         listed = {tool.name for tool in (await session.list_tools()).tools}
         assert not (HIDDEN_TOOLS & listed), "hidden tools should not be advertised"
 
@@ -145,7 +162,9 @@ async def test_remember_recall_roundtrip(mcp_http_container):
     unique_token = f"T3_TOKEN_{uuid.uuid4().hex}"
     memory_text = f"Cognee T3 end-to-end memory {unique_token}"
 
-    async with mcp_client_session(mcp_http_container.mcp_url) as session:
+    async with mcp_client_session(
+        mcp_http_container.mcp_url, mcp_http_container.sign_in()
+    ) as session:
         remember_result = await session.call_tool(
             "remember",
             arguments={"data": memory_text, "session_id": session_id},
