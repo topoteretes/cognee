@@ -21,6 +21,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
+from cognee.api.DTO import validate_retriever_specific_config
 from cognee.modules.operations import remote_caller_scope
 from cognee.modules.storage.utils import JSONEncoder
 
@@ -598,9 +599,9 @@ async def recall(
         AGENTIC_COMPLETION. Retrieval-only types (no LLM):
         CHUNKS, CHUNKS_LEXICAL, SUMMARIES, SKILLS, CODE. Other: CYPHER,
         NATURAL_LANGUAGE, CODING_RULES, GRAPH_REPORT, FEELING_LUCKY.
-        An unknown name is rejected with a validation error. When omitted,
-        falls back to COGNEE_MCP_RECALL_SEARCH_TYPE if configured on the
-        server, else auto-routing.
+        An unknown name is rejected with a validation error. When omitted
+        and no session_id is sent, falls back to COGNEE_MCP_RECALL_SEARCH_TYPE
+        if configured on the server, else auto-routing.
     datasets : str, optional
         Comma-separated dataset names to search within.
     session_id : str, optional
@@ -647,7 +648,8 @@ async def recall(
         entities_top_k and facts_top_k (results per search lane); for
         HYBRID_COMPLETION_DECOMPOSITION also max_subqueries and
         decomposition_system_prompt (the prompt that plans the sub-questions).
-        Keys the chosen search type does not read are ignored. Merged over
+        Keys the chosen search type does not read are ignored; known keys get
+        the same checks as POST /api/v1/recall. Merged over
         COGNEE_MCP_RECALL_RETRIEVER_CONFIG / _FILE if configured on the server;
         keys sent here win.
 
@@ -662,10 +664,14 @@ async def recall(
             scope_list = parse_csv_list(scope)
             if code_query is not None and not isinstance(code_query, dict):
                 raise ValueError("code_query must be a JSON object (dict).")
-            if retriever_specific_config is not None and not isinstance(
-                retriever_specific_config, dict
-            ):
-                raise ValueError("retriever_specific_config must be a JSON object (dict).")
+            if retriever_specific_config is not None:
+                if not isinstance(retriever_specific_config, dict):
+                    raise ValueError("retriever_specific_config must be a JSON object (dict).")
+                # The same checks and messages as POST /api/v1/recall, so direct mode
+                # (which calls cognee.recall() without them) gets them too, and API
+                # mode fails before the round trip. Server-side defaults from the
+                # environment are the operator's and are not checked here.
+                validate_retriever_specific_config(retriever_specific_config)
             results = await cognee_client.recall(
                 query_text=query,
                 search_type=search_type,

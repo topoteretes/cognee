@@ -582,7 +582,7 @@ sends wins. All are optional, and with none set `recall` behaves as before.
 
 | Variable | Used when the call sends no |
 | --- | --- |
-| `COGNEE_MCP_RECALL_SEARCH_TYPE` | `search_type` (otherwise auto-routing) |
+| `COGNEE_MCP_RECALL_SEARCH_TYPE` | `search_type` and no `session_id` (otherwise auto-routing) |
 | `COGNEE_MCP_RECALL_TOP_K` | `top_k` (otherwise 15) |
 | `COGNEE_MCP_RECALL_SYSTEM_PROMPT` / `_FILE` | `system_prompt` |
 | `COGNEE_MCP_RECALL_RETRIEVER_CONFIG` / `_FILE` | `retriever_specific_config` keys (merged; keys the call sends win) |
@@ -610,6 +610,10 @@ COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE=/path/to/recall.json
 `decomposition_system_prompt`. Keys the chosen search type does not read are ignored,
 so the defaults do not affect calls that ask for another search type. A setting that
 cannot be read is logged and skipped.
+
+The default search type is not applied to a call that sends a `session_id`: cognee
+reads the session cache only when no search type is given, so filling one in would
+turn off session recall for that caller.
 
 ### Tool surface (`COGNEE_MCP_TOOL_MODE`)
 

@@ -85,8 +85,11 @@ def _default_recall_search_type() -> str | None:
 
     Opt-in via COGNEE_MCP_RECALL_SEARCH_TYPE, for example
     HYBRID_COMPLETION_DECOMPOSITION. Used only when the caller names no
-    search type, so clients that cannot be told which search type to use
-    (chat apps where the model writes the tool call) still get it.
+    search type and sends no session_id, so clients that cannot be told which
+    search type to use (chat apps where the model writes the tool call) still
+    get it. A call with a session_id is left alone: core reads the session
+    cache only when no search type is given, so filling one in would silently
+    turn off session recall for that caller.
     Returns None when unset, leaving auto-routing in place.
     """
     value = (os.environ.get("COGNEE_MCP_RECALL_SEARCH_TYPE") or "").strip()
@@ -970,7 +973,7 @@ class CogneeClient:
         """
         if not system_prompt:
             system_prompt = _default_recall_system_prompt()
-        if not search_type:
+        if not search_type and not session_id:
             search_type = _default_recall_search_type()
         if top_k is None:
             top_k = _default_recall_top_k()

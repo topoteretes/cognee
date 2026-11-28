@@ -184,3 +184,56 @@ async def test_unusable_defaults_are_ignored(monkeypatch, name, value):
     sent = await _api_payloads([{}])
     assert "retriever_specific_config" not in sent[0]
     assert sent[0]["top_k"] == 15
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ({"chunks_top_k": 1000000000}, "chunks_top_k must be between"),
+        ({"include_external_metadata": "yes"}, "include_external_metadata must be true or false"),
+        ({"response_model": "x"}, "response_model cannot be set"),
+    ],
+)
+async def test_recall_tool_checks_the_caller_config_like_the_api(monkeypatch, config, message):
+    # Direct mode calls cognee.recall() without the REST checks; the tool applies them itself.
+    fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
+    monkeypatch.setattr(server, "cognee_client", fake)
+    result = await server.recall("q", datasets="d", retriever_specific_config=config)
+    assert result[0].text.startswith("Error:")
+    assert message in result[0].text
+    fake.recall.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_recall_tool_passes_a_valid_config_and_unknown_keys(monkeypatch):
+    fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
+    monkeypatch.setattr(server, "cognee_client", fake)
+    config = {"chunks_top_k": 20, "max_subqueries": 4, "some_future_key": True}
+    await server.recall("q", datasets="d", retriever_specific_config=config)
+    assert fake.recall.call_args.kwargs["retriever_specific_config"] == config
+
+
+@pytest.mark.asyncio
+async def test_default_search_type_leaves_session_callers_alone(monkeypatch):
+    # cognee reads the session cache only when no search type is given, so a default
+    # search type must not be filled in for a call that brings its own session.
+    monkeypatch.setenv("COGNEE_MCP_RECALL_SEARCH_TYPE", "HYBRID_COMPLETION_DECOMPOSITION")
+    sent = await _api_payloads([{"session_id": "chat-42"}, {}])
+    assert sent[0]["search_type"] is None
+    assert sent[0]["session_id"] == "chat-42"
+    assert sent[1]["search_type"] == "HYBRID_COMPLETION_DECOMPOSITION"
+
+
+@pytest.mark.asyncio
+async def test_direct_client_default_search_type_leaves_session_callers_alone(monkeypatch):
+    monkeypatch.setenv("COGNEE_MCP_RECALL_SEARCH_TYPE", "CHUNKS")
+    client = CogneeClient()
+    client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
+    await client.recall("q", datasets=["d"], session_id="chat-42")
+    assert "query_type" not in client.cognee.recall.call_args.kwargs
+    await client.recall("q", datasets=["d"])
+    assert client.cognee.recall.call_args.kwargs["query_type"].name == "CHUNKS"
