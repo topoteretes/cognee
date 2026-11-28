@@ -17,7 +17,7 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from starlette.datastructures import UploadFile
@@ -108,6 +108,20 @@ def _default_recall_top_k() -> int:
         except ValueError as error:
             logger.warning("Ignoring COGNEE_MCP_RECALL_TOP_K=%r: %s", raw, error)
     return 15
+
+
+def _fresh_recall_session_id() -> str | None:
+    """Return a new session id for one recall call, if COGNEE_MCP_RECALL_FRESH_SESSION is on.
+
+    A recall without a session_id runs in the tenant's default session, which every
+    call made with the same API key shares, so earlier questions and answers come
+    back as conversation history. With the setting on, a call that sends no
+    session_id gets a session of its own. Off (the default) leaves requests unchanged.
+    """
+    flag = (os.environ.get("COGNEE_MCP_RECALL_FRESH_SESSION") or "").strip().lower()
+    if flag in {"1", "true", "yes", "on"}:
+        return f"mcp-recall-{uuid4().hex}"
+    return None
 
 
 def _default_recall_retriever_config() -> dict | None:
@@ -984,6 +998,9 @@ class CogneeClient:
                 **(default_config or {}),
                 **(retriever_specific_config or {}),
             }
+        # Only for a call that sends no session of its own; decided before the
+        # dataset fallback below, which looks at the caller's session_id.
+        fresh_session_id = None if session_id else _fresh_recall_session_id()
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/recall"
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
@@ -1000,8 +1017,8 @@ class CogneeClient:
                 datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
             if datasets:
                 payload["datasets"] = datasets
-            if session_id:
-                payload["session_id"] = session_id
+            if session_id or fresh_session_id:
+                payload["session_id"] = session_id or fresh_session_id
             if system_prompt:
                 payload["system_prompt"] = system_prompt
             if scope:
@@ -1026,8 +1043,8 @@ class CogneeClient:
                     kwargs["query_type"] = SearchType[search_type.upper()]
                 if datasets:
                     kwargs["datasets"] = datasets
-                if session_id:
-                    kwargs["session_id"] = session_id
+                if session_id or fresh_session_id:
+                    kwargs["session_id"] = session_id or fresh_session_id
                 if system_prompt:
                     kwargs["system_prompt"] = system_prompt
                 if scope:

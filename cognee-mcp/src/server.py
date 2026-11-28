@@ -605,7 +605,9 @@ async def recall(
     datasets : str, optional
         Comma-separated dataset names to search within.
     session_id : str, optional
-        Session ID for session-first search.
+        Session ID for session-first search. When omitted, the call runs in the
+        default session, or in a new session of its own when
+        COGNEE_MCP_RECALL_FRESH_SESSION is set on the server.
     system_prompt : str, optional
         Override the synthesis prompt for completion searches. When omitted,
         falls back to COGNEE_MCP_RECALL_SYSTEM_PROMPT / _FILE if configured
