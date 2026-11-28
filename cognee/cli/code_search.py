@@ -39,6 +39,7 @@ CODE_OPERATIONS = (
     "architecture",
     "delta",
     "review",
+    "locate",
     "capabilities",
     "search",
     "neighbors",

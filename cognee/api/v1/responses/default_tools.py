@@ -45,6 +45,7 @@ DEFAULT_TOOLS = [
                                 "architecture",
                                 "delta",
                                 "review",
+                                "locate",
                                 "capabilities",
                                 "search",
                                 "neighbors",

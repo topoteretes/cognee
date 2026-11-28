@@ -12,6 +12,7 @@ from cognee.infrastructure.session.coding_turns import (
     owning_turn_index,
     parse_event_time,
     settled_traces,
+    turn_symbols,
 )
 
 
@@ -95,3 +96,42 @@ def test_group_by_turn_keeps_arrival_order_within_a_turn_and_orders_turns():
         ("q2", ["c"]),
     ]
     assert group_by_turn([], turns) == []
+
+
+STAMP = {
+    "repo": "shop",
+    "file": "inventory/store.py",
+    "name": "inventory/store.InventoryStore.total",
+    "kind": "method",
+    "body_hash": "db8386bb9418",
+}
+
+
+def test_turn_symbols_are_read_from_the_turn_context():
+    (turn,) = build_turns([_row("q1", T(5), cwd="/work/shop", symbols=[STAMP])])
+    assert turn_symbols(turn.qa_context) == [STAMP]
+    # locate's line fields are dropped, a stamp is kept once, a missing hash is None.
+    hashless = {key: value for key, value in STAMP.items() if key != "body_hash"}
+    located = {**STAMP, "line": 15, "end_line": 16}
+    assert turn_symbols({"symbols": [located, STAMP, hashless]}) == [
+        STAMP,
+        {**hashless, "body_hash": None},
+    ]
+    assert turn_symbols({}) == [] and turn_symbols({"symbols": []}) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "inventory/store.py",
+        {"repo": "shop"},
+        [STAMP, "inventory/store.InventoryStore.total"],
+        [STAMP, {**STAMP, "name": ""}],
+        [{**STAMP, "kind": None}],
+        [{key: value for key, value in STAMP.items() if key != "repo"}],
+        [{**STAMP, "file": 3}],
+        [{**STAMP, "body_hash": 12}],
+    ],
+)
+def test_a_malformed_symbols_value_is_no_stamps(value):
+    assert turn_symbols({"cwd": "/work/shop", "symbols": value}) == []

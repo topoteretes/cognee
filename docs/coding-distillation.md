@@ -189,12 +189,29 @@ listing exposes, and a copy in `system_metadata`. The replacement and the pitfal
 the `system_metadata` copy only: `external_metadata` is the user's free-form field, so a
 document someone added with lesson keys of their own is never taken for a lesson. The facts: `lesson_type`, `state_key`, `session_id`, `session_date`, `git_commit`,
 `git_branch`, `files` (file names the statement mentions, in their original casing),
+`symbols` (the lesson's symbol stamps, see below; `[]` without any),
 `project_node_sets` (the lesson's project scope: its node sets without the distillation's
 own `session_learnings` ones, empty when the session pinned none; the listing does not
 expose `Data.node_set`, so this is how the plugin filters lessons by repository),
 `seen_sessions` and `seen_in_sessions`. The date, commit and branch come from the `context` of the Q&A
 entry of the lesson's own turn when the plugin sends it as JSON (`{"cwd", "transcript_path", "date", "start_commit",
 "end_commit", "branch"}`); without it the lesson is stored with empty values.
+
+**Symbol stamps.** The same `context` JSON may carry `"symbols"`: the code symbols the
+turn's edits touched, as the CODE `locate` operation returned them for the edited lines
+(`code_query={"operation": "locate", "locations": [{"file", "start", "end"}]}`, see the
+code-graph section of `docs/memory-internals.md`). Each stamp is `{"repo", "file", "name",
+"kind", "body_hash"}`: four non-empty strings, and the body hash as a string or null; other
+keys (`line`, `end_line`) are dropped. A `symbols` value of any other shape is read as no
+stamps (`turn_symbols` in `cognee/infrastructure/session/coding_turns.py`). A lesson's
+`symbols` are the stamps of every turn its candidates link to (the newest turn when they
+link to none), oldest turn first, each stamp once; when the statement names files (`files`),
+only the stamps in those files are kept, a named file and a stamp's file being the same when
+they are equal or one ends with `/` plus the other. The stamps are metadata only: no LLM
+sees them, and the document text, the row id and the replacement do not depend on them.
+Passing a stored stamp back to `locate` as `symbols` tells whether the symbol still exists
+and gives its current `body_hash`, which is how a reader finds lessons about code that has
+changed since.
 
 **Replacement.** A state key names one lesson *per project*: the scope is the dataset's
 coding lessons (rows whose metadata carries `lesson_type`, never a user's own documents)

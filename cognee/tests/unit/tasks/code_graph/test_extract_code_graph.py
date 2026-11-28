@@ -155,6 +155,30 @@ def test_edge_tuples_have_correct_source_relationship_target():
     assert properties["relationship_name"] == "calls"
 
 
+def test_symbol_span_and_body_hash_are_kept_when_the_fact_has_them():
+    def symbol(name, **extra):
+        fact = {"kind": "symbol", "name": name, "repo": "shop", "file": "store.py", "line": 8}
+        props = {"symbol_kind": "function", **extra.pop("props", {})}
+        return {**fact, **extra, "props": props}
+
+    facts = [
+        symbol("store.total", end_line=12, props={"body_hash": "db8386bb", "inner_hash": "aa"}),
+        symbol("store.bare"),
+        symbol("store.odd", end_line="12", props={"body_hash": 7}),
+        {"kind": "module", "name": "store", "repo": "shop", "props": {"body_hash": "ffff"}},
+    ]
+    by_name = {point.name: point for point in map_facts_to_data_points(facts)}
+
+    total = by_name["store.total"]
+    assert (total.line, total.end_line, total.body_hash) == (8, 12, "db8386bb")
+    assert total.fact_properties["body_hash"] == "db8386bb"
+    for name in ("store.bare", "store.odd"):
+        assert by_name[name].end_line is None and by_name[name].body_hash is None
+    # Only a symbol with a hash gains the field, so the others hash as before.
+    assert "body_hash" not in by_name["store.bare"].model_fields_set
+    assert not hasattr(by_name["store"], "body_hash")
+
+
 def test_unknown_kind_and_missing_name_facts_are_skipped():
     facts = [
         {"kind": "unknown_kind", "name": "x"},

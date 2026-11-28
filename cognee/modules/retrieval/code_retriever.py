@@ -98,6 +98,7 @@ _OPERATIONS = {
     "architecture",
     "delta",
     "review",
+    "locate",
     "capabilities",
     "search",
     "neighbors",
@@ -107,7 +108,15 @@ _OPERATIONS = {
     "ask",
 }
 # Results with no node/edge graph to draw: asking them for a diagram is an error.
-_UNDRAWABLE_OPERATIONS = {"capabilities", "search", "flows", "hubs", "ask", "review"}
+_UNDRAWABLE_OPERATIONS = {
+    "capabilities",
+    "search",
+    "flows",
+    "hubs",
+    "ask",
+    "review",
+    "locate",
+}
 # Edges that say where a fact lives rather than what it does. hubs and ask's
 # neighbourhood skip them unless relation_types names them (has_method stays:
 # a type's methods are its behaviour).
@@ -124,6 +133,8 @@ _TEST_FILE_NAME = re.compile(
 )
 # Enola walks a flow at most eight calls deep and stops at 5000 symbols; the
 # reverse walk that finds the flows through a symbol keeps the same bounds.
+# A POSIX root or a Windows drive, with forward slashes (locate normalizes them).
+_ABSOLUTE_PATH = re.compile(r"/|[A-Za-z]:/")
 _FLOW_WALK_MAX_DEPTH = 8
 _FLOW_WALK_MAX_VISITED = 5000
 _ASK_MAX_FLOWS = 3
@@ -2382,6 +2393,174 @@ class CodeRetriever(BaseRetriever):
                 }
             )
         return {"operation": "review", "reviews": reviews}
+
+    def _locate(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """The symbols at source locations, and the symbols earlier stamps still name.
+
+        ``locations`` is a list of ``{"file", "start", "end"}`` (1-based lines,
+        ``end`` defaults to ``start``). ``file`` is the path the graph stores, or
+        an absolute path ending with one; among several stored paths an absolute
+        path ends with, the longest is meant. Each location yields the innermost
+        symbols whose ``[line, end_line]`` span overlaps it: an overlapping symbol
+        whose span holds another overlapping symbol's span is left out, so a line
+        inside a method gives the method, not its class. Only CodeSymbol nodes
+        with ``line``, ``end_line`` and ``symbol_kind`` take part; a location
+        overlapping none of them is listed in ``unmatched``. ``repo`` narrows the
+        locations to repositories whose name contains it.
+
+        ``symbols`` is a list of stamps ``{"repo", "file", "name", "kind"}``, the
+        identity of a symbol this operation returned before. Each one yields the
+        symbol that has that identity now, or is listed in ``missing``.
+
+        Returned ``symbols`` carry ``repo``, ``file``, ``name``, ``kind`` (the
+        ``symbol_kind``), ``line``, ``end_line`` and ``body_hash`` (None when the
+        extractor gave none), once each, ordered by repo, file, line and name.
+        Reads the loaded graph only; enola is never run.
+        """
+        locations = self._locate_locations()
+        stamps = self._locate_stamps()
+        if not locations and not stamps:
+            raise CodeSearchValidationError(
+                "CODE locate requires locations or symbols.", param="locations"
+            )
+        repo_filter = (self._identifier_arg("repo") or "").casefold()
+
+        spans_by_file: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+        by_identity: dict[tuple[str, str, str, str], str] = {}
+        for node_id in graph.by_type.get("CodeSymbol", ()):
+            node = graph.nodes[node_id]
+            kind = node.get("symbol_kind")
+            file_path = graph.file_of(node)
+            if not file_path or not isinstance(kind, str) or not kind:
+                continue
+            repo = str(node.get("repo") or "")
+            by_identity[(repo, file_path, str(node.get("name") or ""), kind)] = node_id
+            line = _int_or_none(node.get("line"))
+            end_line = _int_or_none(node.get("end_line"))
+            if line is None or end_line is None or repo_filter not in repo.casefold():
+                continue
+            spans_by_file[file_path].append((line, end_line, node_id))
+
+        found: set[str] = set()
+        unmatched = []
+        for location in locations:
+            file_path, start, end = location["file"], location["start"], location["end"]
+            suffixes = [
+                stored
+                for stored in spans_by_file
+                if file_path == stored
+                or (_ABSOLUTE_PATH.match(file_path) and file_path.endswith("/" + stored))
+            ]
+            longest = max(map(len, suffixes), default=0)
+            overlapping = [
+                span
+                for stored in suffixes
+                if len(stored) == longest
+                for span in spans_by_file[stored]
+                if span[0] <= end and start <= span[1]
+            ]
+            innermost = [
+                node_id
+                for line, end_line, node_id in overlapping
+                if not any(
+                    line <= other_line
+                    and other_end <= end_line
+                    and (other_line, other_end) != (line, end_line)
+                    and graph.nodes[other_id].get("repo") == graph.nodes[node_id].get("repo")
+                    for other_line, other_end, other_id in overlapping
+                )
+            ]
+            if innermost:
+                found.update(innermost)
+            else:
+                unmatched.append(location)
+
+        missing = []
+        for stamp in stamps:
+            node_id = by_identity.get((stamp["repo"], stamp["file"], stamp["name"], stamp["kind"]))
+            if node_id is None:
+                missing.append(stamp)
+            else:
+                found.add(node_id)
+
+        symbols = []
+        for node_id in found:
+            node = graph.nodes[node_id]
+            body_hash = node.get("body_hash")
+            symbols.append(
+                {
+                    "repo": str(node.get("repo") or ""),
+                    "file": graph.file_of(node),
+                    "name": str(node.get("name") or ""),
+                    "kind": node.get("symbol_kind"),
+                    "line": node.get("line"),
+                    "end_line": node.get("end_line"),
+                    "body_hash": body_hash if isinstance(body_hash, str) and body_hash else None,
+                }
+            )
+        symbols.sort(
+            key=lambda symbol: (
+                symbol["repo"],
+                symbol["file"],
+                symbol["line"] or 0,
+                symbol["name"],
+                symbol["kind"],
+            )
+        )
+        return {
+            "operation": "locate",
+            "symbols": symbols,
+            "unmatched": unmatched,
+            "missing": missing,
+        }
+
+    def _locate_locations(self) -> list[dict[str, Any]]:
+        """The validated ``locations`` argument, duplicates dropped, in the given order."""
+        value = self.config.get("locations")
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(item, Mapping) for item in value):
+            raise CodeSearchValidationError(
+                "CODE locations must be a list of {file, start, end} objects.", param="locations"
+            )
+        locations: dict[tuple[str, int, int], dict[str, Any]] = {}
+        for item in value:
+            file_path = item.get("file")
+            start = item.get("start")
+            end = start if item.get("end") is None else item["end"]
+            if not isinstance(file_path, str) or not file_path.strip():
+                raise CodeSearchValidationError(
+                    "CODE locations need a non-empty file path.", param="locations"
+                )
+            if _int_or_none(start) is None or _int_or_none(end) is None or not 1 <= start <= end:
+                raise CodeSearchValidationError(
+                    "CODE locations need integer lines with 1 <= start <= end.",
+                    param="locations",
+                )
+            file_path = file_path.strip().replace("\\", "/")
+            locations[(file_path, start, end)] = {"file": file_path, "start": start, "end": end}
+        return list(locations.values())
+
+    def _locate_stamps(self) -> list[dict[str, str]]:
+        """The validated ``symbols`` argument, duplicates dropped, in the given order."""
+        value = self.config.get("symbols")
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(isinstance(item, Mapping) for item in value):
+            raise CodeSearchValidationError(
+                "CODE symbols must be a list of {repo, file, name, kind} objects.",
+                param="symbols",
+            )
+        stamps: dict[tuple[str, ...], dict[str, str]] = {}
+        for item in value:
+            identity = tuple(item.get(field) for field in ("repo", "file", "name", "kind"))
+            if not all(isinstance(part, str) and part for part in identity):
+                raise CodeSearchValidationError(
+                    "CODE symbols need non-empty repo, file, name and kind strings.",
+                    param="symbols",
+                )
+            stamps[identity] = dict(zip(("repo", "file", "name", "kind"), identity))
+        return list(stamps.values())
 
     def _capabilities(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
         """What this server can do and what this dataset's code graph holds.

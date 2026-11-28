@@ -142,18 +142,25 @@ class CodingWrittenLesson(WrittenLesson):
 
     ``turn_context`` is the context JSON of the turn the lesson was learned in (the
     plugin's ``date``, ``end_commit``, ``branch``, ...), attached after the writer call;
-    a private attribute, so the LLM schema does not carry it.
+    a private attribute, so the LLM schema does not carry it. ``turn_symbols`` are the
+    symbol stamps of every turn the lesson was learned in, attached the same way.
     """
 
     _turn_context: dict = PrivateAttr(default_factory=dict)
+    _turn_symbols: list[dict] = PrivateAttr(default_factory=list)
 
     @property
     def turn_context(self) -> dict:
         return self._turn_context
 
-    def with_turn_context(self, context: dict) -> "CodingWrittenLesson":
+    @property
+    def turn_symbols(self) -> list[dict]:
+        return self._turn_symbols
+
+    def with_turn_context(self, context: dict, symbols: list[dict]) -> "CodingWrittenLesson":
         lesson = self.model_copy()
         lesson._turn_context = dict(context)
+        lesson._turn_symbols = list(symbols)
         return lesson
 
     lesson_type: LessonType = Field(

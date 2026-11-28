@@ -98,9 +98,14 @@ class CodeSymbol(CodeGraphEntity):
     symbol_kind is one of the contract values function, method, getter, struct,
     interface, type, class, variable, constant, enum — plus descriptive values
     newer extractors add (e.g. document/section for markdown pages).
+
+    body_hash is enola's fingerprint of the symbol's source text (the ``body_hash``
+    prop), set only when the extractor gave one; with ``line`` and ``end_line`` it
+    is what SearchType.CODE's ``locate`` operation returns for a symbol.
     """
 
     symbol_kind: str | None = None
+    body_hash: str | None = None
 
 
 class ApiEndpoint(CodeGraphEntity):

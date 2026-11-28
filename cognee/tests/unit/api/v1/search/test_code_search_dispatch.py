@@ -53,6 +53,7 @@ def test_response_search_tool_advertises_all_code_operations():
         "architecture",
         "delta",
         "review",
+        "locate",
         "capabilities",
         "search",
         "neighbors",

@@ -38,7 +38,7 @@ from cognee.infrastructure.databases.vector import get_vector_engine_async
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import read_query_prompt
-from cognee.infrastructure.session.coding_turns import parse_qa_context
+from cognee.infrastructure.session.coding_turns import parse_qa_context, turn_symbols
 from cognee.infrastructure.session.get_session_manager import get_session_manager
 from cognee.infrastructure.session.session_context_builder import (
     clamped_net_helpfulness,
@@ -918,6 +918,38 @@ def lesson_turn_context(members: list[SessionContextEntry], qa_rows: list[dict])
     return parse_qa_context(newest.get("context") if newest else "")
 
 
+def lesson_turn_symbols(members: list[SessionContextEntry], qa_rows: list[dict]) -> list[dict]:
+    """The symbol stamps of every turn the lesson's members were learned in (the newest
+    turn of the session when they name none), oldest turn first, deduplicated."""
+    rows = [row for member in members for row in entry_turns(member, qa_rows)]
+    if not rows:
+        newest = newest_qa_row(qa_rows)
+        rows = [newest] if newest is not None else []
+    stamps: dict[tuple, dict] = {}
+    for row in sorted(rows, key=lambda row: row.get("time") or ""):
+        for stamp in turn_symbols(parse_qa_context(row.get("context"))):
+            stamps[tuple(stamp.values())] = stamp
+    return list(stamps.values())
+
+
+def lesson_symbols(lesson: CodingWrittenLesson, files: list[str]) -> list[dict]:
+    """The lesson's symbol stamps: those of its turns, and only the ones in the files
+    its statement names (``files``) when it names any. A named file and a stamp's file
+    are the same file when they are equal or one ends with ``/`` plus the other."""
+    if not files:
+        return list(lesson.turn_symbols)
+    return [
+        stamp
+        for stamp in lesson.turn_symbols
+        if any(
+            stamp["file"] == name
+            or stamp["file"].endswith("/" + name)
+            or name.endswith("/" + stamp["file"])
+            for name in files
+        )
+    ]
+
+
 async def evaluate_proposed_lesson(
     vector_engine,
     lesson: ProposedLesson,
@@ -947,7 +979,10 @@ async def evaluate_proposed_lesson(
     written = await write_or_reject(lesson, members, prior_lessons, glossary, coding=coding)
     if coding and isinstance(written, CodingWrittenLesson):
         written = apply_evidence_rules(keep_state_key_update(lesson, written, members), members)
-        return written.with_turn_context(lesson_turn_context(members, qa_rows or []))
+        return written.with_turn_context(
+            lesson_turn_context(members, qa_rows or []),
+            lesson_turn_symbols(members, qa_rows or []),
+        )
     return written
 
 
@@ -1035,7 +1070,9 @@ def lesson_metadata(
     ``project_node_sets`` is the lesson's project scope (``node_set`` minus the
     distillation's own sets): the listing does not expose ``Data.node_set``, so this is
     how the plugin keeps another repository's lessons out of its memory block.
+    ``symbols`` are the lesson's symbol stamps (``lesson_symbols``), ``[]`` without any.
     """
+    files = mentioned_files(lesson.statement)
     metadata = {
         "lesson_type": lesson.lesson_type,
         "state_key": lesson.state_key,
@@ -1043,7 +1080,8 @@ def lesson_metadata(
         "session_date": str(qa_context.get("date") or ""),
         "git_commit": str(qa_context.get("end_commit") or qa_context.get("start_commit") or ""),
         "git_branch": str(qa_context.get("branch") or ""),
-        "files": mentioned_files(lesson.statement),
+        "files": files,
+        "symbols": lesson_symbols(lesson, files),
         "project_node_sets": list(project_node_sets(node_set or [])),
     }
     if seen is not None:
