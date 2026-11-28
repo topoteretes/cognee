@@ -963,6 +963,7 @@ class CogneeClient:
         scope: list[str] | str | None = None,
         code_query: dict | None = None,
         include_references: bool = False,
+        only_context: bool = False,
         retriever_specific_config: dict | None = None,
     ) -> Any:
         """Search memory via recall() with auto-routing and session awareness.
@@ -1009,6 +1010,8 @@ class CogneeClient:
                 payload["code_query"] = code_query
             if include_references:
                 payload["include_references"] = True
+            if only_context:
+                payload["only_context"] = True
             if retriever_specific_config:
                 payload["retriever_specific_config"] = retriever_specific_config
             response = await self.client.post(endpoint, json=payload, headers=self._get_headers())
@@ -1033,6 +1036,8 @@ class CogneeClient:
                     kwargs["code_query"] = code_query
                 if include_references:
                     kwargs["include_references"] = True
+                if only_context:
+                    kwargs["only_context"] = True
                 if retriever_specific_config:
                     kwargs["retriever_specific_config"] = retriever_specific_config
                 return await self.cognee.recall(query_text=query_text, **kwargs)
@@ -1082,8 +1087,11 @@ class CogneeClient:
         session_ids: list[str] | None = None,
         build_global_context_index: bool = False,
         build_truth_subspace: bool = False,
+        dataset_id: UUID | None = None,
     ) -> dict[str, Any]:
         """Run the improve loop and return the ImproveResult as a JSON-shaped dict.
+
+        ``dataset_id`` takes precedence over ``dataset_name``.
 
         Both modes return the same shape: ``status`` plus one ``stages`` entry
         per stage (name, status, reason, counts). An older server that still
@@ -1092,6 +1100,8 @@ class CogneeClient:
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/improve"
             payload: dict[str, Any] = {"dataset_name": dataset_name}
+            if dataset_id:
+                payload["dataset_id"] = str(dataset_id)
             if session_ids:
                 payload["session_ids"] = session_ids
             if build_global_context_index:
@@ -1103,7 +1113,7 @@ class CogneeClient:
             return response.json()
         else:
             with redirect_stdout(sys.stderr):
-                kwargs: dict[str, Any] = {"dataset": dataset_name}
+                kwargs: dict[str, Any] = {"dataset": dataset_id or dataset_name}
                 if session_ids:
                     kwargs["session_ids"] = session_ids
                 if build_global_context_index:
