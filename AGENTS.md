@@ -31,7 +31,7 @@ This document summarizes how to work with the cognee repository: how it’s orga
 - `cognee-frontend/`: Next.js UI for local development and demos.
 - `cognee_egress/`: Egress policy and in-process guard (standard library only; `import cognee` loads it). See `docs/egress.md`.
 - `cognee_nanograph/`: nanolance graph adapter and dataset handler, registered from Python with `cognee_nanograph.register()`.
-- `apps/docmem/`: docmem, a document index on nanolance that stores byte ranges and vectors, never passage text.
+- `apps/docmem/`: docmem, a document index that stores byte ranges and vectors, never passage text. It does not import cognee: its store is `apps/docmem/docmem/kb.py` (graph and vector tables written with nanolance).
 - `distributed/deploy/`: One-click deployment templates (Modal, Fly.io, Railway, Render, Daytona).
 - `examples/`: Example scripts demonstrating the public APIs and features (graph, code graph, multimodal, permissions, etc.).
 - `notebooks/`: Jupyter notebooks for demos and tutorials.

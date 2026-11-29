@@ -2,12 +2,13 @@
 
 > At work: see [WORK.md](WORK.md) to set up from a fresh clone and run the decision-model evaluation.
 
-Index local documents into **cognee on nanolance**, keeping only vectors and provenance, never the text.
+Index local documents into **Lance tables written by nanolance**, keeping only vectors and provenance, never the text.
+docmem does not need cognee or Ladybug: its store is `docmem/kb.py` (see *The store*).
 Questions are answered by reading the cited byte ranges back from the files. Your OpenAI-compatible
 server writes the answers.
 
 ```
-docmem scan  corpus/  ──JSON lines──▶  docmem index --db kb/      (cognee: Ladybug graph + Lance vectors)
+docmem scan  corpus/  ──JSON lines──▶  docmem index --db kb/      (graph + vector tables, written by nanolance)
                                               ▲
 docmem ask / docmem eval  ── vector search ───┘ ── file:// offset+length ──▶ text ──▶ your chat model
 ```
@@ -15,11 +16,23 @@ docmem ask / docmem eval  ── vector search ───┘ ── file:// offse
 ## Setup
 
 ```sh
-uv venv && source .venv/bin/activate
-uv pip install -e ../.. -e <nanolance>/bindings/python -e .      # ../.. is this cognee fork
+bash tools/work/setup.sh      # .venv with nanolance, cognee-egress and docmem; fetches the embedding model
 ```
 
-The two cognee changes the app needs are in this fork, on this branch (see *What changed in cognee*).
+or by hand:
+
+```sh
+uv venv && source .venv/bin/activate
+uv pip install <nanolance>/bindings/python ../../cognee_egress -e .
+```
+
+Everything installed is in `pyproject.toml`: nanolance, cognee-egress (this repository, standard library only),
+numpy, pyarrow, pydantic, filelock, fastembed, openai, mwparserfromhell and rdflib, plus their own dependencies,
+about 45 packages in all. `azure-identity` is optional (`docmem[entra]`). The repository's `cognee` package is not
+installed.
+
+A server behind a corporate TLS proxy: set `DOCMEM_CA_BUNDLE` to the PEM file of the CA certificates to trust for the
+calls to `--api-base` (chat and embeddings).
 
 ## Use
 
@@ -95,6 +108,11 @@ A passage's identity is (file, SHA-256 of its bytes, occurrence). On a re-run:
 - Vanished passages are deleted from the graph and the vector tables.
 
 ## Measured (this sandbox: 4 slow CPU cores, no GPU)
+
+These numbers were taken with docmem 0.1, which stored through cognee (Ladybug graph); the index size row is that
+version's. On this repository's `docs/` (13 files, 133 passages) docmem 0.2 indexed in 19.5 s instead of 28.6 s and
+answered the 24 retrievals of `examples/parity_questions.txt` in 1.1 s instead of 15.4 s, with identical results
+(`tools/parity.py`, 2026-11-29).
 
 Test corpus: `tools/make_wiki_corpus.py` builds 6 markdown files of ~650 KB each (4.0 MB in all). Each holds 8 long
 Wikipedia articles, with 2,359 headings in total. `examples/wiki_questions.jsonl` has 30 questions: 22 single-fact,
@@ -330,16 +348,29 @@ docmem decide-check                     # one request: prints the parsed answer 
 - **Python:** `Decider.from_env(cache=Path("kb/decider_cache.jsonl")).decide(state, {"safe": {"type": "noul", "instructions": "Is it safe?"}})`
   returns `{name: Decision}` with `p_yes`, `probabilities`, `score`, `choice`, `confidence` and `raw`.
 
-## What changed in cognee (this fork)
+## The store
 
-1. **`DataPoint.metadata["store_index_text"] = False`** (LanceDB adapter): the index field is embedded, and the vector
-   row is stored with an empty `text`.
-2. **`Field(exclude=True)`** now survives `copy_model`. The graph-node copy can still be read for embedding, but
-   `model_dump()` leaves the field out, so graph adapters do not store it. Test:
-   `cognee/tests/unit/modules/storage/test_copy_model_exclude.py`.
+Since 0.2 docmem writes its own store, `docmem/kb.py`, instead of going through cognee and its Ladybug graph. It keeps
+the part of cognee's model docmem used, and nothing else:
 
-Cognee's own retrievers (`CHUNKS`, `RAG_COMPLETION`, …) expect stored chunk text. So `ask` does its own retrieval over
-cognee's stores: a vector search, then the graph nodes, then a read of the file.
+- **Tables**, Lance format, written by nanolance under `<db>/store/`: `graph_nodes` (id, type, name, properties as JSON),
+  `graph_edges` (source, relationship, target, properties) and one vector table per index field, `<Type>_<field>`, of
+  ids and vectors only. The keyword index stays where it was, under `<db>/system/databases/`.
+- **DataPoint**: a node's id derives from its `identity_fields`; a field holding another node (or a list of them) is
+  an edge named after the field; each `index_fields` field is embedded; a `Field(exclude=True)` field is embedded but
+  never stored. Vector rows never hold text, so passage text is in no table (`tools/check_no_text.py`).
+- **Embeddings** as cognee made them: fastembed locally or an OpenAI-compatible server; an empty text gets a zero
+  vector, and a text longer than the local model takes at once is embedded as two overlapping halves, averaged,
+  rather than cut off.
+- **No Cypher.** The graph patterns docmem matched (one or two hops by relationship name, node ids and node types) are
+  `KB.edges()` calls.
+- **Writes** hold a file lock in `<db>/store/`; reads take none. Single user.
+
+An index built by docmem 0.1 (cognee) is refused with a message: index into a new `--db`.
+
+`tools/parity.py` runs two docmem installations over one corpus (index, re-index, retrieval, then an edit with
+`--prune`) and reports where they differ. Against 0.1 on this repository's `docs/`: the same nodes, the same update
+counts after the edit, and the same top-10 passages and distances for all 24 questions, before and after.
 
 ## Alignment with a model DB
 

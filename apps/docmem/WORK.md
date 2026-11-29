@@ -7,7 +7,8 @@ This is the short path to build docmem from a fresh clone and run the decision-m
 
 - git, [uv](https://docs.astral.sh/uv/getting-started/installation/), a C++17 compiler (gcc, clang or MSVC):
   nanolance is built from source during setup.
-- Network access to PyPI and github.com (setup only).
+- Network access, during setup only, to PyPI (or your package index), github.com (to build nanolance from
+  source) and huggingface.co (the embedding model, fetched once).
 - A Foundry resource with a **Microsoft-Decision-1** deployment, and its endpoint plus an API key (or Entra ID
   sign-in with `az login`).
 
@@ -22,11 +23,12 @@ cd cppognee
 bash apps/docmem/tools/work/setup.sh
 ```
 
-This creates `apps/docmem/.venv` with cognee (this repository), nanolance (built from
-`yoavbendor/nanolance@main`) and docmem, installs Ladybug's JSON extension, then checks the three import.
-Variables, all optional: `DOCMEM_VENV` (venv path), `DOCMEM_PYTHON` (default 3.12),
-`LADYBUG_EXTENSION_REPO` (default `https://extension.ladybugdb.com/`), and where nanolance comes from,
-`NANOLANCE_INSTALL`:
+This creates `apps/docmem/.venv` with nanolance (built from `yoavbendor/nanolance@main`), cognee-egress and
+docmem, fetches the embedding model, then checks that they import. cognee and Ladybug are not installed (since
+docmem 0.2; the packages are listed in `apps/docmem/pyproject.toml`, about 45 with their dependencies).
+Variables, all optional: `DOCMEM_VENV` (venv path), `DOCMEM_PYTHON` (default 3.12), `DOCMEM_EMBED_MODEL`
+(the fastembed model fetched at setup, default `BAAI/bge-small-en-v1.5`; `none` skips it when you provision
+the model yourself under `FASTEMBED_CACHE_PATH`), and where nanolance comes from, `NANOLANCE_INSTALL`:
 
 | `NANOLANCE_INSTALL` | nanolance is | needs |
 |---|---|---|
@@ -61,7 +63,9 @@ mirror must carry full history, not a shallow copy.
 
 Setup then runs in a network namespace that can reach only the policy's `install` hosts; the evaluation
 runs where only the `runtime` hosts are reachable, so the decider host must be listed there with role
-`decider`. Without user namespaces (`unshare -rn true` fails), skip the `isolate` wrapper: the policy
+`decider`. The embedding model is fetched during setup, so its host (huggingface.co, or the mirror
+`HF_ENDPOINT` names) is needed in `install` only; Ladybug's extension host is no longer needed at all. A server
+behind a TLS-inspecting proxy: set `DOCMEM_CA_BUNDLE` to the CA file to trust for the LLM and embedding calls. Without user namespaces (`unshare -rn true` fails), skip the `isolate` wrapper: the policy
 still applies inside Python. Details and limits: `docs/egress.md`.
 
 ## 2. Point it at Decision-1

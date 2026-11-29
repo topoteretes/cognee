@@ -90,7 +90,7 @@ This repository is a fork of [topoteretes/cognee](https://github.com/topoteretes
 
 - **nanolance graph backend** (`cognee_nanograph`): an alternative graph store in nanolance's Lance tables. Opt-in and Python only. See [nanolance graph backend](#nanolance-graph-backend).
 - **Egress control** (`cognee_egress`): one JSON policy that limits the hosts, ports and programs Cognee may use. See [Egress control](#egress-control).
-- **docmem** (`apps/docmem`): a document index that keeps vectors and byte-range pointers into the files, never the passage text. See [apps/docmem/README.md](apps/docmem/README.md).
+- **docmem** (`apps/docmem`): a document index that keeps vectors and byte-range pointers into the files, never the passage text. Since 0.2 it does not use cognee: it writes its own graph and vector tables with nanolance, and installs about 45 packages instead of cognee's 168. See [apps/docmem/README.md](apps/docmem/README.md).
 - **Core changes** these depend on: provider endpoints are checked against the egress policy at startup; a graph provider that is not built in uses the dataset handler of the same name; and a field marked `exclude=True` survives `copy_model`.
 
 ## Quickstart
@@ -297,7 +297,7 @@ nanolance is a private project. Its repository, `yoavbendor/nanolance`, is not p
 
 ### What nanolance is
 
-nanolance is a storage library for tables in [Lance](https://lancedb.github.io/lance/) format, a columnar, versioned file format. Its core is C++17, with Python bindings in `bindings/python` (the `nanolance` package). The bindings include a `nanolance.lancedb` module, which serves cognee's vector store from nanolance. docmem uses that module; the graph backend does not need it.
+nanolance is a storage library for tables in [Lance](https://lancedb.github.io/lance/) format, a columnar, versioned file format. Its core is C++17, with Python bindings in `bindings/python` (the `nanolance` package). The bindings include a `nanolance.lancedb` module with LanceDB's table API. docmem writes its own store with it; the graph backend does not need it.
 
 The build needs a C++17 compiler and three libraries, nanoarrow, zstd and CLI11, plus two private repositories, `nanom` and `nanos3reader`, which are fetched at pinned commits. Those private dependencies affect only building nanolance, not using the cognee adapter.
 
