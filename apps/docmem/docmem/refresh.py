@@ -67,9 +67,6 @@ def main(argv=None):
     a.enrich, a.prune = True, False
 
     async def go():
-        import cognee
-
-        await cognee.run_migrations()
         graph, _ = await store.engines()
         gaps, files = await open_gaps(graph)
         order = sorted(gaps, key=lambda u: -len(gaps[u]))[: a.max_docs]

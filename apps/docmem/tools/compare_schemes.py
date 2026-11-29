@@ -32,17 +32,16 @@ async def doc_concepts(db: Path, scheme: str):
     from docmem import store
 
     graph, _ = await store.engines()
-    rows = await graph.query(
-        "MATCH (f:Node)-[r:EDGE]->(c:Node) WHERE f.type = 'DocFile' AND c.type = 'DocConcept' "
-        "AND r.relationship_name = 'about_concept' RETURN f.id, c.id, c.name, c.properties, r.properties", {})
+    edges = graph.edges(rels=["about_concept"], src_type="DocFile", dst_type="DocConcept")
     titles = {n["id"]: store.node_props(n).get("title") for n in
-              await graph.get_nodes(list({r[0] for r in rows}))}
+              await graph.get_nodes(list({e[0] for e in edges}))}
+    concepts = {n["id"]: store.node_props(n) for n in await graph.get_nodes(list({e[1] for e in edges}))}
     out = defaultdict(list)
-    for fid, cid, cname, cprops, rprops in rows:
-        cp = json.loads(cprops) if isinstance(cprops, str) else (cprops or {})
+    for fid, cid, _, rp in edges:
+        cp = concepts.get(cid, {})
+        cname = cp.get("name")
         if cp.get("scheme") != scheme:
             continue
-        rp = json.loads(rprops) if isinstance(rprops, str) else (rprops or {})
         out[titles.get(fid)].append((float(rp.get("score", 0)), cname))
     return {t: sorted(v, reverse=True) for t, v in out.items() if t}
 
@@ -76,9 +75,6 @@ def main():
     report = {"category_pairs": len(same), "random_pairs": len(rand)}
 
     async def go():
-        import cognee
-
-        await cognee.run_migrations()
         for scheme in a.schemes.split(","):
             dc = await doc_concepts(a.db, scheme)
             top3 = {t: {c for _, c in v[:3]} for t, v in dc.items()}

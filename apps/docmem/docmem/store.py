@@ -1,92 +1,83 @@
-"""The cognee side: configuration, the DataPoint types, and reads from cognee's graph and vector stores.
+"""The store side: configuration, the DataPoint types, and the graph and vector store (docmem.kb).
 
-One database directory holds everything (``--db``): cognee's relational DB, its Ladybug graph and its
-vector tables (Lance, written by nanolance), plus ``docmem.json``, which pins the embedding model the
-index was built with (questions must be embedded with the same one). No API key is ever written there.
+One database directory holds everything (``--db``): the graph and vector tables under ``store/``
+(Lance, written by nanolance), the keyword index under ``system/``, and ``docmem.json``, which pins the
+embedding model the index was built with (questions must be embedded with the same one). No API key is
+ever written there.
 
 What is stored, per document: a DocFile node (URI, SHA-256, size, title), a DocSection node per
 heading (heading path, byte offset and length, line) and a DocPassage node per passage (byte offset
 and length, lines, SHA-256 of the bytes), with edges passage -> section -> file. The vector tables hold
 one vector per passage (the embedding of "heading path + passage text") and per section (its heading
-path). Passage text is in neither store: DocPassage marks its embedded field as not stored (cognee's
-``store_index_text``) and excludes it from the graph node.
+path). Passage text is in neither store: DocPassage's embedded field is excluded from the graph node,
+and vector rows hold only an id and a vector.
 """
 import json
-import os
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-NLSITE = Path(__file__).with_name("_nlsite")
 PASSAGES = "DocPassage_embed_text"
 SECTIONS = "DocSection_path"
-DATASET = "docmem"
+STORE_FORMAT = "kb1"  # docmem.kb tables; an index without it was built through cognee and Ladybug
 
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
-def embedding_env(spec: str, dims: int | None, api_base: str | None, api_key: str | None) -> dict:
-    """Environment for cognee's embedding engine. spec: "fastembed:<model>" (local, no key) or
-    "openai:<model>" (the OpenAI-compatible server at api_base)."""
+def embed_dims(spec: str, dims: int | None) -> int:
+    """The vector size of ``spec``: "fastembed:<model>" (local, no key) or "openai:<model>" (the
+    OpenAI-compatible server at --api-base, which needs --embed-dims)."""
     kind, _, model = spec.partition(":")
     if kind == "fastembed":
         if dims is None:
             from fastembed import TextEmbedding
 
             dims = next(m["dim"] for m in TextEmbedding.list_supported_models() if m["model"] == model)
-        return {"EMBEDDING_PROVIDER": "fastembed", "EMBEDDING_MODEL": model, "EMBEDDING_DIMENSIONS": str(dims)}
+        return dims
     if kind == "openai":
-        if not api_base:
-            raise SystemExit("docmem: an openai: embedding model needs --api-base (or DOCMEM_API_BASE)")
         if dims is None:
             raise SystemExit("docmem: an openai: embedding model needs --embed-dims (e.g. 1536)")
-        env = {"EMBEDDING_PROVIDER": "openai_compatible", "EMBEDDING_MODEL": model,
-               "EMBEDDING_DIMENSIONS": str(dims), "EMBEDDING_ENDPOINT": api_base}
-        if api_key:
-            env["EMBEDDING_API_KEY"] = api_key
-        return env
+        return dims
     raise SystemExit(f"docmem: unknown embedding model {spec!r}: use fastembed:<model> or openai:<model>")
 
 
-def configure(db: Path, embed: str | None = None, embed_dims: int | None = None, api_base: str | None = None,
+_kb = None
+
+
+def configure(db: Path, embed: str | None = None, embed_dims_: int | None = None, api_base: str | None = None,
               api_key: str | None = None, create: bool = False) -> dict:
-    """Point cognee at ``db`` and its pinned embedding model. Must run before cognee is imported."""
-    if "cognee" in sys.modules:
-        raise RuntimeError("docmem.store.configure must run before cognee is imported")
+    """Open the index at ``db`` (creating it with ``create``) with its pinned embedding model."""
+    global _kb
+    from . import kb
+
     db = db.resolve()
     cfg_path = db / "docmem.json"
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text())
-        if embed and (embed != cfg["embed"] or (embed_dims and embed_dims != cfg["dims"])):
+        if cfg.get("store") != STORE_FORMAT:
+            raise SystemExit(f"docmem: {db} was built through cognee (Ladybug graph); this docmem reads only "
+                             f"its own store: index into a new --db")
+        if embed and (embed != cfg["embed"] or (embed_dims_ and embed_dims_ != cfg["dims"])):
             raise SystemExit(f"docmem: {db} was built with {cfg['embed']} ({cfg['dims']} dims); "
                              f"a different model needs a new --db")
     elif create:
         embed = embed or "fastembed:BAAI/bge-small-en-v1.5"
-        env = embedding_env(embed, embed_dims, api_base, api_key)
-        cfg = {"protocol": 1, "embed": embed, "dims": int(env["EMBEDDING_DIMENSIONS"]),
-               "vector_backend": os.environ.get("DOCMEM_VECTOR_BACKEND", "nanolance")}
+        cfg = {"protocol": 1, "store": STORE_FORMAT, "embed": embed, "dims": embed_dims(embed, embed_dims_)}
         db.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
     else:
         raise SystemExit(f"docmem: no index at {db} (run docmem index first)")
-
-    os.environ["DOCMEM_VECTOR_BACKEND"] = cfg["vector_backend"]
-    os.environ.update(embedding_env(cfg["embed"], cfg["dims"], api_base, api_key))
-    os.environ.update({
-        "TELEMETRY_DISABLED": "1",
-        "DATA_ROOT_DIRECTORY": str(db / "data"),
-        "SYSTEM_ROOT_DIRECTORY": str(db / "system"),
-        "ENABLE_BACKEND_ACCESS_CONTROL": "false",
-        "PYTHONPATH": os.pathsep.join(filter(None, [str(NLSITE), os.environ.get("PYTHONPATH")])),
-    })
-    os.environ.setdefault("LOG_LEVEL", "ERROR")
-    if cfg["vector_backend"] == "nanolance":
-        import nanolance.lancedb
-
-        nanolance.lancedb.install_as_lancedb()
+    _kb = kb.KB(db, kb.Embedder(cfg["embed"], cfg["dims"], api_base, api_key))
     return cfg
+
+
+def kb_():
+    """The store ``configure`` opened."""
+    if _kb is None:
+        raise RuntimeError("docmem.store.configure has not run")
+    return _kb
 
 
 _models = None
@@ -94,12 +85,12 @@ _models = None
 
 def models():
     """The DataPoint types (DocFile, DocSection, DocPassage, DocEntity, DocSummary, DocTopic, DocGap,
-    DocTarget),
-    defined once cognee is importable."""
+    DocTarget)."""
     global _models
     if _models is None:
-        from cognee.low_level import DataPoint
         from pydantic import Field
+
+        from .kb import DataPoint
 
         class DocTopic(DataPoint):
             name: str  # LLM-derived; one node per normalized name, shared by documents
@@ -163,12 +154,11 @@ def models():
             # text the extractor makes from the source whose hash is doc_sha256 (a wiki revision)
             extractor: str = ""
             doc_sha256: str = ""
-            # embedded, then dropped: not in the graph node (exclude) and not in the vector row
+            # embedded, then dropped: not in the graph node (exclude); vector rows never hold text
             embed_text: str = Field(default="", exclude=True)
             section: DocSection
             mentions: list[DocEntity] = []
-            metadata: dict = {"index_fields": ["embed_text"], "identity_fields": ["key"],
-                              "store_index_text": False}
+            metadata: dict = {"index_fields": ["embed_text"], "identity_fields": ["key"]}
 
         class DocSummary(DataPoint):
             name: str
@@ -208,7 +198,7 @@ def self_target(doc: dict):
 
 
 def key(*parts) -> str:
-    """Identity value: a hash, since cognee normalizes identity strings (case, punctuation)."""
+    """Identity value: a hash of the parts, so keys are fixed-length whatever the URI or text."""
     import hashlib
 
     return hashlib.sha256("\0".join(map(str, parts)).encode()).hexdigest()
@@ -237,10 +227,8 @@ def read_span(uri: str, offset: int, length: int, sha256: str | None = None):
 
 
 async def engines():
-    from cognee.infrastructure.databases.graph import get_graph_engine
-    from cognee.infrastructure.databases.vector import get_vector_engine_async
-
-    return await get_graph_engine(), await get_vector_engine_async()
+    """(graph, vector): the one store, in both roles."""
+    return kb_(), kb_()
 
 
 def node_props(node: dict) -> dict:

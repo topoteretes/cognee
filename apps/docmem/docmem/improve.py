@@ -240,7 +240,7 @@ def budget_spent(chat: Chat, max_calls: int | None) -> bool:
     return max_calls is not None and chat.usage["calls"] >= max_calls
 
 
-# ---- DataPoint types (defined once cognee is importable) ----
+# ---- DataPoint types ----
 
 _models = None
 
@@ -249,7 +249,7 @@ def models():
     """(DocConcept, DocCategory)."""
     global _models
     if _models is None:
-        from cognee.low_level import DataPoint
+        from .kb import DataPoint
 
         class DocConcept(DataPoint):
             """One real-world thing that several entity records describe (improve)."""
@@ -270,7 +270,7 @@ def models():
     return _models
 
 
-# ---- cognee side ----
+# ---- store side ----
 
 async def load(graph, type_name: str) -> list[dict]:
     nodes, _ = await graph.get_filtered_graph_data([{"type": [type_name]}], include_edges=False)
@@ -279,10 +279,8 @@ async def load(graph, type_name: str) -> list[dict]:
 
 
 async def embed(texts: list[str]) -> dict[str, list[float]]:
-    from cognee.infrastructure.databases.vector.embeddings import get_embedding_engine
-
     uniq = sorted(set(texts))
-    vectors = await get_embedding_engine().embed_text(uniq)
+    vectors = await store.kb_().embed_text(uniq)
     return dict(zip(uniq, vectors))
 
 
@@ -306,29 +304,15 @@ async def ask_pairs(chat: Chat, pairs: list[tuple[dict, dict]], max_calls: int |
 
 
 async def write(nodes: list, edges: list) -> None:
-    """One cognee pipeline run: the DataPoints and the custom edges, graph and vectors."""
-    import cognee
-    from cognee.modules.pipelines import Task
-    from cognee.tasks.storage import add_data_points
-
-    async def store_batch(items, ctx=None):
-        await add_data_points(nodes, ctx=ctx, index_edges=False, custom_edges=edges or None)
-        return []
-
-    result = await cognee.run_custom_pipeline(tasks=[Task(store_batch, needs_llm=False)],
-                                              data=[{"batch": 0}], dataset=store.DATASET)
-    for run in (result or {}).values():
-        status = str(getattr(run, "status", ""))
-        if "Errored" in status or "ERRORED" in status:
-            raise SystemExit(f"docmem improve: the cognee pipeline failed: {getattr(run, 'payload', run)}")
+    """One store write: the DataPoints and the custom edges, graph and vectors."""
+    graph = store.kb_()
+    with graph.writing():
+        await graph.add_data_points(nodes, custom_edges=edges or None)
 
 
 async def run(a) -> dict:
-    import cognee
-
     t0 = time.time()
     chat = Chat(a.api_base, a.api_key, a.model)
-    await cognee.run_migrations()
     graph, vector = await store.engines()
     DocConcept, DocCategory = models()
     st = Counter()

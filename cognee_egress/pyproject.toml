@@ -1,0 +1,17 @@
+# cognee_egress on its own: the egress policy and guard (standard library only), so docmem can use it
+# without installing cognee. cognee's own wheel still ships the same package (root pyproject.toml).
+[project]
+name = "cognee-egress"
+version = "0.1.0"
+description = "One policy file for the hosts, ports and programs a process may use (see docs/egress.md)"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "cognee_egress" = "." }
+packages = ["cognee_egress"]

@@ -265,9 +265,7 @@ async def _model_elements(graph, vector, model_name: str):
                          "line": s.get("line"), "path": s["path"], "passages": [],
                          "offset": int(s["offset"]), "length": int(s["length"])})
     sids = [e["section_id"] for e in elements]
-    pairs = await graph.query(
-        "MATCH (p:Node)-[r:EDGE]->(s:Node) WHERE r.relationship_name = 'section' AND s.id IN $sids "
-        "RETURN p.id, s.id", {"sids": sids}) if sids else []
+    pairs = [(p, s) for p, s, _, _ in graph.edges(rels=["section"], dst=sids)] if sids else []
     by_sid = {e["section_id"]: e for e in elements}
     pid_list = []
     for pid, sid in pairs:
@@ -390,7 +388,7 @@ def _query_model(db: Path, model_name: str, question: str, n: int, max_bytes: in
         have = [e for e in elements if e["vec_rows"]]
         if not have:
             return []
-        q = np.asarray((await vector.embedding_engine.embed_text([question]))[0], dtype=np.float32)
+        q = np.asarray((await vector.embed_text([question]))[0], dtype=np.float32)
         q /= np.linalg.norm(q) or 1
         cent = _normalize(np.stack([mat[e["vec_rows"]].mean(axis=0) for e in have]))
         sims = cent @ q

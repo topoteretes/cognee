@@ -30,7 +30,7 @@ from pathlib import Path
 
 from . import store
 from .model_export import export_db
-from .ontology import _check_pipeline, nodes_of_type
+from .ontology import nodes_of_type
 
 NOMOGRAPH = "nomograph-sysml"
 ERROR_CHECKS = frozenset({"DanglingReferences", "MetamodelConformance"})
@@ -81,10 +81,10 @@ def select_gaps(rows: list[dict], check: str | None, under: str | None) -> list[
 
 
 def finding_type():
-    """The ModelFinding DataPoint, defined once cognee is importable (as store.models())."""
+    """The ModelFinding DataPoint (as store.models())."""
     global _finding_type
     if _finding_type is None:
-        from cognee.low_level import DataPoint
+        from .kb import DataPoint
 
         class ModelFinding(DataPoint):
             name: str  # the element's qualified name
@@ -123,11 +123,7 @@ def run_nomograph(binary: str, index: dict) -> dict:
 
 
 async def write_findings(model: str, findings: list[Finding], section_of: dict) -> dict:
-    """Replace the model's ModelFinding nodes with these, in one cognee pipeline run."""
-    import cognee
-    from cognee.modules.pipelines import Task
-    from cognee.tasks.storage import add_data_points
-
+    """Replace the model's ModelFinding nodes with these, in one store write."""
     ModelFinding = finding_type()
     graph, _ = await store.engines()
     old = [n["id"] for n in await nodes_of_type(graph, "ModelFinding") if n.get("model") == model]
@@ -158,17 +154,11 @@ async def write_findings(model: str, findings: list[Finding], section_of: dict) 
                 (str(node.id), str(sid), "about", {"edge_text": f"{f.check}: {f.element}"})
             )
 
-    async def store_batch(items, ctx=None):
+    with graph.writing():
         if old:
             await graph.delete_nodes(old)
         if nodes:
-            await add_data_points(nodes, ctx=ctx, graph_only=True, custom_edges=edges or None)
-        return []
-
-    result = await cognee.run_custom_pipeline(
-        tasks=[Task(store_batch, needs_llm=False)], data=[{"batch": 0}], dataset=store.DATASET
-    )
-    _check_pipeline(result, "model-check")
+            await graph.add_data_points(nodes, graph_only=True, custom_edges=edges or None)
     return {
         "stored": len(nodes),
         "replaced": len(old),

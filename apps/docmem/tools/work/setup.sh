@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Set up docmem from a fresh clone of cppognee: one venv with cognee (this repo), nanolance and docmem.
+# Set up docmem from a fresh clone of cppognee: one venv with cognee-egress, nanolance and docmem. cognee
+# itself is not installed: docmem writes its own store with nanolance.
 # Run from anywhere inside the clone:  bash apps/docmem/tools/work/setup.sh
 # Needs: git, uv (https://docs.astral.sh/uv/) and network access to your package index; to build nanolance
 # from source also a C++17 compiler and access to the nanolance git repository.
-# Variables (all optional): DOCMEM_VENV, DOCMEM_PYTHON (3.12), LADYBUG_EXTENSION_REPO
-# (https://extension.ladybugdb.com/), and where nanolance comes from, NANOLANCE_INSTALL:
+# Variables (all optional): DOCMEM_VENV, DOCMEM_PYTHON (3.12), and where nanolance comes from,
+# NANOLANCE_INSTALL:
 #   git (default)   build it from NANOLANCE_GIT_URL (the GitHub repo; set your mirror's URL) at NANOLANCE_REF (main)
 #   index           `nanolance` from your package index (an Artifactory that carries it)
 #   <path>.whl      that wheel file (a version your index does not carry yet)
+# DOCMEM_EMBED_MODEL: the fastembed model fetched now, so the runtime never downloads it (default
+# BAAI/bge-small-en-v1.5; "none" skips it, for a model you provision yourself under FASTEMBED_CACHE_PATH).
 # With COGNEE_EGRESS_POLICY set, the whole setup runs isolated (no network except the policy's "install"
 # hosts, through cognee_egress.isolate); see docs/egress.md.
 set -euo pipefail
@@ -16,6 +19,7 @@ docmem="$(cd "$here/../.." && pwd)"
 repo="$(cd "$docmem/../.." && pwd)"
 venv="${DOCMEM_VENV:-$docmem/.venv}"
 python="${DOCMEM_PYTHON:-3.12}"
+embed_model="${DOCMEM_EMBED_MODEL:-BAAI/bge-small-en-v1.5}"
 nanolance_url="${NANOLANCE_GIT_URL:-https://github.com/yoavbendor/nanolance}"
 nanolance_ref="${NANOLANCE_REF:-main}"
 nanolance_install="${NANOLANCE_INSTALL:-git}"
@@ -28,7 +32,6 @@ case "$nanolance_install" in
          nanolance_from="wheel $nanolance_spec" ;;
   *) echo "NANOLANCE_INSTALL must be git, index or a path to a .whl file, not '$nanolance_install'"; exit 1 ;;
 esac
-ladybug_repo="${LADYBUG_EXTENSION_REPO:-https://extension.ladybugdb.com/}"
 
 if [ -n "${COGNEE_EGRESS_POLICY:-}" ] && [ -z "${COGNEE_SETUP_ISOLATED:-}" ]; then
   echo "== isolated install: only the 'install' hosts of $COGNEE_EGRESS_POLICY are reachable"
@@ -47,25 +50,23 @@ echo "== venv: $venv (Python $python)"
 uv venv --clear --python "$python" "$venv"
 py="$venv/bin/python"; [ -x "$py" ] || py="$venv/Scripts/python.exe"
 
-echo "== cognee (this repository, editable)"
-uv pip install --python "$py" -e "$repo"
-echo "== nanolance ($nanolance_from)"
-uv pip install --python "$py" "$nanolance_spec"
-echo "== docmem (editable)"
-uv pip install --python "$py" -e "$docmem"
+echo "== nanolance ($nanolance_from), cognee-egress and docmem (editable)"
+uv pip install --python "$py" "$nanolance_spec" "$repo/cognee_egress" -e "$docmem"
 
-echo "== Ladybug JSON extension (installed now, so the runtime never downloads it)"
-"$py" - "$ladybug_repo" <<'PY'
-import os, sys, tempfile
-import ladybug
-conn = ladybug.Connection(ladybug.Database(os.path.join(tempfile.mkdtemp(), "db")))
-conn.execute(f"INSTALL JSON FROM '{sys.argv[1]}';")
-conn.execute("LOAD EXTENSION JSON;")
-print("installed from", sys.argv[1])
+if [ "$embed_model" != none ]; then
+  echo "== embedding model $embed_model (fetched now, so the runtime never downloads it)"
+  "$py" - "$embed_model" <<'PY'
+import os, sys
+from fastembed import TextEmbedding
+from huggingface_hub import constants
+cache = os.environ.get("FASTEMBED_CACHE_PATH") or constants.HF_HUB_CACHE  # where docmem looks (docmem/kb.py)
+TextEmbedding(model_name=sys.argv[1], cache_dir=cache)
+print("cached in", cache)
 PY
+fi
 
 echo "== check"
-"$py" -c "import cognee, nanolance, docmem; print('cognee', cognee.__version__ if hasattr(cognee,'__version__') else '?', '| nanolance', nanolance.__version__, '| docmem', docmem.__version__)"
+"$py" -c "import nanolance, docmem; print('nanolance', nanolance.__version__, '| docmem', docmem.__version__)"
 "$py" -m docmem --help | head -3
 echo
 echo "Done. Next: set the decision-model variables and run"

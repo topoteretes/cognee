@@ -169,13 +169,9 @@ def walk(source: DumpSource, doc_cats: set[str], depth: int) -> tuple[dict[str, 
 
 async def document_categories() -> dict[str, set[str]]:
     """{document title: the category names its DocFile links to with in_category}."""
-    import cognee
-
-    await cognee.run_migrations()
     graph, _ = await store.engines()
     docs = await nodes_of_type(graph, "DocFile")
-    rows = await graph.query(
-        "MATCH (f:Node)-[r:EDGE]->(t:Node) WHERE r.relationship_name = 'in_category' RETURN f.id, t.id")
+    rows = [(f, t) for f, t, _, _ in graph.edges(rels=["in_category"])]
     tids = sorted({str(t) for _, t in rows})
     names = {str(n["id"]): store.node_props(n)["name"] for n in await graph.get_nodes(tids)} if tids else {}
     cats: dict[str, set[str]] = defaultdict(set)

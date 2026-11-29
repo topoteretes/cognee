@@ -82,9 +82,11 @@ async def link_neighbours(graph, passage_ids: list[str]):
     (passages linking to it) and {target name: support} (distinct given passages linking to it)."""
     if not passage_ids:
         return {}, {}, {}
-    rows = await graph.query(
-        "MATCH (p:Node)-[r:EDGE]->(t:Node) WHERE p.id IN $ids AND r.relationship_name = 'links_to' "
-        "RETURN p.id, t.id, t.name", {"ids": passage_ids})
+    links = graph.edges(rels=["links_to"], src=passage_ids)
+    if not links:
+        return {}, {}, {}
+    names = {n["id"]: n["name"] for n in await graph.get_nodes(sorted({t for _, t, _, _ in links}))}
+    rows = [(p, t, names[t]) for p, t, _, _ in links if t in names]
     targets = {tid: name for _, tid, name in rows}
     if not targets:
         return {}, {}, {}
@@ -94,17 +96,17 @@ async def link_neighbours(graph, passage_ids: list[str]):
     tids = list(targets)
     via, degree = {}, {}
     # other passages linking to the same targets
-    for pid, tid in await graph.query(
-            "MATCH (q:Node)-[r:EDGE]->(t:Node) WHERE t.id IN $tids AND r.relationship_name = 'links_to' "
-            "AND q.type = 'DocPassage' RETURN q.id, t.id", {"tids": tids}):
+    for pid, tid, _, _ in graph.edges(rels=["links_to"], dst=tids, src_type="DocPassage"):
         degree[targets[tid]] = degree.get(targets[tid], 0) + 1
         via.setdefault(pid, []).append(targets[tid])
-    # passages of documents that are the targets
-    for pid, tid in await graph.query(
-            "MATCH (f:Node)-[r:EDGE]->(t:Node) WHERE t.id IN $tids AND r.relationship_name = 'is_target' "
-            "MATCH (p:Node)-[r1:EDGE]->(s:Node)-[r2:EDGE]->(f) WHERE r1.relationship_name = 'section' "
-            "AND r2.relationship_name = 'doc' RETURN p.id, t.id", {"tids": tids}):
-        via.setdefault(pid, []).append(targets[tid] + " (its article)")
+    # passages of documents that are the targets: p -section-> s -doc-> f -is_target-> t
+    target_of = {}
+    for f, tid, _, _ in graph.edges(rels=["is_target"], dst=tids):
+        target_of.setdefault(f, []).append(tid)
+    doc_of = {s: f for s, f, _, _ in graph.edges(rels=["doc"], dst=list(target_of))} if target_of else {}
+    for pid, s, _, _ in (graph.edges(rels=["section"], dst=list(doc_of)) if doc_of else []):
+        for tid in target_of[doc_of[s]]:
+            via.setdefault(pid, []).append(targets[tid] + " (its article)")
     for pid in passage_ids:
         via.pop(pid, None)
     return via, degree, {name: len(pids) for name, pids in support.items()}
@@ -131,7 +133,7 @@ async def distances(question: str, cands) -> dict[str, float]:
 
     _, vector = await store.engines()
     rows = await vector.retrieve(store.PASSAGES, list(cands), include_vector=True)
-    q = np.asarray((await vector.embedding_engine.embed_text([question]))[0], dtype=np.float32)
+    q = np.asarray((await vector.embed_text([question]))[0], dtype=np.float32)
     q /= np.linalg.norm(q) or 1
     return {str(r.id): 1 - float(q @ (v := np.asarray(r.payload["vector"], dtype=np.float32)) /
                                  (np.linalg.norm(v) or 1)) for r in rows}
@@ -236,20 +238,24 @@ async def det_links(question: str, cands: dict[str, list[str]], degree: dict[str
     return added
 
 
+async def named_links(graph, passage_ids: list[str]) -> list[tuple]:
+    """The links_to edges out of the given passages: (passage id, target id, target name, edge properties)."""
+    links = graph.edges(rels=["links_to"], src=passage_ids) if passage_ids else []
+    names = {n["id"]: n["name"] for n in await graph.get_nodes(sorted({t for _, t, _, _ in links}))} if links else {}
+    return [(p, t, names[t], props) for p, t, _, props in links if t in names]
+
+
 async def link_idf(graph, names, degree: dict[str, int]) -> dict[str, float]:
     """idf of each target name: log(DocPassages / (1 + passages linking to the target))."""
-    total = (await graph.query("MATCH (p:Node) WHERE p.type = 'DocPassage' RETURN count(p)", {}))[0][0]
+    total = graph.count_nodes("DocPassage")
     return {n: math.log(total / (1 + degree[n])) for n in names}
 
 
 async def outgoing_links(graph, passage_ids: list[str]) -> dict[str, dict[str, str]]:
     """{passage id: {target name: anchor text}} for the links_to edges out of the given passages. The anchor is the
     edge's "anchor" property, or the target's name when the link has none."""
-    rows = await graph.query(
-        "MATCH (p:Node)-[r:EDGE]->(t:Node) WHERE p.id IN $ids AND r.relationship_name = 'links_to' "
-        "RETURN p.id, t.name, r.properties", {"ids": passage_ids})
     out: dict[str, dict[str, str]] = {}
-    for pid, name, props in rows:
+    for pid, _, name, props in await named_links(graph, passage_ids):
         if isinstance(props, str):
             props = json.loads(props)
         out.setdefault(pid, {}).setdefault(name, (props or {}).get("anchor") or name)
@@ -445,7 +451,7 @@ async def pivot_concepts(question: str, scheme: str | None, n: int) -> list[tupl
     names = {x["id"]: x["name"] for x in nodes}
     level = {x["id"]: x.get("level", 0) for x in nodes}
     named = ontology.label_matches(question, names)
-    qv = (await vector.embedding_engine.embed_text([question]))[0]
+    qv = (await vector.embed_text([question]))[0]
     found = sorted(await vector.search(ontology.CONCEPTS, query_text=None, query_vector=list(qv), limit=50),
                    key=lambda r: float(r.score))
     nearest = [str(r.id) for r in found if str(r.id) in names and level[str(r.id)] >= 1][:n]
@@ -544,9 +550,7 @@ async def link_notes(hits) -> list[str]:
     ids = [h["id"] for h in hits]
     if not ids:
         return []
-    rows = await graph.query(
-        "MATCH (p:Node)-[r:EDGE]->(t:Node) WHERE p.id IN $ids AND r.relationship_name = 'links_to' "
-        "RETURN p.id, t.id, t.name", {"ids": ids})
+    rows = [(pid, tid, name) for pid, tid, name, _ in await named_links(graph, ids)]
     pos = {h["id"]: i for i, h in enumerate(hits, 1)}
     doc_of = {i: h["uri"] for i, h in enumerate(hits, 1)}
     by_target, names = {}, {}
@@ -560,9 +564,11 @@ async def link_notes(hits) -> list[str]:
             notes.append(f"{', '.join(f'[{i}]' for i in ps[:-1])} and [{ps[-1]}] all mention {names[tid]}."
                          if len(ps) > 2 else f"[{ps[0]}] and [{ps[1]}] both mention {names[tid]}.")
     # an excerpt linking to the subject of another excerpt's document
-    subj = await graph.query(
-        "MATCH (f:Node)-[r:EDGE]->(t:Node) WHERE t.id IN $tids AND r.relationship_name = 'is_target' "
-        "RETURN f.name, t.id", {"tids": list(by_target)}) if by_target else []
+    subj = []
+    if by_target:
+        is_target = graph.edges(rels=["is_target"], dst=list(by_target))
+        fnames = {n["id"]: n["name"] for n in await graph.get_nodes(sorted({f for f, *_ in is_target}))}
+        subj = [(fnames[f], tid) for f, tid, _, _ in is_target if f in fnames]
     for furi, tid in subj:
         for j, h in enumerate(hits, 1):
             if h["uri"] == furi:
@@ -869,14 +875,15 @@ def stats_main(argv=None):
     cfg = store.configure(a.db)
 
     async def go():
-        graph, vector = await store.engines()
-        out = {"embed": cfg["embed"], "dims": cfg["dims"], "vector_backend": cfg["vector_backend"]}
+        graph, _ = await store.engines()
+        out = {"embed": cfg["embed"], "dims": cfg["dims"], "store": cfg["store"]}
         for t in ("DocFile", "DocSection", "DocPassage", "DocSummary", "DocEntity", "DocTopic", "DocGap"):
-            nodes, _ = await graph.get_filtered_graph_data([{"type": [t]}], include_edges=False)
-            out[t] = len(nodes)
+            out[t] = graph.count_nodes(t)
         size = {}
-        for sub in (a.db / "system" / "databases").iterdir():
-            size[sub.name] = sum(f.stat().st_size for f in ([sub] if sub.is_file() else sub.rglob("*")) if f.is_file())
+        for root in (a.db / "store", a.db / "system" / "databases"):
+            for sub in (root.iterdir() if root.is_dir() else []):
+                size[sub.name] = sum(f.stat().st_size for f in ([sub] if sub.is_file() else sub.rglob("*"))
+                                     if f.is_file())
         out["bytes"] = size
         print(json.dumps(out, indent=1))
 

@@ -31,7 +31,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from . import store
-from .ontology import _check_pipeline, broader_parents, nodes_of_type, scheme_concepts
+from .ontology import broader_parents, nodes_of_type, scheme_concepts
 from .scan_sysml import Element, Ref, _key, parse_model
 
 SCHEME = "sysmlmeta"
@@ -511,29 +511,19 @@ def _section_for(lookup: dict, el: Element) -> dict | None:
 
 
 async def replace_edges(edges: list[tuple]) -> int:
-    """Delete the resolver's edges (its relations and metaclasses) and write the new ones, in one pipeline run.
+    """Delete the resolver's edges (its relations and metaclasses) and write the new ones, in one store write.
     Returns the number deleted. The other relations of the graph are not touched."""
-    import cognee
-    from cognee.infrastructure.databases.provenance import EdgeIdentity
-    from cognee.modules.pipelines import Task
+    from .kb import EdgeIdentity
 
-    counts = {}
-
-    async def store_batch(items, ctx=None):
-        graph, _ = await store.engines()
+    graph, _ = await store.engines()
+    with graph.writing():
         old = []
         for rel in EDGE_RELS:
             old += [EdgeIdentity(source_id=a, target_id=b, relationship_name=name)
                     for a, b, name, _ in await _relation_rows(graph, rel)]
         await graph.delete_edge_triples(old)
         await graph.add_edges(edges)
-        counts["replaced"] = len(old)
-        return []
-
-    result = await cognee.run_custom_pipeline(tasks=[Task(store_batch, needs_llm=False)], data=[{"batch": 0}],
-                                              dataset=store.DATASET)
-    _check_pipeline(result, "model-resolve")
-    return counts["replaced"]
+    return len(old)
 
 
 def statement_edges(found: list[Found]) -> list[tuple[Found, str]]:
@@ -566,9 +556,6 @@ def _parse_files(uris: list[str]):
 
 
 async def resolve_async(db: Path, out) -> dict:
-    import cognee
-
-    await cognee.run_migrations()
     graph, _ = await store.engines()
     _, concepts = await scheme_concepts(graph, SCHEME)
     meta_id = {}
@@ -792,9 +779,7 @@ async def show_async(name: str, out) -> None:
 async def _relation_rows(graph, rel: str) -> list[tuple[str, str, str, dict]]:
     """(source, target, relationship_name, properties) of every edge of relation rel: one per written statement
     (see relation_id). A relation's own name is matched too, for edges written before statements were told apart."""
-    rows = await graph.query(
-        "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE r.relationship_name = $rel OR r.relationship_name STARTS WITH $prefix "
-        "RETURN a.id, b.id, r.relationship_name, r.properties", {"rel": rel, "prefix": rel + RELATION_ID})
+    rows = graph.edges(rels=[rel], rel_prefix=rel + RELATION_ID)
     out = []
     for a, b, name, props in rows:
         p = json.loads(props) if isinstance(props, str) else (props or {})

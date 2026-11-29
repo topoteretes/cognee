@@ -1,4 +1,4 @@
-"""Concepts from an ontology: load a SKOS concept scheme into cognee and classify documents by it.
+"""Concepts from an ontology: load a SKOS concept scheme into docmem's store and classify documents by it.
 
     docmem ontology load --db DB --skos FILE [--scheme NAME] [--query-prefix]
     docmem classify --db DB [--scheme NAME] [--top 3] [--min-sim 0.0] [--level doc|section|both]
@@ -176,16 +176,16 @@ def label_matches(text: str, labels: dict[str, str]) -> list[str]:
     return out
 
 
-# ---- the cognee side -------------------------------------------------------------------------------
+# ---- the store side --------------------------------------------------------------------------------
 
 _model = None
 
 
 def concept_model():
-    """DocConcept, defined once cognee is importable (like store.models)."""
+    """DocConcept (like store.models)."""
     global _model
     if _model is None:
-        from cognee.low_level import DataPoint
+        from .kb import DataPoint
 
         class DocConcept(DataPoint):
             name: str  # the English label
@@ -241,9 +241,7 @@ async def broader_parents(graph, concept_ids: list[str]) -> dict[str, list[str]]
     """child concept id -> parent concept ids, from the broader edges."""
     out: dict[str, list[str]] = defaultdict(list)
     if concept_ids:
-        for child, parent in await graph.query(
-                "MATCH (c:Node)-[r:EDGE]->(p:Node) WHERE r.relationship_name = 'broader' AND c.id IN $ids "
-                "RETURN c.id, p.id", {"ids": concept_ids}):
+        for child, parent, _, _ in graph.edges(rels=["broader"], src=concept_ids):
             out[str(child)].append(str(parent))
     return out
 
@@ -252,31 +250,24 @@ async def docs_with_concepts(graph, concept_ids: list[str]) -> dict[str, list[st
     """concept id -> ids of the DocFiles that are about it."""
     out: dict[str, list[str]] = defaultdict(list)
     if concept_ids:
-        for fid, cid in await graph.query(
-                "MATCH (f:Node)-[r:EDGE]->(c:Node) WHERE c.id IN $cids AND r.relationship_name = $rel "
-                "AND f.type = 'DocFile' RETURN f.id, c.id", {"cids": concept_ids, "rel": ABOUT}):
+        for fid, cid, _, _ in graph.edges(rels=[ABOUT], dst=concept_ids, src_type="DocFile"):
             out[str(cid)].append(str(fid))
     return out
 
 
 async def docs_of_passages(graph, passage_ids: list[str]) -> dict[str, str]:
-    """passage id -> its DocFile id."""
-    rows = await graph.query(
-        "MATCH (p:Node)-[r1:EDGE]->(s:Node)-[r2:EDGE]->(f:Node) WHERE p.id IN $ids "
-        "AND r1.relationship_name = 'section' AND r2.relationship_name = 'doc' RETURN p.id, f.id",
-        {"ids": passage_ids})
-    return {str(p): str(f) for p, f in rows}
+    """passage id -> its DocFile id (p -section-> s -doc-> f)."""
+    sec = graph.edges(rels=["section"], src=passage_ids) if passage_ids else []
+    docs = {s: f for s, f, _, _ in graph.edges(rels=["doc"], src=sorted({s for _, s, _, _ in sec}))} if sec else {}
+    return {str(p): str(docs[s]) for p, s, _, _ in sec if s in docs}
 
 
 async def passages_of_docs(graph, doc_ids: list[str]) -> dict[str, list[str]]:
     """DocFile id -> its passage ids."""
     out: dict[str, list[str]] = defaultdict(list)
-    rows = await graph.query(
-        "MATCH (p:Node)-[r1:EDGE]->(s:Node)-[r2:EDGE]->(f:Node) WHERE f.id IN $ids "
-        "AND r1.relationship_name = 'section' AND r2.relationship_name = 'doc' AND p.type = 'DocPassage' "
-        "RETURN p.id, f.id", {"ids": doc_ids})
-    for p, f in rows:
-        out[str(f)].append(str(p))
+    doc_of = {s: f for s, f, _, _ in graph.edges(rels=["doc"], dst=doc_ids)} if doc_ids else {}
+    for p, s, _, _ in (graph.edges(rels=["section"], dst=list(doc_of), src_type="DocPassage") if doc_of else []):
+        out[str(doc_of[s])].append(str(p))
     return out
 
 
@@ -284,9 +275,7 @@ async def sections_with_concepts(graph, concept_ids: list[str]) -> dict[str, lis
     """concept id -> ids of the DocSections that are about it (about_concept edges from sections)."""
     out: dict[str, list[str]] = defaultdict(list)
     if concept_ids:
-        for sid, cid in await graph.query(
-                "MATCH (s:Node)-[r:EDGE]->(c:Node) WHERE c.id IN $cids AND r.relationship_name = $rel "
-                "AND s.type = 'DocSection' RETURN s.id, c.id", {"cids": concept_ids, "rel": ABOUT}):
+        for sid, cid, _, _ in graph.edges(rels=[ABOUT], dst=concept_ids, src_type="DocSection"):
             out[str(cid)].append(str(sid))
     return out
 
@@ -295,9 +284,7 @@ async def passages_of_sections(graph, section_ids: list[str]) -> dict[str, list[
     """DocSection id -> its passage ids."""
     out: dict[str, list[str]] = defaultdict(list)
     if section_ids:
-        for p, s in await graph.query(
-                "MATCH (p:Node)-[r:EDGE]->(s:Node) WHERE s.id IN $ids AND r.relationship_name = 'section' "
-                "AND p.type = 'DocPassage' RETURN p.id, s.id", {"ids": section_ids}):
+        for p, s, _, _ in graph.edges(rels=["section"], dst=section_ids, src_type="DocPassage"):
             out[str(s)].append(str(p))
     return out
 
@@ -306,9 +293,7 @@ async def concepts_of_docs(graph, doc_ids: list[str], min_level: int,
                            scheme: str | None = None) -> dict[str, dict[str, str]]:
     """DocFile id -> {concept id: label} for its about_concept concepts at min_level or deeper (of one
     scheme, if given)."""
-    rows = await graph.query(
-        "MATCH (f:Node)-[r:EDGE]->(c:Node) WHERE f.id IN $ids AND r.relationship_name = $rel RETURN f.id, c.id",
-        {"ids": doc_ids, "rel": ABOUT})
+    rows = [(f, c) for f, c, _, _ in graph.edges(rels=[ABOUT], src=doc_ids)] if doc_ids else []
     cids = list({str(c) for _, c in rows})
     props = {n["id"]: store.node_props(n) for n in await graph.get_nodes(cids)} if cids else {}
     out: dict[str, dict[str, str]] = defaultdict(dict)
@@ -319,21 +304,12 @@ async def concepts_of_docs(graph, doc_ids: list[str], min_level: int,
     return out
 
 
-def _check_pipeline(result, what: str):
-    for run in (result or {}).values():
-        status = str(getattr(run, "status", ""))
-        if "Errored" in status or "ERRORED" in status:
-            raise SystemExit(f"docmem {what}: the cognee pipeline failed: {getattr(run, 'payload', run)}")
-
-
 # ---- ontology load -----------------------------------------------------------------------------------
 
 async def load(concepts: list[Concept], scheme: str, prefix: str):
     """Store the concepts (embedded) and their broader edges through index.write, as index does."""
-    import cognee
     from .index import Stats, write
 
-    await cognee.run_migrations()
     DocConcept = concept_model()
     lv = levels(concepts)
     nodes = {}
@@ -372,35 +348,20 @@ def ontology_main(argv=None):
 # ---- classify ----------------------------------------------------------------------------------------
 
 async def replace_about(concept_ids: list[str], edges: list[tuple]) -> int:
-    """Delete the scheme's about_concept edges and write the new ones, in one cognee pipeline run. Returns the
-    number deleted. The graph adapter's delete_edge_triples removes only those relationships."""
-    import cognee
-    from cognee.infrastructure.databases.provenance import EdgeIdentity
-    from cognee.modules.pipelines import Task
+    """Delete the scheme's about_concept edges and write the new ones, in one store write. Returns the
+    number deleted. Only those relationships are removed."""
+    from .kb import EdgeIdentity
 
-    counts = {}
-
-    async def store_batch(items, ctx=None):
-        graph, _ = await store.engines()
-        old = await graph.query(
-            "MATCH (i:Node)-[r:EDGE]->(c:Node) WHERE c.id IN $cids AND r.relationship_name = $rel RETURN i.id, c.id",
-            {"cids": concept_ids, "rel": ABOUT})
+    graph, _ = await store.engines()
+    with graph.writing():
+        old = graph.edges(rels=[ABOUT], dst=concept_ids) if concept_ids else []
         await graph.delete_edge_triples(
-            [EdgeIdentity(source_id=str(i), target_id=str(c), relationship_name=ABOUT) for i, c in old])
+            [EdgeIdentity(source_id=str(i), target_id=str(c), relationship_name=ABOUT) for i, c, _, _ in old])
         await graph.add_edges(edges)
-        counts["replaced"] = len(old)
-        return []
-
-    result = await cognee.run_custom_pipeline(tasks=[Task(store_batch, needs_llm=False)], data=[{"batch": 0}],
-                                              dataset=store.DATASET)
-    _check_pipeline(result, "classify")
-    return counts["replaced"]
+    return len(old)
 
 
 async def classify(scheme: str | None, top: int, min_sim: float, level: str) -> dict:
-    import cognee
-
-    await cognee.run_migrations()
     graph, vector = await store.engines()
     scheme, concepts = await scheme_concepts(graph, scheme)
     cids = list(concepts)
@@ -412,9 +373,8 @@ async def classify(scheme: str | None, top: int, min_sim: float, level: str) -> 
     C /= np.linalg.norm(C, axis=1, keepdims=True)
 
     t = time.time()
-    rows = await graph.query(
-        "MATCH (p:Node)-[r1:EDGE]->(s:Node)-[r2:EDGE]->(f:Node) WHERE r1.relationship_name = 'section' "
-        "AND r2.relationship_name = 'doc' AND p.type = 'DocPassage' RETURN p.id, s.id, f.id")
+    doc_of = {s: f for s, f, _, _ in graph.edges(rels=["doc"])}
+    rows = [(p, s, doc_of[s]) for p, s, _, _ in graph.edges(rels=["section"], src_type="DocPassage") if s in doc_of]
     pvec = await vectors(vector, store.PASSAGES, [str(p) for p, _, _ in rows])
     by_doc, by_sec = defaultdict(list), defaultdict(list)
     no_vector = 0
@@ -523,9 +483,7 @@ async def show(scheme: str | None, doc: str | None, tree: bool):
     docs = [n for n in await nodes_of_type(graph, "DocFile") if n.get("title", "").lower() == doc.lower()]
     if not docs:
         raise SystemExit(f"docmem concepts: no document titled {doc!r}")
-    rows = await graph.query(
-        "MATCH (f:Node)-[r:EDGE]->(c:Node) WHERE f.id IN $ids AND r.relationship_name = $rel "
-        "RETURN f.id, c.id, r.properties", {"ids": [d["id"] for d in docs], "rel": ABOUT})
+    rows = [(f, c, props) for f, c, _, props in graph.edges(rels=[ABOUT], src=[d["id"] for d in docs])]
     per_doc: dict[str, list] = defaultdict(list)
     for f, c, props in rows:
         p = json.loads(props) if isinstance(props, str) else (props or {})

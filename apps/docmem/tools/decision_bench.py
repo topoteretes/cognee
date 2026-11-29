@@ -294,7 +294,7 @@ def child_main(argv: list[str]) -> None:
     else:
         from docmem import store
 
-        store.configure(Path(a.db))  # before cognee is imported
+        store.configure(Path(a.db))
         res = asyncio.run(CHILD_OPS[a.child](a.db, spec))
     Path(a.out).write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
 

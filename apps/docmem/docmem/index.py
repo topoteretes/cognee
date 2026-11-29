@@ -1,5 +1,5 @@
-"""Indexer: read the scanner's JSON lines on stdin and store them in cognee, keeping vectors and
-provenance, not text.
+"""Indexer: read the scanner's JSON lines on stdin and store them in docmem's store (docmem.kb), keeping
+vectors and provenance, not text.
 
     docmem scan docs/ | docmem index --db ./kb
 
@@ -221,32 +221,20 @@ async def enrich_plans(plans, enricher, a, st: Stats):
 
 
 async def write(plan_embed, plan_graph, delete_ids, st: Stats, edges=None):
-    """One cognee pipeline run: embed + store, graph-only updates, then deletions."""
-    import cognee
-    from cognee.modules.pipelines import Task
-    from cognee.tasks.storage import add_data_points
-
-    async def store_batch(items, ctx=None):
+    """One store write, under the store's lock: deletions, embed + store, then graph-only updates."""
+    graph, vector = await store.engines()
+    t = time.time()
+    with graph.writing():
         if delete_ids:
-            graph, vector = await store.engines()
             await graph.delete_nodes(delete_ids)
             for coll in (store.PASSAGES, store.SECTIONS):
                 if await vector.has_collection(coll):
                     await vector.delete_data_points(coll, delete_ids)
         if plan_embed:
-            await add_data_points(plan_embed, ctx=ctx, index_edges=False)
+            await graph.add_data_points(plan_embed)
         if plan_graph or edges:
             # custom edges go last, once both calls have written their endpoints
-            await add_data_points(plan_graph, ctx=ctx, graph_only=True, custom_edges=edges or None)
-        return []
-
-    t = time.time()
-    result = await cognee.run_custom_pipeline(tasks=[Task(store_batch, needs_llm=False)],
-                                              data=[{"batch": st["batches"]}], dataset=store.DATASET)
-    for run in (result or {}).values():
-        status = getattr(run, "status", "")
-        if "Errored" in str(status) or "ERRORED" in str(status):
-            raise SystemExit(f"docmem index: the cognee pipeline failed: {getattr(run, 'payload', run)}")
+            await graph.add_data_points(plan_graph, graph_only=True, custom_edges=edges or None)
     st["batches"] += 1
     st["store_seconds"] += time.time() - t
 
@@ -271,9 +259,6 @@ async def prune(graph, roots: list[str], seen: set[str], st: Stats, kw: KeywordI
 
 
 async def run(lines, a):
-    import cognee
-
-    await cognee.run_migrations()
     graph, _ = await store.engines()
     st = Stats(batches=0)
     t0 = time.time()
@@ -377,7 +362,7 @@ def parser(prog="docmem index", doc=__doc__):
     ap.add_argument("--embed-dims", type=int)
     ap.add_argument("--api-base", default=None, help="OpenAI-compatible base URL (or DOCMEM_API_BASE)")
     ap.add_argument("--api-key", default=None, help="API key (or DOCMEM_API_KEY)")
-    ap.add_argument("--batch", type=int, default=1000, help="DataPoints per cognee pipeline run")
+    ap.add_argument("--batch", type=int, default=1000, help="DataPoints per store write")
     ap.add_argument("--force", action="store_true", help="re-index documents whose hash is unchanged")
     ap.add_argument("--prune", action="store_true", help="remove indexed files the scan no longer saw")
     ap.add_argument("--enrich", action="store_true",

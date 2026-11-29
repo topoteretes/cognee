@@ -1,10 +1,26 @@
 [project]
 name = "docmem"
-version = "0.1.0"
-description = "Index local documents into cognee on nanolance, keeping vectors and byte-range provenance, not text"
+version = "0.2.0"
+description = "Index local documents into Lance tables written by nanolance, keeping vectors and byte-range provenance, not text"
 requires-python = ">=3.10"
 license = "Apache-2.0"
-dependencies = ["cognee", "nanolance", "numpy", "pyarrow", "openai>=1.0", "fastembed"]
+# Everything docmem imports. cognee is not among them: docmem's store (docmem/kb.py) writes its own
+# graph and vector tables with nanolance.
+dependencies = [
+    "cognee-egress",      # ../../cognee_egress: standard library only
+    "nanolance",          # built from source or taken from your package index (see WORK.md)
+    "numpy",
+    "pyarrow",
+    "pydantic>=2",
+    "filelock",
+    "fastembed",          # local embeddings (onnxruntime); the model is downloaded once, or pre-provisioned
+    "openai>=1.0",        # your OpenAI-compatible LLM / embedding server
+    "mwparserfromhell",   # scan-wiki, wikiplain
+    "rdflib",             # ontology, wiki-categories
+]
+
+[project.optional-dependencies]
+entra = ["azure-identity"]  # DOCMEM_DECIDER_AUTH=entra
 
 [project.scripts]
 docmem = "docmem.__main__:main"
@@ -15,6 +31,3 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["docmem*"]
-
-[tool.setuptools.package-data]
-docmem = ["_nlsite/*.py"]
