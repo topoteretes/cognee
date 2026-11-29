@@ -1273,6 +1273,7 @@ async def test_argument_errors_name_the_offending_parameter():
         ({"operation": "explore", "id": "create", "node_types": ["widget"]}, "node_types"),
         ({"operation": "query_facts", "limit": 1.5}, "limit"),
         ({"operation": "insights", "min_confidence": 2}, "min_confidence"),
+        ({"operation": "insights", "file": ["api/orders.py"]}, "file"),
     ]
     for config, param in cases:
         with pytest.raises(CodeSearchValidationError) as error:

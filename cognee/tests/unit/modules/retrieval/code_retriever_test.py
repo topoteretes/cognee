@@ -1171,6 +1171,120 @@ async def test_insights_operation_paginates_and_validates_arguments():
             await CodeRetriever(config={"operation": "insights", **bad}).get_retrieved_objects("")
 
 
+async def _file_insights(nodes, edges, **config):
+    engine = AsyncMock()
+    engine.get_filtered_graph_data = AsyncMock(return_value=(nodes, edges))
+    with patch(
+        "cognee.modules.retrieval.code_retriever.get_graph_engine",
+        AsyncMock(return_value=engine),
+    ):
+        return await CodeRetriever(
+            config={"operation": "insights", **config}
+        ).get_retrieved_objects("What did the explainers find?")
+
+
+@pytest.mark.asyncio
+async def test_insights_operation_keeps_the_findings_about_one_file():
+    nodes, edges = _insight_graph()
+
+    about_db = await _file_insights(nodes, edges, file="app/db.py")
+    assert about_db["file"] == "app/db.py"
+    assert [insight["id"] for insight in about_db["insights"]] == ["cyc", "hot"]
+    assert about_db["total"] == 2
+    assert about_db["by_source"] == {"cycles": 1, "hotspots": 1}
+    # The whole evidence of a kept finding, not only the part in the file.
+    assert [fact["name"] for fact in about_db["insights"][0]["evidence"]] == [
+        "app/api.handler",
+        "app/db.Database",
+    ]
+
+    about_api = await _file_insights(nodes, edges, file="app/api.py", source="hotspots")
+    assert about_api["insights"] == [] and about_api["total"] == 0
+    assert about_api["file"] == "app/api.py"
+
+    unknown = await _file_insights(nodes, edges, file="app/nowhere.py")
+    assert unknown["insights"] == [] and unknown["file"] == "app/nowhere.py"
+
+    # Without the filter the result has no ``file``: how a client tells a
+    # server that applied it from one that does not know it.
+    assert "file" not in await _file_insights(nodes, edges)
+
+    for bad in (["app/db.py"], 7):
+        with pytest.raises(CodeSearchValidationError) as error:
+            await _file_insights(nodes, edges, file=bad)
+        assert (error.value.error_code, error.value.error_param) == ("invalid_argument", "file")
+
+
+@pytest.mark.asyncio
+async def test_insights_for_a_file_include_its_module_and_match_the_repo_exact_first():
+    nodes, edges = _insight_graph()
+    nodes += [
+        (
+            "db-module",
+            {"name": "app/db", "type": "CodeModule", "file_path": "app", "repo": "repo-a"},
+        ),
+        (
+            "other-db",
+            {
+                "name": "app/db.Database",
+                "type": "CodeSymbol",
+                "file_path": "app/db.py",
+                "repo": "repo-a-origin",
+            },
+        ),
+        (
+            "module-cycle",
+            {
+                "name": "Cyclic dependency detected (2 modules)",
+                "type": "CodeInsight",
+                "repo": "repo-a",
+                "fact_properties": {"source": "cycles", "confidence": 1.0},
+            },
+        ),
+        (
+            "origin-dead",
+            {
+                "name": "Dead code candidate: class app/db.Database",
+                "type": "CodeInsight",
+                # A cluster keeps its findings under one member's repository.
+                "repo": "repo-a",
+                "fact_properties": {"source": "dead-code", "confidence": 0.6},
+            },
+        ),
+    ]
+    edges += [
+        ("db", "db-module", "declares", {}),
+        ("module-cycle", "db-module", "evidences", {}),
+        ("origin-dead", "other-db", "evidences", {}),
+    ]
+
+    def ids(result):
+        return sorted(insight["id"] for insight in result["insights"])
+
+    assert ids(await _file_insights(nodes, edges, file="app/db.py")) == [
+        "cyc",
+        "hot",
+        "module-cycle",
+        "origin-dead",
+    ]
+    # The module is the one that declares the file's facts, not a path prefix.
+    assert ids(await _file_insights(nodes, edges, file="app/api.py")) == ["cyc"]
+    # ``repo`` names the file's repository: exactly that name when one has it...
+    assert ids(await _file_insights(nodes, edges, file="app/db.py", repo="repo-a")) == [
+        "cyc",
+        "hot",
+        "module-cycle",
+    ]
+    assert ids(await _file_insights(nodes, edges, file="app/db.py", repo="repo-a-origin")) == [
+        "origin-dead"
+    ]
+    # ...and only when none has it, the names containing it.
+    assert ids(await _file_insights(nodes, edges, file="app/db.py", repo="origin")) == [
+        "origin-dead"
+    ]
+    assert ids(await _file_insights(nodes, edges, file="app/db.py", repo="elsewhere")) == []
+
+
 @pytest.mark.asyncio
 async def test_operations_accept_enola_fact_ids_as_seeds():
     with _insight_graph_patch():

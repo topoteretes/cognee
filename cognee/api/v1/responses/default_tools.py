@@ -173,7 +173,14 @@ DEFAULT_TOOLS = [
                         "node_ids": {"type": "array", "items": {"type": "string"}},
                         "kind": {"type": "string"},
                         "kinds": {"type": "array", "items": {"type": "string"}},
-                        "file": {"type": "string"},
+                        "file": {
+                            "type": "string",
+                            "description": (
+                                "A path relative to its repository. query_facts: the facts of "
+                                "that file; insights: the findings citing a fact of that file "
+                                "or its module"
+                            ),
+                        },
                         "file_prefix": {"type": "string"},
                         "repo": {"type": "string"},
                         "property": {"type": "string"},
