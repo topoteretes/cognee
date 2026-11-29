@@ -67,12 +67,13 @@ CANDIDATES_PER_WORK_MEM = 1000
 
 # An indexed search takes time in proportion to its candidates and the exact scan in
 # proportion to the collection, so a search for more candidates than this keeps the
-# exact scan. It bounds what an indexed search costs; it does not make it the faster one
-# on every collection. Measured on the 100,000 vectors above: 20,000 candidates (2,000
-# hits) took 251 ms against 120 ms for the exact scan, 1,000 hits 130 ms against 111 ms,
-# 200 hits 28 ms against 114 ms. The exact scan grows with the collection, the indexed
+# exact scan. 10,000 candidates are 1,000 hits, the largest search that used the index
+# before iterative scans, so a search for more stays exact as it was. Measured on the
+# 100,000 vectors above: 1,000 hits took 130 ms against 111 ms for the exact scan, 200
+# hits 28 ms against 114 ms, and 2,000 hits through the index 251 ms against 120 ms while
+# finding 0.83 of the true nearest. The exact scan grows with the collection, the indexed
 # search does not.
-MAX_INDEXED_CANDIDATES = 20000
+MAX_INDEXED_CANDIDATES = 10000
 
 
 def index_candidates(limit: int | None) -> int | None:

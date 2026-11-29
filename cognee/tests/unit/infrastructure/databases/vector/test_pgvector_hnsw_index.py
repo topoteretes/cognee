@@ -76,7 +76,7 @@ def test_the_first_pass_examines_four_times_the_candidates_up_to_pgvectors_cap(
 
 @pytest.mark.parametrize(
     ("candidates", "ef_search_value", "memory"),
-    [(10, "100", "1"), (1000, "1000", "1"), (1001, "1000", "2"), (20000, "1000", "20")],
+    [(10, "100", "1"), (1000, "1000", "1"), (1001, "1000", "2"), (10000, "1000", "10")],
 )
 def test_an_index_search_is_an_iterative_scan_sized_to_its_candidates(
     candidates, ef_search_value, memory

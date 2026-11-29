@@ -530,7 +530,7 @@ async def test_new_indexes_are_built_with_eight_links_per_node(cleanup):
 
 @pytest.mark.parametrize(
     ("limit", "ef_search"),
-    [(5, 200), (30, 1000), (100, 1000), (101, 1000), (1001, 1000), (2000, 1000), (2001, None)],
+    [(5, 200), (30, 1000), (100, 1000), (101, 1000), (1000, 1000), (1001, None)],
 )
 async def test_an_indexed_search_is_an_iterative_scan_of_ten_times_its_limit(
     limit, ef_search, cleanup
@@ -538,7 +538,8 @@ async def test_an_indexed_search_is_an_iterative_scan_of_ten_times_its_limit(
     """A search takes ten times its limit from the index, through an iterative scan whose
     first pass examines four times that, at least 100 and at most pgvector's cap of 1,000,
     and it runs with the settings of ``scan_settings``. A limit above the row count returns
-    every row. Above 20,000 candidates the search keeps the exact scan and sets none."""
+    every row. Above 10,000 candidates (1,000 hits) the search keeps the exact scan and
+    sets none."""
     adapter = _adapter(8)
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
