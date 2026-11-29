@@ -617,3 +617,35 @@ async def test_a_search_returns_limit_rows_while_deleted_rows_are_in_the_index(c
 
     assert len(results) == 50
     assert {result.id for result in results} <= kept
+
+
+async def test_a_search_that_meets_a_vacuum_is_run_again_as_an_exact_scan(cleanup):
+    """pgvector 0.8 fails an iterative scan that continues while a vacuum removes index
+    entries ("cannot load deleted element"). The search is then run again as an exact scan.
+    The failure is raised here in place of the indexed query: the real one needs a vacuum at
+    the right moment."""
+    from sqlalchemy.exc import DBAPIError
+
+    adapter = _adapter(8)
+    collection = f"HnswLive_{uuid4().hex[:8]}_text"
+    cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
+    await _fill(adapter, collection, 300)
+    query_vector = adapter.embedding_engine.vector("point 7")
+    statements = []
+
+    def _fail_the_indexed_search(_conn, _cursor, statement, parameters, _context, _many):
+        first_search = "ORDER BY" in statement and not any("ORDER BY" in s for s in statements)
+        statements.append(statement)
+        if first_search:
+            raise DBAPIError(statement, parameters, Exception("cannot load deleted element"))
+
+    event.listen(adapter.engine.sync_engine, "before_cursor_execute", _fail_the_indexed_search)
+    try:
+        results = await adapter.search(collection, query_vector=query_vector, limit=20)
+    finally:
+        event.remove(adapter.engine.sync_engine, "before_cursor_execute", _fail_the_indexed_search)
+    everything = await adapter.search(collection, query_vector=query_vector, limit=None)
+
+    assert [result.id for result in results] == [result.id for result in everything[:20]]
+    assert len([statement for statement in statements if "ORDER BY" in statement]) == 2
+    assert "SET LOCAL enable_indexscan = off" in statements

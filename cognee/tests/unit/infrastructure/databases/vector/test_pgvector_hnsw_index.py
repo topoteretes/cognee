@@ -409,3 +409,91 @@ async def test_an_outdated_pgvector_fails_a_search():
         await adapter.search("Entity_name", query_vector=[0.1, 0.2, 0.3], limit=5)
     _assert_outdated(raised)
     assert not any("ORDER BY" in sql for sql in engine.log)
+
+
+_ROW_ID = "00000000-0000-0000-0000-000000000001"
+
+
+class _VacuumingSession(_VersionConnection):
+    """pgvector 0.8.0 whose searches fail with the errors still in ``failures``, one each."""
+
+    def __init__(self, log, failures):
+        super().__init__("0.8.0")
+        self.log = log
+        self.failures = failures
+
+    async def execute(self, statement, params=None):
+        if "ORDER BY" not in str(statement):
+            return await super().execute(statement, params)
+        self.log.append(" ".join(str(statement).split()))
+        if self.failures:
+            raise self.failures.pop(0)
+        return _Result(rows=[SimpleNamespace(id=_ROW_ID, payload=None, similarity=0.25)])
+
+
+def _searching_adapter(failures):
+    """An adapter over one indexed 3-dimensional collection, and the statements it runs."""
+    from unittest.mock import AsyncMock
+
+    from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import PGVectorAdapter
+
+    log = []
+    adapter = PGVectorAdapter.__new__(PGVectorAdapter)
+    adapter._pgvector_version_cache = None
+    table = Table(
+        "Entity_name",
+        MetaData(),
+        Column("id", String, primary_key=True),
+        Column("vector", Vector(3)),
+    )
+    adapter.get_table = AsyncMock(return_value=table)
+    adapter.embedding_engine = SimpleNamespace(get_vector_size=lambda: 3)
+
+    @asynccontextmanager
+    async def session():
+        yield _VacuumingSession(log, failures)
+
+    adapter.get_async_session = session
+    return adapter, log
+
+
+def _database_error(message):
+    from sqlalchemy.exc import DBAPIError
+
+    return DBAPIError("SELECT", {}, Exception(message))
+
+
+@pytest.mark.asyncio
+async def test_a_search_that_meets_a_vacuum_is_run_again_as_an_exact_scan():
+    """pgvector 0.8 fails an iterative scan that continues while a vacuum removes index
+    entries. The exact scan reads no index, so the search is run again as one."""
+    adapter, log = _searching_adapter([_database_error("cannot load deleted element")])
+
+    results = await adapter.search("Entity_name", query_vector=[0.1, 0.2, 0.3], limit=5)
+
+    assert [result.score for result in results] == [0.25]
+    searches = [sql for sql in log if "ORDER BY" in sql]
+    assert len(searches) == 2
+    # The first attempt ran with the index settings; the second turned index scans off.
+    assert any("set_config" in sql for sql in log[: log.index(searches[0])])
+    between = log[log.index(searches[0]) + 1 : log.index(searches[1])]
+    assert "SET LOCAL enable_indexscan = off" in between
+    assert not any("set_config" in sql for sql in between)
+
+
+@pytest.mark.asyncio
+async def test_a_second_failure_and_any_other_database_error_are_raised():
+    from sqlalchemy.exc import DBAPIError
+
+    adapter, log = _searching_adapter([_database_error("connection is closed")])
+    with pytest.raises(DBAPIError, match="connection is closed"):
+        await adapter.search("Entity_name", query_vector=[0.1, 0.2, 0.3], limit=5)
+    assert len([sql for sql in log if "ORDER BY" in sql]) == 1
+
+    # The exact scan is the last attempt: what it raises reaches the caller.
+    adapter, log = _searching_adapter(
+        [_database_error("cannot load deleted element"), _database_error("connection is closed")]
+    )
+    with pytest.raises(DBAPIError, match="connection is closed"):
+        await adapter.search("Entity_name", query_vector=[0.1, 0.2, 0.3], limit=5)
+    assert len([sql for sql in log if "ORDER BY" in sql]) == 2
