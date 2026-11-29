@@ -169,7 +169,8 @@ def _create_vector_engine(
     require_collection_lengths_apply(
         vector_db_provider,
         in_tree=vector_db_provider not in supported_databases,
-        model_length=embedding_engine.get_vector_size,
+        # Asked only when the setting names a collection.
+        model_length=lambda: embedding_engine.get_vector_size(),
     )
 
     if vector_db_provider in supported_databases:
