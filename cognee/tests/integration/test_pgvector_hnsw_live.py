@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -91,6 +92,24 @@ async def _index_names(adapter: PGVectorAdapter, table: str) -> list[str]:
             {"t": table},
         )
         return [row[0] for row in rows]
+
+
+async def _hnsw_indexes(adapter: PGVectorAdapter, collection: str) -> list[str]:
+    """The HNSW indexes a search of the collection scans: the table's own, or, for a
+    partitioned collection, the one on each of its partitions."""
+    async with adapter.engine.connect() as conn:
+        rows = await conn.execute(
+            text(
+                "SELECT child.relname FROM pg_inherits i "
+                "JOIN pg_class child ON child.oid = i.inhrelid "
+                "JOIN pg_class parent ON parent.oid = i.inhparent "
+                "JOIN pg_namespace n ON n.oid = parent.relnamespace "
+                "WHERE n.nspname = current_schema() AND parent.relname = :index"
+            ),
+            {"index": hnsw_index_name(collection)},
+        )
+        on_partitions = [row[0] for row in rows]
+    return on_partitions or [hnsw_index_name(collection)]
 
 
 async def _fill(adapter: PGVectorAdapter, collection: str, count: int) -> list[_Point]:
@@ -168,8 +187,11 @@ async def _assert_search_uses_index(adapter: PGVectorAdapter, collection: str, q
         await conn.execute(text("SET LOCAL hnsw.ef_search = 100"))
         plan = await conn.exec_driver_sql("EXPLAIN " + statement, parameters)
         plan_text = "\n".join(row[0] for row in plan)
-    # One index scan for a plain table, one per partition for a partitioned one.
-    assert "Index Scan using" in plan_text and "Seq Scan" not in plan_text, plan_text
+    # The plan scans the collection's own HNSW indexes and nothing else: the table's,
+    # or one per partition.
+    scanned = re.findall(r'Index Scan using "?([^" ]+)"? on ', plan_text)
+    assert sorted(scanned) == sorted(await _hnsw_indexes(adapter, collection)), plan_text
+    assert "Seq Scan" not in plan_text, plan_text
     return results
 
 
