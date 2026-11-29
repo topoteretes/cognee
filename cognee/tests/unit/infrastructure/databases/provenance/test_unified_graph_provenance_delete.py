@@ -852,3 +852,32 @@ async def test_default_edge_texts_in_use_follows_get_edge_retrieval_text():
     asked = ["Alice knows Bob", "works_at", "likes", "knows", "nobody has this"]
     assert await graph.find_edge_texts_in_use(asked) == {"Alice knows Bob", "works_at", "likes"}
     assert await graph.find_edge_texts_in_use([]) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_delete_without_an_edge_text_collection_asks_no_edge_texts():
+    """Edge texts are not embedded any more: without an edge-text collection from an earlier
+    release there is nothing to prune, so the graph is not asked which texts are in use."""
+    dataset, data, run = uuid4(), uuid4(), uuid4()
+    ref = make_source_ref_key(dataset, data)
+    graph = FakeProvenanceGraphEngine()
+    graph.add_node("a", "Entity", ["name"], {"name": "Germany"})
+    graph.add_node("b", "Entity", ["name"], {"name": "Europe"})
+    edge = graph.add_edge("a", "b", "located_in", "located in")
+    await graph.attach_node_source_refs(["a", "b"], [ref], run)
+    await graph.attach_edge_source_refs([edge], [ref], run)
+    asked = []
+
+    async def find_edge_texts_in_use(edge_texts):
+        asked.append(edge_texts)
+        return set()
+
+    graph.find_edge_texts_in_use = find_edge_texts_in_use
+    vector = FakeVectorEngine()
+    vector._existing_collections.discard("EdgeType_relationship_name")
+
+    await _build_engine(graph, vector).delete_by_source_ref(ref)
+
+    assert edge not in graph.edges
+    assert asked == []
+    assert all(collection != "EdgeType_relationship_name" for collection, _ in vector.deleted)

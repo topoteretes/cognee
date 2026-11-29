@@ -1,0 +1,176 @@
+"""An entity with more relations than ``HUB_RELATIONS`` is read only toward the nodes
+nearest the question; every other entity is read whole, as before."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from cognee.modules.retrieval.hybrid import entities as entities_module
+from cognee.modules.retrieval.hybrid.entities import (
+    HUB_NEAREST_NODES_FLOOR,
+    HUB_RELATIONS,
+    build_entities,
+    hub_nearest_nodes,
+)
+
+HUB, NEAR, FAR, KIND = "hub-id", "near-id", "far-id", "kind-id"
+NODES = {
+    HUB: {"name": "Hub", "type": "Entity"},
+    NEAR: {"name": "Near", "type": "Entity"},
+    FAR: {"name": "Far", "type": "Entity"},
+    KIND: {"name": "company", "type": "EntityType"},
+}
+IS_A = (HUB, KIND, "is_a", {})
+TO_NEAR = (NEAR, HUB, "works_with", {"edge_text": "Near works with Hub."})
+# Carries every word of the question, but its far end is not among the nearest nodes.
+TO_FAR = (FAR, HUB, "works_with", {"edge_text": "Who works with Hub?"})
+
+
+def _hit(node_id, score=0.2):
+    return SimpleNamespace(id=node_id, score=score, payload={"id": node_id, **NODES[node_id]})
+
+
+def _graph(relations: int):
+    graph = MagicMock()
+    graph.count_relations = AsyncMock(return_value={HUB: relations})
+
+    async def neighborhood(node_ids, depth=1, edge_types=None):
+        edges = [IS_A] if edge_types == ["is_a"] else [IS_A, TO_NEAR, TO_FAR]
+        ends = {end for edge in edges for end in edge[:2]}
+        return [(node_id, NODES[node_id]) for node_id in ends], edges
+
+    async def between(node_ids, other_ids):
+        edges = [
+            edge
+            for edge in (IS_A, TO_NEAR, TO_FAR)
+            if (edge[0] in node_ids and edge[1] in other_ids)
+            or (edge[1] in node_ids and edge[0] in other_ids)
+        ]
+        ends = {end for edge in edges for end in edge[:2]}
+        return [(node_id, NODES[node_id]) for node_id in ends], edges
+
+    graph.get_neighborhood = AsyncMock(side_effect=neighborhood)
+    graph.get_edges_between = AsyncMock(side_effect=between)
+    return graph
+
+
+def _vectors():
+    async def search(collection_name, query_text, **kwargs):
+        return [_hit(NEAR, 0.1)] if collection_name == "Entity_name" else []
+
+    return SimpleNamespace(search=AsyncMock(side_effect=search))
+
+
+async def _build(graph):
+    return await build_entities(
+        graph,
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=_vectors(),
+        query="Who works with Hub?",
+        query_vector=[1.0],
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_entity_at_the_threshold_is_read_whole():
+    graph = _graph(HUB_RELATIONS)
+
+    entities, _ = await _build(graph)
+
+    graph.get_neighborhood.assert_awaited_once_with([HUB], depth=1)
+    graph.get_edges_between.assert_not_awaited()
+    graph.count_relations.assert_awaited_once_with([HUB], at_most=HUB_RELATIONS + 1)
+    assert {edge["text"] for edge in entities[0]["edges"]} >= {
+        "Near works with Hub.",
+        "Who works with Hub?",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_hub_shows_its_type_and_its_relations_to_the_nearest_nodes_only():
+    graph = _graph(HUB_RELATIONS + 1)
+
+    entities, _ = await _build(graph)
+
+    # Its whole neighbourhood is never read; its type edges are.
+    graph.get_neighborhood.assert_awaited_once_with([HUB], depth=1, edge_types=["is_a"])
+    first_call = graph.get_edges_between.await_args_list[0].args
+    assert first_call[0] == [HUB] and NEAR in first_call[1] and FAR not in first_call[1]
+    texts = [edge["text"] for edge in entities[0]["edges"]]
+    assert texts[0] == "Hub -- is_a -- company"
+    assert "Near works with Hub." in texts
+    assert "Who works with Hub?" not in texts
+    assert entities[0]["type"] == "company"
+
+
+@pytest.mark.parametrize(
+    ("facts_reach", "nearest"),
+    [
+        (None, HUB_NEAREST_NODES_FLOOR),
+        (55, HUB_NEAREST_NODES_FLOOR),  # the retriever's defaults: 5 + 5 x 10
+        (HUB_NEAREST_NODES_FLOOR // 2, HUB_NEAREST_NODES_FLOOR),
+        (HUB_NEAREST_NODES_FLOOR // 2 + 1, HUB_NEAREST_NODES_FLOOR + 2),
+        (1_000, 2_000),
+    ],
+)
+def test_a_hub_is_read_to_twice_what_the_search_can_show_and_never_fewer_than_the_floor(
+    facts_reach, nearest
+):
+    assert hub_nearest_nodes(facts_reach) == nearest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("facts_reach", "nearest"), [(None, HUB_NEAREST_NODES_FLOOR), (55, 200), (400, 800)]
+)
+async def test_the_nearest_nodes_are_asked_for_once_per_scored_collection(facts_reach, nearest):
+    vectors = _vectors()
+    graph = _graph(HUB_RELATIONS + 1)
+
+    await build_entities(
+        graph,
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=vectors,
+        query="Who works with Hub?",
+        query_vector=[1.0],
+        facts_reach=facts_reach,
+    )
+
+    collections = sorted(call.args[0] for call in vectors.search.await_args_list)
+    assert collections == sorted(set(entities_module.NODE_VECTOR_COLLECTIONS.values()))
+    assert all(call.kwargs["limit"] == nearest for call in vectors.search.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "nearest"),
+    [
+        ({}, HUB_NEAREST_NODES_FLOOR),
+        ({"entities_top_k": 40, "max_edges_per_entity": 20, "facts_top_k": 30}, 2 * 830),
+        ({"entities_top_k": 5, "max_edges_per_entity": 10, "facts_top_k": 500}, 2 * 550),
+    ],
+)
+async def test_the_retriever_reads_a_hub_to_twice_the_answer_it_can_show(
+    monkeypatch, settings, nearest
+):
+    from cognee.modules.retrieval import hybrid_retriever as retriever_module
+    from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
+    from cognee.modules.retrieval.utils import resolved_context
+
+    vectors = _vectors()
+    graph = _graph(HUB_RELATIONS + 1)
+
+    async def hub_hit(*args, **kwargs):
+        return [_hit(HUB)]
+
+    monkeypatch.setattr(retriever_module, "search_entities", hub_hit)
+    monkeypatch.setattr(resolved_context, "read_user_resolutions", AsyncMock(return_value=[]))
+    retriever = HybridRetriever(**settings)
+    retriever._unified_engine = SimpleNamespace(graph=graph, vector=vectors)
+
+    await retriever._retrieve_entities_and_facts("Who works with Hub?", [1.0], concepts=[])
+
+    assert {call.kwargs["limit"] for call in vectors.search.await_args_list} == {nearest}

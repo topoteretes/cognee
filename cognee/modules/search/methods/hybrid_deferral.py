@@ -54,8 +54,8 @@ async def hybrid_deferral_reason(kwargs: dict, *, graph_is_empty: bool) -> str |
     """Deferral reason for a hybrid request, including the chunk-collection check.
 
     Hybrid's chunk lane reads document chunks and DLT rows, so it can serve a
-    dataset that has either table. ``Entity_name`` is not required: hybrid
-    spends the entity-edge budget on EdgeType texts when that lane is empty.
+    dataset that has either table. ``Entity_name`` is not required: without
+    entities hybrid answers from the chunk lane alone.
     Collection checks are skipped on an empty graph and fail open if the
     vector backend cannot answer ``has_collection``.
     """

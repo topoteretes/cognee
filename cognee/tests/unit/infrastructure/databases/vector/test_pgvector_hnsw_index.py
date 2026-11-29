@@ -1,12 +1,13 @@
-"""pgvector collections get an HNSW index, and search orders by the indexed expression.
+"""pgvector collections get a 1-bit HNSW index, and search re-ranks its candidates.
 
-Without an index every search is a full scan of every stored vector. A new collection
-stores ``halfvec``, indexed on the column up to 4,000 dimensions (pgvector's HNSW limit for
-halfvec). A collection created by an earlier release with a ``vector`` column keeps it:
-pgvector indexes ``vector`` up to 2,000 dimensions, so a wider one is indexed through a
-halfvec cast, and the search must order by that same expression for the planner to use the
-index. The adapter requires pgvector 0.7.0, the first release with halfvec. New indexes are
-built with 8 links per node (``m``) instead of pgvector's 16, see ``_HNSW_M``.
+Without an index every search is a full scan of every stored vector. A collection is
+indexed on ``binary_quantize(vector)``, one bit per number, so the index holds no second
+copy of the vectors and any width can be indexed, whether the column is ``halfvec`` or a
+``vector`` column of an earlier release. A search takes ten times the wanted hits from
+the index, ordered by the indexed expression so the planner uses it, and orders them by
+the exact distance of the stored vectors. The adapter requires pgvector 0.7.0, the first
+release with halfvec. New indexes are built with 8 links per node (``m``) instead of
+pgvector's 16, see ``_HNSW_M``.
 """
 
 import pytest
@@ -20,11 +21,15 @@ from pgvector.sqlalchemy import HALFVEC, Vector
 from sqlalchemy import Column, MetaData, String, Table
 from sqlalchemy.dialects import postgresql
 
+from cognee.infrastructure.databases.vector.pgvector.one_bit_index import (
+    CANDIDATE_FACTOR,
+    ef_search,
+    index_candidates,
+)
 from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import (
     _HNSW_EF_CONSTRUCTION,
     _HNSW_M,
-    _indexed_distance,
-    _indexed_type,
+    _binary_distance,
     hnsw_index_name,
     hnsw_index_statement,
     parse_pgvector_version,
@@ -39,56 +44,52 @@ def test_new_indexes_get_eight_links_per_node():
     assert (_HNSW_M, _HNSW_EF_CONSTRUCTION) == (8, 64)
 
 
-@pytest.mark.parametrize("dimensions", [8, 1536, 3072, 4000])
-def test_a_halfvec_column_is_indexed_on_the_column(dimensions):
-    assert hnsw_index_statement("Entity_name", dimensions, column_type="halfvec") == (
-        'CREATE INDEX IF NOT EXISTS "Entity_name_vector_hnsw" '
-        'ON "Entity_name" USING hnsw (vector halfvec_cosine_ops)' + BUILD_PARAMETERS
-    )
+def test_a_search_takes_ten_times_the_wanted_hits_from_the_index():
+    assert CANDIDATE_FACTOR == 10
+    assert index_candidates(15) == 150
 
 
-def test_a_halfvec_column_pgvector_cannot_index_gets_no_index():
-    assert hnsw_index_statement("Entity_name", 4001, column_type="halfvec") is None
+@pytest.mark.parametrize(("limit", "candidates"), [(1, 10), (100, 1000), (101, 1000), (1000, 1000)])
+def test_a_search_takes_at_most_what_one_index_scan_returns(limit, candidates):
+    """Up to 100 hits get the full factor; more hits get as many candidates as one scan
+    can return, never fewer than the hits; none of them scans the collection."""
+    assert index_candidates(limit) == candidates
 
 
-def test_a_small_vector_column_is_indexed_on_the_column():
-    assert hnsw_index_statement("Entity_name", 1536, column_type="vector") == (
-        'CREATE INDEX IF NOT EXISTS "Entity_name_vector_hnsw" '
-        'ON "Entity_name" USING hnsw (vector vector_cosine_ops)' + BUILD_PARAMETERS
-    )
-
-
-def test_a_large_vector_column_is_indexed_through_a_halfvec_cast():
-    assert hnsw_index_statement("Entity_name", 3072, column_type="vector") == (
-        'CREATE INDEX IF NOT EXISTS "Entity_name_vector_hnsw" '
-        'ON "Entity_name" USING hnsw ((vector::halfvec(3072)) halfvec_cosine_ops)'
-        + BUILD_PARAMETERS
-    )
-
-
-def test_a_vector_column_pgvector_cannot_index_gets_no_index():
-    assert hnsw_index_statement("Entity_name", 4097, column_type="vector") is None
+@pytest.mark.parametrize("limit", [None, 1001])
+def test_a_search_is_exact_only_for_every_row_or_more_hits_than_a_scan_returns(limit):
+    assert index_candidates(limit) is None
 
 
 @pytest.mark.parametrize(
-    ("column_type", "dimensions", "expected"),
-    [
-        ("vector", 1536, "vector"),
-        ("vector", 2000, "vector"),
-        ("vector", 2001, "halfvec"),  # through a halfvec cast
-        ("vector", 4001, None),
-        ("vector", 0, None),  # undeclared width
-        ("halfvec", 8, "halfvec"),
-        ("halfvec", 1536, "halfvec"),
-        ("halfvec", 4000, "halfvec"),
-        ("halfvec", 4001, None),
-        ("halfvec", 0, None),
-    ],
+    ("candidates", "expected"), [(10, 100), (50, 200), (150, 600), (250, 1000), (1000, 1000)]
 )
-def test_the_index_follows_the_stored_type(column_type, dimensions, expected):
-    assert _indexed_type(dimensions, column_type) == expected
-    statement = hnsw_index_statement("t", dimensions, column_type=column_type)
-    assert (statement is None) == (expected is None)
+def test_the_index_search_examines_four_times_the_candidates_it_takes(candidates, expected):
+    assert ef_search(candidates) == expected
+
+
+def test_more_candidates_than_a_scan_returns_are_refused():
+    with pytest.raises(ValueError):
+        ef_search(1001)
+
+
+@pytest.mark.parametrize("dimensions", [8, 256, 384, 1024, 1536, 3072, 4097])
+def test_every_width_is_indexed_on_the_sign_of_each_number(dimensions):
+    assert hnsw_index_statement("Entity_name", dimensions) == (
+        'CREATE INDEX IF NOT EXISTS "Entity_name_vector_bit_hnsw" '
+        f'ON "Entity_name" USING hnsw ((binary_quantize(vector)::bit({dimensions})) '
+        "bit_hamming_ops)" + BUILD_PARAMETERS
+    )
+
+
+def test_a_schema_pinned_collection_is_indexed_in_its_schema():
+    assert hnsw_index_statement("Entity_name", 8, schema="ds_1").startswith(
+        'CREATE INDEX IF NOT EXISTS "Entity_name_vector_bit_hnsw" ON "ds_1"."Entity_name" '
+    )
+
+
+def test_a_collection_of_undeclared_width_gets_no_index():
+    assert hnsw_index_statement("Entity_name", 0) is None
 
 
 def test_pgvector_version_parsing():
@@ -107,7 +108,7 @@ def test_long_collection_names_get_distinct_index_names():
     assert hnsw_index_name(first) != hnsw_index_name(second)
     for name in (first, second, "é" * 40):
         assert len(hnsw_index_name(name).encode()) <= 63
-    assert hnsw_index_name("Entity_name") == "Entity_name_vector_hnsw"
+    assert hnsw_index_name("Entity_name") == "Entity_name_vector_bit_hnsw"
 
 
 def _compiled(dimensions, column_type=Vector):
@@ -117,42 +118,30 @@ def _compiled(dimensions, column_type=Vector):
         Column("id", String, primary_key=True),
         Column("vector", column_type(dimensions)),
     )
-    stored = "halfvec" if column_type is HALFVEC else "vector"
-    indexed_type = _indexed_type(dimensions, stored)
-    expression = _indexed_distance(table.c.vector, [0.1] * dimensions, indexed_type, dimensions)
+    expression = _binary_distance(table.c.vector, [0.1] * dimensions, dimensions)
     return str(expression.compile(dialect=postgresql.dialect()))
 
 
-def test_search_orders_by_the_indexed_expression():
+@pytest.mark.parametrize("column_type", [Vector, HALFVEC])
+@pytest.mark.parametrize("dimensions", [3, 3072])
+def test_search_orders_the_candidates_by_the_indexed_expression(column_type, dimensions):
     # The ORDER BY must match the index expression or Postgres cannot use the index.
-    assert _compiled(3) == '"Entity_name".vector <=> %(vector_1)s'
-    assert _compiled(3072) == 'CAST("Entity_name".vector AS HALFVEC(3072)) <=> %(param_1)s'
-    # A halfvec column is indexed as it is, at every size: no cast.
-    assert _compiled(3, HALFVEC) == '"Entity_name".vector <=> %(vector_1)s'
-    assert _compiled(3072, HALFVEC) == '"Entity_name".vector <=> %(vector_1)s'
+    assert _compiled(dimensions, column_type) == (
+        f'CAST(binary_quantize("Entity_name".vector) AS BIT({dimensions})) <~> '
+        f"binary_quantize(CAST(%(query_bits)s AS HALFVEC({dimensions})))"
+    )
 
 
-# The adapter runs on pgvector 0.7.0 or newer only (older raises PgvectorVersionError),
-# so the frozen statement is compared where both run.
-@pytest.mark.parametrize("version", [(0, 7, 0), CURRENT])
-@pytest.mark.parametrize("dimensions", [1536, 3072, 4097])
+@pytest.mark.parametrize("dimensions", [1536, 3072])
 @pytest.mark.parametrize("table_name", ["Entity_name", "B" * 70])
-def test_migration_statements_match_the_adapter(version, dimensions, table_name):
-    """The migration carries a frozen copy of the statement; it builds the same index the
-    adapter builds (name, expression, operator class), for the collections it sees, which
-    are ``vector`` columns only (its catalog query reads no other type, so a ``halfvec``
-    collection is left to the adapter).
-
-    The two differ only in the build parameters: the adapter adds ``WITH (m, ef_construction)``
-    and the frozen copy builds with pgvector's defaults. That is fine because both only
-    create an index where none exists (``IF NOT EXISTS``): an index the migration built
-    is searched exactly like the adapter's, and the adapter never rebuilds it.
-    """
+def test_the_migration_keeps_building_the_index_of_earlier_releases(dimensions, table_name):
+    """The migration carries a frozen copy of the full-precision index earlier releases
+    built. The adapter's 1-bit index has another name, so a collection that has the
+    frozen one still gets the adapter's (``IF NOT EXISTS`` would skip it otherwise)."""
     assert "t.typname = 'vector'" in pgvector_hnsw_indexes._COLLECTIONS_SQL
-    frozen = pgvector_hnsw_indexes._frozen_index_statement(table_name, dimensions, version)
-    adapter = hnsw_index_statement(table_name, dimensions, column_type="vector")
-    assert (None if frozen is None else frozen + BUILD_PARAMETERS) == adapter
-    assert pgvector_hnsw_indexes._frozen_index_name(table_name) == hnsw_index_name(table_name)
+    frozen = pgvector_hnsw_indexes._frozen_index_statement(table_name, dimensions, CURRENT)
+    assert "_cosine_ops" in frozen and "binary_quantize" not in frozen
+    assert pgvector_hnsw_indexes._frozen_index_name(table_name) != hnsw_index_name(table_name)
 
 
 @pytest.mark.asyncio
@@ -245,10 +234,10 @@ async def test_adapter_rebuild_runs_a_serial_build_with_raised_memory():
     engine = _Engine()
     result = await _adapter_with(engine).run_migrations()
     assert result == {"hnsw_index_checked": ["Entity_name"], "hnsw_index_failed": []}
-    _assert_serial_build_in_raised_memory(
-        _build_transaction(engine.log),
-        hnsw_index_statement("Entity_name", 3072, column_type="vector"),
-    )
+    statements = _build_transaction(engine.log)
+    _assert_serial_build_in_raised_memory(statements[:3], hnsw_index_statement("Entity_name", 3072))
+    # Then whether the new index is valid, which decides whether the old one is dropped.
+    assert statements[3].startswith("SELECT i.indisvalid FROM pg_index i")
 
 
 @pytest.mark.asyncio

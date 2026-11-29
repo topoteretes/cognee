@@ -1,14 +1,11 @@
 """pgvector HNSW indexes against a live Postgres: created, used, complete, migrated.
 
 The unit tests pin the generated SQL; these run it. They check that ``create_collection``
-builds the index, that the planner uses it for the adapter's own search query, that a
-search returns ``limit`` rows sorted by score and a ``limit=None`` search every row, and
-that the migration indexes a collection created before indexes existed, in both the
-dedicated-database and the shared-database (per-dataset schema) layout.
-
-A new collection stores ``halfvec``, indexed on the column up to 4,000 dimensions. One
-created by an earlier release with a ``vector`` column keeps it and keeps working as it
-did: indexed on the column up to 2,000 dimensions and through a halfvec cast above.
+builds the 1-bit index, that the planner uses it for the adapter's own search query, that
+a search returns ``limit`` rows sorted by their exact distance and a ``limit=None``
+search every row, and that a collection of an earlier release (a ``vector`` column, its
+full-precision index or none) gets the 1-bit index from the adapter's index sync, in
+both the dedicated-database and the shared-database (per-dataset schema) layout.
 
 No LLM or embedding calls: the embedding engine is a deterministic stub. Skipped unless
 ``TEST_PGVECTOR_URL`` is set, e.g.:
@@ -153,7 +150,7 @@ async def _create_vector_collection(
     adapter: PGVectorAdapter, collection: str, dimensions: int, *, indexed: bool
 ) -> None:
     """A collection as created before columns were stored as ``halfvec``: a ``vector``
-    column, with (when ``indexed``) the index created for it then."""
+    column, with (when ``indexed``) the full-precision index created for it then."""
     async with adapter.engine.begin() as conn:
         await conn.execute(
             text(
@@ -162,7 +159,9 @@ async def _create_vector_collection(
             )
         )
         if indexed:
-            statement = hnsw_index_statement(collection, dimensions, column_type="vector")
+            statement = pgvector_hnsw_indexes._frozen_index_statement(
+                collection, dimensions, (0, 8, 0)
+            )
             await conn.execute(text(statement))
 
 
@@ -184,7 +183,7 @@ async def _assert_search_uses_index(adapter: PGVectorAdapter, collection: str, q
     statement, parameters = captured[-1]
     async with adapter.engine.begin() as conn:
         await conn.execute(text("SET LOCAL enable_seqscan = off"))
-        await conn.execute(text("SET LOCAL hnsw.ef_search = 100"))
+        await conn.execute(text("SET LOCAL hnsw.ef_search = 300"))
         plan = await conn.exec_driver_sql("EXPLAIN " + statement, parameters)
         plan_text = "\n".join(row[0] for row in plan)
     # The plan scans the collection's own HNSW indexes and nothing else: the table's,
@@ -210,9 +209,10 @@ async def cleanup():
         await adapter.engine.dispose()
 
 
-@pytest.mark.parametrize("dimensions", [8, 1536, 3072])
+@pytest.mark.parametrize("dimensions", [8, 1536, 3072, 4097])
 async def test_collections_get_an_index_the_search_uses(dimensions, cleanup):
-    """A new collection stores ``halfvec`` and is indexed on the column."""
+    """A new collection stores ``halfvec`` and is indexed on the sign of each number, at
+    any width."""
     adapter = _adapter(dimensions)
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
@@ -220,35 +220,21 @@ async def test_collections_get_an_index_the_search_uses(dimensions, cleanup):
     points = await _fill(adapter, collection, 120)
     assert await _index_names(adapter, collection) == [hnsw_index_name(collection)]
     assert await _column_type(adapter, collection) == f"halfvec({dimensions})"
-    assert "USING hnsw (vector halfvec_cosine_ops)" in await _index_definition(adapter, collection)
+    assert (
+        f"(binary_quantize(vector))::bit({dimensions})) bit_hamming_ops"
+        in await _index_definition(adapter, collection)
+    )
 
     query_vector = adapter.embedding_engine.vector("point 7")
     results = await _assert_search_uses_index(adapter, collection, query_vector)
 
-    # More rows than pgvector's own hnsw.ef_search default of 40 (the adapter searches
-    # with at least 100), sorted by distance, the stored copy of the query first.
+    # More rows than pgvector's own hnsw.ef_search default of 40, sorted by their exact
+    # distance, the stored copy of the query first.
     assert len(results) == 100
     scores = [result.score for result in results]
     assert scores == sorted(scores)
     assert results[0].id == points[7].id
     assert scores[0] == pytest.approx(0, abs=1e-3)
-
-
-async def test_a_collection_too_wide_to_index_is_halfvec_and_searched_exactly(cleanup):
-    adapter = _adapter(4097)
-    collection = f"HnswWide_{uuid4().hex[:8]}_text"
-    cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
-
-    points = await _fill(adapter, collection, 60)
-    assert await _column_type(adapter, collection) == "halfvec(4097)"
-    assert await _index_names(adapter, collection) == []
-    assert collection not in (await adapter.run_migrations())["hnsw_index_checked"]
-
-    results = await adapter.search(
-        collection, query_vector=adapter.embedding_engine.vector("point 7"), limit=50
-    )
-    assert len(results) == 50
-    assert results[0].id == points[7].id
 
 
 @pytest.mark.parametrize("dimensions", [8, 3072])
@@ -282,9 +268,9 @@ async def test_a_halfvec_collection_reads_scores_and_deletes(dimensions, cleanup
     (batch,) = await adapter.score_by_ids_batch(collection, [str(points[3].id)], [query_vector])
     assert batch[0].score == pytest.approx(0, abs=1e-3)
 
-    # The index is on the column, so a search that must be exact turns index scans off:
-    # the planner would otherwise answer the exact ORDER BY from the index and return at
-    # most hnsw.ef_search rows.
+    # A search that must be exact turns index scans off: on a collection with the
+    # full-precision index of an earlier release, the planner would otherwise answer the
+    # exact ORDER BY from that index and return at most hnsw.ef_search rows.
     statements = []
 
     def _capture(_conn, _cursor, statement, _parameters, _context, _many):
@@ -314,18 +300,18 @@ async def test_a_halfvec_collection_reads_scores_and_deletes(dimensions, cleanup
     assert await adapter.retrieve(collection, [str(points[3].id), str(raw_id)]) == []
 
 
-@pytest.mark.parametrize(
-    ("dimensions", "index"),
-    [(8, "USING hnsw (vector vector_cosine_ops)"), (3072, "((vector)::halfvec(3072))")],
-)
-async def test_a_vector_collection_keeps_working(dimensions, index, cleanup):
-    """A collection created with a ``vector`` column keeps it, full precision included:
-    writes, upserts, the search through its index, scoring, reads, the index rebuild and
-    deletes all work as before."""
+@pytest.mark.parametrize("dimensions", [8, 3072])
+async def test_a_vector_collection_keeps_working(dimensions, cleanup):
+    """A collection created with a ``vector`` column and its full-precision index keeps
+    its column type. The index sync adds the 1-bit index and drops the full-precision
+    one, which no search uses, and writes,
+    upserts, the search through that index, scoring, reads and deletes all work."""
     adapter = _adapter(dimensions)
     collection = f"HnswVector_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
     await _create_vector_collection(adapter, collection, dimensions, indexed=True)
+    assert collection in (await adapter.run_migrations())["hnsw_index_checked"]
+    assert sorted(await _index_names(adapter, collection)) == sorted([hnsw_index_name(collection)])
 
     points = await _fill(adapter, collection, 120)
     # An upsert that changes a row's text re-embeds it; raw vectors are written as given.
@@ -335,7 +321,6 @@ async def test_a_vector_collection_keeps_working(dimensions, index, cleanup):
         collection, [{"id": str(raw_id), "vector": [0.1] * dimensions, "payload": {"text": "raw"}}]
     )
     assert await _column_type(adapter, collection) == f"vector({dimensions})"
-    assert index in await _index_definition(adapter, collection)
 
     query_vector = adapter.embedding_engine.vector("point 7")
     results = await _assert_search_uses_index(adapter, collection, query_vector)
@@ -354,10 +339,6 @@ async def test_a_vector_collection_keeps_working(dimensions, index, cleanup):
     assert score.score == pytest.approx(0, abs=1e-6)
     assert len(await adapter.search(collection, query_vector=query_vector, limit=None)) == 121
 
-    async with adapter.engine.begin() as conn:
-        await conn.execute(text(f'DROP INDEX "{hnsw_index_name(collection)}"'))
-    assert collection in (await adapter.run_migrations())["hnsw_index_checked"]
-    assert index in await _index_definition(adapter, collection)
     assert await _column_type(adapter, collection) == f"vector({dimensions})"
 
     await adapter.delete_data_points(collection, [points[7].id])
@@ -377,11 +358,8 @@ async def test_a_search_without_limit_returns_every_row(cleanup):
 
 
 async def test_a_node_set_filtered_search_finds_every_tagged_row(cleanup):
-    # The filter runs after the scan. The index is on the column itself, and at this size
-    # Postgres picks it for the exact ORDER BY too: it then saw only hnsw.ef_search rows
-    # and returned 0 of the 13 tagged ones. A filtered search stays exact. (A ``vector``
-    # column above 2,000 dimensions is indexed on a halfvec cast, which the exact ORDER
-    # BY does not match.)
+    # The filter runs after the scan, so a search through the index would see only the
+    # candidates it took and miss tagged rows. A filtered search stays exact.
     adapter = _adapter(8)
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
@@ -421,10 +399,13 @@ async def test_the_migration_indexes_collections_created_without_one(
     assert await _index_names(adapter, collection) == []
 
     context = SimpleNamespace(vector_engine=adapter)
+    # The frozen migration builds the full-precision index of its release, as it did.
     await pgvector_hnsw_indexes.migrate(context)
-    assert await _index_names(adapter, collection) == [hnsw_index_name(collection)]
-    indexed = "vector vector_cosine_ops" if dimensions <= 2000 else "((vector)::halfvec(2048))"
-    assert indexed in await _index_definition(adapter, collection)
+    frozen = pgvector_hnsw_indexes._frozen_index_name(collection)
+    assert await _index_names(adapter, collection) == [frozen]
+    # The adapter's index sync replaces it with the 1-bit index.
+    assert collection in (await adapter.run_migrations())["hnsw_index_checked"]
+    assert sorted(await _index_names(adapter, collection)) == sorted([hnsw_index_name(collection)])
     assert await _column_type(adapter, collection) == f"vector({dimensions})"
     if schema:
         async with adapter.engine.connect() as conn:
@@ -435,7 +416,7 @@ async def test_the_migration_indexes_collections_created_without_one(
             assert [row[0] for row in located] == [schema]
 
     await pgvector_hnsw_indexes.downgrade(context)
-    assert await _index_names(adapter, collection) == []
+    assert await _index_names(adapter, collection) == [hnsw_index_name(collection)]
 
 
 @pytest.mark.parametrize("shared_schema", [False, True])
@@ -482,10 +463,10 @@ async def test_a_failed_build_is_logged_and_the_rest_are_indexed(monkeypatch, cl
 
     real_statement = adapter_module.hnsw_index_statement
 
-    def statement(table_name, dimensions, *, column_type):
+    def statement(table_name, dimensions, *, schema=None):
         if table_name == broken:
             return f'CREATE INDEX "{hnsw_index_name(table_name)}" ON "{table_name}" USING nope (vector)'
-        return real_statement(table_name, dimensions, column_type=column_type)
+        return real_statement(table_name, dimensions, schema=schema)
 
     monkeypatch.setattr(adapter_module, "hnsw_index_statement", statement)
     result = await adapter.run_migrations()
@@ -502,7 +483,7 @@ async def test_a_halfvec_collection_is_left_to_the_adapter_by_the_frozen_migrati
 ):
     """The frozen migration reads ``vector`` columns only, so it passes a halfvec
     collection by, building nothing and dropping nothing; the adapter's index sync builds
-    its index, on the column."""
+    its 1-bit index."""
     adapter = _adapter(dimensions)
     collection = f"HnswHalfSync_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
@@ -516,7 +497,7 @@ async def test_a_halfvec_collection_is_left_to_the_adapter_by_the_frozen_migrati
 
     result = await adapter.run_migrations()
     assert collection in result["hnsw_index_checked"]
-    assert "USING hnsw (vector halfvec_cosine_ops)" in await _index_definition(adapter, collection)
+    assert "binary_quantize(vector)" in await _index_definition(adapter, collection)
 
     await pgvector_hnsw_indexes.downgrade(context)
     assert await _index_names(adapter, collection) == [hnsw_index_name(collection)]
@@ -540,11 +521,12 @@ async def test_new_indexes_are_built_with_eight_links_per_node(cleanup):
 
 @pytest.mark.parametrize(
     ("limit", "ef_search"),
-    [(10, 100), (100, 100), (300, 300), (1000, 1000), (1001, None)],
+    [(5, 200), (30, 1000), (100, 1000), (101, 1000), (1001, None)],
 )
 async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_search, cleanup):
-    """``hnsw.ef_search`` is 100, or the limit when it is larger; above pgvector's cap of
-    1,000 the search keeps the exact scan and sets nothing."""
+    """A search takes ten times its limit from the index, at most 1,000, and examines
+    four times that, at least 100 and at most pgvector's cap of 1,000. Only a search for
+    more hits than one index scan returns keeps the exact scan and sets nothing."""
     adapter = _adapter(8)
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))

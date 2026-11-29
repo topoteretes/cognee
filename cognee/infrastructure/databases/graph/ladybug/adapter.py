@@ -3284,31 +3284,7 @@ class LadybugAdapter(GraphDBInterface):
             # Combine seed nodes and neighbor nodes
             all_ids = list(set(node_ids) | set(neighbor_ids))
 
-            # Fetch all nodes
-            nodes_query = """
-            UNWIND $ids AS wanted
-            MATCH (n:Node)
-            WHERE n.id = wanted
-            RETURN n.id, {
-                name: n.name,
-                type: n.type,
-                properties: n.properties
-            }
-            """
-            node_rows = await self.query(nodes_query, {"ids": all_ids})
-            formatted_nodes = []
-            for n in node_rows:
-                if n[0]:
-                    node_id = str(n[0])
-                    props = n[1]
-                    if props.get("properties"):
-                        try:
-                            additional_props = json.loads(props["properties"])
-                            props.update(additional_props)
-                            del props["properties"]
-                        except json.JSONDecodeError:
-                            logger.warning(f"Failed to parse properties JSON for node {node_id}")
-                    formatted_nodes.append((node_id, props))
+            formatted_nodes = await self._neighborhood_nodes(all_ids)
 
             if not formatted_nodes:
                 logger.warning("No nodes found in neighborhood.")
@@ -3327,23 +3303,11 @@ class LadybugAdapter(GraphDBInterface):
             # key index and costs a table scan per id, which is the whole reason
             # this query drives off UNWIND in the first place.
             kept_ids = set(all_ids)
-            formatted_edges = []
-            for e in edge_rows:
-                if e and len(e) >= 3:
-                    source_id = str(e[0])
-                    target_id = str(e[1])
-                    if target_id not in kept_ids:
-                        continue
-                    rel_type = str(e[2])
-                    props = {}
-                    if len(e) > 3 and e[3]:
-                        try:
-                            props = json.loads(e[3])
-                        except (json.JSONDecodeError, TypeError):
-                            logger.warning(
-                                f"Failed to parse edge properties for {source_id}->{target_id}"
-                            )
-                    formatted_edges.append((source_id, target_id, rel_type, props))
+            formatted_edges = [
+                edge
+                for edge in map(self._neighborhood_edge, edge_rows)
+                if edge is not None and edge[1] in kept_ids
+            ]
 
             retrieval_time = time.time() - start_time
             logger.info(
@@ -3355,6 +3319,106 @@ class LadybugAdapter(GraphDBInterface):
         except Exception as e:
             logger.error(f"Failed to get neighborhood: {e}")
             raise
+
+    async def _neighborhood_nodes(self, ids: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        """The nodes of ``ids`` as ``get_neighborhood`` returns them, by primary key."""
+        nodes_query = """
+        UNWIND $ids AS wanted
+        MATCH (n:Node)
+        WHERE n.id = wanted
+        RETURN n.id, {
+            name: n.name,
+            type: n.type,
+            properties: n.properties
+        }
+        """
+        node_rows = await self.query(nodes_query, {"ids": ids})
+        formatted_nodes = []
+        for n in node_rows:
+            if n[0]:
+                node_id = str(n[0])
+                props = n[1]
+                if props.get("properties"):
+                    try:
+                        additional_props = json.loads(props["properties"])
+                        props.update(additional_props)
+                        del props["properties"]
+                    except json.JSONDecodeError:
+                        logger.warning(f"Failed to parse properties JSON for node {node_id}")
+                formatted_nodes.append((node_id, props))
+        return formatted_nodes
+
+    @staticmethod
+    def _neighborhood_edge(row: Any) -> tuple[str, str, str, dict[str, Any]] | None:
+        """A ``(source, target, relationship_name, properties)`` row as an edge tuple."""
+        if not row or len(row) < 3:
+            return None
+        source_id = str(row[0])
+        target_id = str(row[1])
+        props = {}
+        if len(row) > 3 and row[3]:
+            try:
+                props = json.loads(row[3])
+            except (json.JSONDecodeError, TypeError):
+                logger.warning(f"Failed to parse edge properties for {source_id}->{target_id}")
+        return source_id, target_id, str(row[2]), props
+
+    async def count_relations(self, node_ids: list[str], at_most: int) -> dict[str, int]:
+        """Edges touching each node, read from its primary key and stopped at ``at_most``.
+        See the interface."""
+        if at_most < 0:
+            raise ValueError("at_most must be >= 0")
+        counts = {}
+        for node_id in dict.fromkeys(str(node_id) for node_id in node_ids):
+            rows = await self.query(
+                f"""
+                MATCH (n:Node)-[r]-(:Node)
+                WHERE n.id = $node_id
+                RETURN DISTINCT ID(r)
+                LIMIT {int(at_most)}
+                """,
+                {"node_id": node_id},
+            )
+            counts[node_id] = len(rows)
+        return counts
+
+    async def get_edges_between(
+        self, node_ids: list[str], other_ids: list[str]
+    ) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, str, str, dict[str, Any]]]]:
+        """Edges between the two sets, read from the nodes of ``other_ids`` (out and in),
+        so a node of ``node_ids`` with many other edges costs nothing. See the interface."""
+        first = {str(node_id) for node_id in node_ids}
+        second = list(dict.fromkeys(str(node_id) for node_id in other_ids))
+        others = set(second)
+        if not first or not second:
+            return [], []
+        outgoing = await self.query(
+            """
+            UNWIND $ids AS wanted
+            MATCH (n:Node)-[r]->(m:Node)
+            WHERE n.id = wanted
+            RETURN n.id, m.id, r.relationship_name, r.properties
+            """,
+            {"ids": second},
+        )
+        incoming = await self.query(
+            """
+            UNWIND $ids AS wanted
+            MATCH (n:Node)-[r]->(m:Node)
+            WHERE m.id = wanted
+            RETURN n.id, m.id, r.relationship_name, r.properties
+            """,
+            {"ids": second},
+        )
+        found = {}
+        for edge in map(self._neighborhood_edge, [*outgoing, *incoming]):
+            if edge is not None and (
+                (edge[0] in first and edge[1] in others) or (edge[1] in first and edge[0] in others)
+            ):
+                found[edge[:3]] = edge
+        edges = list(found.values())
+        ends = list(dict.fromkeys(end for edge in edges for end in edge[:2]))
+        return (await self._neighborhood_nodes(ends) if ends else []), edges
 
     async def get_nodeset_subgraph(
         self, node_type: type[Any], node_name: list[str], node_name_filter_operator: str = "OR"

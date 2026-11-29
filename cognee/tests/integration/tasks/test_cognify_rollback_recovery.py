@@ -100,7 +100,6 @@ async def clean_test_environment(request, tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(add_data_points_module, "index_data_points", _noop_index)
-    monkeypatch.setattr(add_data_points_module, "index_graph_edges", _noop_index)
 
     # This suite validates the relational-ledger rollback path (still the path
     # for every graph backend that lacks provenance support — Neo4j,

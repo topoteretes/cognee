@@ -188,8 +188,11 @@ async def _cleanup_orphaned_edge_types(
     only orphaned when no surviving edge in the graph still uses that text. We
     delete the graph node and the vector point together, off the same orphaned-
     text set, so a relationship that another edge still uses keeps both.
+
+    Without the collection there is nothing to prune, and the graph is not asked
+    which texts are still in use (a read that grows with the graph).
     """
-    if not unowned_edges:
+    if not unowned_edges or not await vector_engine.has_collection("EdgeType_relationship_name"):
         return
 
     deleted_edge_texts: set[str] = set()
