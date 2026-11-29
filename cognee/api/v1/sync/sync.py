@@ -912,4 +912,4 @@ async def _trigger_remote_cognify(
 
     except Exception as e:
         logger.warning(f"Error triggering cognify processing: {e!s}", exc_info=True)
- # TODO: consider adding retries
+        # TODO: consider adding retries
