@@ -694,6 +694,63 @@ async def test_locate_reads_stamps_back_from_the_stored_graph(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_reference_to_a_shared_name_is_stored_for_each_symbol_and_counted_as_ambiguous(
+    tmp_path, monkeypatch
+):
+    """Two functions share a name and a third calls it without a target_id: the
+    pipeline stores the call for each, the graph engine keeps it, and only the
+    dependents of a change count it, marked."""
+
+    def symbol(name, file, relations=()):
+        return {
+            "kind": "symbol",
+            "name": name,
+            "file": file,
+            "line": 1,
+            "end_line": 3,
+            "repo": REPO,
+            "props": {"language": "typescript", "symbol_kind": "function"},
+            "relations": list(relations),
+            "id": _enola_id(REPO, "symbol", name, file),
+        }
+
+    extra = [
+        symbol("web.over", "web/one.ts"),
+        symbol("web.over", "web/two.ts"),
+        symbol("web.uses", "web/uses.ts", [{"kind": "calls", "target": "web.over"}]),
+    ]
+    base_facts = _snapshot_facts
+    monkeypatch.setitem(globals(), "_snapshot_facts", lambda **kwargs: base_facts(**kwargs) + extra)
+    engine = await _ingest(tmp_path, monkeypatch)
+
+    uses = str(fact_node_id(REPO, "symbol", "web.uses", "web/uses.ts"))
+    twins = {
+        str(fact_node_id(REPO, "symbol", "web.over", file)) for file in ("web/one.ts", "web/two.ts")
+    }
+    _nodes, edges = await _stored_rows(engine)
+    assert {(edge[1], edge[2]) for edge in edges if edge[0] == uses and edge[1] in twins} == {
+        (twin, "ambiguous_calls") for twin in twins
+    }
+
+    plan = await _run(
+        {
+            "operation": "test_plan",
+            "locations": [
+                {"file": "web/one.ts", "start": 2},
+                {"file": "web/two.ts", "start": 2},
+            ],
+        }
+    )
+    assert [
+        (one["file"], one["dependents"], one["ambiguous_dependents"]) for one in plan["symbols"]
+    ] == [("web/one.ts", 1, 1), ("web/two.ts", 1, 1)]
+    assert plan["source"]["dependents"] == "cognee_graph"
+    # To every other operation the call is to neither.
+    neighbors = await _run({"operation": "neighbors", "node_id": uses})
+    assert "web.over" not in json.dumps(neighbors)
+
+
+@pytest.mark.asyncio
 async def test_capabilities_describe_the_ingested_graph(tmp_path, monkeypatch):
     await _ingest(tmp_path, monkeypatch)
 

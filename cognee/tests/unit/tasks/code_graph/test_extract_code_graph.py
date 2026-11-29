@@ -11,6 +11,7 @@ from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.pipelines.operations.run_tasks_base import run_tasks_base
 from cognee.tasks.code_graph.enola import parse_enola_snapshot
 from cognee.tasks.code_graph.extract_code_graph import (
+    AMBIGUOUS_RELATION_PREFIX,
     _CodeGraphLoad,
     add_code_graph_data_points,
     build_code_graph_edges,
@@ -308,8 +309,9 @@ def test_same_named_symbols_in_different_files_are_two_nodes():
     assert symbols[0].id != symbols[1].id
 
 
-def test_a_relation_to_same_named_symbols_binds_by_target_id_and_is_skipped_by_name():
-    """enola withholds target_id when a name has two declarations: no edge is guessed."""
+def test_a_relation_to_same_named_symbols_binds_by_target_id_and_is_ambiguous_by_name():
+    """enola withholds target_id when a name has two declarations: no edge is guessed.
+    The reference is stored for each of them, as an ambiguous one."""
     facts = [
         _over("pkg/over.ts", OVER_A),
         _over("pkg/other.ts", OVER_B),
@@ -331,14 +333,47 @@ def test_a_relation_to_same_named_symbols_binds_by_target_id_and_is_skipped_by_n
 
     edges, skipped = build_code_graph_edges(facts)
 
-    assert skipped == 1
-    assert [(edge[0], edge[1], edge[2]) for edge in edges] == [
-        (
-            fact_node_id("r", "symbol", "pkg.exact", "pkg/other.ts"),
-            fact_node_id("r", "symbol", "pkg.over", "pkg/other.ts"),
-            "calls",
-        )
+    uses = fact_node_id("r", "symbol", "pkg.uses", "pkg/other.ts")
+    assert skipped == 0
+    assert sorted((str(edge[0]), str(edge[1]), edge[2]) for edge in edges) == sorted(
+        (str(source), str(target), relation)
+        for source, target, relation in [
+            (
+                fact_node_id("r", "symbol", "pkg.exact", "pkg/other.ts"),
+                fact_node_id("r", "symbol", "pkg.over", "pkg/other.ts"),
+                "calls",
+            ),
+            (uses, fact_node_id("r", "symbol", "pkg.over", "pkg/over.ts"), "ambiguous_calls"),
+            (uses, fact_node_id("r", "symbol", "pkg.over", "pkg/other.ts"), "ambiguous_calls"),
+        ]
+    )
+    assert AMBIGUOUS_RELATION_PREFIX == "ambiguous_"
+
+
+def test_a_name_only_other_repositories_or_longer_names_carry_is_skipped_not_ambiguous():
+    """An ambiguous reference means one of the same-named facts of its own repository.
+    The same name in two other repositories, or at the end of several names, is a
+    coincidence of names: no edge, counted as skipped."""
+    facts = [
+        {"kind": "symbol", "name": "pkg.over", "file": "a.ts", "repo": "one"},
+        {"kind": "symbol", "name": "pkg.over", "file": "a.ts", "repo": "two"},
+        {"kind": "symbol", "name": "x.Database", "file": "x.py", "repo": "three"},
+        {"kind": "symbol", "name": "y.Database", "file": "y.py", "repo": "three"},
+        {
+            "kind": "symbol",
+            "name": "app.main",
+            "file": "main.py",
+            "repo": "three",
+            "relations": [
+                {"kind": "calls", "target": "pkg.over"},
+                {"kind": "instantiates", "target": "Database"},
+            ],
+        },
     ]
+
+    edges, skipped = build_code_graph_edges(facts)
+
+    assert (edges, skipped) == ([], 2)
 
 
 def test_a_cluster_snapshots_repo_prefix_is_not_part_of_the_node_id():

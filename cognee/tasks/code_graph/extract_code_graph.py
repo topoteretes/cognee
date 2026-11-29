@@ -114,7 +114,18 @@ _SWEEP_CHUNK_SIZE = 2000
 # 2: CodeSymbol.body_hash.
 # 3: node identity includes the file, as enola's fact id does; CodeSymbol.inner_hash,
 #    decl_hash and declarations.
-CODE_GRAPH_MAPPING_VERSION = 3
+# 4: a relation whose target name several facts of its repository carry is an
+#    ambiguous_<relation> edge to each of them, where it was skipped;
+#    CodeRepository.snapshot_facts.
+CODE_GRAPH_MAPPING_VERSION = 4
+
+# A relation enola could not tie to one fact (it withheld ``target_id``) and
+# whose target name several facts of its repository carry is stored under this
+# prefix (``ambiguous_calls``), once per fact of that name: the reference exists and
+# its target is one of them, which one is not known. It is a relation name of
+# its own so that nothing reads it as a ``calls`` edge: SearchType.CODE holds
+# these edges aside and only its dependents walk follows them, flagged.
+AMBIGUOUS_RELATION_PREFIX = "ambiguous_"
 
 
 def _is_mappable_fact(kind: Any, name: Any) -> bool:
@@ -701,12 +712,17 @@ def iter_code_graph_edges(
     A relation carrying the writer's ``target_id`` (enola >= 0.4.10) resolves
     to that fact directly — it is enola's own unambiguous answer. Otherwise
     the target is matched by fact name within the same snapshot; on ambiguity
-    same-repo targets are preferred, then the relation is skipped (and counted)
-    rather than bound to an arbitrary fact. Two facts of one name in different
-    files are two candidates, so a name-only relation to them is such a skip:
-    enola withheld ``target_id`` because it could not tell them apart either.
-    A storage or association fact sharing a symbol's name, repo and file is a
-    view of that symbol, not a rival: the name means the symbol.
+    same-repo targets are preferred, and a relation still not tied to one fact
+    is never bound to an arbitrary one. Two facts of one name in different
+    files are two candidates: enola withheld ``target_id`` because it could
+    not tell them apart either. Such a relation is yielded as an
+    ``ambiguous_<relation>`` edge to each fact of the source's repository
+    carrying exactly that name (``AMBIGUOUS_RELATION_PREFIX``): the reference
+    is real and means one of them. A target that matches no fact, several only
+    by the end of their names, or only same-named facts of other repositories
+    is skipped and counted. A storage or association fact sharing a
+    symbol's name, repo and file is a view of that symbol, not a rival: the
+    name means the symbol.
     """
     fallback_repo = scan.fallback_repo
     name_index = scan.name_index
@@ -744,6 +760,19 @@ def iter_code_graph_edges(
         if len(candidates) == 1:
             return next(iter(candidates))
         return None
+
+    def _same_named_targets(target_name: str, source_repo: str) -> list[FactIdentity]:
+        """The facts a relation ``_resolve_target`` could not tie to one may mean.
+
+        Those of the source's own repository carrying exactly the target's
+        name, in a stable order: two functions of one qualified name in two
+        files. Empty otherwise. A bare name that only ends several facts'
+        names, and a name only other repositories have facts of, are no more
+        than a coincidence of names, and guessing at them would not be a
+        reference.
+        """
+        candidates = _without_declaration_views(set(name_index.get(target_name, ())))
+        return sorted(candidate for candidate in candidates if candidate[0] == source_repo)
 
     def _add_edge(
         source: FactIdentity,
@@ -819,18 +848,24 @@ def iter_code_graph_edges(
                     if target is not None:
                         break
 
+            source = (source_repo, kind, name, _fact_file(fact))
             if target is None:
-                skipped += 1
-                logger.warning(
-                    "Skipping relation '%s' from '%s': target '%s' is %s.",
-                    relationship_name,
-                    name,
-                    target_name,
-                    "ambiguous" if name_index.get(target_name) else "unresolved",
-                )
-                continue
-
-            _add_edge((source_repo, kind, name, _fact_file(fact)), target, relationship_name)
+                same_named = _same_named_targets(target_name, source_repo)
+                for candidate in same_named:
+                    _add_edge(source, candidate, AMBIGUOUS_RELATION_PREFIX + relationship_name)
+                if not same_named:
+                    skipped += 1
+                    logger.warning(
+                        "Skipping relation '%s' from '%s': target '%s' is %s.",
+                        relationship_name,
+                        name,
+                        target_name,
+                        "ambiguous"
+                        if name_index.get(target_name) or short_name_index.get(target_name)
+                        else "unresolved",
+                    )
+            else:
+                _add_edge(source, target, relationship_name)
             yield from resolved
             resolved.clear()
 
