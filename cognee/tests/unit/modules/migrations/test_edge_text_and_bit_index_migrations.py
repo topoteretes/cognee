@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from cognee.infrastructure.databases.vector.vector_db_interface import VectorDBInterface
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.modules.migrations.versions import pgvector_bit_indexes, remove_edge_text_vectors
 
@@ -20,6 +21,33 @@ def test_edge_text_collection_is_deleted_from_the_vector_store():
     store = _VectorStore()
     asyncio.run(remove_edge_text_vectors.migrate(MigrationContext(None, store)))
     assert store.deleted == ["EdgeType_relationship_name"]
+
+
+def test_a_vector_adapter_without_collection_delete_does_not_fail_the_upgrade():
+    """``delete_collection`` is optional: an adapter registered from outside may keep
+    the interface's default. The collection is unused, so it stays and the migration
+    passes; a failure here would block every write of the dataset."""
+
+    class _StoreWithoutCollectionDelete:
+        delete_collection = VectorDBInterface.delete_collection
+
+    with pytest.raises(NotImplementedError):
+        asyncio.run(_StoreWithoutCollectionDelete().delete_collection("any"))
+
+    asyncio.run(
+        remove_edge_text_vectors.migrate(MigrationContext(None, _StoreWithoutCollectionDelete()))
+    )
+
+
+def test_a_failed_collection_delete_fails_the_migration():
+    """Only a missing capability is passed over: a store that fails is retried."""
+
+    class _FailingStore:
+        async def delete_collection(self, collection_name: str) -> None:
+            raise RuntimeError("the vector store is not reachable")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(remove_edge_text_vectors.migrate(MigrationContext(None, _FailingStore())))
 
 
 def test_bit_index_names_match_the_adapters():
