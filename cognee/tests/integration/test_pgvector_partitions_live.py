@@ -287,28 +287,33 @@ async def test_one_partition_is_the_plain_table_it_always_was(cleanup):
 
 
 async def test_an_existing_plain_collection_keeps_its_layout_under_the_default(cleanup):
-    """A collection created as one table stays one table when the setting is the default
-    of 16: it is written, replaced, searched and read by id as before."""
+    """A collection created as one table stays one table for an adapter set to 16
+    partitions, the default: rows are added to it, one is replaced, and it is searched
+    through its index, without a limit, and read by id, as before."""
     before, collection = _adapter(partitions=1), _collection()
     cleanup.append((before, f'DROP TABLE IF EXISTS "{collection}"'))
     old = [_Point(text=f"old {i}") for i in range(20)]
     await before.create_data_points(collection, old)
 
-    after = PGVectorAdapter(
-        connection_string=PG_URL, api_key=None, embedding_engine=_Embeddings(8), schema=""
-    )
+    after = _adapter(partitions=16)
     cleanup.append((after, "SELECT 1"))
-    assert after.collection_partitions == 16
     new = [_Point(text=f"new {i}") for i in range(20)]
-    await after.create_data_points(collection, [*old[:5], *new])
+    replaced = _Point(id=old[0].id, text="old 0, replaced")
+    await after.create_data_points(collection, [replaced, *new])
 
     assert await _relkind(after, collection) == "r"
     assert await _partitions(after, collection) == {}
-    found = await after.search(
+    everything = await after.search(
         collection, query_vector=after.embedding_engine.vector("new 3"), limit=None
     )
-    assert {result.id for result in found} == {point.id for point in [*old, *new]}
-    assert found[0].id == new[3].id
+    assert {result.id for result in everything} == {point.id for point in [*old, *new]}
+    assert everything[0].id == new[3].id
+    nearest = await after.search(
+        collection, query_vector=after.embedding_engine.vector("old 0, replaced"), limit=10
+    )
+    assert len(nearest) == 10
+    assert nearest[0].id == old[0].id
+    assert nearest[0].score == pytest.approx(0, abs=1e-3)
     assert len(await after.retrieve(collection, [str(point.id) for point in old])) == 20
 
 

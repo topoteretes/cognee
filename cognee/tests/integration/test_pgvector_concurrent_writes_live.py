@@ -99,9 +99,13 @@ async def _created_collection(adapter: PGVectorAdapter):
     await adapter.engine.dispose()
 
 
-@pytest_asyncio.fixture
-async def collection():
-    async for created in _created_collection(_adapter()):
+@pytest_asyncio.fixture(params=[1, 16], ids=["one-table", "16-partitions"])
+async def collection(request):
+    """A collection in each layout: one plain table, as every collection created before
+    16 partitions became the default, and 16 partitions."""
+    adapter = _adapter()
+    adapter.collection_partitions = request.param
+    async for created in _created_collection(adapter):
         yield created
 
 
