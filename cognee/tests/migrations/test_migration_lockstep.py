@@ -125,21 +125,10 @@ async def verify(stage: str):
             stale = [r for r in leftovers if str(r.id) not in set(ids)]
             check(f"{stage}: no {kind} points left at old ids", not stale, f"{len(stale)} stale")
 
-        # EdgeType points: ids must be recomputable via the live lookup
-        # derivation (EdgeType.id_for) — this is the retrieval/delete join key.
-        from cognee.modules.graph.models.EdgeType import EdgeType
-        from cognee.modules.graph.utils.prepare_edges_for_storage import get_edge_retrieval_text
-
-        edge_texts = {
-            get_edge_retrieval_text((props or {}).get("edge_text"), rel)
-            for _, _, rel, props in real_edges
-        } - {""}
-        edge_type_ids = [str(EdgeType.id_for(text)) for text in edge_texts]
-        edge_type_rows = await vector_engine.retrieve("EdgeType_relationship_name", edge_type_ids)
+        # Edges are not embedded: cognify writes no edge-text collection.
         check(
-            f"{stage}: EdgeType points keyed by EdgeType.id_for(text)",
-            len(edge_type_rows) == len(edge_type_ids),
-            f"{len(edge_type_rows)}/{len(edge_type_ids)} resolvable",
+            f"{stage}: no edge-text collection",
+            not await vector_engine.has_collection("EdgeType_relationship_name"),
         )
 
         # Ledger: every Entity/EntityType slug + edge endpoint resolves to the graph.
