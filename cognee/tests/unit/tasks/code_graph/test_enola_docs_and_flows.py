@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from cognee.tasks.code_graph.enola import parse_enola_snapshot
+from cognee.tasks.code_graph.enola import EnolaSnapshotError, parse_enola_snapshot
 from cognee.tasks.code_graph.extract_code_graph import (
     build_code_graph_edges,
     fact_node_id,
@@ -610,18 +610,19 @@ def test_without_repo_labels_every_flow_is_kept_in_the_facts_repository(tmp_path
     assert [type(point).__name__ for point in data_points].count("CodeRepository") == 1
 
 
-@pytest.mark.parametrize(
-    "content, unparseable",
-    [
-        (b"{ not json", True),
-        (b"\xff\xfe not utf-8", True),
-        (b"[]", False),
-        (b'"flows"', False),
-        (b'{"flows": {"name": "app.main"}}', False),
-        (b"{}", False),
-    ],
-)
-def test_unreadable_or_odd_flows_json_adds_no_flows(tmp_path, monkeypatch, content, unparseable):
+@pytest.mark.parametrize("content", [b"{ not json", b"\xff\xfe not utf-8"])
+def test_a_flows_json_that_is_not_json_is_refused(tmp_path, content):
+    _write_snapshot(tmp_path, [{"kind": "symbol", "name": "app.main", "repo": REPO}])
+    (tmp_path / "flows.json").write_bytes(content)
+
+    with pytest.raises(EnolaSnapshotError) as exc_info:
+        parse_enola_snapshot(tmp_path)
+
+    assert str(tmp_path / "flows.json") in exc_info.value.message
+
+
+@pytest.mark.parametrize("content", [b"[]", b'"flows"', b'{"flows": {"name": "app.main"}}', b"{}"])
+def test_an_odd_flows_json_adds_no_flows(tmp_path, monkeypatch, content):
     _write_snapshot(tmp_path, [{"kind": "symbol", "name": "app.main", "repo": REPO}])
     (tmp_path / "flows.json").write_bytes(content)
     logger = MagicMock()
@@ -630,8 +631,7 @@ def test_unreadable_or_odd_flows_json_adds_no_flows(tmp_path, monkeypatch, conte
     facts, _receipt = parse_enola_snapshot(tmp_path)
 
     assert [fact["kind"] for fact in facts] == ["symbol"]
-    # Only a file that cannot be read is worth a warning.
-    assert logger.warning.called is unparseable
+    logger.warning.assert_not_called()
 
 
 def test_flows_without_a_usable_name_are_skipped_and_bad_refs_link_nothing(tmp_path):
@@ -684,31 +684,26 @@ def test_receipt_counts_facts_jsonl_alone_and_the_flow_count_is_logged(monkeypat
     assert arguments[:3] == [16, 0, 3]
 
 
-# Stands for the hash of the flows.json the test writes.
+# Stands for the hash of the file of that name the test writes.
 THESE_BYTES = "sha256:these-bytes"
 
 
 @pytest.mark.parametrize(
     "receipt_fields, read",
     [
-        # A release without the flows renderer (the pinned one) lists what it wrote.
+        # A run without the flows renderer lists what it wrote.
         pytest.param(
-            {
-                "renderers": ["llm_context"],
-                "output_hashes": {"facts.jsonl": "sha256:0", "insights.json": "sha256:1"},
-            },
+            {"renderers": ["llm_context"], "output_hashes": {"facts.jsonl": THESE_BYTES}},
             False,
             id="not-written-by-this-run",
         ),
         pytest.param(
-            {"renderers": ["llm_context", "flows"], "output_hashes": {"flows.json": THESE_BYTES}},
+            {
+                "renderers": ["llm_context", "flows"],
+                "output_hashes": {"facts.jsonl": THESE_BYTES, "flows.json": THESE_BYTES},
+            },
             True,
             id="written-by-this-run",
-        ),
-        pytest.param(
-            {"renderers": ["flows"], "output_hashes": {"flows.json": "sha256:" + "0" * 64}},
-            False,
-            id="changed-since-this-run",
         ),
         # A receipt without output hashes vouches through its renderers.
         pytest.param({"renderers": ["flows"]}, True, id="flows-renderer-ran"),
@@ -722,16 +717,7 @@ def test_flows_json_is_read_only_when_the_receipt_vouches_for_it(
     facts = [{"kind": "symbol", "name": "app.main", "file": "app.py", "line": 1, "repo": REPO}]
     flows = {"flows": [{"name": "app.main", "repo": REPO, "entry": {"name": "app.main"}}]}
     _write_snapshot(tmp_path, facts, flows)
-    flows_hash = "sha256:" + hashlib.sha256((tmp_path / "flows.json").read_bytes()).hexdigest()
-    receipt = {"snapshot_id": "sha256:5e1f", "format_version": 1, "fact_count": 1}
-    for key, value in receipt_fields.items():
-        if key == "output_hashes":
-            value = {
-                name: flows_hash if digest == THESE_BYTES else digest
-                for name, digest in value.items()
-            }
-        receipt[key] = value
-    (tmp_path / "receipt.json").write_text(json.dumps(receipt))
+    _write_receipt(tmp_path, receipt_fields)
     logger = MagicMock()
     monkeypatch.setattr(enola_module, "logger", logger)
 
@@ -741,8 +727,122 @@ def test_flows_json_is_read_only_when_the_receipt_vouches_for_it(
     assert flow_names == (["app.main"] if read else [])
     # An earlier run's file is expected, not a fault: no warning.
     logger.warning.assert_not_called()
-    skipped = [call for call in logger.info.call_args_list if "Ignoring flows.json" in call.args[0]]
+    skipped = [
+        call
+        for call in logger.info.call_args_list
+        if (call.args[0] % call.args[1:]).startswith("Ignoring flows.json")
+    ]
     assert bool(skipped) is not read
+
+
+def _write_receipt(snapshot_dir, receipt_fields):
+    """A receipt for the snapshot there; THESE_BYTES becomes the real hash of the file it names."""
+    receipt = {"snapshot_id": "sha256:5e1f", "format_version": 1, "fact_count": 1}
+    for key, value in receipt_fields.items():
+        if key == "output_hashes":
+            value = {
+                name: "sha256:" + hashlib.sha256((snapshot_dir / name).read_bytes()).hexdigest()
+                if digest == THESE_BYTES
+                else digest
+                for name, digest in value.items()
+            }
+        receipt[key] = value
+    (snapshot_dir / "receipt.json").write_text(json.dumps(receipt))
+
+
+OTHER_BYTES = "sha256:" + "0" * 64
+
+
+@pytest.mark.parametrize("changed", ["facts.jsonl", "insights.json", "flows.json"])
+def test_an_artifact_that_differs_from_its_receipt_hash_is_refused(tmp_path, changed):
+    """Every file read is checked against receipt.json's output_hashes; a mismatch names the file."""
+    facts = [{"kind": "symbol", "name": "app.main", "file": "app.py", "line": 1, "repo": REPO}]
+    _write_snapshot(tmp_path, facts, {"flows": []})
+    (tmp_path / "insights.json").write_text("[]")
+    hashes = dict.fromkeys(("facts.jsonl", "insights.json", "flows.json"), THESE_BYTES)
+    _write_receipt(tmp_path, {"output_hashes": hashes})
+    parse_enola_snapshot(tmp_path)
+
+    _write_receipt(tmp_path, {"output_hashes": {**hashes, changed: OTHER_BYTES}})
+    with pytest.raises(EnolaSnapshotError) as exc_info:
+        parse_enola_snapshot(tmp_path)
+
+    message = exc_info.value.message
+    assert str(tmp_path / changed) in message and "does not match receipt.json" in message
+    assert OTHER_BYTES in message
+
+
+def test_facts_changed_between_two_reads_of_a_streamed_snapshot_are_refused(tmp_path):
+    facts = [{"kind": "symbol", "name": "app.main", "file": "app.py", "line": 1, "repo": REPO}]
+    _write_snapshot(tmp_path, facts)
+    _write_receipt(tmp_path, {"output_hashes": {"facts.jsonl": THESE_BYTES}})
+    snapshot = enola_module.EnolaSnapshot(tmp_path)
+    assert list(snapshot.iter_facts()) == facts
+
+    (tmp_path / "facts.jsonl").write_text(json.dumps({**facts[0], "name": "app.other"}) + "\n")
+
+    with pytest.raises(EnolaSnapshotError, match="does not match receipt.json"):
+        list(snapshot.iter_facts())
+
+
+def test_a_listed_artifact_that_is_missing_is_refused(tmp_path):
+    _write_snapshot(tmp_path, [{"kind": "symbol", "name": "app.main", "repo": REPO}])
+    _write_receipt(
+        tmp_path, {"output_hashes": {"facts.jsonl": THESE_BYTES, "insights.json": OTHER_BYTES}}
+    )
+
+    with pytest.raises(EnolaSnapshotError) as exc_info:
+        parse_enola_snapshot(tmp_path)
+
+    assert str(tmp_path / "insights.json") in exc_info.value.message
+
+
+def test_facts_the_receipt_does_not_list_are_refused(tmp_path):
+    _write_snapshot(tmp_path, [{"kind": "symbol", "name": "app.main", "repo": REPO}])
+    _write_receipt(tmp_path, {"output_hashes": {"insights.json": OTHER_BYTES}})
+
+    with pytest.raises(EnolaSnapshotError, match="does not list facts.jsonl"):
+        parse_enola_snapshot(tmp_path)
+
+
+def test_insights_the_receipt_does_not_list_are_not_read(tmp_path, monkeypatch):
+    """An insights.json left by an earlier run describes other facts than these."""
+    _write_snapshot(tmp_path, [{"kind": "symbol", "name": "app.main", "repo": REPO}])
+    (tmp_path / "insights.json").write_text(json.dumps([{"title": "An earlier run's finding"}]))
+    _write_receipt(tmp_path, {"output_hashes": {"facts.jsonl": THESE_BYTES}})
+    logger = MagicMock()
+    monkeypatch.setattr(enola_module, "logger", logger)
+
+    parsed, _receipt = parse_enola_snapshot(tmp_path)
+
+    assert [fact["kind"] for fact in parsed] == ["symbol"]
+    assert any(
+        (call.args[0] % call.args[1:]).startswith("Ignoring insights.json")
+        for call in logger.info.call_args_list
+    )
+
+
+def test_the_receipt_is_read_before_the_facts(tmp_path, monkeypatch):
+    """enola publishes the receipt last; a reader takes it first and checks the rest against it."""
+    _write_snapshot(tmp_path, [{"kind": "symbol", "name": "app.main", "repo": REPO}])
+    _write_receipt(tmp_path, {"output_hashes": {"facts.jsonl": THESE_BYTES}})
+    order = []
+    read_receipt, read_fact_lines = enola_module._read_receipt, enola_module._read_fact_lines
+
+    def _receipt(snapshot_dir):
+        order.append("receipt.json")
+        return read_receipt(snapshot_dir)
+
+    def _facts(facts_path, expected_hash):
+        order.append("facts.jsonl")
+        return read_fact_lines(facts_path, expected_hash)
+
+    monkeypatch.setattr(enola_module, "_read_receipt", _receipt)
+    monkeypatch.setattr(enola_module, "_read_fact_lines", _facts)
+
+    parse_enola_snapshot(tmp_path)
+
+    assert order == ["receipt.json", "facts.jsonl"]
 
 
 # --- flows are code-graph nodes: written, swept and detagged -------------------

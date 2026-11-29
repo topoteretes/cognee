@@ -50,8 +50,8 @@ FACTS = [
 
 def _write_snapshot(tmp_path, facts=FACTS):
     lines = [json.dumps(fact) for fact in facts]
-    # A blank and a corrupt line are skipped on every read, as parse_enola_snapshot skips them.
-    (tmp_path / "facts.jsonl").write_text("\n".join(lines[:2] + ["", "{oops"] + lines[2:]) + "\n")
+    # A blank line is skipped on every read, as parse_enola_snapshot skips it.
+    (tmp_path / "facts.jsonl").write_text("\n".join(lines[:2] + [""] + lines[2:]) + "\n")
     (tmp_path / "receipt.json").write_text(json.dumps({"snapshot_id": SNAPSHOT_ID}))
     return tmp_path
 

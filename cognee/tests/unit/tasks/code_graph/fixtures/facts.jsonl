@@ -1,7 +1,6 @@
 {"kind": "module", "name": "app", "file": "app/main.go", "line": 1, "repo": "acme/shop", "props": {"language": "go"}, "relations": [{"type": "declares", "target": "main"}, {"kind": "imports", "to": "utils"}]}
 {"kind": "module", "name": "utils", "file": "utils/utils.go", "line": 1, "repo": "acme/shop", "props": {"language": "go"}, "relations": []}
 {"kind": "symbol", "name": "main", "file": "app/main.go", "line": 12, "repo": "acme/shop", "props": {"symbol_kind": "function"}, "relations": [{"rel": "calls", "target_name": "helper"}, {"type": "instantiates", "target": "Config"}]}
-{not valid json — this line must be skipped by the parser
 {"kind": "symbol", "name": "helper", "file": "utils/utils.go", "line": 8, "repo": "acme/shop", "props": {"symbol_kind": "function"}, "relations": [{"type": "calls", "target": "ghost_function"}]}
 
 {"kind": "symbol", "name": "Config", "file": "app/config.go", "line": 5, "repo": "acme/shop", "props": {"symbol_kind": "struct"}, "relations": [{"type": "has_method", "target": "Load"}]}
