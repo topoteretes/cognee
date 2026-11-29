@@ -147,7 +147,7 @@ async def enrich_plans(plans, enricher, a, st: Stats):
     DataPoints and edges on each plan (mutating its passages' mentions and its file's topics)."""
     from . import enrich as en
 
-    DocFile, DocSection, DocPassage, DocEntity, DocSummary, DocTopic, DocGap = store.models()
+    DocFile, DocSection, DocPassage, DocEntity, DocSummary, DocTopic, DocGap, *_ = store.models()
     jobs = []
     for plan in plans:
         texts = plan["raw"]
