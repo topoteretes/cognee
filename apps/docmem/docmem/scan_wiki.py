@@ -51,17 +51,16 @@ import xml.etree.ElementTree as ET
 from array import array
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import mwparserfromhell
-
-from functools import partial
 
 from . import PROTOCOL
 from .extract import RENDERERS
 from .links import wiki_target
 from .scan import scan_bytes
-from .sources import USER_AGENT, fetch
+from .sources import fetch, user_agent
 
 BASE = "https://dumps.wikimedia.org/enwiki/latest/enwiki-latest-pages-articles-multistream"
 INDEX_URL = BASE + "-index.txt.bz2"
@@ -92,7 +91,7 @@ def ensure_index(cache: Path) -> Path:
     cache.mkdir(parents=True, exist_ok=True)
     log(f"downloading {INDEX_URL} (once; kept in {cache})")
     part = path.with_name(path.name + ".part")
-    req = urllib.request.Request(INDEX_URL, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(INDEX_URL, headers={"User-Agent": user_agent()})
     with urllib.request.urlopen(req, timeout=600) as r, part.open("wb") as f:
         while chunk := r.read(1 << 20):
             f.write(chunk)
@@ -148,7 +147,7 @@ def find_titles(index: Index, path: Path, want: set[str]) -> dict[str, tuple[int
 
 
 def dump_size() -> int:
-    req = urllib.request.Request(DUMP_URL, method="HEAD", headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(DUMP_URL, method="HEAD", headers={"User-Agent": user_agent()})
     with urllib.request.urlopen(req, timeout=120) as r:
         return int(r.headers["Content-Length"])
 

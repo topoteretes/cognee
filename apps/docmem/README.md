@@ -237,6 +237,32 @@ docmem ask --db ~/kb "what is our retry budget?"
 - **Tested** against a stand-in for the API (`tests/test_confluence.py`), not yet against a real Confluence: the
   self-check is what tells you on the first run.
 
+## Any MediaWiki (`scan-mediawiki`)
+
+scan-wiki's trick through a wiki's Action API instead of the Wikipedia dump: for Wikipedia without
+dumps.wikimedia.org, and for any other MediaWiki (Fandom, an internal wiki).
+
+```sh
+docmem scan-mediawiki --api https://en.wikipedia.org/w/api.php \
+    --title "Apollo program" --category "Apollo program missions" --depth 1 | docmem index --db ~/kb
+```
+
+- **Selection:** `--title` and `--titles FILE`, `--category` (article pages; `--depth N` levels of subcategories) and
+  `--links-of TITLE` (the article pages a page links to). Redirects are followed; a title is scanned once.
+- **Revisions:** each page's latest revision is a document named `<script path>/index.php?oldid=<n>`; on English
+  Wikipedia that is the URI scan-wiki writes, and both read back the same way. Other wikis are read back through
+  the `api.php` beside that `index.php`. The wikitext is extracted locally (`--extractor wikiplain/2`, as scan-wiki),
+  never rendered by the server, so the text read back is the text indexed.
+- **Links and categories** become link targets and categories, as with scan-wiki: `ask --links` follows links
+  between the scanned pages.
+- **Private wikis:** `DOCMEM_MEDIAWIKI_API` and a bot password (Special:BotPasswords) in `DOCMEM_MEDIAWIKI_USER` /
+  `DOCMEM_MEDIAWIKI_PASSWORD`; the credentials go only to that API.
+- **Politeness:** one request at a time, up to 50 pages each, with `maxlag`; HTTP 429 and "server busy" answers
+  wait and are retried. Wikimedia asks for a contact in the User-Agent: set `DOCMEM_USER_AGENT`.
+- **Self-check:** the first page's first passage is read back before anything is written, as for Confluence.
+- **--prune:** the root is the whole wiki, as with scan-wiki: pages of that wiki not in this scan leave the index.
+- **Egress policy:** list the wiki's host for `runtime` (`ask` reads revisions from it).
+
 ## SysML v2 models (`scan-sysml`)
 
 `docmem scan-sysml` reads a SysML v2 textual model (a `.sysml` file or a directory of them) and writes the same

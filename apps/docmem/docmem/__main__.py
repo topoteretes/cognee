@@ -5,6 +5,7 @@ USAGE = """usage: docmem <command> ...
   scan   cut markdown files into sections and passages (JSON lines on stdout)
   scan-wiki  a random sample of English Wikipedia articles, read from the dump (JSON lines on stdout)
   scan-confluence  the pages of Confluence spaces, linked to their versions (JSON lines on stdout)
+  scan-mediawiki   pages of any MediaWiki by title, category or links, linked to their revisions (JSON lines)
   scan-sysml a SysML v2 textual model as JSON lines, for a model DB only (never a prose DB)
   model-resolve  resolve a model DB's references to qualified names; write the edges and metaclasses (no LLM)
   model-show     one model element: metaclass, owner, types, owned and inherited features
@@ -39,6 +40,8 @@ def main():
         from .scan_wiki import main as m
     elif cmd == "scan-confluence":
         from .scan_confluence import main as m
+    elif cmd == "scan-mediawiki":
+        from .scan_mediawiki import main as m
     elif cmd == "scan-sysml":
         from .scan_sysml import main as m
     elif cmd == "model-resolve":
