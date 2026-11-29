@@ -40,7 +40,9 @@ Left out on purpose:
   servers cognee never installs or starts.
 - ``check`` against anything but ``--base``: a pinned baseline is one cognee
   never pins, and ``-baseline <dir>`` and ``locate -facts``, ``diff -store``,
-  ``blame -store`` take a directory of the caller's choosing.
+  ``blame -store`` take a directory of the caller's choosing. (``check_stamps``
+  runs ``locate -facts`` on a snapshot cognee keeps: it is how
+  SearchType.CODE's ``locate`` checks stamps, not an analysis a caller shapes.)
 - Output formats other than JSON (``check -format sarif|annotations``) and
   the flags that only shape the text report (``-detail``, ``-list``,
   ``-oneline``, ``-graph``, ``-full``, ``constraints mine -top``).
@@ -326,6 +328,70 @@ class LocateStamp(BaseModel):
     cited_lines: Annotated[int, Field(ge=1)] | None = None
 
 
+def _stamp_lines(stamps: list[LocateStamp]) -> str:
+    """Stamps as the JSONL ``locate -stamps`` reads: one object per line."""
+    return "".join(json.dumps(stamp.model_dump(exclude_none=True)) + "\n" for stamp in stamps)
+
+
+# One stamp check reads a facts file and answers; a fifth of a second on a
+# snapshot of forty thousand facts. Bounded as the other short enola calls are.
+STAMP_CHECK_TIMEOUT_SECONDS = 60.0
+
+# Every directory enola may write settings, caches or history to, pointed at
+# the call's scratch directory: a stamp check reads a snapshot and must leave
+# nothing behind (enola 0.5.4 writes nothing for it; this holds a later one to it).
+_HOME_VARIABLES = (
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+)
+
+
+async def check_stamps(
+    facts_path: Path,
+    stamps: list[LocateStamp],
+    timeout: float = STAMP_CHECK_TIMEOUT_SECONDS,
+) -> list[dict]:
+    """What became of each stamp, by enola: ``locate -facts <facts_path> -stamps``.
+
+    ``facts_path`` is a snapshot's facts.jsonl that cognee keeps
+    (``kept_snapshot``), never a path a caller chose. One enola run answers
+    every stamp, from the facts alone: no repository is read. The stamps go in
+    on standard input, the working directory and enola's home are a scratch
+    directory removed when the run ends, and the subprocess runs off the
+    event loop. Returns enola's ``stamps`` list as it is, one entry per stamp,
+    in order. A run that fails raises EnolaCommandError, one past ``timeout``
+    EnolaSnapshotError.
+    """
+    subject = f"the kept snapshot '{facts_path}'"
+    with tempfile.TemporaryDirectory(prefix="cognee-enola-stamps-") as scratch:
+        result = await run_enola_command(
+            ["locate", "-json", f"-facts={facts_path}", "-stamps=-"],
+            Path(scratch),
+            timeout,
+            subject,
+            stdin_data=_stamp_lines(stamps).encode("utf-8"),
+            env=dict.fromkeys(_HOME_VARIABLES, scratch),
+        )
+    try:
+        checks = json.loads(result.stdout)["stamps"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise EnolaCommandError(
+            message=f"enola locate on {subject} left no readable output: {error}",
+            status_code=500,
+        ) from error
+    if not isinstance(checks, list) or len(checks) != len(stamps):
+        raise EnolaCommandError(
+            message=f"enola locate on {subject} answered {len(checks or [])} of "
+            f"{len(stamps)} stamp(s).",
+            status_code=500,
+        )
+    return checks
+
+
 class Locate(Analysis):
     """Map places in source, names, a unified diff or remembered stamps to symbols."""
 
@@ -348,10 +414,7 @@ class Locate(Analysis):
         diff = _scratch_file(scratch, "change.diff", self.diff) if self.diff else None
         stamps = None
         if self.stamps:
-            lines = "".join(
-                json.dumps(stamp.model_dump(exclude_none=True)) + "\n" for stamp in self.stamps
-            )
-            stamps = _scratch_file(scratch, "stamps.jsonl", lines)
+            stamps = _scratch_file(scratch, "stamps.jsonl", _stamp_lines(self.stamps))
         return [
             "locate",
             "-json",

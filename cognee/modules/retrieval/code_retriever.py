@@ -20,6 +20,7 @@ import asyncio
 import copy
 import hashlib
 import heapq
+import inspect
 import json
 import math
 import os
@@ -28,6 +29,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock, RLock
 from types import SimpleNamespace
 from typing import Any
@@ -274,8 +276,9 @@ class CodeSearchValidationError(CogneeValidationError):
 
     ``error_code`` is a stable, machine-readable reason (``unknown_operation``,
     ``invalid_argument``, ``not_found``, ``ambiguous``, ``no_code_graph``,
-    ``feature_unavailable``) and ``error_param`` names the offending argument
-    when there is one; the REST error handler returns both beside ``detail``.
+    ``feature_unavailable``, ``snapshot_unavailable``) and ``error_param`` names
+    the offending argument when there is one; the REST error handler returns
+    both beside ``detail``.
     """
 
     def __init__(
@@ -305,7 +308,9 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
 
 class CodeGraphUnavailableError(CodeSeedNotFoundError):
     """The dataset has no code graph (``no_code_graph``), or its graph lacks the
-    data an operation needs (``feature_unavailable``: flows without flows.json).
+    data an operation needs (``feature_unavailable``: flows without flows.json;
+    ``snapshot_unavailable``: a stamp check without the kept facts of the
+    snapshot the graph was loaded from).
 
     It derives from the seed miss on purpose: both say "this dataset cannot
     answer", not "the request is wrong". A multi-dataset search reports either
@@ -548,8 +553,16 @@ class _CodeGraphSnapshot:
             properties["id"] = node_id
             self.nodes[node_id] = properties
 
+        from cognee.tasks.code_graph.extract_code_graph import AMBIGUOUS_RELATION_PREFIX
+
         normalized_edges = []
         flow_edges: set[tuple[str, str, str]] = set()
+        # References enola could not tie to one of several same-named facts
+        # (``ambiguous_<relation>`` edges, one per fact of the name), held
+        # aside as target -> {(source, relation)}: no operation reads one as a
+        # relation; the dependents walk of test_plan and review follows them
+        # and says so.
+        ambiguous: dict[str, set[tuple[str, str]]] = defaultdict(set)
         for item in raw_edges or []:
             if not isinstance(item, (tuple, list)) or len(item) < 3:
                 continue
@@ -558,6 +571,11 @@ class _CodeGraphSnapshot:
                 flow_edges.add((source_id, relationship, target_id))
                 continue
             if source_id not in self.nodes or target_id not in self.nodes:
+                continue
+            if relationship.startswith(AMBIGUOUS_RELATION_PREFIX):
+                ambiguous[target_id].add(
+                    (source_id, relationship.removeprefix(AMBIGUOUS_RELATION_PREFIX))
+                )
                 continue
             properties = _normalize_properties(item[3] if len(item) > 3 else {})
             normalized_edges.append(
@@ -586,6 +604,9 @@ class _CodeGraphSnapshot:
             seen_edges.add(identity)
             self.edges.append(edge)
 
+        self.ambiguous_reverse: dict[str, list[tuple[str, str]]] = {
+            target_id: sorted(references) for target_id, references in ambiguous.items()
+        }
         self.forward: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self.reverse: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for edge in self.edges:
@@ -654,6 +675,16 @@ class _CodeGraphSnapshot:
         if any(name.casefold() == lowered for name in names):
             return lambda repo: repo.casefold() == lowered
         return lambda repo: lowered in repo.casefold()
+
+    def snapshot_ids(self) -> dict[str, Any]:
+        """Each repository's name -> the id of the enola snapshot its graph was loaded
+        from (``CodeRepository.last_snapshot_id``; None while a load has not completed)."""
+        return {
+            str(node.get("name") or ""): node.get("last_snapshot_id")
+            for node in sorted(
+                self.repositories.values(), key=lambda node: str(node.get("name") or "")
+            )
+        }
 
     def fact_refs(self) -> dict[str, list[str]]:
         """Every enola id the graph or a revision record names -> ``[repo, kind, name, file]``.
@@ -1432,13 +1463,6 @@ _STAMP_TEXT_FIELDS = (
 )
 
 
-def _declared_name(name: str) -> str:
-    """A symbol's name without its module, what it keeps when it moves (enola's rule)."""
-    from cognee.tasks.code_graph.history import declared_name
-
-    return declared_name(name)
-
-
 def _symbol_order(symbol: Mapping[str, Any]) -> tuple:
     return (symbol["repo"], symbol["file"], symbol["line"], symbol["name"], symbol["kind"])
 
@@ -1526,13 +1550,22 @@ def _reverse_depths(
     *,
     max_depth: int,
     relation_types: frozenset[str] | None = None,
+    ambiguous: bool = False,
 ) -> dict[str, int]:
     """Every node that reaches the seeds, with its hop count; the seeds are at 0.
 
     ``relation_types`` None follows every relation except ``evidences``: an
     insight citing a symbol is a finding about it, not code that depends on it
-    (enola's own impact walk has no insight nodes).
+    (enola's own impact walk has no insight nodes). ``ambiguous`` also follows
+    the references enola could not tie to one of several same-named facts
+    (``_CodeGraphSnapshot.ambiguous_reverse``), of the same relations.
     """
+
+    def followed(relation: str) -> bool:
+        if relation_types is None:
+            return relation != "evidences"
+        return relation in relation_types
+
     depths = {node_id: 0 for node_id in seeds}
     queue = deque(depths)
     while queue:
@@ -1540,16 +1573,46 @@ def _reverse_depths(
         depth = depths[node_id]
         if depth >= max_depth:
             continue
-        for edge in graph.reverse.get(node_id, ()):
-            if relation_types is None:
-                if edge["type"] == "evidences":
-                    continue
-            elif edge["type"] not in relation_types:
-                continue
-            if edge["source_id"] not in depths:
-                depths[edge["source_id"]] = depth + 1
-                queue.append(edge["source_id"])
+        sources = [
+            edge["source_id"] for edge in graph.reverse.get(node_id, ()) if followed(edge["type"])
+        ]
+        if ambiguous:
+            sources.extend(
+                source_id
+                for source_id, relation in graph.ambiguous_reverse.get(node_id, ())
+                if followed(relation)
+            )
+        for source_id in sources:
+            if source_id not in depths:
+                depths[source_id] = depth + 1
+                queue.append(source_id)
     return depths
+
+
+def _dependent_depths(
+    graph: _CodeGraphSnapshot,
+    seeds: Iterable[str],
+    *,
+    max_depth: int,
+    relation_types: frozenset[str] | None = None,
+) -> tuple[dict[str, int], set[str]]:
+    """What reaches the seeds, and which of it only through an ambiguous reference.
+
+    A reference whose target name several facts carry is stored for each of
+    them: it is a real dependent of one, and which one is not known. Hiding it
+    would lose a dependent and counting it unmarked would state a guess, so it
+    is counted and named: the second value holds the nodes no path of resolved
+    relations reaches. A node both walks reach keeps the depth of the resolved
+    path.
+    """
+    seeds = list(seeds)
+    certain = _reverse_depths(graph, seeds, max_depth=max_depth, relation_types=relation_types)
+    if not graph.ambiguous_reverse:
+        return certain, set()
+    every = _reverse_depths(
+        graph, seeds, max_depth=max_depth, relation_types=relation_types, ambiguous=True
+    )
+    return {**every, **certain}, set(every) - set(certain)
 
 
 def _proposal_id(candidate: Mapping[str, Any]) -> str:
@@ -1612,75 +1675,64 @@ def _related_lessons(
     return related
 
 
-def _check_stamp(
-    same: list[dict[str, Any]],
-    *,
-    body_hash: str,
-    decl_hash: str,
-    inner_hash: str,
-    name: str,
-    symbol_kind: str,
-    repo: str,
-    by_move: Mapping[tuple[str, str], list[dict[str, Any]]],
-    by_declared_name: Mapping[str, list[dict[str, Any]]],
-) -> dict[str, Any]:
-    """What became of a stamped symbol, by the rules of ``enola locate --stamps``.
+# The id a stamp without one is sent to enola with when the graph holds no
+# symbol at its repo, file and name: an id no fact has, so enola looks for the
+# symbol by its name and body alone.
+_NO_ENOLA_ID = "0" * 32
 
-    ``same`` holds the declarations under the stamp's id now. The rules are
-    enola's for a stored snapshot (``--facts``), where no source can be read;
-    ``test_enola_stamp_parity`` holds them to the pinned binary's answers.
+# The fields of a caller's stamp that enola's stamp has.
+_ENOLA_STAMP_FIELDS = (
+    "body_hash",
+    "decl_hash",
+    "inner_hash",
+    "name",
+    "repo",
+    "cited_hash",
+    "cited_lines",
+)
+
+
+def _enola_stamp(stamp: Mapping[str, Any], enola_id: str):
+    """A caller's stamp as enola is given it: enola's own fields, under ``enola_id``."""
+    from pydantic import ValidationError
+
+    from cognee.tasks.code_graph.analysis import LocateStamp
+
+    fields = {field: stamp[field] for field in _ENOLA_STAMP_FIELDS if stamp.get(field)}
+    symbol_kind = stamp.get("symbol_kind") or stamp.get("kind")
+    if symbol_kind:
+        fields["symbol_kind"] = symbol_kind
+    try:
+        return LocateStamp(id=enola_id, **fields)
+    except ValidationError as error:
+        issue = error.errors()[0]
+        raise CodeSearchValidationError(
+            f"A CODE symbol's {'.'.join(map(str, issue['loc']))} {issue['msg'].lower()}.",
+            param="symbols",
+        ) from error
+
+
+def _located_symbol(symbol: Mapping[str, Any]) -> dict[str, Any]:
+    """A symbol of enola's ``locate`` answer as the stamp cognee's ``locate`` returns.
+
+    The same fields in cognee's order, ``kind`` beside ``symbol_kind`` and a
+    hash enola gives none of as None. ``file`` is the fact's, which is what the
+    graph stores (a cluster's snapshot writes it under the repository's label).
     """
-    if same:
-        symbol = next((one for one in same if body_hash and one["body_hash"] == body_hash), None)
-        if symbol is None and len(same) == 1:
-            # The only declaration left under the id. A stamp with a decl_hash
-            # named one of several: this is it only if the signature agrees,
-            # and a declaration alone under its id carries none to compare.
-            sole = same[0]
-            if not decl_hash or (
-                (not symbol_kind or sole["kind"] == symbol_kind) and sole["decl_hash"] == decl_hash
-            ):
-                symbol = sole
-        elif symbol is None:
-            remaining = [one for one in same if decl_hash and one["decl_hash"] == decl_hash]
-            remaining = remaining or same
-            of_kind = [one for one in remaining if symbol_kind and one["kind"] == symbol_kind]
-            remaining = of_kind or remaining
-            if len(remaining) == 1:
-                symbol = remaining[0]
-            else:
-                same = remaining
-        if symbol is None:
-            return {"status": "ambiguous", "candidates": same}
-        if not body_hash or not symbol["body_hash"]:
-            return {"status": "present", "symbol": symbol}
-        if symbol["body_hash"] == body_hash:
-            return {"status": "current", "symbol": symbol}
-        check = {"status": "rewritten", "symbol": symbol}
-        if inner_hash and symbol["inner_hash"]:
-            check["change"] = "signature" if symbol["inner_hash"] == inner_hash else "body"
-        return check
-
-    if not name:
-        return {"status": "gone"}
-    declared = _declared_name(name)
-    if body_hash:
-        moved = [
-            one
-            for one in by_move.get((declared, body_hash), ())
-            if (not symbol_kind or one["kind"] == symbol_kind) and (not repo or one["repo"] == repo)
-        ]
-        if len(moved) == 1:
-            return {"status": "moved", "symbol": moved[0]}
-        if moved:
-            # Two copies of one body under one name: a move cannot be told from a copy.
-            return {"status": "ambiguous", "candidates": moved}
-    candidates = [
-        one
-        for one in by_declared_name.get(declared, ())
-        if not symbol_kind or one["kind"] == symbol_kind
-    ]
-    return {"status": "gone", "candidates": candidates} if candidates else {"status": "gone"}
+    kind = symbol.get("symbol_kind")
+    return {
+        "id": symbol.get("id"),
+        "repo": str(symbol.get("repo") or ""),
+        "file": str(symbol.get("file") or ""),
+        "name": str(symbol.get("name") or ""),
+        "kind": kind,
+        "symbol_kind": kind,
+        "line": symbol.get("line"),
+        "end_line": symbol.get("end_line"),
+        "body_hash": symbol.get("body_hash"),
+        "inner_hash": symbol.get("inner_hash"),
+        "decl_hash": symbol.get("decl_hash"),
+    }
 
 
 class CodeRetriever(BaseRetriever):
@@ -1799,10 +1851,14 @@ class CodeRetriever(BaseRetriever):
         if self._reads_history():
             await self._load_history(snapshot)
         handler = getattr(self, f"_{self.operation}")
-        # Off the event loop: an operation walks the graph once per seed or per
-        # changed symbol, which on a large graph takes long enough to stall
-        # other requests. Handlers only read the snapshot.
-        result = await asyncio.to_thread(handler, snapshot, query or "")
+        if inspect.iscoroutinefunction(handler):
+            # locate: its graph walk runs in a thread, its enola run as a subprocess.
+            result = await handler(snapshot, query or "")
+        else:
+            # Off the event loop: an operation walks the graph once per seed or
+            # per changed symbol, which on a large graph takes long enough to
+            # stall other requests. Handlers only read the snapshot.
+            result = await asyncio.to_thread(handler, snapshot, query or "")
         if self.diagram_format is not None:
             result["diagram"] = render_result_diagram(result, self.diagram_format)
         return result
@@ -3156,7 +3212,10 @@ class CodeRetriever(BaseRetriever):
         - ``changed_symbols``: the symbols the change touches (see
           ``_changed_symbols``), each with ``dependents`` and
           ``direct_dependents``, what reaches it within ``max_depth`` hops
-          (default 3, at most 10) and in one, and ``findings``: the failures
+          (default 3, at most 10) and in one, ``ambiguous_dependents`` and
+          ``ambiguous_direct_dependents`` as in ``test_plan`` (how many of
+          them rest on a reference to a name several symbols carry), and
+          ``findings``: the failures
           and new findings of its repository's stored verdict whose evidence
           names it, each ``{"list", "index", "source", "title"}`` pointing
           into ``verdict[list]`` (``failures``) or ``verdict["diff"][list]``
@@ -3168,8 +3227,10 @@ class CodeRetriever(BaseRetriever):
           symbols the verdict says the change removed
           (``verdict["diff"]["facts_removed"]``). Each is ``{"symbol", "repo",
           "file", "line", "changed", "removed", "dependents",
-          "direct_dependents", "findings"}``; the counts are None for a place
-          that is no changed symbol. Every place is listed.
+          "direct_dependents", "ambiguous_dependents", "findings"}``; the
+          counts are None for a place that is no changed symbol. Every place
+          is listed.
+        - ``source``: where the counts come from, as in ``test_plan``.
         - ``files_without_symbols`` and ``not_determined`` as in ``test_plan``;
           a repository with changed symbols and no stored verdict is listed in
           ``not_determined`` (its findings are unknown, not absent).
@@ -3179,10 +3240,7 @@ class CodeRetriever(BaseRetriever):
         """
         repo_filter = self.config.get("repo") or self.config.get("name") or query or ""
         repo_filter = str(repo_filter).strip().casefold()
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         reviews = []
         for node_id in sorted(graph.reviews, key=lambda key: str(graph.reviews[key].get("repo"))):
             node = graph.reviews[node_id]
@@ -3219,7 +3277,6 @@ class CodeRetriever(BaseRetriever):
     ) -> dict[str, Any]:
         max_depth = self._change_depth(_WHERE_TO_LOOK_DEPTH)
         symbols, outside = self._changed_symbols(graph, changes, repo_filter)
-        not_determined = self._shared_name_notes(symbols)
 
         # (repo, symbol name, file) -> the findings naming it, and the removed symbols.
         named: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -3270,16 +3327,18 @@ class CodeRetriever(BaseRetriever):
                     "removed": False,
                     "dependents": None,
                     "direct_dependents": None,
+                    "ambiguous_dependents": None,
                     "findings": [],
                 },
             )
 
         for symbol in symbols:
-            depths = _reverse_depths(
-                graph, self._impact_seeds(graph, [symbol["node_id"]]), max_depth=max_depth
+            self._count_dependents(
+                symbol,
+                *_dependent_depths(
+                    graph, self._impact_seeds(graph, [symbol["node_id"]]), max_depth=max_depth
+                ),
             )
-            symbol["dependents"] = sum(1 for depth in depths.values() if depth > 0)
-            symbol["direct_dependents"] = sum(1 for depth in depths.values() if depth == 1)
             key = (symbol["repo"], symbol["name"], symbol["file"])
             symbol["findings"] = list(named.get(key, ()))
             if symbol["dependents"] or symbol["findings"]:
@@ -3288,12 +3347,14 @@ class CodeRetriever(BaseRetriever):
                     changed=True,
                     dependents=symbol["dependents"],
                     direct_dependents=symbol["direct_dependents"],
+                    ambiguous_dependents=symbol["ambiguous_dependents"],
                 )
         for key, findings in named.items():
             place(key, lines[key])["findings"] = list(findings)
         for key, line in removed.items():
             place(key, line)["removed"] = True
 
+        not_determined = self._ambiguous_reference_notes(symbols)
         for repo in sorted({symbol["repo"] for symbol in symbols} - reviewed):
             not_determined.append(
                 {
@@ -3305,6 +3366,7 @@ class CodeRetriever(BaseRetriever):
             )
         return {
             "max_depth": max_depth,
+            "source": self._graph_source(graph),
             "changed_symbols": symbols,
             "places": sorted(
                 places.values(),
@@ -3395,9 +3457,9 @@ class CodeRetriever(BaseRetriever):
         A symbol is returned once per graph node, as locate's stamp with
         ``node_id``, ``changed_lines`` (how many of the change's lines fell in
         it) and ``name_shared_by``: how many other symbols of its repository
-        carry its name. The graph holds no reference enola could not tie to one
-        of several same-named symbols, so for such a symbol dependents, tests,
-        endpoints and flows may be incomplete.
+        carry its name. A reference enola could not tie to one of several
+        same-named symbols is in the graph for each of them, marked ambiguous
+        (see ``_dependent_depths``).
 
         Each file without a symbol is ``{"file", "reason"}``: ``deleted`` (the
         change removes it), ``test_file`` (the graph knows it as test code: run
@@ -3485,20 +3547,42 @@ class CodeRetriever(BaseRetriever):
         return symbols, outside
 
     @staticmethod
-    def _shared_name_notes(symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """A ``not_determined`` entry for each changed symbol whose name others share."""
+    def _count_dependents(symbol: dict[str, Any], depths: dict[str, int], unsure: set[str]) -> None:
+        """Set a changed symbol's dependent counts from ``_dependent_depths``' answer.
+
+        ``dependents`` and ``direct_dependents`` count everything that reaches
+        it; ``ambiguous_dependents`` and ``ambiguous_direct_dependents`` say how
+        many of each are there only through a reference to its name that
+        several symbols carry.
+        """
+        symbol["dependents"] = sum(1 for depth in depths.values() if depth > 0)
+        symbol["direct_dependents"] = sum(1 for depth in depths.values() if depth == 1)
+        symbol["ambiguous_dependents"] = len(unsure)
+        symbol["ambiguous_direct_dependents"] = sum(1 for node_id in unsure if depths[node_id] == 1)
+
+    @staticmethod
+    def _graph_source(graph: _CodeGraphSnapshot) -> dict[str, Any]:
+        """Where the counts of a change operation come from: cognee's graph, not an enola run."""
+        return {"dependents": "cognee_graph", "snapshot_ids": graph.snapshot_ids()}
+
+    @staticmethod
+    def _ambiguous_reference_notes(symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A ``not_determined`` entry for each changed symbol with ambiguous dependents."""
         return [
             {
                 "what": "references",
                 "symbol": symbol["name"],
                 "repo": symbol["repo"],
                 "file": symbol["file"],
-                "reason": f"{symbol['name_shared_by']} other symbol(s) of this repository are "
-                "named the same; a reference enola could not tie to one of them is not in the "
-                "graph, so its dependents, tests, endpoints and flows may be incomplete",
+                "ambiguous_dependents": symbol["ambiguous_dependents"],
+                "reason": f"{symbol['ambiguous_dependents']} of its {symbol['dependents']} "
+                f"dependent(s) reach it through a reference to its name, which "
+                f"{symbol['name_shared_by']} other symbol(s) of this repository carry: enola "
+                "could not tie the reference to one of them, so it is counted for each and "
+                "marked ambiguous. Flows do not follow such a reference",
             }
             for symbol in symbols
-            if symbol["name_shared_by"]
+            if symbol["ambiguous_dependents"]
         ]
 
     def _test_plan(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
@@ -3518,35 +3602,52 @@ class CodeRetriever(BaseRetriever):
           ``max_depth`` hops (default 6, at most 10) and in one. The walk goes
           back over every relation, as enola's ``impact`` does, from the symbol
           and, for a type, its methods and constructor.
+        - ``ambiguous_dependents`` / ``ambiguous_direct_dependents``: how many
+          of those are counted only because of a reference to a name several
+          symbols carry. enola could not tell which of them such a reference
+          means, so the graph holds it for each: a real dependent of one of
+          them, never left out and never counted unmarked. 0 for a symbol
+          whose every dependent is tied to it.
         - ``tests``: the test files among those dependents (enola's
-          ``test_ref`` facts), ``{"file", "depth", "node_id"}``, nearest first.
+          ``test_ref`` facts), ``{"file", "depth", "node_id", "ambiguous"}``,
+          nearest first; ``ambiguous`` is True for one reached only through
+          such a reference.
         - ``endpoints``: the served routes whose handler is the symbol or
           reaches it through ``calls``, ``instantiates`` or ``injects`` (at most
           20 deep, enola's rule), ``{"key", "method", "path", "handler", "repo",
-          "file", "line", "node_id", "depth", "callers"}``; ``depth`` is the
-          handler's distance, and ``callers`` are the client call sites the
-          graph ties to the route (``{"name", "repo", "file", "line", "via"}``).
+          "file", "line", "node_id", "depth", "ambiguous", "callers"}``;
+          ``depth`` is the handler's distance, and ``callers`` are the client
+          call sites the graph ties to the route (``{"name", "repo", "file",
+          "line", "via"}``).
         - ``flows``: the flows through it, as ``flows`` (mode ``through``)
           lists them: ``{"id", "enola_id", "name", "mechanism", "rank",
           "entry", "via", "distance"}``.
 
         ``untested`` lists the changed symbols no test file references within
-        ``max_depth`` hops and whose name no other symbol shares. A test
+        ``max_depth`` hops, not even through an ambiguous reference. A test
         references a symbol by name: one that drives the code through a
         router, a subprocess or reflection is invisible, so this means "no
         test names a path to it", not "certainly untested". ``endpoints`` and
         ``flows`` merge the per-symbol ones (``through``: the changed symbols
         each passes through), nearest and best-ranked first. ``run_first`` is
-        every referencing test file once, ``{"file", "depth", "symbols"}``:
-        fewest hops to a changed symbol, then most changed symbols referenced,
-        then path. ``files_without_symbols`` are the changed files that touch
+        every referencing test file once, ``{"file", "depth", "symbols",
+        "ambiguous"}``: fewest hops to a changed symbol, then most changed
+        symbols referenced, then path. A merged endpoint or test file is
+        ``ambiguous`` only when every changed symbol it reaches, it reaches
+        ambiguously. ``files_without_symbols`` are the changed files that touch
         no symbol, each with its reason.
 
         ``not_determined`` lists what the graph cannot say, never as "no test":
-        a changed symbol whose name another symbol shares (``references``), a
-        graph without flows or a flow walk cut at its cap (``flows``), served
-        routes whose handler the graph does not resolve (``endpoints``). No
-        list is cut.
+        a changed symbol with ambiguous dependents (``references``, with their
+        number), a graph without flows or a flow walk cut at its cap
+        (``flows``), served routes whose handler the graph does not resolve
+        (``endpoints``). No list is cut.
+
+        ``source`` says where the numbers come from: ``{"dependents":
+        "cognee_graph", "snapshot_ids": {<repo>: <snapshot id>}}``. They are
+        walked on cognee's graph of those snapshots, not asked of enola, whose
+        ``impact`` needs the repository; ``test_enola_test_plan_parity`` holds
+        them to it.
         """
         changes = self._changes()
         if not changes:
@@ -3557,7 +3658,7 @@ class CodeRetriever(BaseRetriever):
         max_depth = self._change_depth(_TEST_PLAN_DEPTH)
         repo_filter = (self._identifier_arg("repo") or "").casefold()
         symbols, outside = self._changed_symbols(graph, changes, repo_filter)
-        not_determined = self._shared_name_notes(symbols)
+        not_determined: list[dict[str, Any]] = []
 
         handlers: dict[str, list[str]] = defaultdict(list)
         unresolved_routes = []
@@ -3596,9 +3697,8 @@ class CodeRetriever(BaseRetriever):
         for symbol in symbols:
             node_id = symbol["node_id"]
             seeds = self._impact_seeds(graph, [node_id])
-            depths = _reverse_depths(graph, seeds, max_depth=max_depth)
-            symbol["dependents"] = sum(1 for depth in depths.values() if depth > 0)
-            symbol["direct_dependents"] = sum(1 for depth in depths.values() if depth == 1)
+            depths, unsure = _dependent_depths(graph, seeds, max_depth=max_depth)
+            self._count_dependents(symbol, depths, unsure)
             symbol["tests"] = sorted(
                 (
                     {
@@ -3606,6 +3706,7 @@ class CodeRetriever(BaseRetriever):
                         or str(graph.nodes[dependent].get("name") or ""),
                         "depth": depth,
                         "node_id": dependent,
+                        "ambiguous": dependent in unsure,
                     }
                     for dependent, depth in depths.items()
                     if graph.nodes[dependent].get("type") == "CodeTestReference"
@@ -3614,12 +3715,19 @@ class CodeRetriever(BaseRetriever):
             )
             for test in symbol["tests"]:
                 entry = tests.setdefault(
-                    test["file"], {"file": test["file"], "depth": test["depth"], "symbols": []}
+                    test["file"],
+                    {
+                        "file": test["file"],
+                        "depth": test["depth"],
+                        "symbols": [],
+                        "ambiguous": True,
+                    },
                 )
                 entry["depth"] = min(entry["depth"], test["depth"])
                 entry["symbols"].append(symbol["name"])
+                entry["ambiguous"] = entry["ambiguous"] and test["ambiguous"]
 
-            reach = _reverse_depths(
+            reach, unsure_reach = _dependent_depths(
                 graph,
                 seeds,
                 max_depth=_ENDPOINT_WALK_MAX_DEPTH,
@@ -3627,7 +3735,11 @@ class CodeRetriever(BaseRetriever):
             )
             symbol["endpoints"] = sorted(
                 (
-                    {**self._endpoint(graph, route_id, handler_id), "depth": depth}
+                    {
+                        **self._endpoint(graph, route_id, handler_id),
+                        "depth": depth,
+                        "ambiguous": handler_id in unsure_reach,
+                    }
                     for handler_id, depth in reach.items()
                     for route_id in handlers.get(handler_id, ())
                 ),
@@ -3636,6 +3748,7 @@ class CodeRetriever(BaseRetriever):
             for endpoint in symbol["endpoints"]:
                 entry = endpoints.setdefault(endpoint["node_id"], {**endpoint, "through": []})
                 entry["depth"] = min(entry["depth"], endpoint["depth"])
+                entry["ambiguous"] = entry["ambiguous"] and endpoint["ambiguous"]
                 entry["through"].append(
                     {"name": symbol["name"], "file": symbol["file"], "depth": endpoint["depth"]}
                 )
@@ -3672,13 +3785,11 @@ class CodeRetriever(BaseRetriever):
                     }
                 )
 
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         return {
             "operation": "test_plan",
             "max_depth": max_depth,
+            "source": self._graph_source(graph),
             "repositories": [
                 {"repo": repo, "graph_snapshot_id": current_snapshots.get(repo)}
                 for repo in sorted({symbol["repo"] for symbol in symbols})
@@ -3687,7 +3798,7 @@ class CodeRetriever(BaseRetriever):
             "untested": [
                 {key: symbol[key] for key in ("name", "repo", "file", "line", "node_id")}
                 for symbol in symbols
-                if not symbol["tests"] and not symbol["name_shared_by"]
+                if not symbol["tests"]
             ],
             "endpoints": sorted(
                 endpoints.values(),
@@ -3699,7 +3810,7 @@ class CodeRetriever(BaseRetriever):
                 key=lambda test: (test["depth"], -len(test["symbols"]), test["file"]),
             ),
             "files_without_symbols": outside,
-            "not_determined": not_determined,
+            "not_determined": self._ambiguous_reference_notes(symbols) + not_determined,
         }
 
     @staticmethod
@@ -3814,10 +3925,7 @@ class CodeRetriever(BaseRetriever):
             )
         file_path = file_path.replace("\\", "/")
         repo_filter = (self._identifier_arg("repo") or "").casefold()
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         plans = []
         for node_id in sorted(
             graph.rule_plans, key=lambda key: str(graph.rule_plans[key].get("repo"))
@@ -3931,10 +4039,7 @@ class CodeRetriever(BaseRetriever):
             raise CodeSearchValidationError(
                 "CODE lessons must be a list of lesson objects.", param="lessons"
             )
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         proposals = []
         for node_id in sorted(
             graph.rule_proposals, key=lambda key: str(graph.rule_proposals[key].get("repo"))
@@ -3999,7 +4104,7 @@ class CodeRetriever(BaseRetriever):
             )
         return {"operation": "rule_proposals", "proposals": proposals}
 
-    def _locate(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+    async def _locate(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
         """The symbols at source locations, and what became of symbols stamped earlier.
 
         ``locations`` is a list of ``{"file", "start", "end"}`` (1-based lines,
@@ -4011,7 +4116,9 @@ class CodeRetriever(BaseRetriever):
         inside a method gives the method, not its class. Only CodeSymbol
         declarations with ``line``, ``end_line`` and ``symbol_kind`` take part; a
         location overlapping none of them is listed in ``unmatched``. ``repo``
-        narrows the locations to repositories whose name contains it.
+        narrows the locations to repositories whose name contains it. Locations
+        are answered from cognee's graph (enola's own ``locate`` also guesses the
+        nearest declaration above a line of a file without spans; this does not).
 
         A returned symbol is a stamp, enola's own with the fields cognee had
         before: ``id`` (the enola fact id), ``repo``, ``name``, ``symbol_kind``,
@@ -4019,15 +4126,19 @@ class CodeRetriever(BaseRetriever):
         ``symbol_kind`` again), ``line``, ``end_line``. A hash the extractor gave
         none of is None. Keep it whole to ask about the symbol later.
 
-        ``symbols`` is a list of stamps to check. One with an ``id`` is checked
-        as ``enola locate --stamps`` checks it on a stored snapshot; of its other
-        fields ``body_hash``, ``decl_hash``, ``inner_hash``, ``name``,
-        ``symbol_kind`` (or ``kind``) and ``repo`` are read. One without an
-        ``id``, the stamp of an earlier cognee, needs ``repo``, ``file``,
-        ``name`` and ``kind``: it stands for the symbol with those four now, and
-        is checked the same way from there, so without ``inner_hash`` a rewrite
-        says no ``change``. Each stamp yields one entry of ``stamps``:
-        ``{"stamp", "status"}`` and, by status,
+        ``symbols`` is a list of stamps to check, and enola checks them: one
+        ``enola locate -facts <snapshot> -stamps`` run answers all of them from
+        the facts of the snapshot the graph was loaded from, which cognee keeps
+        (``kept_snapshot``). cognee decides no status itself. Of a stamp's
+        fields enola reads ``id``, ``body_hash``, ``decl_hash``, ``inner_hash``,
+        ``name``, ``symbol_kind`` (``kind`` when there is none), ``repo``,
+        ``cited_hash`` and ``cited_lines``. enola needs an id: a stamp without
+        one, the stamp of an earlier cognee, needs ``repo``, ``file``, ``name``
+        and ``kind``, and is sent under the id the graph holds for the symbol
+        of that repo, file and name (under an id no fact has when there is
+        none, so enola looks for it by name and body). Each stamp yields one
+        entry of ``stamps``: ``{"stamp", "status"}``, the stamp as it was
+        given, and what enola adds by status:
 
         - ``current``: same symbol, same code. With ``symbol``.
         - ``rewritten``: same symbol, other code. With ``symbol``, and ``change``
@@ -4037,19 +4148,28 @@ class CodeRetriever(BaseRetriever):
         - ``moved``: under a new id, with the same declared name and
           ``body_hash``, in the stamp's ``repo`` when it names one. With
           ``symbol``, where it is now.
-        - ``gone``: not in the graph. ``candidates``, when there are any, are
-          the symbols of the same declared name (and kind).
+        - ``gone``: not in the snapshot. ``candidates``, when there are any, are
+          symbols of the same declared name (and kind): enola lists five.
         - ``ambiguous``: cannot be tied to one symbol. With ``candidates``.
 
-        The graph holds no source, so enola's ``cited`` is never returned, and
-        a stamp with a ``decl_hash`` whose id one declaration without a
-        ``decl_hash`` holds is ``ambiguous``, as it is for enola without the
-        source. Every candidate is listed (enola lists five).
+        ``cited`` (``intact``) is enola's too, for a ``current`` or ``moved``
+        stamp that carries ``cited_hash`` and ``cited_lines``; a stored snapshot
+        has no source to tell it for a rewritten one. ``symbol`` and
+        ``candidates`` are stamps as above.
+
+        A dataset whose repositories were indexed separately holds several
+        snapshots: a stamp is checked against its ``repo``'s, one enola run per
+        snapshot, and a stamp that names none of the repositories is rejected.
+        When the kept facts of a snapshot are missing or are not the graph's
+        snapshot, the operation fails with ``snapshot_unavailable``: index the
+        repository again. It never answers by rules of its own.
 
         ``symbols`` in the result holds the symbols of the locations and of the
         stamps that have one, once each, ordered by repo, file, line and name.
         ``missing`` repeats the stamps that are ``moved``, ``gone`` or
-        ``ambiguous``. Reads the loaded graph only; enola is never run.
+        ``ambiguous``. ``source`` says who answered: ``locations`` from
+        ``cognee_graph``, ``stamps`` (when any were given) by ``enola`` of
+        ``enola_version``, and ``snapshot_ids``, the snapshot of each repository.
         """
         locations = self._locate_locations()
         stamps = self._locate_stamps()
@@ -4057,30 +4177,69 @@ class CodeRetriever(BaseRetriever):
             raise CodeSearchValidationError(
                 "CODE locate requires locations or symbols.", param="locations"
             )
+        found, unmatched, runs = await asyncio.to_thread(
+            self._locate_on_graph, graph, locations, stamps
+        )
+        source: dict[str, Any] = {"locations": "cognee_graph"}
+        checks: list[dict[str, Any]] = [{} for _stamp in stamps]
+        missing = []
+        if stamps:
+            from cognee.tasks.code_graph.analysis import check_stamps
+            from cognee.tasks.code_graph.enola import enola_version
+
+            version, *answers = await asyncio.gather(
+                enola_version(),
+                *(
+                    check_stamps(facts_path, [asked for _, asked in run])
+                    for facts_path, run in runs
+                ),
+            )
+            source.update(stamps="enola", enola_version=version)
+            for (_facts_path, run), answer in zip(runs, answers):
+                for (index, _asked), check in zip(run, answer):
+                    # The stamp as the caller gave it: enola echoes only its own fields.
+                    check = {**check, "stamp": stamps[index]}
+                    if "symbol" in check:
+                        check["symbol"] = _located_symbol(check["symbol"])
+                        found[_json_key(check["symbol"])] = check["symbol"]
+                    if "candidates" in check:
+                        check["candidates"] = [
+                            _located_symbol(candidate) for candidate in check["candidates"]
+                        ]
+                    checks[index] = check
+            missing = [
+                check["stamp"]
+                for check in checks
+                if check["status"] in ("moved", "gone", "ambiguous")
+            ]
+        source["snapshot_ids"] = graph.snapshot_ids()
+
+        return {
+            "operation": "locate",
+            "symbols": sorted(found.values(), key=_symbol_order),
+            "unmatched": unmatched,
+            "stamps": checks,
+            "missing": missing,
+            "source": source,
+        }
+
+    def _locate_on_graph(
+        self,
+        graph: _CodeGraphSnapshot,
+        locations: list[dict[str, Any]],
+        stamps: list[dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[tuple[Path, list[tuple]]]]:
+        """What locate reads off the graph: the symbols at ``locations`` (by their
+        key), the locations at none, and the enola runs the ``stamps`` need:
+        ``(kept facts file, [(index of the stamp, the stamp as enola is given it)])``.
+        """
         repo_filter = (self._identifier_arg("repo") or "").casefold()
 
-        declarations: list[dict[str, Any]] = []
-        for node_id in graph.by_type.get("CodeSymbol", ()):
-            declarations.extend(_symbol_declarations(graph, node_id))
-        declarations.sort(key=_symbol_order)
-
         spans_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        by_place: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
-        by_move: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-        by_declared_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for symbol in declarations:
-            if symbol["id"]:
-                by_id[symbol["id"]].append(symbol)
-            by_place[(symbol["repo"], symbol["file"], symbol["name"], symbol["kind"])].append(
-                symbol
-            )
-            declared = _declared_name(symbol["name"])
-            by_declared_name[declared].append(symbol)
-            if symbol["body_hash"]:
-                by_move[(declared, symbol["body_hash"])].append(symbol)
-            if symbol["end_line"] is not None and repo_filter in symbol["repo"].casefold():
-                spans_by_file[symbol["file"]].append(symbol)
+        for node_id in graph.by_type.get("CodeSymbol", ()) if locations else ():
+            for symbol in _symbol_declarations(graph, node_id):
+                if symbol["end_line"] is not None and repo_filter in symbol["repo"].casefold():
+                    spans_by_file[symbol["file"]].append(symbol)
 
         found: dict[str, dict[str, Any]] = {}
         unmatched = []
@@ -4108,40 +4267,79 @@ class CodeRetriever(BaseRetriever):
             else:
                 unmatched.append(location)
 
-        checks = []
-        missing = []
-        for stamp in stamps:
-            kind = stamp.get("symbol_kind") or stamp.get("kind") or ""
-            if stamp.get("id") is not None:
-                same = by_id.get(stamp["id"], [])
-            else:
-                same = by_place.get(
-                    (stamp["repo"], stamp["file"], stamp["name"], stamp["kind"]), []
-                )
-            check = _check_stamp(
-                same,
-                body_hash=stamp.get("body_hash") or "",
-                decl_hash=stamp.get("decl_hash") or "",
-                inner_hash=stamp.get("inner_hash") or "",
-                name=stamp.get("name") or "",
-                symbol_kind=kind,
-                repo=stamp.get("repo") or "",
-                by_move=by_move,
-                by_declared_name=by_declared_name,
-            )
-            checks.append({"stamp": stamp, **check})
-            if "symbol" in check:
-                found[_json_key(check["symbol"])] = check["symbol"]
-            if check["status"] in ("moved", "gone", "ambiguous"):
-                missing.append(stamp)
+        return found, unmatched, self._stamp_runs(graph, stamps)
 
-        return {
-            "operation": "locate",
-            "symbols": sorted(found.values(), key=_symbol_order),
-            "unmatched": unmatched,
-            "stamps": checks,
-            "missing": missing,
-        }
+    @staticmethod
+    def _stamp_runs(
+        graph: _CodeGraphSnapshot, stamps: list[dict[str, Any]]
+    ) -> list[tuple[Path, list[tuple]]]:
+        """The enola runs that check ``stamps``: one per snapshot the graph was loaded from.
+
+        Each is ``(the kept facts file of the snapshot, [(index, enola stamp)])``.
+        A stamp belongs to the snapshot of the repository its ``repo`` names;
+        one that names no repository of the graph, to the graph's snapshot when
+        every repository shares one (a single repository, a cluster).
+        """
+        if not stamps:
+            return []
+        from cognee.tasks.code_graph.kept_snapshot import kept_snapshot_facts
+
+        if not graph.repositories:
+            raise CodeGraphUnavailableError(_NO_CODE_GRAPH_MESSAGE, param="symbols")
+        snapshot_ids = graph.snapshot_ids()
+        shared = set(snapshot_ids.values())
+        by_snapshot: dict[Any, list[tuple]] = defaultdict(list)
+        for index, stamp in enumerate(stamps):
+            enola_id = stamp.get("id")
+            if enola_id is None:
+                enola_id = next(
+                    (
+                        graph.nodes[node_id]["enola_id"]
+                        for node_id in sorted(graph.by_name.get(stamp["name"], ()))
+                        if graph.nodes[node_id].get("type") == "CodeSymbol"
+                        and graph.nodes[node_id].get("repo") == stamp["repo"]
+                        and graph.file_of(graph.nodes[node_id]) == stamp["file"]
+                        and graph.nodes[node_id].get("enola_id")
+                    ),
+                    _NO_ENOLA_ID,
+                )
+            asked = _enola_stamp(stamp, enola_id)
+            if stamp.get("repo") in snapshot_ids:
+                snapshot_id = snapshot_ids[stamp["repo"]]
+            elif len(shared) == 1:
+                snapshot_id = next(iter(shared))
+            else:
+                raise CodeSearchValidationError(
+                    "The repositories of this dataset were indexed separately "
+                    f"({', '.join(sorted(snapshot_ids))}): a CODE symbol must name one of them "
+                    "in repo to be checked against its snapshot.",
+                    param="symbols",
+                )
+            by_snapshot[snapshot_id].append((index, asked))
+
+        runs = []
+        for snapshot_id, run in by_snapshot.items():
+            repos = sorted(repo for repo, held in snapshot_ids.items() if held == snapshot_id)
+            facts_path = next(
+                (
+                    path
+                    for node in graph.repositories.values()
+                    if str(node.get("name") or "") in repos
+                    and (path := kept_snapshot_facts(node.get("snapshot_facts"), snapshot_id))
+                ),
+                None,
+            )
+            if facts_path is None:
+                raise CodeGraphUnavailableError(
+                    f"The facts of the snapshot the code graph of {', '.join(repos)} was "
+                    "loaded from are not available (never kept, removed, or of another "
+                    "snapshot), so enola cannot check stamps against it. Index the "
+                    "repository again, then repeat the search.",
+                    code="snapshot_unavailable",
+                    param="symbols",
+                )
+            runs.append((facts_path, run))
+        return runs
 
     def _locate_locations(self) -> list[dict[str, Any]]:
         """The validated ``locations`` argument, duplicates dropped, in the given order."""

@@ -5,9 +5,14 @@ TypeScript files share) is indexed. For every symbol ``enola impact`` says how
 many dependents it has, which test files are among them and at how many hops,
 and which endpoints reach it, and ``enola flows --through`` which flows pass
 through it; ``test_plan``, reading the graph mapped from the same snapshot,
-must say the same. The two places where the graph cannot are
-asserted as they are, with the reason. A second test holds the symbols
-``test_plan`` reads off a diff to ``enola locate --diff``.
+must say the same. Two functions share a name: enola gives each the dependents
+of both, and cognee the same numbers, marked as resting on an ambiguous
+reference. The one place where cognee differs on purpose (a constructor) is
+asserted with the reason. A second test holds the symbols ``test_plan`` reads
+off a diff to ``enola locate --diff``.
+
+``ENOLA_PARITY_BINARY`` names the enola binary to hold this against (default:
+the one the environment pins); CI also runs it with the newest release.
 """
 
 import json
@@ -24,8 +29,6 @@ from cognee.modules.retrieval.code_retriever import (
 )
 from cognee.tasks.code_graph.analysis import build_analysis, run_repository_analysis
 from cognee.tasks.code_graph.enola import (
-    EnolaNotInstalledError,
-    find_enola_binary,
     parse_enola_snapshot,
     run_enola_command,
     run_enola_generate,
@@ -34,18 +37,10 @@ from cognee.tasks.code_graph.extract_code_graph import (
     build_code_graph_edges,
     map_facts_to_data_points,
 )
-
-
-def _enola_available() -> bool:
-    try:
-        find_enola_binary()
-        return True
-    except EnolaNotInstalledError:
-        return False
-
+from cognee.tests.utils.enola_parity import enola_available, use_parity_enola
 
 pytestmark = [
-    pytest.mark.skipif(not _enola_available(), reason="enola binary is not installed"),
+    pytest.mark.skipif(not enola_available(), reason="enola binary is not installed"),
     pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed"),
 ]
 
@@ -162,10 +157,7 @@ def _write(repo: Path, files: dict) -> None:
 
 
 def _committed_repository(tmp_path: Path, monkeypatch) -> Path:
-    monkeypatch.delenv("ENOLA_PATH", raising=False)
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
+    use_parity_enola(monkeypatch, tmp_path)
     repo = tmp_path / "shop"
     repo.mkdir()
     _write(repo, FILES)
@@ -273,32 +265,61 @@ async def test_test_plan_counts_tests_and_dependents_as_enola_impact_does(monkey
         ), key
 
     # Seventeen of the twenty symbols agree on every number. The others:
+    # Nineteen of the twenty symbols agree with enola on every number. The other
+    # is a difference cognee keeps on purpose:
     assert differences == {
-        # enola keys its graph by name, so both web.format share one node and each
-        # gets the dependents of both; it withholds target_id from the calls to
-        # them, and cognee binds no reference to one of several same-named symbols.
-        ("web.format", "web/a.ts"): ((5, 4, [("web/a.test.ts", 2)], []), (0, 0, [], [])),
-        ("web.format", "web/b.ts"): ((5, 4, [("web/a.test.ts", 2)], []), (0, 0, [], [])),
-        # checkout's `instantiates Cart` names the class by its bare name: enola's
-        # walk stops at Cart, cognee resolves the name and goes on to checkout
-        # and its test.
+        # checkout() runs `Cart()`, which runs Cart.__init__, and test_checkout calls
+        # checkout: a change to __init__ reaches both. enola records the call as
+        # `instantiates Cart`, by the bare class name, and its walk from __init__
+        # stops at Cart (1 dependent). cognee resolves the name to the class and
+        # goes on to checkout and its test (3), which is who is affected.
         ("app/cart.Cart.__init__", "app/cart.py"): (
             (1, 1, [], []),
             (3, 1, [("tests/test_cart.py", 3)], []),
         ),
     }
     assert len(symbols) == 20
+    constructor = planned[("app/cart.Cart.__init__", "app/cart.py")]
+    assert constructor["ambiguous_dependents"] == 0
+    assert [(test["file"], test["ambiguous"]) for test in constructor["tests"]] == [
+        ("tests/test_cart.py", False)
+    ]
 
-    # What the graph cannot tell is said, and is never "no test".
+    # Two functions are named web.format. enola keys its graph by name, so each has
+    # the dependents of both (5, of which 4 direct, and a test two hops away), and it
+    # withholds target_id from the calls to them. cognee stores such a call for each
+    # of the two, marked ambiguous: the same numbers, and every one of them said to
+    # rest on a reference that may mean the other function.
     shared = [symbol for symbol in plan["symbols"] if symbol["name_shared_by"]]
-    assert [(symbol["name"], symbol["file"]) for symbol in shared] == [
-        ("web.format", "web/a.ts"),
-        ("web.format", "web/b.ts"),
+    assert [
+        (
+            symbol["name"],
+            symbol["file"],
+            symbol["dependents"],
+            symbol["direct_dependents"],
+            symbol["ambiguous_dependents"],
+            symbol["ambiguous_direct_dependents"],
+            [(test["file"], test["depth"], test["ambiguous"]) for test in symbol["tests"]],
+        )
+        for symbol in shared
+    ] == [
+        ("web.format", "web/a.ts", 5, 4, 5, 4, [("web/a.test.ts", 2, True)]),
+        ("web.format", "web/b.ts", 5, 4, 5, 4, [("web/a.test.ts", 2, True)]),
     ]
-    assert [(note["what"], note["symbol"], note["file"]) for note in plan["not_determined"]] == [
-        ("references", "web.format", "web/a.ts"),
-        ("references", "web.format", "web/b.ts"),
+    assert [
+        (note["what"], note["symbol"], note["file"], note["ambiguous_dependents"])
+        for note in plan["not_determined"]
+    ] == [
+        ("references", "web.format", "web/a.ts", 5),
+        ("references", "web.format", "web/b.ts", 5),
     ]
+    # No other symbol's count rests on an ambiguous reference.
+    assert {
+        (symbol["name"], symbol["file"])
+        for symbol in plan["symbols"]
+        if symbol["ambiguous_dependents"]
+    } == {("web.format", "web/a.ts"), ("web.format", "web/b.ts")}
+    # A test that may reference a symbol is not "no test": neither is listed as untested.
     untested = {(symbol["name"], symbol["file"]) for symbol in plan["untested"]}
     assert untested == {
         ("app/api.get_order", "app/api.py"),
@@ -311,11 +332,15 @@ async def test_test_plan_counts_tests_and_dependents_as_enola_impact_does(monkey
     }
 
     # Nearest first, then the most changed symbols referenced, then the path.
-    assert [(test["file"], test["depth"], len(test["symbols"])) for test in plan["run_first"]] == [
-        ("tests/test_cart.py", 1, 6),
-        ("tests/test_service.py", 1, 5),
-        ("tests/test_util.py", 1, 1),
-        ("web/a.test.ts", 1, 1),
+    assert [
+        (test["file"], test["depth"], len(test["symbols"]), test["ambiguous"])
+        for test in plan["run_first"]
+    ] == [
+        ("tests/test_cart.py", 1, 6, False),
+        ("tests/test_service.py", 1, 5, False),
+        # showPrice for certain, and the two web.format it may reach.
+        ("web/a.test.ts", 1, 3, False),
+        ("tests/test_util.py", 1, 1, False),
     ]
     assert [(endpoint["key"], endpoint["depth"]) for endpoint in plan["endpoints"]] == [
         ("GET /orders/{order_id}", 0),

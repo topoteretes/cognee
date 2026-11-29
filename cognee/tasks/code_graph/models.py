@@ -26,6 +26,11 @@ class CodeRepository(DataPoint):
     # the snapshot id, so SearchType.CODE's delta operation can report how the
     # graph was produced and how complete the extraction was.
     last_receipt: dict | None = None
+    # Where cognee keeps the facts.jsonl of last_snapshot_id for this
+    # repository (see kept_snapshot.py), stamped with the snapshot id: what
+    # SearchType.CODE's locate has enola check stamps against. None for a
+    # load outside a dataset, which keeps no copy.
+    snapshot_facts: str | None = None
     metadata: dict = {"index_fields": ["name"]}
 
 

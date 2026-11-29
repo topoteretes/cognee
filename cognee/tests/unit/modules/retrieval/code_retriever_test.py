@@ -8,6 +8,7 @@ import pytest
 from cognee.context_global_variables import current_dataset_id
 from cognee.modules.retrieval.code_retriever import (
     CODE_NODE_TYPES,
+    CodeGraphUnavailableError,
     CodeRetriever,
     CodeSearchValidationError,
     _code_graph_snapshot_cache_key,
@@ -1585,6 +1586,7 @@ async def test_locate_returns_the_innermost_symbol_of_a_line():
         "unmatched": [],
         "stamps": [],
         "missing": [],
+        "source": {"locations": "cognee_graph", "snapshot_ids": {"shop": None}},
     }
     # A class line outside every method is the class itself.
     in_class = await _locate(locations=[{"file": "inventory/store.py", "start": 9, "end": None}])
@@ -1659,77 +1661,6 @@ async def test_locate_reports_a_location_no_span_overlaps_as_unmatched():
     assert narrowed["symbols"] == [] and len(narrowed["unmatched"]) == 1
 
 
-@pytest.mark.asyncio
-async def test_locate_checks_the_stamps_of_an_earlier_cognee_by_their_four_names():
-    """A stamp without an id stands for the symbol of its repo, file, name and kind."""
-    kept = {
-        "repo": "shop",
-        "file": "inventory/store.py",
-        "name": "store.InventoryStore.total",
-        "kind": "method",
-    }
-    changed = {**kept, "name": "store.InventoryStore.add_line", "body_hash": "old"}
-    same = {**changed, "body_hash": "hash-store.InventoryStore.add_line"}
-    spanless = {"repo": "shop", "file": "main.py", "name": "main.main", "kind": "function"}
-    gone = {**kept, "name": "store.InventoryStore.removed"}
-    elsewhere = {**kept, "file": "inventory/pricing.py"}
-    retyped = {**kept, "kind": "function"}
-    other_repo = {**kept, "repo": "sho"}
-    # A stamp carries its own repository: the filter does not apply to it.
-    result = await _locate(
-        repo="admin",
-        symbols=[
-            {**kept, "body_hash": "old"},
-            gone,
-            elsewhere,
-            kept,
-            retyped,
-            other_repo,
-            spanless,
-            changed,
-            same,
-        ],
-    )
-
-    total = _located("store.InventoryStore.total", "method", 15, 16, body_hash=None)
-    add_line = _located("store.InventoryStore.add_line", "method", 12, 13)
-    main = _located("main.main", "function", 6, None, file="main.py")
-    assert result["stamps"] == [
-        # The graph has no body_hash for it: a change cannot be told.
-        {"stamp": {**kept, "body_hash": "old"}, "status": "present", "symbol": total},
-        {"stamp": gone, "status": "gone"},
-        # No body_hash to follow it by: the symbols of that name are what it may be.
-        {"stamp": elsewhere, "status": "gone", "candidates": [total]},
-        {"stamp": kept, "status": "present", "symbol": total},
-        {"stamp": retyped, "status": "gone"},
-        {"stamp": other_repo, "status": "gone", "candidates": [total]},
-        {"stamp": spanless, "status": "present", "symbol": main},
-        # Neither side has an inner_hash: the rewrite says no change.
-        {"stamp": changed, "status": "rewritten", "symbol": add_line},
-        {"stamp": same, "status": "current", "symbol": add_line},
-    ]
-    assert result["symbols"] == [add_line, total, main]
-    assert result["missing"] == [gone, elsewhere, retyped, other_repo]
-    assert result["unmatched"] == []
-
-
-@pytest.mark.asyncio
-async def test_locate_checks_a_stamp_it_returned_with_a_null_id_by_its_four_names():
-    """A symbol the graph has no enola id for is returned with ``"id": None``; that
-    stamp, sent back whole, is checked like one without an id."""
-    located = await _locate(locations=[{"file": "inventory/store.py", "start": 12}], repo="shop")
-    add_line = _located("store.InventoryStore.add_line", "method", 12, 13)
-    assert add_line in located["symbols"] and add_line["id"] is None
-
-    result = await _locate(symbols=[add_line, {**add_line, "body_hash": "old"}])
-
-    assert result["stamps"] == [
-        {"stamp": add_line, "status": "current", "symbol": add_line},
-        {"stamp": {**add_line, "body_hash": "old"}, "status": "rewritten", "symbol": add_line},
-    ]
-    assert result["missing"] == []
-
-
 def _stamped(name, enola_id, line, *, file="pkg/a.go", kind="function", **hashes):
     """A CodeSymbol node as mapping version 3 stores one, and the stamp locate returns for it."""
     stamp = {
@@ -1789,22 +1720,6 @@ SHARED_SETTER = {**SHARED, **SETTER, "kind": "method"}
 STAMPED_NODES = [KEPT_NODE, MOVED_NODE, COPY_ONE_NODE, COPY_TWO_NODE, SHARED_NODE]
 
 
-async def _check(*stamps):
-    engine = AsyncMock()
-    engine.get_filtered_graph_data = AsyncMock(return_value=(STAMPED_NODES, []))
-    with patch(
-        "cognee.modules.retrieval.code_retriever.get_graph_engine",
-        AsyncMock(return_value=engine),
-    ):
-        result = await CodeRetriever(
-            config={"operation": "locate", "symbols": list(stamps)}
-        ).get_retrieved_objects("")
-    assert [check["stamp"] for check in result["stamps"]] == list(stamps)
-    return [
-        {key: value for key, value in check.items() if key != "stamp"} for check in result["stamps"]
-    ]
-
-
 @pytest.mark.asyncio
 async def test_locate_returns_enolas_stamp_for_a_symbol_and_for_each_declaration_under_one_id():
     engine = AsyncMock()
@@ -1843,74 +1758,220 @@ def _sorted_keys(stamp):
     return {**stamp, "symbol_kind": stamp["kind"]}
 
 
-@pytest.mark.asyncio
-async def test_locate_reports_what_became_of_a_stamped_symbol_as_enola_does():
-    current, signature, body, unversioned, no_inner = await _check(
-        KEPT,
-        {**KEPT, "body_hash": "k0"},
-        {**KEPT, "body_hash": "k0", "inner_hash": "k0i"},
-        {"id": ID_A},
-        {"id": ID_A, "body_hash": "k0"},
-    )
-    assert current == {"status": "current", "symbol": KEPT}
-    assert signature == {"status": "rewritten", "symbol": KEPT, "change": "signature"}
-    assert body == {"status": "rewritten", "symbol": KEPT, "change": "body"}
-    assert unversioned == {"status": "present", "symbol": KEPT}
-    assert no_inner == {"status": "rewritten", "symbol": KEPT}
+def _enola_symbol(stamp):
+    """A stamp as enola's ``locate`` prints the symbol: its own fields, none of them null."""
+    symbol = {key: value for key, value in stamp.items() if key != "kind" and value is not None}
+    return symbol
 
-    # A new id, the same declared name and body: it moved. An earlier cognee's
-    # stamp, which has no id, is followed the same way.
-    old_place = {"id": ID_GONE, "name": "pkg/old.T.Do", "body_hash": "m1", "repo": "r"}
-    earlier = {
-        "repo": "r",
-        "file": "pkg/old/t.go",
-        "name": "pkg/old.T.Do",
-        "kind": "function",
-        "body_hash": "m1",
+
+def _repository(name, snapshot_id, snapshot_facts=None):
+    properties = {"name": name, "type": "CodeRepository", "last_snapshot_id": snapshot_id}
+    if snapshot_facts:
+        properties["snapshot_facts"] = snapshot_facts
+    return (f"repository:{name}", properties)
+
+
+class _Enola:
+    """Stands in for the enola binary: records each stamp run and answers as told."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.runs = []
+
+    async def check_stamps(self, facts_path, stamps):
+        asked = [stamp.model_dump(exclude_none=True) for stamp in stamps]
+        self.runs.append((str(facts_path), asked))
+        return [{"stamp": stamp, **self.answer(stamp)} for stamp in asked]
+
+
+async def _check(nodes, enola, *stamps, **arguments):
+    """``locate`` over ``nodes`` with ``enola`` answering; a kept snapshot's facts file is
+    named after the place the repository node gives for it."""
+    engine = AsyncMock()
+    engine.get_filtered_graph_data = AsyncMock(return_value=(nodes, []))
+    invalidate_code_graph_snapshot_cache(all_entries=True)
+    with (
+        patch(
+            "cognee.modules.retrieval.code_retriever.get_graph_engine",
+            AsyncMock(return_value=engine),
+        ),
+        patch("cognee.tasks.code_graph.analysis.check_stamps", enola.check_stamps),
+        patch("cognee.tasks.code_graph.enola.enola_version", AsyncMock(return_value="9.9.9")),
+        patch(
+            "cognee.tasks.code_graph.kept_snapshot.kept_snapshot_facts",
+            lambda location, snapshot_id: (
+                f"{location}@{snapshot_id}" if location and snapshot_id else None
+            ),
+        ),
+    ):
+        return await CodeRetriever(
+            config={"operation": "locate", "symbols": list(stamps), **arguments}
+        ).get_retrieved_objects("")
+
+
+@pytest.mark.asyncio
+async def test_locate_has_enola_check_every_stamp_in_one_run_and_returns_its_answer():
+    answers = {
+        ID_A: {"status": "rewritten", "symbol": _enola_symbol(KEPT), "change": "signature"},
+        ID_B: {"status": "current", "symbol": _enola_symbol(MOVED), "cited": "intact"},
+        ID_GONE: {
+            "status": "gone",
+            "candidates": [_enola_symbol(COPY_TWO), _enola_symbol(COPY_ONE)],
+        },
+        ID_C: {"status": "moved", "symbol": _enola_symbol(COPY_ONE)},
+        ID_E: {"status": "ambiguous", "candidates": [_enola_symbol(_sorted_keys(SHARED_SETTER))]},
     }
-    moved, moved_earlier, other_repo, other_kind, renamed, nameless = await _check(
-        old_place,
-        earlier,
-        {**old_place, "repo": "elsewhere"},
-        {**old_place, "symbol_kind": "method"},
-        {**old_place, "body_hash": "m0"},
-        {"id": ID_GONE, "body_hash": "m1"},
-    )
-    assert moved == moved_earlier == {"status": "moved", "symbol": MOVED}
-    # The same code in another repository is a copy, and so is one of another kind.
-    assert other_repo == {"status": "gone", "candidates": [MOVED]}
-    assert other_kind == {"status": "gone"}
-    assert renamed == {"status": "gone", "candidates": [MOVED]}
-    assert nameless == {"status": "gone"}
+    enola = _Enola(lambda stamp: answers[stamp["id"]])
+    nodes = [_repository("r", "sha256:one", "kept/r"), *STAMPED_NODES]
+    rewritten = {**KEPT, "body_hash": "k0"}
+    cited = {**MOVED, "cited_hash": "c1", "cited_lines": 2}
+    gone = {"id": ID_GONE, "name": "pkg/a.Free", "kind": "function", "body_hash": ""}
+    moved = {"id": ID_C, "name": "pkg/old.Free"}
+    ambiguous = {"id": ID_E}
 
-    # Two copies of one body under one name: a move cannot be told from a copy.
-    (copied,) = await _check({"id": ID_GONE, "name": "pkg/a.Free", "body_hash": "f1"})
-    assert copied == {"status": "ambiguous", "candidates": [COPY_ONE, COPY_TWO]}
+    result = await _check(
+        nodes,
+        enola,
+        rewritten,
+        cited,
+        gone,
+        moved,
+        ambiguous,
+        locations=[{"file": "pkg/a.go", "start": 2}],
+    )
+
+    # One run, on the snapshot the repository node names. enola is given its own
+    # fields: no file, line or null hash, and ``kind`` where there is no symbol_kind.
+    assert enola.runs == [
+        (
+            "kept/r@sha256:one",
+            [
+                {
+                    "id": ID_A,
+                    "body_hash": "k0",
+                    "inner_hash": "ki",
+                    "name": "pkg.Kept",
+                    "symbol_kind": "function",
+                    "repo": "r",
+                },
+                {
+                    "id": ID_B,
+                    "body_hash": "m1",
+                    "name": "pkg/new.T.Do",
+                    "symbol_kind": "function",
+                    "repo": "r",
+                    "cited_hash": "c1",
+                    "cited_lines": 2,
+                },
+                {"id": ID_GONE, "name": "pkg/a.Free", "symbol_kind": "function"},
+                {"id": ID_C, "name": "pkg/old.Free"},
+                {"id": ID_E},
+            ],
+        )
+    ]
+    # The caller's stamp, enola's status and extras, and its symbols as cognee's stamps.
+    setter = _sorted_keys(SHARED_SETTER)
+    assert result["stamps"] == [
+        {"stamp": rewritten, "status": "rewritten", "symbol": KEPT, "change": "signature"},
+        {"stamp": cited, "status": "current", "symbol": MOVED, "cited": "intact"},
+        {"stamp": gone, "status": "gone", "candidates": [COPY_TWO, COPY_ONE]},
+        {"stamp": moved, "status": "moved", "symbol": COPY_ONE},
+        {"stamp": ambiguous, "status": "ambiguous", "candidates": [setter]},
+    ]
+    assert list(result["stamps"][0]["symbol"]) == list(KEPT)
+    # The symbols of the location and of the stamps, once each, in the stable order.
+    assert result["symbols"] == [KEPT, COPY_ONE, MOVED]
+    assert result["missing"] == [gone, moved, ambiguous]
+    assert result["source"] == {
+        "locations": "cognee_graph",
+        "stamps": "enola",
+        "enola_version": "9.9.9",
+        "snapshot_ids": {"r": "sha256:one"},
+    }
 
 
 @pytest.mark.asyncio
-async def test_locate_tells_the_declarations_sharing_an_id_apart():
-    getter, setter = _sorted_keys(SHARED_GETTER), _sorted_keys(SHARED_SETTER)
-    stamp = {"id": ID_E, "name": "pkg.Box.value"}
-    by_body, by_signature, by_kind, undecided = await _check(
-        {**stamp, "body_hash": "s1"},
-        {**stamp, "body_hash": "s0", "decl_hash": "sd", "inner_hash": "si"},
-        {**stamp, "body_hash": "g0", "symbol_kind": "getter"},
-        {**stamp, "body_hash": "x0"},
-    )
-    assert by_body == {"status": "current", "symbol": setter}
-    assert by_signature == {"status": "rewritten", "symbol": setter, "change": "signature"}
-    assert by_kind == {"status": "rewritten", "symbol": getter}
-    assert undecided == {"status": "ambiguous", "candidates": [getter, setter]}
+async def test_locate_gives_a_stamp_without_an_id_the_one_the_graph_holds_for_its_names():
+    """A stamp of an earlier cognee names its symbol by repo, file, name and kind; enola
+    needs an id, which is the graph's for that repo, file and name."""
+    enola = _Enola(lambda stamp: {"status": "present"})
+    nodes = [_repository("r", "sha256:one", "kept/r"), *STAMPED_NODES]
+    earlier = {"repo": "r", "file": "pkg/a.go", "name": "pkg.Kept", "kind": "function"}
+    null_id = {**KEPT, "id": None}
+    elsewhere = {**earlier, "file": "pkg/b.go", "body_hash": "k1"}
+    unknown = {**earlier, "name": "pkg.Never"}
 
-    # One declaration left under an id a stamp shared: the graph cannot read its
-    # signature, so it may be the stamped one or the sibling that survived.
-    (survivor,) = await _check({"id": ID_A, "body_hash": "k0", "decl_hash": "kd"})
-    assert survivor == {"status": "ambiguous", "candidates": [KEPT]}
+    result = await _check(nodes, enola, earlier, null_id, elsewhere, unknown)
+
+    (_facts_path, asked) = enola.runs[0]
+    # No symbol at those names: an id no fact has, so enola looks by name and body.
+    assert [stamp["id"] for stamp in asked] == [ID_A, ID_A, "0" * 32, "0" * 32]
+    assert asked[0] == {"id": ID_A, "name": "pkg.Kept", "symbol_kind": "function", "repo": "r"}
+    assert [check["stamp"] for check in result["stamps"]] == [earlier, null_id, elsewhere, unknown]
 
 
 @pytest.mark.asyncio
-async def test_locate_on_a_dataset_without_a_code_graph_matches_nothing():
+async def test_locate_checks_each_stamp_against_the_snapshot_of_its_repository():
+    enola = _Enola(lambda stamp: {"status": "gone"})
+    other_node, other = _stamped("lib.Other", ID_GONE, 1)
+    other_node[1]["repo"] = other["repo"] = "lib"
+    nodes = [
+        _repository("r", "sha256:one", "kept/r"),
+        _repository("lib", "sha256:two", "kept/lib"),
+        *STAMPED_NODES,
+        other_node,
+    ]
+
+    result = await _check(nodes, enola, KEPT, other, MOVED)
+
+    # One run per snapshot, each with its repository's stamps; the answers in the given order.
+    assert [(path, [stamp["id"] for stamp in asked]) for path, asked in enola.runs] == [
+        ("kept/r@sha256:one", [ID_A, ID_B]),
+        ("kept/lib@sha256:two", [ID_GONE]),
+    ]
+    assert [check["stamp"] for check in result["stamps"]] == [KEPT, other, MOVED]
+    assert result["source"]["snapshot_ids"] == {"lib": "sha256:two", "r": "sha256:one"}
+
+    # Which snapshot a stamp without a repository of the graph belongs to is not guessed.
+    with pytest.raises(CodeSearchValidationError) as raised:
+        await _check(nodes, enola, {"id": ID_A})
+    assert raised.value.error_code == "invalid_argument"
+    assert raised.value.error_param == "symbols"
+    assert "lib, r" in raised.value.message
+
+    # Repositories that share a snapshot (a cluster) need no repo: one run, any stamp.
+    cluster = [
+        _repository("r", "sha256:one", "kept/r"),
+        _repository("lib", "sha256:one"),
+        *STAMPED_NODES,
+    ]
+    enola = _Enola(lambda stamp: {"status": "gone"})
+    await _check(cluster, enola, {"id": ID_A}, {"id": ID_B, "repo": "elsewhere"}, other)
+    assert [path for path, _asked in enola.runs] == ["kept/r@sha256:one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "repository",
+    [
+        # Loaded before cognee kept snapshots, or outside a dataset.
+        _repository("r", "sha256:one"),
+        # A load that has not completed.
+        _repository("r", None, "kept/r"),
+    ],
+)
+async def test_locate_fails_without_the_facts_of_the_graphs_snapshot(repository):
+    enola = _Enola(lambda stamp: {"status": "current"})
+    with pytest.raises(CodeGraphUnavailableError) as raised:
+        await _check([repository, *STAMPED_NODES], enola, KEPT)
+    assert raised.value.error_code == "snapshot_unavailable"
+    assert raised.value.error_param == "symbols"
+    assert "Index the repository again" in raised.value.message
+    assert enola.runs == []
+
+
+@pytest.mark.asyncio
+async def test_locate_on_a_dataset_without_a_code_graph_matches_no_location_and_checks_no_stamp():
     engine = AsyncMock()
     engine.get_filtered_graph_data = AsyncMock(return_value=([], []))
     stamp = {"repo": "shop", "file": "a.py", "name": "a.f", "kind": "function"}
@@ -1920,15 +1981,20 @@ async def test_locate_on_a_dataset_without_a_code_graph_matches_nothing():
     ):
         result = await CodeRetriever(
             config={"operation": "locate", "locations": [{"file": "a.py", "start": 1}]},
-            symbols=[stamp],
         ).get_retrieved_objects("")
+        with pytest.raises(CodeGraphUnavailableError) as raised:
+            await CodeRetriever(
+                config={"operation": "locate", "symbols": [stamp]}
+            ).get_retrieved_objects("")
     assert result == {
         "operation": "locate",
         "symbols": [],
         "unmatched": [{"file": "a.py", "start": 1, "end": 1}],
-        "stamps": [{"stamp": stamp, "status": "gone"}],
-        "missing": [stamp],
+        "stamps": [],
+        "missing": [],
+        "source": {"locations": "cognee_graph", "snapshot_ids": {}},
     }
+    assert raised.value.error_code == "no_code_graph"
 
 
 @pytest.mark.asyncio
@@ -1957,6 +2023,8 @@ async def test_locate_on_a_dataset_without_a_code_graph_matches_nothing():
         ({"symbols": [{"id": "not-an-enola-id", "name": "a.f"}]}, "symbols"),
         ({"symbols": [{"id": 7}]}, "symbols"),
         ({"symbols": [{"id": "a" * 32, "body_hash": 7}]}, "symbols"),
+        # What enola would read as a flag never reaches it.
+        ({"symbols": [{"id": "a" * 32, "name": "-facts"}]}, "symbols"),
         ({"locations": [{"file": "a.py", "start": 1}], "repo": ["shop"]}, "repo"),
     ],
 )

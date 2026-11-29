@@ -108,9 +108,11 @@ EDGES = [
 ]
 
 
-async def _code(extra_nodes=(), **config):
+async def _code(extra_nodes=(), extra_edges=(), **config):
     engine = AsyncMock()
-    engine.get_filtered_graph_data = AsyncMock(return_value=([*NODES, *extra_nodes], EDGES))
+    engine.get_filtered_graph_data = AsyncMock(
+        return_value=([*NODES, *extra_nodes], [*EDGES, *extra_edges])
+    )
     # Each call reads its own graph: the snapshot cache would hand back the last one.
     invalidate_code_graph_snapshot_cache(all_entries=True)
     with patch(
@@ -189,7 +191,11 @@ async def test_test_plan_lists_tests_endpoints_flows_and_what_to_run_first():
     # reaches it and the symbol making that call: the insight citing clean is a
     # finding about it, not a dependent.
     assert (clean["dependents"], clean["direct_dependents"]) == (6, 1)
-    assert clean["tests"] == [{"file": "tests/test_service.py", "depth": 2, "node_id": "test"}]
+    assert (clean["ambiguous_dependents"], clean["ambiguous_direct_dependents"]) == (0, 0)
+    assert clean["tests"] == [
+        {"file": "tests/test_service.py", "depth": 2, "node_id": "test", "ambiguous": False}
+    ]
+    assert plan["source"] == {"dependents": "cognee_graph", "snapshot_ids": {REPO: "sha256:now"}}
     (endpoint,) = clean["endpoints"]
     assert (endpoint["key"], endpoint["handler"], endpoint["depth"]) == (
         "GET /items",
@@ -212,7 +218,12 @@ async def test_test_plan_lists_tests_endpoints_flows_and_what_to_run_first():
     assert (lonely["name"], lonely["changed_lines"], lonely["tests"]) == ("util.lonely", 1, [])
     assert [symbol["name"] for symbol in plan["untested"]] == ["util.lonely"]
     assert plan["run_first"] == [
-        {"file": "tests/test_service.py", "depth": 2, "symbols": ["util.clean"]}
+        {
+            "file": "tests/test_service.py",
+            "depth": 2,
+            "symbols": ["util.clean"],
+            "ambiguous": False,
+        }
     ]
     assert [(one["key"], one["depth"], one["through"]) for one in plan["endpoints"]] == [
         ("GET /items", 2, [{"name": "util.clean", "file": "util.py", "depth": 2}])
@@ -253,6 +264,7 @@ async def test_test_plan_orders_run_first_by_hops_then_symbols_then_path():
             "file": "tests/test_service.py",
             "depth": 1,
             "symbols": ["service.load", "util.clean", "util.Box.get"],
+            "ambiguous": False,
         }
     ]
     assert plan["untested"] == []
@@ -272,21 +284,120 @@ async def test_a_line_in_a_method_is_the_method_and_a_decorator_line_is_its_func
     ]
     box = plan["symbols"][1]
     # A type's dependents are those of its methods too (enola's impact seeds).
-    assert box["tests"] == [{"file": "tests/test_service.py", "depth": 2, "node_id": "test"}]
+    assert box["tests"] == [
+        {"file": "tests/test_service.py", "depth": 2, "node_id": "test", "ambiguous": False}
+    ]
+
+
+# service.load calls "web.format", a name two symbols carry: enola could not say which,
+# and the graph holds the call for each. util.lonely calls the one in web/a.ts for certain.
+AMBIGUOUS_EDGES = [
+    ("load", "twin_a", "ambiguous_calls", {}),
+    ("load", "twin_b", "ambiguous_calls", {}),
+    ("lonely", "twin_a", "calls", {}),
+]
 
 
 @pytest.mark.asyncio
-async def test_a_symbol_sharing_its_name_is_not_determined_never_untested():
+async def test_a_reference_to_a_shared_name_counts_for_each_symbol_and_is_marked_ambiguous():
+    plan = await _code(
+        extra_edges=AMBIGUOUS_EDGES,
+        operation="test_plan",
+        locations=[_line("web/a.ts", 2), _line("web/b.ts", 2)],
+    )
+
+    first, second = plan["symbols"]
+    assert (first["file"], first["name_shared_by"]) == ("web/a.ts", 1)
+    # lonely for certain; load and what reaches load (handle, the test, the route, the
+    # client call and its caller) only if the call meant this symbol.
+    assert (first["dependents"], first["direct_dependents"]) == (7, 2)
+    assert (first["ambiguous_dependents"], first["ambiguous_direct_dependents"]) == (6, 1)
+    assert (second["dependents"], second["direct_dependents"]) == (6, 1)
+    assert (second["ambiguous_dependents"], second["ambiguous_direct_dependents"]) == (6, 1)
+    for symbol in (first, second):
+        assert symbol["tests"] == [
+            {"file": "tests/test_service.py", "depth": 2, "node_id": "test", "ambiguous": True}
+        ]
+        assert [(one["key"], one["depth"], one["ambiguous"]) for one in symbol["endpoints"]] == [
+            ("GET /items", 2, True)
+        ]
+    # A test that may reference the symbol is not "no test", and is said to be a maybe.
+    assert plan["untested"] == []
+    assert plan["run_first"] == [
+        {
+            "file": "tests/test_service.py",
+            "depth": 2,
+            "symbols": ["web.format", "web.format"],
+            "ambiguous": True,
+        }
+    ]
+    assert [endpoint["ambiguous"] for endpoint in plan["endpoints"]] == [True]
+    assert [
+        (note["symbol"], note["file"], note["ambiguous_dependents"])
+        for note in plan["not_determined"]
+        if note["what"] == "references"
+    ] == [("web.format", "web/a.ts", 6), ("web.format", "web/b.ts", 6)]
+
+    # A dependent a resolved relation also reaches is counted once, and for certain.
+    certain = await _code(
+        extra_edges=[*AMBIGUOUS_EDGES, ("load", "twin_a", "calls", {})],
+        operation="test_plan",
+        locations=[_line("web/a.ts", 2)],
+    )
+    (symbol,) = certain["symbols"]
+    assert (symbol["dependents"], symbol["ambiguous_dependents"]) == (7, 0)
+    assert [test["ambiguous"] for test in symbol["tests"]] == [False]
+    assert certain["not_determined"] == [
+        note for note in certain["not_determined"] if note["what"] != "references"
+    ]
+
+    review = await _code(
+        extra_edges=AMBIGUOUS_EDGES, operation="review", locations=[_line("web/b.ts", 2)]
+    )
+    (changed,) = review["where_to_look"]["changed_symbols"]
+    # Three hops, review's depth: load, handle and the test, the route.
+    assert (changed["dependents"], changed["ambiguous_dependents"]) == (4, 4)
+    (place,) = review["where_to_look"]["places"]
+    assert (place["dependents"], place["ambiguous_dependents"]) == (4, 4)
+    assert review["where_to_look"]["source"] == {
+        "dependents": "cognee_graph",
+        "snapshot_ids": {REPO: "sha256:now"},
+    }
+    assert [
+        (note["what"], note.get("ambiguous_dependents"))
+        for note in review["where_to_look"]["not_determined"]
+    ] == [("references", 4), ("findings", None)]
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_reference_is_no_relation_to_any_other_operation():
+    """It is counted, marked, by the change operations alone: nothing else reads a
+    reference that may mean another symbol as a call."""
+    impact = await _code(
+        extra_edges=AMBIGUOUS_EDGES, operation="impact_analysis", target_id="twin_a"
+    )
+    plain = await _code(operation="impact_analysis", target_id="twin_a")
+    assert impact["total_dependents"] == plain["total_dependents"] + 1  # lonely, for certain
+    traversed = await _code(
+        extra_edges=AMBIGUOUS_EDGES, operation="traverse", start="service.load", max_depth=1
+    )
+    assert "ambiguous_calls" not in json.dumps(traversed)
+    assert "web.format" not in json.dumps(traversed)
+    with_edges = await _code(extra_edges=AMBIGUOUS_EDGES, operation="capabilities")
+    without = await _code(operation="capabilities")
+    assert with_edges["counts"]["edges"] == without["counts"]["edges"] + 1
+
+
+@pytest.mark.asyncio
+async def test_a_symbol_sharing_its_name_that_nothing_references_is_untested():
     plan = await _code(operation="test_plan", locations=[_line("web/a.ts", 2)])
 
     (symbol,) = plan["symbols"]
     assert (symbol["name"], symbol["name_shared_by"], symbol["tests"]) == ("web.format", 1, [])
-    assert plan["untested"] == []
-    assert [
-        (note["symbol"], note["file"])
-        for note in plan["not_determined"]
-        if note["what"] == "references"
-    ] == [("web.format", "web/a.ts")]
+    assert (symbol["dependents"], symbol["ambiguous_dependents"]) == (0, 0)
+    # Every reference to the name is in the graph, for each symbol carrying it: none is.
+    assert [symbol["file"] for symbol in plan["untested"]] == ["web/a.ts"]
+    assert [note for note in plan["not_determined"] if note["what"] == "references"] == []
 
 
 @pytest.mark.asyncio

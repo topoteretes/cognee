@@ -44,7 +44,7 @@ async def test_loaded_snapshot_id_reads_the_repository_node(monkeypatch, tmp_pat
 
     async def stored_state(repo):
         asked.append(repo)
-        return "sha256:loaded", 1, False
+        return "sha256:loaded", 1, False, None
 
     monkeypatch.setattr(review_module, "_stored_repository_state", stored_state)
 
@@ -57,7 +57,7 @@ async def test_a_repository_without_a_loaded_graph_has_nowhere_to_keep_a_verdict
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(
-        review_module, "_stored_repository_state", AsyncMock(return_value=(None, None, False))
+        review_module, "_stored_repository_state", AsyncMock(return_value=(None, None, False, None))
     )
 
     with pytest.raises(CodeAnalysisError) as exc_info:

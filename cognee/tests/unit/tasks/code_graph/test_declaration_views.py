@@ -120,19 +120,26 @@ def test_a_relation_method_name_resolves_to_the_method_not_the_association_view(
 
 
 def test_a_same_named_fact_from_another_file_stays_a_rival():
+    """A storage fact elsewhere than its symbol is no view of it: a reference to the
+    name may mean either, and is stored for each as an ambiguous one, never as one's."""
+
+    def ambiguous(facts):
+        edges, skipped = build_code_graph_edges([*facts, _caller(("instantiates", MODEL))])
+        assert skipped == 0
+        assert {edge[2] for edge in edges} == {"ambiguous_instantiates"}
+        return {edge[1] for edge in edges}
+
     moved = _model_facts(storage_file="database/migrations/2024_01_01_create_users_table.php")
-    edges, skipped = build_code_graph_edges([*moved, _caller(("instantiates", MODEL))])
-    assert (edges, skipped) == ([], 1)
+    assert ambiguous(moved) == {
+        fact_node_id_of(moved, REPO, "symbol", MODEL),
+        fact_node_id_of(moved, REPO, "storage", MODEL),
+    }
 
     # Without a file on the symbol nothing ties the two together either.
-    unplaced = _model_facts(storage_file=None, symbol_file=None)
-    edges, skipped = build_code_graph_edges([*unplaced, _caller(("instantiates", MODEL))])
-    assert (edges, skipped) == ([], 1)
+    assert len(ambiguous(_model_facts(storage_file=None, symbol_file=None))) == 2
 
     # Nor does a view that has no file of its own.
-    unfiled_view = _model_facts(storage_file=None)
-    edges, skipped = build_code_graph_edges([*unfiled_view, _caller(("instantiates", MODEL))])
-    assert (edges, skipped) == ([], 1)
+    assert len(ambiguous(_model_facts(storage_file=None))) == 2
 
 
 def test_two_same_named_symbols_stay_ambiguous_with_a_view_beside_them():

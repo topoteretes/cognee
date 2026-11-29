@@ -1,3 +1,5 @@
+import asyncio
+
 from sqlalchemy import select, text
 
 from cognee.infrastructure.databases.relational import get_relational_engine
@@ -13,6 +15,7 @@ from cognee.modules.users.models import DatasetDatabase
 
 async def delete_dataset(dataset: Dataset):
     db_engine = get_relational_engine()
+    dataset_id = dataset.id
 
     async with db_engine.get_async_session() as session:
         if db_engine.engine.dialect.name == "sqlite":
@@ -76,3 +79,9 @@ async def delete_dataset(dataset: Dataset):
         if dataset:
             await session.delete(dataset)
             await session.commit()
+
+    # The facts cognee kept of the dataset's code snapshots (stamp checks read
+    # them) are files of its own, outside the stores dropped above.
+    from cognee.tasks.code_graph.kept_snapshot import remove_kept_snapshots
+
+    await asyncio.to_thread(remove_kept_snapshots, dataset_id)

@@ -650,6 +650,40 @@ jobs:
           ENV: 'dev'
         run: uv run python ./cognee/tests/test_code_graph_e2e.py
 
+  # cognee answers some CODE questions from its own graph and holds them to
+  # enola with parity tests. The unit suite runs those against the pinned
+  # enola-cli. This job runs the same tests against the newest release, in an
+  # environment of its own, so a release that drifts is reported here. It is
+  # allowed to fail: a new enola release must not break unrelated PRs.
+  run-enola-parity-latest:
+    name: Enola Parity vs latest enola-cli (non-blocking)
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    container: ${{ inputs.ci-image != '' && fromJSON(format('{{"image":"{0}","credentials":{{"username":"{1}","password":"{2}"}}}}', inputs.ci-image, github.actor, github.token)) || null }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Cognee Setup
+        uses: ./.github/actions/cognee_setup
+        with:
+          python-version: '3.11.x'
+          base-extras: ''
+
+      - name: Install the latest enola-cli beside the pinned one
+        run: |
+          uv venv "$RUNNER_TEMP/enola-latest"
+          uv pip install --python "$RUNNER_TEMP/enola-latest/bin/python" --upgrade enola-cli
+          "$RUNNER_TEMP/enola-latest/bin/enola" --version
+
+      - name: Run the parity tests against the latest enola
+        env:
+          ENV: 'dev'
+        run: |
+          ENOLA_PARITY_BINARY="$RUNNER_TEMP/enola-latest/bin/enola" uv run pytest \
+            cognee/tests/unit/tasks/code_graph/test_enola_stamp_parity.py \
+            cognee/tests/unit/tasks/code_graph/test_enola_test_plan_parity.py -v
+
   run-s3-bucket-test:
       name: S3 Bucket Test
       if: ${{ inputs.has-secrets }}
