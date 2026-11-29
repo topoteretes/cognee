@@ -17,6 +17,7 @@ dependencies = [
     "openai>=1.0",        # your OpenAI-compatible LLM / embedding server
     "mwparserfromhell",   # scan-wiki, wikiplain
     "rdflib",             # ontology, wiki-categories
+    "openpyxl",           # tools/import_anzsrc.py (the ANZSRC .xlsx workbook)
 ]
 
 [project.optional-dependencies]

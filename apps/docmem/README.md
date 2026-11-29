@@ -27,7 +27,7 @@ uv pip install <nanolance>/bindings/python ../../cognee_egress -e .
 ```
 
 Everything installed is in `pyproject.toml`: nanolance, cognee-egress (this repository, standard library only),
-numpy, pyarrow, pydantic, filelock, fastembed, openai, mwparserfromhell and rdflib, plus their own dependencies,
+numpy, pyarrow, pydantic, filelock, fastembed, openai, mwparserfromhell, rdflib and openpyxl, plus their own dependencies,
 about 45 packages in all. `azure-identity` is optional (`docmem[entra]`). The repository's `cognee` package is not
 installed.
 
