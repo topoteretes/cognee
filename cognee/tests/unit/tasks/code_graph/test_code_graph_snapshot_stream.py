@@ -193,6 +193,8 @@ async def test_each_batch_is_looked_up_before_its_write_and_the_edge_step_runs_o
         ("edges", 2),
         ("edges", 2),
         ("edges", 1),
+        # The baseline revision record of a first load, then the stamp.
+        ("write", 1),
         ("stamp", [REPO]),
     ]
     stamped = engine.add_nodes.await_args.args[0][0]

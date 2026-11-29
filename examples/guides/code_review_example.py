@@ -10,6 +10,9 @@ What it shows:
       symbols, the test files that reference each and what to run first
     - Mining candidate architecture rules (`constraints_mine`) and reading them
       back, ranked, with the `rule_proposals` operation
+    - The architecture history cognee keeps in the graph: every index that
+      changes the repository stores a revision, read back with the `history`,
+      `revision`, `delta` and `blame` operations
     - One of the other read-only analyses (`impact`) through the same call
 
 Requirements:
@@ -94,6 +97,21 @@ async def main():
     await cognee.analyze_code_repo("constraints_mine", dataset=DATASET)
     proposals = await code({"operation": "rule_proposals", "limit": 3})
     print(json.dumps(proposals, indent=2, default=str)[:1500])
+
+    # Every index that changes the repository's graph leaves a revision record
+    # in the graph. This index is the first, so it is the baseline; index again
+    # after a commit and `history` lists what each one changed, newest first.
+    history = await code({"operation": "history"})
+    print(json.dumps(history, indent=2, default=str)[:1500])
+    # With two or more revisions:
+    #   await code({"operation": "revision", "revision": "<commit or snapshot id>"})
+    #     (the symbols and relations that revision added, removed, changed, moved)
+    #   await code({"operation": "delta", "from_revision": "latest~3", "to_revision": "latest"})
+    #   await code({"operation": "blame", "name": "pkg.auth.login"})
+    #     (the revision and commit that introduced it, last changed it, removed it;
+    #      "present since the first recorded revision" for what the baseline held)
+    #   await code({"operation": "blame", "source": "handler", "target": "login",
+    #               "relation": "calls"})
 
     # The other analyses take the same shape. See
     # cognee.tasks.code_graph.analysis.ANALYSES for the list and their parameters:

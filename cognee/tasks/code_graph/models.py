@@ -102,6 +102,51 @@ class CodeRulePlan(DataPoint):
     metadata: dict = {"index_fields": []}
 
 
+class CodeRevision(DataPoint):
+    """One index that changed a repository's code graph (see ``history.py``).
+
+    One node per recorded revision, never replaced or pruned, linked to its
+    CodeRepository node by a ``revision_of`` edge and owned by the repository's
+    Data row, so ``forget()`` removes it with the repository. It is no enola
+    fact: a reload of the code graph neither rewrites nor sweeps it.
+
+    ``snapshot_id`` is the enola snapshot the load stored and
+    ``previous_snapshot_id`` the one the graph held before it (None for a
+    baseline). ``git_commit``, ``git_ref`` and ``git_dirty`` are the indexed
+    tree's, as enola's receipt gives them (None outside git). ``baseline``
+    marks a revision whose change list was not recorded: the first index of a
+    repository, or the first after a load that did not complete; ``summary``
+    then counts the graph's facts by kind and ``changes`` is empty.
+
+    Otherwise ``changes`` holds what the revision did, every fact named by its
+    enola id (never by cognee's node id, so a changed mapping is no change):
+    ``facts`` maps each id the record mentions to ``[repo, kind, name, file]``;
+    ``added`` and ``removed`` list ids; ``changed`` maps an id to what changed
+    (``body``: enola's ``body_hash``; ``props``: another property; a moved line
+    alone is no change); ``moved`` lists ``[from_id, to_id]`` pairs, a removed
+    and an added symbol with one body and one bare name; ``edges_added`` and
+    ``edges_removed`` list ``[source_id, relation, target_id]`` between facts
+    that carry an id; ``findings_added`` and ``findings_removed`` list insight
+    titles (an insight has no enola id). ``summary`` counts all of it.
+    """
+
+    name: str
+    repo: str
+    snapshot_id: str
+    previous_snapshot_id: str | None = None
+    indexed_at: str
+    enola_version: str | None = None
+    extractor_version: str | None = None
+    mapping_version: int
+    git_commit: str | None = None
+    git_ref: str | None = None
+    git_dirty: bool | None = None
+    baseline: bool
+    summary: dict
+    changes: dict
+    metadata: dict = {"index_fields": []}
+
+
 class CodeGraphEntity(DataPoint):
     """Common shape of every enola fact mapped into the graph.
 

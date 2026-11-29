@@ -920,14 +920,15 @@ async def test_public_code_graph_pipeline_accepts_repo_path_payload_with_access_
 
     # One task, load_code_graph, which passes the pipeline payload through.
     assert result == [[repo_path]]
-    # One bulk node load, then the incremental-skip stamp on the repository node.
-    assert graph_engine.add_nodes.await_count == 2
+    # One bulk node load, the baseline revision record, then the incremental-skip
+    # stamp on the repository node.
+    assert graph_engine.add_nodes.await_count == 3
     stamped = graph_engine.add_nodes.await_args_list[-1].args[0]
     assert [type(node).__name__ for node in stamped] == ["CodeRepository"]
     assert stamped[0].last_snapshot_id is not None
-    # The bulk edge load only: the stamp pass has no edges and empty edge
-    # batches are no longer written.
-    assert graph_engine.add_edges.await_count == 1
+    # The bulk edge load and the revision record's edge to its repository: the
+    # stamp pass has no edges and empty edge batches are no longer written.
+    assert graph_engine.add_edges.await_count == 2
     add_data_points_module.get_unified_engine.assert_not_awaited()
     add_data_points_module.index_data_points.assert_not_awaited()
     add_data_points_module.index_graph_edges.assert_not_awaited()

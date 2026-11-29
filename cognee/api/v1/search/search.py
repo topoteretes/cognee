@@ -189,7 +189,12 @@ async def search(
                     impact_analysis, insights (enola explainer findings with their
                     evidence facts, filterable by source/min_confidence), architecture
                     (module-level overview with symbol edges rolled up to modules),
-                    delta (what the last ingestion changed, plus the snapshot receipt),
+                    delta (what the last ingestion changed, plus the snapshot receipt;
+                    with ``from_revision`` and/or ``to_revision``, what differs between
+                    two stored revisions), history (the stored revisions of each
+                    repository, one per index that changed its graph), revision (what
+                    one revision added, removed and changed), blame (the revision that
+                    introduced, last changed or removed a symbol or a relation),
                     review (the stored ``enola check`` verdict and, given the change as
                     ``diff`` or ``locations``, where to look), locate (the symbols at
                     file lines), test_plan (for a change given as ``diff`` or

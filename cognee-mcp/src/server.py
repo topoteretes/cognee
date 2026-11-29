@@ -712,6 +712,9 @@ async def code_search(
         "insights",
         "architecture",
         "delta",
+        "history",
+        "revision",
+        "blame",
         "review",
         "locate",
         "test_plan",
@@ -744,14 +747,21 @@ async def code_search(
     For a change, use operation="test_plan" with arguments={"diff": "<unified
     diff text>"}: it returns the changed symbols, the test files that
     reference each, the endpoints and flows through them and what to run first.
+    For how the architecture got here, use operation="history" (the stored
+    revisions, one per index that changed a repository), "revision" with
+    arguments={"revision": "<commit or snapshot id>"} (what it changed),
+    "delta" with arguments={"from_revision": ..., "to_revision": ...} (what
+    differs between two) and "blame" with arguments={"name": "<symbol>"} or
+    {"source": ..., "target": ..., "relation": "calls"} (the revision that
+    introduced, last changed or removed it).
 
     Parameters
     ----------
     operation : str
         Code-graph operation: query_facts, explore, traverse, find_path,
-        impact_analysis, insights, architecture, delta, review, locate,
-        test_plan, rules_for_file, rule_proposals, capabilities, search,
-        neighbors, subgraph, flows, hubs, or ask.
+        impact_analysis, insights, architecture, delta, history, revision,
+        blame, review, locate, test_plan, rules_for_file, rule_proposals,
+        capabilities, search, neighbors, subgraph, flows, hubs, or ask.
     arguments : dict, optional
         Operation-specific structured arguments. Do not include an "operation"
         key here; select it with the operation parameter.

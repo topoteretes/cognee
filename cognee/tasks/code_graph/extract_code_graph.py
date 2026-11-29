@@ -28,6 +28,14 @@ from cognee.tasks.code_graph.enola import (
     run_enola_generate,
     snapshot_identity,
 )
+from cognee.tasks.code_graph.history import (
+    REVISION_EDGE,
+    LoadChanges,
+    RemovedFact,
+    assemble_changes,
+    build_revision,
+    fact_signature,
+)
 from cognee.tasks.code_graph.models import (
     ApiEndpoint,
     CodeAssociation,
@@ -557,6 +565,9 @@ class _SnapshotScan:
     name_index: dict[str, set[FactIdentity]] = field(default_factory=dict)
     short_name_index: dict[str, set[FactIdentity]] = field(default_factory=dict)
     enola_id_index: dict[str, FactIdentity] = field(default_factory=dict)
+    # Node id to the enola id its node carries (the first fact's), for the
+    # revision record, which names facts by enola id.
+    node_enola_ids: dict[str, str] = field(default_factory=dict)
     named: dict[tuple[str, str, str], list[FactIdentity]] = field(default_factory=dict)
     # symbol_kind of each symbol, the first fact's when several share the identity.
     symbol_kinds: dict[FactIdentity, Any] = field(default_factory=dict)
@@ -590,7 +601,8 @@ def _scan_snapshot(facts: Iterable[dict], fallback_repo: str) -> _SnapshotScan:
         if repo not in scan.repos:
             scan.repos.add(repo)
         identity = (repo, kind, name, _fact_file(fact))
-        scan.node_repos[str(fact_node_id(*identity))] = str(fact_node_id(repo, "repository", repo))
+        node_id = str(fact_node_id(*identity))
+        scan.node_repos[node_id] = str(fact_node_id(repo, "repository", repo))
         if kind != "flow":
             # No relation targets a flow, and a flow is named after its entry
             # symbol or route: indexing its name would make those names
@@ -602,6 +614,7 @@ def _scan_snapshot(facts: Iterable[dict], fallback_repo: str) -> _SnapshotScan:
         if is_enola_id(fact_id):
             # Records sharing an id share (repo, kind, name, file), hence the node.
             scan.enola_id_index.setdefault(fact_id, identity)
+            scan.node_enola_ids.setdefault(node_id, fact_id)
         props = fact.get("props")
         if not isinstance(props, dict):
             props = None
@@ -1117,7 +1130,8 @@ class _CodeGraphLoad:
     are its nodes as they were before this load touched them, for the detag:
     - ``existing_ids``: the ids of this load's nodes that the graph held.
     - ``existing_tags``: the ``belongs_to_set`` names those nodes carried.
-    The rest is the node delta the batches add up to.
+    The rest is the node delta the batches add up to, and ``changes`` the same
+    delta by enola id, for the revision record (``history.py``).
     """
 
     existing_ids: set[str] = field(default_factory=set)
@@ -1127,6 +1141,7 @@ class _CodeGraphLoad:
     nodes_unchanged: int = 0
     samples_added: list[str] = field(default_factory=list)
     samples_updated: list[str] = field(default_factory=list)
+    changes: LoadChanges = field(default_factory=LoadChanges)
 
 
 async def load_code_graph(
@@ -1214,6 +1229,14 @@ async def _stored_nodes(node_ids: list[str]) -> dict[str, Any]:
     return {str(node_id): node for node_id, node in found if node_id is not None}
 
 
+def _stored_fact_properties(node: Any) -> dict:
+    """A stored fact's enola properties, whichever shape the adapter returned them in."""
+    props = _read_repo_node_property(node, "fact_properties")
+    if isinstance(props, str):
+        props = json.loads(props)
+    return props if isinstance(props, dict) else {}
+
+
 def _remember_existing(load: "_CodeGraphLoad", stored: dict[str, Any]) -> None:
     """Keep the ids of a batch's stored nodes and the tag names they carry, for the detag."""
     load.existing_ids.update(stored)
@@ -1257,18 +1280,27 @@ async def add_code_graph_data_points(
     for point in data_points:
         if isinstance(point, CodeRepository):
             to_write.append(point)
+            # The stamp as the graph held it before this batch is written (the
+            # write clears it until the load completes): the snapshot the
+            # revision record is a change from.
+            previous = _read_repo_node_property(stored.get(str(point.id)), "last_snapshot_id")
+            load.changes.previous[point.name] = (
+                previous if isinstance(previous, str) and previous else None
+            )
             continue
         point_id = str(getattr(point, "id", point))
         fact_hash = getattr(point, "fact_hash", None)
         if point_id not in stored:
             to_write.append(point)
             added.append(str(getattr(point, "name", point_id)))
+            load.changes.note_added(point)
         elif (
             fact_hash is None
             or _read_repo_node_property(stored[point_id], "fact_hash") != fact_hash
         ):
             to_write.append(point)
             updated.append(str(getattr(point, "name", point_id)))
+            load.changes.note_updated(point, _stored_fact_properties(stored[point_id]))
         else:
             load.nodes_unchanged += 1
     load.nodes_added += len(added)
@@ -1299,9 +1331,10 @@ async def add_code_graph_edges(
     references; instead they are written directly through the graph engine,
     following the extract_dlt_fk_edges precedent. Afterwards, stale nodes and
     edges from earlier ingestions of the same repos are swept, a node_set
-    re-tag (if any) is detagged off the nodes that no longer carry it, and the
-    snapshot identity is stamped on the repository node so the next unchanged
-    ingestion can skip entirely.
+    re-tag (if any) is detagged off the nodes that no longer carry it, the
+    revision record of what this load changed is stored (``history.py``), and
+    the snapshot identity is stamped on the repository node so the next
+    unchanged ingestion can skip entirely.
 
     With repo_scope (one member of a multi-repo snapshot) only edges touching
     that repository are written, and only when the other endpoint is already
@@ -1371,10 +1404,17 @@ async def add_code_graph_edges(
                     pipeline_run_id=ledger_ctx.pipeline_run_id,
                 )
 
+        # The edges this load writes, kept for the revision record when a
+        # repository of the load has one to change from.
+        tracking = any(previous is not None for previous in load.changes.previous.values())
+        written_keys: list[tuple[str, str, str]] = []
+
         async def write_new(candidates: list[tuple]) -> int:
             new = await _new_edges(graph_engine, candidates, scope_ids)
             if new:
                 await write(new)
+                if tracking:
+                    written_keys.extend((str(edge[0]), str(edge[1]), edge[2]) for edge in new)
             return len(new)
 
         # Delta writes: of each batch_size edges as they resolve, only those
@@ -1411,12 +1451,14 @@ async def add_code_graph_edges(
         # Insert-then-sweep: with the current snapshot fully merged, remove
         # what previous ingestions derived that this snapshot no longer does.
         # Runs even with zero edges — a shrunken repo still needs its sweep.
-        stale_edges, tag_targets = await _read_current_edges(
-            graph_engine, scan, edge_keys, load.existing_ids
+        stale_edges, tag_targets, dangling = await _read_current_edges(
+            graph_engine, scan, edge_keys, load.existing_ids, scope_ids
         )
-        nodes_removed, edges_removed, samples_removed = await _sweep_stale_code_graph(
-            graph_engine, scan, stale_edges
+        removed, removed_with_nodes = await _sweep_stale_code_graph(
+            graph_engine, scan, stale_edges, repo_scope, tracking
         )
+        nodes_removed, edges_removed = len(removed), len(stale_edges)
+        samples_removed = _delta_samples([fact.ref[2] or fact.node_id for fact in removed])
 
         # Retag: strip node_set names this repo carried before but not anymore.
         # No graph call when node_set is unchanged, including the untagged
@@ -1438,6 +1480,17 @@ async def add_code_graph_edges(
             "snapshot_id": end.snapshot_id,
             "loaded_at": datetime.now(timezone.utc).isoformat(),
         }
+
+        removed_ids = {fact.node_id for fact in removed}
+        await _record_revisions(
+            end,
+            scan,
+            load,
+            removed,
+            written_keys,
+            stale_edges | removed_with_nodes | {key for key in dangling if key[1] in removed_ids},
+            ctx,
+        )
 
         # Stamp last: only a load that added, swept, detagged, and got here may
         # record its snapshot id, so a crashed run can never be skipped-past later.
@@ -1486,33 +1539,45 @@ async def _read_current_edges(
     scan: _SnapshotScan,
     current_edge_keys: set[tuple[str, str, str]],
     existing_ids: set[str],
-) -> tuple[set[tuple[str, str, str]], set[str]]:
+    scope_ids: set[str] | None,
+) -> tuple[set[tuple[str, str, str]], set[str], set[tuple[str, str, str]]]:
     """The edges leaving the snapshot's nodes, read once after the writes.
 
     Returns the stale edges for the sweep: between two current code nodes,
     not derived by this snapshot, and not a node's part_of edge to its
-    repository (add_data_points writes that one from the part_of field). And
+    repository (add_data_points writes that one from the part_of field). One
+    member of a cluster (``scope_ids``) sweeps the stale edges that leave its
+    own nodes, and each other member's load those that leave its own, so a
+    removed edge is in the revision record of the repository it left. And
     the targets of the belongs_to_set edges of ``existing_ids``, for the detag.
     Every edge this load wrote is current or a current tag's, so reading after
     the writes finds what reading before them would.
+
+    Last, the edges into a node the snapshot does not hold: those among them
+    that end at a node the sweep removes go with it, and the revision record
+    lists them.
     """
     current_ids = scan.node_repos
     source_ids = sorted(current_ids)
     stale: set[tuple[str, str, str]] = set()
     tag_targets: set[str] = set()
+    dangling: set[tuple[str, str, str]] = set()
     for start in range(0, len(source_ids), _EDGE_LOOKUP_CHUNK_SIZE):
         chunk = source_ids[start : start + _EDGE_LOOKUP_CHUNK_SIZE]
         for key in await graph_engine.get_outgoing_edge_keys(chunk):
             source, target, relationship = key
             if relationship == "belongs_to_set" and source in existing_ids:
                 tag_targets.add(target)
-            if (
-                target in current_ids
-                and key not in current_edge_keys
+            if target not in current_ids:
+                if relationship != "belongs_to_set":
+                    dangling.add(key)
+            elif (
+                key not in current_edge_keys
                 and not (relationship == "part_of" and current_ids[source] == target)
+                and (scope_ids is None or source in scope_ids)
             ):
                 stale.add(key)
-    return stale, tag_targets
+    return stale, tag_targets, dangling
 
 
 def _code_graph_node_types() -> set:
@@ -1520,45 +1585,81 @@ def _code_graph_node_types() -> set:
     return {model.__name__ for model in KIND_TO_MODEL.values()} | {CodeRepository.__name__}
 
 
-async def _node_names(node_ids: list[str]) -> list[str]:
-    """Each node's name, or its id when it has none, for the delta samples."""
-    names = []
+def _repository_file(node_id: str, repo: str, kind: str, name: str, file_path: str) -> str:
+    """A stored fact's file relative to its repository, the form its node id hashes.
+
+    A cluster load stores ``file_path`` with the repo label in front (see
+    ``_fact_file``); the node id tells which form the stored one is. A node
+    written before the id covered the file keeps the stored path.
+    """
+    relative = file_path.removeprefix(repo + "/")
+    if relative != file_path and str(fact_node_id(repo, kind, name, relative)) == node_id:
+        return relative
+    return file_path
+
+
+async def _removed_facts(node_ids: list[str]) -> list[RemovedFact]:
+    """What a revision record needs of each node the sweep is about to remove."""
+    removed = []
     for start in range(0, len(node_ids), _SWEEP_CHUNK_SIZE):
         chunk = node_ids[start : start + _SWEEP_CHUNK_SIZE]
         stored = await _stored_nodes(chunk)
         for node_id in chunk:
-            names.append(str(_read_repo_node_property(stored.get(node_id), "name") or node_id))
-    return names
+            node = stored.get(node_id)
+            enola_id = _read_repo_node_property(node, "enola_id")
+            repo, kind, name, file_path = (
+                str(_read_repo_node_property(node, key) or "")
+                for key in ("repo", "kind", "name", "file_path")
+            )
+            removed.append(
+                RemovedFact(
+                    node_id=node_id,
+                    enola_id=enola_id if is_enola_id(enola_id) else None,
+                    ref=(repo, kind, name, _repository_file(node_id, repo, kind, name, file_path)),
+                    signature=fact_signature(_stored_fact_properties(node)),
+                )
+            )
+    return removed
 
 
 async def _sweep_stale_code_graph(
     graph_engine,
     scan: _SnapshotScan,
     stale_edges: set[tuple[str, str, str]],
-) -> tuple[int, int, list[str]]:
+    repo_scope: str | None,
+    tracking: bool,
+) -> tuple[list[RemovedFact], set[tuple[str, str, str]]]:
     """Remove code graph nodes/edges no longer derivable from the snapshot.
 
     The stale nodes are the code-graph nodes of the repos covered by this
     snapshot (found in the database: a repository node by name, any other by
     its repo field) that the snapshot no longer derives; other datasets'
-    content and other repos in the same graph are untouched. ``stale_edges``
-    come from ``_read_current_edges``. Returns
-    (nodes_removed, edges_removed, removed_name_samples).
+    content and other repos in the same graph are untouched. One member of a
+    cluster (``repo_scope``) sweeps its own nodes only: each member's load
+    sweeps its own, so a removed fact is in its own repository's revision
+    record. ``stale_edges`` come from ``_read_current_edges``.
+
+    Returns the removed nodes and, when ``tracking`` (a revision record will
+    be written), the edges that left those nodes and went with them.
     """
     from cognee.infrastructure.databases.provenance.delete_data import EdgeIdentity
 
-    repos = sorted(scan.repos)
+    repos = [repo_scope] if repo_scope is not None else sorted(scan.repos)
     fact_types = sorted(_code_graph_node_types() - {CodeRepository.__name__})
     stored_ids = await graph_engine.get_node_ids_by_property(fact_types, "repo", repos)
     stored_ids += await graph_engine.get_node_ids_by_property(
         [CodeRepository.__name__], "name", repos
     )
     stale_node_ids = sorted({node_id for node_id in stored_ids if node_id not in scan.node_repos})
-    stale_node_names = await _node_names(stale_node_ids)
+    removed = await _removed_facts(stale_node_ids)
 
+    removed_with_nodes: set[tuple[str, str, str]] = set()
     if stale_node_ids:
         for start in range(0, len(stale_node_ids), _SWEEP_CHUNK_SIZE):
-            await graph_engine.delete_nodes(stale_node_ids[start : start + _SWEEP_CHUNK_SIZE])
+            chunk = stale_node_ids[start : start + _SWEEP_CHUNK_SIZE]
+            if tracking:
+                removed_with_nodes.update(await graph_engine.get_outgoing_edge_keys(chunk))
+            await graph_engine.delete_nodes(chunk)
         logger.info("Swept %d stale code graph node(s).", len(stale_node_ids))
 
     edges = [
@@ -1570,7 +1671,85 @@ async def _sweep_stale_code_graph(
             await graph_engine.delete_edge_triples(edges[start : start + _SWEEP_CHUNK_SIZE])
         logger.info("Swept %d stale code graph edge(s).", len(edges))
 
-    return len(stale_node_ids), len(edges), _delta_samples(stale_node_names)
+    return removed, removed_with_nodes
+
+
+async def _record_revisions(
+    end: _SnapshotEnd,
+    scan: _SnapshotScan,
+    load: _CodeGraphLoad,
+    removed: list[RemovedFact],
+    edges_added: list[tuple[str, str, str]],
+    edges_removed: set[tuple[str, str, str]],
+    ctx: Optional["PipelineContext"],
+) -> None:
+    """Store the revision record of each repository this load changed (see ``history.py``).
+
+    A repository whose graph already held this snapshot gets none, nor one
+    whose change is empty. One the graph held no stamped snapshot of gets a
+    baseline. Each record is a new node owned by the repository's Data row
+    (when the pipeline has one) and linked to the repository node.
+    """
+    from cognee.tasks.storage.add_data_points import add_data_points
+
+    snapshot_id = end.snapshot_id
+    if snapshot_id is None:
+        return
+    repos = [end.repo_scope] if end.repo_scope is not None else sorted(scan.repos)
+    previous = {repo: load.changes.previous.get(repo) for repo in repos}
+    changes = assemble_changes(
+        [repo for repo in repos if previous[repo] not in (None, snapshot_id)],
+        end.repo_scope,
+        load.changes,
+        scan.node_enola_ids,
+        scan.enola_id_index,
+        removed,
+        edges_added,
+        edges_removed,
+    )
+    indexed_at = datetime.now(timezone.utc).isoformat()
+    records = []
+    for repo in repos:
+        change = changes.get(repo)
+        if previous[repo] == snapshot_id or (change is not None and change.is_empty()):
+            continue
+        fact_counts: Counter = Counter()
+        if change is None:
+            for (fact_repo, kind, _name), carriers in scan.named.items():
+                if fact_repo == repo:
+                    fact_counts[kind] += len(carriers)
+        records.append(
+            build_revision(
+                # The time is part of the identity: a tree indexed again later
+                # has the snapshot id it had before, and is a new revision.
+                fact_node_id(repo, "revision", f"{indexed_at} {snapshot_id}"),
+                repo,
+                snapshot_id,
+                previous[repo],
+                indexed_at,
+                CODE_GRAPH_MAPPING_VERSION,
+                end.source.receipt,
+                change,
+                fact_counts,
+            )
+        )
+    if records:
+        await add_data_points(
+            records,
+            custom_edges=[
+                (
+                    str(record.id),
+                    str(fact_node_id(record.repo, "repository", record.repo)),
+                    REVISION_EDGE,
+                    {},
+                )
+                for record in records
+            ],
+            ctx=ctx if _pipeline_data_id(ctx) is not None else None,
+            graph_only=True,
+            index_edges=False,
+        )
+        logger.info("Recorded %d code graph revision(s).", len(records))
 
 
 async def _detag_stale_code_graph(

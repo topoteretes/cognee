@@ -40,6 +40,15 @@ from cognee.infrastructure.databases.graph.config import get_graph_context_confi
 from cognee.modules.retrieval.base_retriever import BaseRetriever
 from cognee.modules.retrieval.code_diff import parse_unified_diff
 from cognee.modules.retrieval.code_graph_diagram import DIAGRAM_FORMATS, render_result_diagram
+from cognee.modules.retrieval.code_history import (
+    RevisionLog,
+    blame_fact,
+    blame_relation,
+    compose_changes,
+    expand_changes,
+    recorded_relations,
+    revision_header,
+)
 from cognee.modules.retrieval.code_search_index import CodeSearchIndex, query_terms
 
 CODE_NODE_TYPES = (
@@ -85,6 +94,10 @@ _REVIEW_TYPE = "CodeReview"
 _RULE_PROPOSALS_TYPE = "CodeRuleProposals"
 _RULE_PLAN_TYPE = "CodeRulePlan"
 _STORED_ANSWER_TYPES = (_REVIEW_TYPE, _RULE_PROPOSALS_TYPE, _RULE_PLAN_TYPE)
+# The record of each index that changed a repository (tasks/code_graph/history.py).
+# The records grow with every index, so they are not part of the graph every
+# operation loads: the operations that read them load them (see _reads_history).
+_REVISION_TYPE = "CodeRevision"
 # The kinds node_types/kinds filters accept: flows are not facts, so no
 # fact-shaped operation can select them.
 _FACT_TYPE_BY_KIND = {
@@ -103,6 +116,9 @@ _OPERATIONS = {
     "insights",
     "architecture",
     "delta",
+    "history",
+    "revision",
+    "blame",
     "review",
     "locate",
     "test_plan",
@@ -128,6 +144,9 @@ _UNDRAWABLE_OPERATIONS = {
     "test_plan",
     "rules_for_file",
     "rule_proposals",
+    "history",
+    "revision",
+    "blame",
 }
 # How many hops of dependents the operations that take a change follow by
 # default: test_plan as far as the plugin's test plan asked enola's impact
@@ -611,8 +630,55 @@ class _CodeGraphSnapshot:
             if _is_test_path(file_path):
                 self.test_nodes |= node_ids
         self._index_flows(flow_edges)
+        # The revision records, set by the first operation that reads them
+        # (CodeRetriever._history_log) and kept for the snapshot's lifetime.
+        self.history = RevisionLog(())
+        self.history_loaded = False
+        self._fact_refs: dict[str, list[str]] | None = None
         self._text_index: _CodeTextIndex | None = None
         self._text_index_lock = Lock()
+
+    def repo_matcher(self, repo_filter: str | None) -> Callable[[str], bool]:
+        """Whether a repository is one a ``repo`` argument names; every one without it.
+
+        A repository of exactly that name (case aside) is the answer alone;
+        only when there is none do the names containing the text match, so
+        ``shop`` does not also mean ``shop-origin``.
+        """
+        lowered = (repo_filter or "").strip().casefold()
+        if not lowered:
+            return lambda repo: True
+        names = {str(node.get("name") or "") for node in self.repositories.values()}
+        names.update(self.by_repo)
+        names.update(self.history.by_repo)
+        if any(name.casefold() == lowered for name in names):
+            return lambda repo: repo.casefold() == lowered
+        return lambda repo: lowered in repo.casefold()
+
+    def fact_refs(self) -> dict[str, list[str]]:
+        """Every enola id the graph or a revision record names -> ``[repo, kind, name, file]``.
+
+        The file is relative to the repository, as the records hold it. Built
+        on first use and kept for the snapshot's lifetime.
+        """
+        refs = self._fact_refs
+        if refs is None:
+            from cognee.tasks.code_graph.extract_code_graph import _repository_file
+
+            refs = {}
+            for enola_id, node_id in self.by_enola_id.items():
+                node = self.nodes[node_id]
+                repo, name = str(node.get("repo") or ""), str(node.get("name") or "")
+                kind = str(node.get("kind") or _KIND_BY_TYPE[node["type"]])
+                refs[enola_id] = [
+                    repo,
+                    kind,
+                    name,
+                    _repository_file(node_id, repo, kind, name, self.file_of(node)),
+                ]
+            refs.update(self.history.refs())
+            self._fact_refs = refs
+        return refs
 
     def _index_declarations(self) -> dict[str, str]:
         """Storage and association node ids -> the CodeSymbol each was derived from.
@@ -1367,13 +1433,10 @@ _STAMP_TEXT_FIELDS = (
 
 
 def _declared_name(name: str) -> str:
-    """A symbol's name without its module, what it keeps when it moves (enola's rule).
+    """A symbol's name without its module, what it keeps when it moves (enola's rule)."""
+    from cognee.tasks.code_graph.history import declared_name
 
-    A module is a path, and the symbol starts after the first dot past its last
-    slash: ``ElementStore.add`` for ``packages/element/src.ElementStore.add``.
-    """
-    name = name.rsplit("/", 1)[-1]
-    return name.split(".", 1)[1] if "." in name else name
+    return declared_name(name)
 
 
 def _symbol_order(symbol: Mapping[str, Any]) -> tuple:
@@ -1701,12 +1764,40 @@ class CodeRetriever(BaseRetriever):
 
         return await _CODE_GRAPH_SNAPSHOT_CACHE.get_or_load(key, load)
 
+    def _reads_history(self) -> bool:
+        """Whether this operation answers from the stored revision records."""
+        return self.operation in ("history", "revision", "blame") or (
+            self.operation == "delta"
+            and any(self.config.get(key) is not None for key in ("from_revision", "to_revision"))
+        )
+
+    @staticmethod
+    async def _load_history(snapshot: _CodeGraphSnapshot) -> None:
+        """Read the dataset's revision records into ``snapshot``, once in its lifetime.
+
+        A load that writes a record invalidates the snapshot cache, so the
+        records a snapshot holds are those of the graph it holds.
+        """
+        if snapshot.history_loaded:
+            return
+        graph_engine = await get_graph_engine()
+        nodes, _edges = await graph_engine.get_filtered_graph_data([{"type": [_REVISION_TYPE]}])
+        records = []
+        for node_id, raw_properties in nodes:
+            properties = _normalize_properties(raw_properties)
+            if properties.get("type") == _REVISION_TYPE:
+                records.append({**properties, "id": str(node_id)})
+        snapshot.history = RevisionLog(records)
+        snapshot.history_loaded = True
+
     async def get_retrieved_objects(self, query: str | None, query_batch=None) -> dict[str, Any]:
         if query_batch is not None:
             raise CodeSearchValidationError(
                 "SearchType.CODE does not support batched queries.", param="query_batch"
             )
         snapshot = await self._snapshot()
+        if self._reads_history():
+            await self._load_history(snapshot)
         handler = getattr(self, f"_{self.operation}")
         # Off the event loop: an operation walks the graph once per seed or per
         # changed symbol, which on a large graph takes long enough to stall
@@ -1742,6 +1833,8 @@ class CodeRetriever(BaseRetriever):
         and load timestamp). A repository loaded before delta stamping existed
         reports delta: None.
         """
+        if self._reads_history():
+            return self._delta_between(graph)
         repo_filter = self.config.get("repo") or self.config.get("name") or query or ""
         repo_filter = str(repo_filter).strip().casefold()
         repositories = []
@@ -1764,6 +1857,400 @@ class CodeRetriever(BaseRetriever):
                 }
             )
         return {"operation": "delta", "repositories": repositories}
+
+    def _optional_limit(self) -> int | None:
+        """``limit`` of the history operations: unset shows every entry, none is a default."""
+        value = self.config.get("limit")
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise CodeSearchValidationError("CODE limit must be a positive integer.", param="limit")
+        return value
+
+    def _resolve_revision(
+        self,
+        graph: _CodeGraphSnapshot,
+        field: str,
+        in_repo: Callable[[str], bool],
+        default: int | None = None,
+    ) -> dict[str, Any]:
+        """The one stored revision the ``field`` argument addresses.
+
+        By position: an integer N or ``"latest~N"`` (N back from the latest),
+        or ``"latest"``; a position needs one repository. Or by the start of a
+        snapshot id (with or without ``sha256:``) or of a git commit, at least
+        four hex characters, which must match one revision of the repositories
+        ``in_repo`` accepts.
+        ``default`` is the position an absent argument means.
+        """
+        candidates = [
+            revision
+            for repo in sorted(graph.history.by_repo)
+            if in_repo(repo)
+            for revision in graph.history.by_repo[repo]
+        ]
+        if not candidates:
+            raise CodeSeedNotFoundError(
+                "CODE found no recorded revision"
+                + (f" of repo {self.config['repo']!r}" if self.config.get("repo") else "")
+                + ": a revision is recorded when a repository is indexed.",
+                param=field,
+            )
+        value = self.config.get(field)
+        position = default if value is None else None
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            position = value
+        elif isinstance(value, str):
+            match = re.fullmatch(r"latest(?:~(\d+))?", value.strip().lower())
+            if match:
+                position = int(match.group(1) or 0)
+        elif value is not None:
+            raise CodeSearchValidationError(
+                f"CODE {field} must be a snapshot id, a git commit, 'latest', 'latest~N' or "
+                "a non-negative integer (N back from the latest).",
+                param=field,
+            )
+
+        if position is not None:
+            repo_names = sorted({revision["repo"] for revision in candidates})
+            if len(repo_names) > 1:
+                raise CodeSearchValidationError(
+                    f"CODE {field} is a position, which needs one repository; give repo "
+                    f"(one of {', '.join(repo_names)}).",
+                    param="repo",
+                )
+            for revision in candidates:
+                if revision["position"] == position:
+                    return revision
+            raise CodeSeedNotFoundError(
+                f"CODE repo {repo_names[0]!r} has {len(candidates)} recorded revision(s); "
+                f"none is {position} back from the latest.",
+                param=field,
+            )
+
+        text = value.strip().lower()
+        prefix = text.removeprefix("sha256:")
+        if len(prefix) < 4 or any(character not in "0123456789abcdef" for character in prefix):
+            raise CodeSearchValidationError(
+                f"CODE {field} must be a snapshot id, a git commit (at least four hex "
+                "characters of either), 'latest', 'latest~N' or a non-negative integer.",
+                param=field,
+            )
+        matches = [
+            revision
+            for revision in candidates
+            if str(revision.get("snapshot_id") or "").removeprefix("sha256:").startswith(prefix)
+            or (prefix == text and str(revision.get("git_commit") or "").startswith(prefix))
+        ]
+        if not matches:
+            raise CodeSeedNotFoundError(
+                f"CODE found no recorded revision whose snapshot id or commit starts with "
+                f"{value!r}.",
+                param=field,
+            )
+        if len(matches) > 1:
+            choices = ", ".join(
+                f"[repo={revision['repo']}, position={revision['position']}, "
+                f"snapshot={str(revision.get('snapshot_id'))[:19]}, "
+                f"commit={str(revision.get('git_commit'))[:12]}, at={revision.get('indexed_at')}]"
+                for revision in reversed(matches)
+            )
+            raise CodeSeedNotFoundError(
+                f"CODE {field} {value!r} matches {len(matches)} recorded revisions; address "
+                f"one by position with repo. Candidates: {choices}",
+                code="ambiguous",
+                param=field,
+            )
+        return matches[0]
+
+    def _delta_between(self, graph: _CodeGraphSnapshot) -> dict[str, Any]:
+        """What differs between two stored revisions of one repository.
+
+        ``from_revision`` and ``to_revision`` are addressed as ``revision``'s
+        argument; an omitted ``to_revision`` is the latest, an omitted
+        ``from_revision`` the oldest recorded. The answer is the net of the
+        records after ``from_revision`` up to ``to_revision`` (see
+        ``compose_changes``), in the lists ``revision`` returns, with the
+        composed ``revisions`` newest first. A baseline among them has no
+        change list, so the difference across it cannot be told: an error.
+        """
+        in_repo = graph.repo_matcher(self._identifier_arg("repo"))
+        if self.config.get("to_revision") is not None:
+            newer = self._resolve_revision(graph, "to_revision", in_repo)
+            revisions = graph.history.by_repo[newer["repo"]]
+            older = (
+                self._resolve_revision(graph, "from_revision", newer["repo"].__eq__)
+                if self.config.get("from_revision") is not None
+                else revisions[0]
+            )
+        else:
+            older = self._resolve_revision(graph, "from_revision", in_repo)
+            revisions = graph.history.by_repo[older["repo"]]
+            newer = revisions[-1]
+        if older["position"] < newer["position"]:
+            raise CodeSearchValidationError(
+                "CODE from_revision is newer than to_revision; swap them.", param="from_revision"
+            )
+        between = [
+            revision
+            for revision in revisions
+            if newer["position"] <= revision["position"] < older["position"]
+        ]
+        unrecorded = [revision for revision in between if revision.get("baseline")]
+        if unrecorded:
+            raise CodeSearchValidationError(
+                f"CODE cannot tell what changed across the revision indexed at "
+                f"{unrecorded[0].get('indexed_at')} (position {unrecorded[0]['position']}): its "
+                "change list was not recorded (the first index after one that did not "
+                "complete). Compare revisions on one side of it.",
+                code="not_itemized",
+                param="from_revision",
+            )
+        return {
+            "operation": "delta",
+            "repo": newer["repo"],
+            "from": revision_header(older),
+            "to": revision_header(newer),
+            "revisions": [revision_header(revision) for revision in reversed(between)],
+            **expand_changes(compose_changes(between), self._optional_limit()),
+        }
+
+    def _history(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """The stored revisions of each repository, newest first.
+
+        One entry per index that changed the repository's graph (see
+        ``tasks/code_graph/history.py``): its snapshot id, the indexed tree's
+        git commit, ref and dirty flag, the time, the enola and mapping
+        versions (and whether either differs from the revision before) and a
+        ``summary`` of what it changed, counted by fact kind and by relation.
+        ``position`` counts back from the latest (0). ``repo`` narrows to one
+        repository (an exact name wins over names containing it). Every
+        revision is listed; with ``limit``, ``not_shown`` counts the older ones
+        left out.
+        """
+        in_repo = graph.repo_matcher(self._identifier_arg("repo"))
+        limit = self._optional_limit()
+        current = {
+            str(node.get("name") or ""): node.get("last_snapshot_id")
+            for node in graph.repositories.values()
+        }
+        repositories = []
+        for repo in sorted(graph.history.by_repo):
+            if not in_repo(repo):
+                continue
+            newest_first = graph.history.by_repo[repo][::-1]
+            shown = newest_first if limit is None else newest_first[:limit]
+            repositories.append(
+                {
+                    "repo": repo,
+                    "current_snapshot_id": current.get(repo),
+                    "revision_count": len(newest_first),
+                    "revisions": [revision_header(item, summary=True) for item in shown],
+                    "not_shown": len(newest_first) - len(shown),
+                }
+            )
+        return {"operation": "history", "repositories": repositories}
+
+    def _revision(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """What one stored revision changed.
+
+        ``revision`` addresses it (see ``_resolve_revision``; the latest when
+        absent), ``repo`` names its repository. The lists: ``facts_added``,
+        ``facts_removed``, ``facts_changed`` (each with ``changed``: ``body``
+        and/or ``props``), ``facts_moved`` (``from``/``to``: one symbol under a
+        new enola id), ``relations_added`` and ``relations_removed``
+        (``source``, ``relation``, ``target``), ``findings_added`` and
+        ``findings_removed`` (insight titles). A fact is ``{"id", "repo",
+        "kind", "name", "file"}``, ``id`` its enola id. No list is cut; with
+        ``limit`` each holds that many and ``not_shown`` counts the rest.
+        ``counts`` are the full sizes. A baseline revision has empty lists:
+        its ``summary`` counts the graph it recorded.
+        """
+        in_repo = graph.repo_matcher(self._identifier_arg("repo"))
+        revision = self._resolve_revision(graph, "revision", in_repo, default=0)
+        return {
+            "operation": "revision",
+            "repo": revision["repo"],
+            "revision": revision_header(revision, summary=True),
+            **expand_changes(graph.history.changes(revision), self._optional_limit()),
+        }
+
+    def _blame_subject(self, field: str) -> dict[str, str] | None:
+        """One blame subject argument as ``{"id" | "name", "file", "repo", "kind"}``.
+
+        A string is an id (an enola fact id or a node id) or a name; an object
+        is a stamp as ``locate`` returns it, or any of those keys.
+        """
+        value = self.config.get(field)
+        if value is None:
+            return None
+        if isinstance(value, str) and value.strip():
+            return {field if field in ("id", "name") else "name_or_id": value.strip()}
+        if not isinstance(value, Mapping) or field in ("id", "name"):
+            raise CodeSearchValidationError(
+                f"CODE {field} must be a non-empty string"
+                + ("." if field in ("id", "name") else " or a symbol object (a stamp)."),
+                param=field,
+            )
+        subject = {}
+        for key in ("id", "name", "file", "repo", "kind"):
+            item = value.get(key)
+            if item is None:
+                continue
+            if not isinstance(item, str):
+                raise CodeSearchValidationError(
+                    f"CODE {field}.{key} must be a string.", param=field
+                )
+            if item.strip():
+                subject[key] = item.strip()
+        if "id" not in subject and "name" not in subject:
+            raise CodeSearchValidationError(f"CODE {field} needs an id or a name.", param=field)
+        return subject
+
+    def _blame_lineages(
+        self, graph: _CodeGraphSnapshot, subject: dict[str, str], field: str
+    ) -> list[frozenset[str]]:
+        """The symbols a blame subject names, each as the enola ids it has had.
+
+        An id names one. A name is matched like every CODE seed (exact, else
+        short name, else substring; the best tier wins) against the facts of
+        the graph and of every revision record, so a symbol no longer present
+        is found too; ``file``, ``kind`` and ``repo`` narrow it. Every match
+        is answered: a name is not an error for naming two symbols.
+        """
+        from cognee.tasks.code_graph.enola import is_enola_id
+
+        refs = graph.fact_refs()
+        lineages = graph.history.lineages()
+        given = subject.get("id") or subject.get("name_or_id")
+        if given is not None and (is_enola_id(given) or given in graph.nodes):
+            enola_id = given if is_enola_id(given) else graph.nodes[given].get("enola_id")
+            if not enola_id:
+                raise CodeSearchValidationError(
+                    f"CODE {field} {given!r} is a node without an enola id; revisions are "
+                    "kept by enola id.",
+                    param=field,
+                )
+            if enola_id not in refs:
+                raise CodeSeedNotFoundError(
+                    f"CODE found no fact with id {given!r} in the graph or its recorded revisions.",
+                    param=field,
+                )
+            return [lineages.get(enola_id, frozenset({enola_id}))]
+        if "id" in subject:
+            raise CodeSeedNotFoundError(
+                f"CODE could not resolve {field} id {subject['id']!r}.", param=field
+            )
+
+        term = (subject.get("name") or given or "").casefold()
+        in_repo = graph.repo_matcher(subject.get("repo") or self._identifier_arg("repo"))
+        kind, file_path = subject.get("kind"), subject.get("file")
+        ranked: list[tuple[int, str]] = []
+        for enola_id, (repo, fact_kind, name, fact_file) in refs.items():
+            if not in_repo(repo):
+                continue
+            if kind is not None and kind != fact_kind:
+                continue
+            if file_path is not None and file_path not in (fact_file, f"{repo}/{fact_file}"):
+                continue
+            tier = _match_tier(name, term)
+            if tier >= 0:
+                ranked.append((tier, enola_id))
+        if not ranked:
+            raise CodeSeedNotFoundError(
+                f"CODE found no fact named {subject.get('name') or given!r} in the graph or "
+                "its recorded revisions.",
+                param=field,
+            )
+        best = max(tier for tier, _ in ranked)
+        found = {
+            lineages.get(enola_id, frozenset({enola_id}))
+            for tier, enola_id in ranked
+            if tier == best
+        }
+        return sorted(found, key=lambda ids: sorted(tuple(refs[enola_id]) for enola_id in ids))
+
+    def _blame(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """The revision that introduced a symbol or a relation, last changed it, removed it.
+
+        A symbol is named by ``name`` (the query text when absent; optional
+        ``file``, ``kind``, ``repo``), by ``id`` (its enola fact id, or a node
+        id) or by ``stamp`` (as ``locate`` returns it). A relation is named by
+        ``source`` and ``target``, each a name, an id or such an object, and
+        optionally ``relation`` (``calls``, ``imports``, ...; every relation
+        between the two when absent). Answered from the stored revision
+        records and the graph; ``results`` holds one entry per symbol (or per
+        relation) the arguments name:
+
+        - ``subject``: the fact as the graph has it now, or as last recorded;
+          for a relation ``{"source", "relation", "target"}``. ``present``:
+          whether the graph holds it now.
+        - ``introduced``: the revision that added it, or None when it was
+          there before the records could say: then ``known_since`` is the
+          baseline revision it is known since (None when it predates the first
+          record) and ``message`` says "present since the first recorded
+          revision". No origin is ever inferred.
+        - ``removed``: the revision that removed something no longer present.
+        - a symbol also has ``last_changed`` (the revision, with ``changed``:
+          ``body`` and/or ``props``), ``moves`` (a move to another file or
+          module gives the symbol a new enola id; it is followed, not reported
+          as removed and added) and ``ids``, every enola id it has had.
+        - ``events``: everything recorded about it, oldest first (``added``,
+          ``changed``, ``moved``, ``removed``), each with its ``revision``.
+        """
+        log = graph.history
+        refs = graph.fact_refs()
+        source, target = self._blame_subject("source"), self._blame_subject("target")
+        if source is not None or target is not None:
+            if source is None or target is None:
+                raise CodeSearchValidationError(
+                    "CODE blame of a relation needs both source and target.",
+                    param="target" if target is None else "source",
+                )
+            relation = self._identifier_arg("relation")
+            results = []
+            for sources in self._blame_lineages(graph, source, "source"):
+                for targets in self._blame_lineages(graph, target, "target"):
+                    present: dict[str, tuple[str, str]] = {}
+                    for source_id in sorted(sources & graph.by_enola_id.keys()):
+                        for edge in graph.forward.get(graph.by_enola_id[source_id], ()):
+                            target_id = graph.nodes[edge["target_id"]].get("enola_id")
+                            if target_id in targets:
+                                present.setdefault(edge["type"], (source_id, target_id))
+                    names = recorded_relations(log, set(sources), set(targets)) | set(present)
+                    for name in sorted(names if relation is None else names & {relation}):
+                        results.append(
+                            blame_relation(
+                                log, set(sources), name, set(targets), refs, present.get(name)
+                            )
+                        )
+            if not results:
+                raise CodeSeedNotFoundError(
+                    "CODE found no such relation in the graph or its recorded revisions.",
+                    param="relation" if relation is not None else "target",
+                )
+            return {"operation": "blame", "subject_kind": "relation", "results": results}
+
+        subject = (
+            self._blame_subject("stamp")
+            or self._blame_subject("id")
+            or self._blame_subject("name")
+            or ({"name": query.strip()} if query.strip() else None)
+        )
+        if subject is None:
+            raise CodeSearchValidationError(
+                "CODE blame needs a symbol (name, id or stamp) or a relation (source and target).",
+                param="name",
+            )
+        for key in ("file", "kind"):
+            value = self._identifier_arg(key)
+            if value is not None:
+                subject.setdefault(key, value)
+        results = []
+        for lineage in self._blame_lineages(graph, subject, "name"):
+            present_ids = sorted(lineage & graph.by_enola_id.keys())
+            results.append(blame_fact(log, lineage, refs, present_ids[0] if present_ids else None))
+        return {"operation": "blame", "subject_kind": "symbol", "results": results}
 
     def _architecture(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
         """Module-level overview of the code graph, drawn as a diagram by default.
