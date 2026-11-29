@@ -134,12 +134,35 @@ def property_sql(key: str) -> str:
     """SQL for one property of a node ``n`` of class ``t`` (``kg_node_type``), as text.
 
     ``key`` is a SQL string: a literal or a bind parameter. The value comes from the
-    text column, the stored properties or the class default, wherever the write put it.
+    text column, the stored properties or the class default, wherever the write put it:
+    the text column holds the text field only when its value is a string.
+
+    The write times and the source stamps are kept in columns of their own; a
+    property whose name is known is read with ``named_property_sql``.
     """
     return (
-        f"(CASE WHEN t.text_field = {key} THEN n.text WHEN n.props ? {key} "
-        f"THEN n.props->>{key} ELSE t.defaults->>{key} END)"
+        f"(CASE WHEN t.text_field = {key} AND n.text IS NOT NULL THEN n.text "
+        f"WHEN n.props ? {key} THEN n.props->>{key} ELSE t.defaults->>{key} END)"
     )
+
+
+def named_property_sql(name: str, key: str) -> str:
+    """``property_sql`` for the property ``name``, wherever the write put it.
+
+    ``key`` is the SQL for ``name``. A write time that is an integer is in its column,
+    and the stamps of a stamped node are one ``kg_stamp`` row (``split_node``); what is
+    read here is what ``stored_properties`` rebuilds.
+    """
+    stored = property_sql(key)
+    if name in rebuilt_properties.WRITE_TIMES:
+        return f"COALESCE(n.{name}::text, {stored})"
+    if name in rebuilt_properties.SOURCE_STAMPS:
+        position = rebuilt_properties.SOURCE_STAMPS.index(name)
+        return (
+            f"(CASE WHEN n.stamp IS NULL THEN {stored} ELSE "
+            f"(SELECT s.stamps->>{position} FROM kg_stamp s WHERE s.id = n.stamp) END)"
+        )
+    return stored
 
 
 def graph_node(record: NodeRecord) -> tuple[str, dict]:
@@ -149,6 +172,12 @@ def graph_node(record: NodeRecord) -> tuple[str, dict]:
 
 
 _EDGE_COLUMNS = "e.source_id, e.target_id, e.relationship_name, e.props, e.updated_at, e.rebuilt"
+# A node's ``belongs_to_set`` as JSON: its own, or its class's default when the node
+# was written with that value (which is then not kept with the node).
+_BELONGS_TO_SET = (
+    "(CASE WHEN n.props ? 'belongs_to_set' THEN n.props->'belongs_to_set' "
+    "ELSE t.defaults->'belongs_to_set' END)"
+)
 _NAME = property_sql("'name'")
 _TIMESTAMP_STR = property_sql("'timestamp_str'")
 _TIMESTAMP_START = "((" + property_sql("'time_at'") + ")::bigint)"
@@ -1331,7 +1360,8 @@ class PostgresDemoAdapter(GraphDBInterface):
             result = await session.execute(
                 text(f"""
                     SELECT n.uid FROM kg_node n JOIN kg_node_type t ON t.id = n.type
-                    WHERE t.name = ANY(:types) AND {property_sql(":property")} = ANY(:values)
+                    WHERE t.name = ANY(:types)
+                      AND {named_property_sql(property_name, ":property")} = ANY(:values)
                 """),
                 {
                     "types": list(node_types),
@@ -2051,19 +2081,21 @@ class PostgresDemoAdapter(GraphDBInterface):
         """Strip ``tags`` from each node's ``belongs_to_set`` list; ``node_ids`` scopes it."""
         if not tags or (node_ids is not None and not node_ids):
             return
-        scope = "" if node_ids is None else "AND uid = ANY(:uids)"
+        scope = "" if node_ids is None else "AND n.uid = ANY(:uids)"
         params: dict[str, Any] = {"tags": list(tags)}
         if node_ids is not None:
             params["uids"] = uid_list(node_ids)
         async with self._write_session() as session:
             await session.execute(
                 text(f"""
-                    UPDATE kg_node SET props = jsonb_set(props, '{{belongs_to_set}}',
+                    UPDATE kg_node n
+                       SET props = jsonb_set(COALESCE(n.props, '{{}}'::jsonb), '{{belongs_to_set}}',
                         (SELECT COALESCE(jsonb_agg(tag), '[]'::jsonb)
-                           FROM jsonb_array_elements(props->'belongs_to_set') AS tag
+                           FROM jsonb_array_elements({_BELONGS_TO_SET}) AS tag
                           WHERE NOT (tag #>> '{{}}' = ANY(:tags))))
-                    WHERE jsonb_typeof(props->'belongs_to_set') = 'array'
-                      AND props->'belongs_to_set' ?| CAST(:tags AS text[]) {scope}
+                      FROM kg_node_type t
+                     WHERE t.id = n.type AND jsonb_typeof({_BELONGS_TO_SET}) = 'array'
+                       AND {_BELONGS_TO_SET} ?| CAST(:tags AS text[]) {scope}
                 """),
                 params,
             )

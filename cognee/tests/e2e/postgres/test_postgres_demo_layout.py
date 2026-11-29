@@ -24,6 +24,7 @@ from cognee.infrastructure.databases.provenance import (
     make_chunk_source_ref_key,
     make_source_ref_key,
 )
+from cognee.infrastructure.engine import DataPoint
 from cognee.modules.chunking.models import DocumentChunk
 from cognee.modules.data.processing.document_types import TextDocument
 from cognee.modules.engine.models import Entity, EntityType
@@ -274,6 +275,54 @@ async def test_string_node_set_tags_survive_and_can_be_removed(store):
     await store.remove_belongs_to_set_tags(["people"], [str(tagged.id)])
     assert (await store.get_node(str(tagged.id)))["belongs_to_set"] == ["team"]
     assert (await store.get_node(str(other.id)))["belongs_to_set"] == ["people"]
+
+
+class _TaggedByDefault(DataPoint):
+    name: str
+    belongs_to_set: list[str] = ["retired", "keep"]
+    metadata: dict = {"index_fields": ["name"]}
+
+
+async def test_node_set_tags_that_are_the_class_default_can_be_removed(store):
+    """A value equal to the class default is not kept with the node, so the tags are
+    read from the class, and the tags left are written to the node."""
+    by_default = _TaggedByDefault(name="by default")
+    untouched = _TaggedByDefault(name="untouched")
+    await store.add_nodes([by_default, untouched])
+    assert await _scalar(store, "SELECT count(*) FROM kg_node WHERE props ? 'belongs_to_set'") == 0
+
+    await store.remove_belongs_to_set_tags(["retired"], [str(by_default.id)])
+
+    assert (await store.get_node(str(by_default.id)))["belongs_to_set"] == ["keep"]
+    assert (await store.get_node(str(untouched.id)))["belongs_to_set"] == ["retired", "keep"]
+
+
+class _Coded(DataPoint):
+    name: str
+    code: int
+    metadata: dict = {"index_fields": ["code"]}
+
+
+async def test_a_property_is_found_wherever_the_write_put_it(store):
+    """Property lookup reads what a node reads back as: a text field that is not a
+    string stays with the properties, and the write times and the source stamps are
+    kept in columns of their own."""
+    entity = Entity(name="Ada", description="d", source_task="extract_graph", source_user="user-1")
+    unstamped = Entity(name="Bob", description="d")
+    coded = _Coded(name="Ada", code=42)
+    await store.add_nodes([entity, unstamped, coded])
+
+    async def found(types, name, values):
+        return sorted(await store.get_node_ids_by_property(types, name, values))
+
+    assert await found(["_Coded"], "code", [42]) == [str(coded.id)]
+    assert await found(["Entity"], "source_task", ["extract_graph"]) == [str(entity.id)]
+    assert await found(["Entity"], "source_user", ["user-1"]) == [str(entity.id)]
+    assert await found(["Entity"], "source_task", ["another_task"]) == []
+    assert await found(["Entity"], "created_at", [entity.created_at]) == sorted(
+        str(node.id) for node in (entity, unstamped) if node.created_at == entity.created_at
+    )
+    assert await found(["Entity"], "name", ["Bob"]) == [str(unstamped.id)]
 
 
 async def test_a_chunk_index_moves_without_a_rewrite_of_anything_else(store):
