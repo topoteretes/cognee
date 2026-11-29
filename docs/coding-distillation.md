@@ -211,6 +211,31 @@ later one only (the candidates are curated in turn order). The replacement also 
 dataset, so coding mode requires it next to write permission before anything runs. A
 re-distilled identical lesson has the same row id and is kept.
 
+## Reading a project's lessons and worklist
+
+`POST /api/v1/datasets/coding-memory` (`cognee.datasets.coding_memory(...)` in the SDK;
+`/health` advertises `coding_memory_v1`) returns, for one dataset and project scope, the
+project's lessons with their statements, its open worklist and a `revision`, in one
+response. The body takes `dataset_id` or `dataset_name`, `project_node_sets` (the scope:
+equality on the sorted set, `[]` for sessions with no pin) and optionally `file`,
+`lesson_types`, `if_revision` and `limit`. Read permission on the dataset is required.
+
+Lesson and summary rows are selected in the database by their `system_metadata`
+(`lesson_type` set, or `summary_type` = `session_summary`), so the cost follows their
+number, not the dataset's size, and a document with those keys only in
+`external_metadata` is ignored. Lessons come newest first (`session_date`, then creation
+time), each as `{data_id, created_at, updated_at, metadata, statement}`; `statement` is the
+stored document below its headers and title. With `file` (a path from the repository
+root) only lessons that name it (the path, a tail of it, or the module form
+`inventory.store`) or have a stamped symbol in it are returned, each with
+`symbols_in_file`. `limit` cuts the list and `lessons_omitted` counts the rest.
+
+`revision` is a hash over the id, content hash and `system_metadata` of every lesson and
+summary row in the scope: it changes when one is added, replaced or deleted or its text
+or metadata changes, and is the same for every `file`, `lesson_types` and `limit`. A
+request whose `if_revision` still holds is answered `{"revision": ..., "unchanged": true}`
+and reads no lesson text.
+
 ## Writer rules enforced in code
 
 `already_known` never applies to a keyed lesson: a state lesson replaces the earlier one

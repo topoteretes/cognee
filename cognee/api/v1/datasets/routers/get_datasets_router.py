@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cognee import __version__ as cognee_version
 from cognee import datasets
@@ -18,6 +18,7 @@ from cognee.exceptions import CogneeApiError
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.locks import dataset_schema_lock
 from cognee.modules.data.content_hash import normalize_content_hash
+from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import (
     get_authorized_existing_datasets,
     get_datasets_by_name,
@@ -59,6 +60,65 @@ class ErrorResponseDTO(BaseModel):
 
 class DataCountDTO(OutDTO):
     count: int
+
+
+class CodingMemoryPayloadDTO(InDTO):
+    dataset_id: UUID | None = Field(
+        default=None,
+        examples=[None],
+        description="Dataset UUID. Pass exactly one of dataset_id and dataset_name.",
+    )
+    dataset_name: str | None = Field(
+        default=None,
+        examples=["agent_sessions"],
+        description="Name of one of your own datasets; use dataset_id for a shared one.",
+    )
+    project_node_sets: list[str] = Field(
+        ...,
+        examples=[["repo:cognee"]],
+        description=(
+            "The project scope: the node sets the project's sessions are pinned to. A "
+            "lesson or summary is returned when its own project node sets are the same "
+            "set. An empty list is the scope of sessions with no pinned node set."
+        ),
+    )
+    file: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "A path from the repository root, '/'-separated. Only lessons that name the "
+            "file (path, tail of the path, or module form such as 'inventory.store') or "
+            "have a stamped symbol in it are returned, each with 'symbols_in_file'."
+        ),
+    )
+    lesson_types: list[str] | None = Field(
+        default=None,
+        examples=[None],
+        description="Only lessons of these types, e.g. ['pitfall']. Omit for every type.",
+    )
+    if_revision: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "The 'revision' of an earlier answer for the same dataset and project. When "
+            "it still holds, the answer is only {'revision', 'unchanged': true}."
+        ),
+    )
+    limit: int | None = Field(
+        default=None,
+        ge=0,
+        examples=[None],
+        description=(
+            "Return at most this many lessons, newest first; 'lessons_omitted' counts "
+            "the rest. Omit for all of them."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _one_dataset(self):
+        if (self.dataset_id is None) == (self.dataset_name is None):
+            raise ValueError("Pass exactly one of dataset_id and dataset_name.")
+        return self
 
 
 # Shared by GET /status and GET /status/progress — both accept the same
@@ -857,6 +917,67 @@ def get_datasets_router() -> APIRouter:
             )
 
         return DataCountDTO(count=await count_dataset_data(dataset_id=dataset[0].id))
+
+    @router.post(
+        "/coding-memory",
+        response_model=dict,
+        responses={404: {"model": ErrorResponseDTO}},
+    )
+    async def read_coding_memory(
+        payload: CodingMemoryPayloadDTO, user: User = Depends(get_authenticated_user)
+    ):
+        """
+        Read a project's coding memory: its coding lessons with their statements, its
+        open worklist and a revision, in one response.
+
+        Lessons and session summaries are the documents the coding distillation and
+        the session summary stored (`DISTILLATION_MODE=coding`); they are found by the
+        metadata cognee wrote, so the cost follows their number, not the dataset's size.
+        The health endpoint advertises this read as the `coding_memory_v1` capability.
+
+        ## Response
+        Keys are snake_case, as in the stored metadata.
+        - **dataset_id**, **project_node_sets**: what was read (the scope sorted)
+        - **revision**: changes when, and only when, a lesson or summary of the project
+          is added, replaced or deleted or its text or metadata changes; the same for
+          every `file`, `lesson_types` and `limit`
+        - **unchanged**: false; with a matching `if_revision` the whole answer is
+          `{"revision": ..., "unchanged": true}`
+        - **lessons**: newest first (session date, then creation time), each
+          `{"data_id", "created_at", "updated_at", "metadata", "statement"}` plus
+          `"symbols_in_file"` when `file` is passed
+        - **lessons_total**: lessons that matched `file` and `lesson_types`
+        - **lessons_omitted**: how many of those `limit` left out
+        - **worklist**: the project's open items, oldest summary first, each
+          `{"id", "text", "session_id", "updated_at"}`
+
+        ## Error Codes
+        - **404 Not Found**: Dataset doesn't exist or user doesn't have read access
+        - **422 Unprocessable Entity**: Neither or both of dataset_id and dataset_name
+        """
+        send_telemetry(
+            "Datasets API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": "POST /v1/datasets/coding-memory",
+                "cognee_version": cognee_version,
+            },
+        )
+
+        try:
+            return await datasets.coding_memory(
+                payload.dataset_id or payload.dataset_name,
+                payload.project_node_sets,
+                file=payload.file,
+                lesson_types=payload.lesson_types,
+                if_revision=payload.if_revision,
+                limit=payload.limit,
+                user=user,
+            )
+        except DatasetNotFoundError as error:
+            return JSONResponse(
+                status_code=404, content=ErrorResponseDTO(message=error.message).model_dump()
+            )
 
     @router.get(
         "/status",
