@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.modules.migrations.versions import pgvector_bit_indexes, remove_edge_text_vectors
 
@@ -21,6 +23,7 @@ def test_edge_text_collection_is_deleted_from_the_vector_store():
 
 
 def test_bit_index_names_match_the_adapters():
+    pytest.importorskip("asyncpg")
     from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import hnsw_index_name
 
     for table in ("Entity_name", "A" * 70 + "_text"):
@@ -35,6 +38,7 @@ def test_full_precision_index_names_match_the_earlier_migration():
 
 
 def test_bit_index_statement_matches_the_adapters():
+    pytest.importorskip("asyncpg")
     from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import (
         hnsw_index_statement,
     )

@@ -10,8 +10,11 @@ from cognee.tasks.storage import index_graph_edges
 async def test_index_graph_edges_is_deprecated_and_writes_nothing():
     """Edges are no longer embedded: the old entry point warns and touches no store."""
     vector_engine = AsyncMock()
+    # The module is fetched by name: "cognee.tasks.storage.index_data_points" as a patch
+    # target can resolve to the function the package re-exports under the same name.
+    index_module = importlib.import_module("cognee.tasks.storage.index_data_points")
     with (
-        patch("cognee.tasks.storage.index_data_points.index_data_points") as index,
+        patch.object(index_module, "index_data_points") as index,
         pytest.warns(FutureWarning, match="index_graph_edges"),
     ):
         await index_graph_edges(
