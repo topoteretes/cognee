@@ -328,9 +328,14 @@ async def test_the_next_entries_remove_the_edge_texts_and_give_pgvector_its_one_
         indexed = {
             row[0]
             for row in await connection.execute(
+                # A collection's own table: a partitioned one also lists an index on
+                # each of its partitions, which come with the index on the table.
                 text(
-                    "SELECT tablename FROM pg_indexes WHERE schemaname = :schema "
-                    "AND indexdef LIKE '%binary_quantize%'"
+                    "SELECT t.relname FROM pg_index i "
+                    "JOIN pg_class t ON t.oid = i.indrelid "
+                    "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                    "WHERE n.nspname = :schema AND NOT t.relispartition "
+                    "AND pg_get_indexdef(i.indexrelid) LIKE '%binary_quantize%'"
                 ),
                 {"schema": previous.schema},
             )
