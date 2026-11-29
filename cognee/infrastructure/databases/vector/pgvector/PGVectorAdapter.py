@@ -706,7 +706,9 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                     "JOIN pg_class c ON c.oid = a.attrelid "
                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
                     "WHERE n.nspname = :schema AND a.attname = 'vector' "
-                    "AND NOT a.attisdropped"
+                    # A partition has its collection's column under its own name, which
+                    # VECTOR_COLLECTION_DIMENSIONS does not know: the collection is read.
+                    "AND NOT a.attisdropped AND NOT c.relispartition"
                 ),
                 {"schema": self.schema or "public"},
             )

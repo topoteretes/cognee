@@ -183,7 +183,8 @@ async def test_pgvector_keeps_shorter_vectors_for_the_collections_set(schema_of,
             adapter,
             "SELECT c.relname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
             "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = current_schema() AND a.attname = 'vector'",
+            "WHERE n.nspname = current_schema() AND a.attname = 'vector' "
+            "AND NOT c.relispartition",
         )
     )
     assert widths == {"Entity_name": f"halfvec({SHORT})", "DocumentChunk_text": "halfvec(16)"}
