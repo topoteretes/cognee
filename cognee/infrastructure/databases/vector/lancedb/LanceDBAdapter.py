@@ -80,6 +80,34 @@ from ..vector_db_interface import VectorDBInterface, validate_raw_vector_points
 
 logger = get_logger("LanceDBAdapter")
 
+
+async def _in_thread_to_its_end(function, *args):
+    """``asyncio.to_thread``, with a cancellation of the caller held until the thread ends.
+
+    A thread cannot be stopped. A caller cancelled while it runs would leave its
+    ``async with`` and give up the lock it holds with the thread still writing; the
+    next writer would then write under a rewrite that replaces the table with the
+    rows it read before. So the caller waits for the thread and is cancelled then.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                continue
+        if work.exception() is not None:
+            logger.error(
+                "%s failed after its caller was cancelled: %s",
+                function.__name__,
+                work.exception(),
+                exc_info=work.exception(),
+            )
+        raise
+
+
 # Vectors are stored at half precision: half the size of single precision, and the
 # distances a search ranks by stay the same to about three decimal places.
 VECTOR_VALUE_TYPE = pa.float16()
@@ -1055,7 +1083,7 @@ class LanceDBAdapter(VectorDBInterface):
                 return await collection.rewrite_vector_precision(value_type)
             await collection.checkout_latest()
             dataset = await open_as_lance(collection)
-            stats = await asyncio.to_thread(rewrite_vector_precision, dataset, value_type)
+            stats = await _in_thread_to_its_end(rewrite_vector_precision, dataset, value_type)
             await collection.checkout_latest()
             return stats
 

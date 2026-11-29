@@ -1,6 +1,9 @@
 """The LanceDB precision rewrite against another writer: a write committed while the table
 is rewritten is never lost; the rewrite fails instead, and runs again later."""
 
+import asyncio
+import importlib
+import threading
 from uuid import uuid4
 
 import lance
@@ -92,3 +95,59 @@ def test_a_write_on_top_of_the_rewritten_version_is_not_undone(tmp_path, monkeyp
         rewrite_vector_precision(dataset, "float16")
 
     assert lance.dataset(uri).count_rows() == 11
+
+
+class _Embeddings:
+    def get_vector_size(self):
+        return DIMENSIONS
+
+    def get_batch_size(self):
+        return 10
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_rewrite_keeps_the_write_lock_until_its_thread_ends(
+    tmp_path, monkeypatch
+):
+    """The rewrite runs in a thread, which a cancellation cannot stop. The adapter's
+    write lock must stay held until it ends: a delete let in before would be replaced
+    by the rewrite's copy of the rows it read earlier."""
+    adapter_module = importlib.import_module(
+        "cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter"
+    )
+    adapter = adapter_module.LanceDBAdapter(str(tmp_path / "db"), None, _Embeddings())
+    connection = await adapter.get_connection()
+    rows = _float32_rows(2)
+    await connection.create_table("Index_text", data=rows)
+    deleted = rows.column("id")[0].as_py()
+
+    started, proceed = threading.Event(), threading.Event()
+    rewrite = adapter_module.rewrite_vector_precision
+
+    def held_rewrite(*args, **kwargs):
+        started.set()
+        assert proceed.wait(10), "the test did not release the rewrite"
+        return rewrite(*args, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "rewrite_vector_precision", held_rewrite)
+    try:
+        rewriting = asyncio.create_task(adapter.rewrite_vector_precision("Index_text", "float16"))
+        assert await asyncio.to_thread(started.wait, 10)
+        rewriting.cancel()
+        await asyncio.sleep(0.05)
+        # Cancelled, but its thread still writes: no other writer may be let in.
+        assert not rewriting.done() and adapter.VECTOR_DB_LOCK.locked()
+
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await rewriting
+        assert not adapter.VECTOR_DB_LOCK.locked()
+
+        await adapter.delete_data_points("Index_text", [deleted])
+        collection = await adapter.get_collection("Index_text")
+        remaining = (await collection.query().to_arrow()).column("id").to_pylist()
+        assert remaining == [rows.column("id")[1].as_py()]
+        assert (await collection.schema()).field("vector").type.value_type == pa.float16()
+    finally:
+        proceed.set()
+        await adapter.close()
