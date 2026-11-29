@@ -54,12 +54,10 @@ async def attached_in_window(
     read stops there instead of taking the neighbourhood of the whole window, which grows
     with the events in it.
 
-    A timestamp with more than ``HUB_RELATIONS`` relations (a day with as many events as
-    a hub entity has relations) is not read: none of its nodes is added, though a
-    candidate the similarity search already found stays anchored to it.
+    Every timestamp that is read is read whole, however many nodes are attached to it:
+    the nodes chosen are those of a read of the whole window, for a day with a few
+    events and for a day with many.
     """
-    from cognee.modules.retrieval.hybrid.entities import HUB_RELATIONS
-
     window = {str(ts["id"]) for ts in timestamps}
     ranks: dict[str, int] = {}
     new = 0
@@ -67,21 +65,18 @@ async def attached_in_window(
     while start < len(timestamps) and new < wanted:
         batch = timestamps[start : start + size]
         batch_ids = [str(ts["id"]) for ts in batch]
-        counts = await graph_engine.count_relations(batch_ids, at_most=HUB_RELATIONS + 1)
-        readable = [ts_id for ts_id in batch_ids if counts.get(ts_id, 0) <= HUB_RELATIONS]
-        if readable:
-            _nodes, edges = await graph_engine.get_neighborhood(readable, depth=1)
-            order = {ts_id: start + index for index, ts_id in enumerate(batch_ids)}
-            for source, target, _relationship, _properties in edges:
-                rank = order.get(str(target))
-                source = str(source)
-                if rank is None or source in window:
-                    continue
-                if source not in ranks:
-                    new += source not in known
-                    ranks[source] = rank
-                elif rank < ranks[source]:
-                    ranks[source] = rank
+        _nodes, edges = await graph_engine.get_neighborhood(batch_ids, depth=1)
+        order = {ts_id: start + index for index, ts_id in enumerate(batch_ids)}
+        for source, target, _relationship, _properties in edges:
+            rank = order.get(str(target))
+            source = str(source)
+            if rank is None or source in window:
+                continue
+            if source not in ranks:
+                new += source not in known
+                ranks[source] = rank
+            elif rank < ranks[source]:
+                ranks[source] = rank
         start, size = start + size, size * 2
     ordered = sorted(ranks, key=lambda node_id: (ranks[node_id], node_id))
     return [node_id for node_id in ordered if node_id not in known][:wanted]

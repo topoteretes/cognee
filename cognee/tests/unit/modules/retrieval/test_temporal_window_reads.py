@@ -5,7 +5,6 @@ import random
 
 import pytest
 
-from cognee.modules.retrieval.hybrid.entities import HUB_RELATIONS
 from cognee.modules.retrieval.temporal_hybrid.expansion import (
     attached_in_window,
     attached_node_ids,
@@ -18,12 +17,6 @@ class _Graph:
     def __init__(self, edges):
         self.edges = edges
         self.read: list[str] = []
-
-    async def count_relations(self, node_ids, at_most):
-        return {
-            node_id: min(sum(node_id in edge[:2] for edge in self.edges), at_most)
-            for node_id in node_ids
-        }
 
     async def get_neighborhood(self, node_ids, depth=1):
         self.read += node_ids
@@ -74,11 +67,20 @@ async def test_the_read_stops_once_enough_nodes_are_found():
 
 
 @pytest.mark.asyncio
-async def test_a_timestamp_with_more_relations_than_a_hub_is_not_read():
+async def test_a_day_with_many_events_is_read_like_any_other():
+    """A date is not a hub: however many events a day has, the nodes chosen are those
+    a read of the whole window gives. One event more must never turn them into none."""
+    events = 5_000
     timestamps = [{"id": "busy-day"}, {"id": "quiet-day"}]
-    edges = [(f"event-{n}", "busy-day", "contains", {}) for n in range(HUB_RELATIONS + 1)]
+    edges = [(f"event-{n:04d}", "busy-day", "contains", {}) for n in range(events)]
     edges.append(("chunk-q", "quiet-day", "contains", {}))
     graph = _Graph(edges)
+    known = {"event-0000", "event-0002"}
 
-    assert await attached_in_window(graph, timestamps, set(), 5) == ["chunk-q"]
-    assert graph.read == ["quiet-day"]
+    attached = await attached_in_window(graph, timestamps, known, 5)
+
+    whole = await _Graph(edges).get_neighborhood([ts["id"] for ts in timestamps])
+    assert attached == [n for n in attached_node_ids(timestamps, whole) if n not in known][:5]
+    assert attached == ["event-0001", "event-0003", "event-0004", "event-0005", "event-0006"]
+    # The busy day gave enough, so the quiet one after it is not read.
+    assert graph.read == ["busy-day"]

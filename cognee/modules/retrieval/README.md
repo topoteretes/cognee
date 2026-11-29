@@ -105,9 +105,12 @@ scored collection. How many nearest nodes follows the size of the answer asked f
 twice the relation candidates the search can show (`facts_top_k + entities_top_k *
 max_edges_per_entity`), and never fewer than `HUB_NEAREST_NODES_FLOOR`. A search that
 asks for a larger answer therefore reads more of a hub, and more slowly. A hub's relation
-whose other end is not among those nearest nodes is not shown. `TEMPORAL` does not read
-the neighbourhood of a timestamp with more than `HUB_RELATIONS` relations
-(`temporal_hybrid/expansion.py`).
+whose other end is not among those nearest nodes is not shown. A search scoped to a node
+set takes the nearest nodes of that node set, so nodes outside it take none of the places.
+
+The bound is for entities only. `TEMPORAL` adds the chunks attached to the timestamps in
+the question's window (`temporal_hybrid/expansion.py`) and reads every timestamp it needs
+whole, however many events the day has: the time of that read grows with the day.
 
 `CHUNKS` and `RAG_COMPLETION` take the same two steps for a typed scope
 (`cognee/modules/retrieval/utils/scoped_chunk_search.py`): the graph projects the
