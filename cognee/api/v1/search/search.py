@@ -187,7 +187,8 @@ async def search(
         code_query: Structured deterministic CODE operation and arguments. Supported
                     operations are query_facts, explore, traverse, find_path,
                     impact_analysis, insights (enola explainer findings with their
-                    evidence facts, filterable by source/min_confidence), architecture
+                    evidence facts, filterable by source/min_confidence and, with
+                    ``file``, kept to the findings about one file), architecture
                     (module-level overview with symbol edges rolled up to modules),
                     delta (what the last ingestion changed, plus the snapshot receipt;
                     with ``from_revision`` and/or ``to_revision``, what differs between

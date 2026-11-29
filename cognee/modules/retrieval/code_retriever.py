@@ -2445,6 +2445,14 @@ class CodeRetriever(BaseRetriever):
         no other filter is set). Each insight carries ``evidence``: the facts
         its ``evidences`` edges resolve to. Ordered by confidence descending,
         then the stable node order; paginated like query_facts.
+
+        ``file`` (a path relative to its repository) keeps the findings about
+        one file: those citing a fact of that file (the file itself, a symbol,
+        route or other fact declared in it) or the module that declares those
+        facts (a cycle cites modules). With it ``repo`` names the repository
+        the file is in, by exact name first (``repo_matcher``), not the
+        finding's own. The result then carries ``file``, which a server
+        without the filter does not.
         """
         sources = set(_as_strings(self.config.get("sources"), "sources"))
         if self.config.get("source"):
@@ -2452,6 +2460,23 @@ class CodeRetriever(BaseRetriever):
         min_confidence = _confidence(self.config.get("min_confidence"), field="min_confidence")
         informational = _optional_bool(self.config.get("informational"), field="informational")
         repo = self.config.get("repo")
+        file_name = self._identifier_arg("file")
+        about_file: set[str] | None = None
+        if file_name is not None:
+            in_repo = graph.repo_matcher(self._identifier_arg("repo"))
+            repo = None
+            about_file = {
+                node_id
+                for node_id in graph.by_file.get(file_name, ())
+                if in_repo(str(graph.nodes[node_id].get("repo") or ""))
+            }
+            about_file |= {
+                edge["target_id"]
+                for node_id in tuple(about_file)
+                for edge in graph.forward.get(node_id, [])
+                if edge["type"] == "declares"
+                and graph.nodes[edge["target_id"]].get("type") == "CodeModule"
+            }
         query_name = query if set(self.config).issubset({"operation"}) else ""
         substring = str(self.config.get("name") or query_name).strip().casefold()
 
@@ -2478,6 +2503,11 @@ class CodeRetriever(BaseRetriever):
             if repo is not None and node.get("repo") != repo:
                 continue
             if substring and substring not in str(node.get("name") or "").casefold():
+                continue
+            if about_file is not None and not any(
+                edge["type"] == "evidences" and edge["target_id"] in about_file
+                for edge in graph.forward.get(node_id, [])
+            ):
                 continue
             matched.append(node_id)
 
@@ -2506,7 +2536,7 @@ class CodeRetriever(BaseRetriever):
                 if edge["type"] == "evidences"
             ]
             insights.append(insight)
-        return {
+        result = {
             "operation": "insights",
             "insights": insights,
             "total": total,
@@ -2515,6 +2545,9 @@ class CodeRetriever(BaseRetriever):
             "has_more": offset + len(page) < total,
             "by_source": dict(sorted(by_source.items())),
         }
+        if file_name is not None:
+            result["file"] = file_name
+        return result
 
     def _query_facts(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
         kinds = _as_strings(self.config.get("kinds"), "kinds")
