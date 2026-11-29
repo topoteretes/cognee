@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cognee import __version__ as cognee_version
 from cognee import datasets
@@ -43,6 +43,7 @@ from cognee.modules.graph_models import (
     format_validation_error,
     merge_graph_schema,
 )
+from cognee.modules.memory_files.models import MemoryFile, MemoryFilesImportResult
 from cognee.modules.pipelines.models import PipelineRunStatus
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
@@ -294,6 +295,55 @@ class SparqlResultDTO(BaseModel):
     )
 
 
+class MemoryFilesImportPayloadDTO(InDTO):
+    dataset: str | None = Field(
+        default=None, description="Name of the dataset the lessons live in."
+    )
+    dataset_id: UUID | None = Field(
+        default=None, description="Dataset UUID, alternative to `dataset`."
+    )
+    files: list[MemoryFile] = Field(
+        description="The memory files, `{path, content}` each; the path is relative to "
+        "the repository root.",
+        examples=[[{"path": "CLAUDE.md", "content": "- Prices are computed in `shop/pricing`."}]],
+    )
+    project_node_sets: list[str] = Field(
+        default_factory=list,
+        description="The project scope of the lessons, as session lessons carry it.",
+    )
+    code_dataset: str | None = Field(
+        default=None,
+        description="Name of the dataset holding the repository's code graph. Without a "
+        "code dataset the lessons are stored unstamped.",
+    )
+    code_dataset_id: UUID | None = Field(
+        default=None, description="Code dataset UUID, alternative to `codeDataset`."
+    )
+    repo: str | None = Field(
+        default=None,
+        description="Repository of the code graph to stamp against, by its exact name. "
+        "Needed only when the code dataset holds several.",
+    )
+    use_llm: bool = Field(
+        default=True,
+        description="False keeps explicit, unambiguous anchors only and types each "
+        "statement by its wording; no model call is made.",
+    )
+    max_candidates: int = Field(
+        default=5,
+        ge=1,
+        description="Searched candidates offered to the model per statement.",
+    )
+
+    @model_validator(mode="after")
+    def _dataset_references(self) -> "MemoryFilesImportPayloadDTO":
+        if bool(self.dataset) == bool(self.dataset_id):
+            raise ValueError("Provide exactly one of dataset and datasetId.")
+        if self.code_dataset and self.code_dataset_id:
+            raise ValueError("Provide either codeDataset or codeDatasetId, not both.")
+        return self
+
+
 def get_datasets_router() -> APIRouter:
     router = APIRouter()
 
@@ -392,6 +442,76 @@ def get_datasets_router() -> APIRouter:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Error creating dataset.",
             ) from error
+
+    @router.post(
+        "/memory-files",
+        summary="Import a project's memory files as stamped coding lessons",
+        response_model=MemoryFilesImportResult,
+        responses={
+            403: {"model": ErrorResponseDTO},
+            404: {"model": ErrorResponseDTO},
+            422: {"model": ErrorResponseDTO},
+        },
+    )
+    async def import_memory_files(
+        payload: MemoryFilesImportPayloadDTO,
+        user: User = Depends(get_authenticated_user),
+    ):
+        """Import the content of a project's memory files as coding lessons.
+
+        Each statement of the files (a bullet, a numbered item, a paragraph) becomes one
+        coding lesson of the dataset in the given project scope, anchored to the files and
+        symbols of the code graph it is about and stamped with their current version, so
+        the CODE `locate` operation can later tell that the code a lesson describes
+        changed. Importing again converges: unchanged statements are left alone, changed
+        ones replace their lesson, removed ones remove it. Lessons of sessions and of
+        files not in the request are never touched. Guide: `docs/coding-distillation.md`.
+
+        Requires write permission on the dataset, delete permission when a lesson has to
+        be removed or replaced, and read permission on the code dataset.
+
+        ## Request Parameters
+        - **dataset** / **datasetId**: the dataset the lessons live in (exactly one).
+        - **files** (list): `{path, content}` per file, the path relative to the repository root.
+        - **projectNodeSets** (list[str]): the lessons' project scope; default none.
+        - **codeDataset** / **codeDatasetId** (optional): the dataset holding the code
+          graph. Without it the lessons are stored unstamped (`stamped` false).
+        - **repo** (Optional[str]): the repository to stamp against, when the code dataset
+          holds several.
+        - **useLlm** (bool, default true): false makes no model call.
+        - **maxCandidates** (int, default 5): searched candidates offered to the model per statement.
+
+        ## Response
+        `MemoryFilesImportResult`, snake_case: `files` (per file `found`, `stored`,
+        `replaced`, `relocated`, `unchanged`, `duplicates`, `removed` and `dropped` with
+        reasons), `lessons` (per lesson `id`, `status`, `lesson_type`, `statement`,
+        `sources`, `files`, `anchors` with `evidence` and `stamp`, `symbols`,
+        `unresolved`, `ambiguous`), `removed`, `totals`, `stamped`, `llm_enabled`, `llm_calls`.
+
+        ## Error Codes
+        - **403 Forbidden**: a lesson has to be removed and the user may not delete
+        - **404 Not Found**: a dataset does not exist or is not accessible
+        - **422 Unprocessable Entity**: invalid request, no code graph, unknown `repo`
+        """
+        send_telemetry(
+            "Datasets API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": "POST /v1/datasets/memory-files",
+                "cognee_version": cognee_version,
+            },
+        )
+
+        return await datasets.import_memory_files(
+            dataset=payload.dataset_id or payload.dataset,
+            files=payload.files,
+            project_node_sets=payload.project_node_sets,
+            code_dataset=payload.code_dataset_id or payload.code_dataset,
+            repo=payload.repo,
+            use_llm=payload.use_llm,
+            max_candidates=payload.max_candidates,
+            user=user,
+        )
 
     @router.delete("")
     async def delete_all(user: User = Depends(get_authenticated_user)):

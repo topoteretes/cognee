@@ -20,7 +20,7 @@ They double as the smoke-test corpus the team uses to verify behaviour across th
 
 | Folder | What lives there | Count |
 |---|---|---|
-| [`guides/`](guides/) | One feature per script: concise, self-contained how-tos | 43 |
+| [`guides/`](guides/) | One feature per script: concise, self-contained how-tos | 44 |
 | [`advanced_guides/`](advanced_guides/) | Deeper takes on topics a guide already covers | 8 |
 | [`demos/`](demos/) | Multiple features stitched into use cases, grouped by topic | 28 |
 | [`cookbooks/`](cookbooks/) | Applications you build and keep running: ingest, graph model, UI, live sync, an agent | 6 |
@@ -86,6 +86,7 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 | [`image_ocr_extraction.py`](guides/image_ocr_extraction.py) | Vision transcription + OCR text for an image |
 | [`code_graph_example.py`](guides/code_graph_example.py) | Code-graph pipeline + `SearchType.CODE` |
 | [`code_review_example.py`](guides/code_review_example.py) | Review a working tree against a git ref with `analyze_code_repo("check")`, read the stored verdict and where to look with the CODE `review` operation, build a test plan for the diff (`test_plan`) with the impact by area and the graph's blind spots, draw the change and the declared rules as Mermaid diagrams, read mined rule proposals (`rule_proposals`), read the stored architecture history (`history`, `revision`, `delta`, `blame`) |
+| [`import_memory_files.py`](guides/import_memory_files.py) | Import `CLAUDE.md` / `AGENTS.md` as coding lessons stamped onto the code graph with `datasets.import_memory_files`, read the report, re-import, check the stamps with the CODE `locate` operation |
 | [`gmail.py`](guides/gmail.py) | Ingest Gmail with the bundled SDK connector, incremental sync and delete propagation (needs `cognee[gmail]`) |
 | [`dropbox.py`](guides/dropbox.py) | Sync one Dropbox folder by its folder id with the bundled SDK connector (no extra) |
 | [`evernote.py`](guides/evernote.py) | Sync an Evernote account's notes with the bundled SDK connector, from a token you already hold; a note trashed or deleted at Evernote is forgotten on the next sync (needs `cognee[evernote]`) |

@@ -653,6 +653,39 @@ class datasets:
             )
 
     @staticmethod
+    async def import_memory_files(
+        dataset: str | UUID,
+        files: list,
+        project_node_sets: list[str] | None = None,
+        code_dataset: str | UUID | None = None,
+        repo: str | None = None,
+        use_llm: bool = True,
+        max_candidates: int = 5,
+        user: User | None = None,
+    ):
+        """Import a project's memory files (``CLAUDE.md``, ``AGENTS.md``, editor rules,
+        ``MEMORY.md``) as coding lessons of ``dataset``, each stamped onto the code of
+        ``code_dataset`` it is about. ``files`` are ``{"path", "content"}``.
+
+        Re-importing converges: an unchanged statement is left alone, a changed one
+        replaces its lesson, one that is gone from its file removes it; lessons of
+        sessions and of files not given are never touched. Returns a
+        ``MemoryFilesImportResult``. See ``cognee.modules.memory_files``.
+        """
+        from cognee.modules.memory_files.import_memory_files import import_memory_files
+
+        return await import_memory_files(
+            dataset=dataset,
+            files=files,
+            project_node_sets=project_node_sets,
+            code_dataset=code_dataset,
+            repo=repo,
+            use_llm=use_llm,
+            max_candidates=max_candidates,
+            user=user,
+        )
+
+    @staticmethod
     async def delete_all(user: User | None = None):
         if not user:
             user = await get_default_user()

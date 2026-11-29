@@ -231,6 +231,153 @@ later one only (the candidates are curated in turn order). The replacement also 
 dataset, so coding mode requires it next to write permission before anything runs. A
 re-distilled identical lesson has the same row id and is kept.
 
+## Importing memory files
+
+Projects already hold hand-written agent memory: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
+`GEMINI.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`,
+`MEMORY.md` and notes under memory directories. `cognee.datasets.import_memory_files(...)`
+(`POST /api/v1/datasets/memory-files`) takes the **content** of such files (the caller reads
+them; the server needs no checkout), stores each statement as one coding lesson of the
+project and stamps it onto the code it is about. It does not need `DISTILLATION_MODE=coding`.
+Code: `cognee/modules/memory_files/`.
+
+```python
+result = await cognee.datasets.import_memory_files(
+    dataset="my_memory",                      # where the lessons live (write permission)
+    files=[{"path": "CLAUDE.md", "content": text}],   # path relative to the repository root
+    project_node_sets=["repo:shop"],          # the lessons' project scope
+    code_dataset="shop_code",                 # the code graph to stamp against (read permission)
+    repo="shop",                              # only when the code dataset holds several repositories
+    use_llm=True,
+    max_candidates=5,
+)
+```
+
+Over HTTP the same fields in camelCase or snake_case: `dataset` or `datasetId`, `files`,
+`projectNodeSets`, `codeDataset` or `codeDatasetId`, `repo`, `useLlm`, `maxCandidates`. Without a
+code dataset the lessons are stored unstamped: `files` are the paths the text names, there are
+no anchors, and the report says `stamped: false`.
+
+**1. Split** (`split.py`, no model). A bullet, a numbered item or a paragraph is one statement,
+with the headings above it (`section`) and its line range. A leading `---` block (the front
+matter of an `.mdc` rule) is metadata of the file. A fenced code block or a table is the
+`context` of the statement before it in the same section, never a statement. A line ending in
+`:` right before a list ("Never import these:") is the lead-in of the items below and is read
+into each item's sentence. Dropped, each with a reason in the report: an `@path` import line
+(`import`), a line of links only (`link_only`), a single word with no lead-in (`fragment`), a
+code block or table with no statement before it (`code_block`, `table`).
+
+**2. Research** (`anchors.py`, no model, no new index). For every statement, candidates in the
+code graph with the evidence that produced each:
+
+- `explicit_path`: a file path in the text (`mentioned_files`) that the graph holds, equal or
+  ending with it; a directory written with `/` that is a module of the graph.
+- `explicit_symbol`: a code-like token (a code span, `Name.member`, `name()`, `CamelCase`,
+  `snake_case`, `a.b`, `a/b`, `a::b`) that names a symbol or module: its whole qualified name
+  (`shop/orders/service.OrderService.place_order`, with `.`, `/` and `::` read alike), else
+  the end of one from a separator on (`OrderService.place_order`, `place_order`).
+- `searched`: the statement names no symbol, so its text is searched with the CODE `search`
+  operation's own index (BM25 over names split into words, doc text and file paths, test code
+  left out), inside the files the statement names, else inside the directory the memory
+  file governs. The best `max_candidates` are kept.
+- `scope`: the directory the memory file governs by where it lies (`shop/pricing/AGENTS.md`
+  governs `shop/pricing`; `.cursor/rules`, `.github`, `.claude`, `docs` and `memory` do not
+  count, the root is no scope) or by its `globs` front matter, and the file, module or symbol
+  a heading above the statement names.
+
+An explicit reference that names exactly one file, module or symbol is accepted as it is. A
+name several symbols carry (`cancel`) is ambiguous: those that lie in a file the statement
+names are accepted, and when it names none of their files all are candidates, marked
+`ambiguous`. Searched candidates and symbols named by headings are only ever candidates. An
+explicit reference the graph does not hold is recorded as `unresolved` and anchored to
+nothing: a path whose extension the graph has files of, or a code span `Owner.member` whose
+owner the graph holds. That is the reference that is likely out of date. A file of a kind
+the graph has none of (`pyproject.toml`) is kept in `files` as written. A code span that
+names nothing in the graph and has no owner there (`legacy_bulk_discount`, but also a
+parameter, a command, a library function) cannot be told apart without reading it: it is
+listed for the judge as an unknown name and never called unresolved by the research itself.
+A code file from which enola read no fact (an empty `__init__.py`) is not in the graph and is
+reported unresolved.
+
+**3. Judge** (`judge.py`, prompt `prompts/coding/memory_file_judgement_system.txt`). One
+structured call per 20 new or changed statements. The model sees each statement with its file,
+section, context block, the anchors already accepted and its candidates (`c1`, `c2`, ...: kind,
+qualified name, file, how it was found, doc text) and answers per statement: `usable` (a
+lesson at all), `about_codebase`, `lesson_type` (the existing types) and `anchors`, ids of the
+candidates the statement is about, and `missing_names`, those of the statement's unknown
+names it uses as the name of code of this repository (they are recorded as `unresolved`).
+The answer is held to the request: an id or a name that was not offered under that
+statement is discarded, a statement judged not about the codebase keeps no
+judged anchor, and no anchor is a normal answer (a commit-message rule is stored as a
+convention without a stamp). A statement judged not usable is dropped and counted
+(`not_a_lesson`). An answer that leaves a statement out fails the import before anything is
+written (`MemoryFileJudgementError`). With `use_llm=False` there is no call: only accepted
+anchors are kept, nothing is dropped as not a lesson, an unknown name is never unresolved,
+and the type is read from the wording (`deterministic_lesson_type`): `constraint` (must,
+never, always, only, do not, ...), else `pitfall` (breaks, fails, flaky, workaround, beware,
+...), else `location` when the statement
+names a place of the graph and says where something lives, else `convention`.
+
+**4. Stamp.** Each chosen symbol gets the stamps session lessons store, built by the same
+helper from the graph's own declarations (`turn_symbols` over what `locate` returns): `repo`,
+`file`, `name`, `kind`, `body_hash`, and `id`, `symbol_kind`, `inner_hash`, `decl_hash` when
+the graph has them. So `locate` with a lesson's `symbols` says `current`, `rewritten`, `moved`
+or `gone` for an imported lesson as for a distilled one. Files, modules and scopes are anchors
+without a stamp. Nothing is stamped for an unresolved reference.
+
+**5. Store.** One document per statement in the lesson format, titled `# Project memory`, the
+body being the sentence and its context block; node sets `session_learnings` plus the project
+scope; the metadata below in `external_metadata` and `system_metadata`; then one `cognify` for
+the batch. The rows are coding lessons in every sense of this document (`lessons_in_scope`
+returns them), with `state_key` empty, so no replacement by key ever touches them.
+
+The metadata: `lesson_type`, `state_key` (`""`), `session_id`, `session_date`, `git_commit`,
+`git_branch` (all `""`), `files` (the files of the anchors, then the paths the text names that
+the graph does not hold), `symbols` (the stamps), `project_node_sets`, and the import's own:
+`source` (`"memory_file"`), `source_file` and `source_lines` (the first place), `sources`
+(every place: `file`, `lines`, `section`), `statement` (the sentence), `context`,
+`statement_key`, `content_hash`, `about_codebase` (null when the model was off), `anchors`
+(each `kind`, `name`, `file`, `evidence`, `matched`, `ambiguous`, `stamp`), `unresolved` (each
+`reference`, `kind`, `reason`), `ambiguous` (names several symbols carry of which none was
+chosen, with the candidates) and `anchor_basis` (`code_dataset_id`, `repo`, `llm`).
+
+**Identity and re-import.** A lesson is its statement: the row id is derived from the
+dataset, the project scope and the sentence without case, spacing, `*`, backticks and closing
+punctuation. Position, headings and the file are not part of it, so a statement that moves,
+or that a second file repeats, stays one row; and an edited sentence is another statement:
+the old lesson is removed and a new one stored (there is no way to tell an edit from a
+removal and an addition without guessing, and a guess would carry stamps over to a sentence
+that may say something else). The same sentence in two files, or twice in one, is one lesson
+that lists every place in `sources`. Paraphrases are separate lessons, and two lessons that
+contradict each other are both stored: the import does not merge or arbitrate.
+
+An import touches only lessons it wrote (`system_metadata.source == "memory_file"`) in the
+same project scope, and of those only the ones that stand in a file of the request:
+
+- `unchanged`: same sentence, context and anchoring basis, same places. Nothing is written
+  and no model is asked. The stamps stay those of the import that stored the lesson, which is
+  what lets `locate` tell that the code changed since; re-importing never refreshes them.
+- `relocated`: only the places changed (lines shifted, a heading renamed, another file says
+  it too, or one no longer does). The row's metadata is rewritten through `add` with the same
+  id and text (`incremental_loading` and `data_cache` off, or `add` would skip a row it has
+  completed); the row keeps its cognify status, so nothing is re-embedded, and anchors and
+  stamps stay.
+- `replaced`: the context block, the wording inside one identity, or the anchoring basis
+  changed (another code dataset or repository, the model switched on or off). The row is
+  deleted and stored again under its id, researched and stamped anew.
+- removed: the statement is in no file of the request that listed it and in no other file.
+  A lesson a file outside the request still lists is kept, without the places it lost.
+
+Removing and replacing go through `datasets.delete_data`, so they need delete permission; an
+import that only stores needs write permission. The check runs before the first write. A
+statement the model judged not a lesson has no row, so it is judged again by the next import.
+
+**Report** (`MemoryFilesImportResult`): `files`, per file `found`, `stored`, `replaced`,
+`relocated`, `unchanged`, `duplicates`, `removed` and `dropped` (`lines`, `text`, `reason`);
+`lessons`, per lesson `id`, `status`, `lesson_type`, `statement`, `sources`, `files`, `anchors`,
+`symbols`, `unresolved`, `ambiguous`; `removed` (`id`, `statement`, `sources`); `totals`;
+`stamped`, `llm_enabled`, `llm_calls`.
+
 ## Writer rules enforced in code
 
 `already_known` never applies to a keyed lesson: a state lesson replaces the earlier one

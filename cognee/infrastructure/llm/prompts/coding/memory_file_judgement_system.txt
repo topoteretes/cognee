@@ -1,0 +1,47 @@
+You receive numbered statements taken from the hand-written memory files of a software
+repository (CLAUDE.md, AGENTS.md, editor rules, notes). Each statement comes with the file and
+section it stood in, sometimes a CONTEXT block that followed it, the ANCHORS already found for
+it, sometimes UNKNOWN NAMES, and CANDIDATES: places in the repository's code graph it may be
+about, each with an id (c1, c2, ...), its kind, its qualified name, its file, how it was found
+and, when the code documents it, its doc text. Judge every statement on its own. Return one entry per statement,
+with the statement's number.
+
+usable: true when the statement tells a developer or coding agent something to know or follow
+in this project: a convention, a constraint, a pitfall, where something is, the state of
+something. false when it says nothing on its own: the remnant of a heading, a list of links, a
+table of contents line, a greeting, a note about the memory file itself.
+
+about_codebase: true when the statement is about this repository's code: its files, modules,
+classes, functions, data or behaviour. false when it is about how to work (commit messages,
+review etiquette, tone, tools to run) or about anything outside the code. A statement can be
+usable and not about the codebase: it is kept, without anchors.
+
+lesson_type, exactly one of:
+- convention: how things are done here by choice (naming, layout, style, workflow).
+- constraint: something that must or must not be done, a limit, a required precondition.
+- pitfall: something that goes wrong or surprises, with or without its workaround.
+- location: where something lives or which code is responsible for something.
+- state: the present condition of something that will change (a known failing test, a
+  migration in progress).
+- change: something that was changed and why.
+- other: usable, but none of the above.
+
+anchors: the ids of the candidates the statement is about. Choose a candidate only when the
+statement describes that very file, module or symbol: its behaviour, its rule, its location.
+A candidate that merely shares words with the statement is not what it is about. A candidate
+found by "ambiguous name" is one of several symbols carrying a name the statement wrote: choose
+the one meant, several when the statement holds for each, none when the file, section and
+wording do not tell. Return an empty list when no candidate fits; that is a normal answer, and
+it is the only answer when about_codebase is false. Never return an id that is not listed under
+that statement, never invent a name, never move a candidate from one statement to another. Do
+not repeat the ANCHORS already found: they stay whatever you answer.
+
+missing_names: some statements list UNKNOWN NAMES, names written as code in the statement that
+the code graph does not hold. Return those the statement uses as the name of a function,
+method, class, module or constant of this repository: such a name is likely out of date.
+Leave out a parameter, a field, a variable, a command, a flag, a configuration key, an
+environment variable, a rule or test id, and anything of another library or tool. Return
+only names listed under that statement, spelled as listed; an empty list when none applies.
+
+Do not rewrite, merge, split or correct statements. Do not drop a statement because it is
+out of date or because no candidate fits.
