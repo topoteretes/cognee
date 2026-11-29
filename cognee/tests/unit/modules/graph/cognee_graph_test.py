@@ -444,6 +444,36 @@ def test_contains_edge_of_a_chunk_takes_the_chunk_distance(setup_graph):
     assert distances == [[0.1], [pytest.approx(0.5)]]
 
 
+@pytest.mark.asyncio
+async def test_a_distance_rounded_below_zero_is_a_match_of_distance_zero(setup_graph):
+    """An exact match can come back as about -1e-7 from floating point; it is a match."""
+    graph = setup_graph
+    a, b = Node("a", {"type": "Entity"}), Node("b", {"type": "Entity"})
+    graph.add_node(a)
+    graph.add_node(b)
+    graph.add_edge(Edge(a, b, attributes={"relationship_type": "works_at"}))
+    await graph.map_vector_distances_to_graph_nodes(
+        {"Entity_name": [MockScoredResult("a", -1.2e-7), MockScoredResult("b", 0.6)]}
+    )
+    graph.map_node_distances_to_graph_edges(["a question"])
+    assert a.attributes["vector_distance"] == [0.0]
+    assert graph.edges[0].attributes["vector_distance"] == [pytest.approx(0.3)]
+
+
+def test_a_penalty_inside_the_distance_range_is_not_taken_for_a_match(setup_graph):
+    graph = setup_graph
+    graph.triplet_distance_penalty = 1.5
+    a, b = Node("a", {"type": "Entity"}), Node("b", {"type": "Entity"})
+    a.add_attribute("vector_distance", [0.2])
+    b.add_attribute("vector_distance", [1.5])
+    graph.add_node(a)
+    graph.add_node(b)
+    graph.add_edge(Edge(a, b, attributes={"relationship_type": "works_at"}))
+    graph.map_node_distances_to_graph_edges(["a question"])
+    # b holds only the penalty, so the edge takes a's distance, not the mean of 0.2 and 1.5.
+    assert graph.edges[0].attributes["vector_distance"] == [pytest.approx(0.2)]
+
+
 def test_edge_without_a_matched_endpoint_keeps_the_penalty(setup_graph):
     distances = _scored_graph(
         setup_graph,

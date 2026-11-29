@@ -367,7 +367,9 @@ class CogneeGraph(CogneeAbstractGraph):
                     node = self.get_node(node_id)
                     if node is None:
                         continue
-                    score = float(getattr(result, "score", self.triplet_distance_penalty))
+                    # A cosine distance computed in floating point can land a hair below 0
+                    # for an exact match (about -1e-7); it is a distance of 0.
+                    score = max(0.0, float(getattr(result, "score", self.triplet_distance_penalty)))
                     node.update_distance_for_query(
                         query_index=query_index,
                         score=score,
@@ -414,14 +416,19 @@ class CogneeGraph(CogneeAbstractGraph):
                         default_penalty=self.triplet_distance_penalty,
                     )
 
-    @staticmethod
-    def _matched_distance(node: Node, query_index: int) -> float | None:
-        """The node's vector distance for one query, or None when it only has the penalty."""
+    def _matched_distance(self, node: Node, query_index: int) -> float | None:
+        """The node's vector distance for one query, or None when it only has the penalty.
+
+        The same test the feedback and personal-weight blends apply: a value at or above
+        the penalty, or outside a cosine distance's range, is not a match.
+        """
         distances = node.attributes.get("vector_distance")
         if not isinstance(distances, list) or query_index >= len(distances):
             return None
         distance = float(distances[query_index])
-        return distance if 0.0 <= distance <= 2.0 else None
+        if distance >= self.triplet_distance_penalty or distance < 0.0 or distance > 2.0:
+            return None
+        return distance
 
     def apply_personal_weights(self, weights: dict[str, float]) -> None:
         """Set ``personal_weight`` on nodes matched by id; unknown ids are ignored.
