@@ -297,6 +297,73 @@ async def test_node_set_tags_that_are_the_class_default_can_be_removed(store):
     assert (await store.get_node(str(untouched.id)))["belongs_to_set"] == ["retired", "keep"]
 
 
+def _thing_with_a_colour():
+    class Thing(DataPoint):
+        name: str
+        colour: str = "red"
+        metadata: dict = {"index_fields": ["name"]}
+
+    return Thing
+
+
+def _thing_with_a_size():
+    class Thing(DataPoint):  # the same class name, written with other fields
+        name: str
+        size: int = 3
+        metadata: dict = {"index_fields": ["name"]}
+
+    return Thing
+
+
+async def test_a_node_is_read_back_with_the_fields_it_was_written_with(store):
+    """A value equal to the class default is rebuilt on read, so a node's class row
+    must default only fields the node has. A class name written with other fields (a
+    changed class, a plain pair) must not get the defaults of the first one."""
+    first = _thing_with_a_colour()(name="first")
+    rewritten = _thing_with_a_colour()(name="rewritten")
+    await store.add_nodes([first, rewritten])
+
+    second = _thing_with_a_size()(name="second")
+    again = _thing_with_a_size()(id=rewritten.id, name="rewritten")
+    plain = ("plain-thing", {"name": "plain", "type": "Thing"})
+    await store.add_nodes([second, again, plain])
+
+    assert (await store.get_node(str(first.id)))["colour"] == "red"
+    for written in (second, again):
+        read = await store.get_node(str(written.id))
+        assert "colour" not in read and read["size"] == 3
+    assert await store.get_node("plain-thing") == {
+        "id": "plain-thing",
+        "name": "plain",
+        "type": "Thing",
+    }
+    # Every one of them is still a ``Thing`` to a read by class.
+    assert sorted(
+        await store.get_node_ids_by_property(
+            ["Thing"], "name", ["first", "rewritten", "second", "plain"]
+        )
+    ) == sorted([str(first.id), str(rewritten.id), str(second.id), "plain-thing"])
+    assert await _scalar(store, "SELECT count(*) FROM kg_node_type WHERE name = 'Thing'") == 3
+
+
+async def test_a_class_written_again_takes_no_new_class_row(store):
+    for name in ("one", "two"):
+        await store.add_nodes([_thing_with_a_colour()(name=name, colour="blue")])
+        await store.add_nodes([("plain-" + name, {"name": name, "type": "Thing"})])
+    assert await _scalar(store, "SELECT count(*) FROM kg_node_type WHERE name = 'Thing'") == 2
+
+
+async def test_update_node_keeps_a_node_under_its_class_row(store):
+    thing = _thing_with_a_colour()(name="thing")
+    await store.add_nodes([thing])
+
+    assert await store.update_node(str(thing.id), {"note": "added"})
+
+    read = await store.get_node(str(thing.id))
+    assert (read["colour"], read["note"]) == ("red", "added")
+    assert await _scalar(store, "SELECT count(*) FROM kg_node_type WHERE name = 'Thing'") == 1
+
+
 class _Coded(DataPoint):
     name: str
     code: int

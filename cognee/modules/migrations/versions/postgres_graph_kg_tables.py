@@ -107,7 +107,7 @@ _FROZEN_GRAPH_WRITE_LOCK_KEY = 5522063
 _TABLES = (
     """CREATE TABLE IF NOT EXISTS kg_node_type (
         id int4 GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-        name text NOT NULL UNIQUE, text_field text, defaults jsonb NOT NULL)""",
+        name text NOT NULL, text_field text, defaults jsonb NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS kg_stamp (
         id int4 GENERATED ALWAYS AS IDENTITY PRIMARY KEY, stamps jsonb NOT NULL UNIQUE)""",
     """CREATE TABLE IF NOT EXISTS kg_run (
@@ -312,6 +312,9 @@ _NODE_LEFT_OUT_REASON = (
     "WHEN jsonb_typeof(COALESCE(g.properties, '{}'::jsonb)) <> 'object' "
     "THEN 'node whose properties are not a JSON object' END"
 )
+# One row per class name, with no defaults: a converted node keeps every property it
+# has. Run once (``once``), into tables the conversion made, so the nodes can be joined
+# to their row by name.
 _INSERT_TYPES = """
     INSERT INTO kg_node_type (name, text_field, defaults)
     SELECT DISTINCT ON (g.type) g.type,
@@ -321,7 +324,6 @@ _INSERT_TYPES = """
     FROM graph_node g
     WHERE g.type IS NOT NULL
     ORDER BY g.type, g.id
-    ON CONFLICT (name) DO NOTHING
 """
 
 

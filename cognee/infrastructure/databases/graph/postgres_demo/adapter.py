@@ -82,12 +82,31 @@ async def _require_schema(connection: AsyncConnection, schema: str) -> None:
 
 
 class NodeType(NamedTuple):
-    """One ``kg_node_type`` row: a node class, its text field and its constant defaults."""
+    """One ``kg_node_type`` row: a node class as it was written, with its text field
+    and its constant defaults."""
 
     id: int
     name: str
     text_field: str | None
     defaults: dict
+
+
+# What a ``kg_node_type`` row is found by: the class name, its text field and the
+# names of its defaulted fields.
+ClassKey = tuple[str, str | None, frozenset[str]]
+
+
+def class_key(name: str, text_field: str | None, defaults: dict) -> ClassKey:
+    """The key of the class row a node is kept under.
+
+    A node is rebuilt from its row's defaults, so its row must default exactly the
+    fields the node was written with: a row with one more would give the node a
+    property it never had. Nodes of one class name written with other fields (a
+    changed class, another class of that name, a plain ``(id, properties)`` pair)
+    therefore get rows of their own. The default values are not part of the key: a
+    value that differs from its row's default is kept with the node.
+    """
+    return name, text_field, frozenset(defaults)
 
 
 class NodeRecord(NamedTuple):
@@ -110,7 +129,6 @@ _SELECT_TYPES = text("SELECT id, name, text_field, defaults FROM kg_node_type")
 _INSERT_TYPES = text("""
     INSERT INTO kg_node_type (name, text_field, defaults)
     VALUES (:name, :text_field, :defaults)
-    ON CONFLICT (name) DO NOTHING
 """).bindparams(bindparam("defaults", type_=JSONB))
 
 
@@ -301,18 +319,27 @@ class _Incoming:
     text_field: str | None
     defaults: dict
 
+    @property
+    def class_key(self) -> ClassKey:
+        return class_key(self.type_name, self.text_field, self.defaults)
+
 
 def _prepare_nodes(nodes: list) -> dict[str, _Incoming]:
-    """The nodes of one write by id, the last of a repeated id winning."""
+    """The nodes of one write by id, the last of a repeated id winning.
+
+    A node's defaults are those of the fields it carries: a default of a field it
+    was written without would be rebuilt on read as a property it never had.
+    """
     prepared: dict[str, _Incoming] = {}
     for node in nodes:
         properties = rebuilt_properties.node_properties(node)
         uid = rebuilt_properties.node_key(properties.get("id"))
+        defaults = rebuilt_properties.class_defaults(node)
         prepared[uid] = _Incoming(
             properties=properties,
             type_name=str(properties.get("type", "")),
             text_field=rebuilt_properties.text_field_of(properties),
-            defaults=rebuilt_properties.class_defaults(node),
+            defaults={key: value for key, value in defaults.items() if key in properties},
         )
     return prepared
 
@@ -597,18 +624,19 @@ class PostgresDemoAdapter(GraphDBInterface):
         self._initialized = False
 
     async def _types(self, session: AsyncSession) -> dict:
-        """The classes of this graph, read once per session: ``{"by_id": ..., "by_name": ...}``.
+        """The class rows of this graph, read once per session:
+        ``{"by_id": ..., "by_key": ...}`` (``class_key``).
 
         Not kept across sessions: a dataset emptied by its handler gets its tables (and
         new class ids) again while an adapter of the old ones may still be cached.
         """
         types = session.info.get("kg_types")
         if types is None:
-            types = {"by_id": {}, "by_name": {}}
+            types = {"by_id": {}, "by_key": {}}
             for type_id, name, text_field, defaults in await session.execute(_SELECT_TYPES):
                 node_type = NodeType(type_id, name, text_field, decode_json(defaults))
                 types["by_id"][type_id] = node_type
-                types["by_name"][name] = node_type
+                types["by_key"][class_key(name, text_field, node_type.defaults)] = node_type
             session.info["kg_types"] = types
         return types
 
@@ -626,26 +654,27 @@ class PostgresDemoAdapter(GraphDBInterface):
         return types["by_id"][type_id]
 
     async def _register_types(
-        self, session: AsyncSession, classes: dict[str, tuple[str | None, dict]]
-    ) -> dict[str, NodeType]:
-        """The class rows of ``classes`` (name -> text field, defaults), inserted when new.
+        self, session: AsyncSession, classes: dict[ClassKey, dict]
+    ) -> dict[ClassKey, NodeType]:
+        """The class rows of ``classes`` (``class_key`` -> defaults), inserted when new.
 
-        Called in a write transaction. The first write of a class fixes its text field
-        and its defaults, so a node is always split and rebuilt with the same ones.
+        Called in a write transaction, under the graph write lock. A row is never
+        changed, so a node is always split and rebuilt with the same text field and
+        defaults; a class written with other fields gets another row (``class_key``).
         """
-        known = (await self._types(session))["by_name"]
-        missing = [name for name in classes if name not in known]
+        known = (await self._types(session))["by_key"]
+        missing = [key for key in classes if key not in known]
         if missing:
             await session.execute(
                 _INSERT_TYPES,
                 [
-                    {"name": name, "text_field": classes[name][0], "defaults": classes[name][1]}
-                    for name in missing
+                    {"name": key[0], "text_field": key[1], "defaults": classes[key]}
+                    for key in missing
                 ],
             )
             session.info.pop("kg_types")
-            known = (await self._types(session))["by_name"]
-        return {name: known[name] for name in classes}
+            known = (await self._types(session))["by_key"]
+        return {key: known[key] for key in classes}
 
     async def _node_record(self, session: AsyncSession, row) -> NodeRecord:
         """A row of ``NODE_COLUMNS`` as a ``NodeRecord``."""
@@ -762,8 +791,7 @@ class PostgresDemoAdapter(GraphDBInterface):
             return
         async with self._write_session() as session:
             types = await self._register_types(
-                session,
-                {node.type_name: (node.text_field, node.defaults) for node in incoming.values()},
+                session, {node.class_key: node.defaults for node in incoming.values()}
             )
             await self._write_node_batch(
                 session, incoming, types, replace, source_ref_key, pipeline_run_id
@@ -774,7 +802,7 @@ class PostgresDemoAdapter(GraphDBInterface):
         self,
         session: AsyncSession,
         incoming: dict[str, _Incoming],
-        types: dict[str, NodeType],
+        types: dict[ClassKey, NodeType],
         replace: bool,
         source_ref_key: SourceRefKeys,
         pipeline_run_id: str | None,
@@ -789,14 +817,14 @@ class PostgresDemoAdapter(GraphDBInterface):
         self,
         session: AsyncSession,
         incoming: dict[str, _Incoming],
-        types: dict[str, NodeType],
+        types: dict[ClassKey, NodeType],
         replace: bool,
     ) -> list["_NodePlan"]:
         """What a write of ``incoming`` does to each node. Only reads."""
         stored = await self._nodes_by_uid(session, list(incoming))
         plans = []
         for uid, node in incoming.items():
-            node_type = types[node.type_name]
+            node_type = types[node.class_key]
             row = rebuilt_properties.split_node(
                 node.properties, node_type.text_field, node_type.defaults
             )
@@ -807,22 +835,26 @@ class PostgresDemoAdapter(GraphDBInterface):
                     row=row,
                     node_type=node_type,
                     record=record,
-                    rewrite=record is None or replace or self._differs(record, row),
+                    rewrite=record is None or replace or self._differs(record, node.properties),
                 )
             )
         return plans
 
-    def _differs(self, record: NodeRecord, incoming: rebuilt_properties.StoredNode) -> bool:
-        """Whether a stored node is rewritten by a write of ``incoming``; see the module."""
-        stored = rebuilt_properties.split_node(
-            record.properties, record.type.text_field, record.type.defaults
-        )
-        if rebuilt_properties.node_content(stored) != rebuilt_properties.node_content(incoming):
+    def _differs(self, record: NodeRecord, incoming: dict) -> bool:
+        """Whether a stored node is rewritten by a write of the properties ``incoming``;
+        see the module.
+
+        The two are compared whole, as written and as read back, not as they are kept:
+        they can be of two class rows, which keep the same node differently.
+        """
+        stored = rebuilt_properties.split_node(record.properties, None, {})
+        new = rebuilt_properties.split_node(incoming, None, {})
+        if rebuilt_properties.node_content(stored) != rebuilt_properties.node_content(new):
             return True
         return (
-            incoming.type_name == rebuilt_properties.ENTITY_TYPE
+            new.type_name == rebuilt_properties.ENTITY_TYPE
             and _is_empty_description((stored.props or {}).get("description"))
-            and not _is_empty_description((incoming.props or {}).get("description"))
+            and not _is_empty_description((new.props or {}).get("description"))
         )
 
     async def _stamp_ids(self, session: AsyncSession, stamps: set[tuple]) -> dict[tuple, int]:
@@ -949,11 +981,12 @@ class PostgresDemoAdapter(GraphDBInterface):
             if record is None:
                 return False
             merged = {**record.properties, **rebuilt_properties.to_json(values)}
-            node = _Incoming(merged, record.type.name, record.type.text_field, {})
+            # Kept under the class row it has: the merged values are split by its defaults.
+            node = _Incoming(merged, record.type.name, record.type.text_field, record.type.defaults)
             await self._write_node_batch(
                 session,
                 {uid: node},
-                {record.type.name: record.type},
+                {node.class_key: record.type},
                 replace=True,
                 source_ref_key=None,
                 pipeline_run_id=None,

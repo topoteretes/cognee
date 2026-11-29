@@ -3,7 +3,9 @@
 One row per node holds its text and its other properties; edges, source refs and
 lookups refer to nodes by integer id, and every uuid is stored once:
 
-``kg_node_type``  one row per node class: its name, its text field, its constant defaults
+``kg_node_type``  one row per node class as it was written: its name, its text field,
+                  its constant defaults (a class name written with other fields has
+                  a row for each set of them)
 ``kg_stamp``      one row per distinct set of source stamps: the array of the five
                   ``source_*`` values (pipeline, task, node set, user, content hash)
 ``kg_run``        one row per pipeline run that attached a source ref
@@ -44,7 +46,7 @@ _node_type_table = Table(
     "kg_node_type",
     _meta,
     Column("id", Integer, Identity(always=True), primary_key=True),
-    Column("name", Text, nullable=False, unique=True),
+    Column("name", Text, nullable=False),
     Column("text_field", Text),
     Column("defaults", JSONB, nullable=False),
 )
