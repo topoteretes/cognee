@@ -158,6 +158,23 @@ async def test_every_repository_analysis_answers_without_writing_into_the_reposi
     )
     stamp = {key: symbol[key] for key in ("id", "body_hash", "name")}
     assert (await run("locate", {"stamps": [stamp]}))["stamps"][0]["status"] == "current"
+    # The whole symbol, as locate printed it, is a stamp too: enola's own fields go
+    # through, and the cited lines are checked against the source.
+    (checked,) = (await run("locate", {"stamps": [symbol]}))["stamps"]
+    assert (checked["status"], checked["cited"]) == ("current", "intact")
+    assert checked["stamp"] == {
+        key: symbol[key]
+        for key in (
+            "id",
+            "body_hash",
+            "inner_hash",
+            "name",
+            "symbol_kind",
+            "repo",
+            "cited_hash",
+            "cited_lines",
+        )
+    }
 
     touched = await run("touched", {"rev": "HEAD"})
     assert [commit["subject"] for commit in touched["commits"]] == ["init"]

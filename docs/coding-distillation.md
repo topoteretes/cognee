@@ -201,17 +201,20 @@ entry of the lesson's own turn when the plugin sends it as JSON (`{"cwd", "trans
 turn's edits touched, as the CODE `locate` operation returned them for the edited lines
 (`code_query={"operation": "locate", "locations": [{"file", "start", "end"}]}`, see the
 code-graph section of `docs/memory-internals.md`). Each stamp is `{"repo", "file", "name",
-"kind", "body_hash"}`: four non-empty strings, and the body hash as a string or null; other
-keys (`line`, `end_line`) are dropped. A `symbols` value of any other shape is read as no
+"kind", "body_hash"}`: four non-empty strings, and the body hash as a string or null. A
+stamp taken since cognee stores enola's whole stamp also keeps `"id"`, `"symbol_kind"`,
+`"inner_hash"`, `"decl_hash"`, `"cited_hash"` (strings) and `"cited_lines"` (an integer),
+each when it has one; a stamp stored before has none of them and stays valid. Other keys
+(`line`, `end_line`) are dropped. A `symbols` value of any other shape is read as no
 stamps (`turn_symbols` in `cognee/infrastructure/session/coding_turns.py`). A lesson's
 `symbols` are the stamps of every turn its candidates link to (the newest turn when they
 link to none), oldest turn first, each stamp once; when the statement names files (`files`),
 only the stamps in those files are kept, a named file and a stamp's file being the same when
 they are equal or one ends with `/` plus the other. The stamps are metadata only: no LLM
 sees them, and the document text, the row id and the replacement do not depend on them.
-Passing a stored stamp back to `locate` as `symbols` tells whether the symbol still exists
-and gives its current `body_hash`, which is how a reader finds lessons about code that has
-changed since.
+Passing a stored stamp back to `locate` as `symbols` tells what became of the symbol
+(`current`, `rewritten`, `present`, `moved`, `gone` or `ambiguous`, enola's own statuses),
+which is how a reader finds lessons about code that has changed since.
 
 **Replacement.** A state key names one lesson *per project*: the scope is the dataset's
 coding lessons (rows whose metadata carries `lesson_type`, never a user's own documents)

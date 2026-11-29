@@ -58,17 +58,26 @@ def parse_qa_context(context: str | None) -> dict:
 
 
 SYMBOL_STAMP_IDENTITY = ("repo", "file", "name", "kind")
+# What enola's own stamp adds (``enola locate``): the fact id, the kind under enola's
+# name, the versions of the code after the signature and of the signature, and the
+# version of the cited lines. All text, optional.
+SYMBOL_STAMP_ENOLA_TEXT = ("id", "symbol_kind", "inner_hash", "decl_hash", "cited_hash")
 
 
 def turn_symbols(qa_context: dict) -> list[dict]:
     """The symbol stamps of a turn: the code symbols its edits touched, as the CODE
     ``locate`` operation returned them.
 
-    ``qa_context["symbols"]`` is a list of ``{"repo", "file", "name", "kind",
-    "body_hash"}``: four non-empty strings naming the symbol, and the hash of its body
-    at that turn (a string, or null or absent when the code graph had none). Each stamp
-    is returned with exactly those five keys, deduplicated, in the given order. A value
-    of any other shape is no stamps at all, like context text that is not JSON.
+    ``qa_context["symbols"]`` is a list of stamps. Each has ``"repo"``, ``"file"``,
+    ``"name"`` and ``"kind"``, four non-empty strings naming the symbol, and
+    ``"body_hash"``, the version of its code at that turn (a string, or null or absent
+    when the code graph had none). Those five keys are always returned. A stamp taken
+    since cognee stores enola's whole stamp also has ``"id"``, ``"symbol_kind"``,
+    ``"inner_hash"``, ``"decl_hash"``, ``"cited_hash"`` (strings) and ``"cited_lines"``
+    (an integer): each is returned when the stamp has it, and a stamp without them, one
+    stored before, stays as it was. Any other key (``"line"``, ``"end_line"``) is
+    dropped. Stamps are deduplicated, in the given order. A value of any other shape is
+    no stamps at all, like context text that is not JSON.
     """
     value = qa_context.get("symbols")
     if not isinstance(value, list):
@@ -83,10 +92,19 @@ def turn_symbols(qa_context: dict) -> list[dict]:
             return []
         if body_hash is not None and not isinstance(body_hash, str):
             return []
-        stamps[(*identity, body_hash)] = {
-            **dict(zip(SYMBOL_STAMP_IDENTITY, identity)),
-            "body_hash": body_hash,
-        }
+        stamp = {**dict(zip(SYMBOL_STAMP_IDENTITY, identity)), "body_hash": body_hash}
+        for key in SYMBOL_STAMP_ENOLA_TEXT:
+            if item.get(key) is None:
+                continue
+            if not isinstance(item[key], str):
+                return []
+            stamp[key] = item[key]
+        cited_lines = item.get("cited_lines")
+        if cited_lines is not None:
+            if not isinstance(cited_lines, int) or isinstance(cited_lines, bool):
+                return []
+            stamp["cited_lines"] = cited_lines
+        stamps[tuple(stamp.items())] = stamp
     return list(stamps.values())
 
 

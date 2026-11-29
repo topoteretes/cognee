@@ -24,7 +24,11 @@ from cognee.tasks.code_graph.extract_code_graph import (
     map_facts_to_data_points,
 )
 from cognee.tasks.code_graph.models import CodeFlow, CodeGraphEntity, CodeRepository
-from cognee.tests.utils.code_graph_load import extracted_points, load_with_node_writes_mocked
+from cognee.tests.utils.code_graph_load import (
+    extracted_points,
+    fact_node_id_of,
+    load_with_node_writes_mocked,
+)
 from cognee.tests.utils.graph_lookups import lookups_through_get_graph_data
 
 enola_module = importlib.import_module("cognee.tasks.code_graph.enola")
@@ -345,13 +349,13 @@ def test_each_flow_becomes_a_fact_linked_to_its_entry_stages_and_routes():
 
 
 def test_flows_json_becomes_one_code_flow_per_flow():
-    _facts, data_points = _parse_and_map()
+    facts, data_points = _parse_and_map()
     flows = {flow["name"]: flow for flow in _fixture_flows()}
     flow_points = {point.name: point for point in data_points if isinstance(point, CodeFlow)}
 
     assert sorted(flow_points) == sorted(flows)
     checkout = flow_points["POST /checkout"]
-    assert checkout.id == fact_node_id(REPO, "flow", "POST /checkout")
+    assert checkout.id == fact_node_id_of(facts, REPO, "flow", "POST /checkout")
     assert (checkout.kind, checkout.repo, checkout.enola_id) == (
         "flow",
         REPO,
@@ -379,7 +383,7 @@ def test_flow_edges_join_each_flow_to_its_entry_stages_and_routes():
     edges, _skipped = build_code_graph_edges(facts, repo_path="/tmp/shop")
 
     def node(kind, name):
-        return fact_node_id(REPO, kind, name)
+        return fact_node_id_of(facts, REPO, kind, name)
 
     checkout = node("flow", "POST /checkout")
     main = node("flow", "app.main")
@@ -421,11 +425,11 @@ def test_flow_refs_resolve_by_fact_id_before_name(tmp_path):
 
     edges, skipped = build_code_graph_edges(parsed)
 
-    flow = fact_node_id(REPO, "flow", "handlers.checkout")
+    flow = fact_node_id_of(facts, REPO, "flow", "handlers.checkout")
     assert skipped == 0
     assert {(edge[0], edge[2], edge[1]) for edge in edges} == {
-        (flow, "flow_entry", fact_node_id("web", "symbol", "handlers.checkout")),
-        (flow, "flow_stage", fact_node_id(REPO, "symbol", "orders.save")),
+        (flow, "flow_entry", fact_node_id_of(facts, "web", "symbol", "handlers.checkout")),
+        (flow, "flow_stage", fact_node_id_of(facts, REPO, "symbol", "orders.save")),
     }
 
 
@@ -470,7 +474,7 @@ def test_flows_sharing_a_route_name_stay_separate_nodes_with_their_own_edges(tmp
         # A flow whose name is not shared keeps it, and so its node id.
         "POST /orders",
     }
-    assert flow_nodes["POST /orders"].id == fact_node_id(REPO, "flow", "POST /orders")
+    assert flow_nodes["POST /orders"].id == fact_node_id_of(facts, REPO, "flow", "POST /orders")
     assert skipped == 0
     flow_edges = {triple for triple in _edge_triples(edges, data_points) if triple[0] in flow_nodes}
     assert flow_edges == {
@@ -527,12 +531,12 @@ def test_a_flow_named_like_its_entry_leaves_name_resolution_unambiguous():
 
     edges, skipped = build_code_graph_edges(facts)
 
-    entry = fact_node_id(REPO, "symbol", "jobs.send_receipt")
+    entry = fact_node_id_of(facts, REPO, "symbol", "jobs.send_receipt")
     assert skipped == 0
     assert sorted((edge[0], edge[2], edge[1]) for edge in edges) == sorted(
         [
-            (fact_node_id(REPO, "symbol", "orders.complete"), "calls", entry),
-            (fact_node_id(REPO, "flow", "jobs.send_receipt"), "flow_entry", entry),
+            (fact_node_id_of(facts, REPO, "symbol", "orders.complete"), "calls", entry),
+            (fact_node_id_of(facts, REPO, "flow", "jobs.send_receipt"), "flow_entry", entry),
         ]
     )
 
@@ -605,7 +609,7 @@ def test_without_repo_labels_every_flow_is_kept_in_the_facts_repository(tmp_path
     assert {name: by_key[("CodeSymbol", name)].fact_hash for name in ("main", "helper")} == (
         GOLDEN_UNLABELLED_HASHES
     )
-    assert by_key[("CodeSymbol", "main")].id == fact_node_id("myrepo", "symbol", "main")
+    assert by_key[("CodeSymbol", "main")].id == fact_node_id_of(parsed, "myrepo", "symbol", "main")
     assert by_key[("CodeFlow", "main")].repo == "myrepo"
     assert [type(point).__name__ for point in data_points].count("CodeRepository") == 1
 
@@ -750,10 +754,11 @@ def test_flows_json_is_read_only_when_the_receipt_vouches_for_it(
 
 @pytest.mark.asyncio
 async def test_stale_flows_are_swept_and_retagged_like_other_code_nodes(monkeypatch):
-    checkout = str(fact_node_id(REPO, "flow", "POST /checkout"))
-    removed_flow = str(fact_node_id(REPO, "flow", "GET /cart"))
-    other_repo_flow = str(fact_node_id("billing", "flow", "GET /cart"))
-    serve = str(fact_node_id(REPO, "symbol", "app.serve"))
+    facts, _receipt = parse_enola_snapshot(DOCS_AND_FLOWS_DIR)
+    checkout = str(fact_node_id_of(facts, REPO, "flow", "POST /checkout"))
+    removed_flow = str(fact_node_id_of(facts, REPO, "flow", "GET /cart"))
+    other_repo_flow = str(fact_node_id_of(facts, "billing", "flow", "GET /cart"))
+    serve = str(fact_node_id_of(facts, REPO, "symbol", "app.serve"))
     existing_nodes = [
         (checkout, {"type": "CodeFlow", "repo": REPO, "belongs_to_set": ["old-team"]}),
         # The entry point is gone from the code -> its flow must be swept.
@@ -788,7 +793,7 @@ async def test_stale_flows_are_swept_and_retagged_like_other_code_nodes(monkeypa
     assert checkout in tags_call.kwargs["node_ids"]
     assert other_repo_flow not in tags_call.kwargs["node_ids"]
     (added_edges,) = engine.add_edges.await_args.args
-    entry = str(fact_node_id(REPO, "symbol", "orders/checkout.place_order"))
+    entry = str(fact_node_id_of(facts, REPO, "symbol", "orders/checkout.place_order"))
     assert (checkout, entry, "flow_entry") in {
         (str(edge[0]), str(edge[1]), edge[2]) for edge in added_edges
     }

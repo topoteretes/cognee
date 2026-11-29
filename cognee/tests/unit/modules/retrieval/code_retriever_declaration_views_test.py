@@ -21,6 +21,7 @@ from cognee.tasks.code_graph.extract_code_graph import (
     fact_node_id,
     map_facts_to_data_points,
 )
+from cognee.tests.utils.code_graph_load import fact_node_id_of
 
 REPO = "lv"
 MODEL = "App\\Models\\User"
@@ -138,7 +139,7 @@ async def _run(config, query="", facts=None):
 
 
 def _id(kind, name, repo=REPO):
-    return str(fact_node_id(repo, kind, name))
+    return str(fact_node_id_of([*_model(repo), *_app()], repo, kind, name))
 
 
 USER = _id("symbol", MODEL)
@@ -272,4 +273,7 @@ async def test_a_same_named_storage_from_another_file_stays_ambiguous():
     assert [seed["id"] for seed in subgraph["seeds"]] == [POSTS]
     (missing,) = subgraph["seeds_missing"]
     assert missing["reason"] == "ambiguous"
-    assert [candidate["id"] for candidate in missing["candidates"]] == [USER, USER_STORAGE]
+    assert [candidate["id"] for candidate in missing["candidates"]] == [
+        USER,
+        str(fact_node_id_of(facts, REPO, "storage", MODEL)),
+    ]

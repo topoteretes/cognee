@@ -2,6 +2,7 @@
 
 import importlib
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 from cognee.tasks.code_graph.extract_code_graph import (
     _SnapshotEnd,
@@ -37,3 +38,18 @@ async def load_with_node_writes_mocked(monkeypatch, **kwargs) -> AsyncMock:
     monkeypatch.setattr(storage_module, "add_data_points", write)
     await load_code_graph(**kwargs)
     return write
+
+
+def fact_node_id_of(facts, repo, kind, name) -> UUID:
+    """The node id of the fact of that repo, kind and name among ``facts``.
+
+    A node's identity includes the fact's file, which a test rarely cares about:
+    it is read off the fact. A name no fact carries (a node the snapshot does not
+    hold) has none.
+    """
+    from cognee.tasks.code_graph.extract_code_graph import _fact_file, fact_node_id
+
+    for fact in facts:
+        if (fact.get("kind"), fact.get("name")) == (kind, name) and fact.get("repo", repo) == repo:
+            return fact_node_id(repo, kind, name, _fact_file(fact))
+    return fact_node_id(repo, kind, name)

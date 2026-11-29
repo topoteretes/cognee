@@ -188,7 +188,8 @@ def _edge_target(code_doc: dict[str, Any], nodes: dict[str, dict[str, Any]]) -> 
         return None
     if not isinstance(file_path, str):
         return None
-    module_id = str(fact_node_id(repo, "module", posixpath.dirname(file_path) or "."))
+    directory = posixpath.dirname(file_path) or "."
+    module_id = str(fact_node_id(repo, "module", directory, directory))
     return module_id if nodes.get(module_id, {}).get("type") == "CodeModule" else None
 
 

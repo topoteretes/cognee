@@ -17,6 +17,7 @@ import pytest
 
 from cognee.infrastructure.engine.utils.generate_node_id import generate_node_id
 from cognee.tasks.code_graph.extract_code_graph import fact_node_id, load_code_graph
+from cognee.tests.utils.code_graph_load import fact_node_id_of
 from cognee.tests.utils.graph_lookups import lookups_through_get_graph_data
 
 graph_engine_module = importlib.import_module(
@@ -43,7 +44,7 @@ FACTS = [
 
 
 def _node_id(kind, name):
-    return str(fact_node_id(REPO, kind, name))
+    return str(fact_node_id_of(FACTS, REPO, kind, name))
 
 
 REPO_NODE_ID = _node_id("repository", REPO)

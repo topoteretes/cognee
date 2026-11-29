@@ -64,9 +64,10 @@ class CodeGraphEntity(DataPoint):
     the facts whose content actually changed (delta writes).
 
     enola_id is the writer's own fact identity (32 hex chars over repo, kind,
-    name and file; enola >= 0.4.10). Cognee's node identity stays (repo, kind,
-    name) — see fact_node_id — so several enola ids can land on one node; the
-    first occurrence's id is kept. Historical snapshots carry none.
+    name and file; enola >= 0.4.10). Cognee's node identity is the same four
+    values (see fact_node_id), so a node stands for one enola id. Facts that
+    share an id share the node, which keeps the first one's content.
+    Historical snapshots carry no enola_id.
 
     doc is the comment the author wrote on the symbol (enola's descriptive
     ``doc`` prop: the first paragraph, cut near 300 bytes), set only when the
@@ -99,13 +100,24 @@ class CodeSymbol(CodeGraphEntity):
     interface, type, class, variable, constant, enum — plus descriptive values
     newer extractors add (e.g. document/section for markdown pages).
 
-    body_hash is enola's fingerprint of the symbol's source text (the ``body_hash``
-    prop), set only when the extractor gave one; with ``line`` and ``end_line`` it
-    is what SearchType.CODE's ``locate`` operation returns for a symbol.
+    body_hash, inner_hash and decl_hash are enola's versions of the symbol's
+    source text (the props of those names), each set only when the extractor
+    gave one: the whole declaration, the code after its signature, and its
+    signature (written only on declarations that share their id). With
+    ``enola_id`` they are the stamp SearchType.CODE's ``locate`` operation
+    returns for a symbol and checks later.
+
+    declarations is set only when several facts share this node (overloads, a
+    getter and setter, ``#[cfg]`` variants in one file): every one of them, the
+    node's own first, keyed by its line as text, each ``{"line", "end_line",
+    "symbol_kind", "body_hash", "inner_hash", "decl_hash"}``.
     """
 
     symbol_kind: str | None = None
     body_hash: str | None = None
+    inner_hash: str | None = None
+    decl_hash: str | None = None
+    declarations: dict[str, dict] | None = None
 
 
 class ApiEndpoint(CodeGraphEntity):

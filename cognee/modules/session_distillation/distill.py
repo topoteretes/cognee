@@ -928,7 +928,7 @@ def lesson_turn_symbols(members: list[SessionContextEntry], qa_rows: list[dict])
     stamps: dict[tuple, dict] = {}
     for row in sorted(rows, key=lambda row: row.get("time") or ""):
         for stamp in turn_symbols(parse_qa_context(row.get("context"))):
-            stamps[tuple(stamp.values())] = stamp
+            stamps[tuple(stamp.items())] = stamp
     return list(stamps.values())
 
 

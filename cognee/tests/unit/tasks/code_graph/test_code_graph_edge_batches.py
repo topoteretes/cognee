@@ -21,7 +21,7 @@ from cognee.tasks.code_graph.extract_code_graph import (
     fact_node_id,
     iter_code_graph_edges,
 )
-from cognee.tests.utils.code_graph_load import load_with_node_writes_mocked
+from cognee.tests.utils.code_graph_load import fact_node_id_of, load_with_node_writes_mocked
 from cognee.tests.utils.graph_lookups import lookups_through_get_graph_data
 
 graph_engine_module = importlib.import_module(
@@ -49,7 +49,7 @@ EDGE_COUNT = 12
 
 
 def _id(name):
-    return str(fact_node_id(REPO, "symbol", name))
+    return str(fact_node_id_of(FACTS, REPO, "symbol", name))
 
 
 def _write_snapshot(tmp_path):

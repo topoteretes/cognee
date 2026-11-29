@@ -308,7 +308,8 @@ def _file_docstrings(
     docstrings: list[_Docstring] = []
     if include_modules and file_docs.module_doc:
         module_name = module_name_of(file_path)
-        module_node_id = str(fact_node_id(repo, "module", posixpath.dirname(file_path) or "."))
+        directory = posixpath.dirname(file_path) or "."
+        module_node_id = str(fact_node_id(repo, "module", directory, directory))
         docstrings.append(
             _Docstring(
                 header=_header(file_path, 1, module_name, "module", None),

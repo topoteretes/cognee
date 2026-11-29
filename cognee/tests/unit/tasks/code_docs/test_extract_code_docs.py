@@ -95,7 +95,7 @@ def _repository(path, repo=REPO):
 
 def _module(name, repo=REPO):
     return (
-        str(fact_node_id(repo, "module", name)),
+        str(fact_node_id(repo, "module", name, name)),
         {"type": "CodeModule", "name": name, "repo": repo, "file_path": name, "kind": "module"},
     )
 
@@ -117,7 +117,7 @@ def _symbol(name, file_path, line, *, kind="function", doc=None, node_set=None, 
     if node_set:
         properties["belongs_to_set"] = list(node_set)
         properties["source_node_set"] = ", ".join(node_set)
-    return str(fact_node_id(repo, "symbol", name)), properties
+    return str(fact_node_id(repo, "symbol", name, file_path)), properties
 
 
 def _write_repo(root, files):
@@ -272,7 +272,9 @@ async def test_external_metadata_keys_and_values(shop, monkeypatch):
         "line": 8,
         "end_line": 10,
         "symbol": "orders/checkout.Order.total",
-        "symbol_id": str(fact_node_id(REPO, "symbol", "orders/checkout.Order.total")),
+        "symbol_id": str(
+            fact_node_id(REPO, "symbol", "orders/checkout.Order.total", "orders/checkout.py")
+        ),
         "symbol_kind": "method",
         "language": "python",
         "doc_source": "source",
@@ -283,7 +285,7 @@ async def test_external_metadata_keys_and_values(shop, monkeypatch):
     assert module["symbol_id"] is None
     assert module["symbol_kind"] == "module"
     assert module["line"] == 1
-    assert module["module_id"] == str(fact_node_id(REPO, "module", "."))
+    assert module["module_id"] == str(fact_node_id(REPO, "module", ".", "."))
     assert DESCRIBES_RELATIONSHIP == "describes"
 
 
@@ -357,7 +359,7 @@ async def test_enola_doc_fallback_when_the_source_is_missing(tmp_path, monkeypat
     metadata = _metadata(chunks[0])
     assert metadata["doc_source"] == "enola"
     assert metadata["line"] == 4 and metadata["end_line"] is None
-    assert metadata["symbol_id"] == str(fact_node_id(REPO, "symbol", "app.main"))
+    assert metadata["symbol_id"] == str(fact_node_id(REPO, "symbol", "app.main", "app.py"))
 
 
 @pytest.mark.asyncio
