@@ -5,7 +5,11 @@ What it shows:
     - cognee.analyze_code_repo("check", ...): what the working tree, uncommitted
       edits included, did to the architecture since it left a git ref
     - Reading the stored verdict back with SearchType.CODE's `review` operation,
-      which never runs enola
+      which never runs enola; given the change as a diff it also says where to look
+    - SearchType.CODE's `test_plan` operation: for the same diff, the changed
+      symbols, the test files that reference each and what to run first
+    - Mining candidate architecture rules (`constraints_mine`) and reading them
+      back, ranked, with the `rule_proposals` operation
     - One of the other read-only analyses (`impact`) through the same call
 
 Requirements:
@@ -23,6 +27,7 @@ Run it:
 import asyncio
 import json
 import os
+import subprocess
 
 import cognee
 from cognee import SearchType
@@ -57,18 +62,45 @@ async def main():
         print(f"the change touches its own rules: {result.review.rule_files_changed}")
 
     # The verdict is stored with the code graph; this reads it, enola is not run.
-    stored = await cognee.search(
-        query_type=SearchType.CODE,
-        query_text="",
-        datasets=[DATASET],
-        code_query={"operation": "review"},
-    )
+    # Given the change, the answer also ranks the changed symbols by what depends
+    # on them and names the verdict's findings about each ("where_to_look").
+    diff = subprocess.run(
+        ["git", "diff", result.review.base_commit],
+        cwd=repo_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    change = {"diff": diff} if diff.strip() else {}
+
+    async def code(code_query: dict):
+        return await cognee.search(
+            query_type=SearchType.CODE, query_text="", datasets=[DATASET], code_query=code_query
+        )
+
+    stored = await code({"operation": "review", **change})
     print(json.dumps(stored, indent=2, default=str)[:1500])
+
+    if change:
+        # What to test for the same change, from the graph alone: the test files
+        # that reference each changed symbol (nearest first), the endpoints and
+        # flows through it, and what the graph cannot tell ("not_determined").
+        plan = await code({"operation": "test_plan", **change})
+        print(json.dumps(plan, indent=2, default=str)[:1500])
+
+    # Candidate rules the code almost follows. The mining run stores them with
+    # the graph; `rule_proposals` ranks them and returns each rule's YAML, which
+    # a person accepts and a client then writes under enola/constraints/.
+    await cognee.analyze_code_repo("constraints_mine", dataset=DATASET)
+    proposals = await code({"operation": "rule_proposals", "limit": 3})
+    print(json.dumps(proposals, indent=2, default=str)[:1500])
 
     # The other analyses take the same shape. See
     # cognee.tasks.code_graph.analysis.ANALYSES for the list and their parameters:
     #   await cognee.analyze_code_repo("locate", {"diff": unified_diff}, dataset=DATASET)
     #   await cognee.analyze_code_repo("plan", {"paths": ["pkg/auth.py"]}, dataset=DATASET)
+    #     (stores the declared rules governing each path; read them back with
+    #      code_query={"operation": "rules_for_file", "file": "pkg/auth.py"})
     #   await cognee.analyze_code_repo("constraints_lint", {"declaration": draft}, dataset=DATASET)
     target = os.getenv("CODE_REVIEW_IMPACT_TARGET")
     if target:

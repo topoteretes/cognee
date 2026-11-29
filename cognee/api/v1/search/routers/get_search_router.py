@@ -139,7 +139,8 @@ class SearchPayloadDTO(InDTO):
         description=(
             "Structured arguments for search_type=CODE. Set operation to query_facts, "
             "explore, traverse, find_path, impact_analysis, insights, architecture, "
-            "delta, capabilities, search, neighbors, subgraph, flows, hubs, or ask "
+            "delta, review, locate, test_plan, rules_for_file, rule_proposals, "
+            "capabilities, search, neighbors, subgraph, flows, hubs, or ask "
             "(ask answers a natural-language question with seeds, flows, a one-hop "
             "neighbourhood and file:line citations). Add diagram='mermaid' (or 'dot', or "
             "true) to receive the result rendered as diagram source under "

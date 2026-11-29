@@ -714,6 +714,9 @@ async def code_search(
         "delta",
         "review",
         "locate",
+        "test_plan",
+        "rules_for_file",
+        "rule_proposals",
         "capabilities",
         "search",
         "neighbors",
@@ -738,13 +741,17 @@ async def code_search(
     For a question in plain words ("how does checkout work?"), use
     operation="ask" with the question as ``query``: it returns matching
     symbols, entry-point flows, their neighbourhood and file:line citations.
+    For a change, use operation="test_plan" with arguments={"diff": "<unified
+    diff text>"}: it returns the changed symbols, the test files that
+    reference each, the endpoints and flows through them and what to run first.
 
     Parameters
     ----------
     operation : str
         Code-graph operation: query_facts, explore, traverse, find_path,
         impact_analysis, insights, architecture, delta, review, locate,
-        capabilities, search, neighbors, subgraph, flows, hubs, or ask.
+        test_plan, rules_for_file, rule_proposals, capabilities, search,
+        neighbors, subgraph, flows, hubs, or ask.
     arguments : dict, optional
         Operation-specific structured arguments. Do not include an "operation"
         key here; select it with the operation parameter.

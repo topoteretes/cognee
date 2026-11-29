@@ -85,7 +85,7 @@ class _Deployment:
         monkeypatch.setattr(analysis_module, "run_cluster_analysis", self._run_cluster)
         monkeypatch.setattr(review_module, "loaded_snapshot_id", self._loaded_snapshot_id)
         monkeypatch.setattr(review_module, "build_code_review", self._build_code_review)
-        monkeypatch.setattr(review_module, "store_code_review", self._store_code_review)
+        monkeypatch.setattr(review_module, "store_repository_record", self._store_record)
         monkeypatch.setattr(
             "cognee.context_global_variables.set_database_global_context_variables",
             self._database_context,
@@ -154,9 +154,13 @@ class _Deployment:
             verdict=verdict,
         )
 
-    async def _store_code_review(self, review, data, dataset, user):
+    async def _store_record(self, record, edge_name, data, dataset, user):
         self.events.append("store")
-        self.stored.append(SimpleNamespace(review=review, data=data, dataset=dataset, user=user))
+        self.stored.append(
+            SimpleNamespace(
+                review=record, edge_name=edge_name, data=data, dataset=dataset, user=user
+            )
+        )
 
 
 @pytest.fixture
@@ -186,8 +190,9 @@ async def test_analysis_runs_on_the_directory_of_the_data_row_under_the_dataset_
         "exit_code": 0,
         "output": {"target": "pkg.Alpha"},
         "review": None,
+        "stored_as": None,
     }
-    # Only check stores anything.
+    # impact stores nothing.
     assert deployment.stored == [] and "context_enter" not in deployment.events
 
 
@@ -376,8 +381,10 @@ async def test_check_stores_its_verdict_on_the_repository_row(deployment):
     assert stored.review.base == "main" and stored.review.exit_code == 1
     assert stored.review.enola_version == "0.5.4"
     assert stored.review.graph_snapshot_id == "sha256:graph"
+    assert stored.edge_name == "reviews"
 
     assert result.exit_code == 1 and result.output == VERDICT
+    assert result.stored_as == "review"
     assert result.review.model_dump() == {
         "repo": "shop",
         "base": "main",
@@ -398,6 +405,103 @@ async def test_check_on_a_repository_whose_graph_is_not_loaded_never_runs_enola(
     assert exc_info.value.error_code == "not_indexed"
     assert deployment.repository_runs == [] and deployment.stored == []
     assert deployment.dataset.id not in held_datasets.get()
+
+
+MINED = [
+    {"type": "mining-report", "candidates": 1, "min_support": 10},
+    {"type": "candidate", "rank": 1, "identity": "a", "yaml": "rules: []\n"},
+    {"type": "suppressed", "family": "naming", "tautological": 3},
+]
+PLANNED = {
+    "repo": "shop",
+    "snapshot": {"generated_at": "2026-11-29T18:27:50Z"},
+    "constraints_declared": True,
+    "targets": [{"target": "app/util.py", "kind": "path", "no_rule_governs": True}],
+}
+
+
+@pytest.mark.asyncio
+async def test_constraints_mine_stores_its_candidates_on_the_repository_row(deployment):
+    deployment.answer = AnalysisOutput(exit_code=0, output=MINED)
+
+    result = await cognee.analyze_code_repo("constraints_mine", dataset="code", user=USER)
+
+    assert deployment.events[1:] == [
+        "context_enter",
+        "read_snapshot_id",
+        "context_exit",
+        "enola",
+        "context_enter",
+        "store",
+        "context_exit",
+    ]
+    (stored,) = deployment.stored
+    assert stored.data is deployment.rows[0] and stored.edge_name == "proposes_rules"
+    assert type(stored.review).__name__ == "CodeRuleProposals"
+    assert stored.review.repo == "shop" and stored.review.candidates == [MINED[1]]
+    assert stored.review.enola_version == "0.5.4"
+    assert stored.review.graph_snapshot_id == "sha256:graph"
+    assert result.output == MINED and result.review is None
+    assert result.stored_as == "rule_proposals"
+
+
+@pytest.mark.asyncio
+async def test_plan_of_paths_stores_the_rules_of_each_path(deployment):
+    deployment.answer = AnalysisOutput(exit_code=0, output=PLANNED)
+
+    result = await cognee.analyze_code_repo(
+        "plan", {"paths": ["app/util.py"], "no_radius": True}, dataset="code", user=USER
+    )
+
+    (stored,) = deployment.stored
+    assert stored.data is deployment.rows[0] and stored.edge_name == "plans_rules"
+    assert type(stored.review).__name__ == "CodeRulePlan"
+    assert stored.review.files == {"app/util.py": {"no_rule_governs": True}}
+    assert stored.review.graph_snapshot_id == "sha256:graph"
+    assert result.output == PLANNED and result.stored_as == "rules_for_file"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"symbols": ["pkg.Alpha"]},
+        # A patch is evaluated over a scratch copy: not the repository's state.
+        {"paths": ["app/util.py"], "patch": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"},
+    ],
+)
+async def test_plan_of_symbols_or_of_a_patch_stores_nothing(deployment, params):
+    deployment.answer = AnalysisOutput(exit_code=0, output=PLANNED)
+
+    result = await cognee.analyze_code_repo("plan", params, dataset="code", user=USER)
+
+    assert deployment.stored == [] and "read_snapshot_id" not in deployment.events
+    assert result.stored_as is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "analysis, params", [("constraints_mine", None), ("plan", {"paths": ["app/util.py"]})]
+)
+async def test_an_answer_that_cannot_be_stored_is_not_computed(deployment, analysis, params):
+    deployment.graph_snapshot_id = None
+
+    with pytest.raises(CodeAnalysisError) as exc_info:
+        await cognee.analyze_code_repo(analysis, params, dataset="code", user=USER)
+
+    assert exc_info.value.error_code == "not_indexed"
+    assert deployment.repository_runs == [] and deployment.stored == []
+
+
+@pytest.mark.asyncio
+async def test_constraints_mine_over_a_cluster_stores_nothing(monkeypatch, tmp_path):
+    deployment = _Deployment(monkeypatch, tmp_path, repo_names=("api", "web"))
+    deployment.answer = AnalysisOutput(exit_code=0, output=MINED)
+
+    result = await cognee.analyze_code_repo("constraints_mine", dataset="code", user=USER)
+
+    assert len(deployment.cluster_runs) == 1 and deployment.stored == []
+    assert result.output == MINED and result.stored_as is None
 
 
 @pytest.mark.asyncio
@@ -509,6 +613,7 @@ def test_route_runs_the_analysis_for_the_authenticated_user(client, deployment):
             "graph_snapshot_id": "sha256:graph",
             "rule_files_changed": ["enola-intent.yaml"],
         },
+        "stored_as": "review",
     }
 
 

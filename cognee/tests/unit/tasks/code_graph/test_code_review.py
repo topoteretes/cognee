@@ -14,9 +14,10 @@ from cognee.tasks.code_graph.analysis import CodeAnalysisError
 from cognee.tasks.code_graph.extract_code_graph import fact_node_id
 from cognee.tasks.code_graph.models import CodeReview
 from cognee.tasks.code_graph.review import (
+    REVIEWS_EDGE,
     build_code_review,
     loaded_snapshot_id,
-    store_code_review,
+    store_repository_record,
 )
 
 review_module = importlib.import_module("cognee.tasks.code_graph.review")
@@ -114,7 +115,7 @@ def _review() -> CodeReview:
 
 
 @pytest.mark.asyncio
-async def test_store_code_review_writes_the_node_under_the_repositorys_data_row(monkeypatch):
+async def test_a_review_is_stored_as_a_node_under_the_repositorys_data_row(monkeypatch):
     add_data_points = AsyncMock()
     invalidated = []
     monkeypatch.setattr(storage_module, "add_data_points", add_data_points)
@@ -128,7 +129,7 @@ async def test_store_code_review_writes_the_node_under_the_repositorys_data_row(
     dataset = SimpleNamespace(id=uuid4())
     user = SimpleNamespace(id=uuid4(), tenant_id=None)
 
-    await store_code_review(review, row, dataset, user)
+    await store_repository_record(review, REVIEWS_EDGE, row, dataset, user)
 
     (call,) = add_data_points.await_args_list
     assert call.args == ([review],)
@@ -145,7 +146,7 @@ async def test_store_code_review_writes_the_node_under_the_repositorys_data_row(
 
 
 @pytest.mark.asyncio
-async def test_store_code_review_invalidates_the_code_graph_cache_when_the_write_fails(
+async def test_storing_a_review_invalidates_the_code_graph_cache_when_the_write_fails(
     monkeypatch,
 ):
     monkeypatch.setattr(
@@ -160,7 +161,9 @@ async def test_store_code_review_invalidates_the_code_graph_cache_when_the_write
     dataset = SimpleNamespace(id=uuid4())
 
     with pytest.raises(RuntimeError):
-        await store_code_review(_review(), SimpleNamespace(id=uuid4()), dataset, None)
+        await store_repository_record(
+            _review(), REVIEWS_EDGE, SimpleNamespace(id=uuid4()), dataset, None
+        )
 
     assert invalidated == [{"dataset_id": dataset.id}]
 

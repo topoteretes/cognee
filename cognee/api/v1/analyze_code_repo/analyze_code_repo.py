@@ -38,7 +38,10 @@ class CodeAnalysisResult(BaseModel):
     regression, 3 declined; ``constraints_lint``: 1 validation problems;
     ``baseline_show``: 3 not comparable). ``data_ids`` are the ``code_repo``
     rows the analysis covered: one repository, or every repository of a
-    multi-repository dataset. ``review`` is set for ``check``.
+    multi-repository dataset. ``review`` is set for ``check``. ``stored_as``
+    names the ``SearchType.CODE`` operation that reads this answer back from
+    the code graph (``review``, ``rule_proposals``, ``rules_for_file``); None
+    when the answer was not stored.
     """
 
     analysis: str
@@ -48,6 +51,7 @@ class CodeAnalysisResult(BaseModel):
     exit_code: int
     output: Any
     review: CodeReviewRecord | None = None
+    stored_as: str | None = None
 
 
 async def analyze_code_repo(
@@ -77,9 +81,15 @@ async def analyze_code_repo(
     path (``ACCEPT_LOCAL_FILE_PATH``, ``COGNEE_ALLOWED_LOCAL_FILE_ROOTS``).
     It holds the dataset's lock while enola runs, as a pipeline run does.
 
-    ``check`` also stores its verdict on the repository's code graph, where
-    ``SearchType.CODE``'s ``review`` operation reads it back; the repository's
-    code graph must be loaded for that.
+    Three analyses also store their answer on the repository's code graph,
+    where a ``SearchType.CODE`` operation reads it back without running enola:
+    ``check`` (its verdict, read by ``review``), ``constraints_mine`` (the
+    candidate rules, read by ``rule_proposals``) and ``plan`` of ``paths``
+    without a ``patch`` (the rules governing each path, read by
+    ``rules_for_file``). Each replaces the repository's previous answer of its
+    kind, and the repository's code graph must be loaded for it. Over a
+    dataset of several repositories ``constraints_mine`` answers for the
+    cluster and stores nothing.
 
     Args:
         analysis: Name of the analysis.
@@ -122,9 +132,16 @@ async def analyze_code_repo(
     )
     from cognee.tasks.code_graph.enola import enola_version, render_cluster_config
     from cognee.tasks.code_graph.review import (
+        REVIEWS_EDGE,
         build_code_review,
         loaded_snapshot_id,
-        store_code_review,
+        store_repository_record,
+    )
+    from cognee.tasks.code_graph.rules import (
+        PLANS_RULES_EDGE,
+        PROPOSES_RULES_EDGE,
+        build_rule_plan,
+        build_rule_proposals,
     )
 
     await setup()
@@ -144,6 +161,7 @@ async def analyze_code_repo(
     async with dataset_lock(resolved.id):
         version = await enola_version()
         review = None
+        stored_as = None
         if len(repositories) > 1:
             repo_paths = [repo_path for _row, repo_path in repositories]
             answer = await run_cluster_analysis(
@@ -156,23 +174,36 @@ async def analyze_code_repo(
             )
         else:
             row, repo_path = repositories[0]
-            is_check = request.name == "check"
-            if is_check:
-                # Before enola runs: a verdict that cannot be stored is not graded.
+            stores = _stores_result(request)
+            if stores:
+                # Before enola runs: an answer that cannot be stored is not computed.
                 async with set_database_global_context_variables(resolved.id, resolved.owner_id):
                     graph_snapshot_id = await loaded_snapshot_id(repo_path)
             answer = await run_repository_analysis(request, repo_path, timeout=timeout)
-            if is_check:
-                review = await build_code_review(
-                    repo_path,
-                    request.base,
-                    answer.output,
-                    answer.exit_code,
-                    version,
-                    graph_snapshot_id,
-                )
+            if stores:
+                if request.name == "check":
+                    record = review = await build_code_review(
+                        repo_path,
+                        request.base,
+                        answer.output,
+                        answer.exit_code,
+                        version,
+                        graph_snapshot_id,
+                    )
+                    edge = REVIEWS_EDGE
+                elif request.name == "constraints_mine":
+                    record = build_rule_proposals(
+                        repo_path.name, answer.output, version, graph_snapshot_id
+                    )
+                    edge = PROPOSES_RULES_EDGE
+                else:
+                    record = build_rule_plan(
+                        repo_path.name, answer.output, version, graph_snapshot_id
+                    )
+                    edge = PLANS_RULES_EDGE
                 async with set_database_global_context_variables(resolved.id, resolved.owner_id):
-                    await store_code_review(review, row, resolved, user)
+                    await store_repository_record(record, edge, row, resolved, user)
+                stored_as = _STORED_AS[request.name]
 
     return CodeAnalysisResult(
         analysis=request.name,
@@ -182,7 +213,24 @@ async def analyze_code_repo(
         exit_code=answer.exit_code,
         output=answer.output,
         review=CodeReviewRecord.model_validate(review.model_dump()) if review else None,
+        stored_as=stored_as,
     )
+
+
+# The analyses whose answer is kept on the repository's code graph, and the
+# SearchType.CODE operation that reads each back.
+_STORED_AS = {"check": "review", "constraints_mine": "rule_proposals", "plan": "rules_for_file"}
+
+
+def _stores_result(request: Any) -> bool:
+    """Whether this analysis leaves its answer on the code graph.
+
+    ``plan`` does for paths planned as they are: a patch is evaluated over a
+    scratch copy, which is not the repository's state.
+    """
+    if request.name == "plan":
+        return bool(request.paths) and request.patch is None
+    return request.name in _STORED_AS
 
 
 async def _resolve_dataset(dataset: str | UUID, user: Any) -> Any:

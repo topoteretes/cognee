@@ -46,6 +46,9 @@ DEFAULT_TOOLS = [
                                 "delta",
                                 "review",
                                 "locate",
+                                "test_plan",
+                                "rules_for_file",
+                                "rule_proposals",
                                 "capabilities",
                                 "search",
                                 "neighbors",
@@ -59,7 +62,34 @@ DEFAULT_TOOLS = [
                                 "a one-hop neighbourhood and file:line citations; search ranks "
                                 "symbols, routes and flows by name, docstring and path; "
                                 "neighbors, subgraph, flows and hubs navigate from there; "
-                                "capabilities reports what the graph and server support"
+                                "capabilities reports what the graph and server support; "
+                                "test_plan lists, for a change (diff or locations), the changed "
+                                "symbols, the test files that reference each, the endpoints and "
+                                "flows through them and what to run first; review returns the "
+                                "stored check verdict and, with a change, where to look; "
+                                "rules_for_file returns the stored declared rules governing a "
+                                "file; rule_proposals returns the stored mined candidate rules"
+                            ),
+                        },
+                        "diff": {
+                            "type": "string",
+                            "description": (
+                                "test_plan, review: the change, as the text of a unified diff"
+                            ),
+                        },
+                        "locations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "file": {"type": "string"},
+                                    "start": {"type": "integer"},
+                                    "end": {"type": "integer"},
+                                },
+                                "required": ["file", "start"],
+                            },
+                            "description": (
+                                "locate, test_plan, review: source locations (1-based lines)"
                             ),
                         },
                         "diagram": {

@@ -27,6 +27,10 @@ Verifies:
 - analyze_code_repo("check") grades a new import in the working tree against
   HEAD, names the edge it adds and stores the verdict, which the CODE `review`
   operation returns, a reload of the graph keeps and forget(data_id=...) removes
+- the CODE `test_plan` operation and `review`'s `where_to_look` answer for a
+  change from the stored graph; analyze_code_repo("constraints_mine") and
+  ("plan") store their answers, which `rule_proposals` and `rules_for_file`
+  read back and forget(data_id=...) removes
 - forget(everything=True) leaves no datasets or graph state behind
 
 The fixture lives in tests/test_data/code_repo_fixture and is COPIED before
@@ -451,6 +455,76 @@ async def _stored_reviews() -> list:
     return payload["reviews"]
 
 
+async def _code(code_query: dict) -> dict:
+    result = await cognee.search(
+        query_type=SearchType.CODE,
+        query_text="",
+        datasets=[ANALYSIS_DATASET],
+        code_query=code_query,
+    )
+    return _single_code_payload(result, ANALYSIS_DATASET)
+
+
+async def _assert_change_and_rule_operations(data_id: UUID) -> None:
+    """test_plan and review's where_to_look from the stored graph; the mined rules
+    and the planned rules stored by their analyses and read back through CODE."""
+    # A change inside line_total (inventory/pricing.py line 13).
+    change = [{"file": "inventory/pricing.py", "start": 13, "end": 13}]
+    plan = await _code({"operation": "test_plan", "locations": change})
+    (symbol,) = plan["symbols"]
+    assert symbol["name"] == "inventory/pricing.line_total", symbol
+    # compute_total calls it, apply_discount calls that; the fixture has no test.
+    assert symbol["direct_dependents"] == 1 and symbol["dependents"] >= 2, symbol
+    assert symbol["tests"] == [] and plan["run_first"] == [], plan
+    assert [one["name"] for one in plan["untested"]] == ["inventory/pricing.line_total"], plan
+    assert plan["repositories"][0]["graph_snapshot_id"], plan["repositories"]
+
+    reviewed = await _code({"operation": "review", "locations": change})
+    where = reviewed["where_to_look"]
+    assert [place["symbol"] for place in where["places"]] == ["inventory/pricing.line_total"], where
+    assert where["places"][0]["direct_dependents"] == 1 and where["not_determined"] == [], where
+
+    # Nothing mined or planned yet.
+    assert (await _code({"operation": "rule_proposals"}))["proposals"] == []
+    planned_file = {"operation": "rules_for_file", "file": "inventory/pricing.py"}
+    assert (await _code(planned_file))["plans"] == []
+
+    mined = await cognee.analyze_code_repo(
+        "constraints_mine", {"min_support": 2}, dataset=ANALYSIS_DATASET
+    )
+    assert mined.stored_as == "rule_proposals" and mined.data_ids == [data_id], mined
+    candidates = [record for record in mined.output if record["type"] == "candidate"]
+    assert candidates, "enola mined no candidate from the fixture at min_support 2"
+    (proposals,) = (await _code({"operation": "rule_proposals"}))["proposals"]
+    assert proposals["enola_version"] == ENOLA_PINNED_VERSION, proposals
+    assert proposals["graph_snapshot_id"] == proposals["current_graph_snapshot_id"], proposals
+    assert proposals["total"] == len(candidates), proposals
+    # The graph store gives every candidate back as enola wrote it.
+    assert [
+        {key: candidate[key] for key in mined_candidate}
+        for candidate, mined_candidate in zip(proposals["candidates"], candidates)
+    ] == candidates, "the stored candidates differ from the mined ones"
+    limited = await _code(
+        {"operation": "rule_proposals", "limit": 1, "exclude": [proposals["candidates"][0]["id"]]}
+    )
+    assert limited["proposals"][0]["excluded"] == 1, limited
+    assert limited["proposals"][0]["not_shown"] == len(candidates) - 2, limited
+
+    planned = await cognee.analyze_code_repo(
+        "plan", {"paths": ["inventory/pricing.py"], "no_radius": True}, dataset=ANALYSIS_DATASET
+    )
+    assert planned.stored_as == "rules_for_file", planned
+    (target,) = planned.output["targets"]
+    (rules,) = (await _code(planned_file))["plans"]
+    assert rules["planned"] is True and rules["path"] == "inventory/pricing.py", rules
+    # The fixture declares no rule: enola says so, and that is what is stored.
+    assert rules["constraints_declared"] is planned.output["constraints_declared"], rules
+    assert rules["no_rule_governs"] is target["no_rule_governs"] and rules["rules"] == [], rules
+    assert rules["blast_radius"] == target.get("blast_radius"), rules
+    (other,) = (await _code({"operation": "rules_for_file", "file": "main.py"}))["plans"]
+    assert other["planned"] is False and other["planned_files"] == 1, other
+
+
 async def _assert_code_analysis(scratch_root: str) -> None:
     """enola analyses on an indexed repository: check, its stored verdict, and one other."""
     repo_path = _copy_fixture(os.path.join(scratch_root, "analysis"), name="analysis_fixture")
@@ -507,6 +581,8 @@ async def _assert_code_analysis(scratch_root: str) -> None:
     assert impact.review is None and impact.exit_code == 0, impact
     assert impact.output["target"] == "inventory/pricing.compute_total", impact.output
 
+    await _assert_change_and_rule_operations(data_id)
+
     # Reloading the changed repository keeps the review, now of an older graph.
     result = await cognee.remember(
         str(repo_path), dataset_name=ANALYSIS_DATASET, content_type="code"
@@ -527,6 +603,9 @@ async def _assert_code_analysis(scratch_root: str) -> None:
     async with set_database_global_context_variables(dataset.id, user.id):
         nodes, _edges = await _graph_snapshot()
     assert _by_type(nodes, "CodeReview") == {}, "forget(data_id) left the stored review behind"
+    assert _by_type(nodes, "CodeRuleProposals") == {} and _by_type(nodes, "CodeRulePlan") == {}, (
+        "forget(data_id) left the stored rule proposals or rule plan behind"
+    )
     assert _by_type(nodes, "CodeRepository") == {}, "forget(data_id) left the repository node"
 
 

@@ -190,6 +190,14 @@ async def search(
                     evidence facts, filterable by source/min_confidence), architecture
                     (module-level overview with symbol edges rolled up to modules),
                     delta (what the last ingestion changed, plus the snapshot receipt),
+                    review (the stored ``enola check`` verdict and, given the change as
+                    ``diff`` or ``locations``, where to look), locate (the symbols at
+                    file lines), test_plan (for a change given as ``diff`` or
+                    ``locations``: the changed symbols, the test files referencing
+                    each, the endpoints and flows through them, what to run first),
+                    rules_for_file and rule_proposals (the declared rules governing a
+                    file and the mined candidate rules, as the ``plan`` and
+                    ``constraints_mine`` analyses stored them),
                     and the agent navigation operations: capabilities (what the graph
                     and server support), search (rank symbols, routes and flows by
                     name, docstring and path), neighbors (every edge of one node),
