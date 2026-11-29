@@ -105,6 +105,76 @@ async def test_a_hub_shows_its_type_and_its_relations_to_the_nearest_nodes_only(
     assert entities[0]["type"] == "company"
 
 
+@pytest.mark.asyncio
+async def test_a_scoped_search_reads_a_hub_toward_the_nearest_nodes_of_its_node_set():
+    """Nodes of other node sets can be nearer the question than the hub's only
+    neighbour in the wanted one. They are dropped after the read, so they must not
+    take its place among the nearest."""
+    wanted = {"belongs_to_set": ["wanted"]}
+    nodes = {
+        HUB: {**NODES[HUB], **wanted},
+        NEAR: {**NODES[NEAR], **wanted},
+        FAR: {**NODES[FAR], "belongs_to_set": ["other"]},
+        KIND: NODES[KIND],
+    }
+
+    def hit(node_id):
+        return SimpleNamespace(id=node_id, score=0.1, payload={"id": node_id, **nodes[node_id]})
+
+    async def search(collection_name, query_text, **kwargs):
+        if collection_name != "Entity_name":
+            return []
+        # One place among the nearest: the other node set's node is nearer.
+        return [hit(NEAR)] if kwargs["node_name"] == ["wanted"] else [hit(FAR)]
+
+    async def between(node_ids, other_ids):
+        edges = [
+            edge
+            for edge in (TO_NEAR, TO_FAR)
+            if (edge[0] in node_ids and edge[1] in other_ids)
+            or (edge[1] in node_ids and edge[0] in other_ids)
+        ]
+        ends = {end for edge in edges for end in edge[:2]}
+        return [(node_id, nodes[node_id]) for node_id in ends], edges
+
+    graph = _graph(HUB_RELATIONS + 1)
+    graph.get_edges_between = AsyncMock(side_effect=between)
+    vectors = SimpleNamespace(search=AsyncMock(side_effect=search))
+
+    entities, _ = await build_entities(
+        graph,
+        [hit(HUB)],
+        max_edges_per_entity=10,
+        node_name=["wanted"],
+        node_name_filter_operator="AND",
+        vector_engine=vectors,
+        query="Who works with Hub?",
+        query_vector=[1.0],
+    )
+
+    assert all(
+        call.kwargs["node_name"] == ["wanted"] and call.kwargs["node_name_filter_operator"] == "AND"
+        for call in vectors.search.await_args_list
+    )
+    assert "Near works with Hub." in [edge["text"] for edge in entities[0]["edges"]]
+
+
+@pytest.mark.asyncio
+async def test_an_unscoped_search_reads_a_hub_toward_the_nearest_nodes_of_every_node_set():
+    vectors = _vectors()
+
+    await build_entities(
+        _graph(HUB_RELATIONS + 1),
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=vectors,
+        query="Who works with Hub?",
+        query_vector=[1.0],
+    )
+
+    assert all(call.kwargs["node_name"] is None for call in vectors.search.await_args_list)
+
+
 @pytest.mark.parametrize(
     ("facts_reach", "nearest"),
     [

@@ -223,6 +223,8 @@ async def build_entities(
                     sorted(hub_ids),
                     query_vector,
                     hub_nearest_nodes(facts_reach),
+                    node_name,
+                    node_name_filter_operator,
                 )
             )
         if class_ids:
@@ -289,6 +291,8 @@ async def _hub_neighborhood(
     hub_ids: list[str],
     query_vector: list[float],
     nearest_nodes: int,
+    node_name: list[str] | None,
+    node_name_filter_operator: str,
 ) -> tuple[list, list]:
     """What is read of hubs instead of their whole one-hop neighbourhood.
 
@@ -296,6 +300,10 @@ async def _hub_neighborhood(
     collection nearest the question (index searches, so the read does not grow with
     the hub or the graph); and the edges between the neighbours that leaves, the fact
     candidates a full read would have between them.
+
+    A search scoped to a node set takes the nearest nodes of that node set: a
+    neighbour outside it is dropped afterwards (``_keep_scoped_connections``), so it
+    must not take the place of one inside it.
     """
     searches = await asyncio.gather(
         *(
@@ -304,9 +312,8 @@ async def _hub_neighborhood(
                 collection,
                 None,
                 nearest_nodes,
-                None,
-                "OR",
-                apply_node_filter=False,
+                node_name,
+                node_name_filter_operator,
                 query_vector=query_vector,
             )
             for collection in sorted(set(NODE_VECTOR_COLLECTIONS.values()))
