@@ -6,6 +6,7 @@ module decides which sections share a call, what a section too large for one cal
 leaves out, and how a failed call is retried.
 """
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
 
@@ -198,7 +199,11 @@ async def review_entities(
     system_prompt = render_prompt(PROMPT_FILE, {})
     tokenizer = get_llm_tokenizer()
     user_prompt_token_budget = _compute_user_prompt_token_budget(system_prompt, tokenizer)
-    comparisons = find_fact_comparisons(scope.facts, scope.nodes, scope.since)
+    # Off the event loop: comparing every fact of a large dataset takes seconds. Nothing
+    # writes to the scope before the first call's conflicts are yielded.
+    comparisons = await asyncio.to_thread(
+        find_fact_comparisons, scope.facts, scope.nodes, scope.since
+    )
     subject_ids = select_subject_ids(scope, comparisons)
     to_finalize = ConflictsToFinalize(dropped_conflict_ids=list(scope.conflict_ids_to_drop))
     if scope.conflict_ids_to_drop:
