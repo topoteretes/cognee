@@ -138,7 +138,10 @@ async def _load(tmp_path, monkeypatch, **batch_sizes):
     stamped = engine.add_nodes.await_args.args[0][0].last_delta
     return {
         "written_slices": [
-            [str(point.id) for point in call.args[0]] for call in write.await_args_list
+            [str(point.id) for point in call.args[0]]
+            for call in write.await_args_list
+            # The node batches; the revision record's write names its edge.
+            if "custom_edges" not in call.kwargs
         ],
         "edges_added": sorted(
             (str(edge[0]), str(edge[1]), edge[2])

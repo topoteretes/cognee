@@ -31,6 +31,10 @@ Verifies:
   change from the stored graph; analyze_code_repo("constraints_mine") and
   ("plan") store their answers, which `rule_proposals` and `rules_for_file`
   read back and forget(data_id=...) removes
+- every index that changes a repository stores a revision record: the first is
+  a baseline, a reload of a changed tree a record of what it added, which the
+  CODE `history`, `revision`, two-revision `delta` and `blame` operations read
+  back without enola and forget(data_id=...) removes
 - forget(everything=True) leaves no datasets or graph state behind
 
 The fixture lives in tests/test_data/code_repo_fixture and is COPIED before
@@ -135,7 +139,8 @@ FORBIDDEN_NODE_TYPES = {
     "CodePart",
 }
 
-ALLOWED_NODE_TYPES = set(CODE_NODE_TYPES) | {"CodeRepository"}
+# CodeRevision: the record each index that changes a repository leaves (history.py).
+ALLOWED_NODE_TYPES = set(CODE_NODE_TYPES) | {"CodeRepository", "CodeRevision"}
 
 
 # --- Helpers -----------------------------------------------------------------
@@ -258,10 +263,17 @@ def _assert_typed_code_graph(nodes: dict, edges: list, repo_name: str) -> None:
     assert repo_id in part_of_targets, "No 'part_of' edges point at the CodeRepository node"
     entities_without_repo = [
         name_of[node_id]
-        for node_id in nodes
-        if node_id != repo_id
+        for node_id, properties in nodes.items()
+        if properties.get("type") in CODE_NODE_TYPES
         and not any(s == node_id and rel == "part_of" for s, _, rel, _ in edges)
     ]
+    # Every index that changed the repository left a revision record, linked to it.
+    revisions = _by_type(nodes, "CodeRevision")
+    assert revisions, "The index left no revision record"
+    revision_edges = {(s, t) for s, t, rel, _ in edges if rel == "revision_of"}
+    assert {(revision_id, repo_id) for revision_id in revisions} <= revision_edges, (
+        "A revision record is not linked to its repository by revision_of"
+    )
     assert not entities_without_repo, (
         f"Code entities not linked to their repository via part_of: {entities_without_repo[:5]}"
     )
@@ -525,6 +537,48 @@ async def _assert_change_and_rule_operations(data_id: UUID) -> None:
     assert other["planned"] is False and other["planned_files"] == 1, other
 
 
+async def _assert_revisions(baseline: dict, repo_path: pathlib.Path) -> None:
+    """The reload of the changed working tree is a second revision, read back through CODE."""
+    new_import = "inventory/pricing -> inventory"
+    (history,) = (await _code({"operation": "history", "repo": "analysis_fixture"}))["repositories"]
+    latest, first = history["revisions"]
+    assert first == {**baseline, "position": 1}, "the reload rewrote the baseline revision"
+    assert latest["previous_snapshot_id"] == first["snapshot_id"], latest
+    assert latest["snapshot_id"] == history["current_snapshot_id"], history
+    # The tree was indexed with the import uncommitted: same commit, dirty.
+    assert (latest["commit"], latest["dirty"]) == (first["commit"], True), latest
+    assert latest["summary"]["by_kind"]["dependency"] == {"added": 1}, latest["summary"]
+
+    revision = await _code({"operation": "revision", "revision": latest["snapshot_id"]})
+    assert [fact["name"] for fact in revision["facts_added"]] == [new_import], revision
+    assert set(revision["not_shown"].values()) == {0}, revision["not_shown"]
+    delta = await _code(
+        {"operation": "delta", "from_revision": "latest~1", "to_revision": "latest"}
+    )
+    assert delta["facts_added"] == revision["facts_added"], delta
+    assert (delta["from"]["snapshot_id"], delta["to"]["snapshot_id"]) == (
+        first["snapshot_id"],
+        latest["snapshot_id"],
+    ), delta
+
+    (added,) = (await _code({"operation": "blame", "name": new_import}))["results"]
+    assert added["present"] and added["introduced"]["snapshot_id"] == latest["snapshot_id"], added
+    (older,) = (await _code({"operation": "blame", "name": "inventory/pricing.compute_total"}))[
+        "results"
+    ]
+    assert older["introduced"] is None, older
+    assert older["known_since"]["snapshot_id"] == first["snapshot_id"], older
+    assert older["message"] == "present since the first recorded revision", older
+
+    # The unchanged tree indexed again is no revision.
+    result = await cognee.remember(
+        str(repo_path), dataset_name=ANALYSIS_DATASET, content_type="code"
+    )
+    assert result.status == "completed", result.error
+    (history,) = (await _code({"operation": "history"}))["repositories"]
+    assert history["revision_count"] == 2, history
+
+
 async def _assert_code_analysis(scratch_root: str) -> None:
     """enola analyses on an indexed repository: check, its stored verdict, and one other."""
     repo_path = _copy_fixture(os.path.join(scratch_root, "analysis"), name="analysis_fixture")
@@ -538,6 +592,12 @@ async def _assert_code_analysis(scratch_root: str) -> None:
     assert result.status == "completed", result.error
     data_id = UUID(result.items[0]["id"])
     assert await _stored_reviews() == [], "a repository never checked has a stored review"
+    # The first index is one revision, a baseline, at the committed tree.
+    (history,) = (await _code({"operation": "history"}))["repositories"]
+    (baseline,) = history["revisions"]
+    assert baseline["baseline"] and baseline["dirty"] is False, baseline
+    assert baseline["snapshot_id"] == history["current_snapshot_id"], history
+    assert baseline["enola_version"] == ENOLA_PINNED_VERSION, baseline
 
     # A new dependency in the working tree, not committed.
     with open(repo_path / "inventory" / "pricing.py", "a", encoding="utf-8") as pricing:
@@ -593,6 +653,7 @@ async def _assert_code_analysis(scratch_root: str) -> None:
     assert review["current_graph_snapshot_id"] != loaded_snapshot_id, (
         "the reload did not change the repository's snapshot id"
     )
+    await _assert_revisions(baseline, repo_path)
 
     # The review belongs to the repository's Data row and goes with it.
     await cognee.forget(data_id=data_id, dataset=ANALYSIS_DATASET)
@@ -607,6 +668,7 @@ async def _assert_code_analysis(scratch_root: str) -> None:
         "forget(data_id) left the stored rule proposals or rule plan behind"
     )
     assert _by_type(nodes, "CodeRepository") == {}, "forget(data_id) left the repository node"
+    assert _by_type(nodes, "CodeRevision") == {}, "forget(data_id) left revision records behind"
 
 
 async def main():

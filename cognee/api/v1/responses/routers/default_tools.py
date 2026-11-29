@@ -44,6 +44,9 @@ DEFAULT_TOOLS = [
                                 "insights",
                                 "architecture",
                                 "delta",
+                                "history",
+                                "revision",
+                                "blame",
                                 "review",
                                 "locate",
                                 "test_plan",
@@ -68,7 +71,14 @@ DEFAULT_TOOLS = [
                                 "flows through them and what to run first; review returns the "
                                 "stored check verdict and, with a change, where to look; "
                                 "rules_for_file returns the stored declared rules governing a "
-                                "file; rule_proposals returns the stored mined candidate rules"
+                                "file; rule_proposals returns the stored mined candidate rules; "
+                                "history lists the stored revisions of each repository (one per "
+                                "index that changed its graph) with commit, time and counts; "
+                                "revision returns what one revision added, removed and changed; "
+                                "delta returns the last load's record, or with from_revision/"
+                                "to_revision what differs between two revisions; blame returns "
+                                "the revision that introduced, last changed or removed a symbol "
+                                "(name, id or stamp) or a relation (source, target, relation)"
                             ),
                         },
                         "diff": {
@@ -102,7 +112,53 @@ DEFAULT_TOOLS = [
                         },
                         "source": {
                             "type": "string",
-                            "description": "insights: explainer name (cycles, hotspots, ...)",
+                            "description": (
+                                "insights: explainer name (cycles, hotspots, ...); blame: the "
+                                "relation's source symbol, a name or an id (target is its other end)"
+                            ),
+                        },
+                        "revision": {
+                            "type": "string",
+                            "description": (
+                                "revision: which stored revision, as the start of a snapshot id "
+                                "or of a git commit, 'latest' or 'latest~N' (default latest)"
+                            ),
+                        },
+                        "from_revision": {
+                            "type": "string",
+                            "description": (
+                                "delta: the older revision to compare from, addressed as "
+                                "revision (default the oldest recorded)"
+                            ),
+                        },
+                        "to_revision": {
+                            "type": "string",
+                            "description": (
+                                "delta: the newer revision to compare to, addressed as revision "
+                                "(default the latest)"
+                            ),
+                        },
+                        "relation": {
+                            "type": "string",
+                            "description": (
+                                "blame: the relation between source and target (calls, imports, "
+                                "...); every relation between them when absent"
+                            ),
+                        },
+                        "id": {
+                            "type": "string",
+                            "description": "blame: the symbol's enola fact id or node id",
+                        },
+                        "stamp": {
+                            "type": "object",
+                            "description": "blame: the symbol as a stamp locate returned",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": (
+                                "history, revision, delta: entries per list; unset lists "
+                                "everything, and not_shown counts what a limit left out"
+                            ),
                         },
                         "min_confidence": {
                             "type": "number",
