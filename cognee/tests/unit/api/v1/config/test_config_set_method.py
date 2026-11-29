@@ -8,6 +8,20 @@ from cognee.api.v1.config.config import config
 from cognee.api.v1.exceptions.exceptions import InvalidConfigAttributeError
 
 
+@pytest.fixture(autouse=True)
+def _settings_are_put_back():
+    """``config.set`` writes to the settings objects every test in the process shares.
+
+    Whatever a test sets here is put back after it. Left behind, a setting reaches the
+    tests that run next: with the model left at ``gpt-4`` a later test's model call
+    failed in a way that is retried for four minutes."""
+    settings = [(getter(), attribute) for getter, attribute in config._getter_mapping.values()]
+    originals = [(holder, attribute, getattr(holder, attribute)) for holder, attribute in settings]
+    yield
+    for holder, attribute, value in originals:
+        setattr(holder, attribute, value)
+
+
 class TestConfigSetMethod:
     """Test the generic set method with @staticmethod decorator."""
 
