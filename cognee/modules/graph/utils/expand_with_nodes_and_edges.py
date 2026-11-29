@@ -161,14 +161,16 @@ def _link_chunk_to_entity(
         data_chunk.contains = []
 
     entity_description = _strip_nonblank_text(extracted_node.description)
-    edge_text = (
-        f"Document chunk mentions {entity.name}: {entity_description}"
-        if entity_description
-        else None
+    state = _strip_nonblank_text(extracted_node.state)
+    # The state leads the text: it is what the chunk says the entity is, and a
+    # description often leaves out a value that the state field already holds.
+    statement = " ".join(
+        part for part in (f"{state.rstrip('.')}." if state else None, entity_description) if part
     )
+    edge_text = f"Document chunk mentions {entity.name}: {statement}" if statement else None
     data_chunk.contains.append(
         (
-            Edge(relationship_type="contains", edge_text=edge_text),
+            Edge(relationship_type="contains", edge_text=edge_text, state=state),
             entity,
         )
     )

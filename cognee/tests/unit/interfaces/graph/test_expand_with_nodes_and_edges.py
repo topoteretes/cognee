@@ -175,6 +175,42 @@ def test_blank_chunk_description_leaves_edge_text_none_before_storage():
     assert edge_obj.edge_text is None
 
 
+@pytest.mark.parametrize(
+    "description, edge_text",
+    [
+        (
+            "Cooldown for embedding throttling.",
+            "Document chunk mentions cooldown: 900 seconds. Cooldown for embedding throttling.",
+        ),
+        # The LLM often leaves the description empty once the state holds the value.
+        ("", "Document chunk mentions cooldown: 900 seconds."),
+    ],
+)
+def test_a_node_state_is_stored_on_its_chunk_edge_and_leads_its_text(description, edge_text):
+    """Each chunk keeps the state it gives the entity: conflict review compares them."""
+    chunk = _make_chunk()
+    node = Node(
+        id="n1", name="Cooldown", type="Setting", description=description, state="900 seconds."
+    )
+
+    _construct_test_data_points([chunk], [_make_graph([node], [])])
+
+    edge_obj, _ = chunk.contains[0]
+    assert edge_obj.state == "900 seconds."
+    assert edge_obj.edge_text == edge_text
+    assert edge_obj.to_properties()["state"] == "900 seconds."
+
+
+def test_a_node_without_a_state_stores_none():
+    chunk = _make_chunk()
+    graph = _make_graph([Node(id="n1", name="Alice", type="Person", description="A person")], [])
+
+    _construct_test_data_points([chunk], [graph])
+
+    edge_obj, _ = chunk.contains[0]
+    assert "state" not in edge_obj.to_properties()
+
+
 def test_entity_relation_preserves_llm_edge_description():
     chunk = _make_chunk()
     graph = _make_graph(
