@@ -746,7 +746,11 @@ async def code_search(
     symbols, entry-point flows, their neighbourhood and file:line citations.
     For a change, use operation="test_plan" with arguments={"diff": "<unified
     diff text>"}: it returns the changed symbols, the test files that
-    reference each, the endpoints and flows through them and what to run first.
+    reference each, the endpoints and flows through them and what to run first,
+    with the dependents grouped by area ("dependents_by") and what the graph
+    did not see ("blind_spots"). Add "diagram": "mermaid" to test_plan or
+    review for a bounded picture of the change; review with "view": "rules"
+    draws the declared components and rules, violated ones marked.
     For how the architecture got here, use operation="history" (the stored
     revisions, one per index that changed a repository), "revision" with
     arguments={"revision": "<commit or snapshot id>"} (what it changed),

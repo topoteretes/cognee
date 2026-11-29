@@ -146,7 +146,9 @@ class SearchPayloadDTO(InDTO):
             "neighbourhood and file:line citations). Add diagram='mermaid' (or 'dot', or "
             "true) to receive the result rendered as diagram source under "
             "search_result[0].diagram; architecture includes a Mermaid diagram unless "
-            "diagram=false. A rejected request answers 422 with a stable 'code' "
+            "diagram=false. test_plan and review draw a bounded view chosen by view "
+            "('change'; for review also 'rules', the declared components and rules), and "
+            "the diagram block says what its bound left out. A rejected request answers 422 with a stable 'code' "
             "(unknown_operation, invalid_argument, not_found, ambiguous, no_code_graph, "
             "feature_unavailable) and, when one argument is at fault, its 'param'."
         ),

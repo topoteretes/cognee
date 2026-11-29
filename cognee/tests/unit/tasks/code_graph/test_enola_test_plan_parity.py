@@ -5,7 +5,8 @@ TypeScript files share) is indexed. For every symbol ``enola impact`` says how
 many dependents it has, which test files are among them and at how many hops,
 and which endpoints reach it, and ``enola flows --through`` which flows pass
 through it; ``test_plan``, reading the graph mapped from the same snapshot,
-must say the same. Two functions share a name: enola gives each the dependents
+must say the same, and group the dependents by repository, area, kind and
+depth as the ``tally`` of ``enola impact`` does. Two functions share a name: enola gives each the dependents
 of both, and cognee the same numbers, marked as resting on an ambiguous
 reference. The one place where cognee differs on purpose (a constructor) is
 asserted with the reason. A second test holds the symbols ``test_plan`` reads
@@ -214,11 +215,19 @@ async def _enola_impact(repo: Path, fact: dict) -> tuple:
     )
     # Every endpoint of this fixture is reached through calls.
     assert {endpoint["precision"] for endpoint in output.get("endpoints") or []} <= {"call"}
+    tally = output["tally"]
     return (
         output["total_dependents"],
-        output["tally"]["by_depth"].get("1", 0),
+        tally["by_depth"].get("1", 0),
         tests,
         endpoints,
+        # The whole walk counted, as cognee's dependents_by groups it.
+        {
+            "repo": tally["by_repo"],
+            "area": tally["by_area"],
+            "kind": tally["by_kind"],
+            "depth": tally["by_depth"],
+        },
     )
 
 
@@ -231,6 +240,7 @@ def _graph_impact(symbol: dict) -> tuple:
             (endpoint["method"], endpoint["path"], endpoint["depth"])
             for endpoint in symbol["endpoints"]
         ),
+        symbol["dependents_by"],
     )
 
 
@@ -251,11 +261,16 @@ async def test_test_plan_counts_tests_and_dependents_as_enola_impact_does(monkey
     assert set(planned) == {(fact["name"], fact["file"]) for fact in symbols}
 
     differences = {}
+    # Every symbol's dependents by area, summed: enola's tally and cognee's grouping.
+    areas: tuple[dict, dict] = ({}, {})
     for fact in symbols:
         key = (fact["name"], fact["file"])
         enola, graph = await _enola_impact(repo, fact), _graph_impact(planned[key])
         if enola != graph:
             differences[key] = (enola, graph)
+        for total, answer in zip(areas, (enola, graph)):
+            for area, count in answer[4]["area"].items():
+                total[area] = total.get(area, 0) + count
         # The flows through each symbol are the ones `enola flows --through` names.
         through = await run_repository_analysis(
             build_analysis("flows", {"through": fact["name"], "top": 500}), repo
@@ -274,11 +289,46 @@ async def test_test_plan_counts_tests_and_dependents_as_enola_impact_does(monkey
         # stops at Cart (1 dependent). cognee resolves the name to the class and
         # goes on to checkout and its test (3), which is who is affected.
         ("app/cart.Cart.__init__", "app/cart.py"): (
-            (1, 1, [], []),
-            (3, 1, [("tests/test_cart.py", 3)], []),
+            (
+                1,
+                1,
+                [],
+                [],
+                {
+                    "repo": {"shop": 1},
+                    "area": {"shop/app": 1},
+                    "kind": {"symbol": 1},
+                    "depth": {"1": 1},
+                },
+            ),
+            (
+                3,
+                1,
+                [("tests/test_cart.py", 3)],
+                [],
+                {
+                    "repo": {"shop": 3},
+                    "area": {"shop/app": 2, "shop/tests": 1},
+                    "kind": {"symbol": 2, "test_ref": 1},
+                    "depth": {"1": 1, "2": 1, "3": 1},
+                },
+            ),
         ),
     }
     assert len(symbols) == 20
+    # The other nineteen have enola's own tally, group for group. One of them:
+    assert planned[("app/util.round_price", "app/util.py")]["dependents_by"] == {
+        "repo": {"shop": 11},
+        "area": {"shop": 2, "shop/app": 6, "shop/tests": 3},
+        "kind": {"file_ref": 1, "route": 1, "symbol": 6, "test_ref": 3},
+        "depth": {"1": 4, "2": 4, "3": 3},
+    }
+    # Over all twenty: 67 dependents by enola, 69 by cognee, the two the
+    # constructor's walk goes on to (checkout in app, its test in tests).
+    assert areas == (
+        {"shop": 11, "shop/app": 33, "shop/other": 1, "shop/tests": 11, "shop/web": 11},
+        {"shop": 11, "shop/app": 34, "shop/other": 1, "shop/tests": 12, "shop/web": 11},
+    )
     constructor = planned[("app/cart.Cart.__init__", "app/cart.py")]
     assert constructor["ambiguous_dependents"] == 0
     assert [(test["file"], test["ambiguous"]) for test in constructor["tests"]] == [

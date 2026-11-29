@@ -212,6 +212,13 @@ async def test_add_code_graph_edges_stamps_receipt_projection(tmp_path, monkeypa
     assert stamped[0].last_receipt["enola_version"] == "0.4.12"
     assert stamped[0].last_receipt["quality"]["files_parsed"] == 5
     assert "repo_path" not in stamped[0].last_receipt
+    # The load tied every relation: recorded as none, not left unknown.
+    assert stamped[0].last_relation_gaps == {
+        "unresolved": {},
+        "ambiguous": {},
+        "ambiguous_kept": {},
+        "malformed": 0,
+    }
 
 
 # --- facts: ids, positions, new kinds ----------------------------------------

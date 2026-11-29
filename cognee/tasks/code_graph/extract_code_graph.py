@@ -117,7 +117,8 @@ _SWEEP_CHUNK_SIZE = 2000
 # 4: a relation whose target name several facts of its repository carry is an
 #    ambiguous_<relation> edge to each of them, where it was skipped;
 #    CodeRepository.snapshot_facts.
-CODE_GRAPH_MAPPING_VERSION = 4
+# 5: CodeRepository.last_relation_gaps.
+CODE_GRAPH_MAPPING_VERSION = 5
 
 # A relation enola could not tie to one fact (it withheld ``target_id``) and
 # whose target name several facts of its repository carry is stored under this
@@ -482,8 +483,11 @@ def _add_client_route_edges(
     enola_id_index: dict[str, FactIdentity],
     named: dict[tuple[str, str, str], list[FactIdentity]],
     add_edge: Callable[..., None],
+    count_gap: Callable[..., None],
 ) -> int:
     """Edges from a client route's caller and matched_routes props; returns skips.
+
+    Each skip is also handed to ``count_gap`` (``_SnapshotScan.count_relation_gap``).
 
     A client route names the symbol that makes the call (caller) and, in a
     multi-repo snapshot, the server routes it reaches (matched_routes). Both
@@ -511,6 +515,7 @@ def _add_client_route_edges(
             resolved = _resolve_ref(props.get("caller_id"), source_repo, "symbol", caller)
             if resolved is None:
                 skipped += 1
+                count_gap(source_repo, "unresolved", "makes_request")
             else:
                 add_edge(resolved, route, "makes_request")
 
@@ -518,10 +523,12 @@ def _add_client_route_edges(
         for match in matches if isinstance(matches, list) else []:
             if not isinstance(match, dict):
                 skipped += 1
+                count_gap(source_repo, "malformed")
                 continue
             resolved = _resolve_ref(match.get("id"), match.get("repo"), "route", match.get("name"))
             if resolved is None:
                 skipped += 1
+                count_gap(source_repo, "unresolved", "reaches_route")
                 continue
             if resolved == route:
                 # A call its own repo serves under the same path collapses
@@ -597,6 +604,25 @@ class _SnapshotScan:
     dependencies: list[tuple[str, str, list[str]]] = field(default_factory=list)
     # Each method or function symbol with a qualified name.
     method_symbols: list[FactIdentity] = field(default_factory=list)
+    # Source repository to the relations edge resolution could not tie to one
+    # fact (see ``count_relation_gap``), filled as ``iter_code_graph_edges`` runs.
+    relation_gaps: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def count_relation_gap(self, repo: str, cause: str, relation: str | None = None) -> None:
+        """Count one relation of ``repo`` that resolved to no single fact.
+
+        ``cause`` is ``unresolved`` (the target names no fact), ``ambiguous``
+        (several facts carry the name and none could be chosen: left out),
+        ``ambiguous_kept`` (several facts of the repository carry exactly the
+        name: kept for each as an ``ambiguous_<relation>`` edge) or
+        ``malformed`` (no relation kind could be read). The first three are
+        counted by relation kind.
+        """
+        gaps = self.relation_gaps.setdefault(repo, empty_relation_gaps())
+        if relation is None:
+            gaps[cause] += 1
+        else:
+            gaps[cause][relation] = gaps[cause].get(relation, 0) + 1
 
     def scoped_node_ids(self, repo_scope: str) -> set[str]:
         """The node ids of one repository of the snapshot, its repository node included."""
@@ -604,6 +630,11 @@ class _SnapshotScan:
         return {
             node_id for node_id, repo_id in self.node_repos.items() if repo_id == repo_node_id
         } | {repo_node_id}
+
+
+def empty_relation_gaps() -> dict[str, Any]:
+    """The ``CodeRepository.last_relation_gaps`` of a load that tied every relation."""
+    return {"unresolved": {}, "ambiguous": {}, "ambiguous_kept": {}, "malformed": 0}
 
 
 def _scan_snapshot(facts: Iterable[dict], fallback_repo: str) -> _SnapshotScan:
@@ -675,10 +706,23 @@ def build_code_graph_edges(
     Returns (edges, skipped_count). repo_path must be the same value given to
     map_facts_to_data_points so that edge endpoint ids match the node ids.
     """
+    edges, skipped, _relation_gaps = resolve_code_graph_edges(facts, repo_path)
+    return edges, skipped
+
+
+def resolve_code_graph_edges(
+    facts: list[dict],
+    repo_path: str | Path | None = None,
+) -> tuple[list[tuple], int, dict[str, dict[str, Any]]]:
+    """``build_code_graph_edges`` with what it could not resolve.
+
+    Returns (edges, skipped_count, relation_gaps): the third is
+    ``_SnapshotScan.relation_gaps``, by source repository.
+    """
     scan = _scan_snapshot(facts, _resolve_fallback_repo(facts, repo_path))
     edges: list[tuple] = []
     skipped = _drain(iter_code_graph_edges(scan, facts, set()), edges.append)
-    return edges, skipped
+    return edges, skipped, scan.relation_gaps
 
 
 def _drain(edges: Generator[tuple, None, int], consume: Callable[[tuple], None]) -> int:
@@ -707,7 +751,9 @@ def iter_code_graph_edges(
     pass over them, read for their relations. Each edge is yielded once: its
     ``(source_id, target_id, relationship_name)`` key, as strings, goes into
     ``edge_keys`` as it resolves and a repeat is dropped, so the caller's
-    sweep reads the same set. Returns the number of relations skipped.
+    sweep reads the same set. Returns the number of relations skipped; each
+    relation not tied to one fact is also counted on ``scan``, by its source's
+    repository, cause and kind (``_SnapshotScan.count_relation_gap``).
 
     A relation carrying the writer's ``target_id`` (enola >= 0.4.10) resolves
     to that fact directly — it is enola's own unambiguous answer. Otherwise
@@ -815,6 +861,7 @@ def iter_code_graph_edges(
             normalized = normalize_relation(relation)
             if normalized is None:
                 skipped += 1
+                scan.count_relation_gap(source_repo, "malformed")
                 logger.warning("Skipping relation that could not be normalized: %s", relation)
                 continue
 
@@ -853,23 +900,31 @@ def iter_code_graph_edges(
                 same_named = _same_named_targets(target_name, source_repo)
                 for candidate in same_named:
                     _add_edge(source, candidate, AMBIGUOUS_RELATION_PREFIX + relationship_name)
-                if not same_named:
+                if same_named:
+                    scan.count_relation_gap(source_repo, "ambiguous_kept", relationship_name)
+                else:
                     skipped += 1
+                    cause = (
+                        "ambiguous"
+                        if name_index.get(target_name) or short_name_index.get(target_name)
+                        else "unresolved"
+                    )
+                    scan.count_relation_gap(source_repo, cause, relationship_name)
                     logger.warning(
                         "Skipping relation '%s' from '%s': target '%s' is %s.",
                         relationship_name,
                         name,
                         target_name,
-                        "ambiguous"
-                        if name_index.get(target_name) or short_name_index.get(target_name)
-                        else "unresolved",
+                        cause,
                     )
             else:
                 _add_edge(source, target, relationship_name)
             yield from resolved
             resolved.clear()
 
-    skipped += _add_client_route_edges(scan.client_routes, enola_id_index, named, _add_edge)
+    skipped += _add_client_route_edges(
+        scan.client_routes, enola_id_index, named, _add_edge, scan.count_relation_gap
+    )
     yield from resolved
     resolved.clear()
 
@@ -1490,6 +1545,10 @@ async def add_code_graph_edges(
             checked += len(batch)
             new_count += await write_new(batch)
         logger.info("Resolved %d code graph edge(s), skipped %d.", len(edge_keys), skipped)
+        # A cluster's edges were resolved once for all members, and so were its gaps.
+        relation_gaps = (
+            scan.relation_gaps if precomputed is None else end.source.relation_gaps or {}
+        )
         logger.info(
             "Code graph edge delta: %d new, %d already present%s.",
             new_count,
@@ -1553,6 +1612,7 @@ async def add_code_graph_edges(
             repo_scope=repo_scope,
             node_set=node_set,
             snapshot_facts=await _keep_snapshot_facts(end, scan, ctx),
+            relation_gaps=relation_gaps,
         )
     finally:
         # Direct edge writes, sweeps, and ledger writes may partially succeed.
@@ -1931,8 +1991,13 @@ async def _stamp_snapshot_identity(
     repo_scope: str | None = None,
     node_set: list[str] | None = None,
     snapshot_facts: dict[str, str] | None = None,
+    relation_gaps: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Record the loaded snapshot's identity, delta, receipt and tag on the repository nodes.
+
+    ``relation_gaps`` are the relations of the snapshot this load could not
+    tie to one fact, by source repository (``_SnapshotScan.relation_gaps``): a
+    repository it does not name tied all of its own.
 
     With repo_scope only that member is stamped: the other members of the
     snapshot have not loaded yet, and a stamp would make their load skip.
@@ -1956,6 +2021,7 @@ async def _stamp_snapshot_identity(
             last_mapping_version=CODE_GRAPH_MAPPING_VERSION,
             last_delta=delta,
             last_receipt=last_receipt,
+            last_relation_gaps=(relation_gaps or {}).get(repo) or empty_relation_gaps(),
             snapshot_facts=(snapshot_facts or {}).get(repo),
             belongs_to_set=list(node_set) if node_set else None,
             source_node_set=source_node_set,

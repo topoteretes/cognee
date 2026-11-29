@@ -7,6 +7,7 @@
 """
 
 import json
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -17,6 +18,7 @@ from cognee.modules.retrieval.code_retriever import (
     CodeSearchValidationError,
     invalidate_code_graph_snapshot_cache,
 )
+from cognee.tests.utils.mermaid_check import assert_mermaid_well_formed
 
 REPO = "shop"
 
@@ -448,8 +450,8 @@ async def test_test_plan_rejects_a_change_it_cannot_read(config, param):
     assert (error.value.error_code, error.value.error_param) == ("invalid_argument", param)
 
 
-def test_the_new_operations_draw_no_diagram():
-    for operation in ("test_plan", "rules_for_file", "rule_proposals"):
+def test_the_stored_answer_operations_draw_no_diagram():
+    for operation in ("rules_for_file", "rule_proposals"):
         with pytest.raises(CodeSearchValidationError):
             CodeRetriever(config={"operation": operation, "diagram": "mermaid"})
 
@@ -793,3 +795,523 @@ async def test_stored_answers_stay_out_of_fact_operations_and_counts():
     )
 
     assert stored["counts"] == plain["counts"]
+
+
+# --- impact by area ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dependents_are_counted_by_repository_area_kind_and_depth():
+    plan = await _code(operation="test_plan", diff=DIFF)
+
+    clean, lonely = plan["symbols"]
+    # load (1 hop), handle and the test file (2), the route (3), the client call
+    # reaching it (4) and the symbol making that call (5). An area is the
+    # repository and the first directory of the file in it.
+    assert clean["dependents_by"] == {
+        "repo": {REPO: 5, "web": 1},
+        "area": {REPO: 3, f"{REPO}/app": 1, f"{REPO}/tests": 1, "web/app": 1},
+        "kind": {"route": 2, "symbol": 3, "test_ref": 1},
+        "depth": {"1": 1, "2": 2, "3": 1, "4": 1, "5": 1},
+    }
+    empty = {"repo": {}, "area": {}, "kind": {}, "depth": {}}
+    assert clean["ambiguous_dependents_by"] == empty
+    assert lonely["dependents_by"] == empty
+    for symbol in plan["symbols"]:
+        for grouping in symbol["dependents_by"].values():
+            assert sum(grouping.values()) == symbol["dependents"]
+    # The change as a whole: lonely has no dependents, so it is clean's.
+    assert plan["impact"] == {
+        "dependents": 6,
+        "direct_dependents": 1,
+        "ambiguous_dependents": 0,
+        "ambiguous_direct_dependents": 0,
+        "dependents_by": clean["dependents_by"],
+        "ambiguous_dependents_by": empty,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_impact_of_a_change_counts_each_dependent_once_and_no_changed_symbol():
+    plan = await _code(
+        operation="test_plan", locations=[_line("util.py", 2), _line("service.py", 2)]
+    )
+
+    load, clean = plan["symbols"]
+    assert (load["name"], load["dependents"]) == ("service.load", 5)
+    assert (clean["name"], clean["dependents"]) == ("util.clean", 6)
+    # load depends on clean, and both changed: the change has load's five dependents.
+    assert plan["impact"]["dependents"] == 5
+    assert plan["impact"]["dependents_by"]["depth"] == {"1": 2, "2": 1, "3": 1, "4": 1}
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_dependents_are_grouped_apart():
+    plan = await _code(
+        extra_edges=AMBIGUOUS_EDGES, operation="test_plan", locations=[_line("web/a.ts", 2)]
+    )
+
+    (symbol,) = plan["symbols"]
+    # lonely calls it for certain; load and what reaches load may mean its twin.
+    assert (symbol["dependents"], symbol["ambiguous_dependents"]) == (7, 6)
+    assert symbol["dependents_by"]["depth"] == {"1": 2, "2": 2, "3": 1, "4": 1, "5": 1}
+    assert symbol["ambiguous_dependents_by"] == {
+        "repo": {REPO: 5, "web": 1},
+        "area": {REPO: 3, f"{REPO}/app": 1, f"{REPO}/tests": 1, "web/app": 1},
+        "kind": {"route": 2, "symbol": 3, "test_ref": 1},
+        "depth": {"1": 1, "2": 2, "3": 1, "4": 1, "5": 1},
+    }
+    assert plan["impact"]["ambiguous_dependents_by"] == symbol["ambiguous_dependents_by"]
+
+
+@pytest.mark.asyncio
+async def test_where_to_look_groups_the_dependents_of_each_place():
+    result = await _code([_review_node()], operation="review", locations=[_line("util.py", 2)])
+
+    where = result["where_to_look"]
+    clean, far, old = where["places"]
+    assert clean["dependents_by"] == where["changed_symbols"][0]["dependents_by"]
+    assert clean["dependents_by"]["area"] == {REPO: 3, f"{REPO}/tests": 1}
+    assert where["impact"]["dependents"] == clean["dependents"] == 4
+    # A place that is no changed symbol has no counts.
+    assert (far["dependents_by"], old["ambiguous_dependents_by"]) == (None, None)
+
+
+# --- blind spots ---------------------------------------------------------------
+
+QUALITY = {
+    "files_seen": 9,
+    "files_parsed": 6,
+    "skipped_sample": [".git/ (glob: **/.git/**)", "vendor/lib.py (glob: **/vendor/**)"],
+    "parse_errors": 1,
+    "parse_error_sample": [{"extractor": "python", "file": "broken.py", "msg": "syntax error"}],
+    "census": {
+        "excluded_kinds": {".zig": 2},
+        "top_skip_causes": [{"cause": "claimed by python, no facts emitted", "count": 1}],
+    },
+}
+
+
+def _repository(**fields):
+    return (
+        "repo",
+        {"type": "CodeRepository", "name": REPO, "last_snapshot_id": "sha256:now", **fields},
+    )
+
+
+@pytest.mark.asyncio
+async def test_blind_spots_say_what_the_graph_did_not_see_of_the_change():
+    plan = await _code(
+        [
+            _repository(
+                last_receipt=json.dumps({"enola_version": "0.5.4", "quality": QUALITY}),
+                last_relation_gaps={
+                    "unresolved": {"imports": 4, "calls": 0},
+                    "ambiguous": {"calls": 1},
+                    "ambiguous_kept": {},
+                    "malformed": 0,
+                },
+            ),
+            _node(
+                "account",
+                "CodeExtractionAccount",
+                "python:calls",
+                unresolved_calls=7,
+                unresolved_imports=0,
+                parsed_with_errors=["util.py"],
+            ),
+        ],
+        operation="test_plan",
+        locations=[
+            _line("util.py", 2),
+            _line("native/fast.zig", 1),
+            _line("/work/shop/broken.py", 3),
+            _line("vendor/lib.py", 1),
+            _line("notes.md", 1),
+        ],
+    )
+
+    assert [entry["reason"] for entry in plan["files_without_symbols"]] == ["not_in_graph"] * 4
+    spots = plan["blind_spots"]
+    assert spots["repositories"] == [
+        {
+            "repo": REPO,
+            "files": {"seen": 9, "parsed": 6, "not_parsed": 3},
+            "skip_causes": QUALITY["census"]["top_skip_causes"],
+            "excluded_kinds": {".zig": 2},
+            "parse_errors": 1,
+            "parse_error_sample": QUALITY["parse_error_sample"],
+            # Zero counts are not listed.
+            "relations": {"unresolved": {"imports": 4}, "ambiguous": {"calls": 1}},
+            "extraction": [
+                {"name": "python:calls", "unresolved_calls": 7, "parsed_with_errors": ["util.py"]}
+            ],
+        }
+    ]
+    # Only the files a receipt names a cause for: notes.md stays unexplained.
+    assert [(spot["file"], spot["cause"], spot["detail"]) for spot in spots["files"]] == [
+        (
+            "native/fast.zig",
+            "no_extractor",
+            "enola has no extractor for .zig files (2 in this repository)",
+        ),
+        ("/work/shop/broken.py", "parse_error", "python: syntax error"),
+        ("vendor/lib.py", "ignored", "glob: **/vendor/**"),
+        ("util.py", "parsed_with_errors", "python:calls read it only in part"),
+    ]
+    assert spots["files"][0]["statement"] == (
+        "native/fast.zig has no symbols in the graph because enola did not parse it: "
+        "enola has no extractor for .zig files (2 in this repository)."
+    )
+
+
+@pytest.mark.asyncio
+async def test_blind_spots_are_empty_for_a_fully_seen_repository_and_say_what_is_unknown():
+    seen = await _code(
+        [
+            _repository(
+                last_receipt={"quality": {"files_seen": 4, "files_parsed": 4, "parse_errors": 0}},
+                last_relation_gaps={
+                    "unresolved": {},
+                    "ambiguous": {},
+                    "ambiguous_kept": {},
+                    "malformed": 0,
+                },
+            )
+        ],
+        operation="test_plan",
+        locations=[_line("util.py", 2)],
+    )
+    assert seen["blind_spots"] == {"repositories": [], "files": []}
+
+    # NODES' repository node was written without a receipt or relation counts.
+    older = await _code([_review_node()], operation="review", locations=[_line("util.py", 2)])
+    assert older["where_to_look"]["blind_spots"] == {
+        "repositories": [{"repo": REPO, "not_recorded": ["quality", "relations"]}],
+        "files": [],
+    }
+
+
+# --- diagrams ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_test_plan_draws_the_change_with_its_tests_and_endpoints():
+    plan = await _code(operation="test_plan", diff=DIFF, diagram="mermaid")
+
+    diagram = plan["diagram"]
+    source = diagram["source"]
+    counts = assert_mermaid_well_formed(source)
+    assert (diagram["format"], diagram["view"]) == ("mermaid", "change")
+    assert (counts["nodes"], counts["edges"]) == (diagram["nodes"], diagram["edges"])
+    assert diagram["bound"] == {
+        "diagram_depth": 1,
+        "diagram_max_nodes": 40,
+        "diagram_max_edges": 120,
+    }
+    # The changed symbols by coverage, the endpoint, the test file, the direct dependent.
+    assert '(["util.clean (changed)"])' in source
+    assert '(["util.lonely (changed, no test)"])' in source
+    assert '>"GET /items"]' in source and '["tests/test_service.py"]' in source
+    assert diagram["drawn"] == {"changed": 2, "endpoints": 1, "tests": 1, "dependents": 1}
+    # Stored relations between drawn nodes; the endpoint's handler and the
+    # test's way to the change run through nodes one hop further, not drawn.
+    assert re.search(r'n\d+ -- "calls" --> n0\n', source)
+    assert source.count('-- "2 hops" -->') == 1 and source.count('-- "calls" -->') == 2
+    for role in ("changed", "untested", "endpoint", "test", "dependent", "collapsed", "note"):
+        assert f"classDef {role} " in source
+    # Grouped by package, and what is not drawn is counted, in the block and the picture.
+    assert 'subgraph repo0["shop"]' in source and 'subgraph repo2["shop/tests"]' in source
+    assert diagram["not_drawn"] == {
+        "nodes": 3,
+        "beyond_diagram_depth": 3,
+        "over_diagram_max_nodes": 0,
+        "edges": 0,
+    }
+    # handle, the symbol making the client call, and the client route.
+    assert diagram["collapsed"] == [
+        {"group": group, "count": 1, "changed": 0, "endpoints": 0, "tests": 0, "dependents": 1}
+        for group in (REPO, f"{REPO}/app", "web/app")
+    ]
+    assert '["+1 more in shop"]' in source and '["+1 more in web/app"]' in source
+    assert '["Not drawn: 3 dependent(s) more than 1 hop(s) away"]' in source
+    assert set(diagram["legend"]) >= {"changed", "untested", "test", "endpoint", "ambiguous"}
+
+    again = await _code(operation="test_plan", diff=DIFF, diagram=True)
+    assert again["diagram"]["source"] == source
+    assert "diagram" not in await _code(operation="test_plan", diff=DIFF)
+
+
+@pytest.mark.asyncio
+async def test_a_deeper_diagram_draws_the_relations_the_walk_followed():
+    plan = await _code(operation="test_plan", diff=DIFF, diagram="mermaid", diagram_depth=10)
+
+    diagram = plan["diagram"]
+    assert_mermaid_well_formed(diagram["source"])
+    assert diagram["not_drawn"]["nodes"] == 0 and diagram["collapsed"] == []
+    assert "Not drawn" not in diagram["source"] and "more in" not in diagram["source"]
+    for relation in ("calls", "handled_by", "reaches_route", "makes_request"):
+        assert f'-- "{relation}" -->' in diagram["source"]
+    assert "hops" not in diagram["source"]
+
+
+@pytest.mark.asyncio
+async def test_a_bound_collapses_what_it_leaves_out_and_says_how_much():
+    plan = await _code(
+        operation="test_plan",
+        locations=[_line("util.py", 2), _line("util.py", 7), _line("service.py", 2)],
+        diagram="mermaid",
+        diagram_depth=10,
+        diagram_max_nodes=4,
+        diagram_max_edges=1,
+    )
+
+    diagram = plan["diagram"]
+    counts = assert_mermaid_well_formed(diagram["source"])
+    # Three changed symbols and the endpoint are drawn; the rest is counted.
+    assert diagram["drawn"] == {"changed": 3, "endpoints": 1, "tests": 0, "dependents": 0}
+    assert diagram["not_drawn"]["over_diagram_max_nodes"] == 4
+    assert diagram["not_drawn"]["edges"] > 0 and counts["edges"] == 1
+    assert sum(entry["count"] for entry in diagram["collapsed"]) == 4
+    assert sum(entry["tests"] for entry in diagram["collapsed"]) == 1
+    assert "4 node(s) over the limit of 4" in diagram["source"]
+    assert "edge(s) over the limit of 1" in diagram["source"]
+    # Every dependent of the change is either drawn or counted.
+    assert (
+        diagram["drawn"]["dependents"]
+        + diagram["drawn"]["tests"]
+        + diagram["drawn"]["endpoints"]
+        + diagram["not_drawn"]["nodes"]
+        == plan["impact"]["dependents"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_reference_is_drawn_dashed_and_a_type_with_its_part():
+    plan = await _code(
+        extra_edges=AMBIGUOUS_EDGES,
+        operation="test_plan",
+        locations=[_line("web/a.ts", 2), _line("util.py", 10)],
+        diagram="mermaid",
+    )
+
+    source = plan["diagram"]["source"]
+    assert_mermaid_well_formed(source)
+    # The test file may reach it, through the ambiguous reference: not "no test".
+    assert '(["web.format (changed, name shared by 1 other)"])' in source
+    assert '-. "calls (ambiguous)" .->' in source
+    assert "classDef ambiguous stroke-dasharray:5 5" in source
+    # load calls Box.get, a method of the changed class.
+    assert '(["util.Box.get (part of a changed type)"])' in source
+    assert '-- "has_method" -->' in source
+
+    dot = await _code(
+        extra_edges=AMBIGUOUS_EDGES,
+        operation="test_plan",
+        locations=[_line("web/a.ts", 2)],
+        diagram="dot",
+    )
+    assert dot["diagram"]["format"] == "dot"
+    assert 'label="calls (ambiguous)" style=dashed' in dot["diagram"]["source"]
+    assert "subgraph cluster_0 {" in dot["diagram"]["source"]
+    assert 'label="shop/web";' in dot["diagram"]["source"]
+
+
+@pytest.mark.asyncio
+async def test_names_are_escaped_in_both_formats():
+    odd = _symbol("odd", 'Vec<T>.push "x" & #1', "odd dir/a.py", 1, 3)
+    caller = _symbol("caller", "caller", "odd dir/a.py", 5, 6)
+    config = {"operation": "test_plan", "locations": [_line("odd dir/a.py", 2)]}
+
+    mermaid = await _code(
+        [odd, caller], [("caller", "odd", "calls", {})], diagram="mermaid", **config
+    )
+    assert_mermaid_well_formed(mermaid["diagram"]["source"])
+    assert (
+        "Vec#lt;T#gt;.push #quot;x#quot; #38; #35;1 (changed, no test)"
+        in (mermaid["diagram"]["source"])
+    )
+    dot = await _code([odd, caller], [("caller", "odd", "calls", {})], diagram="dot", **config)
+    assert 'label="Vec<T>.push \\"x\\" & #1 (changed, no test)"' in dot["diagram"]["source"]
+
+
+@pytest.mark.asyncio
+async def test_review_with_a_change_draws_it_and_marks_what_a_finding_names():
+    result = await _code(
+        [_review_node()],
+        operation="review",
+        locations=[_line("util.py", 2), _line("service.py", 2)],
+        diagram="mermaid",
+    )
+
+    diagram = result["diagram"]
+    assert_mermaid_well_formed(diagram["source"])
+    assert diagram["view"] == "change"
+    assert '(["util.clean (changed, 2 finding(s))"])' in diagram["source"]
+    assert "classDef finding stroke:#d64545,stroke-width:4px" in diagram["source"]
+    assert "review: 2 changed symbol(s), dependents within 1 of 3 hop(s)" in diagram["source"]
+
+
+# --- the rules diagram ---------------------------------------------------------
+
+
+def _intent(node_id, name, repo=REPO, **props):
+    return _node(node_id, "CodeIntent", name, "enola/constraints/layers.yaml", repo=repo, **props)
+
+
+RULES = [
+    _intent("c_util", "component: util", intent_kind="component", component="util"),
+    _intent("c_service", "component: service", intent_kind="component", component="service"),
+    _intent("c_api", "component: api", intent_kind="component", component="api"),
+    _intent("c_free", "component: free", intent_kind="component", component="free"),
+    _intent(
+        "r_leaf",
+        "rule: util-stays-leaf",
+        intent_kind="rule",
+        rule="util-stays-leaf",
+        forbid="util",
+        to="service",
+        via="calls",
+        mode="ratchet",
+        because="helpers must not know the service layer",
+    ),
+    _intent(
+        "r_api",
+        "rule: api-not-store",
+        intent_kind="rule",
+        rule="api-not-store",
+        forbid_reach="api",
+        to="store",
+        mode="ratchet",
+    ),
+    _intent(
+        "r_only",
+        "rule: only-api-serves",
+        intent_kind="rule",
+        rule="only-api-serves",
+        allow="service",
+        only="api util",
+        via="calls",
+        mode="ratchet",
+    ),
+]
+BREACH = {
+    "title": "Constraint util-stays-leaf violated: util.clean -> service.load via calls",
+    "source": "constraints",
+    "evidence": [{"file": "util.py", "symbol": "util.clean", "fact": "service.load"}],
+}
+GONE = {"title": "Constraint old-rule violated: a -> b via imports", "source": "constraints"}
+
+
+@pytest.mark.asyncio
+async def test_review_draws_the_declared_rules_and_the_violated_one():
+    verdict = {
+        "status": "regressed",
+        "failures": [BREACH],
+        "advisories": [BREACH, GONE],
+        "diff": {"findings_new": [BREACH, FINDING]},
+    }
+    result = await _code([*RULES, _review_node(verdict)], operation="review", diagram="mermaid")
+
+    assert "where_to_look" not in result
+    diagram = result["diagram"]
+    source = diagram["source"]
+    counts = assert_mermaid_well_formed(source)
+    assert (diagram["view"], diagram["components"], diagram["rules"]) == ("rules", 4, 3)
+    # Four declared components, one named but not declared, and the rule of another form.
+    assert counts["nodes"] == diagram["nodes"] == 6
+    assert '[/"store (not a declared component)"\\]' in source and '[/"free"\\]' in source
+    # The violated rule: thick, crossed, red, with the offending relation.
+    assert (
+        '== "util-stays-leaf: must not reach via calls VIOLATED: '
+        'util.clean -#gt; service.load via calls" ==x' in source
+    )
+    assert "linkStyle 0 stroke:#d64545,stroke-width:3px" in source
+    assert '-- "api-not-store: must not reach" --x' in source
+    assert '["only-api-serves: allow"]' in source and source.count('-- "allow" -->') == 3
+    assert diagram["violated"] == [
+        {
+            "repo": REPO,
+            "rule": "util-stays-leaf",
+            "relations": ["util.clean -> service.load via calls"],
+        }
+    ]
+    # The verdict names a rule the graph no longer declares: said, not drawn.
+    assert diagram["violations_without_rule"] == [
+        {"repo": REPO, "rule": "old-rule", "relations": ["a -> b via imports"]}
+    ]
+    assert diagram["not_drawn"] == {"components": 0, "rules": 0}
+
+    dot = await _code([*RULES, _review_node(verdict)], operation="review", diagram="dot")
+    assert 'penwidth=3 arrowhead=tee color="#d64545"' in dot["diagram"]["source"]
+
+
+@pytest.mark.asyncio
+async def test_the_rules_diagram_is_bounded_and_says_what_it_left_out():
+    result = await _code(
+        [*RULES, _review_node()],
+        operation="review",
+        diagram="mermaid",
+        diagram_max_nodes=2,
+        diagram_max_edges=1,
+    )
+
+    diagram = result["diagram"]
+    assert_mermaid_well_formed(diagram["source"])
+    # The violated rule and its two components are drawn; api and free, and
+    # the other two rules, are counted.
+    assert '== "util-stays-leaf: must not reach via calls VIOLATED" ==x' in diagram["source"]
+    assert diagram["not_drawn"] == {"components": 2, "rules": 2}
+    assert (
+        '["Not drawn: 2 component(s) and 2 rule(s) over the limit of 2 nodes and 1 edges"]'
+        in diagram["source"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_view_chooses_the_diagram_of_a_review():
+    change = {"locations": [_line("util.py", 2)]}
+    rules = await _code(
+        [*RULES, _review_node()], operation="review", diagram="mermaid", view="rules", **change
+    )
+    assert rules["diagram"]["view"] == "rules" and "where_to_look" in rules
+    drawn = await _code(
+        [*RULES, _review_node()], operation="review", diagram="mermaid", view="change", **change
+    )
+    assert drawn["diagram"]["view"] == "change"
+
+    # No declaration in the graph: an empty block that says so.
+    empty = await _code([_review_node()], operation="review", diagram="mermaid")
+    assert (empty["diagram"]["source"], empty["diagram"]["nodes"]) == (None, 0)
+    assert empty["diagram"]["note"] == (
+        "No components or rules are declared in the indexed code graph."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"operation": "review", "diagram": "mermaid", "view": "change"},
+        {"operation": "review", "view": "rules"},
+        {"operation": "review", "diagram": "mermaid", "view": "flows"},
+        {"operation": "test_plan", "diagram": "mermaid", "view": "rules", "diff": DIFF},
+        {"operation": "explore", "name": "util.clean", "diagram": "mermaid", "view": "change"},
+    ],
+)
+async def test_a_view_the_operation_cannot_draw_is_rejected(config):
+    with pytest.raises(CodeSearchValidationError) as error:
+        await _code(**config)
+
+    assert (error.value.error_code, error.value.error_param) == ("invalid_argument", "view")
+
+
+@pytest.mark.asyncio
+async def test_capabilities_name_the_diagram_views_and_their_bounds():
+    capabilities = await _code(operation="capabilities")
+
+    assert capabilities["diagram_views"] == {
+        "review": ["change", "rules"],
+        "test_plan": ["change"],
+    }
+    assert capabilities["diagram_bounds"]["diagram_max_nodes"] == {"default": 40, "max": 200}
