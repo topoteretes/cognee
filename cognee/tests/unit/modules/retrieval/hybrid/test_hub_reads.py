@@ -123,7 +123,8 @@ def test_a_hub_is_read_to_twice_what_the_search_can_show_and_never_fewer_than_th
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("facts_reach", "nearest"), [(None, HUB_NEAREST_NODES_FLOOR), (55, 200), (400, 800)]
+    ("facts_reach", "nearest"),
+    [(None, HUB_NEAREST_NODES_FLOOR), (55, HUB_NEAREST_NODES_FLOOR), (600, 1200)],
 )
 async def test_the_nearest_nodes_are_asked_for_once_per_scored_collection(facts_reach, nearest):
     vectors = _vectors()

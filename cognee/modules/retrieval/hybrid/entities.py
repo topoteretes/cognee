@@ -61,7 +61,13 @@ HUB_RELATIONS = 1_000
 # candidates the search can show (``facts_reach``), and never fewer than this floor, so
 # a hub's edge bullets and the related facts are filled from them. A node farther than
 # these is not reached from a hub; a search that asks for a larger answer reads more.
-HUB_NEAREST_NODES_FLOOR = 200
+# 1,000 is the most a vector search serves through its index, so a default search reads
+# that many. Measured locally on a simulated graph of 960,000 nodes and 1.15 million
+# edges (a company with 80,000 relations, roles and cities with about 3,000 each), 13
+# questions with known answers, default answer: 321 right answers in the context at
+# 1,000, 299 at 200 and 298 at 500 or without the bound; median search 1.24 s, 0.73 s,
+# 0.86 s and 34.5 s.
+HUB_NEAREST_NODES_FLOOR = 1_000
 
 
 def hub_nearest_nodes(facts_reach: int | None) -> int:
