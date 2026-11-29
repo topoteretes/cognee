@@ -579,7 +579,8 @@ def main(argv=None):
     ap.add_argument("--titles", type=Path, default=None,
                     help="article titles, one per line, optionally 'title|field': read exactly these, in file "
                          "order, instead of drawing at random")
-    ap.add_argument("--extractor", choices=sorted(RENDERERS), default=DEFAULT_EXTRACTOR,
+    ap.add_argument("--extractor", choices=sorted(e for e in RENDERERS if e.startswith("wikiplain/")),
+                    default=DEFAULT_EXTRACTOR,
                     help="wikitext to markdown: wikiplain/2 renders value templates (convert, val, nowrap, frac, "
                          "circa, lang, abbr, math, start/end date, dts, birth/death date) as their text; "
                          "wikiplain/1 drops them (docmem.extract)")
