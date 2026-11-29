@@ -57,6 +57,51 @@ class CodeReview(DataPoint):
     metadata: dict = {"index_fields": []}
 
 
+class CodeRuleProposals(DataPoint):
+    """The latest ``enola constraints mine`` report of a repository (see ``rules.py``).
+
+    One node per repository, replaced by each mining run, linked to its
+    CodeRepository node by a ``proposes_rules`` edge and owned by the
+    repository's Data row, like CodeReview. ``candidates`` and ``suppressed``
+    are enola's own records of those types, ``report`` its ``mining-report``
+    header (the floors the run mined with). ``graph_snapshot_id`` is the
+    snapshot the code graph held when the candidates were mined.
+    """
+
+    name: str
+    repo: str
+    mined_at: str
+    enola_version: str
+    graph_snapshot_id: str
+    report: dict
+    candidates: list[dict]
+    suppressed: list[dict]
+    metadata: dict = {"index_fields": []}
+
+
+class CodeRulePlan(DataPoint):
+    """The latest ``enola plan`` answer for a repository's paths (see ``rules.py``).
+
+    One node per repository, replaced by each ``plan`` of paths, linked to its
+    CodeRepository node by a ``plans_rules`` edge and owned by the repository's
+    Data row. ``files`` maps each planned path to enola's answer for it: the
+    components the path belongs to with the declared rules that govern each.
+    enola read the rules from the declaration files of the working tree at
+    ``planned_at``; ``graph_snapshot_id`` is the code graph loaded then, and
+    ``snapshot`` enola's own note on the snapshot it read for the rest.
+    """
+
+    name: str
+    repo: str
+    planned_at: str
+    enola_version: str
+    graph_snapshot_id: str
+    constraints_declared: bool
+    snapshot: dict
+    files: dict[str, dict]
+    metadata: dict = {"index_fields": []}
+
+
 class CodeGraphEntity(DataPoint):
     """Common shape of every enola fact mapped into the graph.
 

@@ -38,6 +38,7 @@ from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.graph.config import get_graph_context_config
 from cognee.modules.retrieval.base_retriever import BaseRetriever
+from cognee.modules.retrieval.code_diff import parse_unified_diff
 from cognee.modules.retrieval.code_graph_diagram import DIAGRAM_FORMATS, render_result_diagram
 from cognee.modules.retrieval.code_search_index import CodeSearchIndex, query_terms
 
@@ -78,7 +79,12 @@ _KIND_BY_TYPE = {
 }
 _TYPE_BY_KIND = {kind: node_type for node_type, kind in _KIND_BY_TYPE.items()}
 _FLOW_TYPE = "CodeFlow"
+# Answers of enola analyses kept on the graph (tasks/code_graph/review.py and
+# rules.py), one node per repository: no facts, each read by one operation.
 _REVIEW_TYPE = "CodeReview"
+_RULE_PROPOSALS_TYPE = "CodeRuleProposals"
+_RULE_PLAN_TYPE = "CodeRulePlan"
+_STORED_ANSWER_TYPES = (_REVIEW_TYPE, _RULE_PROPOSALS_TYPE, _RULE_PLAN_TYPE)
 # The kinds node_types/kinds filters accept: flows are not facts, so no
 # fact-shaped operation can select them.
 _FACT_TYPE_BY_KIND = {
@@ -99,6 +105,9 @@ _OPERATIONS = {
     "delta",
     "review",
     "locate",
+    "test_plan",
+    "rules_for_file",
+    "rule_proposals",
     "capabilities",
     "search",
     "neighbors",
@@ -116,7 +125,22 @@ _UNDRAWABLE_OPERATIONS = {
     "ask",
     "review",
     "locate",
+    "test_plan",
+    "rules_for_file",
+    "rule_proposals",
 }
+# How many hops of dependents the operations that take a change follow by
+# default: test_plan as far as the plugin's test plan asked enola's impact
+# (6), review's "where to look" as far as enola's impact goes unasked (3).
+_TEST_PLAN_DEPTH = 6
+_WHERE_TO_LOOK_DEPTH = 3
+_CHANGE_MAX_DEPTH = 10
+# enola's rule for the endpoints a change reaches: a handler reaches the
+# change through these relations, at most twenty of them deep.
+_ENDPOINT_RELATIONS = frozenset({"calls", "instantiates", "injects"})
+_ENDPOINT_WALK_MAX_DEPTH = 20
+# Where a client writes an accepted rule proposal.
+_RULES_DIRECTORY = "enola/constraints"
 # Edges that say where a fact lives rather than what it does. hubs and ask's
 # neighbourhood skip them unless relation_types names them (has_method stays:
 # a type's methods are its behaviour).
@@ -471,6 +495,17 @@ class _CodeGraphSnapshot:
         # The stored `enola check` verdicts (CodeReview nodes), one per
         # repository: no fact either, read only by the review operation.
         self.reviews: dict[str, dict[str, Any]] = {}
+        # The stored `constraints mine` candidates and `plan` answers, held
+        # aside the same way for rule_proposals and rules_for_file.
+        self.rule_proposals: dict[str, dict[str, Any]] = {}
+        self.rule_plans: dict[str, dict[str, Any]] = {}
+        held_aside = {
+            "CodeRepository": self.repositories,
+            _FLOW_TYPE: self.flows,
+            _REVIEW_TYPE: self.reviews,
+            _RULE_PROPOSALS_TYPE: self.rule_proposals,
+            _RULE_PLAN_TYPE: self.rule_plans,
+        }
         for item in raw_nodes or []:
             if not isinstance(item, (tuple, list)) or len(item) != 2:
                 continue
@@ -485,17 +520,9 @@ class _CodeGraphSnapshot:
             if doc is not _MISSING and not (isinstance(doc, str) and doc.strip()):
                 del properties["doc"]
             node_type = properties.get("type")
-            if node_type == "CodeRepository":
+            if node_type in held_aside:
                 properties["id"] = node_id
-                self.repositories[node_id] = properties
-                continue
-            if node_type == _FLOW_TYPE:
-                properties["id"] = node_id
-                self.flows[node_id] = properties
-                continue
-            if node_type == _REVIEW_TYPE:
-                properties["id"] = node_id
-                self.reviews[node_id] = properties
+                held_aside[node_type][node_id] = properties
                 continue
             if node_type not in CODE_NODE_TYPES:
                 continue
@@ -1391,6 +1418,137 @@ def _symbol_declarations(graph: _CodeGraphSnapshot, node_id: str) -> list[dict[s
     return symbols
 
 
+def _stored_paths(stored: Iterable[str], file_path: str) -> list[str]:
+    """The stored paths a caller's path names.
+
+    The path itself, or, for an absolute path, the stored paths it ends with:
+    among several, the longest.
+    """
+    matches = [
+        one
+        for one in stored
+        if file_path == one or (_ABSOLUTE_PATH.match(file_path) and file_path.endswith("/" + one))
+    ]
+    longest = max(map(len, matches), default=0)
+    return [one for one in matches if len(one) == longest]
+
+
+def _line_runs(lines: Iterable[int]) -> list[tuple[int, int]]:
+    """Ascending line numbers as ``(start, end)`` runs of consecutive lines."""
+    runs: list[tuple[int, int]] = []
+    for line in lines:
+        if runs and line == runs[-1][1] + 1:
+            runs[-1] = (runs[-1][0], line)
+        else:
+            runs.append((line, line))
+    return runs
+
+
+def _innermost_at(spans: list[tuple], line: int) -> list[tuple]:
+    """The spans holding a line that hold no other span holding it (locate's rule)."""
+    holding = [span for span in spans if span[0] <= line <= span[1]]
+    return [
+        span
+        for span in holding
+        if not any(
+            span[0] <= other[0] and other[1] <= span[1] and other[:2] != span[:2]
+            for other in holding
+        )
+    ]
+
+
+def _reverse_depths(
+    graph: _CodeGraphSnapshot,
+    seeds: Iterable[str],
+    *,
+    max_depth: int,
+    relation_types: frozenset[str] | None = None,
+) -> dict[str, int]:
+    """Every node that reaches the seeds, with its hop count; the seeds are at 0.
+
+    ``relation_types`` None follows every relation except ``evidences``: an
+    insight citing a symbol is a finding about it, not code that depends on it
+    (enola's own impact walk has no insight nodes).
+    """
+    depths = {node_id: 0 for node_id in seeds}
+    queue = deque(depths)
+    while queue:
+        node_id = queue.popleft()
+        depth = depths[node_id]
+        if depth >= max_depth:
+            continue
+        for edge in graph.reverse.get(node_id, ()):
+            if relation_types is None:
+                if edge["type"] == "evidences":
+                    continue
+            elif edge["type"] not in relation_types:
+                continue
+            if edge["source_id"] not in depths:
+                depths[edge["source_id"]] = depth + 1
+                queue.append(edge["source_id"])
+    return depths
+
+
+def _proposal_id(candidate: Mapping[str, Any]) -> str:
+    """A short stable id of a mined candidate: enola's ``identity``, hashed."""
+    identity = str(candidate.get("identity") or candidate.get("yaml") or "")
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:10]
+
+
+def _proposal_rule_name(candidate: Mapping[str, Any]) -> str:
+    """The file name of a candidate's rule: its first rule id, made path-safe."""
+    fallback = "mined-" + _proposal_id(candidate)
+    found = re.search(
+        r'^\s*-\s*id:\s*"?([^"\n]+)"?\s*$', str(candidate.get("yaml") or ""), re.MULTILINE
+    )
+    name = found.group(1) if found else fallback
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or fallback
+
+
+def _short_symbol_name(name: Any) -> str:
+    return str(name or "").rsplit("/", 1)[-1].rsplit(".", 1)[-1].casefold()
+
+
+def _related_lessons(
+    candidate: Mapping[str, Any], lessons: list[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """The lessons that mention a file or a symbol of the candidate's evidence.
+
+    A candidate is about its ``exceptions`` and ``witnesses``: their files,
+    and their symbols' short names of four characters or more. A lesson
+    relates when one of its ``files`` is one of those files (or one path ends
+    with the other), or when one of its ``symbols`` has one of those short
+    names, or its ``body`` holds one as a whole word.
+    """
+    files, names = set(), set()
+    for field in ("exceptions", "witnesses"):
+        for item in _mappings(candidate.get(field)):
+            if item.get("file"):
+                files.add(str(item["file"]).casefold())
+            short = _short_symbol_name(item.get("name"))
+            if len(short) >= 4:
+                names.add(short)
+    related = []
+    for lesson in lessons:
+        lesson_files = {str(path).casefold() for path in lesson.get("files") or []}
+        lesson_names = {
+            _short_symbol_name(symbol.get("name")) for symbol in _mappings(lesson.get("symbols"))
+        }
+        body = str(lesson.get("body") or "").casefold()
+        same_file = any(
+            one == other or one.endswith("/" + other) or other.endswith("/" + one)
+            for one in files
+            for other in lesson_files
+        )
+        same_name = bool(names & lesson_names) or any(
+            re.search(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])", body)
+            for name in names
+        )
+        if same_file or same_name:
+            related.append(_normalize_value(dict(lesson)))
+    return related
+
+
 def _check_stamp(
     same: list[dict[str, Any]],
     *,
@@ -1537,7 +1695,7 @@ class CodeRetriever(BaseRetriever):
         async def load() -> _CodeGraphSnapshot:
             graph_engine = await get_graph_engine()
             nodes, edges = await graph_engine.get_filtered_graph_data(
-                [{"type": [*CODE_NODE_TYPES, "CodeRepository", _REVIEW_TYPE]}]
+                [{"type": [*CODE_NODE_TYPES, "CodeRepository", *_STORED_ANSWER_TYPES]}]
             )
             return _CodeGraphSnapshot(nodes, edges)
 
@@ -1550,7 +1708,10 @@ class CodeRetriever(BaseRetriever):
             )
         snapshot = await self._snapshot()
         handler = getattr(self, f"_{self.operation}")
-        result = handler(snapshot, query or "")
+        # Off the event loop: an operation walks the graph once per seed or per
+        # changed symbol, which on a large graph takes long enough to stall
+        # other requests. Handlers only read the snapshot.
+        result = await asyncio.to_thread(handler, snapshot, query or "")
         if self.diagram_format is not None:
             result["diagram"] = render_result_diagram(result, self.diagram_format)
         return result
@@ -2492,7 +2653,7 @@ class CodeRetriever(BaseRetriever):
         return hit
 
     def _review(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
-        """The stored `enola check` verdict of each repository.
+        """The stored `enola check` verdict of each repository, and where to look.
 
         Reads the CodeReview nodes analyze_code_repo's check writes; enola is
         never run here. ``graph_snapshot_id`` is the code graph the repository
@@ -2500,6 +2661,34 @@ class CodeRetriever(BaseRetriever):
         now: when they differ the graph was reloaded since. A non-empty
         ``rule_files_changed`` means the reviewed change touched the files
         that decide its own grade. A repository never checked has no entry.
+
+        With the change under review (``diff``, a unified diff, and/or
+        ``locations``, as ``test_plan`` takes them) the result also carries
+        ``where_to_look``, computed from the graph and the stored verdicts:
+
+        - ``changed_symbols``: the symbols the change touches (see
+          ``_changed_symbols``), each with ``dependents`` and
+          ``direct_dependents``, what reaches it within ``max_depth`` hops
+          (default 3, at most 10) and in one, and ``findings``: the failures
+          and new findings of its repository's stored verdict whose evidence
+          names it, each ``{"list", "index", "source", "title"}`` pointing
+          into ``verdict[list]`` (``failures``) or ``verdict["diff"][list]``
+          (``findings_new``).
+        - ``places``: what has a reason to be read, most depended-on first
+          (dependents, then direct dependents, then findings; ties by repo,
+          file, line and name): the changed symbols with a dependent or a
+          finding, the other symbols a failure or new finding names, and the
+          symbols the verdict says the change removed
+          (``verdict["diff"]["facts_removed"]``). Each is ``{"symbol", "repo",
+          "file", "line", "changed", "removed", "dependents",
+          "direct_dependents", "findings"}``; the counts are None for a place
+          that is no changed symbol. Every place is listed.
+        - ``files_without_symbols`` and ``not_determined`` as in ``test_plan``;
+          a repository with changed symbols and no stored verdict is listed in
+          ``not_determined`` (its findings are unknown, not absent).
+
+        How often a symbol was fixed before is git history, which the graph
+        does not hold: the ``touched`` analysis answers that.
         """
         repo_filter = self.config.get("repo") or self.config.get("name") or query or ""
         repo_filter = str(repo_filter).strip().casefold()
@@ -2528,7 +2717,800 @@ class CodeRetriever(BaseRetriever):
                     "verdict": _normalize_value(node.get("verdict")),
                 }
             )
-        return {"operation": "review", "reviews": reviews}
+        result = {"operation": "review", "reviews": reviews}
+        changes = self._changes()
+        if changes:
+            result["where_to_look"] = self._where_to_look(graph, changes, repo_filter, reviews)
+        return result
+
+    def _where_to_look(
+        self,
+        graph: _CodeGraphSnapshot,
+        changes: list[dict[str, Any]],
+        repo_filter: str,
+        reviews: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        max_depth = self._change_depth(_WHERE_TO_LOOK_DEPTH)
+        symbols, outside = self._changed_symbols(graph, changes, repo_filter)
+        not_determined = self._shared_name_notes(symbols)
+
+        # (repo, symbol name, file) -> the findings naming it, and the removed symbols.
+        named: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        lines: dict[tuple[str, str, str], Any] = {}
+        removed: dict[tuple[str, str, str], Any] = {}
+        reviewed = set()
+        for review in reviews:
+            repo = review["repo"]
+            reviewed.add(repo)
+            verdict = review["verdict"] if isinstance(review["verdict"], dict) else {}
+            diff = verdict.get("diff") if isinstance(verdict.get("diff"), dict) else {}
+            for list_name, findings in (
+                ("failures", verdict.get("failures")),
+                ("findings_new", diff.get("findings_new")),
+            ):
+                for index, finding in enumerate(findings if isinstance(findings, list) else []):
+                    if not isinstance(finding, Mapping):
+                        continue
+                    reference = {
+                        "list": list_name,
+                        "index": index,
+                        "source": finding.get("source"),
+                        "title": finding.get("title"),
+                    }
+                    for evidence in _mappings(finding.get("evidence")):
+                        if not evidence.get("symbol") or not evidence.get("file"):
+                            continue
+                        key = (repo, str(evidence["symbol"]), str(evidence["file"]))
+                        lines.setdefault(key, evidence.get("line"))
+                        if reference not in named[key]:
+                            named[key].append(reference)
+            for fact in _mappings(diff.get("facts_removed")):
+                if fact.get("kind") == "symbol" and fact.get("name"):
+                    key = (repo, str(fact["name"]), str(fact.get("file") or ""))
+                    removed.setdefault(key, fact.get("line"))
+
+        places: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+        def place(key: tuple[str, str, str], line: Any) -> dict[str, Any]:
+            return places.setdefault(
+                key,
+                {
+                    "symbol": key[1],
+                    "repo": key[0],
+                    "file": key[2],
+                    "line": line,
+                    "changed": False,
+                    "removed": False,
+                    "dependents": None,
+                    "direct_dependents": None,
+                    "findings": [],
+                },
+            )
+
+        for symbol in symbols:
+            depths = _reverse_depths(
+                graph, self._impact_seeds(graph, [symbol["node_id"]]), max_depth=max_depth
+            )
+            symbol["dependents"] = sum(1 for depth in depths.values() if depth > 0)
+            symbol["direct_dependents"] = sum(1 for depth in depths.values() if depth == 1)
+            key = (symbol["repo"], symbol["name"], symbol["file"])
+            symbol["findings"] = list(named.get(key, ()))
+            if symbol["dependents"] or symbol["findings"]:
+                entry = place(key, symbol["line"])
+                entry.update(
+                    changed=True,
+                    dependents=symbol["dependents"],
+                    direct_dependents=symbol["direct_dependents"],
+                )
+        for key, findings in named.items():
+            place(key, lines[key])["findings"] = list(findings)
+        for key, line in removed.items():
+            place(key, line)["removed"] = True
+
+        for repo in sorted({symbol["repo"] for symbol in symbols} - reviewed):
+            not_determined.append(
+                {
+                    "what": "findings",
+                    "repo": repo,
+                    "reason": "no check verdict is stored for this repository; run the check "
+                    "analysis to have its findings here",
+                }
+            )
+        return {
+            "max_depth": max_depth,
+            "changed_symbols": symbols,
+            "places": sorted(
+                places.values(),
+                key=lambda entry: (
+                    -(entry["dependents"] or 0),
+                    -(entry["direct_dependents"] or 0),
+                    -len(entry["findings"]),
+                    entry["repo"],
+                    entry["file"],
+                    entry["line"] or 0,
+                    entry["symbol"],
+                ),
+            ),
+            "files_without_symbols": outside,
+            "not_determined": not_determined,
+        }
+
+    def _changes(self) -> list[dict[str, Any]]:
+        """The change a caller passed, per file: ``diff`` and/or ``locations``.
+
+        Each entry is ``{"file", "runs", "deletions", "deleted"}``: ``runs``
+        the changed line ranges, ``deletions`` the ``(line, count)`` runs of
+        removed lines that stood between unchanged ones (see code_diff), and
+        ``deleted`` a file the change removes. Empty when neither was passed.
+        """
+        changes = []
+        diff = self.config.get("diff")
+        if diff is not None:
+            if not isinstance(diff, str) or not diff.strip():
+                raise CodeSearchValidationError(
+                    "CODE diff must be the text of a unified diff.", param="diff"
+                )
+            try:
+                files = parse_unified_diff(diff)
+            except ValueError as error:
+                raise CodeSearchValidationError(
+                    f"CODE diff is not a unified diff: {error}.", param="diff"
+                ) from error
+            if not files:
+                raise CodeSearchValidationError(
+                    "CODE diff names no file (it has no '+++' line); pass the text of a "
+                    "unified diff, as `git diff` prints it.",
+                    param="diff",
+                )
+            changes.extend(
+                {
+                    "file": one.path.replace("\\", "/"),
+                    "runs": _line_runs(one.lines),
+                    "deletions": one.deletions,
+                    "deleted": one.deleted,
+                }
+                for one in files
+            )
+        changes.extend(
+            {
+                "file": location["file"],
+                "runs": [(location["start"], location["end"])],
+                "deletions": [],
+                "deleted": False,
+            }
+            for location in self._locate_locations()
+        )
+        return changes
+
+    def _change_depth(self, default: int) -> int:
+        return _bounded_int(
+            self.config.get("max_depth"),
+            field="max_depth",
+            default=default,
+            maximum=_CHANGE_MAX_DEPTH,
+        )
+
+    @staticmethod
+    def _changed_symbols(
+        graph: _CodeGraphSnapshot, changes: list[dict[str, Any]], repo_filter: str
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The symbols a change touches, and its files that touch none.
+
+        A changed line is credited to the innermost symbols holding it, by
+        locate's rule (a line in a method gives the method, not its class). A
+        symbol's span is ``[line, end_line]``, opened at enola's ``span_start``
+        when the fact has one (a decorator above a function). A run of removed
+        lines is credited only when one symbol holds the lines on both sides
+        of where it was: a deletion between two functions, or of a whole
+        function, changes neither neighbour. A file is found by the path the
+        graph stores, or an absolute path ending with it, as in locate.
+
+        A symbol is returned once per graph node, as locate's stamp with
+        ``node_id``, ``changed_lines`` (how many of the change's lines fell in
+        it) and ``name_shared_by``: how many other symbols of its repository
+        carry its name. The graph holds no reference enola could not tie to one
+        of several same-named symbols, so for such a symbol dependents, tests,
+        endpoints and flows may be incomplete.
+
+        Each file without a symbol is ``{"file", "reason"}``: ``deleted`` (the
+        change removes it), ``test_file`` (the graph knows it as test code: run
+        it itself), ``outside_symbols`` (its changed lines are in no symbol),
+        ``no_symbol_span`` (the graph has facts of the file but no symbol with
+        an ``end_line``, such as a markdown document: enola's ``locate`` then
+        takes the nearest declaration above, which is a guess this does not
+        make) or ``not_in_graph`` (the graph has nothing of that path:
+        configuration, a new or unindexed file).
+        """
+        spans: dict[str, dict[str, list[tuple]]] = defaultdict(lambda: defaultdict(list))
+        for node_id in graph.by_type.get("CodeSymbol", ()):
+            declarations = _symbol_declarations(graph, node_id)
+            span_start = _int_or_none(graph.properties_of(graph.nodes[node_id]).get("span_start"))
+            for declaration in declarations:
+                if (
+                    declaration["end_line"] is None
+                    or repo_filter not in declaration["repo"].casefold()
+                ):
+                    continue
+                first = declaration["line"]
+                if len(declarations) == 1 and span_start is not None and 1 <= span_start < first:
+                    first = span_start
+                spans[declaration["file"]][declaration["repo"]].append(
+                    (first, declaration["end_line"], node_id, declaration)
+                )
+
+        found: dict[str, dict[str, Any]] = {}
+        outside = []
+        for change in changes:
+            if change["deleted"]:
+                outside.append({"file": change["file"], "reason": "deleted"})
+                continue
+            stored = _stored_paths(spans, change["file"])
+            credited = 0
+
+            def credit(span: tuple, count: int) -> None:
+                nonlocal credited
+                credited += count
+                entry = found.setdefault(
+                    span[2], {**span[3], "node_id": span[2], "changed_lines": 0}
+                )
+                entry["changed_lines"] += count
+
+            for path in stored:
+                for repo_spans in spans[path].values():
+                    first = min(span[0] for span in repo_spans)
+                    last = max(span[1] for span in repo_spans)
+                    for start, end in change["runs"]:
+                        for line in range(max(start, first), min(end, last) + 1):
+                            for span in _innermost_at(repo_spans, line):
+                                credit(span, 1)
+                    for line, count in change["deletions"]:
+                        after = _innermost_at(repo_spans, line)
+                        for span in _innermost_at(repo_spans, line - 1):
+                            if span in after:
+                                credit(span, count)
+            if credited:
+                continue
+            known = {
+                graph.nodes[node_id].get("type")
+                for path in _stored_paths(graph.by_file, change["file"])
+                for node_id in graph.by_file[path]
+                if repo_filter in str(graph.nodes[node_id].get("repo") or "").casefold()
+            }
+            if stored:
+                reason = "outside_symbols"
+            elif "CodeTestReference" in known:
+                reason = "test_file"
+            elif known:
+                reason = "no_symbol_span"
+            else:
+                reason = "not_in_graph"
+            outside.append({"file": change["file"], "reason": reason})
+
+        symbols = sorted(found.values(), key=_symbol_order)
+        for symbol in symbols:
+            symbol["name_shared_by"] = sum(
+                1
+                for other_id in graph.by_name.get(symbol["name"], ())
+                if other_id != symbol["node_id"]
+                and graph.nodes[other_id].get("type") == "CodeSymbol"
+                and str(graph.nodes[other_id].get("repo") or "") == symbol["repo"]
+            )
+        return symbols, outside
+
+    @staticmethod
+    def _shared_name_notes(symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A ``not_determined`` entry for each changed symbol whose name others share."""
+        return [
+            {
+                "what": "references",
+                "symbol": symbol["name"],
+                "repo": symbol["repo"],
+                "file": symbol["file"],
+                "reason": f"{symbol['name_shared_by']} other symbol(s) of this repository are "
+                "named the same; a reference enola could not tie to one of them is not in the "
+                "graph, so its dependents, tests, endpoints and flows may be incomplete",
+            }
+            for symbol in symbols
+            if symbol["name_shared_by"]
+        ]
+
+    def _test_plan(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """What to test for a change, from the stored graph: no enola run, no LLM.
+
+        The change is ``diff`` (the text of a unified diff; its added lines and
+        the removed runs between unchanged lines decide, see code_diff) and/or
+        ``locations`` (``[{"file", "start", "end"}]``, as locate takes them).
+        ``repo`` narrows it to repositories whose name contains it. The graph's
+        lines are those of the last index: index the tree the diff is against
+        first, or lines that moved since name other symbols.
+        ``repositories`` gives each touched repository's ``graph_snapshot_id``.
+
+        ``symbols`` are the changed symbols (see ``_changed_symbols``), each with
+
+        - ``dependents`` / ``direct_dependents``: what reaches it within
+          ``max_depth`` hops (default 6, at most 10) and in one. The walk goes
+          back over every relation, as enola's ``impact`` does, from the symbol
+          and, for a type, its methods and constructor.
+        - ``tests``: the test files among those dependents (enola's
+          ``test_ref`` facts), ``{"file", "depth", "node_id"}``, nearest first.
+        - ``endpoints``: the served routes whose handler is the symbol or
+          reaches it through ``calls``, ``instantiates`` or ``injects`` (at most
+          20 deep, enola's rule), ``{"key", "method", "path", "handler", "repo",
+          "file", "line", "node_id", "depth", "callers"}``; ``depth`` is the
+          handler's distance, and ``callers`` are the client call sites the
+          graph ties to the route (``{"name", "repo", "file", "line", "via"}``).
+        - ``flows``: the flows through it, as ``flows`` (mode ``through``)
+          lists them: ``{"id", "enola_id", "name", "mechanism", "rank",
+          "entry", "via", "distance"}``.
+
+        ``untested`` lists the changed symbols no test file references within
+        ``max_depth`` hops and whose name no other symbol shares. A test
+        references a symbol by name: one that drives the code through a
+        router, a subprocess or reflection is invisible, so this means "no
+        test names a path to it", not "certainly untested". ``endpoints`` and
+        ``flows`` merge the per-symbol ones (``through``: the changed symbols
+        each passes through), nearest and best-ranked first. ``run_first`` is
+        every referencing test file once, ``{"file", "depth", "symbols"}``:
+        fewest hops to a changed symbol, then most changed symbols referenced,
+        then path. ``files_without_symbols`` are the changed files that touch
+        no symbol, each with its reason.
+
+        ``not_determined`` lists what the graph cannot say, never as "no test":
+        a changed symbol whose name another symbol shares (``references``), a
+        graph without flows or a flow walk cut at its cap (``flows``), served
+        routes whose handler the graph does not resolve (``endpoints``). No
+        list is cut.
+        """
+        changes = self._changes()
+        if not changes:
+            raise CodeSearchValidationError(
+                "CODE test_plan requires the change: diff (unified diff text) or locations.",
+                param="diff",
+            )
+        max_depth = self._change_depth(_TEST_PLAN_DEPTH)
+        repo_filter = (self._identifier_arg("repo") or "").casefold()
+        symbols, outside = self._changed_symbols(graph, changes, repo_filter)
+        not_determined = self._shared_name_notes(symbols)
+
+        handlers: dict[str, list[str]] = defaultdict(list)
+        unresolved_routes = []
+        for route_id in sorted(graph.by_type.get("ApiEndpoint", ()), key=graph.node_sort_key):
+            handled_by = [
+                edge["target_id"]
+                for edge in graph.forward.get(route_id, ())
+                if edge["type"] == "handled_by"
+            ]
+            for handler_id in handled_by:
+                handlers[handler_id].append(route_id)
+            route = graph.nodes[route_id]
+            properties = graph.properties_of(route)
+            if (
+                not handled_by
+                and properties.get("handler")
+                and properties.get("role") != "client"
+                and repo_filter in str(route.get("repo") or "").casefold()
+            ):
+                unresolved_routes.append(self._endpoint_key(graph, route_id))
+        if symbols and unresolved_routes:
+            not_determined.append(
+                {
+                    "what": "endpoints",
+                    "routes": unresolved_routes,
+                    "reason": f"{len(unresolved_routes)} served route(s) have a handler the "
+                    "graph ties to no symbol, so whether they reach the change is unknown",
+                }
+            )
+        if symbols and not graph.flows:
+            not_determined.append({"what": "flows", "reason": _NO_FLOWS_MESSAGE})
+
+        endpoints: dict[str, dict[str, Any]] = {}
+        flows: dict[str, dict[str, Any]] = {}
+        tests: dict[str, dict[str, Any]] = {}
+        for symbol in symbols:
+            node_id = symbol["node_id"]
+            seeds = self._impact_seeds(graph, [node_id])
+            depths = _reverse_depths(graph, seeds, max_depth=max_depth)
+            symbol["dependents"] = sum(1 for depth in depths.values() if depth > 0)
+            symbol["direct_dependents"] = sum(1 for depth in depths.values() if depth == 1)
+            symbol["tests"] = sorted(
+                (
+                    {
+                        "file": graph.file_of(graph.nodes[dependent])
+                        or str(graph.nodes[dependent].get("name") or ""),
+                        "depth": depth,
+                        "node_id": dependent,
+                    }
+                    for dependent, depth in depths.items()
+                    if graph.nodes[dependent].get("type") == "CodeTestReference"
+                ),
+                key=lambda test: (test["depth"], test["file"], test["node_id"]),
+            )
+            for test in symbol["tests"]:
+                entry = tests.setdefault(
+                    test["file"], {"file": test["file"], "depth": test["depth"], "symbols": []}
+                )
+                entry["depth"] = min(entry["depth"], test["depth"])
+                entry["symbols"].append(symbol["name"])
+
+            reach = _reverse_depths(
+                graph,
+                seeds,
+                max_depth=_ENDPOINT_WALK_MAX_DEPTH,
+                relation_types=_ENDPOINT_RELATIONS,
+            )
+            symbol["endpoints"] = sorted(
+                (
+                    {**self._endpoint(graph, route_id, handler_id), "depth": depth}
+                    for handler_id, depth in reach.items()
+                    for route_id in handlers.get(handler_id, ())
+                ),
+                key=lambda endpoint: (endpoint["depth"], endpoint["key"], endpoint["node_id"]),
+            )
+            for endpoint in symbol["endpoints"]:
+                entry = endpoints.setdefault(endpoint["node_id"], {**endpoint, "through": []})
+                entry["depth"] = min(entry["depth"], endpoint["depth"])
+                entry["through"].append(
+                    {"name": symbol["name"], "file": symbol["file"], "depth": endpoint["depth"]}
+                )
+
+            reached, truncated = graph.calls_reach(node_id)
+            through = graph.flows_reaching(node_id, reached)
+            symbol["flows"] = [
+                {
+                    key: value
+                    for key, value in graph.flow_summary(flow_id).items()
+                    if key in ("id", "enola_id", "name", "mechanism", "rank", "entry")
+                }
+                | {"via": through[flow_id][0], "distance": through[flow_id][1]}
+                for flow_id in sorted(
+                    through, key=lambda flow_id: (through[flow_id][1], graph.flow_rank_key(flow_id))
+                )
+            ]
+            for flow in symbol["flows"]:
+                entry = flows.setdefault(
+                    flow["id"],
+                    {key: value for key, value in flow.items() if key not in ("via", "distance")}
+                    | {"through": []},
+                )
+                entry["through"].append(symbol["name"])
+            if truncated:
+                not_determined.append(
+                    {
+                        "what": "flows",
+                        "symbol": symbol["name"],
+                        "repo": symbol["repo"],
+                        "file": symbol["file"],
+                        "reason": f"the walk over its callers stopped at {_FLOW_WALK_MAX_VISITED} "
+                        "symbols, so flows entering further up are not listed",
+                    }
+                )
+
+        current_snapshots = {
+            str(node.get("name") or ""): node.get("last_snapshot_id")
+            for node in graph.repositories.values()
+        }
+        return {
+            "operation": "test_plan",
+            "max_depth": max_depth,
+            "repositories": [
+                {"repo": repo, "graph_snapshot_id": current_snapshots.get(repo)}
+                for repo in sorted({symbol["repo"] for symbol in symbols})
+            ],
+            "symbols": symbols,
+            "untested": [
+                {key: symbol[key] for key in ("name", "repo", "file", "line", "node_id")}
+                for symbol in symbols
+                if not symbol["tests"] and not symbol["name_shared_by"]
+            ],
+            "endpoints": sorted(
+                endpoints.values(),
+                key=lambda endpoint: (endpoint["depth"], endpoint["key"], endpoint["node_id"]),
+            ),
+            "flows": sorted(flows.values(), key=lambda flow: graph.flow_rank_key(flow["id"])),
+            "run_first": sorted(
+                tests.values(),
+                key=lambda test: (test["depth"], -len(test["symbols"]), test["file"]),
+            ),
+            "files_without_symbols": outside,
+            "not_determined": not_determined,
+        }
+
+    @staticmethod
+    def _endpoint_key(graph: _CodeGraphSnapshot, route_id: str) -> str:
+        route = graph.nodes[route_id]
+        properties = graph.properties_of(route)
+        path = str(properties.get("path") or route.get("name") or "")
+        return f"{properties.get('method') or ''} {path}".strip()
+
+    def _endpoint(
+        self, graph: _CodeGraphSnapshot, route_id: str, handler_id: str
+    ) -> dict[str, Any]:
+        """A served route and the client call sites the graph ties to it.
+
+        A client call is a route fact of its own, linked to the route that
+        serves it by ``reaches_route`` and to the symbol making it by
+        ``makes_request``; a call its own repository serves shares the served
+        route's node, so its ``makes_request`` edge ends on the route itself.
+        """
+        route = graph.nodes[route_id]
+        properties = graph.properties_of(route)
+        callers = []
+
+        def add_callers(target_id: str, via: str | None) -> bool:
+            symbols = [
+                edge["source_id"]
+                for edge in graph.reverse.get(target_id, ())
+                if edge["type"] == "makes_request"
+            ]
+            for symbol_id in symbols:
+                symbol = graph.nodes[symbol_id]
+                callers.append(
+                    {
+                        "name": symbol.get("name"),
+                        "repo": symbol.get("repo"),
+                        "file": graph.file_of(symbol),
+                        "line": symbol.get("line"),
+                        "via": via,
+                    }
+                )
+            return bool(symbols)
+
+        add_callers(route_id, None)
+        for edge in graph.reverse.get(route_id, ()):
+            if edge["type"] != "reaches_route":
+                continue
+            client = graph.nodes[edge["source_id"]]
+            if not add_callers(edge["source_id"], client.get("name")):
+                callers.append(
+                    {
+                        "name": None,
+                        "repo": client.get("repo"),
+                        "file": graph.file_of(client),
+                        "line": client.get("line"),
+                        "via": client.get("name"),
+                    }
+                )
+        return {
+            "key": self._endpoint_key(graph, route_id),
+            "method": properties.get("method"),
+            "path": properties.get("path") or route.get("name"),
+            "handler": graph.nodes[handler_id].get("name"),
+            "repo": route.get("repo"),
+            "file": graph.file_of(route),
+            "line": route.get("line"),
+            "node_id": route_id,
+            "callers": sorted(
+                callers,
+                key=lambda caller: (
+                    str(caller["repo"]),
+                    caller["file"],
+                    caller["line"] or 0,
+                    str(caller["name"]),
+                ),
+            ),
+        }
+
+    def _rules_for_file(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """The declared architecture rules that govern one file, with their reasons.
+
+        Read from what the ``plan`` analysis stored (analyze_code_repo, ``plan``
+        of ``paths`` without a patch): enola decided, from the declaration
+        files of the working tree (``enola-intent.yaml``,
+        ``enola/constraints/*.yaml``), which components the path belongs to and
+        which rules govern each. The graph holds the compiled declarations
+        (``intent`` facts) but not that decision, so nothing is derived here
+        and enola is never run. ``file`` is a planned path, or an absolute path
+        ending with one; ``repo`` narrows to repositories whose name contains it.
+
+        Each stored plan gives one entry of ``plans``: ``repo``, ``planned_at``,
+        ``enola_version``, ``graph_snapshot_id`` (the graph loaded when enola
+        planned) beside ``current_graph_snapshot_id``, ``constraints_declared``
+        and ``planned``. ``planned`` False means that plan did not cover the
+        file (``planned_files`` says how many it covers): its rules are
+        unknown, not absent; run ``plan`` with the path. Otherwise ``path`` is
+        the planned path, ``rules`` the governing rules, each once
+        (``{"rule", "statement", "because", "mode", "source", "components"}``,
+        in enola's order), and ``components`` (each with its ``rules``),
+        ``no_rule_governs``, ``measured`` (the snapshot enola read held the
+        file) and ``blast_radius`` (what uses the file, by that snapshot; None
+        when enola gave none) are enola's own for the path. ``snapshot`` is
+        enola's note on the snapshot it read (``generated_at``, and
+        ``staleness`` when the tree had changed since). A rule file edited
+        since ``planned_at`` is not reflected until ``plan`` runs again.
+        """
+        file_path = self._identifier_arg("file", "path")
+        if file_path is None:
+            file_path = query.strip()
+        if not file_path:
+            raise CodeSearchValidationError(
+                "CODE rules_for_file requires file: the path of the file.", param="file"
+            )
+        file_path = file_path.replace("\\", "/")
+        repo_filter = (self._identifier_arg("repo") or "").casefold()
+        current_snapshots = {
+            str(node.get("name") or ""): node.get("last_snapshot_id")
+            for node in graph.repositories.values()
+        }
+        plans = []
+        for node_id in sorted(
+            graph.rule_plans, key=lambda key: str(graph.rule_plans[key].get("repo"))
+        ):
+            node = graph.rule_plans[node_id]
+            repo_name = str(node.get("repo") or "")
+            if repo_filter not in repo_name.casefold():
+                continue
+            files = _normalize_value(node.get("files"))
+            files = files if isinstance(files, dict) else {}
+            plan = {
+                "id": node_id,
+                "repo": repo_name,
+                "planned_at": node.get("planned_at"),
+                "enola_version": node.get("enola_version"),
+                "graph_snapshot_id": node.get("graph_snapshot_id"),
+                "current_graph_snapshot_id": current_snapshots.get(repo_name),
+                "constraints_declared": bool(node.get("constraints_declared")),
+                "snapshot": _normalize_value(node.get("snapshot")) or {},
+                "planned_files": len(files),
+            }
+            paths = _stored_paths(files, file_path)
+            if len(paths) != 1:
+                plans.append({**plan, "planned": False})
+                continue
+            target = files[paths[0]] if isinstance(files[paths[0]], dict) else {}
+            rules: dict[str, dict[str, Any]] = {}
+            for binding in _mappings(target.get("components")):
+                component = str(binding.get("component") or "")
+                for rule in _mappings(binding.get("rules")):
+                    if not rule.get("rule"):
+                        continue
+                    entry = rules.setdefault(
+                        str(rule["rule"]),
+                        {
+                            "rule": str(rule["rule"]),
+                            "statement": rule.get("statement"),
+                            "because": rule.get("because"),
+                            "mode": rule.get("mode"),
+                            "source": rule.get("source"),
+                            "components": [],
+                        },
+                    )
+                    if component and component not in entry["components"]:
+                        entry["components"].append(component)
+            plans.append(
+                {
+                    **plan,
+                    "planned": True,
+                    "path": paths[0],
+                    "rules": list(rules.values()),
+                    "components": target.get("components") or [],
+                    "no_rule_governs": bool(target.get("no_rule_governs")),
+                    "measured": bool(target.get("measured")),
+                    "blast_radius": target.get("blast_radius"),
+                }
+            )
+        return {"operation": "rules_for_file", "file": file_path, "plans": plans}
+
+    def _rule_proposals(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """The candidate rules enola mined for each repository, ranked.
+
+        Read from what the ``constraints_mine`` analysis stored
+        (analyze_code_repo); enola is never run here, and no rule file is
+        written: ``yaml`` is the text of a candidate's rule and ``rule_file``
+        where a client writes it once a person accepted it.
+
+        Each repository mined gives one entry of ``proposals``: ``repo``,
+        ``mined_at``, ``enola_version``, ``graph_snapshot_id`` (the graph the
+        candidates were mined from) beside ``current_graph_snapshot_id``,
+        ``report`` (enola's header: the floors the run mined with),
+        ``suppressed`` (its per-family counts of what fell below them) and
+        ``candidates``. A candidate is enola's record (``rank``, ``family``,
+        ``kind``, ``identity``, ``statement``, ``numerator``, ``denominator``,
+        ``confidence``, ``exceptions``, ``yaml``, ...) with ``id`` (ten hex
+        characters of its hashed ``identity``, stable across runs),
+        ``rule_name``, ``rule_file`` and ``lessons``.
+
+        Arguments, all optional: ``repo``; ``exclude``, candidate ids not to
+        propose again (counted in ``excluded``); ``min_confidence`` (0-1) and
+        ``min_support`` (the least ``numerator``), which narrow what was mined
+        (counted in ``below_floors``; they cannot widen it, the stored run's
+        floors are in ``report``); ``lessons``, a list of ``{"files",
+        "symbols": [{"name"}], "body", ...}`` objects: a candidate lists those
+        that mention a file or symbol of its exceptions or witnesses
+        (``_related_lessons``), given back as passed; ``limit``, how many
+        candidates to return per repository (the rest counted in
+        ``not_shown``; all when absent). Order: candidates with a related
+        lesson first, then enola's ``rank``. ``total`` counts the stored
+        candidates. Whether a candidate passes ``constraints lint`` needs
+        enola: the ``constraints_lint`` analysis takes its ``yaml`` as
+        ``declaration``.
+        """
+        repo_filter = (self._identifier_arg("repo") or "").casefold()
+        excluded_ids = set(_as_strings(self.config.get("exclude"), "exclude"))
+        min_confidence = _confidence(self.config.get("min_confidence"), field="min_confidence")
+        min_support = self.config.get("min_support")
+        if min_support is not None and (_int_or_none(min_support) is None or min_support < 1):
+            raise CodeSearchValidationError(
+                "CODE min_support must be an integer of 1 or more.", param="min_support"
+            )
+        limit = self.config.get("limit")
+        if limit is not None and (_int_or_none(limit) is None or limit < 1):
+            raise CodeSearchValidationError(
+                "CODE limit must be an integer of 1 or more.", param="limit"
+            )
+        lessons = self.config.get("lessons")
+        if lessons is None:
+            lessons = []
+        if not isinstance(lessons, list) or not all(isinstance(one, Mapping) for one in lessons):
+            raise CodeSearchValidationError(
+                "CODE lessons must be a list of lesson objects.", param="lessons"
+            )
+        current_snapshots = {
+            str(node.get("name") or ""): node.get("last_snapshot_id")
+            for node in graph.repositories.values()
+        }
+        proposals = []
+        for node_id in sorted(
+            graph.rule_proposals, key=lambda key: str(graph.rule_proposals[key].get("repo"))
+        ):
+            node = graph.rule_proposals[node_id]
+            repo_name = str(node.get("repo") or "")
+            if repo_filter not in repo_name.casefold():
+                continue
+            stored = _mappings(_normalize_value(node.get("candidates")))
+            excluded = below_floors = 0
+            candidates = []
+            for candidate in stored:
+                candidate_id = _proposal_id(candidate)
+                if candidate_id in excluded_ids:
+                    excluded += 1
+                    continue
+                confidence = candidate.get("confidence")
+                support = candidate.get("numerator")
+                if (
+                    min_confidence is not None
+                    and not (isinstance(confidence, (int, float)) and confidence >= min_confidence)
+                ) or (
+                    min_support is not None
+                    and not (isinstance(support, int) and support >= min_support)
+                ):
+                    below_floors += 1
+                    continue
+                rule_name = _proposal_rule_name(candidate)
+                candidates.append(
+                    {
+                        **candidate,
+                        "id": candidate_id,
+                        "rule_name": rule_name,
+                        "rule_file": f"{_RULES_DIRECTORY}/{rule_name}.yaml",
+                        "lessons": _related_lessons(candidate, lessons),
+                    }
+                )
+            candidates.sort(
+                key=lambda candidate: (
+                    not candidate["lessons"],
+                    candidate.get("rank") if isinstance(candidate.get("rank"), int) else 0,
+                    candidate["id"],
+                )
+            )
+            shown = candidates if limit is None else candidates[:limit]
+            proposals.append(
+                {
+                    "id": node_id,
+                    "repo": repo_name,
+                    "mined_at": node.get("mined_at"),
+                    "enola_version": node.get("enola_version"),
+                    "graph_snapshot_id": node.get("graph_snapshot_id"),
+                    "current_graph_snapshot_id": current_snapshots.get(repo_name),
+                    "report": _normalize_value(node.get("report")) or {},
+                    "total": len(stored),
+                    "excluded": excluded,
+                    "below_floors": below_floors,
+                    "not_shown": len(candidates) - len(shown),
+                    "candidates": shown,
+                    "suppressed": _normalize_value(node.get("suppressed")) or [],
+                }
+            )
+        return {"operation": "rule_proposals", "proposals": proposals}
 
     def _locate(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
         """The symbols at source locations, and what became of symbols stamped earlier.
@@ -2617,17 +3599,9 @@ class CodeRetriever(BaseRetriever):
         unmatched = []
         for location in locations:
             file_path, start, end = location["file"], location["start"], location["end"]
-            suffixes = [
-                stored
-                for stored in spans_by_file
-                if file_path == stored
-                or (_ABSOLUTE_PATH.match(file_path) and file_path.endswith("/" + stored))
-            ]
-            longest = max(map(len, suffixes), default=0)
             overlapping = [
                 symbol
-                for stored in suffixes
-                if len(stored) == longest
+                for stored in _stored_paths(spans_by_file, file_path)
                 for symbol in spans_by_file[stored]
                 if symbol["line"] <= end and start <= symbol["end_line"]
             ]

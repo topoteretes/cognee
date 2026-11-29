@@ -61,21 +61,24 @@ async def build_code_review(
     )
 
 
-async def store_code_review(review: CodeReview, data: Any, dataset: Any, user: Any) -> None:
-    """Write the review and its edge to the repository node, owned by the Data row.
+async def store_repository_record(
+    record: Any, edge_name: str, data: Any, dataset: Any, user: Any
+) -> None:
+    """Write a stored analysis result and its edge to the repository node.
 
-    Needs the dataset's database context. The node id is the repository's
-    own, so the write replaces the previous review.
+    ``record`` is a DataPoint with a ``repo`` whose id is the repository's own
+    under its kind, so the write replaces the previous one. It is owned by the
+    repository's Data row. Needs the dataset's database context.
     """
     from cognee.modules.pipelines.models import PipelineContext
     from cognee.modules.retrieval.code_retriever import invalidate_code_graph_snapshot_cache
     from cognee.tasks.storage.add_data_points import add_data_points
 
-    repository_id = fact_node_id(review.repo, "repository", review.repo)
+    repository_id = fact_node_id(record.repo, "repository", record.repo)
     try:
         await add_data_points(
-            [review],
-            custom_edges=[(str(review.id), str(repository_id), REVIEWS_EDGE, {})],
+            [record],
+            custom_edges=[(str(record.id), str(repository_id), edge_name, {})],
             ctx=PipelineContext(user=user, dataset=dataset, data_item=data),
             graph_only=True,
             index_edges=False,

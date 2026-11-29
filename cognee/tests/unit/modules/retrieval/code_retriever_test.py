@@ -197,7 +197,17 @@ async def test_query_facts_uses_exact_graph_filters_and_raw_fact_properties():
         }
     ]
     engine.get_filtered_graph_data.assert_awaited_once_with(
-        [{"type": [*CODE_NODE_TYPES, "CodeRepository", "CodeReview"]}]
+        [
+            {
+                "type": [
+                    *CODE_NODE_TYPES,
+                    "CodeRepository",
+                    "CodeReview",
+                    "CodeRuleProposals",
+                    "CodeRulePlan",
+                ]
+            }
+        ]
     )
     # Repository nodes are fetched for the delta operation, review nodes for the
     # review operation, but both stay out of the fact indexes and every
