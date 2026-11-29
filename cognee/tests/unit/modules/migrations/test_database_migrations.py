@@ -448,7 +448,8 @@ def test_failed_global_migration_summary_carries_the_cause(monkeypatch, tmp_path
 
 def test_failed_dataset_migration_summary_carries_the_cause(monkeypatch):
     """With access control on, each failed dataset is returned with its own cause and
-    the datasets after it are still migrated."""
+    the datasets after it are still migrated. The cause is scrubbed: it ends up in an
+    error the API returns to its client, and an exception message can echo a key."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from uuid import uuid4
@@ -460,7 +461,7 @@ def test_failed_dataset_migration_summary_carries_the_cause(monkeypatch):
 
     async def _migrate(db_engine, row, current_version, version_changed, target):
         if row is broken:
-            raise OSError("store unreachable")
+            raise OSError("store rejected the token sk-live-abcdefgh12345678")
         return {"dataset_id": str(row.dataset_id), "migrations_applied": []}
 
     monkeypatch.setattr(runner, "backend_access_control_enabled", lambda: True)
@@ -475,7 +476,7 @@ def test_failed_dataset_migration_summary_carries_the_cause(monkeypatch):
         {
             "dataset_id": str(broken.dataset_id),
             "result": "failed",
-            "error": "OSError: store unreachable",
+            "error": "OSError: store rejected the token [secret]",
         },
         {"dataset_id": str(healthy.dataset_id), "migrations_applied": []},
     ]

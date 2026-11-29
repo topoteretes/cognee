@@ -89,7 +89,9 @@ async def abort_write_if_migration_blocked(failed: dict[str, str], datasets, use
 
     ``failed`` maps each failed database to why it failed (:func:`_run_migrations`).
     The error ends with that cause, so a caller who sees only the exception learns
-    what to fix (an unsupported provider, an unreachable store). The block is scoped:
+    what to fix (an unsupported provider, an unreachable store). The cause arrives
+    scrubbed of secret-shaped text, since the API returns this error to its client.
+    The block is scoped:
     access control OFF, one global pair backs every dataset, so any failure
     blocks all writes; access control ON, block only when a dataset this call
     targets is in ``failed`` (a brand-new dataset has no DB yet, and
