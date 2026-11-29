@@ -27,12 +27,12 @@ async def get_specific_user_permission_datasets(
     user_permission_access_datasets = await get_all_user_permission_datasets(user, permission_type)
 
     # if specific datasets are provided filter out non provided datasets
-     if dataset_ids:
+    if dataset_ids:
         dataset_ids_set = set(dataset_ids)
+
         search_datasets = [
             dataset for dataset in user_permission_access_datasets if dataset.id in dataset_ids_set
         ]
-
         # If there are requested datasets that user does not have access to raise error
         if len(search_datasets) != len(dataset_ids):
             raise PermissionDeniedError(
