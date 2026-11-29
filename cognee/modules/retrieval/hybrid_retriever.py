@@ -62,8 +62,6 @@ from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("HybridRetriever")
 
-DEFAULT_HYBRID_LANE_TOP_K = 10
-
 
 class HybridRetriever(BaseRetriever):
     """Completion retriever using chunk, entity, and optional global-context channels."""
