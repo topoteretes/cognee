@@ -2,8 +2,9 @@
 
 The unit tests pin the generated SQL; these run it. They check that ``create_collection``
 builds the 1-bit index, that the planner uses it for the adapter's own search query, that
-a search returns ``limit`` rows sorted by their exact distance and a ``limit=None``
-search every row, and that a collection of an earlier release (a ``vector`` column, its
+a search returns ``limit`` rows sorted by their exact distance (also when its candidates
+are more than one pass over the index returns, and while deleted rows are still in it)
+and a ``limit=None`` search every row, and that a collection of an earlier release (a ``vector`` column, its
 full-precision index or none) gets the 1-bit index from the adapter's index sync, in
 both the dedicated-database and the shared-database (per-dataset schema) layout.
 
@@ -35,6 +36,10 @@ pytestmark = [
 ]
 
 try:
+    from cognee.infrastructure.databases.vector.pgvector.one_bit_index import (
+        index_candidates,
+        scan_settings,
+    )
     from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import (
         PGVectorAdapter,
         hnsw_index_name,
@@ -165,7 +170,9 @@ async def _create_vector_collection(
             await conn.execute(text(statement))
 
 
-async def _assert_search_uses_index(adapter: PGVectorAdapter, collection: str, query_vector):
+async def _assert_search_uses_index(
+    adapter: PGVectorAdapter, collection: str, query_vector, limit: int = 100
+):
     """Run the adapter's own search, EXPLAIN its statement with its settings, and return
     the results."""
     captured = []
@@ -176,14 +183,16 @@ async def _assert_search_uses_index(adapter: PGVectorAdapter, collection: str, q
 
     event.listen(adapter.engine.sync_engine, "before_cursor_execute", _capture)
     try:
-        results = await adapter.search(collection, query_vector=query_vector, limit=100)
+        results = await adapter.search(collection, query_vector=query_vector, limit=limit)
     finally:
         event.remove(adapter.engine.sync_engine, "before_cursor_execute", _capture)
 
     statement, parameters = captured[-1]
     async with adapter.engine.begin() as conn:
-        await conn.execute(text("SET LOCAL enable_seqscan = off"))
-        await conn.execute(text("SET LOCAL hnsw.ef_search = 300"))
+        for name, value in scan_settings(index_candidates(limit)).items():
+            await conn.execute(
+                text("SELECT set_config(:name, :value, true)"), {"name": name, "value": value}
+            )
         plan = await conn.exec_driver_sql("EXPLAIN " + statement, parameters)
         plan_text = "\n".join(row[0] for row in plan)
     # The plan scans the collection's own HNSW indexes and nothing else: the table's,
@@ -521,22 +530,28 @@ async def test_new_indexes_are_built_with_eight_links_per_node(cleanup):
 
 @pytest.mark.parametrize(
     ("limit", "ef_search"),
-    [(5, 200), (30, 1000), (100, 1000), (101, 1000), (1001, None)],
+    [(5, 200), (30, 1000), (100, 1000), (101, 1000), (1001, 1000), (2000, 1000), (2001, None)],
 )
-async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_search, cleanup):
-    """A search takes ten times its limit from the index, at most 1,000, and examines
-    four times that, at least 100 and at most pgvector's cap of 1,000. Only a search for
-    more hits than one index scan returns keeps the exact scan and sets nothing."""
+async def test_an_indexed_search_is_an_iterative_scan_of_ten_times_its_limit(
+    limit, ef_search, cleanup
+):
+    """A search takes ten times its limit from the index, through an iterative scan whose
+    first pass examines four times that, at least 100 and at most pgvector's cap of 1,000,
+    and it runs with the settings of ``scan_settings``. A limit above the row count returns
+    every row. Above 20,000 candidates the search keeps the exact scan and sets none."""
     adapter = _adapter(8)
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
     await _fill(adapter, collection, 30)
 
     settings = []
+    statements = []
 
-    def _capture(_conn, _cursor, statement, _parameters, _context, _many):
-        if "hnsw.ef_search" in statement:
-            settings.append(statement)
+    def _capture(_conn, _cursor, statement, parameters, _context, _many):
+        statements.append(statement)
+        if "set_config" in statement:
+            values = [value for value in parameters if isinstance(value, str)]
+            settings.append(dict(zip(values[0::2], values[1::2])))
 
     event.listen(adapter.engine.sync_engine, "before_cursor_execute", _capture)
     try:
@@ -547,5 +562,57 @@ async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_sear
         event.remove(adapter.engine.sync_engine, "before_cursor_execute", _capture)
 
     assert len(results) == min(limit, 30)
-    expected = [] if ef_search is None else [f"SET LOCAL hnsw.ef_search = {ef_search}"]
-    assert settings == expected
+    if ef_search is None:
+        assert settings == []
+        assert "SET LOCAL enable_indexscan = off" in statements
+    else:
+        assert settings == [scan_settings(index_candidates(limit))]
+        assert settings[0]["hnsw.ef_search"] == str(ef_search)
+
+
+async def test_more_candidates_than_one_pass_returns_come_from_the_index(cleanup):
+    """One pass over the index returns at most ``hnsw.ef_search`` rows, 1,000 at most. A
+    search for 120 hits takes 1,200 candidates: the iterative scan continues past the
+    first pass until they are all there."""
+    adapter = _adapter(8)
+    collection = f"HnswLive_{uuid4().hex[:8]}_text"
+    cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
+    points = await _fill(adapter, collection, 1500)
+
+    query_vector = adapter.embedding_engine.vector("point 7")
+    results = await _assert_search_uses_index(adapter, collection, query_vector, limit=120)
+    everything = await adapter.search(collection, query_vector=query_vector, limit=None)
+
+    assert len(results) == 120
+    scores = [result.score for result in results]
+    assert scores == sorted(scores)
+    assert results[0].id == points[7].id
+    # The candidates of a pass of 1,000 would miss some of these; 1,200 find them all here.
+    assert [result.id for result in results] == [result.id for result in everything[:120]]
+
+
+async def test_a_search_returns_limit_rows_while_deleted_rows_are_in_the_index(cleanup):
+    """A deleted row stays in the index until the table is vacuumed, and one pass counts
+    it among its candidates: with 400 of 500 rows deleted, a pass reaches only some of
+    the live rows. The iterative scan continues until the candidates are all there."""
+    adapter = _adapter(8)
+    # One table, whatever the default layout is: autovacuum is switched off per table,
+    # which the parent of a partitioned collection does not take, and with partitions
+    # every partition's pass brings its own candidates.
+    adapter.collection_partitions = 1
+    collection = f"HnswLive_{uuid4().hex[:8]}_text"
+    cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
+    points = await _fill(adapter, collection, 500)
+    async with adapter.engine.begin() as conn:
+        await conn.execute(text(f'ALTER TABLE "{collection}" SET (autovacuum_enabled = off)'))
+    kept = {point.id for index, point in enumerate(points) if index % 5 == 0}
+    await adapter.delete_data_points(
+        collection, [point.id for point in points if point.id not in kept]
+    )
+
+    results = await adapter.search(
+        collection, query_vector=adapter.embedding_engine.vector("x"), limit=50
+    )
+
+    assert len(results) == 50
+    assert {result.id for result in results} <= kept

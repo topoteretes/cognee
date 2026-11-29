@@ -5,7 +5,13 @@ takes ``CANDIDATE_FACTOR`` times the wanted hits from it, by Hamming distance, a
 orders them by the exact cosine distance of the stored vectors. Ten times the hits
 keeps the nearest neighbours of clustered vectors that three times the hits loses:
 positions after the first few are close to ties in Hamming distance.
+
+Taking the candidates is an iterative index scan, so a search gets its full ten times
+for any number of hits up to ``MAX_INDEXED_CANDIDATES`` candidates, not only as many as
+one pass over the index returns.
 """
+
+import math
 
 # Links per node (m) and build-time candidate list (ef_construction) of new HNSW
 # indexes. pgvector's defaults are m = 16 and ef_construction = 64; only m is changed.
@@ -32,28 +38,73 @@ CANDIDATE_FACTOR = 10
 # 43 s and took 30% more space, and every insert pays for m.
 EF_SEARCH_FACTOR = 4
 
-# An HNSW scan examines hnsw.ef_search candidates and returns at most that many rows.
-# A search sets at least 100 (pgvector's own default is 40). pgvector rejects a setting
-# above 1,000, so a search takes at most 1,000 candidates; one that wants more hits
-# than that is exact, as it always was.
+# One pass over an HNSW index examines hnsw.ef_search candidates and returns at most
+# that many rows. A search sets at least 100 (pgvector's own default is 40), and pgvector
+# rejects a setting above 1,000.
 MIN_EF_SEARCH = 100
 MAX_EF_SEARCH = 1000
+
+# One pass returns fewer rows than asked when more are asked than hnsw.ef_search, and
+# when some of its candidates are rows deleted since the last vacuum. An iterative scan
+# (pgvector 0.8.0) keeps scanning until the candidates are all there, so a search takes
+# CANDIDATE_FACTOR times its hits however many it wants. relaxed_order finds more of the
+# nearest than strict_order; the candidates are ordered by their exact distance anyway.
+# Measured locally on 100,000 clustered synthetic vectors of 1,024 numbers (10 queries,
+# against an exact scan): with one pass, 500 hits found 0.61 of the true nearest and
+# 1,000 hits 0.38; with the iterative scan 0.82 and 0.80, the same as ranking every row
+# by its exact Hamming distance (0.82, 0.79), so the scan itself loses nothing there.
+# strict_order found 0.77 and 0.69.
+ITERATIVE_SCAN = "relaxed_order"
+# pgvector ends an iterative scan after hnsw.max_scan_tuples tuples (20,000 by default),
+# and returns what it has. The stop is lifted: this is the setting's maximum.
+MAX_SCAN_TUPLES = 2147483647
+# It also ends the scan when its memory passes work_mem * hnsw.scan_mem_multiplier (1 by
+# default). The memory grows with the candidates returned and with the width of their
+# codes, so the multiplier follows the candidates: one work_mem per this many. Measured
+# at 1,024 numbers, 20,000 candidates fit in one work_mem of 4 MB, so this is an upper
+# bound there, which wider vectors may need.
+CANDIDATES_PER_WORK_MEM = 1000
+
+# An indexed search takes time in proportion to its candidates and the exact scan in
+# proportion to the collection, so a search for more candidates than this keeps the
+# exact scan. It bounds what an indexed search costs; it does not make it the faster one
+# on every collection. Measured on the 100,000 vectors above: 20,000 candidates (2,000
+# hits) took 251 ms against 120 ms for the exact scan, 1,000 hits 130 ms against 111 ms,
+# 200 hits 28 ms against 114 ms. The exact scan grows with the collection, the indexed
+# search does not.
+MAX_INDEXED_CANDIDATES = 20000
 
 
 def index_candidates(limit: int | None) -> int | None:
     """How many candidates a search of ``limit`` hits takes from the index.
 
-    ``CANDIDATE_FACTOR`` times the hits, at most what one index scan returns. None means
-    the search is exact: it wants every row (``limit`` None), or more hits than one index
-    scan can return.
+    ``CANDIDATE_FACTOR`` times the hits. None means the search is exact: it wants every
+    row (``limit`` None), or more candidates than ``MAX_INDEXED_CANDIDATES``.
     """
-    if limit is None or limit > MAX_EF_SEARCH:
+    if limit is None or CANDIDATE_FACTOR * limit > MAX_INDEXED_CANDIDATES:
         return None
-    return min(MAX_EF_SEARCH, CANDIDATE_FACTOR * limit)
+    return CANDIDATE_FACTOR * limit
 
 
 def ef_search(candidates: int) -> int:
-    """The ``hnsw.ef_search`` of a search that takes ``candidates`` from the index."""
-    if candidates > MAX_EF_SEARCH:
-        raise ValueError(f"{candidates} candidates are more than an index scan returns")
+    """The ``hnsw.ef_search`` of a search that takes ``candidates`` from the index: the
+    first pass of its iterative scan."""
     return min(MAX_EF_SEARCH, max(MIN_EF_SEARCH, EF_SEARCH_FACTOR * candidates))
+
+
+def scan_settings(candidates: int) -> dict[str, str]:
+    """The transaction-local settings of an index search that takes ``candidates``.
+
+    The scan is iterative: past its first ``hnsw.ef_search`` candidates it keeps scanning
+    the index until all ``candidates`` are returned. pgvector's own stops are lifted
+    (tuples scanned) or sized to the candidates (memory).
+    """
+    return {
+        # The planner underestimates a full scan of TOASTed vectors and picks it even
+        # when the index exists, so it is steered off it.
+        "enable_seqscan": "off",
+        "hnsw.ef_search": str(ef_search(candidates)),
+        "hnsw.iterative_scan": ITERATIVE_SCAN,
+        "hnsw.max_scan_tuples": str(MAX_SCAN_TUPLES),
+        "hnsw.scan_mem_multiplier": str(math.ceil(candidates / CANDIDATES_PER_WORK_MEM)),
+    }

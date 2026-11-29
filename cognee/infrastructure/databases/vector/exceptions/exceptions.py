@@ -165,7 +165,8 @@ class PgvectorVersionError(CogneeConfigurationError):
         super().__init__(
             message=(
                 f"The database's pgvector extension is version {installed}; cognee needs "
-                f"{required} or newer (it stores vectors as halfvec)."
+                f"{required} or newer (it stores vectors as halfvec and searches them with "
+                "iterative index scans)."
             ),
             name=name,
             status_code=status_code,

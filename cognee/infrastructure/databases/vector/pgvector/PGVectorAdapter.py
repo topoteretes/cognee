@@ -65,7 +65,7 @@ from ..exceptions import CollectionNotFoundError, PgvectorVersionError, SharedDa
 from ..models.ScoredResult import ScoredResult
 from ..stored_vector_size import choose_stored_vector_size
 from ..vector_db_interface import VectorDBInterface, validate_raw_vector_points
-from .one_bit_index import HNSW_EF_CONSTRUCTION, HNSW_M, ef_search, index_candidates
+from .one_bit_index import HNSW_EF_CONSTRUCTION, HNSW_M, index_candidates, scan_settings
 from .serialize_data import serialize_data
 
 logger = get_logger("PGVectorAdapter")
@@ -77,9 +77,10 @@ QUERY_BATCH_SIZE = 1000
 # connections close on release instead of idling.
 _ACCESS_CONTROL_DEFAULT_POOL_ARGS = {"pool_size": 2, "max_overflow": 10}
 
-# The halfvec type arrived in pgvector 0.7.0 (HNSW in 0.5.0): new collections store
-# halfvec, so the adapter requires it (see ``_pgvector_version``).
-_MIN_PGVECTOR = (0, 7, 0)
+# The halfvec type arrived in pgvector 0.7.0 (HNSW in 0.5.0) and iterative index scans
+# in 0.8.0: new collections store halfvec and every indexed search is an iterative scan,
+# so the adapter requires 0.8.0 (see ``_pgvector_version``).
+_MIN_PGVECTOR = (0, 8, 0)
 # The 1-bit index's build parameters, under the names ``hnsw_index_statement`` uses.
 _HNSW_M = HNSW_M
 _HNSW_EF_CONSTRUCTION = HNSW_EF_CONSTRUCTION
@@ -722,7 +723,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         return choose_stored_vector_size(model_length_widths(widths), self.name)
 
     async def _pgvector_version(self, executor=None) -> PgvectorVersion | None:
-        """The installed pgvector version; raises ``PgvectorVersionError`` below 0.7.0.
+        """The installed pgvector version; raises ``PgvectorVersionError`` below 0.8.0.
 
         Cached once known and supported. None (the extension is not installed yet) is not
         cached, so the first collection created after ``CREATE EXTENSION`` still checks
@@ -1556,6 +1557,15 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                     .order_by("similarity")
                 )
             elif use_index:
+                # The settings of the iterative index scan, in one statement (one round trip).
+                await session.execute(
+                    select(
+                        *[
+                            func.set_config(name, value, True)
+                            for name, value in scan_settings(candidates).items()
+                        ]
+                    )
+                )
                 # The candidates come from the 1-bit index, ordered by the indexed
                 # expression so the index serves the scan (the planner underestimates a
                 # full scan of TOASTed vectors and is steered off it); they are then
@@ -1572,8 +1582,6 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                     *(candidate_rows.c[index] for index in range(len(select_columns))),
                     candidate_rows.c.vector.cosine_distance(query_vector).label("similarity"),
                 ).order_by("similarity")
-                await session.execute(text("SET LOCAL enable_seqscan = off"))
-                await session.execute(text(f"SET LOCAL hnsw.ef_search = {ef_search(candidates)}"))
             else:
                 query = select(
                     *select_columns,

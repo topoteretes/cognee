@@ -5,9 +5,10 @@ indexed on ``binary_quantize(vector)``, one bit per number, so the index holds n
 copy of the vectors and any width can be indexed, whether the column is ``halfvec`` or a
 ``vector`` column of an earlier release. A search takes ten times the wanted hits from
 the index, ordered by the indexed expression so the planner uses it, and orders them by
-the exact distance of the stored vectors. The adapter requires pgvector 0.7.0, the first
-release with halfvec. New indexes are built with 8 links per node (``m``) instead of
-pgvector's 16, see ``_HNSW_M``.
+the exact distance of the stored vectors; the candidates come from an iterative index
+scan. The adapter requires pgvector 0.8.0: halfvec arrived in 0.7.0, and iterative index
+scans in 0.8.0. New indexes are built with 8 links per node (``m``) instead of pgvector's
+16, see ``_HNSW_M``.
 """
 
 import pytest
@@ -23,8 +24,10 @@ from sqlalchemy.dialects import postgresql
 
 from cognee.infrastructure.databases.vector.pgvector.one_bit_index import (
     CANDIDATE_FACTOR,
+    MAX_INDEXED_CANDIDATES,
     ef_search,
     index_candidates,
+    scan_settings,
 )
 from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import (
     _HNSW_EF_CONSTRUCTION,
@@ -49,28 +52,44 @@ def test_a_search_takes_ten_times_the_wanted_hits_from_the_index():
     assert index_candidates(15) == 150
 
 
-@pytest.mark.parametrize(("limit", "candidates"), [(1, 10), (100, 1000), (101, 1000), (1000, 1000)])
-def test_a_search_takes_at_most_what_one_index_scan_returns(limit, candidates):
-    """Up to 100 hits get the full factor; more hits get as many candidates as one scan
-    can return, never fewer than the hits; none of them scans the collection."""
-    assert index_candidates(limit) == candidates
+@pytest.mark.parametrize("limit", [1, 100, 101, 1000, MAX_INDEXED_CANDIDATES // CANDIDATE_FACTOR])
+def test_every_search_takes_the_full_factor_from_the_index(limit):
+    """The candidates come from an iterative scan, so more hits than one pass over the
+    index returns still get ten times their number."""
+    assert index_candidates(limit) == CANDIDATE_FACTOR * limit
 
 
-@pytest.mark.parametrize("limit", [None, 1001])
-def test_a_search_is_exact_only_for_every_row_or_more_hits_than_a_scan_returns(limit):
+@pytest.mark.parametrize("limit", [None, MAX_INDEXED_CANDIDATES // CANDIDATE_FACTOR + 1])
+def test_a_search_is_exact_for_every_row_or_more_candidates_than_the_index_serves(limit):
     assert index_candidates(limit) is None
 
 
 @pytest.mark.parametrize(
-    ("candidates", "expected"), [(10, 100), (50, 200), (150, 600), (250, 1000), (1000, 1000)]
+    ("candidates", "expected"),
+    [(10, 100), (50, 200), (150, 600), (250, 1000), (1000, 1000), (20000, 1000)],
 )
-def test_the_index_search_examines_four_times_the_candidates_it_takes(candidates, expected):
+def test_the_first_pass_examines_four_times_the_candidates_up_to_pgvectors_cap(
+    candidates, expected
+):
     assert ef_search(candidates) == expected
 
 
-def test_more_candidates_than_a_scan_returns_are_refused():
-    with pytest.raises(ValueError):
-        ef_search(1001)
+@pytest.mark.parametrize(
+    ("candidates", "ef_search_value", "memory"),
+    [(10, "100", "1"), (1000, "1000", "1"), (1001, "1000", "2"), (20000, "1000", "20")],
+)
+def test_an_index_search_is_an_iterative_scan_sized_to_its_candidates(
+    candidates, ef_search_value, memory
+):
+    """Past its first pass the scan continues until every candidate is returned, with no
+    stop on tuples scanned and one ``work_mem`` per 1,000 candidates."""
+    assert scan_settings(candidates) == {
+        "enable_seqscan": "off",
+        "hnsw.ef_search": ef_search_value,
+        "hnsw.iterative_scan": "relaxed_order",
+        "hnsw.max_scan_tuples": "2147483647",
+        "hnsw.scan_mem_multiplier": memory,
+    }
 
 
 @pytest.mark.parametrize("dimensions", [8, 256, 384, 1024, 1536, 3072, 4097])
@@ -265,7 +284,7 @@ class _VersionConnection:
         return _Result()
 
 
-@pytest.mark.parametrize("version", ["0.6.2", "0.5.1", "0.4.4"])
+@pytest.mark.parametrize("version", ["0.7.4", "0.6.2", "0.5.1", "0.4.4"])
 @pytest.mark.asyncio
 async def test_an_outdated_pgvector_raises_a_clear_error(version):
     from cognee.infrastructure.databases.vector.exceptions import PgvectorVersionError
@@ -275,11 +294,11 @@ async def test_an_outdated_pgvector_raises_a_clear_error(version):
         await adapter._pgvector_version(_VersionConnection(version))
     message = str(raised.value)
     assert f"version {version}" in message
-    assert "0.7.0 or newer" in message
+    assert "0.8.0 or newer" in message
     assert "ALTER EXTENSION vector UPDATE" in message
     # Not cached: an upgraded extension is seen without a restart.
     assert adapter._pgvector_version_cache is None
-    assert await adapter._pgvector_version(_VersionConnection("0.7.0")) == (0, 7, 0)
+    assert await adapter._pgvector_version(_VersionConnection("0.8.0")) == (0, 8, 0)
 
 
 @pytest.mark.asyncio
@@ -319,7 +338,7 @@ class _OutdatedEngine(_Engine):
 
 def _assert_outdated(raised):
     assert "version 0.6.2" in str(raised.value)
-    assert "0.7.0 or newer" in str(raised.value)
+    assert "0.8.0 or newer" in str(raised.value)
 
 
 @pytest.mark.asyncio
