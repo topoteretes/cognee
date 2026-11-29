@@ -31,7 +31,7 @@ REPO = "demo_repo"
 FILE = "app/db.py"
 SYMBOL = "app/db.Database"
 SYMBOL_ID = str(fact_node_id(REPO, "symbol", SYMBOL))
-MODULE_ID = str(fact_node_id(REPO, "module", "app"))
+MODULE_ID = str(fact_node_id(REPO, "module", "app", "app"))
 READ_TYPES = ["CodeDocument", "DocumentChunk", "TextSummary", "CodeSymbol", "CodeModule"]
 
 CODE_NODES = [

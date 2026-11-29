@@ -14,6 +14,7 @@ from cognee.tasks.code_graph.extract_code_graph import (
     fact_node_id,
     map_facts_to_data_points,
 )
+from cognee.tests.utils.code_graph_load import fact_node_id_of
 
 REPO = "lv"
 MODEL = "App\\Models\\User"
@@ -89,9 +90,9 @@ def test_a_model_name_resolves_to_its_class_not_the_storage_view():
 
     edges, skipped = build_code_graph_edges(facts)
 
-    show = fact_node_id(REPO, "symbol", SHOW)
-    model = fact_node_id(REPO, "symbol", MODEL)
-    storage = fact_node_id(REPO, "storage", MODEL)
+    show = fact_node_id_of(facts, REPO, "symbol", SHOW)
+    model = fact_node_id_of(facts, REPO, "symbol", MODEL)
+    storage = fact_node_id_of(facts, REPO, "storage", MODEL)
     assert skipped == 0
     assert _edges(edges) == {
         (show, "instantiates", model),
@@ -111,9 +112,9 @@ def test_a_relation_method_name_resolves_to_the_method_not_the_association_view(
     assert skipped == 0
     assert _edges(edges) == {
         (
-            fact_node_id(REPO, "symbol", SHOW),
+            fact_node_id_of(facts, REPO, "symbol", SHOW),
             "calls",
-            fact_node_id(REPO, "symbol", RELATION),
+            fact_node_id_of(facts, REPO, "symbol", RELATION),
         )
     }
 
@@ -149,9 +150,9 @@ def test_two_same_named_symbols_stay_ambiguous_with_a_view_beside_them():
     assert skipped == 1
     assert _edges(edges) == {
         (
-            fact_node_id("a", "symbol", "App\\Jobs\\Sync::handle"),
+            fact_node_id_of(facts, "a", "symbol", "App\\Jobs\\Sync::handle"),
             "instantiates",
-            fact_node_id("a", "symbol", MODEL),
+            fact_node_id_of(facts, "a", "symbol", MODEL),
         )
     }
 
@@ -172,9 +173,9 @@ def test_a_view_in_another_repo_is_not_merged_into_the_symbol():
     assert skipped == 1
     assert _edges(edges) == {
         (
-            fact_node_id("b", "symbol", "App\\Jobs\\Sync::handle"),
+            fact_node_id_of(facts, "b", "symbol", "App\\Jobs\\Sync::handle"),
             "instantiates",
-            fact_node_id("b", "storage", MODEL),
+            fact_node_id_of(facts, "b", "storage", MODEL),
         )
     }
 
@@ -207,10 +208,10 @@ def test_a_jpa_entity_resolves_by_qualified_and_bare_name():
 
     edges, skipped = build_code_graph_edges(facts)
 
-    finder = fact_node_id(
-        "petclinic", "symbol", "src/main/java/org/acme/owner.OwnerController.findOwner"
+    finder = fact_node_id_of(
+        facts, "petclinic", "symbol", "src/main/java/org/acme/owner.OwnerController.findOwner"
     )
-    owner = fact_node_id("petclinic", "symbol", entity)
+    owner = fact_node_id_of(facts, "petclinic", "symbol", entity)
     assert skipped == 0
     assert _edges(edges) == {(finder, "instantiates", owner), (finder, "calls", owner)}
 
@@ -239,9 +240,9 @@ def test_a_bare_name_with_a_rival_symbol_elsewhere_stays_skipped():
     assert skipped == 1
     assert _edges(edges) == {
         (
-            fact_node_id("petclinic", "symbol", finder_name),
+            fact_node_id_of(facts, "petclinic", "symbol", finder_name),
             "instantiates",
-            fact_node_id("petclinic", "symbol", entity),
+            fact_node_id_of(facts, "petclinic", "symbol", entity),
         )
     }
 
@@ -254,13 +255,14 @@ def test_insight_evidence_cites_the_model_class():
         "relations": [{"kind": "evidences", "target": MODEL}],
     }
 
-    edges, skipped = build_code_graph_edges([*_model_facts(), insight])
+    facts = [*_model_facts(), insight]
+    edges, skipped = build_code_graph_edges(facts)
 
     assert skipped == 0
     assert _edges(edges) == {
         (
-            fact_node_id(REPO, "insight", insight["name"]),
+            fact_node_id_of(facts, REPO, "insight", insight["name"]),
             "evidences",
-            fact_node_id(REPO, "symbol", MODEL),
+            fact_node_id_of(facts, REPO, "symbol", MODEL),
         )
     }

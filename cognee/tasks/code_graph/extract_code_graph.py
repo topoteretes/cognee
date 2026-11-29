@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable, Generator, Iterable, Iterat
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import NAMESPACE_OID, UUID, uuid5
 
 from pydantic import ValidationError
@@ -98,7 +98,9 @@ _SWEEP_CHUNK_SIZE = 2000
 # change is still loaded again by the new mapping instead of being skipped.
 # 1: doc fields, CodeFlow nodes and declaration-view resolution (SDK-1119).
 # 2: CodeSymbol.body_hash.
-CODE_GRAPH_MAPPING_VERSION = 2
+# 3: node identity includes the file, as enola's fact id does; CodeSymbol.inner_hash,
+#    decl_hash and declarations.
+CODE_GRAPH_MAPPING_VERSION = 3
 
 
 def _is_mappable_fact(kind: Any, name: Any) -> bool:
@@ -106,16 +108,40 @@ def _is_mappable_fact(kind: Any, name: Any) -> bool:
     return isinstance(kind, str) and kind in KIND_TO_MODEL and isinstance(name, str) and name != ""
 
 
-def fact_node_id(repo: str, kind: str, name: str) -> UUID:
+def fact_node_id(repo: str, kind: str, name: str, file: str = "") -> UUID:
     """Deterministic node id so re-extraction of a repo updates the same nodes.
 
-    Identity is (repo, kind, name): same-named facts of the same kind within a
-    repo intentionally collapse into a single node, because enola relations
-    reference their targets by bare name. Components are length-prefixed so
-    distinct (repo, kind, name) triples can never produce the same hash input.
+    Identity is (repo, kind, name, file), the four values enola's own fact id
+    hashes, so one node stands for one enola id: two same-named symbols in
+    different files are two nodes, and declarations sharing all four (overloads
+    in one file) are one. ``file`` is relative to the repository (``_fact_file``)
+    and empty for a node no file names (a repository, a review, a fact without
+    one). Components are length-prefixed so distinct identities can never
+    produce the same hash input.
     """
-    key = "enola:" + ":".join(f"{len(part)}:{part}" for part in (repo, kind, name))
+    parts = (repo, kind, name, file) if file else (repo, kind, name)
+    key = "enola:" + ":".join(f"{len(part)}:{part}" for part in parts)
     return uuid5(NAMESPACE_OID, key)
+
+
+# What makes a fact one node: (repo, kind, name, repository-relative file).
+FactIdentity = tuple[str, str, str, str]
+
+
+def _fact_file(fact: dict) -> str:
+    """A fact's file relative to its repository, the form enola's fact id hashes.
+
+    A multi-repository snapshot writes ``file`` with the repo label in front and
+    says so with ``repo_prefixed``; the label is taken off, so a fact has one
+    node id indexed alone and in a cluster.
+    """
+    file_path = fact.get("file")
+    if not isinstance(file_path, str):
+        return ""
+    repo = fact.get("repo")
+    if fact.get("repo_prefixed") is True and isinstance(repo, str):
+        return file_path.removeprefix(repo + "/")
+    return file_path
 
 
 def _fact_repo(fact: dict, fallback_repo: str) -> str:
@@ -221,10 +247,32 @@ def iter_fact_data_points(
     # Always create the primary repository node, even for an empty snapshot.
     yield _get_repository(primary_repo)
 
+    def _build_point(model: type[DataPoint], fields: dict[str, Any], fact: dict):
+        """The DataPoint of a fact's fields, hashed once the fields are complete."""
+        # node_set only enters the hash input when the call is tagged, so an
+        # untagged repo's fact_hash stays byte-identical to before node_set
+        # existed; a tagged repo's hash changes when its tag changes.
+        hash_fields = {**fields, "node_set": node_set_hash_value} if node_set_hash_value else fields
+        fields["fact_hash"] = _fact_content_hash(hash_fields)
+
+        if node_sets is not None:
+            fields["belongs_to_set"] = node_sets
+            fields["source_node_set"] = source_node_set
+
+        try:
+            return model(**fields)
+        except ValidationError:
+            logger.warning("Skipping fact with invalid field types: %s", fact)
+            return None
+
     skipped_facts = 0
     duplicate_facts = 0
+    unlisted_declarations = 0
     unmapped_kinds: Counter = Counter()
     seen_ids: set = set()
+    # The node of the last new fact, held back until the next one: the facts
+    # sharing its id (the ones that follow it) add their declarations first.
+    pending: tuple[type[DataPoint], dict[str, Any], dict] | None = None
 
     for fact in facts:
         kind = fact.get("kind")
@@ -245,23 +293,40 @@ def iter_fact_data_points(
         repo = _fact_repo(fact, fallback_repo)
         if repo_scope is not None and repo != repo_scope:
             continue
-        node_id = fact_node_id(repo, kind, name)
-        if node_id in seen_ids:
-            # Same-named facts of the same kind collapse into one node (see
-            # fact_node_id). Keep the FIRST occurrence — the same rule the
-            # storage-side deduplication applies — so the stored node content
-            # (and its fact_hash) is deterministic across ingestions. Without
-            # this, two duplicates with different content flip-flop the stored
-            # hash and the fact reads as "updated" on every re-ingestion.
-            duplicate_facts += 1
-            continue
-        seen_ids.add(node_id)
+        node_id = fact_node_id(repo, kind, name, _fact_file(fact))
         props = fact.get("props")
         if not isinstance(props, dict):
             props = {}
-        file_path = fact.get("file")
         line = fact.get("line")
+        line = line if isinstance(line, int) and not isinstance(line, bool) else None
         end_line = fact.get("end_line")
+        end_line = (
+            end_line if isinstance(end_line, int) and not isinstance(end_line, bool) else None
+        )
+        if node_id in seen_ids:
+            # Facts with one (repo, kind, name, file) share enola's id, hence the
+            # node (see fact_node_id). The node keeps the FIRST one's content --
+            # the same rule the storage-side deduplication applies -- so it (and
+            # its fact_hash) is deterministic across ingestions. A symbol node
+            # also lists every one of them under ``declarations``. enola sorts
+            # its facts, so sharers follow one another and the node is still
+            # held back when they arrive.
+            duplicate_facts += 1
+            if model is CodeSymbol:
+                if pending is not None and pending[1]["id"] == node_id:
+                    _add_declaration(pending[1], line, end_line, props)
+                else:
+                    unlisted_declarations += 1
+            continue
+        seen_ids.add(node_id)
+        if pending is not None:
+            point = _build_point(*pending)
+            pending = None
+            if point is None:
+                skipped_facts += 1
+            else:
+                yield point
+        file_path = fact.get("file")
         enola_id = fact.get("id")
         doc = props.get("doc")
         if kind == "insight" or not isinstance(doc, str) or not doc.strip():
@@ -273,10 +338,8 @@ def iter_fact_data_points(
             "name": name,
             "kind": kind,
             "file_path": file_path if isinstance(file_path, str) else None,
-            "line": line if isinstance(line, int) and not isinstance(line, bool) else None,
-            "end_line": end_line
-            if isinstance(end_line, int) and not isinstance(end_line, bool)
-            else None,
+            "line": line,
+            "end_line": end_line,
             "repo": repo,
             "enola_id": enola_id if is_enola_id(enola_id) else None,
             # Insights carry prose from the explainer; use it verbatim instead
@@ -290,32 +353,19 @@ def iter_fact_data_points(
         fields["part_of"] = _get_repository(repo)
         if model is CodeSymbol:
             fields["symbol_kind"] = props.get("symbol_kind")
-            body_hash = props.get("body_hash")
-            if isinstance(body_hash, str) and body_hash:
-                # Only a symbol with a hash gains the key, like doc below.
-                fields["body_hash"] = body_hash
+            # Only a symbol with a hash gains its key, like doc below.
+            fields.update(_symbol_hashes(props))
         if doc is not None:
             # Only a documented fact gains the key, so an undocumented fact's
             # fact_hash stays byte-identical to before docs were read.
             fields["doc"] = doc
+        pending = (model, fields, fact)
 
-        # node_set only enters the hash input when the call is tagged, so an
-        # untagged repo's fact_hash stays byte-identical to before node_set
-        # existed; a tagged repo's hash changes when its tag changes.
-        hash_fields = {**fields, "node_set": node_set_hash_value} if node_set_hash_value else fields
-        fields["fact_hash"] = _fact_content_hash(hash_fields)
-
-        if node_sets is not None:
-            fields["belongs_to_set"] = node_sets
-            fields["source_node_set"] = source_node_set
-
-        try:
-            point = model(**fields)
-        except ValidationError:
-            point = None
+    if pending is not None:
+        point = _build_point(*pending)
+        if point is None:
             skipped_facts += 1
-            logger.warning("Skipping fact with invalid field types: %s", fact)
-        if point is not None:
+        else:
             yield point
 
     if skipped_facts:
@@ -328,6 +378,50 @@ def iter_fact_data_points(
         )
     if duplicate_facts:
         logger.info("Collapsed %d duplicate fact(s) into existing node ids.", duplicate_facts)
+    if unlisted_declarations:
+        logger.warning(
+            "%d symbol fact(s) shared an id with a fact that did not precede them; their "
+            "declarations are not listed on the node.",
+            unlisted_declarations,
+        )
+
+
+# enola's versions of a symbol's source text, as facts.jsonl names them.
+_SYMBOL_HASHES = ("body_hash", "inner_hash", "decl_hash")
+
+
+def _symbol_hashes(props: dict) -> dict[str, str]:
+    """The version hashes a symbol fact carries, by name; one it lacks has no key."""
+    return {
+        key: props[key] for key in _SYMBOL_HASHES if isinstance(props.get(key), str) and props[key]
+    }
+
+
+def _declaration(line: int | None, end_line: int | None, symbol_kind: Any, hashes: dict) -> dict:
+    return {
+        "line": line,
+        "end_line": end_line,
+        "symbol_kind": symbol_kind if isinstance(symbol_kind, str) else None,
+        **{key: hashes.get(key) for key in _SYMBOL_HASHES},
+    }
+
+
+def _add_declaration(fields: dict[str, Any], line: int | None, end_line: int | None, props: dict):
+    """List one more declaration on the symbol node its fact shares (``CodeSymbol.declarations``).
+
+    The first call also lists the node's own, the first fact's. A declaration
+    without a line is left out: nothing can locate it.
+    """
+    if "declarations" not in fields:
+        fields["declarations"] = {}
+        if fields["line"] is not None:
+            fields["declarations"][str(fields["line"])] = _declaration(
+                fields["line"], fields["end_line"], fields["symbol_kind"], fields
+            )
+    if line is not None:
+        fields["declarations"].setdefault(
+            str(line), _declaration(line, end_line, props.get("symbol_kind"), _symbol_hashes(props))
+        )
 
 
 def _fact_content_hash(fields: dict[str, Any]) -> str:
@@ -359,9 +453,9 @@ def _short_target_names(name: str) -> set:
 
 
 def _add_client_route_edges(
-    client_routes: list[tuple[str, str, dict]],
-    enola_id_index: dict[str, tuple[str, str, str]],
-    fact_index: dict[tuple[str, str, str], "_FactRef"],
+    client_routes: list[tuple[FactIdentity, dict]],
+    enola_id_index: dict[str, FactIdentity],
+    named: dict[tuple[str, str, str], list[FactIdentity]],
     add_edge: Callable[..., None],
 ) -> int:
     """Edges from a client route's caller and matched_routes props; returns skips.
@@ -370,21 +464,22 @@ def _add_client_route_edges(
     multi-repo snapshot, the server routes it reaches (matched_routes). Both
     are props rather than relations because a call and the route it reaches
     usually share a name; each carries the writer's fact id, which resolves
-    first. The name fallback stays inside the repo the prop names.
+    first. The name fallback stays inside the repo the prop names, and binds
+    only a name one fact of that repo and kind carries.
     """
 
     def _resolve_ref(fact_id: Any, repo: Any, kind: str, ref_name: Any):
         if is_enola_id(fact_id) and fact_id in enola_id_index:
             return enola_id_index[fact_id]
         if isinstance(repo, str) and isinstance(ref_name, str):
-            key = (repo, kind, ref_name)
-            if key in fact_index:
-                return key
+            carriers = named.get((repo, kind, ref_name), ())
+            if len(carriers) == 1:
+                return carriers[0]
         return None
 
     skipped = 0
-    for route_name, source_repo, props in client_routes:
-        route = (source_repo, "route", route_name)
+    for route, props in client_routes:
+        source_repo = route[0]
 
         caller = props.get("caller")
         if caller is not None or props.get("caller_id") is not None:
@@ -423,39 +518,23 @@ def _add_client_route_edges(
 _DECLARATION_VIEW_KINDS = frozenset({"storage", "association"})
 
 
-def _without_declaration_views(
-    candidates: set[tuple[str, str, str]],
-    fact_index: dict[tuple[str, str, str], "_FactRef"],
-) -> set[tuple[str, str, str]]:
+def _without_declaration_views(candidates: set[FactIdentity]) -> set[FactIdentity]:
     """Name candidates minus the views of a symbol that is itself a candidate.
 
     A view is a storage or association fact carrying the symbol's own name,
     repo and file. Anything else sharing the name (a fact from another file or
-    repo, a second same-named symbol) stays a rival candidate. When one repo
-    declares the symbol name in several files, the file compared is that of the
-    first such fact, the one its node keeps.
+    repo, a second same-named symbol) stays a rival candidate.
     """
 
-    def _is_view(candidate: tuple[str, str, str]) -> bool:
-        repo, kind, name = candidate
-        symbol = (repo, "symbol", name)
-        if kind not in _DECLARATION_VIEW_KINDS or symbol not in candidates:
-            return False
-        symbol_file = fact_index[symbol].file
+    def _is_view(candidate: FactIdentity) -> bool:
+        repo, kind, name, file_path = candidate
         return (
-            isinstance(symbol_file, str)
-            and symbol_file != ""
-            and fact_index[candidate].file == symbol_file
+            kind in _DECLARATION_VIEW_KINDS
+            and file_path != ""
+            and (repo, "symbol", name, file_path) in candidates
         )
 
     return {candidate for candidate in candidates if not _is_view(candidate)}
-
-
-class _FactRef(NamedTuple):
-    """What edge resolution reads off a fact besides its identity."""
-
-    file: Any
-    symbol_kind: Any
 
 
 @dataclass
@@ -466,26 +545,30 @@ class _SnapshotScan:
     and each repository node) to the id of the repository node its ``part_of``
     edge points at (None for a repository node itself): membership is the
     snapshot's current node ids, the values its structural edges. The rest is
-    the resolver's index, with no fact dict kept: ``fact_index`` holds a
-    ``_FactRef`` per (repo, kind, name), the first fact's, and the three small
-    passes the resolver makes after the relations read the compact lists.
+    the resolver's index, with no fact dict kept: every entry names a fact by
+    its ``FactIdentity``, ``named`` lists the identities carrying one
+    (repo, kind, name) in snapshot order, and the three small passes the
+    resolver makes after the relations read the compact lists.
     """
 
     fallback_repo: str
     repos: set[str] = field(default_factory=set)
     node_repos: dict[str, str | None] = field(default_factory=dict)
-    name_index: dict[str, set] = field(default_factory=dict)
-    short_name_index: dict[str, set] = field(default_factory=dict)
-    enola_id_index: dict[str, tuple[str, str, str]] = field(default_factory=dict)
-    fact_index: dict[tuple[str, str, str], _FactRef] = field(default_factory=dict)
-    module_index: dict[tuple[str, str], str] = field(default_factory=dict)
+    name_index: dict[str, set[FactIdentity]] = field(default_factory=dict)
+    short_name_index: dict[str, set[FactIdentity]] = field(default_factory=dict)
+    enola_id_index: dict[str, FactIdentity] = field(default_factory=dict)
+    named: dict[tuple[str, str, str], list[FactIdentity]] = field(default_factory=dict)
+    # symbol_kind of each symbol, the first fact's when several share the identity.
+    symbol_kinds: dict[FactIdentity, Any] = field(default_factory=dict)
+    # (repo, module name) to the first module fact of that name.
+    module_index: dict[tuple[str, str], FactIdentity] = field(default_factory=dict)
     module_path_repos: dict[str, set[str]] = field(default_factory=dict)
-    # (route name, repo, props) of each client route, in snapshot order.
-    client_routes: list[tuple[str, str, dict]] = field(default_factory=list)
+    # (identity, props) of each client route, in snapshot order.
+    client_routes: list[tuple[FactIdentity, dict]] = field(default_factory=list)
     # (repo, file, import targets) of each dependency fact with a file.
     dependencies: list[tuple[str, str, list[str]]] = field(default_factory=list)
-    # (repo, name) of each method or function symbol with a qualified name.
-    method_symbols: list[tuple[str, str]] = field(default_factory=list)
+    # Each method or function symbol with a qualified name.
+    method_symbols: list[FactIdentity] = field(default_factory=list)
 
     def scoped_node_ids(self, repo_scope: str) -> set[str]:
         """The node ids of one repository of the snapshot, its repository node included."""
@@ -506,34 +589,34 @@ def _scan_snapshot(facts: Iterable[dict], fallback_repo: str) -> _SnapshotScan:
         repo = _fact_repo(fact, fallback_repo)
         if repo not in scan.repos:
             scan.repos.add(repo)
-        scan.node_repos[str(fact_node_id(repo, kind, name))] = str(
-            fact_node_id(repo, "repository", repo)
-        )
+        identity = (repo, kind, name, _fact_file(fact))
+        scan.node_repos[str(fact_node_id(*identity))] = str(fact_node_id(repo, "repository", repo))
         if kind != "flow":
             # No relation targets a flow, and a flow is named after its entry
             # symbol or route: indexing its name would make those names
             # ambiguous for every relation that resolves by name.
-            scan.name_index.setdefault(name, set()).add((repo, kind))
+            scan.name_index.setdefault(name, set()).add(identity)
             for short_form in _short_target_names(name):
-                scan.short_name_index.setdefault(short_form, set()).add((repo, kind, name))
+                scan.short_name_index.setdefault(short_form, set()).add(identity)
         fact_id = fact.get("id")
         if is_enola_id(fact_id):
             # Records sharing an id share (repo, kind, name, file), hence the node.
-            scan.enola_id_index.setdefault(fact_id, (repo, kind, name))
+            scan.enola_id_index.setdefault(fact_id, identity)
         props = fact.get("props")
         if not isinstance(props, dict):
             props = None
-        scan.fact_index.setdefault(
-            (repo, kind, name),
-            _FactRef(fact.get("file"), props.get("symbol_kind") if props else None),
-        )
+        carriers = scan.named.setdefault((repo, kind, name), [])
+        if identity not in carriers:
+            carriers.append(identity)
+        if kind == "symbol":
+            scan.symbol_kinds.setdefault(identity, props.get("symbol_kind") if props else None)
         if kind == "module":
-            scan.module_index.setdefault((repo, name), name)
+            scan.module_index.setdefault((repo, name), identity)
             module_path = props.get("modulePath") if props else None
             if isinstance(module_path, str) and module_path:
                 scan.module_path_repos.setdefault(module_path, set()).add(repo)
         elif kind == "route" and props is not None and props.get("role") == "client":
-            scan.client_routes.append((name, repo, props))
+            scan.client_routes.append((identity, props))
         elif kind == "dependency" and isinstance(fact.get("file"), str):
             imports = []
             for relation in fact.get("relations") or []:
@@ -547,7 +630,7 @@ def _scan_snapshot(facts: Iterable[dict], fallback_repo: str) -> _SnapshotScan:
             and props is not None
             and props.get("symbol_kind") in {"method", "function"}
         ):
-            scan.method_symbols.append((repo, name))
+            scan.method_symbols.append(identity)
     for repo in scan.repos:
         scan.node_repos[str(fact_node_id(repo, "repository", repo))] = None
     return scan
@@ -599,16 +682,18 @@ def iter_code_graph_edges(
     A relation carrying the writer's ``target_id`` (enola >= 0.4.10) resolves
     to that fact directly — it is enola's own unambiguous answer. Otherwise
     the target is matched by fact name within the same snapshot; on ambiguity
-    same-repo targets are preferred, then the relation is skipped rather than
-    bound to an arbitrary fact. A storage or association fact sharing a
-    symbol's name, repo and file is a view of that symbol, not a rival: the
-    name means the symbol.
+    same-repo targets are preferred, then the relation is skipped (and counted)
+    rather than bound to an arbitrary fact. Two facts of one name in different
+    files are two candidates, so a name-only relation to them is such a skip:
+    enola withheld ``target_id`` because it could not tell them apart either.
+    A storage or association fact sharing a symbol's name, repo and file is a
+    view of that symbol, not a rival: the name means the symbol.
     """
     fallback_repo = scan.fallback_repo
     name_index = scan.name_index
     short_name_index = scan.short_name_index
     enola_id_index = scan.enola_id_index
-    fact_index = scan.fact_index
+    named = scan.named
     module_index = scan.module_index
     module_path_repos = scan.module_path_repos
 
@@ -619,8 +704,8 @@ def iter_code_graph_edges(
         target_name: str,
         source_repo: str,
         allowed_repos: set[str] | None = None,
-    ) -> tuple[str, str, str] | None:
-        candidates = {(repo, kind, target_name) for repo, kind in name_index.get(target_name, ())}
+    ) -> FactIdentity | None:
+        candidates = set(name_index.get(target_name, ()))
         if not candidates:
             # No fact carries this exact name; fall back to unambiguous
             # suffix matches so bare-name targets (e.g. 'Database' for
@@ -633,7 +718,7 @@ def iter_code_graph_edges(
         # ORM model as ``storage``, a relation method as ``association``). The
         # writer then withholds ``target_id`` (two identities), but the two are
         # not rival targets: a reference to the name means the declaration.
-        candidates = _without_declaration_views(candidates, fact_index)
+        candidates = _without_declaration_views(candidates)
         same_repo = {candidate for candidate in candidates if candidate[0] == source_repo}
         if len(same_repo) == 1:
             return next(iter(same_repo))
@@ -642,15 +727,13 @@ def iter_code_graph_edges(
         return None
 
     def _add_edge(
-        source: tuple[str, str, str],
-        target: tuple[str, str, str],
+        source: FactIdentity,
+        target: FactIdentity,
         relationship_name: str,
         properties: dict[str, Any] | None = None,
     ) -> None:
-        source_repo, source_kind, source_name = source
-        target_repo, target_kind, target_name = target
-        source_id = fact_node_id(source_repo, source_kind, source_name)
-        target_id = fact_node_id(target_repo, target_kind, target_name)
+        source_id = fact_node_id(*source)
+        target_id = fact_node_id(*target)
         edge_key = (str(source_id), str(target_id), relationship_name)
         if edge_key in edge_keys:
             return
@@ -728,25 +811,20 @@ def iter_code_graph_edges(
                 )
                 continue
 
-            target_repo, target_kind, resolved_target_name = target
-            _add_edge(
-                (source_repo, kind, name),
-                (target_repo, target_kind, resolved_target_name),
-                relationship_name,
-            )
+            _add_edge((source_repo, kind, name, _fact_file(fact)), target, relationship_name)
             yield from resolved
             resolved.clear()
 
-    skipped += _add_client_route_edges(scan.client_routes, enola_id_index, fact_index, _add_edge)
+    skipped += _add_client_route_edges(scan.client_routes, enola_id_index, named, _add_edge)
     yield from resolved
     resolved.clear()
 
     # Enola's query graph connects a dependency import to the modules which
     # contain each side. Materialize the same bridge so Cognee traversals can
     # move between modules without re-reading the snapshot.
-    modules_by_name: dict[str, list[tuple[str, str]]] = {}
-    for (repo, module_name), module_name_value in module_index.items():
-        modules_by_name.setdefault(module_name, []).append((repo, module_name_value))
+    modules_by_name: dict[str, list[FactIdentity]] = {}
+    for (_repo, module_name), module in module_index.items():
+        modules_by_name.setdefault(module_name, []).append(module)
 
     for source_repo, file_path, import_targets in scan.dependencies:
         source_directories = [posixpath.dirname(file_path) or "."]
@@ -765,12 +843,12 @@ def iter_code_graph_edges(
             continue
 
         for target_name in import_targets:
-            target_module: tuple[str, str] | None = None
+            target_module: FactIdentity | None = None
             candidate_name = target_name
             while candidate_name:
                 local = module_index.get((source_repo, candidate_name))
                 if local is not None:
-                    target_module = (source_repo, local)
+                    target_module = local
                     break
                 global_matches = modules_by_name.get(candidate_name, [])
                 if len(global_matches) == 1:
@@ -781,32 +859,32 @@ def iter_code_graph_edges(
                     break
                 candidate_name = parent
 
-            if target_module is None:
+            if target_module is None or target_module == source_module:
                 continue
-            target_repo, target_module_name = target_module
-            if source_repo == target_repo and source_module == target_module_name:
-                continue
-            _add_edge(
-                (source_repo, "module", source_module),
-                (target_repo, "module", target_module_name),
-                "imports",
-            )
+            _add_edge(source_module, target_module, "imports")
             yield from resolved
             resolved.clear()
 
     # Enola derives type membership from qualified symbol names. Persisting the
     # edge makes type-level impact analysis include method/function callers.
+    # The owner is the type of that name in the method's own file, else the
+    # only one the repository declares (a Go method may sit in another file of
+    # its package); among several in other files none is picked.
     owner_symbol_kinds = {"struct", "interface", "class", "type"}
-    for source_repo, symbol_name in scan.method_symbols:
+    for method in scan.method_symbols:
+        source_repo, _kind, symbol_name, file_path = method
         owner_name = symbol_name.rsplit(".", 1)[0]
-        owner = fact_index.get((source_repo, "symbol", owner_name))
-        if owner is None or owner.symbol_kind not in owner_symbol_kinds:
+        owners = [
+            owner
+            for owner in named.get((source_repo, "symbol", owner_name), ())
+            if scan.symbol_kinds.get(owner) in owner_symbol_kinds
+        ]
+        same_file = [owner for owner in owners if owner[3] == file_path]
+        if len(same_file) == 1:
+            owners = same_file
+        if len(owners) != 1:
             continue
-        _add_edge(
-            (source_repo, "symbol", owner_name),
-            (source_repo, "symbol", symbol_name),
-            "has_method",
-        )
+        _add_edge(owners[0], method, "has_method")
         yield from resolved
         resolved.clear()
 

@@ -812,10 +812,10 @@ def _synthesize_flow_facts(snapshot_dir: Path, repos: set[str], receipt: dict | 
 def _disambiguate_flow_names(facts: list[dict]) -> None:
     """Give flows that share a name within a repo distinct names, in place.
 
-    A node's identity is (repo, kind, name), and a route flow is named after
-    its route: two services serving ``GET /health`` write two flows with
-    different ids under one name, which would collapse into one node carrying
-    both flows' edges. Each such flow is named after its entry symbol as well,
+    A node's identity is (repo, kind, name, file), and a route flow is named
+    after its route: two services serving ``GET /health`` write two flows with
+    different ids under one name, which collapse into one node carrying both
+    flows' edges when their entries share a file. Each such flow is named after its entry symbol as well,
     then its enola id if that still collides. A flow with a unique name keeps
     it, so its node id does not change; looking up the shared name now
     reports both flows as ambiguous instead of merging them.

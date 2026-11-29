@@ -11,9 +11,12 @@ and their fact_properties, the flow_entry / flow_stage / flow_route edges and
 the Enola ids that join a flow to its symbols.
 """
 
+import functools
 import hashlib
 import importlib
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -32,6 +35,7 @@ from cognee.tasks.code_graph.extract_code_graph import (
     fact_node_id,
     load_code_graph,
 )
+from cognee.tests.utils.code_graph_load import fact_node_id_of
 
 graph_engine_module = importlib.import_module(
     "cognee.infrastructure.databases.graph.get_graph_engine"
@@ -409,8 +413,16 @@ async def _run(config, query=""):
     return await CodeRetriever(config=config).get_retrieved_objects(query)
 
 
+@functools.cache
+def _parsed_facts():
+    """The snapshot's facts as ingestion reads them, its flows among them."""
+    with tempfile.TemporaryDirectory() as directory:
+        facts, _receipt = parse_enola_snapshot(_write_snapshot(Path(directory)))
+    return facts
+
+
 def _node_id(kind, name):
-    return str(fact_node_id(REPO, kind, name))
+    return str(fact_node_id_of(_parsed_facts(), REPO, kind, name))
 
 
 def _flow(name):
@@ -565,6 +577,81 @@ async def test_a_flows_json_an_earlier_run_left_behind_is_not_ingested(tmp_path,
 
 
 # --- the operations over the ingested graph -------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_locate_reads_stamps_back_from_the_stored_graph(tmp_path, monkeypatch):
+    """Same-named symbols in two files are two stored nodes, and the declarations
+    sharing an id come back from the one node that holds them."""
+
+    def symbol(name, file, line, kind, body_hash, decl_hash=None):
+        props = {"language": "typescript", "symbol_kind": kind, "body_hash": body_hash}
+        props["inner_hash"] = f"inner-{body_hash}"
+        if decl_hash:
+            props["decl_hash"] = decl_hash
+        return {
+            "kind": "symbol",
+            "name": name,
+            "file": file,
+            "line": line,
+            "end_line": line + 2,
+            "repo": REPO,
+            "props": props,
+            "id": _enola_id(REPO, "symbol", name, file),
+        }
+
+    extra = [
+        symbol("web.Box.value", "web/box.ts", 3, "getter", "get-1", "decl-get"),
+        symbol("web.Box.value", "web/box.ts", 6, "method", "set-1", "decl-set"),
+        symbol("web.over", "web/one.ts", 1, "function", "one-1"),
+        symbol("web.over", "web/two.ts", 1, "function", "two-1"),
+    ]
+    base_facts = _snapshot_facts
+    monkeypatch.setitem(globals(), "_snapshot_facts", lambda **kwargs: base_facts(**kwargs) + extra)
+    await _ingest(tmp_path, monkeypatch)
+
+    located = await _run(
+        {
+            "operation": "locate",
+            "locations": [
+                {"file": "web/box.ts", "start": 7},
+                {"file": "web/one.ts", "start": 2},
+                {"file": "web/two.ts", "start": 2},
+            ],
+        }
+    )
+    setter, one, two = located["symbols"]
+    assert setter == {
+        "id": extra[1]["id"],
+        "repo": REPO,
+        "file": "web/box.ts",
+        "name": "web.Box.value",
+        "kind": "method",
+        "symbol_kind": "method",
+        "line": 6,
+        "end_line": 8,
+        "body_hash": "set-1",
+        "inner_hash": "inner-set-1",
+        "decl_hash": "decl-set",
+    }
+    assert [(stamp["file"], stamp["id"], stamp["body_hash"]) for stamp in (one, two)] == [
+        ("web/one.ts", extra[2]["id"], "one-1"),
+        ("web/two.ts", extra[3]["id"], "two-1"),
+    ]
+
+    # What locate returned is the stamp to send back.
+    checks = await _run(
+        {
+            "operation": "locate",
+            "symbols": [setter, {**setter, "body_hash": "set-0"}, {**two, "body_hash": "two-0"}],
+        }
+    )
+    assert [(check["status"], check.get("change")) for check in checks["stamps"]] == [
+        ("current", None),
+        ("rewritten", "signature"),
+        ("rewritten", "signature"),
+    ]
+    assert [check["symbol"] for check in checks["stamps"]] == [setter, setter, two]
 
 
 @pytest.mark.asyncio

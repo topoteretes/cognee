@@ -1534,13 +1534,17 @@ LOCATE_NODES = [
 
 def _located(name, kind, line, end_line, *, file="inventory/store.py", repo="shop", **extra):
     return {
+        "id": None,
         "repo": repo,
         "file": file,
         "name": name,
         "kind": kind,
+        "symbol_kind": kind,
         "line": line,
         "end_line": end_line,
         "body_hash": f"hash-{name}",
+        "inner_hash": None,
+        "decl_hash": None,
         **extra,
     }
 
@@ -1569,6 +1573,7 @@ async def test_locate_returns_the_innermost_symbol_of_a_line():
             _located("store.other", "function", 10, 40, repo="shop-admin"),
         ],
         "unmatched": [],
+        "stamps": [],
         "missing": [],
     }
     # A class line outside every method is the class itself.
@@ -1645,29 +1650,253 @@ async def test_locate_reports_a_location_no_span_overlaps_as_unmatched():
 
 
 @pytest.mark.asyncio
-async def test_locate_finds_the_symbols_stamps_still_name_and_lists_the_rest_as_missing():
+async def test_locate_checks_the_stamps_of_an_earlier_cognee_by_their_four_names():
+    """A stamp without an id stands for the symbol of its repo, file, name and kind."""
     kept = {
         "repo": "shop",
         "file": "inventory/store.py",
         "name": "store.InventoryStore.total",
         "kind": "method",
     }
+    changed = {**kept, "name": "store.InventoryStore.add_line", "body_hash": "old"}
+    same = {**changed, "body_hash": "hash-store.InventoryStore.add_line"}
     spanless = {"repo": "shop", "file": "main.py", "name": "main.main", "kind": "function"}
     gone = {**kept, "name": "store.InventoryStore.removed"}
-    moved = {**kept, "file": "inventory/pricing.py"}
+    elsewhere = {**kept, "file": "inventory/pricing.py"}
     retyped = {**kept, "kind": "function"}
     other_repo = {**kept, "repo": "sho"}
+    # A stamp carries its own repository: the filter does not apply to it.
     result = await _locate(
-        # A stamp carries its own repository: the filter does not apply to it.
         repo="admin",
-        symbols=[{**kept, "body_hash": "old"}, gone, moved, kept, retyped, other_repo, spanless],
+        symbols=[
+            {**kept, "body_hash": "old"},
+            gone,
+            elsewhere,
+            kept,
+            retyped,
+            other_repo,
+            spanless,
+            changed,
+            same,
+        ],
     )
-    assert result["symbols"] == [
-        _located("store.InventoryStore.total", "method", 15, 16, body_hash=None),
-        {**_located("main.main", "function", 6, None, file="main.py")},
+
+    total = _located("store.InventoryStore.total", "method", 15, 16, body_hash=None)
+    add_line = _located("store.InventoryStore.add_line", "method", 12, 13)
+    main = _located("main.main", "function", 6, None, file="main.py")
+    assert result["stamps"] == [
+        # The graph has no body_hash for it: a change cannot be told.
+        {"stamp": {**kept, "body_hash": "old"}, "status": "present", "symbol": total},
+        {"stamp": gone, "status": "gone"},
+        # No body_hash to follow it by: the symbols of that name are what it may be.
+        {"stamp": elsewhere, "status": "gone", "candidates": [total]},
+        {"stamp": kept, "status": "present", "symbol": total},
+        {"stamp": retyped, "status": "gone"},
+        {"stamp": other_repo, "status": "gone", "candidates": [total]},
+        {"stamp": spanless, "status": "present", "symbol": main},
+        # Neither side has an inner_hash: the rewrite says no change.
+        {"stamp": changed, "status": "rewritten", "symbol": add_line},
+        {"stamp": same, "status": "current", "symbol": add_line},
     ]
-    assert result["missing"] == [gone, moved, retyped, other_repo]
+    assert result["symbols"] == [add_line, total, main]
+    assert result["missing"] == [gone, elsewhere, retyped, other_repo]
     assert result["unmatched"] == []
+
+
+@pytest.mark.asyncio
+async def test_locate_checks_a_stamp_it_returned_with_a_null_id_by_its_four_names():
+    """A symbol the graph has no enola id for is returned with ``"id": None``; that
+    stamp, sent back whole, is checked like one without an id."""
+    located = await _locate(locations=[{"file": "inventory/store.py", "start": 12}], repo="shop")
+    add_line = _located("store.InventoryStore.add_line", "method", 12, 13)
+    assert add_line in located["symbols"] and add_line["id"] is None
+
+    result = await _locate(symbols=[add_line, {**add_line, "body_hash": "old"}])
+
+    assert result["stamps"] == [
+        {"stamp": add_line, "status": "current", "symbol": add_line},
+        {"stamp": {**add_line, "body_hash": "old"}, "status": "rewritten", "symbol": add_line},
+    ]
+    assert result["missing"] == []
+
+
+def _stamped(name, enola_id, line, *, file="pkg/a.go", kind="function", **hashes):
+    """A CodeSymbol node as mapping version 3 stores one, and the stamp locate returns for it."""
+    stamp = {
+        "id": enola_id,
+        "repo": "r",
+        "file": file,
+        "name": name,
+        "kind": kind,
+        "symbol_kind": kind,
+        "line": line,
+        "end_line": line + 2,
+        "body_hash": None,
+        "inner_hash": None,
+        "decl_hash": None,
+        **hashes,
+    }
+    node = {
+        "type": "CodeSymbol",
+        "enola_id": enola_id,
+        "file_path": file,
+        **{key: value for key, value in stamp.items() if key not in ("id", "file", "kind")},
+    }
+    return (f"{enola_id}:{line}", {key: value for key, value in node.items() if value}), stamp
+
+
+ID_A, ID_B, ID_C, ID_D, ID_E, ID_GONE = (character * 32 for character in "abcdef")
+KEPT_NODE, KEPT = _stamped("pkg.Kept", ID_A, 1, body_hash="k1", inner_hash="ki")
+MOVED_NODE, MOVED = _stamped("pkg/new.T.Do", ID_B, 5, file="pkg/new/do.go", body_hash="m1")
+COPY_ONE_NODE, COPY_ONE = _stamped("pkg/c.Free", ID_C, 3, file="pkg/c/free.go", body_hash="f1")
+COPY_TWO_NODE, COPY_TWO = _stamped("pkg/d.Free", ID_D, 3, file="pkg/d/free.go", body_hash="f1")
+GETTER = {
+    "line": 3,
+    "end_line": 5,
+    "symbol_kind": "getter",
+    "body_hash": "g1",
+    "inner_hash": "gi",
+    "decl_hash": "gd",
+}
+SETTER = {**GETTER, "line": 6, "end_line": 8, "symbol_kind": "method", "body_hash": "s1"}
+SETTER.update(inner_hash="si", decl_hash="sd")
+SHARED_NODE = (
+    "shared",
+    {
+        "type": "CodeSymbol",
+        "name": "pkg.Box.value",
+        "repo": "r",
+        "file_path": "pkg/box.ts",
+        "enola_id": ID_E,
+        **GETTER,
+        # Ladybug hands a dict property back as JSON text.
+        "declarations": json.dumps({"3": GETTER, "6": SETTER}),
+    },
+)
+SHARED = {"id": ID_E, "repo": "r", "file": "pkg/box.ts", "name": "pkg.Box.value"}
+SHARED_GETTER = {**SHARED, **GETTER, "kind": "getter"}
+SHARED_SETTER = {**SHARED, **SETTER, "kind": "method"}
+STAMPED_NODES = [KEPT_NODE, MOVED_NODE, COPY_ONE_NODE, COPY_TWO_NODE, SHARED_NODE]
+
+
+async def _check(*stamps):
+    engine = AsyncMock()
+    engine.get_filtered_graph_data = AsyncMock(return_value=(STAMPED_NODES, []))
+    with patch(
+        "cognee.modules.retrieval.code_retriever.get_graph_engine",
+        AsyncMock(return_value=engine),
+    ):
+        result = await CodeRetriever(
+            config={"operation": "locate", "symbols": list(stamps)}
+        ).get_retrieved_objects("")
+    assert [check["stamp"] for check in result["stamps"]] == list(stamps)
+    return [
+        {key: value for key, value in check.items() if key != "stamp"} for check in result["stamps"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_locate_returns_enolas_stamp_for_a_symbol_and_for_each_declaration_under_one_id():
+    engine = AsyncMock()
+    engine.get_filtered_graph_data = AsyncMock(return_value=(STAMPED_NODES, []))
+    with patch(
+        "cognee.modules.retrieval.code_retriever.get_graph_engine",
+        AsyncMock(return_value=engine),
+    ):
+        result = await CodeRetriever(
+            config={
+                "operation": "locate",
+                "locations": [
+                    {"file": "pkg/a.go", "start": 2},
+                    {"file": "/work/r/pkg/box.ts", "start": 7},
+                ],
+            }
+        ).get_retrieved_objects("")
+    # Line 7 is in the setter, the second declaration under the shared id.
+    assert result["symbols"] == [KEPT, _sorted_keys(SHARED_SETTER)]
+    assert list(KEPT) == [
+        "id",
+        "repo",
+        "file",
+        "name",
+        "kind",
+        "symbol_kind",
+        "line",
+        "end_line",
+        "body_hash",
+        "inner_hash",
+        "decl_hash",
+    ]
+
+
+def _sorted_keys(stamp):
+    return {**stamp, "symbol_kind": stamp["kind"]}
+
+
+@pytest.mark.asyncio
+async def test_locate_reports_what_became_of_a_stamped_symbol_as_enola_does():
+    current, signature, body, unversioned, no_inner = await _check(
+        KEPT,
+        {**KEPT, "body_hash": "k0"},
+        {**KEPT, "body_hash": "k0", "inner_hash": "k0i"},
+        {"id": ID_A},
+        {"id": ID_A, "body_hash": "k0"},
+    )
+    assert current == {"status": "current", "symbol": KEPT}
+    assert signature == {"status": "rewritten", "symbol": KEPT, "change": "signature"}
+    assert body == {"status": "rewritten", "symbol": KEPT, "change": "body"}
+    assert unversioned == {"status": "present", "symbol": KEPT}
+    assert no_inner == {"status": "rewritten", "symbol": KEPT}
+
+    # A new id, the same declared name and body: it moved. An earlier cognee's
+    # stamp, which has no id, is followed the same way.
+    old_place = {"id": ID_GONE, "name": "pkg/old.T.Do", "body_hash": "m1", "repo": "r"}
+    earlier = {
+        "repo": "r",
+        "file": "pkg/old/t.go",
+        "name": "pkg/old.T.Do",
+        "kind": "function",
+        "body_hash": "m1",
+    }
+    moved, moved_earlier, other_repo, other_kind, renamed, nameless = await _check(
+        old_place,
+        earlier,
+        {**old_place, "repo": "elsewhere"},
+        {**old_place, "symbol_kind": "method"},
+        {**old_place, "body_hash": "m0"},
+        {"id": ID_GONE, "body_hash": "m1"},
+    )
+    assert moved == moved_earlier == {"status": "moved", "symbol": MOVED}
+    # The same code in another repository is a copy, and so is one of another kind.
+    assert other_repo == {"status": "gone", "candidates": [MOVED]}
+    assert other_kind == {"status": "gone"}
+    assert renamed == {"status": "gone", "candidates": [MOVED]}
+    assert nameless == {"status": "gone"}
+
+    # Two copies of one body under one name: a move cannot be told from a copy.
+    (copied,) = await _check({"id": ID_GONE, "name": "pkg/a.Free", "body_hash": "f1"})
+    assert copied == {"status": "ambiguous", "candidates": [COPY_ONE, COPY_TWO]}
+
+
+@pytest.mark.asyncio
+async def test_locate_tells_the_declarations_sharing_an_id_apart():
+    getter, setter = _sorted_keys(SHARED_GETTER), _sorted_keys(SHARED_SETTER)
+    stamp = {"id": ID_E, "name": "pkg.Box.value"}
+    by_body, by_signature, by_kind, undecided = await _check(
+        {**stamp, "body_hash": "s1"},
+        {**stamp, "body_hash": "s0", "decl_hash": "sd", "inner_hash": "si"},
+        {**stamp, "body_hash": "g0", "symbol_kind": "getter"},
+        {**stamp, "body_hash": "x0"},
+    )
+    assert by_body == {"status": "current", "symbol": setter}
+    assert by_signature == {"status": "rewritten", "symbol": setter, "change": "signature"}
+    assert by_kind == {"status": "rewritten", "symbol": getter}
+    assert undecided == {"status": "ambiguous", "candidates": [getter, setter]}
+
+    # One declaration left under an id a stamp shared: the graph cannot read its
+    # signature, so it may be the stamped one or the sibling that survived.
+    (survivor,) = await _check({"id": ID_A, "body_hash": "k0", "decl_hash": "kd"})
+    assert survivor == {"status": "ambiguous", "candidates": [KEPT]}
 
 
 @pytest.mark.asyncio
@@ -1687,6 +1916,7 @@ async def test_locate_on_a_dataset_without_a_code_graph_matches_nothing():
         "operation": "locate",
         "symbols": [],
         "unmatched": [{"file": "a.py", "start": 1, "end": 1}],
+        "stamps": [{"stamp": stamp, "status": "gone"}],
         "missing": [stamp],
     }
 
@@ -1714,6 +1944,9 @@ async def test_locate_on_a_dataset_without_a_code_graph_matches_nothing():
             "symbols",
         ),
         ({"symbols": [{"repo": 1, "file": "a.py", "name": "a.f", "kind": "function"}]}, "symbols"),
+        ({"symbols": [{"id": "not-an-enola-id", "name": "a.f"}]}, "symbols"),
+        ({"symbols": [{"id": 7}]}, "symbols"),
+        ({"symbols": [{"id": "a" * 32, "body_hash": 7}]}, "symbols"),
         ({"locations": [{"file": "a.py", "start": 1}], "repo": ["shop"]}, "repo"),
     ],
 )

@@ -1,6 +1,7 @@
 """The enola analyses: what reaches the command line, and what never does."""
 
 import importlib
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -240,6 +241,35 @@ def test_scopes_follow_what_enola_runs_on_a_cluster():
         "diff",
         "blame",
     }
+
+
+def test_a_stamp_is_written_as_enola_reads_it(tmp_path):
+    """enola's own fields go through; a field without a value, and one of cognee's, do not."""
+    code_stamp = {
+        **STAMP,
+        "repo": "shop",
+        "symbolKind": "function",
+        "inner_hash": "aaaa",
+        "decl_hash": None,
+        "cited_hash": "bbbb",
+        "cited_lines": 3,
+        "file": "a.py",
+        "kind": "function",
+        "line": 4,
+        "end_line": 6,
+    }
+    build_analysis("locate", {"stamps": [code_stamp, {"id": STAMP["id"]}]}).arguments(tmp_path)
+
+    first, second = (tmp_path / "stamps.jsonl").read_text().splitlines()
+    assert json.loads(first) == {
+        **STAMP,
+        "repo": "shop",
+        "symbol_kind": "function",
+        "inner_hash": "aaaa",
+        "cited_hash": "bbbb",
+        "cited_lines": 3,
+    }
+    assert json.loads(second) == {"id": STAMP["id"]}
 
 
 def test_text_inputs_are_written_to_the_scratch_directory(tmp_path):

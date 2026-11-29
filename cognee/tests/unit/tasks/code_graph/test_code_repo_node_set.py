@@ -24,7 +24,11 @@ from cognee.tasks.code_graph.extract_code_graph import (
     map_facts_to_data_points,
 )
 from cognee.tasks.code_graph.models import CodeRepository, CodeSymbol
-from cognee.tests.utils.code_graph_load import extracted_points, load_with_node_writes_mocked
+from cognee.tests.utils.code_graph_load import (
+    extracted_points,
+    fact_node_id_of,
+    load_with_node_writes_mocked,
+)
 from cognee.tests.utils.graph_lookups import lookups_through_get_graph_data
 
 graph_engine_module = importlib.import_module(
@@ -49,7 +53,7 @@ FACTS = [
 
 
 def _node_id(kind, name):
-    return str(fact_node_id(REPO, kind, name))
+    return str(fact_node_id_of(FACTS, REPO, kind, name))
 
 
 REPO_NODE_ID = _node_id("repository", REPO)

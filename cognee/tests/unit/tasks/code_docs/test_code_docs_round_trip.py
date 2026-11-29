@@ -22,6 +22,7 @@ from cognee.tasks.code_docs import add_code_doc_edges, code_document_id, extract
 from cognee.tasks.code_docs.models import CodeDocument
 from cognee.tasks.code_graph.extract_code_graph import fact_node_id, load_code_graph
 from cognee.tasks.storage.add_data_points import add_data_points
+from cognee.tests.utils.code_graph_load import fact_node_id_of
 
 extract_module = importlib.import_module("cognee.tasks.code_docs.extract_code_docs")
 graph_engine_module = importlib.import_module(
@@ -283,7 +284,8 @@ async def test_stores_documents_and_chunks_linked_to_their_code_nodes(engine, re
     targets = {source: target for source, target, _ in describes}
     assert len(describes) == len(targets) == len(by_header)
     assert {header: targets[str(chunk.id)] for header, chunk in by_header.items()} == {
-        header: str(fact_node_id(*target)) for header, target in EXPECTED_TARGETS.items()
+        header: str(fact_node_id_of(SHOP_FACTS + BILLING_FACTS, *target))
+        for header, target in EXPECTED_TARGETS.items()
     }
     main_edge = next(props for s, _t, props in describes if s == str(by_header["app.py:4"].id))
     assert (main_edge["relationship_name"], main_edge["doc_source"], main_edge["chunk_index"]) == (
@@ -303,7 +305,7 @@ async def test_resolve_edges_to_text_renders_the_chunk_from_its_file_line_header
     nodes, edges = await _graph(engine)
 
     chunk = _chunks_by_header(data_points)["app.py:4"]
-    symbol_id = str(fact_node_id(SHOP, "symbol", "app.main"))
+    symbol_id = str(fact_node_id_of(SHOP_FACTS + BILLING_FACTS, SHOP, "symbol", "app.main"))
     edge_properties = next(
         props
         for s, t, name, props in edges
@@ -364,7 +366,7 @@ async def test_rerun_change_and_removal_touch_exactly_their_chunks(
     # the shop only, so billing is not in the batch and must stay untouched.
     (repos.shop / "app.py").write_text(APP_PY_EDITED, encoding="utf-8")
     old_main = _chunks_by_header(second)["app.py:4"]
-    main_id = str(fact_node_id(SHOP, "symbol", "app.main"))
+    main_id = str(fact_node_id_of(SHOP_FACTS + BILLING_FACTS, SHOP, "symbol", "app.main"))
 
     third = await _sync_code_docs(repo=SHOP)
 
@@ -393,7 +395,9 @@ async def test_rerun_change_and_removal_touch_exactly_their_chunks(
     )
     facts = [fact for fact in SHOP_FACTS if fact["name"] != "orders/checkout.place_order"]
     await _sync_code_graph(repos.shop, _write_snapshot(repos.snapshots / "shop-2", facts, "s2"))
-    place_order_id = str(fact_node_id(SHOP, "symbol", "orders/checkout.place_order"))
+    place_order_id = str(
+        fact_node_id_of(SHOP_FACTS + BILLING_FACTS, SHOP, "symbol", "orders/checkout.place_order")
+    )
     assert deleted == [place_order_id]
     deleted.clear()
     old_place_order = _chunks_by_header(third)["orders/checkout.py:12"]
@@ -412,6 +416,7 @@ async def test_rerun_change_and_removal_touch_exactly_their_chunks(
     invoice = _chunks_by_header(first)["invoices.py:1"]
     assert nodes_4[str(invoice.id)]["text"] == invoice.text
     assert nodes_4[str(code_document_id(BILLING, "invoices.py"))]["type"] == "CodeDocument"
-    assert (str(invoice.id), str(fact_node_id(BILLING, "symbol", "invoices.issue"))) in _describes(
-        edges_4
-    )
+    assert (
+        str(invoice.id),
+        str(fact_node_id_of(SHOP_FACTS + BILLING_FACTS, BILLING, "symbol", "invoices.issue")),
+    ) in _describes(edges_4)

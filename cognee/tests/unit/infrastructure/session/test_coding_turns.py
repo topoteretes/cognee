@@ -120,6 +120,33 @@ def test_turn_symbols_are_read_from_the_turn_context():
     assert turn_symbols({}) == [] and turn_symbols({"symbols": []}) == []
 
 
+def test_turn_symbols_keep_enolas_whole_stamp():
+    enola = {
+        "id": "2eddd1f2fc60c32664809f508d0f9020",
+        "symbol_kind": STAMP["kind"],
+        "inner_hash": "b84fa4a0d5efb5f9",
+        "decl_hash": "d09415ac9ff217f6",
+        "cited_hash": "5981539c7c44cf94",
+        "cited_lines": 3,
+    }
+    full = {**STAMP, **enola}
+    # locate's line span is not part of a stamp, and a hash it had none of is no key.
+    located = {**full, "line": 4, "end_line": 6, "decl_hash": None}
+    assert turn_symbols({"symbols": [full, located, STAMP]}) == [
+        full,
+        {key: value for key, value in full.items() if key != "decl_hash"},
+        # A stamp stored before the new fields existed stays as it was.
+        STAMP,
+    ]
+    for key, value in (
+        ("id", 7),
+        ("inner_hash", ["x"]),
+        ("cited_lines", "3"),
+        ("cited_lines", True),
+    ):
+        assert turn_symbols({"symbols": [{**full, key: value}]}) == []
+
+
 @pytest.mark.parametrize(
     "value",
     [

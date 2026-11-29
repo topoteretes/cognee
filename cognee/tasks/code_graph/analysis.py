@@ -302,13 +302,28 @@ class Check(Analysis):
 
 
 class LocateStamp(BaseModel):
-    """A remembered symbol: the fact id and body hash ``locate`` reported for it."""
+    """A remembered symbol, as ``locate`` reported it (enola's stamp).
 
-    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid")
+    Only ``id`` is required; each other field gives enola more to go on (see
+    ``enola help locate``): without ``body_hash`` the answer is ``present``,
+    without ``inner_hash`` a rewrite has no ``change``, without ``name`` a
+    moved symbol cannot be found. ``cited_hash`` and ``cited_lines`` come from
+    a location's result. A key enola's stamp does not have (the ``file``,
+    ``kind``, ``line`` and ``end_line`` of a stamp SearchType.CODE's ``locate``
+    returned) is left out of what enola is given.
+    """
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
 
     id: Annotated[str, Field(pattern=_ENOLA_ID.pattern)]
-    body_hash: Text
-    name: Text
+    body_hash: Text | None = None
+    decl_hash: Text | None = None
+    inner_hash: Text | None = None
+    name: Text | None = None
+    symbol_kind: Text | None = None
+    repo: Text | None = None
+    cited_hash: Text | None = None
+    cited_lines: Annotated[int, Field(ge=1)] | None = None
 
 
 class Locate(Analysis):
@@ -333,7 +348,9 @@ class Locate(Analysis):
         diff = _scratch_file(scratch, "change.diff", self.diff) if self.diff else None
         stamps = None
         if self.stamps:
-            lines = "".join(json.dumps(stamp.model_dump()) + "\n" for stamp in self.stamps)
+            lines = "".join(
+                json.dumps(stamp.model_dump(exclude_none=True)) + "\n" for stamp in self.stamps
+            )
             stamps = _scratch_file(scratch, "stamps.jsonl", lines)
         return [
             "locate",

@@ -34,6 +34,7 @@ ingestion because enola writes its .enola/ snapshot into the scanned tree.
 """
 
 import asyncio
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -263,26 +264,41 @@ def _assert_typed_code_graph(nodes: dict, edges: list, repo_name: str) -> None:
 
 
 async def _assert_code_locate(dataset_name: str, repo_path: pathlib.Path) -> None:
-    """Known-answer `locate`: the symbols at file lines, with enola's span and body hash."""
+    """Known-answer `locate`: the symbols at file lines as enola's stamps, and what
+    became of stamps sent back."""
     repo = repo_path.name
-    total = {
-        "repo": repo,
-        "file": "inventory/store.py",
-        "name": "inventory/store.InventoryStore.total",
-        "kind": "method",
-        "line": 15,
-        "end_line": 16,
-        "body_hash": "db8386bb94180d82",
-    }
-    discounted_total = {
-        **total,
-        "name": "inventory/store.InventoryStore.discounted_total",
-        "line": 18,
-        "end_line": 19,
-        "body_hash": "5a6ab3c2d0ed9639",
-    }
+
+    def stamped(name, line, end_line, body_hash, inner_hash):
+        # enola's fact id: sha256 over (repo, kind, name, file), 32 hex characters.
+        identity = f"{repo}\0symbol\0{name}\0inventory/store.py"
+        return {
+            "id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32],
+            "repo": repo,
+            "file": "inventory/store.py",
+            "name": name,
+            "kind": "method",
+            "symbol_kind": "method",
+            "line": line,
+            "end_line": end_line,
+            "body_hash": body_hash,
+            "inner_hash": inner_hash,
+            "decl_hash": None,
+        }
+
+    total = stamped(
+        "inventory/store.InventoryStore.total", 15, 16, "db8386bb94180d82", "6d7f79413fe85c43"
+    )
+    discounted_total = stamped(
+        "inventory/store.InventoryStore.discounted_total",
+        18,
+        19,
+        "5a6ab3c2d0ed9639",
+        "e7455b03c5c075e0",
+    )
+    # A stamp of an earlier cognee: no id, the symbol named by repo, file, name and kind.
     stamp = {key: total[key] for key in ("repo", "file", "name", "kind")}
     gone = {**stamp, "name": "inventory/store.InventoryStore.removed"}
+    rewritten = {**total, "body_hash": "0000000000000000"}
     result = await cognee.search(
         query_type=SearchType.CODE,
         query_text="",
@@ -298,7 +314,7 @@ async def _assert_code_locate(dataset_name: str, repo_path: pathlib.Path) -> Non
                 # The import block is inside no symbol.
                 {"file": "inventory/store.py", "start": 3, "end": 5},
             ],
-            "symbols": [stamp, gone],
+            "symbols": [stamp, gone, total, rewritten],
         },
     )
     payload = _single_code_payload(result, dataset_name)
@@ -306,6 +322,12 @@ async def _assert_code_locate(dataset_name: str, repo_path: pathlib.Path) -> Non
         "operation": "locate",
         "symbols": [total, discounted_total],
         "unmatched": [{"file": "inventory/store.py", "start": 3, "end": 5}],
+        "stamps": [
+            {"stamp": stamp, "status": "present", "symbol": total},
+            {"stamp": gone, "status": "gone"},
+            {"stamp": total, "status": "current", "symbol": total},
+            {"stamp": rewritten, "status": "rewritten", "symbol": total, "change": "signature"},
+        ],
         "missing": [gone],
     }, payload
 

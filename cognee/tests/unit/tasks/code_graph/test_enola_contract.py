@@ -36,7 +36,11 @@ from cognee.tasks.code_graph.models import (
     CodeLintFinding,
     ExternalDependency,
 )
-from cognee.tests.utils.code_graph_load import extracted_points, load_with_node_writes_mocked
+from cognee.tests.utils.code_graph_load import (
+    extracted_points,
+    fact_node_id_of,
+    load_with_node_writes_mocked,
+)
 from cognee.tests.utils.graph_lookups import lookups_through_get_graph_data
 
 enola_module = importlib.import_module("cognee.tasks.code_graph.enola")
@@ -229,7 +233,7 @@ def test_enola_id_and_end_line_are_mapped_onto_nodes():
     assert by_name["y"].end_line is None
     assert by_name["z"].enola_id is None
     # Cognee's node identity is unchanged by the writer id.
-    assert by_name["x"].id == fact_node_id(REPO, "symbol", "x")
+    assert by_name["x"].id == fact_node_id_of(facts, REPO, "symbol", "x")
 
 
 def test_new_fact_kinds_map_to_typed_models():
@@ -330,8 +334,8 @@ def test_target_id_resolves_what_a_bare_name_cannot():
     assert skipped == 0
     assert [(edge[0], edge[1], edge[2]) for edge in edges] == [
         (
-            fact_node_id("repo-c", "symbol", "main"),
-            fact_node_id("repo-b", "symbol", "helper"),
+            fact_node_id_of(facts, "repo-c", "symbol", "main"),
+            fact_node_id_of(facts, "repo-b", "symbol", "helper"),
             "calls",
         )
     ]
@@ -358,7 +362,7 @@ def test_unknown_target_id_falls_back_to_name_resolution():
     edges, skipped = build_code_graph_edges(facts)
 
     assert skipped == 0
-    assert edges[0][1] == fact_node_id(REPO, "symbol", "helper")
+    assert edges[0][1] == fact_node_id_of(facts, REPO, "symbol", "helper")
 
 
 def test_target_id_pointing_at_an_unmapped_kind_is_skipped_not_bound():
@@ -381,7 +385,7 @@ def test_target_id_pointing_at_an_unmapped_kind_is_skipped_not_bound():
     # target is still unique among mapped facts, so name resolution binds
     # it, exactly as a pre-target_id snapshot would have.
     assert skipped == 0
-    assert edges[0][1] == fact_node_id(REPO, "symbol", "orders")
+    assert edges[0][1] == fact_node_id_of(facts, REPO, "symbol", "orders")
 
 
 def test_records_sharing_an_enola_id_collapse_onto_one_node():
@@ -403,7 +407,7 @@ def test_records_sharing_an_enola_id_collapse_onto_one_node():
     assert [point.name for point in data_points] == [REPO, "init", "main"]
     assert skipped == 0
     assert len(edges) == 1
-    assert edges[0][1] == fact_node_id(REPO, "symbol", "init")
+    assert edges[0][1] == fact_node_id_of(facts, REPO, "symbol", "init")
 
 
 # --- insights -----------------------------------------------------------------
@@ -467,7 +471,9 @@ def test_insight_evidence_fact_id_disambiguates_and_metrics_ride_along(tmp_path)
     evidences = [edge for edge in edges if edge[2] == "evidences"]
     # The fact_id-carrying citation binds to lib/db.Database; the bare-name
     # one is ambiguous between the two *.Database symbols and is skipped.
-    assert [edge[1] for edge in evidences] == [fact_node_id(REPO, "symbol", "lib/db.Database")]
+    assert [edge[1] for edge in evidences] == [
+        fact_node_id_of(facts, REPO, "symbol", "lib/db.Database")
+    ]
     assert skipped == 1
 
     by_name = {point.name: point for point in map_facts_to_data_points(parsed, repo_path="/shop")}

@@ -29,7 +29,11 @@ from cognee.tasks.code_graph.models import (
     ExternalDependency,
     StorageResource,
 )
-from cognee.tests.utils.code_graph_load import extracted_points, load_with_node_writes_mocked
+from cognee.tests.utils.code_graph_load import (
+    extracted_points,
+    fact_node_id_of,
+    load_with_node_writes_mocked,
+)
 from cognee.tests.utils.graph_lookups import lookups_through_get_graph_data
 
 # importlib.import_module returns the real submodule even though the package
@@ -138,10 +142,11 @@ def test_build_code_graph_edges_resolves_and_skips():
 
 
 def test_edge_tuples_have_correct_source_relationship_target():
-    edges, _skipped = build_code_graph_edges(_fixture_facts())
+    facts = _fixture_facts()
+    edges, _skipped = build_code_graph_edges(facts)
 
-    expected_source = fact_node_id("acme/shop", "symbol", "main")
-    expected_target = fact_node_id("acme/shop", "symbol", "helper")
+    expected_source = fact_node_id_of(facts, "acme/shop", "symbol", "main")
+    expected_target = fact_node_id_of(facts, "acme/shop", "symbol", "helper")
 
     calls_edges = [edge for edge in edges if edge[2] == "calls"]
     assert len(calls_edges) == 1
@@ -268,26 +273,160 @@ def test_node_and_edge_ids_agree_when_facts_have_no_repo_field():
     source_id, target_id, _relationship_name, _properties = edges[0]
     assert source_id in node_ids
     assert target_id in node_ids
-    assert source_id == fact_node_id("myrepo", "symbol", "main")
+    assert source_id == fact_node_id_of(facts, "myrepo", "symbol", "main")
 
 
-def test_duplicate_names_in_same_repo_resolve_to_the_single_shared_node():
+def _over(file_path, enola_id, line=1, **props):
+    """A ``pkg.over`` function fact, as enola 0.5.4 writes two same-named ones."""
+    return {
+        "kind": "symbol",
+        "name": "pkg.over",
+        "file": file_path,
+        "line": line,
+        "end_line": line + 2,
+        "repo": "r",
+        "id": enola_id,
+        "props": {"symbol_kind": "function", **props},
+    }
+
+
+OVER_A = "796b87a7a86e279b2061cf1e74e8197e"
+OVER_B = "ebeb7146c5c5bb0391834d6ae813d673"
+
+
+def test_same_named_symbols_in_different_files_are_two_nodes():
+    facts = [_over("pkg/over.ts", OVER_A), _over("pkg/other.ts", OVER_B)]
+
+    symbols = [point for point in map_facts_to_data_points(facts) if isinstance(point, CodeSymbol)]
+
+    assert [(symbol.file_path, symbol.enola_id) for symbol in symbols] == [
+        ("pkg/over.ts", OVER_A),
+        ("pkg/other.ts", OVER_B),
+    ]
+    assert symbols[0].id == fact_node_id("r", "symbol", "pkg.over", "pkg/over.ts")
+    assert symbols[1].id == fact_node_id("r", "symbol", "pkg.over", "pkg/other.ts")
+    assert symbols[0].id != symbols[1].id
+
+
+def test_a_relation_to_same_named_symbols_binds_by_target_id_and_is_skipped_by_name():
+    """enola withholds target_id when a name has two declarations: no edge is guessed."""
     facts = [
-        {"kind": "symbol", "name": "init", "file": "a.go", "repo": "r"},
-        {"kind": "symbol", "name": "init", "file": "b.go", "repo": "r"},
+        _over("pkg/over.ts", OVER_A),
+        _over("pkg/other.ts", OVER_B),
         {
             "kind": "symbol",
-            "name": "main",
+            "name": "pkg.exact",
+            "file": "pkg/other.ts",
             "repo": "r",
-            "relations": [{"type": "calls", "target": "init"}],
+            "relations": [{"kind": "calls", "target": "pkg.over", "target_id": OVER_B}],
+        },
+        {
+            "kind": "symbol",
+            "name": "pkg.uses",
+            "file": "pkg/other.ts",
+            "repo": "r",
+            "relations": [{"kind": "calls", "target": "pkg.over"}],
         },
     ]
 
     edges, skipped = build_code_graph_edges(facts)
 
-    assert skipped == 0
-    assert len(edges) == 1
-    assert edges[0][1] == fact_node_id("r", "symbol", "init")
+    assert skipped == 1
+    assert [(edge[0], edge[1], edge[2]) for edge in edges] == [
+        (
+            fact_node_id("r", "symbol", "pkg.exact", "pkg/other.ts"),
+            fact_node_id("r", "symbol", "pkg.over", "pkg/other.ts"),
+            "calls",
+        )
+    ]
+
+
+def test_a_cluster_snapshots_repo_prefix_is_not_part_of_the_node_id():
+    alone = _over("pkg/over.ts", OVER_A)
+    in_cluster = {**alone, "file": "r/pkg/over.ts", "repo_prefixed": True}
+
+    (alone_point,) = map_facts_to_data_points([alone])[1:]
+    (cluster_point,) = map_facts_to_data_points([in_cluster])[1:]
+
+    assert alone_point.id == cluster_point.id
+    # The stored path stays the one the snapshot names.
+    assert cluster_point.file_path == "r/pkg/over.ts"
+    # A directory of the repository's own name is not a prefix unless enola says so.
+    (unprefixed,) = map_facts_to_data_points([{**alone, "file": "r/pkg/over.ts"}])[1:]
+    assert unprefixed.id == fact_node_id("r", "symbol", "pkg.over", "r/pkg/over.ts")
+
+
+def test_declarations_sharing_an_id_are_one_node_that_lists_each():
+    """Overloads in one file share enola's id (0.5.4: both carry a decl_hash)."""
+    shared = "44e844db0000000000000000000000aa"
+    first = _over("pkg/Over.java", shared, 4, body_hash="b1", inner_hash="i1", decl_hash="d1")
+    second = _over("pkg/Over.java", shared, 8, body_hash="b2", inner_hash="i2", decl_hash="d2")
+    second["props"]["symbol_kind"] = "method"
+    alone = _over("pkg/alone.ts", OVER_A, body_hash="b3", inner_hash="i3")
+
+    overloaded, single = map_facts_to_data_points([first, second, alone])[1:]
+
+    assert (overloaded.line, overloaded.body_hash, overloaded.inner_hash, overloaded.decl_hash) == (
+        4,
+        "b1",
+        "i1",
+        "d1",
+    )
+    assert overloaded.declarations == {
+        "4": {
+            "line": 4,
+            "end_line": 6,
+            "symbol_kind": "function",
+            "body_hash": "b1",
+            "inner_hash": "i1",
+            "decl_hash": "d1",
+        },
+        "8": {
+            "line": 8,
+            "end_line": 10,
+            "symbol_kind": "method",
+            "body_hash": "b2",
+            "inner_hash": "i2",
+            "decl_hash": "d2",
+        },
+    }
+    assert (single.body_hash, single.inner_hash, single.decl_hash) == ("b3", "i3", None)
+    assert single.declarations is None
+    # A second declaration changes the node's content hash, so a delta write stores it.
+    assert overloaded.fact_hash != map_facts_to_data_points([first])[1].fact_hash
+
+
+def test_has_method_finds_the_owner_in_another_file_unless_several_declare_it():
+    def symbol(name, file_path, symbol_kind):
+        return {
+            "kind": "symbol",
+            "name": name,
+            "file": file_path,
+            "repo": "r",
+            "props": {"symbol_kind": symbol_kind},
+        }
+
+    method = symbol("pkg.T.Do", "pkg/do.go", "method")
+    owner = symbol("pkg.T", "pkg/t.go", "struct")
+
+    edges, _skipped = build_code_graph_edges([owner, method])
+    assert [(edge[0], edge[1], edge[2]) for edge in edges] == [
+        (
+            fact_node_id("r", "symbol", "pkg.T", "pkg/t.go"),
+            fact_node_id("r", "symbol", "pkg.T.Do", "pkg/do.go"),
+            "has_method",
+        )
+    ]
+
+    # Two types of that name, neither in the method's file: none is picked.
+    edges, _skipped = build_code_graph_edges([owner, symbol("pkg.T", "pkg/u.go", "struct"), method])
+    assert edges == []
+
+    # The one in the method's own file is its owner.
+    edges, _skipped = build_code_graph_edges(
+        [owner, symbol("pkg.T", "pkg/do.go", "struct"), method]
+    )
+    assert [edge[0] for edge in edges] == [fact_node_id("r", "symbol", "pkg.T", "pkg/do.go")]
 
 
 def test_ambiguous_target_prefers_same_repo_else_skips():
@@ -313,8 +452,8 @@ def test_ambiguous_target_prefers_same_repo_else_skips():
     # The repo-a relation resolves to repo-a's helper; the repo-c one stays ambiguous.
     assert skipped == 1
     assert len(edges) == 1
-    assert edges[0][0] == fact_node_id("a", "symbol", "main")
-    assert edges[0][1] == fact_node_id("a", "symbol", "helper")
+    assert edges[0][0] == fact_node_id_of(facts, "a", "symbol", "main")
+    assert edges[0][1] == fact_node_id_of(facts, "a", "symbol", "helper")
 
 
 def test_duplicated_relation_emits_a_single_edge():
@@ -367,13 +506,13 @@ def test_build_code_graph_edges_synthesizes_type_membership_without_duplicates()
     ]
 
     edges, skipped = build_code_graph_edges(facts)
-    owner_id = fact_node_id("r", "symbol", "auth.AuthHandler")
+    owner_id = fact_node_id_of(facts, "r", "symbol", "auth.AuthHandler")
     membership = [edge for edge in edges if edge[2] == "has_method"]
 
     assert skipped == 0
     assert {(edge[0], edge[1]) for edge in membership} == {
-        (owner_id, fact_node_id("r", "symbol", "auth.AuthHandler.Login")),
-        (owner_id, fact_node_id("r", "symbol", "auth.AuthHandler.helper")),
+        (owner_id, fact_node_id_of(facts, "r", "symbol", "auth.AuthHandler.Login")),
+        (owner_id, fact_node_id_of(facts, "r", "symbol", "auth.AuthHandler.helper")),
     }
 
 
@@ -398,8 +537,8 @@ def test_build_code_graph_edges_synthesizes_module_import_bridge():
     assert skipped == 1
     assert imports == {
         (
-            fact_node_id("r", "module", "internal/server"),
-            fact_node_id("r", "module", "internal/config"),
+            fact_node_id_of(facts, "r", "module", "internal/server"),
+            fact_node_id_of(facts, "r", "module", "internal/config"),
         )
     }
 
@@ -437,8 +576,8 @@ def test_build_code_graph_edges_normalizes_cross_repo_go_call_targets():
 
     assert skipped == 0
     assert len(calls) == 1
-    assert calls[0][0] == fact_node_id("golf", "symbol", "handlers.Login")
-    assert calls[0][1] == fact_node_id("go-auth", "symbol", "adapters.AuthHandler.Login")
+    assert calls[0][0] == fact_node_id_of(facts, "golf", "symbol", "handlers.Login")
+    assert calls[0][1] == fact_node_id_of(facts, "go-auth", "symbol", "adapters.AuthHandler.Login")
 
 
 def _client_route(repo, name, **props):
@@ -471,15 +610,18 @@ def test_build_code_graph_edges_links_a_call_to_its_caller_and_the_route_it_reac
 
     edges, skipped = build_code_graph_edges(facts)
     by_type = {edge[2]: edge for edge in edges}
-    client = fact_node_id("ui", "route", "/api/rounds")
+    client = fact_node_id_of(facts, "ui", "route", "/api/rounds")
 
     assert skipped == 0
     assert (by_type["makes_request"][0], by_type["makes_request"][1]) == (
-        fact_node_id("ui", "symbol", "api.fetchRounds"),
+        fact_node_id_of(facts, "ui", "symbol", "api.fetchRounds"),
         client,
     )
     reaches = by_type["reaches_route"]
-    assert (reaches[0], reaches[1]) == (client, fact_node_id("golf", "route", "/api/rounds"))
+    assert (reaches[0], reaches[1]) == (
+        client,
+        fact_node_id_of(facts, "golf", "route", "/api/rounds"),
+    )
     assert reaches[3]["confidence"] == "verified"
 
 
@@ -498,11 +640,15 @@ def test_build_code_graph_edges_resolves_caller_and_match_by_name_without_ids():
 
     edges, skipped = build_code_graph_edges(facts)
     pairs = {(edge[0], edge[1], edge[2]) for edge in edges}
-    client = fact_node_id("ui", "route", "/api/rounds/7")
+    client = fact_node_id_of(facts, "ui", "route", "/api/rounds/7")
 
     assert skipped == 0
-    assert (fact_node_id("ui", "symbol", "fetchRounds"), client, "makes_request") in pairs
-    assert (client, fact_node_id("golf", "route", "/api/rounds/:id"), "reaches_route") in pairs
+    assert (fact_node_id_of(facts, "ui", "symbol", "fetchRounds"), client, "makes_request") in pairs
+    assert (
+        client,
+        fact_node_id_of(facts, "golf", "route", "/api/rounds/:id"),
+        "reaches_route",
+    ) in pairs
 
 
 def test_build_code_graph_edges_skips_self_served_match_and_counts_unresolved_refs():
@@ -548,8 +694,8 @@ def test_build_code_graph_edges_keeps_handled_by_from_route_to_handler():
     assert skipped == 0
     assert [(edge[0], edge[1], edge[2]) for edge in edges] == [
         (
-            fact_node_id("golf", "route", "/api/rounds"),
-            fact_node_id("golf", "symbol", "handlers.ListRounds"),
+            fact_node_id_of(facts, "golf", "route", "/api/rounds"),
+            fact_node_id_of(facts, "golf", "symbol", "handlers.ListRounds"),
             "handled_by",
         )
     ]
@@ -568,7 +714,9 @@ def test_multi_repo_snapshot_creates_one_repository_per_repo():
     assert isinstance(by_name["acme/billing"], CodeRepository)
     assert by_name["checkout"].part_of is by_name["acme/shop"]
     assert by_name["invoices"].part_of is by_name["acme/billing"]
-    assert by_name["acme/billing"].id == fact_node_id("acme/billing", "repository", "acme/billing")
+    assert by_name["acme/billing"].id == fact_node_id_of(
+        facts, "acme/billing", "repository", "acme/billing"
+    )
 
 
 @pytest.mark.asyncio
