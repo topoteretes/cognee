@@ -21,8 +21,8 @@ from cognee.modules.graph.utils.resolve_edges_to_text import resolve_edges_to_te
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.retrieval.utils.conflict_context import attach_chunk_conflicts
 from cognee.modules.retrieval.utils.resolved_context import (
-    apply_fact_hit_resolutions,
     apply_graph_resolutions,
+    drop_rejected_facts,
     read_user_resolutions,
 )
 from cognee.tasks.memify.review_conflicts import read_facts, write_conflicts
@@ -123,14 +123,18 @@ async def test_resolution_survives_real_graph_writes_and_overrides_old_vector_hi
         resolutions = await read_user_resolutions(graph)
         assert len(resolutions) == 1 and resolutions[0]["selected_fact_id"] == winner
         assert not resolutions[0]["write_pending"]
-        old_hit = SimpleNamespace(
-            id=str(EdgeType.id_for("Company has CEO Bob")),
-            payload={"relationship_name": "Company has CEO Bob"},
-        )
-        assert (
-            apply_fact_hit_resolutions([old_hit], resolutions)[0].payload["text"]
-            == "Company has CEO Alice"
-        )
+        # A related-fact bullet of the rejected fact is dropped, found by its text.
+        rejected_bullet = {
+            "edge_type_id": str(EdgeType.id_for("Company has CEO Bob")),
+            "text": "Company has CEO Bob",
+        }
+        other_bullet = {
+            "edge_type_id": str(EdgeType.id_for("Company has a board")),
+            "text": "Company has a board",
+        }
+        assert list(drop_rejected_facts([rejected_bullet, other_bullet], resolutions)) == [
+            other_bullet
+        ]
         passage = "Company has CEO Bob. Revenue grew 20 percent."
         chunks = [{"id": str(chunk.id), "text": passage}]
         await attach_chunk_conflicts(chunks, graph_engine=graph)
@@ -182,10 +186,8 @@ async def test_resolution_survives_real_graph_writes_and_overrides_old_vector_hi
             )
             assert "Company has CEO Bob" in context
             assert "Company has CEO Alice" not in context
-            assert not any(
-                "Company has CEO Alice" in text
-                for text in vector.points["EdgeType_relationship_name"].values()
-            )
+            # Edges are not embedded: no fact text reached the vector store.
+            assert "EdgeType_relationship_name" not in vector.points
 
     finally:
         await graph.close()

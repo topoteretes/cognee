@@ -150,15 +150,12 @@ async def test_review_writes_are_dataset_owned_and_dataset_delete_removes_confli
         saved = await graph.get_nodes([str(accepted[0].conflict.id)])
         assert saved[0]["write_pending"] is False
         assert saved[0]["sources"] == accepted[0].conflict.sources
-        assert len(vectors.points["EdgeType_relationship_name"]) == count
+        # Edges are not embedded: the conflict facts reach no vector collection.
+        assert "EdgeType_relationship_name" not in vectors.points
         ownership = await graph.find_node_source_refs_by_dataset(str(dataset_id))
         assert str(accepted[0].conflict.id) in ownership
         await unified.delete_by_dataset_id(str(dataset_id))
         assert await graph.get_nodes([str(item.conflict.id) for item in accepted]) == []
-        assert (
-            str(EdgeType.id_for(accepted[0].conflict.text))
-            not in vectors.points["EdgeType_relationship_name"]
-        )
         assert await graph.has_node(str(survivor.id))
     finally:
         await graph.close()
