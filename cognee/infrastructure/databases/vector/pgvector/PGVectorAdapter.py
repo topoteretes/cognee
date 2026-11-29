@@ -36,6 +36,7 @@ from tenacity import (
 
 from cognee.context_global_variables import backend_access_control_enabled
 from cognee.infrastructure.databases.exceptions import MissingQueryParameterError
+from cognee.infrastructure.databases.postgres import drop_pg_schema_tables
 from cognee.infrastructure.databases.postgres.deadlock import is_deadlock
 from cognee.infrastructure.databases.relational import get_relational_config, get_relational_engine
 from cognee.infrastructure.databases.vector.config import get_vectordb_config
@@ -545,13 +546,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         if not self.schema:
             return await super().delete_database()
 
-        async with self.engine.begin() as connection:
-            metadata = MetaData()
-            await connection.run_sync(metadata.reflect, schema=self.schema)
-            for table in metadata.sorted_tables:
-                await connection.execute(
-                    text(f'DROP TABLE IF EXISTS "{self.schema}"."{table.name}" CASCADE')
-                )
+        await drop_pg_schema_tables(self.engine, self.schema)
 
     async def close(self) -> None:
         """

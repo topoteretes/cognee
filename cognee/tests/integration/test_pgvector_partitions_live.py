@@ -256,6 +256,26 @@ async def test_dropping_a_partitioned_collection_drops_its_partitions(cleanup):
     assert not await adapter.has_collection(collection)
 
 
+async def test_dropping_many_partitioned_collections_fits_the_lock_table(cleanup):
+    """A drop locks every table, index and TOAST table of a collection, 83 relations with
+    16 partitions. Dropped in one transaction, 100 collections exceeded Postgres' lock
+    table at its default settings ("out of shared memory"), so they are dropped one
+    transaction per table."""
+    schema = f"partition_live_{uuid4().hex[:8]}"
+    setup = _adapter()
+    cleanup.append((setup, f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+    async with setup.engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    adapter = _adapter(partitions=16, schema=schema)
+    cleanup.append((adapter, "SELECT 1"))
+    for index in range(100):
+        await adapter.create_collection(f"Type{index}_text", _Point)
+
+    await adapter.delete_database()
+
+    assert await adapter.get_table_names() == []
+
+
 async def test_one_partition_is_the_plain_table_it_always_was(cleanup):
     adapter, collection = _adapter(partitions=1), _collection()
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
