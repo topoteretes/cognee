@@ -609,6 +609,15 @@ class datasets:
 
                     await delete_data([data], dataset_id, user)
 
+                    if was_code_repo:
+                        # The copy of its snapshot's facts kept for stamp checks
+                        # goes with the repository node.
+                        from cognee.tasks.code_graph.kept_snapshot import remove_kept_snapshots
+
+                        await asyncio.to_thread(
+                            remove_kept_snapshots, dataset.id, deleted_elements.node_ids
+                        )
+
                     # Observe the outcome, don't assume it: a row that survived
                     # the delete must never come back as a success receipt.
                     if await has_data(dataset.id, data_id):

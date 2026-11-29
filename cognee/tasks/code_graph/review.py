@@ -25,7 +25,7 @@ async def loaded_snapshot_id(repo_path: Path) -> str:
     repository whose graph was never built has no node to attach a verdict
     to, and raises. Needs the dataset's database context.
     """
-    snapshot_id, _mapping_version, _tagged = await _stored_repository_state(repo_path.name)
+    snapshot_id, _mapping_version, _tagged, _facts = await _stored_repository_state(repo_path.name)
     if snapshot_id is None:
         raise CodeAnalysisError(
             f"The code graph of '{repo_path.name}' is not loaded in this dataset, so a check "

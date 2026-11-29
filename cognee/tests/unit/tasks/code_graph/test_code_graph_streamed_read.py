@@ -281,12 +281,13 @@ async def test_neptune_node_map_gives_the_stored_repository_state(monkeypatch):
             "last_snapshot_id": "sha256:new",
             "last_mapping_version": version,
             "belongs_to_set": ["old-team"],
+            "snapshot_facts": "dataset/repository",
         },
     }
 
     state = await extract_module._stored_repository_state(REPO)
 
-    assert state == ("sha256:new", version, True)
+    assert state == ("sha256:new", version, True, "dataset/repository")
 
 
 @pytest.mark.asyncio

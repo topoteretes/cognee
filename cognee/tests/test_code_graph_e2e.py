@@ -63,6 +63,8 @@ from cognee.modules.data.methods.get_dataset_processing_status import (
 from cognee.modules.retrieval.code_retriever import CODE_NODE_TYPES
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.code_graph.extract_code_graph import fact_node_id
+from cognee.tasks.code_graph.kept_snapshot import kept_snapshots_root
 
 # The enola version cognee runs is the enola-cli wheel pinned in pyproject.toml;
 # the known answers below are pinned to it.
@@ -334,6 +336,11 @@ async def _assert_code_locate(dataset_name: str, repo_path: pathlib.Path) -> Non
         },
     )
     payload = _single_code_payload(result, dataset_name)
+    # enola answered the stamps, from the snapshot the graph holds.
+    source = payload.pop("source")
+    assert source["locations"] == "cognee_graph" and source["stamps"] == "enola", source
+    assert source["enola_version"] == ENOLA_PINNED_VERSION, source
+    assert list(source["snapshot_ids"]) == [repo] and source["snapshot_ids"][repo], source
     assert payload == {
         "operation": "locate",
         "symbols": [total, discounted_total],
@@ -655,12 +662,18 @@ async def _assert_code_analysis(scratch_root: str) -> None:
     )
     await _assert_revisions(baseline, repo_path)
 
-    # The review belongs to the repository's Data row and goes with it.
-    await cognee.forget(data_id=data_id, dataset=ANALYSIS_DATASET)
+    # The review belongs to the repository's Data row and goes with it, and so
+    # do the snapshot facts cognee kept for stamp checks.
     user = await get_default_user()
     dataset = next(
         ds for ds in await datasets.list_datasets(user=user) if ds.name == ANALYSIS_DATASET
     )
+    kept = kept_snapshots_root() / str(dataset.id)
+    assert [path.name for path in kept.iterdir()] == [
+        str(fact_node_id(repo_path.name, "repository", repo_path.name))
+    ], "the load kept no copy of the snapshot's facts"
+    await cognee.forget(data_id=data_id, dataset=ANALYSIS_DATASET)
+    assert list(kept.iterdir()) == [], "forget(data_id) left the kept snapshot facts behind"
     async with set_database_global_context_variables(dataset.id, user.id):
         nodes, _edges = await _graph_snapshot()
     assert _by_type(nodes, "CodeReview") == {}, "forget(data_id) left the stored review behind"
@@ -828,7 +841,19 @@ async def main():
         dangling = [e for e in edges if e[0] not in nodes or e[1] not in nodes]
         assert not dangling, f"Cluster load left dangling edges: {dangling[:3]}"
 
+        # Each member of the cluster keeps the cluster's facts; forgetting one
+        # removes its copy and leaves the other's.
+        kept = kept_snapshots_root() / str(remember_dataset.id)
+        member_copies = {
+            str(fact_node_id(path.name, "repository", path.name))
+            for path in (repo_path, second_repo_path)
+        }
+        assert {path.name for path in kept.iterdir()} == member_copies
+
         await cognee.forget(data_id=UUID(first_data_id), dataset_id=remember_dataset.id)
+        assert [path.name for path in kept.iterdir()] == [
+            str(fact_node_id(second_repo_path.name, "repository", second_repo_path.name))
+        ], "forget(data_id) did not remove exactly the forgotten repository's kept facts"
 
         async with set_database_global_context_variables(remember_dataset.id, user.id):
             nodes, edges = await _graph_snapshot()
@@ -922,6 +947,9 @@ async def main():
         remaining = await datasets.list_datasets(user=user)
         assert remaining == [], (
             f"forget(everything=True) left datasets: {[d.name for d in remaining]}"
+        )
+        assert list(kept_snapshots_root().iterdir()) == [], (
+            "forget(everything=True) left kept snapshot facts behind"
         )
 
         print("\n✅ Code graph e2e test passed")

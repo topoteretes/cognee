@@ -20,6 +20,7 @@ import asyncio
 import copy
 import hashlib
 import heapq
+import inspect
 import json
 import math
 import os
@@ -28,6 +29,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock, RLock
 from types import SimpleNamespace
 from typing import Any
@@ -274,8 +276,9 @@ class CodeSearchValidationError(CogneeValidationError):
 
     ``error_code`` is a stable, machine-readable reason (``unknown_operation``,
     ``invalid_argument``, ``not_found``, ``ambiguous``, ``no_code_graph``,
-    ``feature_unavailable``) and ``error_param`` names the offending argument
-    when there is one; the REST error handler returns both beside ``detail``.
+    ``feature_unavailable``, ``snapshot_unavailable``) and ``error_param`` names
+    the offending argument when there is one; the REST error handler returns
+    both beside ``detail``.
     """
 
     def __init__(
@@ -305,7 +308,9 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
 
 class CodeGraphUnavailableError(CodeSeedNotFoundError):
     """The dataset has no code graph (``no_code_graph``), or its graph lacks the
-    data an operation needs (``feature_unavailable``: flows without flows.json).
+    data an operation needs (``feature_unavailable``: flows without flows.json;
+    ``snapshot_unavailable``: a stamp check without the kept facts of the
+    snapshot the graph was loaded from).
 
     It derives from the seed miss on purpose: both say "this dataset cannot
     answer", not "the request is wrong". A multi-dataset search reports either
@@ -654,6 +659,16 @@ class _CodeGraphSnapshot:
         if any(name.casefold() == lowered for name in names):
             return lambda repo: repo.casefold() == lowered
         return lambda repo: lowered in repo.casefold()
+
+    def snapshot_ids(self) -> dict[str, Any]:
+        """Each repository's name -> the id of the enola snapshot its graph was loaded
+        from (``CodeRepository.last_snapshot_id``; None while a load has not completed)."""
+        return {
+            str(node.get("name") or ""): node.get("last_snapshot_id")
+            for node in sorted(
+                self.repositories.values(), key=lambda node: str(node.get("name") or "")
+            )
+        }
 
     def fact_refs(self) -> dict[str, list[str]]:
         """Every enola id the graph or a revision record names -> ``[repo, kind, name, file]``.
@@ -1432,13 +1447,6 @@ _STAMP_TEXT_FIELDS = (
 )
 
 
-def _declared_name(name: str) -> str:
-    """A symbol's name without its module, what it keeps when it moves (enola's rule)."""
-    from cognee.tasks.code_graph.history import declared_name
-
-    return declared_name(name)
-
-
 def _symbol_order(symbol: Mapping[str, Any]) -> tuple:
     return (symbol["repo"], symbol["file"], symbol["line"], symbol["name"], symbol["kind"])
 
@@ -1612,75 +1620,64 @@ def _related_lessons(
     return related
 
 
-def _check_stamp(
-    same: list[dict[str, Any]],
-    *,
-    body_hash: str,
-    decl_hash: str,
-    inner_hash: str,
-    name: str,
-    symbol_kind: str,
-    repo: str,
-    by_move: Mapping[tuple[str, str], list[dict[str, Any]]],
-    by_declared_name: Mapping[str, list[dict[str, Any]]],
-) -> dict[str, Any]:
-    """What became of a stamped symbol, by the rules of ``enola locate --stamps``.
+# The id a stamp without one is sent to enola with when the graph holds no
+# symbol at its repo, file and name: an id no fact has, so enola looks for the
+# symbol by its name and body alone.
+_NO_ENOLA_ID = "0" * 32
 
-    ``same`` holds the declarations under the stamp's id now. The rules are
-    enola's for a stored snapshot (``--facts``), where no source can be read;
-    ``test_enola_stamp_parity`` holds them to the pinned binary's answers.
+# The fields of a caller's stamp that enola's stamp has.
+_ENOLA_STAMP_FIELDS = (
+    "body_hash",
+    "decl_hash",
+    "inner_hash",
+    "name",
+    "repo",
+    "cited_hash",
+    "cited_lines",
+)
+
+
+def _enola_stamp(stamp: Mapping[str, Any], enola_id: str):
+    """A caller's stamp as enola is given it: enola's own fields, under ``enola_id``."""
+    from pydantic import ValidationError
+
+    from cognee.tasks.code_graph.analysis import LocateStamp
+
+    fields = {field: stamp[field] for field in _ENOLA_STAMP_FIELDS if stamp.get(field)}
+    symbol_kind = stamp.get("symbol_kind") or stamp.get("kind")
+    if symbol_kind:
+        fields["symbol_kind"] = symbol_kind
+    try:
+        return LocateStamp(id=enola_id, **fields)
+    except ValidationError as error:
+        issue = error.errors()[0]
+        raise CodeSearchValidationError(
+            f"A CODE symbol's {'.'.join(map(str, issue['loc']))} {issue['msg'].lower()}.",
+            param="symbols",
+        ) from error
+
+
+def _located_symbol(symbol: Mapping[str, Any]) -> dict[str, Any]:
+    """A symbol of enola's ``locate`` answer as the stamp cognee's ``locate`` returns.
+
+    The same fields in cognee's order, ``kind`` beside ``symbol_kind`` and a
+    hash enola gives none of as None. ``file`` is the fact's, which is what the
+    graph stores (a cluster's snapshot writes it under the repository's label).
     """
-    if same:
-        symbol = next((one for one in same if body_hash and one["body_hash"] == body_hash), None)
-        if symbol is None and len(same) == 1:
-            # The only declaration left under the id. A stamp with a decl_hash
-            # named one of several: this is it only if the signature agrees,
-            # and a declaration alone under its id carries none to compare.
-            sole = same[0]
-            if not decl_hash or (
-                (not symbol_kind or sole["kind"] == symbol_kind) and sole["decl_hash"] == decl_hash
-            ):
-                symbol = sole
-        elif symbol is None:
-            remaining = [one for one in same if decl_hash and one["decl_hash"] == decl_hash]
-            remaining = remaining or same
-            of_kind = [one for one in remaining if symbol_kind and one["kind"] == symbol_kind]
-            remaining = of_kind or remaining
-            if len(remaining) == 1:
-                symbol = remaining[0]
-            else:
-                same = remaining
-        if symbol is None:
-            return {"status": "ambiguous", "candidates": same}
-        if not body_hash or not symbol["body_hash"]:
-            return {"status": "present", "symbol": symbol}
-        if symbol["body_hash"] == body_hash:
-            return {"status": "current", "symbol": symbol}
-        check = {"status": "rewritten", "symbol": symbol}
-        if inner_hash and symbol["inner_hash"]:
-            check["change"] = "signature" if symbol["inner_hash"] == inner_hash else "body"
-        return check
-
-    if not name:
-        return {"status": "gone"}
-    declared = _declared_name(name)
-    if body_hash:
-        moved = [
-            one
-            for one in by_move.get((declared, body_hash), ())
-            if (not symbol_kind or one["kind"] == symbol_kind) and (not repo or one["repo"] == repo)
-        ]
-        if len(moved) == 1:
-            return {"status": "moved", "symbol": moved[0]}
-        if moved:
-            # Two copies of one body under one name: a move cannot be told from a copy.
-            return {"status": "ambiguous", "candidates": moved}
-    candidates = [
-        one
-        for one in by_declared_name.get(declared, ())
-        if not symbol_kind or one["kind"] == symbol_kind
-    ]
-    return {"status": "gone", "candidates": candidates} if candidates else {"status": "gone"}
+    kind = symbol.get("symbol_kind")
+    return {
+        "id": symbol.get("id"),
+        "repo": str(symbol.get("repo") or ""),
+        "file": str(symbol.get("file") or ""),
+        "name": str(symbol.get("name") or ""),
+        "kind": kind,
+        "symbol_kind": kind,
+        "line": symbol.get("line"),
+        "end_line": symbol.get("end_line"),
+        "body_hash": symbol.get("body_hash"),
+        "inner_hash": symbol.get("inner_hash"),
+        "decl_hash": symbol.get("decl_hash"),
+    }
 
 
 class CodeRetriever(BaseRetriever):
@@ -1799,10 +1796,14 @@ class CodeRetriever(BaseRetriever):
         if self._reads_history():
             await self._load_history(snapshot)
         handler = getattr(self, f"_{self.operation}")
-        # Off the event loop: an operation walks the graph once per seed or per
-        # changed symbol, which on a large graph takes long enough to stall
-        # other requests. Handlers only read the snapshot.
-        result = await asyncio.to_thread(handler, snapshot, query or "")
+        if inspect.iscoroutinefunction(handler):
+            # locate: its graph walk runs in a thread, its enola run as a subprocess.
+            result = await handler(snapshot, query or "")
+        else:
+            # Off the event loop: an operation walks the graph once per seed or
+            # per changed symbol, which on a large graph takes long enough to
+            # stall other requests. Handlers only read the snapshot.
+            result = await asyncio.to_thread(handler, snapshot, query or "")
         if self.diagram_format is not None:
             result["diagram"] = render_result_diagram(result, self.diagram_format)
         return result
@@ -3179,10 +3180,7 @@ class CodeRetriever(BaseRetriever):
         """
         repo_filter = self.config.get("repo") or self.config.get("name") or query or ""
         repo_filter = str(repo_filter).strip().casefold()
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         reviews = []
         for node_id in sorted(graph.reviews, key=lambda key: str(graph.reviews[key].get("repo"))):
             node = graph.reviews[node_id]
@@ -3672,10 +3670,7 @@ class CodeRetriever(BaseRetriever):
                     }
                 )
 
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         return {
             "operation": "test_plan",
             "max_depth": max_depth,
@@ -3814,10 +3809,7 @@ class CodeRetriever(BaseRetriever):
             )
         file_path = file_path.replace("\\", "/")
         repo_filter = (self._identifier_arg("repo") or "").casefold()
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         plans = []
         for node_id in sorted(
             graph.rule_plans, key=lambda key: str(graph.rule_plans[key].get("repo"))
@@ -3931,10 +3923,7 @@ class CodeRetriever(BaseRetriever):
             raise CodeSearchValidationError(
                 "CODE lessons must be a list of lesson objects.", param="lessons"
             )
-        current_snapshots = {
-            str(node.get("name") or ""): node.get("last_snapshot_id")
-            for node in graph.repositories.values()
-        }
+        current_snapshots = graph.snapshot_ids()
         proposals = []
         for node_id in sorted(
             graph.rule_proposals, key=lambda key: str(graph.rule_proposals[key].get("repo"))
@@ -3999,7 +3988,7 @@ class CodeRetriever(BaseRetriever):
             )
         return {"operation": "rule_proposals", "proposals": proposals}
 
-    def _locate(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+    async def _locate(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
         """The symbols at source locations, and what became of symbols stamped earlier.
 
         ``locations`` is a list of ``{"file", "start", "end"}`` (1-based lines,
@@ -4011,7 +4000,9 @@ class CodeRetriever(BaseRetriever):
         inside a method gives the method, not its class. Only CodeSymbol
         declarations with ``line``, ``end_line`` and ``symbol_kind`` take part; a
         location overlapping none of them is listed in ``unmatched``. ``repo``
-        narrows the locations to repositories whose name contains it.
+        narrows the locations to repositories whose name contains it. Locations
+        are answered from cognee's graph (enola's own ``locate`` also guesses the
+        nearest declaration above a line of a file without spans; this does not).
 
         A returned symbol is a stamp, enola's own with the fields cognee had
         before: ``id`` (the enola fact id), ``repo``, ``name``, ``symbol_kind``,
@@ -4019,15 +4010,19 @@ class CodeRetriever(BaseRetriever):
         ``symbol_kind`` again), ``line``, ``end_line``. A hash the extractor gave
         none of is None. Keep it whole to ask about the symbol later.
 
-        ``symbols`` is a list of stamps to check. One with an ``id`` is checked
-        as ``enola locate --stamps`` checks it on a stored snapshot; of its other
-        fields ``body_hash``, ``decl_hash``, ``inner_hash``, ``name``,
-        ``symbol_kind`` (or ``kind``) and ``repo`` are read. One without an
-        ``id``, the stamp of an earlier cognee, needs ``repo``, ``file``,
-        ``name`` and ``kind``: it stands for the symbol with those four now, and
-        is checked the same way from there, so without ``inner_hash`` a rewrite
-        says no ``change``. Each stamp yields one entry of ``stamps``:
-        ``{"stamp", "status"}`` and, by status,
+        ``symbols`` is a list of stamps to check, and enola checks them: one
+        ``enola locate -facts <snapshot> -stamps`` run answers all of them from
+        the facts of the snapshot the graph was loaded from, which cognee keeps
+        (``kept_snapshot``). cognee decides no status itself. Of a stamp's
+        fields enola reads ``id``, ``body_hash``, ``decl_hash``, ``inner_hash``,
+        ``name``, ``symbol_kind`` (``kind`` when there is none), ``repo``,
+        ``cited_hash`` and ``cited_lines``. enola needs an id: a stamp without
+        one, the stamp of an earlier cognee, needs ``repo``, ``file``, ``name``
+        and ``kind``, and is sent under the id the graph holds for the symbol
+        of that repo, file and name (under an id no fact has when there is
+        none, so enola looks for it by name and body). Each stamp yields one
+        entry of ``stamps``: ``{"stamp", "status"}``, the stamp as it was
+        given, and what enola adds by status:
 
         - ``current``: same symbol, same code. With ``symbol``.
         - ``rewritten``: same symbol, other code. With ``symbol``, and ``change``
@@ -4037,19 +4032,28 @@ class CodeRetriever(BaseRetriever):
         - ``moved``: under a new id, with the same declared name and
           ``body_hash``, in the stamp's ``repo`` when it names one. With
           ``symbol``, where it is now.
-        - ``gone``: not in the graph. ``candidates``, when there are any, are
-          the symbols of the same declared name (and kind).
+        - ``gone``: not in the snapshot. ``candidates``, when there are any, are
+          symbols of the same declared name (and kind): enola lists five.
         - ``ambiguous``: cannot be tied to one symbol. With ``candidates``.
 
-        The graph holds no source, so enola's ``cited`` is never returned, and
-        a stamp with a ``decl_hash`` whose id one declaration without a
-        ``decl_hash`` holds is ``ambiguous``, as it is for enola without the
-        source. Every candidate is listed (enola lists five).
+        ``cited`` (``intact``) is enola's too, for a ``current`` or ``moved``
+        stamp that carries ``cited_hash`` and ``cited_lines``; a stored snapshot
+        has no source to tell it for a rewritten one. ``symbol`` and
+        ``candidates`` are stamps as above.
+
+        A dataset whose repositories were indexed separately holds several
+        snapshots: a stamp is checked against its ``repo``'s, one enola run per
+        snapshot, and a stamp that names none of the repositories is rejected.
+        When the kept facts of a snapshot are missing or are not the graph's
+        snapshot, the operation fails with ``snapshot_unavailable``: index the
+        repository again. It never answers by rules of its own.
 
         ``symbols`` in the result holds the symbols of the locations and of the
         stamps that have one, once each, ordered by repo, file, line and name.
         ``missing`` repeats the stamps that are ``moved``, ``gone`` or
-        ``ambiguous``. Reads the loaded graph only; enola is never run.
+        ``ambiguous``. ``source`` says who answered: ``locations`` from
+        ``cognee_graph``, ``stamps`` (when any were given) by ``enola`` of
+        ``enola_version``, and ``snapshot_ids``, the snapshot of each repository.
         """
         locations = self._locate_locations()
         stamps = self._locate_stamps()
@@ -4057,30 +4061,69 @@ class CodeRetriever(BaseRetriever):
             raise CodeSearchValidationError(
                 "CODE locate requires locations or symbols.", param="locations"
             )
+        found, unmatched, runs = await asyncio.to_thread(
+            self._locate_on_graph, graph, locations, stamps
+        )
+        source: dict[str, Any] = {"locations": "cognee_graph"}
+        checks: list[dict[str, Any]] = [{} for _stamp in stamps]
+        missing = []
+        if stamps:
+            from cognee.tasks.code_graph.analysis import check_stamps
+            from cognee.tasks.code_graph.enola import enola_version
+
+            version, *answers = await asyncio.gather(
+                enola_version(),
+                *(
+                    check_stamps(facts_path, [asked for _, asked in run])
+                    for facts_path, run in runs
+                ),
+            )
+            source.update(stamps="enola", enola_version=version)
+            for (_facts_path, run), answer in zip(runs, answers):
+                for (index, _asked), check in zip(run, answer):
+                    # The stamp as the caller gave it: enola echoes only its own fields.
+                    check = {**check, "stamp": stamps[index]}
+                    if "symbol" in check:
+                        check["symbol"] = _located_symbol(check["symbol"])
+                        found[_json_key(check["symbol"])] = check["symbol"]
+                    if "candidates" in check:
+                        check["candidates"] = [
+                            _located_symbol(candidate) for candidate in check["candidates"]
+                        ]
+                    checks[index] = check
+            missing = [
+                check["stamp"]
+                for check in checks
+                if check["status"] in ("moved", "gone", "ambiguous")
+            ]
+        source["snapshot_ids"] = graph.snapshot_ids()
+
+        return {
+            "operation": "locate",
+            "symbols": sorted(found.values(), key=_symbol_order),
+            "unmatched": unmatched,
+            "stamps": checks,
+            "missing": missing,
+            "source": source,
+        }
+
+    def _locate_on_graph(
+        self,
+        graph: _CodeGraphSnapshot,
+        locations: list[dict[str, Any]],
+        stamps: list[dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[tuple[Path, list[tuple]]]]:
+        """What locate reads off the graph: the symbols at ``locations`` (by their
+        key), the locations at none, and the enola runs the ``stamps`` need:
+        ``(kept facts file, [(index of the stamp, the stamp as enola is given it)])``.
+        """
         repo_filter = (self._identifier_arg("repo") or "").casefold()
 
-        declarations: list[dict[str, Any]] = []
-        for node_id in graph.by_type.get("CodeSymbol", ()):
-            declarations.extend(_symbol_declarations(graph, node_id))
-        declarations.sort(key=_symbol_order)
-
         spans_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        by_place: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
-        by_move: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-        by_declared_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for symbol in declarations:
-            if symbol["id"]:
-                by_id[symbol["id"]].append(symbol)
-            by_place[(symbol["repo"], symbol["file"], symbol["name"], symbol["kind"])].append(
-                symbol
-            )
-            declared = _declared_name(symbol["name"])
-            by_declared_name[declared].append(symbol)
-            if symbol["body_hash"]:
-                by_move[(declared, symbol["body_hash"])].append(symbol)
-            if symbol["end_line"] is not None and repo_filter in symbol["repo"].casefold():
-                spans_by_file[symbol["file"]].append(symbol)
+        for node_id in graph.by_type.get("CodeSymbol", ()) if locations else ():
+            for symbol in _symbol_declarations(graph, node_id):
+                if symbol["end_line"] is not None and repo_filter in symbol["repo"].casefold():
+                    spans_by_file[symbol["file"]].append(symbol)
 
         found: dict[str, dict[str, Any]] = {}
         unmatched = []
@@ -4108,40 +4151,79 @@ class CodeRetriever(BaseRetriever):
             else:
                 unmatched.append(location)
 
-        checks = []
-        missing = []
-        for stamp in stamps:
-            kind = stamp.get("symbol_kind") or stamp.get("kind") or ""
-            if stamp.get("id") is not None:
-                same = by_id.get(stamp["id"], [])
-            else:
-                same = by_place.get(
-                    (stamp["repo"], stamp["file"], stamp["name"], stamp["kind"]), []
-                )
-            check = _check_stamp(
-                same,
-                body_hash=stamp.get("body_hash") or "",
-                decl_hash=stamp.get("decl_hash") or "",
-                inner_hash=stamp.get("inner_hash") or "",
-                name=stamp.get("name") or "",
-                symbol_kind=kind,
-                repo=stamp.get("repo") or "",
-                by_move=by_move,
-                by_declared_name=by_declared_name,
-            )
-            checks.append({"stamp": stamp, **check})
-            if "symbol" in check:
-                found[_json_key(check["symbol"])] = check["symbol"]
-            if check["status"] in ("moved", "gone", "ambiguous"):
-                missing.append(stamp)
+        return found, unmatched, self._stamp_runs(graph, stamps)
 
-        return {
-            "operation": "locate",
-            "symbols": sorted(found.values(), key=_symbol_order),
-            "unmatched": unmatched,
-            "stamps": checks,
-            "missing": missing,
-        }
+    @staticmethod
+    def _stamp_runs(
+        graph: _CodeGraphSnapshot, stamps: list[dict[str, Any]]
+    ) -> list[tuple[Path, list[tuple]]]:
+        """The enola runs that check ``stamps``: one per snapshot the graph was loaded from.
+
+        Each is ``(the kept facts file of the snapshot, [(index, enola stamp)])``.
+        A stamp belongs to the snapshot of the repository its ``repo`` names;
+        one that names no repository of the graph, to the graph's snapshot when
+        every repository shares one (a single repository, a cluster).
+        """
+        if not stamps:
+            return []
+        from cognee.tasks.code_graph.kept_snapshot import kept_snapshot_facts
+
+        if not graph.repositories:
+            raise CodeGraphUnavailableError(_NO_CODE_GRAPH_MESSAGE, param="symbols")
+        snapshot_ids = graph.snapshot_ids()
+        shared = set(snapshot_ids.values())
+        by_snapshot: dict[Any, list[tuple]] = defaultdict(list)
+        for index, stamp in enumerate(stamps):
+            enola_id = stamp.get("id")
+            if enola_id is None:
+                enola_id = next(
+                    (
+                        graph.nodes[node_id]["enola_id"]
+                        for node_id in sorted(graph.by_name.get(stamp["name"], ()))
+                        if graph.nodes[node_id].get("type") == "CodeSymbol"
+                        and graph.nodes[node_id].get("repo") == stamp["repo"]
+                        and graph.file_of(graph.nodes[node_id]) == stamp["file"]
+                        and graph.nodes[node_id].get("enola_id")
+                    ),
+                    _NO_ENOLA_ID,
+                )
+            asked = _enola_stamp(stamp, enola_id)
+            if stamp.get("repo") in snapshot_ids:
+                snapshot_id = snapshot_ids[stamp["repo"]]
+            elif len(shared) == 1:
+                snapshot_id = next(iter(shared))
+            else:
+                raise CodeSearchValidationError(
+                    "The repositories of this dataset were indexed separately "
+                    f"({', '.join(sorted(snapshot_ids))}): a CODE symbol must name one of them "
+                    "in repo to be checked against its snapshot.",
+                    param="symbols",
+                )
+            by_snapshot[snapshot_id].append((index, asked))
+
+        runs = []
+        for snapshot_id, run in by_snapshot.items():
+            repos = sorted(repo for repo, held in snapshot_ids.items() if held == snapshot_id)
+            facts_path = next(
+                (
+                    path
+                    for node in graph.repositories.values()
+                    if str(node.get("name") or "") in repos
+                    and (path := kept_snapshot_facts(node.get("snapshot_facts"), snapshot_id))
+                ),
+                None,
+            )
+            if facts_path is None:
+                raise CodeGraphUnavailableError(
+                    f"The facts of the snapshot the code graph of {', '.join(repos)} was "
+                    "loaded from are not available (never kept, removed, or of another "
+                    "snapshot), so enola cannot check stamps against it. Index the "
+                    "repository again, then repeat the search.",
+                    code="snapshot_unavailable",
+                    param="symbols",
+                )
+            runs.append((facts_path, run))
+        return runs
 
     def _locate_locations(self) -> list[dict[str, Any]]:
         """The validated ``locations`` argument, duplicates dropped, in the given order."""

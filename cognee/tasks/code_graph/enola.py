@@ -147,19 +147,21 @@ async def _communicate(
     timeout: float,
     subject: str,
     stdin_data: bytes | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Run one enola command to completion: (exit code, stdout, stderr).
 
     ``stdin_data`` is fed to the process on its standard input (a cluster
     config passed as ``/dev/stdin``); without it stdin is left unconnected.
-    A run past ``timeout`` is killed and raises EnolaSnapshotError.
+    ``env`` is set on top of this process's environment. A run past
+    ``timeout`` is killed and raises EnolaSnapshotError.
     """
     logger.info("Running enola: %s (cwd=%s)", " ".join(command), cwd)
 
     process = await asyncio.create_subprocess_exec(
         *command,
         cwd=str(cwd),
-        env={**os.environ, **_SUBPROCESS_ENV_OVERRIDES},
+        env={**os.environ, **_SUBPROCESS_ENV_OVERRIDES, **(env or {})},
         stdin=asyncio.subprocess.PIPE if stdin_data is not None else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -233,6 +235,7 @@ async def run_enola_command(
     subject: str,
     answer_exit_codes: frozenset[int] = frozenset(),
     stdin_data: bytes | None = None,
+    env: dict[str, str] | None = None,
 ) -> EnolaCommandResult:
     """Run ``enola <arguments>`` and return its exit code and stdout.
 
@@ -242,9 +245,10 @@ async def run_enola_command(
     baseline it declines to grade, and both come with a verdict. Any other
     code means the command could not run and raises EnolaCommandError with
     the tail of stderr. A timeout raises EnolaSnapshotError, as for generate.
+    ``env`` is set on top of this process's environment.
     """
     returncode, stdout, stderr_text = await _communicate(
-        [find_enola_binary(), *arguments], cwd, timeout, subject, stdin_data
+        [find_enola_binary(), *arguments], cwd, timeout, subject, stdin_data, env
     )
     if returncode != 0 and returncode not in answer_exit_codes:
         # Some commands say why on stdout ("No baseline pinned"), so both tails go.

@@ -1,5 +1,6 @@
 """Map enola snapshot facts to cognee DataPoints and typed graph edges."""
 
+import asyncio
 import hashlib
 import json
 import posixpath
@@ -35,6 +36,11 @@ from cognee.tasks.code_graph.history import (
     assemble_changes,
     build_revision,
     fact_signature,
+)
+from cognee.tasks.code_graph.kept_snapshot import (
+    keep_snapshot_facts,
+    kept_snapshot_facts,
+    kept_snapshot_location,
 )
 from cognee.tasks.code_graph.models import (
     ApiEndpoint,
@@ -930,6 +936,7 @@ async def extract_code_graph(
     node_set: list[str] | None = None,
     snapshot: ParsedSnapshot | None = None,
     batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    dataset_id: UUID | None = None,
 ) -> AsyncIterator[list[DataPoint] | _SnapshotEnd]:
     """Run enola on repo_path (or reuse an existing snapshot) and stream its DataPoints.
 
@@ -938,7 +945,9 @@ async def extract_code_graph(
     ``snapshot`` is already in memory). ``node_set`` tags every node (see
     ``iter_fact_data_points``). An unchanged snapshot yields nothing at all,
     but only for an untagged repo: a tagged one always reloads, so a tag change
-    (or a run that crashed mid-retag) is never skipped.
+    (or a run that crashed mid-retag) is never skipped. Nor is a load of a
+    dataset (``dataset_id``) whose kept copy of the snapshot's facts is missing
+    or another snapshot's (``kept_snapshot``): loading again is what keeps one.
 
     repo_scope loads one member of a multi-repo snapshot (snapshot_dir is then
     the cluster's snapshot and repo_path the member's directory): the skip
@@ -976,18 +985,21 @@ async def extract_code_graph(
     if snapshot_id is not None:
         skip_repo = repo_scope or fallback_repo
         try:
-            stored_id, stored_version, stored_tagged = await _stored_repository_state(skip_repo)
+            stored_id, stored_version, stored_tagged, stored_facts = await _stored_repository_state(
+                skip_repo
+            )
         except Exception as error:
             # The skip check is an optimization; never let it break ingestion.
             logger.warning(
                 "Could not read the stored snapshot id (%s); loading fully.", error, exc_info=True
             )
-            stored_id, stored_version, stored_tagged = None, None, False
+            stored_id, stored_version, stored_tagged, stored_facts = None, None, False, None
         if (
             stored_id == snapshot_id
             and stored_version == CODE_GRAPH_MAPPING_VERSION
             and not node_set
             and not stored_tagged
+            and (dataset_id is None or kept_snapshot_facts(stored_facts, snapshot_id) is not None)
         ):
             logger.info(
                 "Code graph for '%s' already matches snapshot %s; skipping load.",
@@ -1051,8 +1063,8 @@ def _read_repo_node_property(node: Any, key: str) -> Any:
     return None
 
 
-async def _stored_repository_state(repo: str) -> tuple[str | None, int | None, bool]:
-    """(last_snapshot_id, last_mapping_version, whether it carries a node_set).
+async def _stored_repository_state(repo: str) -> tuple[str | None, int | None, bool, Any]:
+    """(last_snapshot_id, last_mapping_version, whether it carries a node_set, snapshot_facts).
 
     Read off the repository node. A node stamped before the mapping version
     existed has none, so its unchanged snapshot is loaded once more.
@@ -1074,6 +1086,7 @@ async def _stored_repository_state(repo: str) -> tuple[str | None, int | None, b
         stored_id if isinstance(stored_id, str) and stored_id else None,
         _as_mapping_version(stored_version),
         bool(tags),
+        _read_repo_node_property(node, "snapshot_facts"),
     )
 
 
@@ -1185,6 +1198,7 @@ async def load_code_graph(
         node_set=node_set,
         snapshot=snapshot,
         batch_size=batch_size,
+        dataset_id=getattr(getattr(ctx, "dataset", None), "id", None),
     ):
         if load is None:
             load = _CodeGraphLoad()
@@ -1503,6 +1517,7 @@ async def add_code_graph_edges(
             receipt=end.source.receipt,
             repo_scope=repo_scope,
             node_set=node_set,
+            snapshot_facts=await _keep_snapshot_facts(end, scan, ctx),
         )
     finally:
         # Direct edge writes, sweeps, and ledger writes may partially succeed.
@@ -1836,6 +1851,41 @@ def receipt_projection(receipt: dict | None) -> dict | None:
     return projection or None
 
 
+async def _keep_snapshot_facts(
+    end: _SnapshotEnd, scan: _SnapshotScan, ctx: Optional["PipelineContext"]
+) -> dict[str, str]:
+    """Keep the loaded snapshot's facts for each repository this load stamps.
+
+    Returns repository name -> where its copy is (``CodeRepository.snapshot_facts``).
+    Empty outside a dataset and for a snapshot without an identity, which is
+    never stamped. A repository whose facts.jsonl was rewritten since the load
+    read it has no entry (see ``keep_snapshot_facts``).
+    """
+    dataset_id = getattr(getattr(ctx, "dataset", None), "id", None)
+    if dataset_id is None or end.snapshot_id is None:
+        return {}
+    kept = {}
+    for repo in [end.repo_scope] if end.repo_scope is not None else sorted(scan.repos):
+        location = kept_snapshot_location(dataset_id, fact_node_id(repo, "repository", repo))
+        if await asyncio.to_thread(
+            keep_snapshot_facts,
+            location,
+            end.source.snapshot_dir,
+            end.snapshot_id,
+            end.source.receipt,
+        ):
+            kept[repo] = location
+        else:
+            logger.warning(
+                "facts.jsonl in '%s' changed after the code graph of '%s' was read from it; "
+                "no copy of the snapshot is kept, and stamp checks on this repository are "
+                "unavailable until it is indexed again.",
+                end.source.snapshot_dir,
+                repo,
+            )
+    return kept
+
+
 async def _stamp_snapshot_identity(
     graph_engine,
     scan: _SnapshotScan,
@@ -1845,6 +1895,7 @@ async def _stamp_snapshot_identity(
     receipt: dict | None = None,
     repo_scope: str | None = None,
     node_set: list[str] | None = None,
+    snapshot_facts: dict[str, str] | None = None,
 ) -> None:
     """Record the loaded snapshot's identity, delta, receipt and tag on the repository nodes.
 
@@ -1870,6 +1921,7 @@ async def _stamp_snapshot_identity(
             last_mapping_version=CODE_GRAPH_MAPPING_VERSION,
             last_delta=delta,
             last_receipt=last_receipt,
+            snapshot_facts=(snapshot_facts or {}).get(repo),
             belongs_to_set=list(node_set) if node_set else None,
             source_node_set=source_node_set,
         )
