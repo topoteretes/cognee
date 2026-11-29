@@ -740,7 +740,8 @@ git checkout -b feature/your-feature-name
 in the PR title or the branch name so Linear links the PR to its ticket. This is
 enforced by the `Require Linear issue` workflow (`linear-issue-check`), a required
 status check. Fork / external-contributor PRs are exempt (the check skips them), so
-this rule applies only to internal PRs.
+this rule applies only to internal PRs. In this repository (cppognee) the check is disabled
+(since 2026-11-29): its PRs are not tracked in Linear and need no key.
 
 ## Code Style
 
