@@ -73,34 +73,6 @@ from cognee.tasks.code_graph.resolve_repo import git_output
 REPOSITORY = "repository"
 CLUSTER = "cluster"
 
-# The explainer names ``check -fail-on`` accepts (``enola help check``, 0.5.4).
-FAIL_ON_EXPLAINERS = (
-    "cycles",
-    "layers",
-    "crossrepo",
-    "coverage",
-    "unused-routes",
-    "messaging-coverage",
-    "god-class",
-    "hotspots",
-    "dependency-depth",
-    "exported-surface",
-    "complexity-outliers",
-    "intent",
-    "constraints",
-    "domain",
-    "query-loops",
-    "entry-points",
-    "dead-methods",
-    "vendored-candidates",
-    "import-closure",
-    "package-metrics",
-    "dead-code",
-    "performance",
-    "packwerk",
-    "final-inheritance",
-)
-
 # The files that decide how enola grades a repository: its config, the declared
 # intent, and the per-domain constraint files.
 RULE_FILES = ("enola-intent.yaml", "mcp-arch.yaml")
@@ -130,6 +102,11 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _REVISION_FORBIDDEN_CHARS = re.compile(r"[\x00-\x20\x7f?*\[\\]")
 _LOCATION = re.compile(r"(?P<file>.+):\d+(-\d+)?")
 _ENOLA_ID = re.compile(r"[0-9a-f]{32}")
+# The shape of an explainer name (``cycles``, ``god-class``). Which names exist
+# is enola's to say: cognee keeps no copy of the list, so a release that adds
+# one needs no change here, and a name enola does not know is refused by enola
+# itself (exit 2, with the names it accepts), which surfaces as a 422.
+_EXPLAINER_NAME = r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
 
 
 def _text(value: str) -> str:
@@ -217,6 +194,7 @@ RepoPath = Annotated[str, AfterValidator(_repo_path)]
 Location = Annotated[str, AfterValidator(_location)]
 FileContent = Annotated[str, AfterValidator(_file_content)]
 Confidence = Annotated[float, Field(gt=0, le=1)]
+ExplainerName = Annotated[str, Field(pattern=_EXPLAINER_NAME)]
 
 
 def _flags(**values: Any) -> list[str]:
@@ -263,6 +241,15 @@ class Analysis(BaseModel):
     def arguments(self, scratch: Path) -> list[str]:
         raise NotImplementedError
 
+    def revision_argument(self) -> tuple[str, str] | None:
+        """The revision passed as a bare argument: (the parameter it came from, the argument).
+
+        enola's ``show`` and ``diff`` take such an argument as the repository,
+        not as a revision, when it names an existing file or directory
+        (``require_revision_is_no_path``). None for every other analysis.
+        """
+        return None
+
     def read_output(self, stdout: str, scratch: Path) -> Any:
         return json.loads(stdout) if self.json_output else stdout
 
@@ -273,7 +260,9 @@ class Check(Analysis):
     enola snapshots the merge-base with ``base`` and the working tree
     (uncommitted edits included) itself and writes neither. Exit 1 is a
     regression under ``fail_on``/``max_spillover``, 3 a baseline enola
-    declines to grade; both print a verdict.
+    declines to grade; both print a verdict. ``fail_on`` takes enola's
+    explainer names (``enola help check`` lists them); enola refuses a name it
+    does not know and says which names it accepts.
     """
 
     name = "check"
@@ -282,7 +271,7 @@ class Check(Analysis):
     needs_history = True
 
     base: Revision
-    fail_on: list[Literal[FAIL_ON_EXPLAINERS]] = []
+    fail_on: list[ExplainerName] = []
     max_spillover: Annotated[int, Field(ge=0)] | None = None
     min_confidence: Confidence | None = None
     warn_only: bool = False
@@ -571,6 +560,9 @@ class Show(Analysis):
         revision = [self.revision] if self.revision else []
         return ["show", "-json", *_flags(focus=self.focus), *revision]
 
+    def revision_argument(self) -> tuple[str, str] | None:
+        return ("revision", self.revision) if self.revision else None
+
 
 class Diff(Analysis):
     """The architecture delta between two recorded revisions.
@@ -591,13 +583,14 @@ class Diff(Analysis):
             raise ValueError("give from_revision, to_revision or both")
         return self
 
+    def _range(self) -> str:
+        return f"{self.from_revision or ''}..{self.to_revision or ''}"
+
     def arguments(self, scratch: Path) -> list[str]:
-        return [
-            "diff",
-            "-json",
-            *_flags(focus=self.focus),
-            f"{self.from_revision or ''}..{self.to_revision or ''}",
-        ]
+        return ["diff", "-json", *_flags(focus=self.focus), self._range()]
+
+    def revision_argument(self) -> tuple[str, str] | None:
+        return ("from_revision" if self.from_revision else "to_revision", self._range())
 
 
 class Blame(Analysis):
@@ -692,6 +685,32 @@ async def require_full_history(repo_path: Path) -> None:
         )
 
 
+def require_revision_is_no_path(analysis: Analysis, repo_path: Path) -> None:
+    """Raise when the revision an analysis passes names a file or directory of the repository.
+
+    ``enola show`` and ``enola diff`` take a bare argument that is an existing
+    path as the repository and every other one as the revision. cognee runs
+    them inside the repository, so a revision spelled like one of its paths (a
+    branch called ``docs`` beside a ``docs/`` directory) would be dropped:
+    ``show`` then answers for the latest revision, with nothing to tell the
+    answer is for another one. enola has no form that says "this is the
+    revision", so such a revision is refused here.
+    """
+    named = analysis.revision_argument()
+    if named is None:
+        return
+    param, argument = named
+    if (repo_path / argument).exists():
+        raise CodeAnalysisError(
+            f"The {analysis.name} analysis cannot take the revision {argument!r}: "
+            f"'{repo_path.name}' has a file or directory of that name, and enola reads such "
+            "an argument as the repository, not as a revision. Name the revision another "
+            "way: its commit, its snapshot id or its @<seq> (the log analysis lists them).",
+            code="invalid_argument",
+            param=param,
+        )
+
+
 async def changed_rule_files(repo_path: Path, base: str) -> list[str]:
     """The rule files the working tree changed since it left ``base``.
 
@@ -764,6 +783,7 @@ async def run_repository_analysis(
         )
     if analysis.needs_history:
         await require_full_history(repo_path)
+    require_revision_is_no_path(analysis, repo_path)
     return await _run(analysis, str(repo_path), repo_path, f"'{repo_path}'", timeout)
 
 

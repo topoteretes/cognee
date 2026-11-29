@@ -8,6 +8,7 @@ anything into the repository. enola's own state (its history under
 """
 
 import hashlib
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -28,6 +29,7 @@ from cognee.tasks.code_graph.enola import (
     find_enola_binary,
     render_cluster_config,
     run_enola_cluster,
+    run_enola_command,
     run_enola_generate,
 )
 
@@ -259,3 +261,41 @@ async def test_enola_version_is_the_installed_release(enola_home):
     import importlib.metadata
 
     assert await enola_version() == importlib.metadata.version("enola-cli")
+
+
+@pytest.mark.asyncio
+async def test_enola_itself_refuses_an_explainer_name_it_does_not_know(enola_home, tmp_path):
+    """cognee keeps no list of explainer names: enola refuses one and says which it accepts."""
+    repo = _committed_fixture(tmp_path, "analysed_repo")
+
+    with pytest.raises(EnolaCommandError) as exc_info:
+        await _run(repo, "check", {"base": "HEAD", "fail_on": ["cycles", "no-such-explainer"]})
+
+    assert exc_info.value.status_code == 422
+    assert "exited with code 2" in exc_info.value.message
+    assert "names what no explainer is called: no-such-explainer" in exc_info.value.message
+    assert "cycles, layers" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_show_never_answers_for_another_revision_than_the_one_asked(enola_home, tmp_path):
+    """A revision named like a directory is refused; enola would answer for the latest one."""
+    repo = _committed_fixture(tmp_path, "analysed_repo")
+    await run_enola_generate(repo)
+    (revision,) = (await _run(repo, "log")).output
+    latest = (await _run(repo, "show")).output
+    assert latest["receipt"]["snapshot_id"] == revision["id"]
+
+    # What enola does with it: the argument is taken as the repository, the answer is the latest.
+    arguments = ["show", "-json", "inventory", str(repo)]
+    swallowed = await run_enola_command(arguments, repo, 120.0, "the fixture")
+    assert json.loads(swallowed.stdout) == latest
+
+    with pytest.raises(CodeAnalysisError) as exc_info:
+        await _run(repo, "show", {"revision": "inventory"})
+    assert exc_info.value.error_param == "revision"
+
+    # A revision that is no path still reaches enola, which says it knows none of that name.
+    with pytest.raises(EnolaCommandError) as exc_info:
+        await _run(repo, "show", {"revision": "no-such-revision"})
+    assert 'no revision matches "no-such-revision"' in exc_info.value.message

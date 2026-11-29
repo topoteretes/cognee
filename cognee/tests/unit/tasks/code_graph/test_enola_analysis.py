@@ -303,7 +303,13 @@ REFUSED = [
     ("check", {"base": "main", "expected": ["a,b"]}, "expected.0"),
     ("plan", {"symbols": ["a,b"]}, "symbols.0"),
     # Values outside what the command takes.
-    ("check", {"base": "main", "fail_on": ["bogus"]}, "fail_on.0"),
+    # Not the shape of an explainer name (which names exist is enola's to say).
+    ("check", {"base": "main", "fail_on": ["Cycles"]}, "fail_on.0"),
+    ("check", {"base": "main", "fail_on": ["cycles,layers"]}, "fail_on.0"),
+    ("check", {"base": "main", "fail_on": ["-write"]}, "fail_on.0"),
+    ("check", {"base": "main", "fail_on": ["dead code"]}, "fail_on.0"),
+    ("check", {"base": "main", "fail_on": ["god-class\n"]}, "fail_on.0"),
+    ("check", {"base": "main", "fail_on": [""]}, "fail_on.0"),
     ("check", {"base": "main", "min_confidence": 0}, "min_confidence"),
     ("check", {"base": "main", "max_spillover": -1}, "max_spillover"),
     ("impact", {"target": "x", "max_depth": 11}, "max_depth"),
@@ -536,6 +542,76 @@ async def test_coverage_is_refused_on_a_single_repository(monkeypatch, tmp_path)
 
     assert exc_info.value.error_code == "single_repository_dataset"
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "params", "path", "param"),
+    [
+        # A branch called docs beside a docs/ directory, a tag named like a file.
+        ("show", {"revision": "docs"}, "docs/", "revision"),
+        ("show", {"revision": "release/v1"}, "release/v1/", "revision"),
+        ("show", {"revision": "VERSION"}, "VERSION", "revision"),
+        ("show", {"revision": "."}, "", "revision"),
+        ("diff", {"from_revision": "docs"}, "docs..", "from_revision"),
+        ("diff", {"to_revision": "docs"}, "..docs", "to_revision"),
+        ("diff", {"from_revision": "a", "to_revision": "b"}, "a..b/", "from_revision"),
+    ],
+)
+async def test_a_revision_enola_would_read_as_a_path_is_refused(
+    monkeypatch, tmp_path, name, params, path, param
+):
+    """enola takes a bare argument naming an existing path as the repository, not the revision."""
+    if path.endswith("/"):
+        (tmp_path / path).mkdir(parents=True)
+    elif path:
+        (tmp_path / path).write_text("x")
+    calls = _capture_runs(monkeypatch)
+
+    with pytest.raises(CodeAnalysisError) as exc_info:
+        await run_repository_analysis(build_analysis(name, params), tmp_path)
+
+    assert exc_info.value.error_code == "invalid_argument"
+    assert exc_info.value.error_param == param
+    assert "reads such an argument as the repository" in exc_info.value.message
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "params", "argument"),
+    [
+        ("show", {"revision": "docs"}, "docs"),
+        ("show", {}, None),
+        ("diff", {"from_revision": "docs", "to_revision": "main"}, "docs..main"),
+        # Not a revision argument: a path here is a subject, and enola reads it as one.
+        ("impact", {"target": "docs"}, "docs"),
+        ("blame", {"pattern": "docs"}, "docs"),
+        ("constraints_explain", {"subject": "docs"}, "docs"),
+    ],
+)
+async def test_a_revision_that_names_no_path_reaches_enola(
+    monkeypatch, tmp_path, name, params, argument
+):
+    # docs/ exists only for the analyses that pass no revision argument.
+    if name not in ("show", "diff"):
+        (tmp_path / "docs").mkdir()
+    calls = _capture_runs(monkeypatch)
+
+    await run_repository_analysis(build_analysis(name, params), tmp_path)
+
+    (call,) = calls
+    assert call["arguments"][-1] == str(tmp_path)
+    if argument is not None:
+        assert call["arguments"][-2] == argument
+
+
+def test_fail_on_takes_any_name_of_the_shape_and_keeps_no_list_of_its_own():
+    """A name a later enola adds needs no cognee change; enola refuses the ones it does not know."""
+    request = build_analysis("check", {"base": "main", "fail_on": ["cycles", "a-new-explainer2"]})
+
+    assert request.arguments(Path("/scratch"))[-1] == "-fail-on=cycles,a-new-explainer2"
+    assert not hasattr(analysis_module, "FAIL_ON_EXPLAINERS")
 
 
 def _git(repo: Path, *args: str) -> None:

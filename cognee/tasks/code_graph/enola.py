@@ -429,12 +429,18 @@ class ParsedSnapshot:
 class EnolaSnapshot:
     """A snapshot read as a stream: facts.jsonl is never held whole.
 
-    Opening it reads facts.jsonl once to count its facts and collect their
-    repo labels (what receipt validation and flow synthesis need), loads and
-    validates receipt.json, and synthesizes the insight and flow facts, which
-    are small. ``iter_facts`` then reads facts.jsonl again, line by line, on
-    every call: the facts in snapshot order, then the synthesized ones, the
-    order ``parse_enola_snapshot`` returns them in.
+    Opening it reads receipt.json first, as enola's integration contract asks
+    (enola publishes a snapshot file by file, the receipt last), then reads
+    facts.jsonl once to count its facts and collect their repo labels (what
+    receipt validation and flow synthesis need), and synthesizes the insight
+    and flow facts, which are small. ``iter_facts`` then reads facts.jsonl
+    again, line by line, on every call: the facts in snapshot order, then the
+    synthesized ones, the order ``parse_enola_snapshot`` returns them in.
+
+    Every artifact read (facts.jsonl on each read, insights.json, flows.json)
+    is checked against the hash the receipt's ``output_hashes`` lists for it;
+    bytes the receipt does not vouch for raise EnolaSnapshotError
+    (``_require_receipt_hash``).
 
     ``keep`` collects the facts of that first read, for a caller that holds
     them anyway (``parse_enola_snapshot``), so facts.jsonl is read once.
@@ -446,9 +452,21 @@ class EnolaSnapshot:
         if not self._facts_path.is_file():
             raise EnolaSnapshotError(message=f"No facts.jsonl found in '{self.snapshot_dir}'.")
 
+        self.receipt = _read_receipt(self.snapshot_dir)
+        _require_supported_format(self.receipt, self.snapshot_dir)
+        output_hashes = _output_hashes(self.receipt)
+        if output_hashes is not None and "facts.jsonl" not in output_hashes:
+            raise EnolaSnapshotError(
+                message=(
+                    f"receipt.json in '{self.snapshot_dir}' does not list facts.jsonl among "
+                    "the files its enola run wrote, so the facts there are from another run."
+                )
+            )
+        self._facts_hash = output_hashes["facts.jsonl"] if output_hashes is not None else None
+
         line_count = 0
         repos: set[str] = set()
-        for fact in _read_fact_lines(self._facts_path, warn=True):
+        for fact in _read_fact_lines(self._facts_path, self._facts_hash):
             line_count += 1
             if keep is not None:
                 keep.append(fact)
@@ -456,10 +474,9 @@ class EnolaSnapshot:
             if isinstance(repo, str) and repo:
                 repos.add(repo)
 
-        self.receipt = _read_receipt(self.snapshot_dir)
         validate_receipt(self.receipt, self.snapshot_dir, fact_count=line_count)
 
-        insight_facts = _synthesize_insight_facts(self.snapshot_dir)
+        insight_facts = _synthesize_insight_facts(self.snapshot_dir, self.receipt)
         flow_facts = _synthesize_flow_facts(self.snapshot_dir, repos, self.receipt)
         self.synthesized = insight_facts + flow_facts
         self.fact_count = line_count + len(self.synthesized)
@@ -473,90 +490,154 @@ class EnolaSnapshot:
 
     def iter_facts(self) -> Iterator[dict]:
         """Read every fact again, facts.jsonl line by line, then the synthesized ones."""
-        yield from _read_fact_lines(self._facts_path, warn=False)
+        yield from _read_fact_lines(self._facts_path, self._facts_hash)
         yield from self.synthesized
 
 
 def parse_enola_snapshot(
     snapshot_dir: str | Path,
 ) -> tuple[list, dict | None]:
-    """Parse facts.jsonl (streamed line by line) and receipt.json from a snapshot dir.
+    """Parse receipt.json and facts.jsonl (streamed line by line) from a snapshot dir.
 
-    Blank and corrupt lines are skipped with a warning counter. A missing or
-    unparseable receipt.json is not fatal. Findings from insights.json and
-    flows from flows.json follow as synthesized facts. Returns (facts, receipt).
+    The receipt is read first and every artifact is checked against the hash
+    it lists (see ``EnolaSnapshot``). A missing receipt.json is a historical
+    writer and not fatal; one that cannot be parsed is. Findings from
+    insights.json and flows from flows.json follow as synthesized facts.
+    Returns (facts, receipt).
     """
     facts: list = []
     snapshot = EnolaSnapshot(snapshot_dir, keep=facts)
     return facts + snapshot.synthesized, snapshot.receipt
 
 
-def _read_fact_lines(facts_path: Path, warn: bool) -> Iterator[dict]:
+def _read_fact_lines(facts_path: Path, expected_hash: str | None) -> Iterator[dict]:
     """The fact objects of facts.jsonl, one line at a time.
 
-    Blank lines are skipped; corrupt and non-object lines too, each with a
-    warning and a closing count when ``warn`` (the first read of a snapshot),
-    silently on the reads after it.
+    Blank lines are skipped. A line that is not a JSON object raises
+    EnolaSnapshotError: enola writes one fact per line, so such a line means
+    the file is damaged or cut short. After the last line the bytes read are
+    checked against ``expected_hash``, the hash receipt.json lists for the
+    file (None when there is no receipt hash to check against).
     """
-    corrupt_lines = 0
-    with open(facts_path, "r", encoding="utf-8") as facts_file:
-        for line_number, line in enumerate(facts_file, start=1):
-            line = line.strip()
+    digest = hashlib.sha256()
+    with open(facts_path, "rb") as facts_file:
+        for line_number, raw_line in enumerate(facts_file, start=1):
+            digest.update(raw_line)
+            try:
+                line = raw_line.decode("utf-8").strip()
+                fact = json.loads(line) if line else None
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise EnolaSnapshotError(
+                    message=f"Line {line_number} of '{facts_path}' is not valid JSON: {error}"
+                ) from error
             if not line:
                 continue
-            try:
-                fact = json.loads(line)
-            except json.JSONDecodeError:
-                corrupt_lines += 1
-                if warn:
-                    logger.warning(
-                        "Skipping corrupt JSON on line %d of %s", line_number, facts_path
-                    )
-                continue
             if not isinstance(fact, dict):
-                corrupt_lines += 1
-                if warn:
-                    logger.warning(
-                        "Skipping non-object fact on line %d of %s", line_number, facts_path
-                    )
-                continue
+                raise EnolaSnapshotError(
+                    message=f"Line {line_number} of '{facts_path}' is not a JSON object."
+                )
             yield fact
-
-    if corrupt_lines and warn:
-        logger.warning("Skipped %d corrupt line(s) in %s", corrupt_lines, facts_path)
+    _require_receipt_hash(facts_path, digest, expected_hash)
 
 
 def _read_receipt(snapshot_dir: Path) -> dict | None:
-    """receipt.json as a dict; a missing or unparseable one is not fatal."""
+    """receipt.json as a dict, or None when the snapshot has none.
+
+    A snapshot without a receipt comes from a historical writer and is read
+    unchecked. A receipt that is there but cannot be parsed raises
+    EnolaSnapshotError: it is what vouches for every other file.
+    """
     receipt_path = snapshot_dir / "receipt.json"
     if not receipt_path.is_file():
         return None
     try:
-        with open(receipt_path, "r", encoding="utf-8") as receipt_file:
-            loaded = json.load(receipt_file)
-    except (json.JSONDecodeError, OSError):
-        logger.warning("Could not parse receipt.json in %s; ignoring it.", snapshot_dir)
+        loaded = json.loads(receipt_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise EnolaSnapshotError(message=f"Could not read '{receipt_path}': {error}") from error
+    if not isinstance(loaded, dict):
+        raise EnolaSnapshotError(message=f"'{receipt_path}' is not a JSON object.")
+    return loaded
+
+
+def _output_hashes(receipt: dict | None) -> dict | None:
+    """The receipt's ``output_hashes``: a ``sha256:<hex>`` of each file its run wrote.
+
+    None when there is nothing to check against: no receipt, or one from a
+    writer older than the field.
+    """
+    output_hashes = receipt.get("output_hashes") if isinstance(receipt, dict) else None
+    return output_hashes if isinstance(output_hashes, dict) else None
+
+
+def _require_receipt_hash(path: Path, digest: Any, expected_hash: str | None) -> None:
+    """Raise EnolaSnapshotError unless the bytes read from ``path`` are the receipt's.
+
+    ``digest`` is the sha256 of the bytes read. A difference means another
+    enola run rewrote the file, or the file was changed or cut short, after
+    the receipt was written: the facts would not be the ones the receipt
+    (and its ``snapshot_id``) describes.
+    """
+    actual_hash = "sha256:" + digest.hexdigest()
+    if expected_hash is not None and actual_hash != expected_hash:
+        raise EnolaSnapshotError(
+            message=(
+                f"'{path}' does not match receipt.json: the receipt lists {expected_hash!r} "
+                f"for {path.name} and the file hashes to {actual_hash!r}. Another enola run "
+                "rewrote it or the file was changed; index the repository again."
+            )
+        )
+
+
+def _read_listed_artifact(snapshot_dir: Path, name: str, receipt: dict | None) -> bytes | None:
+    """The bytes of an optional artifact (insights.json, flows.json), checked against the receipt.
+
+    None when the snapshot has no such file, or when receipt.json does not
+    list it among its run's outputs: enola leaves an earlier run's file in
+    place when this run's configuration writes none, and that file describes
+    other facts than these. A listed file that is missing, or whose bytes
+    differ from the listed hash, raises EnolaSnapshotError.
+    """
+    path = snapshot_dir / name
+    output_hashes = _output_hashes(receipt)
+    if output_hashes is not None and name not in output_hashes:
+        if path.is_file():
+            logger.info(
+                "Ignoring %s in %s: receipt.json does not list it among this run's outputs, "
+                "so another enola run wrote it and it may not match these facts.",
+                name,
+                snapshot_dir,
+            )
         return None
-    return loaded if isinstance(loaded, dict) else None
+    if output_hashes is None and not path.is_file():
+        return None
+    try:
+        content = path.read_bytes()
+    except OSError as error:
+        raise EnolaSnapshotError(message=f"Could not read '{path}': {error}") from error
+    _require_receipt_hash(
+        path, hashlib.sha256(content), output_hashes[name] if output_hashes is not None else None
+    )
+    return content
 
 
-def validate_receipt(
-    receipt: dict | None,
-    snapshot_dir: str | Path,
-    fact_count: int | None = None,
-) -> None:
-    """Reject unsupported artifact formats and surface extraction-quality signals.
+def _parse_json_artifact(snapshot_dir: Path, name: str, content: bytes) -> Any:
+    try:
+        return json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise EnolaSnapshotError(
+            message=f"'{snapshot_dir / name}' is not valid JSON: {error}"
+        ) from error
 
-    Follows enola's integration contract: an unsupported ``format_version``
-    (including ``0``, which is "unknown") is a hard error, a missing one is a
-    historical writer and reads as version 1. The receipt's ``fact_count`` is
-    checked against what facts.jsonl yielded, and the ``quality`` block's
-    parse errors and skip census are logged — they are signals to surface,
-    not rejection thresholds. A missing receipt validates trivially.
+
+def _require_supported_format(receipt: dict | None, snapshot_dir: str | Path) -> None:
+    """Raise EnolaSnapshotError for a receipt ``format_version`` this reader does not support.
+
+    An unsupported version (including ``0``, which is "unknown") is a hard
+    error naming the version found and the ones supported; a missing one is a
+    historical writer and reads as version 1.
     """
     if not isinstance(receipt, dict):
         return
-
     format_version = receipt.get("format_version")
     if format_version is not None and (
         isinstance(format_version, bool)
@@ -571,6 +652,25 @@ def validate_receipt(
                 "or pin an enola release that writes a supported format."
             )
         )
+
+
+def validate_receipt(
+    receipt: dict | None,
+    snapshot_dir: str | Path,
+    fact_count: int | None = None,
+) -> None:
+    """Reject unsupported artifact formats and surface extraction-quality signals.
+
+    Follows enola's integration contract: an unsupported ``format_version``
+    is a hard error (``_require_supported_format``). The receipt's ``fact_count`` is
+    checked against what facts.jsonl yielded, and the ``quality`` block's
+    parse errors and skip census are logged — they are signals to surface,
+    not rejection thresholds. A missing receipt validates trivially.
+    """
+    if not isinstance(receipt, dict):
+        return
+
+    _require_supported_format(receipt, snapshot_dir)
 
     declared_count = receipt.get("fact_count")
     if (
@@ -633,7 +733,7 @@ def relation_target_id(relation: Any) -> str | None:
     return value if is_enola_id(value) else None
 
 
-def _synthesize_insight_facts(snapshot_dir: Path) -> list:
+def _synthesize_insight_facts(snapshot_dir: Path, receipt: dict | None) -> list:
     """Convert insights.json explainer findings into fact dicts.
 
     enola's explainers (cycles, layers, hotspots, god-class, dead-methods,
@@ -642,18 +742,15 @@ def _synthesize_insight_facts(snapshot_dir: Path) -> list:
     evidence facts it cites — through the evidence's writer-resolved
     ``fact_id`` when present, else by name — so the ordinary fact-mapping and
     edge-resolution paths handle it. The machine-readable ``metrics`` block
-    and the ``informational`` flag ride along in props. A missing or
-    unparseable insights.json is not an error (0.1.x snapshots lack it).
+    and the ``informational`` flag ride along in props. A missing
+    insights.json is not an error (0.1.x snapshots lack it); the file is read
+    only as the receipt vouches for it (``_read_listed_artifact``), and one
+    that is not JSON raises EnolaSnapshotError.
     """
-    insights_path = snapshot_dir / "insights.json"
-    if not insights_path.is_file():
+    content = _read_listed_artifact(snapshot_dir, "insights.json", receipt)
+    if content is None:
         return []
-    try:
-        with open(insights_path, "r", encoding="utf-8") as insights_file:
-            insights = json.load(insights_file)
-    except (json.JSONDecodeError, OSError):
-        logger.warning("Could not parse insights.json in %s; ignoring it.", snapshot_dir)
-        return []
+    insights = _parse_json_artifact(snapshot_dir, "insights.json", content)
     if not isinstance(insights, list):
         return []
 
@@ -720,31 +817,27 @@ def _synthesize_flow_facts(snapshot_dir: Path, repos: set[str], receipt: dict | 
     flows.json is not an error (older snapshots lack it, and a configuration
     without the flows renderer writes none).
 
-    Only a flows.json the receipt vouches for is read (_receipt_vouches_for_flows):
-    an enola run without the flows renderer leaves an earlier run's file in
-    place, and its flows would describe other facts than these.
+    Only a flows.json the receipt vouches for is read: an enola run without
+    the flows renderer leaves an earlier run's file in place, and its flows
+    would describe other facts than these. A receipt with ``output_hashes``
+    vouches by listing the file, whose bytes must then match
+    (``_read_listed_artifact``); an older receipt vouches through its
+    ``renderers``. A flows.json that is read and is not JSON raises
+    EnolaSnapshotError.
     """
-    flows_path = snapshot_dir / "flows.json"
-    if not flows_path.is_file():
+    if not _flows_renderer_ran(receipt):
+        if (snapshot_dir / "flows.json").is_file():
+            logger.info(
+                "Ignoring %s in %s: receipt.json does not say the flows renderer ran, "
+                "so another enola run wrote it and its flows may not match these facts.",
+                "flows.json",
+                snapshot_dir,
+            )
         return []
-    try:
-        content = flows_path.read_bytes()
-    except OSError:
-        logger.warning("Could not parse flows.json in %s; ignoring it.", snapshot_dir)
+    content = _read_listed_artifact(snapshot_dir, "flows.json", receipt)
+    if content is None:
         return []
-    if not _receipt_vouches_for_flows(receipt, content):
-        logger.info(
-            "Ignoring flows.json in %s: receipt.json does not list these bytes among this "
-            "run's outputs, so another enola run wrote them and their flows may not match "
-            "these facts.",
-            snapshot_dir,
-        )
-        return []
-    try:
-        document = json.loads(content.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        logger.warning("Could not parse flows.json in %s; ignoring it.", snapshot_dir)
-        return []
+    document = _parse_json_artifact(snapshot_dir, "flows.json", content)
     flows = document.get("flows") if isinstance(document, dict) else None
     if not isinstance(flows, list):
         return []
@@ -848,20 +941,17 @@ def _disambiguate_flow_names(facts: list[dict]) -> None:
                 fact["name"] = f"{name} #{index}"
 
 
-def _receipt_vouches_for_flows(receipt: dict | None, content: bytes) -> bool:
-    """Whether receipt.json says this run wrote flows.json, with these bytes.
+def _flows_renderer_ran(receipt: dict | None) -> bool:
+    """Whether a receipt without output hashes says its run wrote flows.json.
 
-    enola hashes every artifact it writes into ``output_hashes``, so a file it
-    did not write this run is missing there or hashes differently. A receipt
-    without output hashes vouches through its ``renderers``. Without a receipt
-    there is nothing to check against (historical writers wrote neither a
-    receipt nor flows.json); the file is read.
+    Such a receipt (a writer older than ``output_hashes``) vouches through its
+    ``renderers``. True when there are output hashes, which say it per file
+    (``_read_listed_artifact``), and when there is no receipt at all:
+    historical writers wrote neither a receipt nor flows.json, and there is
+    nothing to check against.
     """
-    if not isinstance(receipt, dict):
+    if not isinstance(receipt, dict) or _output_hashes(receipt) is not None:
         return True
-    output_hashes = receipt.get("output_hashes")
-    if isinstance(output_hashes, dict):
-        return output_hashes.get("flows.json") == ("sha256:" + hashlib.sha256(content).hexdigest())
     renderers = receipt.get("renderers")
     return isinstance(renderers, list) and "flows" in renderers
 

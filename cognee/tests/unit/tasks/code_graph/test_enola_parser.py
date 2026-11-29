@@ -15,7 +15,7 @@ FIXTURES_DIR = Path(__file__).parent / "fixtures"
 def test_parse_enola_snapshot_reads_all_valid_facts():
     facts, _receipt = parse_enola_snapshot(FIXTURES_DIR)
 
-    # The fixture has 16 valid facts, one corrupt line, and one blank line.
+    # The fixture has 16 facts and one blank line.
     assert len(facts) == 16
     assert all(isinstance(fact, dict) for fact in facts)
     assert {fact["kind"] for fact in facts} == {
@@ -28,14 +28,17 @@ def test_parse_enola_snapshot_reads_all_valid_facts():
     }
 
 
-def test_parse_enola_snapshot_skips_corrupt_line():
-    facts, _receipt = parse_enola_snapshot(FIXTURES_DIR)
+@pytest.mark.parametrize("bad_line", ["{not valid json", '["a", "list"]', '"text"'])
+def test_parse_enola_snapshot_refuses_a_line_that_is_no_fact(tmp_path, bad_line):
+    (tmp_path / "facts.jsonl").write_text(
+        '{"kind": "module", "name": "app"}\n\n' + bad_line + '\n{"kind": "module", "name": "b"}\n'
+    )
 
-    names = [fact["name"] for fact in facts]
-    # Facts before and after the corrupt line both survive.
-    assert "main" in names
-    assert "helper" in names
-    assert not any("not valid json" in json.dumps(fact) for fact in facts)
+    with pytest.raises(EnolaSnapshotError) as exc_info:
+        parse_enola_snapshot(tmp_path)
+
+    assert "Line 3" in exc_info.value.message
+    assert str(tmp_path / "facts.jsonl") in exc_info.value.message
 
 
 def test_parse_enola_snapshot_reads_receipt():
@@ -121,10 +124,22 @@ def test_parse_enola_snapshot_tolerates_bad_insights(tmp_path):
     assert [fact["kind"] for fact in facts] == ["symbol"]
 
 
-def test_parse_enola_snapshot_ignores_corrupt_insights_file(tmp_path):
+def test_parse_enola_snapshot_refuses_a_corrupt_insights_file(tmp_path):
     (tmp_path / "facts.jsonl").write_text('{"kind": "module", "name": "app"}\n')
     (tmp_path / "insights.json").write_text("{ not json")
 
-    facts, _receipt = parse_enola_snapshot(tmp_path)
+    with pytest.raises(EnolaSnapshotError) as exc_info:
+        parse_enola_snapshot(tmp_path)
 
-    assert len(facts) == 1
+    assert str(tmp_path / "insights.json") in exc_info.value.message
+
+
+@pytest.mark.parametrize("content", ["{ not json", "[1, 2]", ""])
+def test_parse_enola_snapshot_refuses_a_receipt_it_cannot_read(tmp_path, content):
+    (tmp_path / "facts.jsonl").write_text('{"kind": "module", "name": "app"}\n')
+    (tmp_path / "receipt.json").write_text(content)
+
+    with pytest.raises(EnolaSnapshotError) as exc_info:
+        parse_enola_snapshot(tmp_path)
+
+    assert str(tmp_path / "receipt.json") in exc_info.value.message

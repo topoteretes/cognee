@@ -6,6 +6,7 @@ target_ids, insight evidence fact_ids plus metrics, the manifest/intent/
 extraction/association/lint fact kinds, and the offline subprocess contract.
 """
 
+import hashlib
 import importlib
 import json
 from unittest.mock import AsyncMock
@@ -61,6 +62,7 @@ RECEIPT = {
     "repo_path": "/home/someone/src/shop",
     "git": {"ref": "main", "commit": "17f4e44c", "dirty": False},
     "extractors": ["manifests", "python"],
+    # _write_snapshot replaces these with the hashes of the files it writes.
     "output_hashes": {"facts.jsonl": "sha256:3468"},
     "fact_count": 2,
     "insight_count": 0,
@@ -70,10 +72,18 @@ RECEIPT = {
 
 def _write_snapshot(tmp_path, facts, receipt=RECEIPT, insights=None):
     (tmp_path / "facts.jsonl").write_text("\n".join(json.dumps(fact) for fact in facts) + "\n")
-    if receipt is not None:
-        (tmp_path / "receipt.json").write_text(json.dumps(receipt))
     if insights is not None:
         (tmp_path / "insights.json").write_text(json.dumps(insights))
+    if receipt is not None:
+        if "output_hashes" in receipt:
+            # As enola writes it: the hash of every artifact of this run.
+            output_hashes = {
+                name: "sha256:" + hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+                for name in ("facts.jsonl", "insights.json")
+                if (tmp_path / name).is_file()
+            }
+            receipt = {**receipt, "output_hashes": output_hashes}
+        (tmp_path / "receipt.json").write_text(json.dumps(receipt))
     return tmp_path
 
 
@@ -145,8 +155,10 @@ def test_unsupported_format_version_is_rejected(tmp_path, format_version):
     with pytest.raises(EnolaSnapshotError) as exc_info:
         parse_enola_snapshot(tmp_path)
 
-    assert "format_version" in str(exc_info.value)
+    # Which version was found, which enola wrote it, and which versions are read.
+    assert f"format_version {format_version!r}" in str(exc_info.value)
     assert "0.4.12" in str(exc_info.value)
+    assert "reads format version(s) [1]" in str(exc_info.value)
 
 
 def test_validate_receipt_tolerates_missing_or_odd_receipts(tmp_path):
