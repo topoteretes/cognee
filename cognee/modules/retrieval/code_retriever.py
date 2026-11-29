@@ -2651,7 +2651,7 @@ class CodeRetriever(BaseRetriever):
         missing = []
         for stamp in stamps:
             kind = stamp.get("symbol_kind") or stamp.get("kind") or ""
-            if "id" in stamp:
+            if stamp.get("id") is not None:
                 same = by_id.get(stamp["id"], [])
             else:
                 same = by_place.get(
@@ -2724,7 +2724,9 @@ class CodeRetriever(BaseRetriever):
         stamps: dict[str, dict[str, Any]] = {}
         for item in value:
             stamp = dict(item)
-            if "id" in stamp:
+            # A null id is how locate returns a symbol the graph has no enola id
+            # for: such a stamp is checked by its four names, like one without.
+            if stamp.get("id") is not None:
                 if not is_enola_id(stamp["id"]):
                     raise CodeSearchValidationError(
                         "A CODE symbol's id must be an enola fact id (32 hex characters).",

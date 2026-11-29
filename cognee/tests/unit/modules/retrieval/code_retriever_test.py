@@ -1703,6 +1703,23 @@ async def test_locate_checks_the_stamps_of_an_earlier_cognee_by_their_four_names
     assert result["unmatched"] == []
 
 
+@pytest.mark.asyncio
+async def test_locate_checks_a_stamp_it_returned_with_a_null_id_by_its_four_names():
+    """A symbol the graph has no enola id for is returned with ``"id": None``; that
+    stamp, sent back whole, is checked like one without an id."""
+    located = await _locate(locations=[{"file": "inventory/store.py", "start": 12}], repo="shop")
+    add_line = _located("store.InventoryStore.add_line", "method", 12, 13)
+    assert add_line in located["symbols"] and add_line["id"] is None
+
+    result = await _locate(symbols=[add_line, {**add_line, "body_hash": "old"}])
+
+    assert result["stamps"] == [
+        {"stamp": add_line, "status": "current", "symbol": add_line},
+        {"stamp": {**add_line, "body_hash": "old"}, "status": "rewritten", "symbol": add_line},
+    ]
+    assert result["missing"] == []
+
+
 def _stamped(name, enola_id, line, *, file="pkg/a.go", kind="function", **hashes):
     """A CodeSymbol node as mapping version 3 stores one, and the stamp locate returns for it."""
     stamp = {
