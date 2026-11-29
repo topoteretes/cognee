@@ -208,6 +208,35 @@ indexed title to its kept categories, for evaluation. Nothing calls an LLM; cate
 as before, and links inside a rendered template keep their records. `wikiplain/1` stays the default, so existing
 indexes are unchanged; a document's `extractor` says which one made its passages.
 
+## Confluence pages (`scan-confluence`)
+
+The Wikipedia trick on your own Confluence: each page version is a document, the index keeps byte ranges and
+vectors, and `ask` fetches the version again to read a passage. No page text is stored.
+
+```sh
+export DOCMEM_CONFLUENCE_URL=https://confluence.corp.example   # the base of /rest/api; Cloud: https://acme.atlassian.net/wiki
+export DOCMEM_CONFLUENCE_TOKEN=...                              # Data Center personal access token (Bearer)
+# Cloud instead: DOCMEM_CONFLUENCE_USER=you@corp.example and an API token in DOCMEM_CONFLUENCE_TOKEN (Basic)
+docmem scan-confluence --space ENG --space OPS | docmem index --db ~/kb --prune
+docmem ask --db ~/kb "what is our retry budget?"
+```
+
+- **API:** the v1 content API, which Data Center, Server and Cloud all serve; read-only GETs, standard library only
+  (no new packages). The token is sent only to `DOCMEM_CONFLUENCE_URL` and never written to disk.
+  `DOCMEM_CA_BUNDLE` applies here too.
+- **Versions:** a page's URI is `<base>/spaces/<KEY>/pages/<id>?version=<n>`. `--prune` with whole spaces removes a
+  page's older versions and pages deleted from the space. `--page <id>` scans one page (never pruned around).
+- **Text:** the `confluence/1` extractor turns the page's storage format into markdown: headings, paragraphs,
+  lists, table rows (cells joined by ` | `), the code and noformat macros as fenced blocks, other macros' bodies.
+  Images, attachments, user mentions and macro parameters are dropped.
+- **Links:** labels become categories; links to pages become link targets (`<space>:<title>`), so `ask --links`
+  follows them as it follows Wikipedia links, and `ask --link-notes` names them.
+- **Self-check:** before writing anything, the first page's first passage is read back the way `ask` will read it.
+  A site that does not serve page versions as docmem expects stops the scan there, with the reason.
+- **Egress policy:** list the Confluence host for `runtime` (`ask` reads it); its role is a free label.
+- **Tested** against a stand-in for the API (`tests/test_confluence.py`), not yet against a real Confluence: the
+  self-check is what tells you on the first run.
+
 ## SysML v2 models (`scan-sysml`)
 
 `docmem scan-sysml` reads a SysML v2 textual model (a `.sysml` file or a directory of them) and writes the same

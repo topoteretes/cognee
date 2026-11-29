@@ -198,7 +198,7 @@ def test_wikiplain_1_and_2_differ_only_where_a_value_template_is_present():
 
 
 def test_registry_names_both_extractors():
-    assert set(RENDERERS) == {"wikiplain/1", "wikiplain/2"}
+    assert set(RENDERERS) == {"wikiplain/1", "wikiplain/2", "confluence/1"}
     assert render_any("wikiplain/2", "T", "{{convert|1|lbf}}")[0] == "# T\n\n1 lbf\n"
     assert render_any("wikiplain/1", "T", "{{convert|1|lbf}}")[0] == "# T\n\n"
     with pytest.raises(ValueError):

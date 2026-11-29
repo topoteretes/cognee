@@ -191,9 +191,12 @@ def target(kind: str, name: str):
 
 
 def self_target(doc: dict):
-    """The DocTarget a document itself answers to: its wiki title, else its URI."""
+    """The DocTarget a document itself answers to: its wiki title, its Confluence space and title, else its
+    URI."""
     if str(doc.get("extractor", "")).startswith("wikiplain/"):
         return target("wiki", doc["title"])
+    if str(doc.get("extractor", "")).startswith("confluence/"):
+        return target("confluence", f"{doc['space']}:{doc['title']}")
     return target("file", doc["uri"])
 
 

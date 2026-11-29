@@ -1,14 +1,16 @@
-"""Wikipedia wikitext extractors, by name: each turns a revision's wikitext into markdown and its links.
+"""Extractors, by name: each turns a source's raw text (a Wikipedia revision's wikitext, a Confluence page
+version's storage format) into markdown and its links.
 
 A wiki document's "extractor" names the one that made its passages' text; docmem.sources.read_span reads them back
 with the same one.
 """
 
-from . import wikiplain, wikivalues
+from . import confluence, wikiplain, wikivalues
 
 RENDERERS = {
     wikiplain.EXTRACTOR: wikiplain.to_markdown_with_links,
     wikivalues.EXTRACTOR: wikivalues.to_markdown_with_links,
+    confluence.EXTRACTOR: confluence.to_markdown_with_links,
 }
 
 
