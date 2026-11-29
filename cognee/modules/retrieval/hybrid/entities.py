@@ -8,7 +8,11 @@ from cognee.modules.chunking.models.DltRow import DltRow
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.engine.models.DltColumn import DltColumn
 from cognee.modules.engine.models.Entity import Entity
-from cognee.modules.graph.utils.edge_distance import edge_distance, relation_text_matches
+from cognee.modules.graph.utils.edge_distance import (
+    CONTAINS_RELATIONSHIP,
+    edge_distance,
+    relation_text_matches,
+)
 from cognee.modules.graph.utils.fact_conflicts import (
     CONFLICT_ABOUT,
     CONFLICT_VALUE,
@@ -633,7 +637,20 @@ def _edge_bullets_from_connections(
 
     ranked = _deduplicated_bullets(connections, edge_bullets)
     ranked.sort(key=lambda edge_bullet: _edge_sort_key(edge_bullet, pinned_class_id))
-    selected = ranked[:max_edges]
+    # One chunk mention per text: every chunk that mentions an entity has a contains edge
+    # with the same text ("Document chunk mentions <name>: <description>"), and repeating it
+    # would fill the window with one fact. The nearest of them is kept. Other relations are
+    # kept even when they share a text: they name different nodes.
+    selected = []
+    shown_mentions = set()
+    for edge_bullet in ranked:
+        if edge_bullet.relationship == CONTAINS_RELATIONSHIP:
+            if edge_bullet.text in shown_mentions:
+                continue
+            shown_mentions.add(edge_bullet.text)
+        selected.append(edge_bullet)
+        if len(selected) == max_edges:
+            break
     # Inside the window a superseded fact sinks below the ones that still hold.
     # The sort is stable, so everything else keeps the rank order above.
     selected.sort(key=lambda edge_bullet: edge_bullet.superseded)
@@ -807,7 +824,11 @@ def _edge_bullet(
         authoritative,
         fact_status(properties) == "superseded",
         edge_distance(
-            relationship,
+            # A chunk's contains edge is ranked like any other edge here (the mean of its
+            # ends), not by the chunk's distance: every chunk about the entity is near a
+            # question about it, so the chunk's distance would rank those mentions above
+            # the entity's own relations.
+            None if relationship == CONTAINS_RELATIONSHIP else relationship,
             display_value(source.get("type")),
             ranking.distances.get(display_value(source.get("id")) or ""),
             ranking.distances.get(display_value(target.get("id")) or ""),

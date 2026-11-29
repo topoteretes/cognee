@@ -95,3 +95,47 @@ async def test_related_facts_include_the_relations_between_the_entity_s_neighbou
         "Acme has an office in Oslo.",
         "Alice works at Acme.",
     ]
+
+
+@pytest.mark.asyncio
+async def test_an_entity_shows_each_bullet_text_once():
+    """Every chunk that mentions an entity has a contains edge with the same text; one copy
+    is shown, and the entity's own relations fill the rest of the window."""
+    nodes = [(NORTHWIND, {"name": "Northwind Labs", "type": "Entity"})]
+    edges = []
+    for index in range(12):
+        chunk = f"chunk-{index}"
+        nodes.append((chunk, {"name": f"chunk {index}", "type": "DocumentChunk"}))
+        edges.append(
+            (
+                chunk,
+                NORTHWIND,
+                "contains",
+                {"edge_text": "Document chunk mentions northwind labs: A company."},
+            )
+        )
+    for index in range(3):
+        person = f"person-{index}"
+        nodes.append((person, {"name": f"Person {index}", "type": "Entity"}))
+        edges.append(
+            (
+                person,
+                NORTHWIND,
+                "works_at",
+                {"edge_text": f"Person {index} works at Northwind Labs."},
+            )
+        )
+
+    entities, _facts = await build_entities(
+        _graph(nodes, edges),
+        [_hit(NORTHWIND, "Northwind Labs")],
+        max_edges_per_entity=4,
+        vector_engine=NO_ID_SCORING,
+        query="Who works at Northwind Labs?",
+        query_vector=[1.0],
+    )
+
+    bullets = [edge["text"] for edge in entities[0]["edges"]]
+    assert len(bullets) == len(set(bullets)) == 4
+    assert sum("Document chunk mentions" in text for text in bullets) == 1
+    assert sum("works at" in text for text in bullets) == 3

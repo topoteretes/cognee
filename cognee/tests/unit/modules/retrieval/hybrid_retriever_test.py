@@ -1310,13 +1310,13 @@ async def test_a_neighbour_without_a_stored_vector_is_ranked_unscored_and_logged
         retrieved = await retriever.get_retrieved_objects(query="q")
 
     bullets = [edge["text"] for edge in retrieved["entities"][0]["edges"]]
-    # works_at keeps Alice's own distance (0.4); plays is (0.4 + 1.0) / 2; the chunk's
-    # contains edge has no chunk vector and goes last.
+    # works_at and the chunk's contains edge keep Alice's own distance (0.4), since neither
+    # other end has a vector; plays is (0.4 + 1.0) / 2 and goes last.
     assert bullets == [
         "Alice -- is_a -- Person",
         "Alice works at Acme.",
-        "Alice plays tennis often.",
         "Document chunk mentions alice: Alice is an engineer.",
+        "Alice plays tennis often.",
     ]
     warned = [call.args for call in logger.warning.call_args_list]
     assert (
