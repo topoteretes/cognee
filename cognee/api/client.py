@@ -1,5 +1,6 @@
 """FastAPI server for the Cognee API."""
 
+import math
 import os
 from contextlib import asynccontextmanager
 from traceback import format_exc
@@ -19,6 +20,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 # and Linear mount no routers of their own (webhooks arrive on the generic
 # /api/v1/integrations/{provider}/events routes), so the registration imports
 # are explicit here.
+import cognee.modules.integrations.dropbox
 import cognee.modules.integrations.github
 import cognee.modules.integrations.gmail
 import cognee.modules.integrations.google_calendar
@@ -45,6 +47,7 @@ from cognee.api.v1.memify.routers import get_memify_router
 from cognee.api.v1.ontologies.routers.get_ontology_router import get_ontology_router
 from cognee.api.v1.permissions.routers import get_permissions_router
 from cognee.api.v1.proposals.routers import get_proposals_router
+from cognee.api.v1.provenance.routers import get_provenance_router
 from cognee.api.v1.recall.routers import get_recall_router
 from cognee.api.v1.remember.routers import get_remember_router
 from cognee.api.v1.responses.routers import get_responses_router
@@ -141,6 +144,15 @@ async def lifespan(app: FastAPI):
 
     # Warns at startup, not on the first login, when a token secret was generated.
     resolve_auth_secrets()
+    # Fail the boot, not every later login: a refresh token lifetime that is not
+    # a positive number of seconds raises here, naming the setting.
+    from cognee.modules.users.authentication.refresh_token import (
+        get_refresh_token_lifetime,
+        get_refresh_token_max_lifetime,
+    )
+
+    get_refresh_token_lifetime()
+    get_refresh_token_max_lifetime()
     # Fail the boot, not every later request: a bad IMPROVE_* value (an
     # IMPROVE_STAGES_DISABLED typo, an out-of-range alpha) raises here with the
     # full message instead of surfacing as a generic 409 per improve call.
@@ -217,10 +229,16 @@ async def _report_unhandled_exceptions(request, call_next):
 @app.middleware("http")
 async def _stamp_operation_origin(request, call_next):
     # Operations executed for this request record origin="api" in
-    # pipeline_runs. ContextVars set here propagate into the handler task.
-    from cognee.modules.operations import ORIGIN_API, operation_origin_scope
+    # pipeline_runs, and run as a remote caller's, which closes the
+    # server-side path and database gates. ContextVars set here propagate
+    # into the handler task.
+    from cognee.modules.operations import (
+        ORIGIN_API,
+        operation_origin_scope,
+        remote_caller_scope,
+    )
 
-    with operation_origin_scope(ORIGIN_API):
+    with operation_origin_scope(ORIGIN_API), remote_caller_scope():
         return await call_next(request)
 
 
@@ -295,9 +313,14 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
             content={"detail": "LOGIN_BAD_CREDENTIALS"},
         )
 
+    # The rejected input is echoed back, and JSON cannot hold NaN or Infinity: those are
+    # written as text so the answer stays the 400 it is.
     return JSONResponse(
         status_code=400,
-        content=jsonable_encoder({"detail": exc.errors(), "body": exc.body}),
+        content=jsonable_encoder(
+            {"detail": exc.errors(), "body": exc.body},
+            custom_encoder={float: lambda value: value if math.isfinite(value) else str(value)},
+        ),
     )
 
 
@@ -424,6 +447,8 @@ app.include_router(get_settings_router(), prefix="/api/v1/settings", tags=["sett
 app.include_router(get_visualize_router(), prefix="/api/v1/visualize", tags=["visualize"])
 
 app.include_router(get_schema_router(), prefix="/api/v1/schema", tags=["schema"])
+
+app.include_router(get_provenance_router(), prefix="/api/v1/provenance", tags=["provenance"])
 
 app.include_router(get_skills_router(), prefix="/api/v1/skills", tags=["skills"])
 app.include_router(get_proposals_router(), prefix="/api/v1/proposals", tags=["skills"])
