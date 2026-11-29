@@ -1,4 +1,4 @@
-"""Check that an index holds no passage text: every file under the index's databases is searched for
+"""Check that an index holds no passage text: every file under the index directory is searched for
 40-character fragments of the source documents (every 60th position of each paragraph over 200 chars).
 
     python tools/check_no_text.py --db kb/ docs/*.md
@@ -16,7 +16,7 @@ def main():
     ap.add_argument("--db", type=Path, required=True)
     ap.add_argument("files", nargs="+", type=Path)
     a = ap.parse_args()
-    blob = b"".join(p.read_bytes() for p in (a.db / "system").rglob("*") if p.is_file())
+    blob = b"".join(p.read_bytes() for p in a.db.rglob("*") if p.is_file())
     checked = found = 0
     for f in a.files:
         for para in f.read_text(errors="replace").split("\n\n"):

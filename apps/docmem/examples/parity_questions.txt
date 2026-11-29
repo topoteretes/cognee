@@ -1,0 +1,26 @@
+# Questions over this repository's docs/ folder, for tools/parity.py (retrieval only, no answers needed).
+# python tools/parity.py --corpus ../../docs --questions examples/parity_questions.txt ...
+Which hosts may cognee reach under an egress policy?
+What does the isolated runner need from the host?
+How does the egress guard treat git repository URLs?
+Which telemetry settings does an egress policy force off?
+How are files encrypted at rest, and where are the keys kept?
+Can encrypted files written before enabling encryption still be read?
+How do I rotate the local file encryption key?
+Why can a Turso database file not be shared by two processes?
+What does the mvcc journal mode change for Turso writes?
+Which SQL features are missing from the Turso engine?
+When should I use recall instead of search?
+Which search type does recall choose for a quoted phrase?
+How do I run cognee with a minimal docker compose file?
+How do I keep memory across container restarts?
+How do I run Docker on macOS with Colima?
+Which Ollama models are recommended for embeddings?
+How are conflicting facts between documents resolved?
+What does the conflict review store in the graph?
+How is Slack history imported?
+How is progress reported while an integration syncs?
+How can a consumer verify the provenance of a PyPI release?
+What is an SBOM attestation for the Docker image?
+What happens to a GLiNER install on first use?
+How does dataset routing pick which dataset to search?
