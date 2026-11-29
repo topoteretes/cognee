@@ -254,7 +254,11 @@ async def review_entities(
     packed_budget, alone_budget = await asyncio.to_thread(
         _compute_call_budgets, system_prompt, tokenizer
     )
-    comparisons = find_fact_comparisons(scope.facts, scope.nodes, scope.since)
+    # Off the event loop: comparing every fact of a large dataset takes seconds. Nothing
+    # writes to the scope before the first call's conflicts are yielded.
+    comparisons = await asyncio.to_thread(
+        find_fact_comparisons, scope.facts, scope.nodes, scope.since
+    )
     subject_ids = select_subject_ids(scope, comparisons)
     to_finalize = ConflictsToFinalize(dropped_conflict_ids=list(scope.conflict_ids_to_drop))
     if scope.conflict_ids_to_drop:
