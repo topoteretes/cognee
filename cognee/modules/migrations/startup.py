@@ -83,11 +83,13 @@ def _set_alembic_database_uri(config, db_uri: str) -> None:
     )
 
 
-async def abort_write_if_migration_blocked(failed: list[str], datasets, user) -> None:
+async def abort_write_if_migration_blocked(failed: dict[str, str], datasets, user) -> None:
     """Raise if a database this write targets failed migration — writing into a
     store still on the old scheme is the corruption the migration prevents.
 
-    ``failed`` comes from :func:`run_migrations`. The block is scoped:
+    ``failed`` maps each failed database to why it failed (:func:`_run_migrations`).
+    The error ends with that cause, so a caller who sees only the exception learns
+    what to fix (an unsupported provider, an unreachable store). The block is scoped:
     access control OFF, one global pair backs every dataset, so any failure
     blocks all writes; access control ON, block only when a dataset this call
     targets is in ``failed`` (a brand-new dataset has no DB yet, and
@@ -104,7 +106,8 @@ async def abort_write_if_migration_blocked(failed: list[str], datasets, user) ->
         raise MigrationError(
             "Write aborted: database migration failed for the global database "
             f"({', '.join(failed)}). Writing now would mix id schemes. Inspect with "
-            "`cognee-cli current`; it retries automatically on the next call."
+            "`cognee-cli current`; it retries automatically on the next call. "
+            f"Cause: {'; '.join(failed.values())}"
         )
 
     from uuid import UUID
@@ -117,15 +120,16 @@ async def abort_write_if_migration_blocked(failed: list[str], datasets, user) ->
     if user is None:
         user = await get_default_user()
 
-    failed_set = set(failed)
     targets = await get_authorized_existing_datasets(datasets, "write", user)
-    blocked = [dataset for dataset in targets if str(dataset.id) in failed_set]
+    blocked = [dataset for dataset in targets if str(dataset.id) in failed]
     if blocked:
         names = ", ".join(f"{dataset.name} ({dataset.id})" for dataset in blocked)
+        # Datasets on one broken backend all fail alike, so each cause is named once.
+        causes = "; ".join(dict.fromkeys(failed[str(dataset.id)] for dataset in blocked))
         raise MigrationError(
             f"Write aborted: database migration failed for dataset(s) {names}. "
             "Writing now would mix id schemes. Inspect with `cognee-cli current`; "
-            "it retries automatically on the next call."
+            f"it retries automatically on the next call. Cause: {causes}"
         )
 
 
@@ -410,22 +414,30 @@ async def run_migrations() -> list[str]:
     lifespan) may ignore it; per-request writes still block via those entry
     points, so the server can come up and migrations retry on the next call.
     """
+    return list(await _run_migrations())
+
+
+async def _run_migrations() -> dict[str, str]:
+    """:func:`run_migrations`, with the cause of each failure: ``{database: error}``.
+
+    The write paths take this one, so the error that blocks a write can say why.
+    """
     global _startup_migrations_done
     if not _auto_migrations_enabled():
         logger.info(
             "Automatic migrations are disabled (ENABLE_AUTO_MIGRATIONS=false); "
             "run `cognee-cli upgrade` to migrate explicitly."
         )
-        return []
+        return {}
     if _startup_migrations_done:
-        return []
+        return {}
 
     startup_lock = _get_startup_lock()
     if startup_lock.locked():
         logger.info("Waiting for the database migrations another call in this process started.")
     async with startup_lock:
         if _startup_migrations_done:
-            return []
+            return {}
 
         # The full sequence (relational + graph/vector) under the ONE global
         # migration lock. _get_startup_lock above only serializes coroutines within
@@ -438,11 +450,11 @@ async def run_migrations() -> list[str]:
         # be retried by the next call in this process, exactly as the module
         # docstring promises. (An empty summary list — no datasets yet — is a
         # clean outcome.)
-        failed = [
-            summary.get("dataset_id") or summary.get("database", "?")
+        failed = {
+            summary.get("dataset_id") or summary.get("database", "?"): summary["error"]
             for summary in summaries
             if summary.get("result") == "failed"
-        ]
+        }
         if failed:
             logger.warning(
                 "Migrations FAILED for %d database(s): %s. Writes into them are blocked "
@@ -461,8 +473,8 @@ async def run_migrations_and_block(datasets, user) -> None:
     """Run startup migrations, then block this write if a dataset it targets failed.
 
     The shared entry point for write paths (cognify/remember). The once-per-process
-    guard lives in ``run_migrations``, so after the first run this is just a
+    guard lives in ``_run_migrations``, so after the first run this is just a
     flag check plus the scoped block.
     """
-    failed = await run_migrations()
+    failed = await _run_migrations()
     await abort_write_if_migration_blocked(failed, datasets, user)

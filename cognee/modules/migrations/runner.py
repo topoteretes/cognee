@@ -409,7 +409,7 @@ async def _run_global_migrations(
     except Exception as error:
         logger.exception("Database migrations failed for the global databases.")
         await _record_global_failure(db_engine, error)
-        return [{"database": "global", "result": "failed"}]
+        return [{"database": "global", "result": "failed", "error": _error_text(error)}]
 
     if applied:
         logger.info("Migrated global databases: %s.", applied)
@@ -494,7 +494,7 @@ async def run_database_migrations(target: str = "head") -> list[dict]:
     ``target`` is ``"head"`` (default) or a slug (alembic-style partial
     upgrade up to and including it). Failures for one database are logged and
     skipped so the remaining databases are still migrated. Returns a
-    per-database summary.
+    per-database summary; a failed one carries the failure as ``error``.
 
     The CALLER must hold the single migration lock (see ``_migration_lock``):
     ``run_migrations`` wraps the relational bootstrap + this call in it,
@@ -558,7 +558,13 @@ async def run_database_migrations(target: str = "head") -> list[dict]:
                 row.dataset_id,
             )
             await _record_dataset_failure(db_engine, row.dataset_id, error)
-            summaries.append({"dataset_id": str(row.dataset_id), "result": "failed"})
+            summaries.append(
+                {
+                    "dataset_id": str(row.dataset_id),
+                    "result": "failed",
+                    "error": _error_text(error),
+                }
+            )
             continue
 
         if summary is None:
