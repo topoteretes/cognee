@@ -23,7 +23,6 @@ from cognee.infrastructure.utils.run_async import run_async
 from cognee.modules.data.models import Data
 
 from .lesson_store import (
-    LESSON_TITLE_PREFIX,
     LESSON_TYPE_HEADER,
     STATE_KEY_HEADER,
     lessons_in_scope,
@@ -71,12 +70,14 @@ def scope_revision(dataset_id: UUID, project: list[str], rows: list) -> str:
 
 def lesson_statement(text: str) -> str:
     """The statement of a lesson document: its text below the headers and the title
-    (the layout ``render_coding_lesson_document`` writes)."""
+    (the layout ``render_coding_lesson_document`` writes). The title is the one
+    Markdown heading that follows the headers, whatever it says: a session lesson's
+    is ``# Session learning (session <id>)``, and a lesson of another origin has its own."""
     lines = text.splitlines()
     index = 0
     while index < len(lines):
         line = lines[index].strip()
-        if line.startswith(LESSON_TITLE_PREFIX):
+        if line.startswith("# "):
             index += 1
             break
         if line and not line.startswith((LESSON_TYPE_HEADER, STATE_KEY_HEADER)):

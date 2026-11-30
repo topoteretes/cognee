@@ -228,6 +228,9 @@ async def test_statement_is_the_text_below_the_headers_and_title():
     )
     assert module.lesson_statement("# Session learning (session s)\n\nPlain.\n") == "Plain."
     assert module.lesson_statement("No title.\n# Not a title") == "No title.\n# Not a title"
+    # A lesson of another origin carries its own title after the headers.
+    imported = "Lesson-Type: convention\n# Project memory\n\nMoney is integer cents.\n"
+    assert module.lesson_statement(imported) == "Money is integer cents."
 
 
 # -- Scope and trust -----------------------------------------------------------------
