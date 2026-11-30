@@ -189,6 +189,24 @@ LLM_MAX_CONCURRENT_REQUESTS=0  # Max requests in flight at once per model; 0 = u
 ```
 The RPM limiter bounds how many requests *start* per interval; `LLM_MAX_CONCURRENT_REQUESTS` bounds how many are *running* at once, which is what a serial backend (Ollama, llama.cpp, a small vLLM server) needs. It is off for every provider until set, applies per model (stages routed to the same model share its slots) and per process.
 
+#### Local LLM call capture
+
+Set `LLM_CALL_CAPTURE_ENABLED=true` to write local JSONL records to
+`<DATA_ROOT_DIRECTORY>/llm_calls` or an absolute path set in `LLM_CALL_CAPTURE_DIRECTORY`.
+Capture defaults to metadata only. To include scrubbed prompts, inputs and outputs, install
+`cognee[llm-call-scrubbing]` and set both `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` and
+`LLM_CALL_CAPTURE_SCRUB_CONTENT=true`. Including content with scrubbing off stores raw text.
+
+The writer runs Scrubadub offline and reuses a placeholder for each exact detected value
+within one call. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
+and detected numeric identifiers become placeholder strings. The prompt hash and character
+counts describe the original content. If scrubbing fails or the extra is missing, capture
+writes only metadata.
+
+Scrubadub uses pattern-based detection with US English defaults. Free-form names and
+addresses may remain. The setting affects the local capture copy. LLM requests and
+responses continue to use the original content.
+
 #### Instructor Mode (Structured Output)
 ```bash
 # LLM_INSTRUCTOR_MODE controls how structured data is extracted

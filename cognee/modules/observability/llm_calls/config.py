@@ -2,6 +2,7 @@
 
     LLM_CALL_CAPTURE_ENABLED=false          # opt in: record every LLM call cognee makes
     LLM_CALL_CAPTURE_INCLUDE_CONTENT=false  # off: prompts and outputs are left out of the record
+    LLM_CALL_CAPTURE_SCRUB_CONTENT=false     # scrub included content locally
     LLM_CALL_CAPTURE_DIRECTORY=             # default <DATA_ROOT_DIRECTORY>/llm_calls
 
 Capture is off by default. With content off (the default) a record keeps the
@@ -20,6 +21,7 @@ class LLMCallCaptureConfig(BaseSettings):
 
     enabled: bool = False
     include_content: bool = False
+    scrub_content: bool = False
     directory: str = ""
 
     model_config = SettingsConfigDict(env_prefix="LLM_CALL_CAPTURE_", extra="ignore")

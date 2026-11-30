@@ -28,7 +28,7 @@ def capture_env(monkeypatch, tmp_path):
     """Capture configured through the environment, with a fresh config and writer per test."""
 
     def configure(**env):
-        for key in ("ENABLED", "INCLUDE_CONTENT", "DIRECTORY"):
+        for key in ("ENABLED", "INCLUDE_CONTENT", "SCRUB_CONTENT", "DIRECTORY"):
             monkeypatch.delenv(f"LLM_CALL_CAPTURE_{key}", raising=False)
         for key, value in env.items():
             monkeypatch.setenv(f"LLM_CALL_CAPTURE_{key}", value)
@@ -80,7 +80,7 @@ def test_capture_is_off_by_default_and_writes_nothing(capture_env):
     assert not calls_dir.exists()
 
 
-def test_scrubbed_record_keeps_metadata_and_no_text(capture_env):
+def test_metadata_only_record_keeps_no_text(capture_env):
     directory = capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
 
     _capture()
@@ -108,6 +108,7 @@ def test_record_with_content_included_keeps_the_text(capture_env):
 
     [record] = _records(directory)
     assert record["content_included"] is True
+    assert "content_scrubbed" not in record
     assert record["system_prompt"] == SYSTEM_PROMPT
     assert record["text_input"] == TEXT_INPUT
     assert record["output"] == OUTPUT
@@ -319,3 +320,40 @@ def test_flush_is_true_once_every_record_is_on_disk(capture_env):
 
     assert flush_llm_call_capture() is True
     assert len(_records(directory)) == 1
+
+
+def test_metadata_only_capture_skips_the_scrubber(capture_env, monkeypatch):
+    directory = capture_env(ENABLED="true", SCRUB_CONTENT="true", DIRECTORY=str(capture_env()))
+    scrubbed = []
+
+    def unexpected_scrub(*args):
+        scrubbed.append(args)
+        raise AssertionError("metadata-only capture must skip the scrubber")
+
+    monkeypatch.setattr(llm_calls, "scrub_llm_call_content", unexpected_scrub)
+    _capture()
+
+    [record] = _records(directory)
+    assert not scrubbed
+    assert not record["content_included"]
+    assert "content_scrubbed" not in record
+
+
+def test_serialization_failure_does_not_discard_later_records(capture_env):
+    pytest.importorskip("scrubadub")
+    directory = capture_env(
+        ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="true", DIRECTORY=str(capture_env())
+    )
+
+    class BrokenOutput:
+        def __str__(self):
+            raise RuntimeError("casey.sample@example.com")
+
+    _capture(output=BrokenOutput())
+    _capture()
+
+    assert flush_llm_call_capture() is False
+    [path] = directory.glob("llm_calls-*.jsonl")
+    [line] = path.read_text().splitlines()
+    assert json.loads(line)["content_scrubbed"] is True
+    assert "casey.sample" not in line
