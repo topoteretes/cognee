@@ -1,7 +1,11 @@
 import asyncio
 import json
 import sys
+import threading
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
@@ -50,7 +54,7 @@ def gateway(monkeypatch, tmp_path):
 
     def configure(client, **capture_env):
         capture_env.setdefault("DIRECTORY", str(tmp_path))
-        for key in ("ENABLED", "INCLUDE_CONTENT", "DIRECTORY"):
+        for key in ("ENABLED", "INCLUDE_CONTENT", "DIRECTORY", "SINK", "PROXY_URL"):
             monkeypatch.delenv(f"LLM_CALL_CAPTURE_{key}", raising=False)
         for key, value in capture_env.items():
             monkeypatch.setenv(f"LLM_CALL_CAPTURE_{key}", value)
@@ -66,6 +70,154 @@ def gateway(monkeypatch, tmp_path):
         llm_calls._writer.close()
     llm_calls._writer = None
     get_llm_call_capture_config.cache_clear()
+
+
+@pytest.fixture
+def capture_receiver(request):
+    requests: list[tuple[str, str, bytes]] = []
+    statuses = iter(getattr(request, "param", [503, 204, 204]))
+    received = threading.Event()
+    release = threading.Event()
+    first_response_sent = threading.Event()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, self.headers["Content-Type"], body))
+            received.set()
+            status = next(statuses)
+            if status == 503:
+                release.wait(5)
+                first_response_sent.set()
+            self.send_response(status)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield (
+                f"http://127.0.0.1:{server.server_port}/capture",
+                requests,
+                received,
+                release,
+                first_response_sent,
+            )
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.asyncio
+async def test_gateway_exports_only_proxy_metadata(gateway, capture_receiver, monkeypatch):
+    url, requests, received, release, first_response_sent = capture_receiver
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    answer = _with_usage(Person(name="private output"), prompt_tokens=36, completion_tokens=12)
+    client = FakeClient(result=answer)
+    directory = gateway(
+        client, ENABLED="true", SINK="proxy", PROXY_URL=url, INCLUDE_CONTENT="true", DIRECTORY=""
+    )
+
+    assert (
+        await LLMGateway.acreate_structured_output("private text", "private prompt", Person)
+        is answer
+    )
+    assert await asyncio.to_thread(received.wait, 3)
+    assert (
+        await LLMGateway.acreate_structured_output("private text", "private prompt", Person)
+        is answer
+    )
+    error = ProviderDown("private error")
+    client.error = error
+    with pytest.raises(ProviderDown) as raised:
+        await LLMGateway.acreate_structured_output("private text", "private prompt", Person)
+    assert raised.value is error
+    assert not first_response_sent.is_set()
+    release.set()
+    assert await asyncio.to_thread(flush_llm_call_capture)
+    assert not list(directory.iterdir())
+
+    assert len(requests) == 3
+    assert requests[0] == requests[1]
+    for path, content_type, body in requests[1:]:
+        assert path == "/capture"
+        assert content_type == "application/json"
+        assert b"private" not in body
+        assert set(json.loads(body)) == {"records"}
+    records = json.loads(requests[2][2])["records"]
+    assert len(records) == 2
+    for record in records:
+        assert set(record) == {
+            "schema_version",
+            "event_id",
+            "started_at",
+            "duration_ms",
+            "status",
+            "tokens_in",
+            "tokens_out",
+        }
+        assert record["schema_version"] == 2
+        assert str(UUID(record["event_id"])) == record["event_id"]
+        assert record["started_at"].endswith("Z")
+        datetime.fromisoformat(record["started_at"].replace("Z", "+00:00"))
+        assert record["duration_ms"] >= 0
+    assert records[0]["event_id"] != records[1]["event_id"]
+    assert [(r["status"], r["tokens_in"], r["tokens_out"]) for r in records] == [
+        ("ok", 36, 12),
+        ("error", None, None),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture_receiver", [(400,)], indirect=True)
+async def test_proxy_rejection_is_reported_without_changing_the_call(
+    gateway, capture_receiver, monkeypatch, caplog
+):
+    url, requests, *_ = capture_receiver
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    answer = _with_usage(Person(name="answer"), prompt_tokens=0, completion_tokens=0)
+    gateway(
+        FakeClient(result=answer), ENABLED="true", SINK="proxy", PROXY_URL=url, DIRECTORY="relative"
+    )
+    assert await LLMGateway.acreate_structured_output("text", "prompt", Person) is answer
+    assert not await asyncio.to_thread(flush_llm_call_capture)
+    assert len(requests) == 1
+    assert json.loads(requests[-1][2])["records"][0]["tokens_in"] == 0
+    assert "LLM call capture proxy POST returned HTTP 400" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["", "file:///capture", "http://127.0.0.1/"])
+async def test_invalid_proxy_url_leaves_the_call_unchanged(gateway, monkeypatch, caplog, url):
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    answer = Person(name="answer")
+    gateway(FakeClient(result=answer), ENABLED="true", SINK="proxy", PROXY_URL=url)
+    assert await LLMGateway.acreate_structured_output("text", "prompt", Person) is answer
+    assert llm_calls._writer is None
+    assert "LLM_CALL_CAPTURE_PROXY_URL" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "value"), [("TELEMETRY_DISABLED", "1"), ("ENV", "test"), ("ENV", "dev")]
+)
+async def test_proxy_respects_telemetry_opt_out(gateway, monkeypatch, setting, value):
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.setenv(setting, value)
+    answer = Person(name="answer")
+    gateway(
+        FakeClient(result=answer),
+        ENABLED="true",
+        SINK="proxy",
+        PROXY_URL="http://127.0.0.1/capture",
+    )
+    assert await LLMGateway.acreate_structured_output("text", "prompt", Person) is answer
+    assert llm_calls._writer is None
 
 
 def _records(directory):

@@ -5,6 +5,22 @@ the model instance is printed.
 
 Requires: LLM_API_KEY.
 Run: uv run python examples/guides/low_level_llm.py
+
+To also export metadata to a local capture receiver, set these variables before running:
+
+    LLM_CALL_CAPTURE_ENABLED=true
+    LLM_CALL_CAPTURE_SINK=proxy
+    LLM_CALL_CAPTURE_PROXY_URL=http://127.0.0.1:8080/capture
+
+The receiver should accept POST /capture and acknowledge the batch with a 2xx.
+Proxy mode sends call timing, status, token counts, a schema version and an event ID.
+Prompts and outputs are excluded even if LLM_CALL_CAPTURE_INCLUDE_CONTENT is set.
+Capture uses local JSONL by default. Proxy mode needs no capture directory.
+It follows TELEMETRY_DISABLED and the ENV=test/dev guard used by product telemetry.
+Delivery is in memory. Network failures and HTTP 5xx responses retry with the
+same event IDs until delivery or shutdown. Other non-2xx responses are logged
+as delivery failures. Tenant authentication and durable acknowledgement depend
+on the receiver.
 """
 
 import asyncio
@@ -12,6 +28,7 @@ import asyncio
 from pydantic import BaseModel
 
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
+from cognee.modules.observability.llm_calls import flush_llm_call_capture
 
 
 class MiniEntity(BaseModel):
@@ -38,3 +55,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    if not flush_llm_call_capture():
+        print("LLM call capture could not confirm delivery.")
