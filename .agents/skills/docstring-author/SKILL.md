@@ -1,7 +1,7 @@
 ---
 name: docstring-author
 description: >-
-  Write or improve Python docstrings on the ten files in pilot_files.md, making supported
+  Write or improve Python docstrings on the files in pilot_files.md, making supported
   Cognee benefits and connections between capabilities explicit. Pass 1 of the docstring pilot;
   a separate critic verifies the patch and writes the claim ledger.
 ---

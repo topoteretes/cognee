@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Check that a docstring-pilot target is one of the ten selected files.
+Check that a docstring-pilot target is one of the selected files.
 
 RES-28 deliberately scopes the docstring automation to a fixed list of files
-chosen by a human. The list lives in the markdown table of
+chosen by a human (the ten pilot files, widened by RES-114 to Run 1 of the
+first circle). The list lives in the markdown table of
 ``.agents/skills/docstring-author/pilot_files.md`` — the same file the
 ``docstring-author`` skill reads — so the workflow's allowlist and the agent's
 instructions cannot drift apart. Any backticked path in a table row counts as selected.
@@ -16,10 +17,10 @@ Rejection is reported to stdout and, when running under Actions, appended to the
 step summary, because a dispatch with a bad ``path`` is a human typo and the
 reason has to be visible without opening the job log.
 
-With ``--print-list`` the checker instead emits the full selection as a JSON
-array (stdout and, under Actions, a ``targets`` output) for the workflow's
-matrix fan-out — same validation, so a malformed allowlist fails a ten-file
-run exactly as it fails a one-file run.
+With ``--paths`` the checker validates a comma- or whitespace-separated list of
+up to 30 files the same way and emits them as a JSON array (stdout and, under
+Actions, a ``targets`` output) for the workflow's matrix fan-out. One bad entry
+rejects the whole list, so a run never starts on part of what was asked for.
 
 Exit codes: 0 = path is selected, 1 = path is rejected, 2 = allowlist unreadable.
 """
@@ -39,6 +40,10 @@ DEFAULT_ALLOWLIST = ".agents/skills/docstring-author/pilot_files.md"
 # paths (CLAUDE.md, the workflow itself) without silently widening the allowlist.
 TABLE_ROW_RE = re.compile(r"^\s*\|")
 BACKTICKED_RE = re.compile(r"`([^`]+)`")
+
+# One run fans out one matrix job per file. 30 covers RES-114's Run 1 (22 new
+# files) in a single dispatch while keeping a run reviewable.
+MAX_PATHS = 30
 
 
 def read_allowlist(allowlist_path: str) -> list[str]:
@@ -81,13 +86,35 @@ def normalize(path: str) -> str:
     return "/".join(parts)
 
 
+def check_path(path: str, selected: list[str], allowlist: str, repo_root: str) -> str:
+    """Why ``path`` may not be worked on, or "" when it is a selected file on disk."""
+    candidate = normalize(path)
+    if not candidate:
+        return f"`{path}` is not a repo-relative path. Pass the selected files exactly as listed below."
+    if candidate not in selected:
+        return (
+            f"`{candidate}` is not one of the files selected for the docstring pilot. "
+            "The automation may not choose new files; widening the pilot means editing "
+            f"`{allowlist}` in a reviewed pull request."
+        )
+    on_disk = os.path.join(repo_root, candidate)
+    if not os.path.isfile(on_disk):
+        return (
+            f"`{candidate}` is on the selected list but does not exist at `{on_disk}`. It was "
+            "probably moved or renamed on the branch being edited; update the allowlist."
+        )
+    return ""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--path", help="Candidate file path from the dispatch input")
+    parser.add_argument("--path", help="One candidate file path; emits it as the `target` output")
     parser.add_argument(
-        "--print-list",
-        action="store_true",
-        help="Validate the allowlist and emit all ten selected files as a JSON array",
+        "--paths",
+        help=(
+            f"Comma- or whitespace-separated candidate file paths (at most {MAX_PATHS}); "
+            "emits them as a JSON array in the `targets` output"
+        ),
     )
     parser.add_argument(
         "--allowlist",
@@ -100,59 +127,47 @@ def main() -> int:
         help="Directory the path is resolved against when checking the file exists",
     )
     args = parser.parse_args()
-    if bool(args.path) == args.print_list:
-        parser.error("pass exactly one of --path or --print-list")
+    if (args.path is None) == (args.paths is None):
+        parser.error("pass exactly one of --path or --paths")
 
     selected = read_allowlist(args.allowlist)
-    if len(selected) != 10:
-        # The pilot is defined as ten files. A table that no longer yields ten
-        # means the allowlist was edited or the parse broke, and either way the
-        # automation should stop rather than run against a list it misread.
-        return reject(
-            f"The allowlist at `{args.allowlist}` yielded {len(selected)} files, not the "
-            f"ten the pilot is defined as. Parsed: {selected or 'nothing'}.",
-            selected,
-        )
+    if not selected:
+        # An allowlist that yields no files means its tables were removed or the
+        # parse broke; stop rather than run against a list it misread.
+        return reject(f"The allowlist at `{args.allowlist}` yielded no selected files.", selected)
 
-    if args.print_list:
-        missing = [p for p in selected if not os.path.isfile(os.path.join(args.repo_root, p))]
-        if missing:
-            return reject(
-                "Selected files missing from the tree being edited (moved or renamed on "
-                f"that branch; update the allowlist): {', '.join(missing)}",
-                selected,
-            )
-        payload = json.dumps(selected)
-        print(payload)
-        write_output("targets", payload)
+    if args.path is not None:
+        error = check_path(args.path, selected, args.allowlist, args.repo_root)
+        if error:
+            return reject(f"{error} No pull request was created.", selected)
+        candidate = normalize(args.path)
+        print(f"`{candidate}` is one of the selected pilot files.")
+        write_output("target", candidate)
         return 0
 
-    candidate = normalize(args.path)
-    if not candidate:
+    requested = [p for p in re.split(r"[,\s]+", args.paths) if p]
+    if not requested:
+        return reject("No file paths were given.", selected)
+    if len(requested) > MAX_PATHS:
         return reject(
-            f"`{args.path}` is not a repo-relative path. Pass one of the selected files "
-            "exactly as it appears below.",
+            f"{len(requested)} files were given; one run takes at most {MAX_PATHS}. "
+            "Split them across several runs.",
             selected,
         )
-
-    if candidate not in selected:
+    # Every bad entry is reported at once, so one typo does not hide the next.
+    errors = [
+        e for e in (check_path(p, selected, args.allowlist, args.repo_root) for p in requested) if e
+    ]
+    if errors:
         return reject(
-            f"`{candidate}` is not one of the ten files selected for the docstring pilot, "
-            "so no pull request was created. The automation may not choose new files; "
-            f"widening the pilot means editing `{args.allowlist}` in a reviewed pull request.",
+            "No pull request was created for any file:\n\n" + "\n".join(f"- {e}" for e in errors),
             selected,
         )
-
-    on_disk = os.path.join(args.repo_root, candidate)
-    if not os.path.isfile(on_disk):
-        return reject(
-            f"`{candidate}` is on the selected list but does not exist at `{on_disk}`. It was "
-            "probably moved or renamed on the branch being edited; update the allowlist.",
-            selected,
-        )
-
-    print(f"`{candidate}` is one of the ten selected pilot files.")
-    write_output("target", candidate)
+    # A file named twice would start two matrix jobs on the same file.
+    targets = list(dict.fromkeys(normalize(p) for p in requested))
+    payload = json.dumps(targets)
+    print(payload)
+    write_output("targets", payload)
     return 0
 
 
@@ -173,7 +188,8 @@ def reject(reason: str, selected: list[str]) -> int:
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as summary:
             summary.write(message + "\n")
-    print(f"::error::{reason}")
+    # Workflow commands end at a newline; %0A keeps a multi-line reason in one annotation.
+    print("::error::" + reason.replace("\n", "%0A"))
     return 1
 
 
