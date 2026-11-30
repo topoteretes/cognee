@@ -253,6 +253,8 @@ class DefaultUrlCrawler:
                 await self._respect_rate_limit(robots_url, self.crawl_delay)
                 resp = await self._client.get(robots_url, timeout=5.0)
                 content = resp.text if resp.status_code == 200 else ""
+            except SSRFProtectionError:
+                raise
             except Exception as e:
                 logger.debug(f"Failed to fetch robots.txt from {domain_root}: {e}", exc_info=True)
                 content = ""
@@ -301,6 +303,8 @@ class DefaultUrlCrawler:
 
             agent = next((v for k, v in self.headers.items() if k.lower() == "user-agent"), "*")
             return cache.protego.can_fetch(agent, url) or cache.protego.can_fetch("*", url)
+        except SSRFProtectionError:
+            raise
         except Exception as e:
             logger.debug(f"Error checking robots.txt for {url}: {e}", exc_info=True)
             return True
@@ -323,6 +327,8 @@ class DefaultUrlCrawler:
             if cache is None:
                 cache = await self._fetch_and_cache_robots(domain_root)
             return cache.crawl_delay
+        except SSRFProtectionError:
+            raise
         except Exception:
             logger.debug(
                 "Falling back after error in DefaultUrlCrawler._get_crawl_delay", exc_info=True
@@ -357,6 +363,8 @@ class DefaultUrlCrawler:
                     f"Successfully fetched {url} (status={resp.status_code}, size={len(resp.text)} bytes)"
                 )
                 return resp.text
+            except SSRFProtectionError:
+                raise  # A policy denial is not a transient network failure.
             except Exception as exc:
                 attempt += 1
                 if attempt > self.max_retries:
@@ -406,7 +414,7 @@ class DefaultUrlCrawler:
                     not in {"content-encoding", "content-length", "transfer-encoding"}
                 }
             # Encoding/fulfilling may yield to the browser; release the fetch slot first.
-            await route.fulfill(status=response.status_code, headers=headers, body=body)
+            await route.fulfill(status=response.status_code, headers=headers, body=bytes(body))
 
         remaining = self.timeout if deadline is None else max(0.0, deadline - time.monotonic())
         try:
@@ -631,6 +639,8 @@ class DefaultUrlCrawler:
 
                     return url, html
 
+                except SSRFProtectionError:
+                    raise
                 except Exception:
                     logger.exception(f"Error processing {url}")
                     return url, ""
@@ -640,10 +650,16 @@ class DefaultUrlCrawler:
         results = {}
         total = len(tasks)
 
-        for completed, coro in enumerate(asyncio.as_completed(tasks), 1):
-            url, html = await coro
-            results[url] = html
-            logger.info(f"Progress: {completed}/{total} URLs processed")
+        try:
+            for completed, coro in enumerate(asyncio.as_completed(tasks), 1):
+                url, html = await coro
+                results[url] = html
+                logger.info(f"Progress: {completed}/{total} URLs processed")
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
         logger.info(f"Completed fetching all {len(results)} URL(s)")
         return results

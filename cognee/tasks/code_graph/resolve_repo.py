@@ -106,7 +106,7 @@ def _pinned_http_env(url: str, addresses: list, env: dict | None) -> dict:
         count += 1
     result["GIT_CONFIG_COUNT"] = str(count)
     result["GIT_CONFIG_PARAMETERS"] = ""
-    result["GIT_SSL_NO_VERIFY"] = "false"
+    result.pop("GIT_SSL_NO_VERIFY", None)
     result["GIT_CONFIG_NOSYSTEM"] = "1"
     result["GIT_CONFIG_GLOBAL"] = os.devnull
     for name in (
@@ -331,12 +331,16 @@ async def _execute_git(args, cwd: Path | None = None, env: dict | None = None) -
         raise CodeRepositoryError(
             message="git is required to clone remote repositories but was not found on PATH."
         )
+    process_env = {**os.environ, **_LFS_OFF_ENV, **(env or {})}
+    # Git treats even the string "false" as a request to skip TLS verification.
+    # Remove it after inheritance, not just from the per-command overrides.
+    process_env.pop("GIT_SSL_NO_VERIFY", None)
     process = await asyncio.create_subprocess_exec(
         git_binary,
         *_LFS_OFF_ARGS,
         *args,
         cwd=str(cwd) if cwd else None,
-        env={**os.environ, **_LFS_OFF_ENV, **(env or {})},
+        env=process_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -374,15 +378,27 @@ async def _http_user_config():
     Global/system config is disabled in the pinned process. Copy only settings
     that cannot redirect it to an unvalidated endpoint. Values stay in memory.
     """
-    code, output, _ = await _execute_git(["config", "--null", "--list"])
+    code, output, _ = await _execute_git(["config", "--null", "--list", "--show-scope"])
     if code:
         raise CodeRepositoryError(message="Could not read Git credential/CA configuration.")
     result = {}
     count = 0
-    for entry in output.split("\0"):
+    entries = iter(output.split("\0"))
+    for scope in entries:
+        entry = next(entries, "")
+        # A checkout's local credentials belong to that repository, not every
+        # URL subsequently cloned by a process started inside the checkout.
+        if scope not in {"system", "global"}:
+            continue
         key, _, value = entry.partition("\n")
-        if key.startswith("credential.") or re.fullmatch(
-            r"http(?:\..+)?\.(sslcainfo|sslcapath|extraheader)", key
+        if (
+            key == "safe.directory"
+            or key.startswith("credential.")
+            or re.fullmatch(
+                r"http(?:\..+)?\.(sslcainfo|sslcapath|extraheader|sslcert|sslkey|"
+                r"sslcertpasswordprotected|sslcerttype|sslkeytype)",
+                key,
+            )
         ):
             result[f"GIT_CONFIG_KEY_{count}"] = key
             result[f"GIT_CONFIG_VALUE_{count}"] = value
@@ -514,6 +530,11 @@ async def resolve_repo_source(
     if url.lower().startswith(("http://", "https://")):
         from cognee.tasks.web_scraper.ssrf_protection import validate_outbound_url
 
+        if not (urlsplit(url).hostname or "").isascii():
+            raise CodeRepositoryError(
+                message="HTTP(S) repository hosts must be ASCII; use the IDNA/punycode hostname.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
         try:
             resolved_addresses = await asyncio.wait_for(
                 validate_outbound_url(url), _GIT_TIMEOUT_SECONDS

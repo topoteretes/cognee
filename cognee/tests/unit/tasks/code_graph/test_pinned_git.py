@@ -3,6 +3,7 @@
 import importlib
 import ipaddress
 import os
+import ssl
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +14,8 @@ import pytest
 from cognee.tasks.code_graph.resolve_repo import _credential_env, _pinned_http_env
 
 
-def test_git_uses_pinned_address_and_refuses_redirects():
+@pytest.mark.parametrize("host", ["pinning.invalid", "xn--bcher-kva.attacker.test"])
+def test_git_uses_pinned_address_and_refuses_redirects(host):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -30,7 +32,7 @@ def test_git_uses_pinned_address_and_refuses_redirects():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        url = f"http://pinning.invalid:{server.server_port}/repo.git"
+        url = f"http://{host}:{server.server_port}/repo.git"
         # Loopback is a test fixture only. Production supplies validate_outbound_url's
         # public addresses; pinning.invalid has no usable public DNS resolution.
         env = _pinned_http_env(url, [ipaddress.ip_address("127.0.0.1")], None)
@@ -197,3 +199,120 @@ async def test_mismatched_cached_origin_is_refused_before_fetch(monkeypatch, tmp
 def test_redirect_error_explains_canonical_url(error):
     with pytest.raises(resolver.CodeRepositoryError, match="canonical URL"):
         resolver._raise_on_redirect(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inherited_no_verify", ["false", "true"])
+async def test_real_git_rejects_self_signed_server(monkeypatch, tmp_path, inherited_no_verify):
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pinning.invalid")])
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("pinning.invalid")]), False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+    cert_file.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_file, key_file)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("GIT_SSL_NO_VERIFY", inherited_no_verify)
+    url = f"https://pinning.invalid:{server.server_port}/repo.git"
+    env = _pinned_http_env(url, [ipaddress.ip_address("127.0.0.1")], None)
+    try:
+        code, _, stderr = await resolver._execute_git(["ls-remote", url], env=env)
+        assert code != 0
+        assert "certificate" in stderr.lower()
+        assert requests == []
+        # The same server is reachable when its CA is explicitly trusted.
+        code, _, stderr = await resolver._execute_git(
+            ["ls-remote", url], env={**env, "GIT_SSL_CAINFO": str(cert_file)}
+        )
+        assert code != 0  # The fixture serves 404, not a Git repository.
+        assert "not found" in stderr.lower()
+        assert len(requests) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_host_is_refused_before_dns_or_git(monkeypatch, tmp_path):
+    from cognee.tasks.web_scraper import ssrf_protection
+
+    monkeypatch.setenv("ALLOW_HTTP_REQUESTS", "true")
+    validate = AsyncMock(return_value=[ipaddress.ip_address("8.8.8.8")])
+    git = AsyncMock()
+    monkeypatch.setattr(ssrf_protection, "validate_outbound_url", validate)
+    monkeypatch.setattr(resolver, "_execute_git", git)
+    with pytest.raises(resolver.CodeRepositoryError, match="ASCII"):
+        await resolver.resolve_repo_source("https://bücher.attacker.test/repo.git", tmp_path)
+    validate.assert_not_awaited()
+    git.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cwd_credentials_are_not_exported_but_trusted_client_settings_survive(
+    monkeypatch, tmp_path
+):
+    global_config = tmp_path / "gitconfig"
+    global_config.write_text(
+        "[safe]\n directory = /trusted/checkout\n"
+        '[http "https://trusted.example/"]\n sslCert = /client/cert.pem\n'
+        " sslKey = /client/key.pem\n sslCertPasswordProtected = true\n"
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    checkout = tmp_path / "working-repo"
+    subprocess.run(["git", "init", str(checkout)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(checkout), "config", "http.extraHeader", "Authorization: local-secret"],
+        check=True,
+    )
+    monkeypatch.chdir(checkout)
+    env = await resolver._http_user_config()
+    values = {
+        env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
+        for i in range(int(env["GIT_CONFIG_COUNT"]))
+    }
+    assert "http.extraheader" not in values
+    assert values["safe.directory"] == "/trusted/checkout"
+    assert values["http.https://trusted.example/.sslcert"] == "/client/cert.pem"
+    assert values["http.https://trusted.example/.sslkey"] == "/client/key.pem"
+    assert values["http.https://trusted.example/.sslcertpasswordprotected"] == "true"

@@ -292,7 +292,8 @@ async def test_addresses_share_one_connect_budget(monkeypatch):
     monkeypatch.setattr(backend.backend, "connect_tcp", connect)
     with pytest.raises(httpcore.ConnectTimeout):
         await backend.connect_tcp("public.example", 443, timeout=1)
-    assert 0 < timeouts[1] < timeouts[0] <= 1
+    assert 0 < timeouts[0] <= 0.5
+    assert timeouts[0] < timeouts[1] < 1  # First failure leaves its unused budget.
 
 
 def test_explicit_ca_bundle_is_used_without_disabling_verification(monkeypatch):
@@ -456,6 +457,7 @@ async def test_browser_fetch_slot_is_released_before_fulfill():
 
     async def fulfill(**kwargs):
         async with semaphore:
+            assert isinstance(kwargs["body"], bytes)
             assert kwargs["body"] == b"body"
 
     route = SimpleNamespace(
@@ -478,3 +480,71 @@ async def test_browser_fetch_slot_is_released_before_fulfill():
         route.abort.assert_not_awaited()
     finally:
         await crawler.close()
+
+
+@pytest.mark.asyncio
+async def test_rebound_url_raises_without_retry_or_empty_success(monkeypatch, client_parts):
+    from cognee.tasks.web_scraper.default_url_crawler import DefaultUrlCrawler
+
+    transport, records, _ = client_parts
+    resolve = AsyncMock(
+        side_effect=[
+            [ipaddress.ip_address("93.184.216.34")],
+            [ipaddress.ip_address("10.0.0.1")],
+        ]
+    )
+    monkeypatch.setattr(ssrf, "_resolve_host_ips", resolve)
+    crawler = DefaultUrlCrawler(max_retries=2)
+    monkeypatch.setattr(crawler, "_is_url_allowed", AsyncMock(return_value=True))
+    monkeypatch.setattr(crawler, "_get_crawl_delay", AsyncMock(return_value=0))
+    async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+        crawler._client = client
+        with pytest.raises(ssrf.SSRFProtectionError):
+            await crawler.fetch_urls("https://public.example/")
+    assert resolve.await_count == 2
+    assert records == []
+
+
+@pytest.mark.asyncio
+async def test_unreachable_first_address_leaves_budget_for_second(monkeypatch):
+    import asyncio
+
+    from cognee.tasks.web_scraper import public_http_transport as module
+
+    monkeypatch.setattr(
+        module,
+        "validate_outbound_url",
+        AsyncMock(return_value=[ipaddress.ip_address("8.8.8.8"), ipaddress.ip_address("1.1.1.1")]),
+    )
+    backend = module.PublicNetworkBackend()
+    calls = []
+    stream = Stream(b"ok", [])
+
+    async def connect(host, *args, **kwargs):
+        calls.append(host)
+        if host == "8.8.8.8":
+            await asyncio.Event().wait()
+        return stream
+
+    monkeypatch.setattr(backend.backend, "connect_tcp", connect)
+    assert await backend.connect_tcp("public.example", 443, timeout=0.1) is stream
+    assert calls == ["8.8.8.8", "1.1.1.1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_is_url_allowed", "_get_crawl_delay"])
+async def test_robots_policy_denial_is_not_treated_as_missing_robots(
+    monkeypatch, client_parts, method
+):
+    from cognee.tasks.web_scraper.default_url_crawler import DefaultUrlCrawler
+
+    transport, records, _ = client_parts
+    resolve = AsyncMock(return_value=[ipaddress.ip_address("10.0.0.1")])
+    monkeypatch.setattr(ssrf, "_resolve_host_ips", resolve)
+    crawler = DefaultUrlCrawler()
+    async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+        crawler._client = client
+        with pytest.raises(ssrf.SSRFProtectionError):
+            await getattr(crawler, method)("https://public.example/")
+    resolve.assert_awaited_once()
+    assert records == []

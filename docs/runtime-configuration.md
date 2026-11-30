@@ -295,10 +295,28 @@ For production deployments, review and tighten these settings.
 Browser routes use the same checked socket transport as HTTP ingestion. Redirects,
 service workers and WebSockets cannot bypass it. Route concurrency is local to each
 render and all routes share that render's navigation deadline. Playwright and its
-body serialization run on a worker event loop, keeping the caller's loop responsive.
-`WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES` caps decompressed bytes per response when
-configured; oversized responses fail, rather than being truncated. No SDK default
-cap is selected yet; deployments must set their approved budget.
+body serialization run on a worker event loop. Large encodes can still briefly hold
+Python's GIL; thread isolation does not remove that pause.
+`WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES` caps decompressed bytes per response at
+25 MiB (26214400 bytes) by default. A positive configured value overrides it;
+oversized responses fail rather than being truncated. Responses are buffered in
+Python before Playwright receives them; `browser_route_concurrency` bounds active
+fetches per render and defaults to the crawler concurrency (5). Concurrent pages
+multiply these buffers, and serialization creates additional encoded copies; size
+page/route concurrency against the deployment's memory budget.
+
+Browser and Git redirects are refused, including HTTP-to-HTTPS redirects, `www.`
+redirects and renamed repositories. Supply the final canonical URL. HTTP(S) Git
+hosts must be ASCII; use the IDNA/punycode form of an internationalized hostname.
+Git preserves credential helpers, CA/client-certificate settings and `safe.directory`
+from system/global configuration, but never copies another checkout's local settings.
+SSRF refusals propagate to the caller without retrying or returning empty content.
+
+The pinned Git cache now stores clones below a URL-hash parent while retaining the
+historical repository basename and code-graph identity. Each previously indexed
+repository is cloned once into that new location. Old cache directories are left
+untouched; operators may remove them after confirming that no process uses them and
+that they contain no local changes that need to be retained.
 
 An explicit `WEB_SCRAPER_PROXY_URL` delegates destination enforcement to the trusted
 proxy and logs a policy warning without its credentials. Record proxy settings

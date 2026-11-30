@@ -36,17 +36,24 @@ class PublicNetworkBackend(httpcore.AsyncNetworkBackend):
                 validate_outbound_url(f"https://{authority}:{port}/"), remaining()
             )
             for index, address in enumerate(addresses):
+                # Split the remaining shared budget among the remaining addresses,
+                # so a blackholed first answer cannot consume every attempt.
+                budget = remaining()
+                attempt_timeout = None if budget is None else budget / (len(addresses) - index)
                 try:
                     return await asyncio.wait_for(
                         self.backend.connect_tcp(
                             str(address),
                             port,
-                            timeout=remaining(),
+                            timeout=attempt_timeout,
                             local_address=local_address,
                             socket_options=socket_options,
                         ),
-                        remaining(),
+                        attempt_timeout,
                     )
+                except asyncio.TimeoutError as error:
+                    if index == len(addresses) - 1:
+                        raise httpcore.ConnectTimeout("DNS/connect deadline exceeded") from error
                 except (httpcore.ConnectError, httpcore.ConnectTimeout):
                     if index == len(addresses) - 1:
                         raise
