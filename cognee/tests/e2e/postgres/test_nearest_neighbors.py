@@ -175,6 +175,28 @@ async def test_neighbours_over_incoming_and_over_outgoing_edges_are_both_found(s
 
 
 @pytest.mark.asyncio
+async def test_a_neighbour_joined_by_several_edges_takes_one_place_of_the_limit(stores):
+    graph, vectors = stores
+    hub = await _hub(graph)
+    nearest = await _node(graph, vectors, NEAREST)
+    second = await _node(graph, vectors, SECOND)
+    last = await _node(graph, vectors, LAST)
+    await graph.add_edges(
+        [
+            (nearest, hub, "works_with", {}),
+            (nearest, hub, "founded", {}),
+            (hub, nearest, "employs", {}),
+            (second, hub, "works_with", {}),
+            (last, hub, "works_with", {}),
+        ]
+    )
+    tables = await _tables_by_type(vectors, ENTITIES)
+
+    assert await graph.nearest_neighbors([hub], tables, 2) == [nearest, second]
+    assert await graph.nearest_neighbors([hub], tables, 10) == [nearest, second, last]
+
+
+@pytest.mark.asyncio
 async def test_a_neighbour_of_another_type_with_an_id_that_is_no_uuid_is_left_out(stores):
     graph, vectors = stores
     hub = await _hub(graph)

@@ -1699,7 +1699,8 @@ class PostgresDemoAdapter(GraphDBInterface):
         neighbour of another type, or without a stored vector, is not returned.
 
         One statement per node joins the node's edges to the stored vectors, so the
-        read follows the node's own edges and not the whole collection.
+        read follows the node's own edges and not the whole collection. A neighbour
+        counts once toward ``limit``, however many edges join it to the node.
         """
         uids = uid_list(node_ids)
         if not uids or not tables_by_type:
@@ -1742,8 +1743,10 @@ class PostgresDemoAdapter(GraphDBInterface):
                 text("SELECT uid, id FROM kg_node WHERE uid = ANY(:uids)"), {"uids": uids}
             )
             ids = {row.uid: row.id for row in rows}
+            # DISTINCT: a neighbour joined to the node by several edges is scored once
+            # per edge, and must take one place of the limit, not one per edge.
             statement = text(
-                "SELECT uid FROM ("
+                "SELECT DISTINCT uid, distance FROM ("
                 + " UNION ALL ".join(branches)
                 + ") scored ORDER BY distance LIMIT :limit"
             )
