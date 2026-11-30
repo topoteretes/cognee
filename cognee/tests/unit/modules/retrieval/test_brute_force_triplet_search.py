@@ -857,19 +857,38 @@ async def test_get_memory_fragment_returns_empty_graph_on_entity_not_found():
 
 
 @pytest.mark.asyncio
-async def test_get_memory_fragment_returns_empty_graph_on_error():
-    """Test that get_memory_fragment returns empty graph on generic error."""
-    mock_graph_engine = AsyncMock()
-    mock_graph_engine.project_graph_from_db = AsyncMock(side_effect=Exception("Generic error"))
-
-    with patch(
-        "cognee.modules.retrieval.utils.brute_force_triplet_search.get_graph_engine",
-        return_value=mock_graph_engine,
+async def test_get_memory_fragment_preserves_unexpected_errors():
+    with (
+        patch(
+            "cognee.modules.retrieval.utils.brute_force_triplet_search.get_graph_engine",
+            side_effect=Exception("Generic error"),
+        ),
+        pytest.raises(Exception, match="Generic error"),
     ):
-        fragment = await get_memory_fragment()
+        await get_memory_fragment()
 
-        assert isinstance(fragment, CogneeGraph)
-        assert len(fragment.nodes) == 0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["pool_timeout", "postgres_restart", "invalid_projection"])
+async def test_get_memory_fragment_never_turns_store_failures_into_empty_memory(kind):
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    class AdminShutdownError(Exception):
+        sqlstate = "57P01"
+
+    error = {
+        "pool_timeout": PoolTimeoutError("QueuePool limit reached"),
+        "postgres_restart": AdminShutdownError(
+            "terminating connection due to administrator command"
+        ),
+        "invalid_projection": ValueError("invalid projection"),
+    }[kind]
+    with (
+        patch.object(CogneeGraph, "project_graph_from_db", new=AsyncMock(side_effect=error)),
+        pytest.raises(type(error)) as raised,
+    ):
+        await get_memory_fragment(graph_engine=AsyncMock())
+    assert raised.value is error
 
 
 @pytest.mark.asyncio

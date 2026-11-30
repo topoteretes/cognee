@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from tenacity import wait_none
+from tenacity import stop_after_attempt, wait_none
 
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     EMBEDDING_ATTEMPT_TIMEOUT,
@@ -188,3 +188,62 @@ async def test_slow_endpoint_can_override_attempt_timeout(name, monkeypatch):
     finally:
         if not name.startswith("Lite"):
             await engine._client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+async def test_one_litellm_attempt_makes_one_http_request_on_500(provider, monkeypatch):
+    from cognee.infrastructure.databases.exceptions import EmbeddingException
+    from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine import (
+        LiteLLMEmbeddingEngine,
+    )
+
+    monkeypatch.delenv("MOCK_EMBEDDING", raising=False)
+    requests = []
+
+    async def serve(reader, writer):
+        try:
+            header = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                int(line.split(b":", 1)[1])
+                for line in header.splitlines()
+                if line.lower().startswith(b"content-length:")
+            )
+            await reader.readexactly(length)
+            requests.append(header.splitlines()[0])
+            body = b'{"error":{"message":"temporary server failure","type":"server_error"}}'
+            writer.write(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    with patch.object(
+        LiteLLMEmbeddingEngine,
+        "get_tokenizer",
+        return_value=SimpleNamespace(count_tokens=lambda text: 1),
+    ):
+        engine = LiteLLMEmbeddingEngine(
+            model=f"{provider}/text-embedding-3-small",
+            provider=provider,
+            dimensions=2,
+            endpoint=f"http://127.0.0.1:{port}/v1",
+            api_key="local-test",
+            api_version="2024-02-01" if provider == "azure" else None,
+        )
+    engine.embed_text = engine.embed_text.retry_with(
+        stop=stop_after_attempt(1), wait=wait_none()
+    ).__get__(engine)
+    try:
+        with pytest.raises(EmbeddingException):
+            await asyncio.wait_for(engine.embed_text(["hello"]), timeout=10)
+        assert len(requests) == 1
+    finally:
+        server.close()
+        await server.wait_closed()

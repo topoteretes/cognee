@@ -147,6 +147,16 @@ def _uses_nvidia_nim(provider: str | None, model: str | None) -> bool:
     )
 
 
+class _ZeroClientRetries(int):
+    """Keep numeric zero through LiteLLM 1.105's ``max_retries or default``."""
+
+    def __new__(cls):
+        return super().__new__(cls, 0)
+
+    def __bool__(self):
+        return True
+
+
 class LiteLLMEmbeddingEngine(EmbeddingEngine):
     """
     Engine for embedding text using a specific LLM model, supporting mock and actual
@@ -329,6 +339,10 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                     # of the timed-out request before another attempt starts.
                     embedding_kwargs["timeout"] = self.attempt_timeout
                     embedding_kwargs["num_retries"] = 0
+                    # LiteLLM's OpenAI embedding adapter replaces a plain zero
+                    # with its default. Preserve zero for the provider SDK
+                    # without changing LiteLLM's process-wide retry setting.
+                    embedding_kwargs["max_retries"] = _ZeroClientRetries()
                     response = await asyncio.wait_for(
                         litellm.aembedding(**embedding_kwargs),
                         timeout=self.attempt_timeout,

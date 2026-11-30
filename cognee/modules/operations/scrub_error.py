@@ -42,26 +42,50 @@ _SCRUB_PATTERNS = [
 ]
 
 
+def _database_error_summary(error: BaseException) -> str | None:
+    # SQLAlchemy formats SQL and bound row values; driver errors can include
+    # PostgreSQL DETAIL with the failing row too. Keep structural diagnostics,
+    # never their text. Duck typing keeps this module free of database imports.
+    original = getattr(error, "orig", None)
+    is_statement_error = hasattr(error, "statement") and hasattr(error, "params")
+    driver = original if isinstance(original, BaseException) else error
+    sqlstate = getattr(driver, "sqlstate", None) or getattr(driver, "pgcode", None)
+    if not is_statement_error and not isinstance(sqlstate, str):
+        return None
+    summary = type(error).__name__
+    if driver is not error:
+        summary += f" ({type(driver).__name__})"
+    if isinstance(sqlstate, str) and re.fullmatch(r"[A-Z0-9]{5}", sqlstate):
+        summary += f" SQLSTATE {sqlstate}"
+    return summary
+
+
 def scrub_error_message(message: object | None) -> str | None:
     """Redact PII/secret-shaped substrings and truncate to the column bound."""
     if message is None:
         return None
-    text = str(message)
+    database_summary = (
+        _database_error_summary(message) if isinstance(message, BaseException) else None
+    )
+    text = database_summary if database_summary is not None else str(message)
     if isinstance(message, BaseException):
         text = text or type(message).__name__
         seen = {id(message)}
-        cause = message.__cause__
+        cause = None if database_summary is not None else message.__cause__
         # Only explicit causes: implicit context may be an unrelated exception
         # handled earlier. Bound the work by the existing scrub window.
         while cause is not None and id(cause) not in seen and len(text) < _SCRUB_WINDOW:
             seen.add(id(cause))
-            detail = str(cause)[:_SCRUB_WINDOW]
+            database_summary = _database_error_summary(cause)
+            detail = (database_summary if database_summary is not None else str(cause))[
+                :_SCRUB_WINDOW
+            ]
             text += (
                 f"; caused by {type(cause).__name__}: {detail}"
                 if detail
                 else f"; caused by {type(cause).__name__}"
             )
-            cause = cause.__cause__
+            cause = None if database_summary is not None else cause.__cause__
     if not text:
         return None
     text = text[:_SCRUB_WINDOW]
