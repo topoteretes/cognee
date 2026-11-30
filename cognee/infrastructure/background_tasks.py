@@ -5,16 +5,20 @@ Cognee runs several operations as detached ``asyncio`` tasks: background
 ``remember(session_id=...)`` starts, background improve runs, session
 agent-context extraction, and integration work (webhook handling, install
 hooks, syncs, Slack mention handlers, Linear token-refresh retries).
-Registering them here gives one place to wait for all of them, so a caller
-does not have to track which operation left work behind.
+Registering them here gives one place to wait for all of them. Background
+pipeline runs (``cognify``/``add`` with ``run_in_background=True``) and
+``cognee.sync()`` anchor their tasks only in their own module-level sets and
+are not registered here, so the drain below does not wait for them.
 
 * :func:`register_background_task` holds a strong reference to a task until it
   finishes. The event loop keeps only a weak reference (#4312), so this keeps
-  the task from being garbage-collected mid-run.
+  the task from being garbage-collected mid-run. Launchers that keep their own
+  set (``remember``, the integrations) call it in addition to that set.
 * :func:`wait_for_background_tasks` awaits every registered task on the
   current event loop, including tasks they start while it waits. The FastAPI
-  lifespan calls it on shutdown, bounded by ``BACKGROUND_DRAIN_TIMEOUT_SECONDS``,
-  before closing the database engines. It is exported as
+  lifespan calls it on shutdown, bounded by ``BACKGROUND_DRAIN_TIMEOUT_SECONDS``
+  and before closing the database engines, so an in-flight improve is not cut
+  off by process exit. It is exported as
   ``cognee.wait_for_background_tasks()`` so scripts and tests can let background
   work finish before reading its results or exiting.
 * :func:`pending_background_tasks` reports how many registered tasks are still
