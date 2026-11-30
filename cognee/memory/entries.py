@@ -6,10 +6,11 @@ Q&A turns, agent trace steps, feedback on a turn, and skill-run scores. Each ent
 carries a literal ``type`` discriminator that selects its store.
 
 ``QAEntry``, ``TraceEntry`` and ``FeedbackEntry`` go to the session cache. They need a
-``session_id`` and session caching (``CACHING=true``). The session is bound to a dataset
-on its first write, so access checks and vector storage follow that dataset. ``recall()``
-reads them back through its ``"session"`` and ``"trace"`` scopes. ``SkillRunEntry`` is
-persisted to the graph and does not need a session.
+``session_id`` and session caching (on by default; ``CACHING=false`` turns it off). The
+session is bound to a dataset on its first write, so access checks and vector storage
+follow that dataset. ``recall()`` reads them back through its ``"session"`` and
+``"trace"`` scopes. ``SkillRunEntry`` is persisted to the graph and does not need a
+session.
 
 Raw data (str / bytes / file-like / list of the above) continues to
 flow through the permanent add+cognify path unchanged.
@@ -256,15 +257,20 @@ _VALID_SCOPES = {
 def normalize_scope(scope: str | list[str] | None) -> list[str]:
     """Normalize the recall ``scope`` parameter to a concrete source list.
 
-    Accepts ``None``, a single string, or a list of strings, and returns them
-    deduplicated in order. ``None`` becomes ``["auto"]``, which ``recall()``
-    resolves from whether a session_id, datasets or query_type were given.
-    ``"all"`` expands to ``graph``, ``session``, ``trace`` and ``session_context``,
-    keeping ``"tools"`` and ``"session_first"`` only when listed with it (``"code"``
-    is dropped). ``"tools"`` and ``"code"`` are opt-in and are never added by
-    ``"all"`` or ``"auto"``. ``"session_first"`` is passed through: it asks ``recall()`` to
-    skip the graph when the session has a hit. ``"graph_context"`` is a
-    deprecated alias of ``"graph"`` and logs a warning.
+    This function only canonicalizes the input; ``recall()`` resolves it. It accepts
+    ``None``, a single string, or a list of strings, and returns them deduplicated in
+    order.
+
+    - ``None`` becomes ``["auto"]``, which ``recall()`` resolves from whether a
+      session_id, datasets or dataset_ids, or a query_type were given.
+    - ``"all"`` expands to ``graph``, ``session``, ``trace`` and ``session_context``,
+      keeping ``"tools"`` and ``"session_first"`` only when listed with it (``"code"``
+      is dropped).
+    - ``"tools"`` and ``"code"`` are opt-in and are never added by ``"all"`` or
+      ``"auto"``.
+    - ``"session_first"`` is passed through: on a session hit ``recall()`` stops after
+      the session lane, skipping the graph and any source listed after it.
+    - ``"graph_context"`` is a deprecated alias of ``"graph"`` and logs a warning.
 
     Raises ``ValueError`` on unknown scope names.
     """
