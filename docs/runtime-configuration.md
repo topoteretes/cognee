@@ -193,15 +193,14 @@ The RPM limiter bounds how many requests *start* per interval; `LLM_MAX_CONCURRE
 
 Set `LLM_CALL_CAPTURE_ENABLED=true` to write local JSONL records to
 `<DATA_ROOT_DIRECTORY>/llm_calls` or an absolute path set in `LLM_CALL_CAPTURE_DIRECTORY`.
-Capture defaults to metadata only. To include scrubbed prompts, inputs and outputs, install
-`cognee[llm-call-scrubbing]` and set both `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` and
-`LLM_CALL_CAPTURE_SCRUB_CONTENT=true`. Including content with scrubbing off stores raw text.
+Capture defaults to metadata only. Set `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` to include
+scrubbed prompts, inputs, and outputs. Set `LLM_CALL_CAPTURE_SCRUB_CONTENT=false` to store
+included content as raw text.
 
 The writer runs Scrubadub offline and reuses a placeholder for each exact detected value
 within one call. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
 and detected numeric identifiers become placeholder strings. The prompt hash and character
-counts describe the original content. If scrubbing fails or the extra is missing, capture
-writes only metadata.
+counts describe the original content. If scrubbing fails, capture writes only metadata.
 
 Scrubadub uses pattern-based detection with US English defaults. Free-form names and
 addresses may remain. The setting affects the local capture copy. LLM requests and

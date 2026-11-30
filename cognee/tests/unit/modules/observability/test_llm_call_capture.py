@@ -101,17 +101,18 @@ def test_metadata_only_record_keeps_no_text(capture_env):
         assert text not in raw
 
 
-def test_record_with_content_included_keeps_the_text(capture_env):
-    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+def test_explicitly_disabling_scrubbing_keeps_raw_content(capture_env):
+    directory = capture_env(
+        ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="false", DIRECTORY=str(capture_env())
+    )
+    email = "casey.sample@example.com"
 
-    _capture()
+    _capture(system_prompt=email, text_input=email, output=email)
 
     [record] = _records(directory)
     assert record["content_included"] is True
     assert "content_scrubbed" not in record
-    assert record["system_prompt"] == SYSTEM_PROMPT
-    assert record["text_input"] == TEXT_INPUT
-    assert record["output"] == OUTPUT
+    assert all(record[field] == email for field in ("system_prompt", "text_input", "output"))
 
 
 def test_stage_and_run_come_from_the_current_context(capture_env):
@@ -137,13 +138,15 @@ def test_chunk_id_comes_from_the_enclosing_chunk_scope(capture_env):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
     first_chunk, second_chunk = uuid4(), uuid4()
 
-    async def extract(chunk_id):
+    async def extract(chunk_id, text):
         with chunk_scope(chunk_id):
             await asyncio.sleep(0)
-            _capture(text_input=str(chunk_id))
+            _capture(text_input=text)
 
     async def run():
-        await asyncio.gather(extract(first_chunk), extract(second_chunk))
+        await asyncio.gather(
+            extract(first_chunk, "first chunk"), extract(second_chunk, "second chunk")
+        )
 
     asyncio.run(run())
     _capture(text_input="outside")
@@ -151,8 +154,8 @@ def test_chunk_id_comes_from_the_enclosing_chunk_scope(capture_env):
     records = _records(directory)
     chunk_by_input = {r["text_input"]: r.get("chunk_id") for r in records}
     assert chunk_by_input == {
-        str(first_chunk): str(first_chunk),
-        str(second_chunk): str(second_chunk),
+        "first chunk": str(first_chunk),
+        "second chunk": str(second_chunk),
         "outside": None,
     }
     assert "chunk_id" not in next(r for r in records if r["text_input"] == "outside")
@@ -323,7 +326,7 @@ def test_flush_is_true_once_every_record_is_on_disk(capture_env):
 
 
 def test_metadata_only_capture_skips_the_scrubber(capture_env, monkeypatch):
-    directory = capture_env(ENABLED="true", SCRUB_CONTENT="true", DIRECTORY=str(capture_env()))
+    directory = capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
     scrubbed = []
 
     def unexpected_scrub(*args):
@@ -340,10 +343,7 @@ def test_metadata_only_capture_skips_the_scrubber(capture_env, monkeypatch):
 
 
 def test_serialization_failure_does_not_discard_later_records(capture_env):
-    pytest.importorskip("scrubadub")
-    directory = capture_env(
-        ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="true", DIRECTORY=str(capture_env())
-    )
+    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
 
     class BrokenOutput:
         def __str__(self):

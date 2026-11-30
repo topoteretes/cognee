@@ -146,6 +146,7 @@ dependencies = [
     "dlt[sqlalchemy]>=1.9.0,<1.31",
     # dlt's filesystem read_csv reader requires pandas but does not declare it
     "pandas>=2.2.2,<4.0.0",
+    "scrubadub>=2.0.1,<3",
 ]
 
 [project.optional-dependencies]
@@ -252,9 +253,7 @@ baml = ["baml-py (==0.206.0)"]
 # The legacy structured-output framework (STRUCTURED_OUTPUT_FRAMEWORK=instructor). Not in
 # the default call path, and it caps openai at <3, so it stays out of the core install.
 instructor = ["instructor>=1.9.1,<1.15.3"]
-llm-call-scrubbing = ["scrubadub>=2.0.1,<3"]
 dev = [
-    "cognee[llm-call-scrubbing]",
     # The legacy LLM adapters' unit tests build the instructor client.
     "instructor>=1.9.1,<1.15.3",
     "pytest>=7.4.0,<8",
