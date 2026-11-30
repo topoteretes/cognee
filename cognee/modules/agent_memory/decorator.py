@@ -67,7 +67,9 @@ def agent_memory(
       ``dataset_name`` or ``session_id``. When no query can be derived, retrieval is skipped.
     - Session memory (``with_session_memory``): the ``session_feedback`` lines of the last
       ``session_memory_last_n`` trace steps in ``session_id``. Without
-      ``session_trace_summary`` each line is only the "<function> succeeded/failed" status.
+      ``session_trace_summary`` each line is the deterministic status line,
+      "<function> succeeded." or "<function> failed. Reason: <error>.", so an error's text
+      reaches later calls' memory.
 
     Each call also registers an ``"sdk"`` agent connection with its memory mode and dataset.
     When a memory or trace option is on, the connection belongs to the resolved user, appears
@@ -118,10 +120,16 @@ def agent_memory(
             session option is used without ``CACHING``, when the function is not async, or
             when ``memory_query_from_method`` names no parameter. At call time, when
             ``with_memory`` cannot resolve a dataset with read and write access.
+        Exception: At call time, when a memory or trace option is on, whatever the default
+            user lookup or the agent connection's relational write raises. Registration runs
+            before the wrapped function, so it does not run; deactivation runs afterwards in
+            ``finally``, so its error replaces the wrapped function's return value or
+            exception.
 
-    Retrieval and trace-persistence failures are logged and never change the call's outcome.
-    Exceptions from the wrapped function are re-raised; with ``save_session_traces`` their
-    error step is recorded first.
+    Retrieval and trace-persistence failures are logged and never change the call's outcome;
+    recording the agent connection is not best-effort (see Raises). Otherwise, exceptions
+    from the wrapped function are re-raised; with ``save_session_traces`` their error step is
+    recorded first.
     """
     config = validate_agent_memory_config(
         with_memory=with_memory,
