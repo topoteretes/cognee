@@ -209,7 +209,8 @@ class datasets:
     back to the default user when it is omitted and checks that user's
     dataset permission (read to inspect, delete to remove) before touching
     anything. Deletes take the same per-dataset lock as pipeline runs, so
-    they wait for an in-flight ``cognify()`` instead of racing it, and they
+    they wait for an in-flight ``cognify()`` in this process instead of racing
+    it (the lock does not reach other processes or workers), and they
     also clean up what was derived from the data: graph elements and session
     memory, plus search history when the whole dataset is removed.
 
@@ -438,8 +439,9 @@ class datasets:
     ) -> dict:
         """Same flat-or-nested shape as get_status, but each value is
         {status, progress} instead of a bare status. ``progress`` is the
-        in-flight snapshot written as items and stages complete; it is only
-        present while a run is started, so ``None`` means no progress yet.
+        in-flight snapshot written as items and stages complete; it is present
+        only while a run is in progress, and ``None`` otherwise (not started
+        yet, or already finished).
         A separate method rather than a flag on get_status, so get_status's
         response shape never depends on how it was called.
         """
