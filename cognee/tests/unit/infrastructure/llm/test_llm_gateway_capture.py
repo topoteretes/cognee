@@ -225,8 +225,7 @@ class Contact(BaseModel):
 
 
 @pytest.mark.asyncio
-async def test_local_gateway_writes_scrubbed_jsonl(gateway):
-    pytest.importorskip("scrubadub")
+async def test_local_gateway_writes_scrubbed_jsonl_by_default(gateway):
     email = "casey.sample@example.com"
     second_email = "avery.sample@example.com"
     phone = "+1 202-555-0148"
@@ -275,7 +274,7 @@ async def test_local_gateway_writes_scrubbed_jsonl(gateway):
             fallback_model="",
         )
         token = llm_config_ctx.set(config)
-        directory = gateway(ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="true")
+        directory = gateway(ENABLED="true", INCLUDE_CONTENT="true")
         try:
             result = await LLMGateway.acreate_structured_output(text_input, system_prompt, Contact)
             plain = await LLMGateway.acreate_structured_output(second_input, second_prompt, str)
@@ -325,9 +324,7 @@ async def test_blocked_scrubber_does_not_delay_gateway_result(gateway, monkeypat
         return {"system_prompt": "scrubbed", "text_input": "scrubbed", "output": "scrubbed"}
 
     monkeypatch.setattr(llm_calls, "scrub_llm_call_content", blocked_scrubber)
-    directory = gateway(
-        FakeClient(result="answer"), ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="true"
-    )
+    directory = gateway(FakeClient(result="answer"), ENABLED="true", INCLUDE_CONTENT="true")
     try:
         result = await LLMGateway.acreate_structured_output("input", "prompt", str)
         assert result == "answer"
@@ -359,7 +356,6 @@ async def test_scrubber_failure_keeps_original_provider_error_and_omits_content(
         FakeClient(error=provider_error),
         ENABLED="true",
         INCLUDE_CONTENT="true",
-        SCRUB_CONTENT="true",
     )
 
     with pytest.raises(ProviderDown) as raised:
