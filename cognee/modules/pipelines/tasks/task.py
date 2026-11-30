@@ -221,9 +221,10 @@ class Task:
     Returning or yielding ``Drop`` removes that item from the stream.
 
     Args:
-        executable: The callable to run. Pipeline data arrives as its first
-            positional argument. If it declares a parameter named ``ctx``, the
-            runner passes the run's ``PipelineContext`` when the run has one.
+        executable: The callable to run. Pipeline data, when not ``None``,
+            arrives as its first positional argument. If it declares a parameter
+            named ``ctx``, the runner passes the run's ``PipelineContext`` when
+            the run has one.
         *args, **kwargs: Arguments bound for every call.
         task_config: Optional config dict; ``batch_size`` defaults to 1.
         batch_size: How many results of a previous generator task are grouped
@@ -324,8 +325,8 @@ class Task:
     def run(self, *args, **kwargs):
         """Execute the underlying task with given arguments.
 
-        Call-time positional args come before the bound ones, so pipeline data is
-        always first; call-time kwargs override bound kwargs.
+        Call-time positional args come before the bound ones, so pipeline data,
+        when given, is first; call-time kwargs override bound kwargs.
         """
         combined_args = args + self.default_params["args"]
         combined_kwargs = {**self.default_params["kwargs"], **kwargs}
