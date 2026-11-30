@@ -19,6 +19,7 @@ Environment variables (prefix ``IMPROVE_``)::
     IMPROVE_TRACE_WINDOW_STEPS=0       # agent trace steps per persisted document; 0 = all pending
     IMPROVE_TRACE_WINDOWS_PER_RUN=0    # max agent trace documents per run; 0 = drain
     IMPROVE_DISTILL_MAX_BATCHES_PER_RUN=0  # curator batches per distill run; 0 = uncapped
+    IMPROVE_LEARNING_JUDGE_THRESHOLD=0.5   # learning-value judge: learn when probability >= this
     DISTILLATION_MODE=coding           # unset (default) or ``coding``; no IMPROVE_ prefix
 """
 
@@ -70,6 +71,13 @@ class ImproveConfig(BaseSettings):
     # A cap curates only the most relevant entries that fit in this many curator
     # batches and seals the rest uncurated; 0 means no cap.
     distill_max_batches_per_run: int = 0
+    # The learning-value judge (``session_distillation.learning_judge``) decides
+    # ``learn`` when its probability is at least this. 0.5 is the point where the
+    # model itself says a lesson is as likely as not: the probability is
+    # self-reported, so no other value is justified until the evaluation
+    # (``evaluate_learning_judge``) has been run on real sessions and a threshold
+    # read off its precision / recall / saving grid.
+    learning_judge_threshold: float = 0.5
     # ``coding`` switches agent-trace extraction and session distillation to the
     # coding-agent path (SDK-1335): nothing is extracted while traces arrive,
     # improve() extracts one unit of work at a time with tool inputs and the
@@ -108,6 +116,13 @@ class ImproveConfig(BaseSettings):
     def _alpha_in_unit_interval(cls, value: float) -> float:
         if value <= 0 or value > 1:
             raise ValueError("feedback_alpha must be in range (0, 1]")
+        return value
+
+    @field_validator("learning_judge_threshold")
+    @classmethod
+    def _threshold_in_unit_interval(cls, value: float) -> float:
+        if value < 0 or value > 1:
+            raise ValueError("learning_judge_threshold must be in range [0, 1]")
         return value
 
     @field_validator("trace_window_steps")

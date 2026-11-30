@@ -49,6 +49,7 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 | [`session_node_sets.py`](guides/session_node_sets.py) | Per-project session memory: pin a `node_set` on a session, bridge it with `improve()`, recall with `node_name` |
 | [`session_distillation.py`](guides/session_distillation.py) | Distilling a session into durable preferences |
 | [`session_project_memory.py`](guides/session_project_memory.py) | Evidence-backed project guidance, structured summaries and opt-in usage tracking |
+| [`learning_value_judge.py`](guides/learning_value_judge.py) | A cheap judge of whether coding turns are worth an `improve()`, and its evaluation against the lessons distillation stored |
 | [`global_context_index.py`](guides/global_context_index.py) | Building the index with `improve(build_global_context_index=True)` and updating it incrementally |
 | [`global_context_index_recall.py`](guides/global_context_index_recall.py) | What `include_global_context_index` adds to `GRAPH_COMPLETION` retrieval |
 | [`importance_weight.py`](guides/importance_weight.py) | Boosting specific memories in retrieval ranking |

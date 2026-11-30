@@ -18,6 +18,8 @@ View and manage Cognee conversation sessions.
 Subcommands:
   get       Retrieve Q&A entries from a session
   delete    Delete a session and everything stored for it
+  evaluate-judge
+            Check the learning-value judge against the lessons distillation stored
 """
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
@@ -55,6 +57,34 @@ Subcommands:
             "--force", "-f", action="store_true", help="Skip the confirmation prompt"
         )
 
+        p_judge = sub.add_parser(
+            "evaluate-judge",
+            help="Run the learning-value judge over distilled sessions and report "
+            "precision, recall, saving and calibration (writes nothing)",
+        )
+        p_judge.add_argument("dataset", help="Dataset name or id the sessions were distilled into")
+        p_judge.add_argument(
+            "--project",
+            action="append",
+            default=None,
+            metavar="NODE_SET",
+            help="Only sessions pinned to exactly these node sets (repeat per set); "
+            "omit for every project",
+        )
+        p_judge.add_argument(
+            "--turn-by-turn",
+            action="store_true",
+            help="Also judge every turn on its own (one more LLM call per turn)",
+        )
+        p_judge.add_argument(
+            "-f",
+            "--format",
+            choices=["pretty", "json"],
+            default="pretty",
+            dest="output_format",
+            help="Output format (default: pretty)",
+        )
+
     def execute(self, args: argparse.Namespace) -> None:
         action = getattr(args, "sessions_action", None)
         if not action:
@@ -65,6 +95,30 @@ Subcommands:
             self._get(args)
         elif action == "delete":
             self._delete(args)
+        elif action == "evaluate-judge":
+            self._evaluate_judge(args)
+
+    def _evaluate_judge(self, args: argparse.Namespace) -> None:
+        async def run():
+            from cognee.cli.user_resolution import resolve_cli_user
+            from cognee.modules.session_distillation.learning_judge_evaluation import (
+                evaluate_learning_judge,
+                render_evaluation,
+            )
+
+            user = await resolve_cli_user(getattr(args, "user_id", None))
+            report = await evaluate_learning_judge(
+                args.dataset,
+                user,
+                project_node_sets_scope=args.project,
+                turn_by_turn=args.turn_by_turn,
+            )
+            if args.output_format == "json":
+                fmt.echo(json.dumps(report.model_dump(mode="json"), indent=2))
+            else:
+                fmt.echo(render_evaluation(report))
+
+        asyncio.run(run())
 
     def _delete(self, args: argparse.Namespace) -> None:
         sid = args.session_id

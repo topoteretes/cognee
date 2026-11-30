@@ -136,6 +136,7 @@ CLI, and `RememberResult.improve`.
 | `IMPROVE_FEEDBACK_ALPHA` | `0.1` | Feedback learning rate, in (0, 1] |
 | `IMPROVE_REVIEW_CONFLICTS` | `true` | Review fact conflicts, including automatic improve; an explicit `review_conflicts` argument overrides it |
 | `IMPROVE_EFFECTIVE_DATE_KEY` | `effective_date` | Document metadata key holding the source date |
+| `IMPROVE_LEARNING_JUDGE_THRESHOLD` | `0.5` | Probability at which the learning-value judge (`cognee.session.judge_learning_value`, `POST /api/v1/improve/learning-judge`) decides `learn`; the probability is self-reported, see `docs/coding-distillation.md` |
 
 There is no debounce timer: held-back entries wait for the next
 `remember()` with that session, or an explicit `improve()`.

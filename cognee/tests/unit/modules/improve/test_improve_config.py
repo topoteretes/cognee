@@ -97,6 +97,7 @@ def test_config_declares_no_shared_knobs():
         "trace_window_steps",
         "trace_windows_per_run",
         "distill_max_batches_per_run",
+        "learning_judge_threshold",
         "distillation_mode",
     }
     for shared in ("triplet_embedding", "caching", "auto_feedback", "personalization_enabled"):
@@ -142,3 +143,14 @@ def test_the_mode_has_one_source_for_the_whole_process(monkeypatch):
 
     get_improve_config.cache_clear()
     assert coding_distillation_enabled() is get_improve_config().coding_distillation is False
+
+
+def test_learning_judge_threshold_defaults_to_even_odds_and_is_a_probability(monkeypatch):
+    monkeypatch.delenv("IMPROVE_LEARNING_JUDGE_THRESHOLD", raising=False)
+    assert ImproveConfig(_env_file=None).learning_judge_threshold == 0.5
+
+    monkeypatch.setenv("IMPROVE_LEARNING_JUDGE_THRESHOLD", "0.35")
+    assert ImproveConfig(_env_file=None).learning_judge_threshold == 0.35
+
+    with pytest.raises(ValidationError, match="learning_judge_threshold"):
+        ImproveConfig(_env_file=None, learning_judge_threshold=1.2)

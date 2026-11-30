@@ -192,3 +192,12 @@ def test_stage_routing_to_a_cloud_provider_keeps_the_regular_budget(monkeypatch)
 
     stage = config.stage_config("extraction")
     assert stage.llm_rate_limit_requests == 60
+
+
+def test_the_judge_stage_routes_to_its_own_model():
+    llm_config_ctx.set(_base_config(llm_judge_model="small-model", llm_judge_api_key="judge-key"))
+
+    with pipeline_stage("judge"):
+        assert get_llm_context_config().llm_model == "small-model"
+        assert get_llm_context_config().llm_api_key == "judge-key"
+    assert get_llm_context_config().llm_model == "base-model"

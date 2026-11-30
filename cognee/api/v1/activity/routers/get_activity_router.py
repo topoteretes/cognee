@@ -122,6 +122,10 @@ def get_activity_router() -> APIRouter:
         - **user_id** (str|null): Triggering user.
         - **session_id** (str|null): Session-cache id; joins `session_model_usage`.
         - **parent_operation_id** (str|null): Parent's `pipeline_run_id`.
+        - **learning_judge** (object|null): On `learning_judge` operation rows only
+          (the key is absent on every other row): the recorded judgement, the body
+          `POST /api/v1/improve/learning-judge` returned. NULL when the call failed
+          before a result. Find one session's with `session_id`.
 
         ## Aggregation caveats (append-only table)
         Rows are append-only, so totals must not be summed naively:
@@ -141,6 +145,10 @@ def get_activity_router() -> APIRouter:
         from cognee.modules.pipelines.operations.run_sessions import (
             get_run_session_ids,
             rows_of_session,
+        )
+        from cognee.modules.session_distillation.learning_judge import (
+            JUDGE_OPERATION_NAME,
+            JUDGE_RUN_INFO_KEY,
         )
         from cognee.modules.users.models import User
 
@@ -245,6 +253,12 @@ def get_activity_router() -> APIRouter:
                 "parent_operation_id": str(run.parent_operation_id)
                 if run.parent_operation_id
                 else None,
+                **(
+                    {"learning_judge": (run.run_info or {}).get(JUDGE_RUN_INFO_KEY)}
+                    # pipeline_name is NULL on operation records only.
+                    if run.operation_name == JUDGE_OPERATION_NAME and run.pipeline_name is None
+                    else {}
+                ),
             }
             for run, ds_name, owner_id, owner_email in rows
         ]
