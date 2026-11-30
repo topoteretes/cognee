@@ -17,29 +17,28 @@ from cognee.infrastructure.databases.relational import Base
 
 
 class SessionRecord(Base):
-    """Lifecycle and usage totals for one session, keyed by (user_id, session_id).
+    """One row per (user_id, session_id): a session's lifecycle and aggregate counters.
 
-    The same caller-chosen ``session_id`` under two users is two sessions. The
-    row holds only lifecycle and aggregate counters. The QA entries and trace
-    steps live in the session cache (Redis / FS) and are linked only by
-    ``session_id``, a string rather than a foreign key.
+    The same session_id under two users is two rows. Narrow by design: the QA
+    entries and trace steps live in the session cache (Redis / FS) and are
+    referenced only through ``session_id``, a string rather than a FK, since cache
+    ids can't be foreign keys.
 
-    ``dataset_id`` widens what the row reaches. Users with read permission on
-    that dataset can see the session through the sessions API. Dataset-scoped
-    session deletion and invalidation also find the session through it. It is
-    filled when the first writer that knows the dataset touches the row, and it
-    stays null for sessions with no dataset.
+    ``dataset_id`` is filled by the first write that knows the session's dataset
+    while the session runs, and stays null otherwise. Users with read permission on
+    that dataset can see the session in the sessions API, and dataset-scoped
+    deletes find the session through it.
 
-    Status is stored as a string and treated as ``SessionStatus`` by the app.
-    ``running`` is the default; ``completed`` and ``failed`` are written by
-    ``mark_ended`` and freeze the row's counters and activity time. ``abandoned``
-    is never written: a running session idle longer than
-    ``SESSION_ABANDON_AFTER_SECONDS`` (default 30 min) is reported as abandoned
-    at read time, so no sweeper job is needed.
+    Status is stored as a string and treated as an enum at the app layer (see
+    ``SessionStatus``). Rows start ``running``; ``mark_ended`` writes
+    ``completed`` or ``failed``, after which the counters stop changing.
+    ``abandoned`` is never written: a running session idle longer than
+    ``SESSION_ABANDON_AFTER_SECONDS`` (default 30 min) is reported as abandoned at
+    read time, without any sweeper touching the row.
 
-    LLM token counts are exact when the LLM path exposes provider usage and are
-    estimated from text length otherwise. Costs come from Cognee's rough
-    pricing table, and models missing from it add $0.
+    LLM token counts are exact when the provider reports usage and estimated from
+    text length otherwise; ``cost_usd`` comes from a rough pricing table and is 0
+    for unknown models.
     """
 
     __tablename__ = "session_records"
@@ -124,17 +123,13 @@ class SessionRecord(Base):
 
 
 class SessionModelUsage(Base):
-    """Token and cost totals for one model within one session, keyed by (session, user, model).
+    """Per-(session, user, model) token + cost aggregate.
 
-    ``accumulate_usage`` upserts this row for each named-model LLM or embedding
-    call that records usage inside a tracked session scope. Keeping it apart
-    from ``SessionRecord`` lets a session that mixes models, such as a
-    completion model and an embedding model, attribute spend to each one in
-    ``GET /api/v1/sessions/cost-by-model``. That endpoint joins back to the
-    session row for visibility and its time range.
-
-    ``kind`` is a ``UsageKind`` value. An ``embedding`` row stores its input
-    tokens in ``tokens_in`` and keeps ``tokens_out`` at 0.
+    Written by ``accumulate_usage`` for LLM and embedding calls inside a tracked
+    session scope. Kept apart from ``SessionRecord`` so a session that mixes models
+    (e.g. a completion model and an embedding model) can attribute cost to each in
+    ``GET /api/v1/sessions/cost-by-model``. ``kind`` is a ``UsageKind``; embedding
+    rows store input tokens in ``tokens_in`` and leave ``tokens_out`` at 0.
     """
 
     __tablename__ = "session_model_usage"
