@@ -240,6 +240,7 @@ async def test_real_git_rejects_self_signed_server(monkeypatch, tmp_path, inheri
         def do_GET(self):
             requests.append(self.path)
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *args):
@@ -265,7 +266,8 @@ async def test_real_git_rejects_self_signed_server(monkeypatch, tmp_path, inheri
             ["ls-remote", url], env={**env, "GIT_SSL_CAINFO": str(cert_file)}
         )
         assert code != 0  # The fixture serves 404, not a Git repository.
-        assert "not found" in stderr.lower()
+        # Reaching the handler proves TLS succeeded. Git's final error text
+        # differs between OpenSSL and Windows Schannel (including TLS shutdown).
         assert len(requests) == 1
     finally:
         server.shutdown()

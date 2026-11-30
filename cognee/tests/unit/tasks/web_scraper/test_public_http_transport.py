@@ -536,12 +536,15 @@ async def test_unreachable_first_address_leaves_budget_for_second(monkeypatch):
 async def test_robots_policy_denial_is_not_treated_as_missing_robots(
     monkeypatch, client_parts, method
 ):
-    from cognee.tasks.web_scraper.default_url_crawler import DefaultUrlCrawler
+    from cognee.tasks.web_scraper import default_url_crawler as crawler_module
 
+    # Some unit-test platforms omit the optional scraping extra. Enable the
+    # robots path; the refusal must happen before any parser is used.
+    monkeypatch.setattr(crawler_module, "Protego", object())
     transport, records, _ = client_parts
     resolve = AsyncMock(return_value=[ipaddress.ip_address("10.0.0.1")])
     monkeypatch.setattr(ssrf, "_resolve_host_ips", resolve)
-    crawler = DefaultUrlCrawler()
+    crawler = crawler_module.DefaultUrlCrawler()
     async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
         crawler._client = client
         with pytest.raises(ssrf.SSRFProtectionError):
