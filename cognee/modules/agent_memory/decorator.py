@@ -99,7 +99,8 @@ def agent_memory(
             ``"main_dataset"``. With ``with_memory``, the user needs both read and write
             permission on exactly one dataset with this name.
         session_trace_summary: Store a one-line LLM summary of the return value as each
-            step's ``session_feedback``. This costs one extra LLM call per call and runs only
+            step's ``session_feedback``. Defaults to ``False`` (earlier releases defaulted to
+            ``True``). This costs one extra LLM call per call and runs only
             when ``CACHING`` and ``AUTO_FEEDBACK`` are on. Otherwise the step stores the
             status line. Graph persistence and ``improve()`` do not depend on it: they use the
             stored return value when only the status line exists.
