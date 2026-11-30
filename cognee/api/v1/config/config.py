@@ -302,7 +302,8 @@ class config:
         ----------
         graph_database_provider : str
             Built-in names: 'kuzu'/'ladybug' (embedded, file-based), 'kuzu-remote'/
-            'ladybug-remote', 'neo4j', 'turso', and 'postgres_demo' (not for production).
+            'ladybug-remote', 'neo4j', 'turso', and 'postgres_demo' or its alias 'postgres'
+            (not for production).
             Names registered with ``use_graph_adapter`` are also accepted. An unknown name
             raises ``OSError`` when the graph engine is created, not here.
         """
@@ -335,8 +336,8 @@ class config:
 
         This and the other ``kuzu_*`` settings apply to the embedded 'kuzu'/'ladybug'
         graph providers, in-process or in the subprocess worker. ``0`` keeps Kuzu's
-        internal default (one per CPU). Accepts ``int`` or a string of digits; the CLI path (``config set``) always passes
-        strings.
+        internal default (one per CPU). Accepts ``int`` or a string of digits; the CLI
+        path (``config set``) always passes strings.
         """
         graph_config = get_graph_config()
         graph_config.kuzu_num_threads = _coerce_int(
