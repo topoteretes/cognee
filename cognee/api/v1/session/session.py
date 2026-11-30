@@ -67,9 +67,10 @@ async def get_session(
     last_n: int | None = None,
     user: User | None = None,
 ) -> list[SessionQAEntry]:
-    """Return a session's Q&A entries, the turns session-aware answers stored.
+    """Return a session's Q&A entries.
 
-    Each entry carries the question, context and answer, its ``qa_id``, any
+    These are the turns stored in the session, by session-aware answers or by
+    ``remember()`` QA entries. Each entry carries the question, context and answer, its ``qa_id``, any
     feedback, and the graph node and edge ids the answer used. Pass the
     ``qa_id`` to ``add_feedback`` to rate a turn. ``improve()`` reads the same
     turns to apply those ratings to the graph.
@@ -138,7 +139,8 @@ async def add_feedback(
     runs with this session on a graph backend that supports feedback weights,
     it moves the ``feedback_weight`` of the nodes and edges that answer used
     toward the rating. Graph retrieval in ``recall()`` and ``search()`` blends
-    those weights into ranking when called with ``feedback_influence`` > 0. An
+    those weights into ranking when ``feedback_influence`` (or the
+    ``DEFAULT_FEEDBACK_INFLUENCE`` default) is > 0. An
     explicit score here takes precedence over a rating inferred from the user's
     next message.
 
