@@ -189,17 +189,20 @@ async def run_tasks(
 ):
     """Run a pipeline over a dataset as ONE logical run.
 
-    This is the engine behind ``add`` and ``cognify`` pipelines: callers supply tasks and data,
-    and the run handles the lifecycle below. It runs inside the dataset's database context: with
-    backend access control enabled, graph and vector engines resolve to this dataset's databases,
-    and ``llm_config`` and ``embedding_config``, when given, override the LLM and embedding
-    settings for the run. In this process, data items run concurrently, at most
-    ``data_per_batch`` at a time. A task that declares a ``ctx`` parameter receives a
-    ``PipelineContext`` holding the user, dataset, data item, run id, pipeline name and a per-item
-    copy of ``extras``. The run is recorded from start to finish: its status, progress toward
-    completion ("N of M items", current stage), token usage and telemetry. It does not authorize
-    the user or lock the dataset. Callers normally go through ``run_pipeline``, which does both.
-    ``user`` defaults to the default user.
+    The engine behind the ``add`` and ``cognify`` pipelines: callers supply tasks and data.
+    The run handles:
+
+    - The dataset's database context. With backend access control enabled, graph and vector
+      engines resolve to this dataset's databases; ``llm_config`` and ``embedding_config``,
+      when given, override the LLM and embedding settings for the run.
+    - Concurrency: in this process, data items run at most ``data_per_batch`` at a time.
+    - ``ctx``: a task that declares it receives a ``PipelineContext`` with the user, dataset,
+      data item, run id, pipeline name and a per-item copy of ``extras``.
+    - The run record, start to finish: status, progress ("N of M items", current stage),
+      token usage and telemetry.
+
+    It does not authorize the user or lock the dataset; callers normally go through
+    ``run_pipeline``, which does both. ``user`` defaults to the default user.
 
     This is an async generator. It yields ``PipelineRunStarted``, then either
     ``PipelineRunCompleted``, whose ``data_ingestion_info`` holds the items' results, or
