@@ -46,7 +46,10 @@ been attempted. Partial completion is not success.
 
 `reason` in the response is a `SyncReason`: it describes the run. A separate closed
 set, `FailureReason`, says what the owner of a connection can do about a failed or
-partial sync. It is not `SyncReason`, and no route returns it yet.
+partial sync. It is not `SyncReason`, and no route returns it yet. Each sync's result
+stores it on the connection as `last_failure_reason` in `provider_metadata`, next to
+`last_sync_counts`; the key is removed when a sync records no failure, and nothing is
+stored for a connection that was disconnected or replaced while the sync ran.
 
 A host gets it from `failure_reason(counts)`, imported from
 `cognee.modules.integrations.ingestion`. It reads a sync's counts and returns one of

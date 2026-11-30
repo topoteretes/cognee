@@ -185,6 +185,47 @@ async def test_failure_reason_is_safe_and_original_error_is_preserved(progress, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,counts,expected",
+    [
+        ("ok", {"scanned": 4}, None),
+        ("degraded", {"scanned": 4, "failed": 1, "failed_auth": 1}, "reconnect"),
+        ("ok", {"scanned": 4, "failed": 2, "failed_unreadable": 2}, "item_unreadable"),
+        ("degraded", {"scanned": 4, "failed": 1}, "internal"),
+        ("degraded", {"scanned": 4, "failed": 0}, "internal"),
+    ],
+)
+async def test_a_finished_run_stores_the_failure_reason_of_its_counts(
+    progress, status, counts, expected
+):
+    async def sync_source(credential, current):
+        current.update(counts)
+        return status, current
+
+    await ingestion.run_sync("gmail", CREDENTIAL, sync_source)
+
+    assert progress.record.await_args.kwargs["reason"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (ingestion.RateLimitedError("secret token"), "rate_limited"),
+        (RuntimeError("secret document"), "internal"),
+    ],
+)
+async def test_a_raised_run_stores_a_reason_without_reading_the_message(progress, error, expected):
+    async def sync_source(credential, counts):
+        raise error
+
+    with pytest.raises(type(error)):
+        await ingestion.run_sync("gmail", CREDENTIAL, sync_source)
+
+    assert progress.record.await_args.kwargs["reason"] == expected
+
+
+@pytest.mark.asyncio
 async def test_a_refused_sync_stamps_the_connection_degraded(progress, monkeypatch):
     """SDK-832: ALLOW_HTTP_REQUESTS=false refuses the sync at track_sync's entry,
     before the body that would otherwise record the result runs."""
@@ -205,6 +246,7 @@ async def test_a_refused_sync_stamps_the_connection_degraded(progress, monkeypat
     body.assert_not_awaited()
     assert progress.record.await_args.kwargs["status"] == "degraded"
     assert progress.record.await_args.kwargs["counts"]["failed"] == 1
+    assert progress.record.await_args.kwargs["reason"] == "internal"
     assert not ingestion.sync_is_running("gmail", "account")
 
 

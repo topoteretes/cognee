@@ -483,3 +483,105 @@ async def test_a_sync_still_stamps_a_row_that_switched_from_user_owned_to_worksp
 
     assert stamped is unchanged
     assert unchanged.sync_status == "ok"
+
+
+def _record_target(provider_metadata=None):
+    existing = make_existing(USER_A, STATUS_ACTIVE, provider_metadata=provider_metadata)
+    existing.provider = PROVIDER
+    existing.provider_account_id = ACCOUNT_ID
+    return existing, make_session(existing)
+
+
+@pytest.mark.asyncio
+async def test_record_sync_result_stores_the_failure_reason():
+    from cognee.modules.integrations.credentials import (
+        LAST_FAILURE_REASON_KEY,
+        record_sync_result,
+    )
+
+    existing, session = _record_target({"installed_by": "someone"})
+    with patch(
+        "cognee.modules.integrations.credentials.get_relational_engine",
+        return_value=make_engine(session),
+    ):
+        await record_sync_result(
+            existing, status="degraded", counts={"failed": 1, "failed_auth": 1}, reason="reconnect"
+        )
+
+    assert existing.provider_metadata[LAST_FAILURE_REASON_KEY] == "reconnect"
+    assert existing.provider_metadata["installed_by"] == "someone"
+    assert existing.provider_metadata["last_sync_counts"]["failed_auth"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_successful_sync_removes_the_stored_failure_reason():
+    from cognee.modules.integrations.credentials import (
+        LAST_FAILURE_REASON_KEY,
+        record_sync_result,
+    )
+
+    existing, session = _record_target({LAST_FAILURE_REASON_KEY: "rate_limited", "other": 1})
+    with patch(
+        "cognee.modules.integrations.credentials.get_relational_engine",
+        return_value=make_engine(session),
+    ):
+        await record_sync_result(existing, status="ok", counts={"scanned": 3})
+
+    assert LAST_FAILURE_REASON_KEY not in existing.provider_metadata
+    assert existing.provider_metadata["other"] == 1
+
+
+@pytest.mark.asyncio
+async def test_record_sync_result_without_counts_still_sets_the_reason():
+    from cognee.modules.integrations.credentials import (
+        LAST_FAILURE_REASON_KEY,
+        record_sync_result,
+    )
+
+    existing, session = _record_target(None)
+    with patch(
+        "cognee.modules.integrations.credentials.get_relational_engine",
+        return_value=make_engine(session),
+    ):
+        await record_sync_result(existing, status="degraded", reason="internal")
+
+    assert existing.provider_metadata == {LAST_FAILURE_REASON_KEY: "internal"}
+
+
+@pytest.mark.asyncio
+async def test_record_sync_result_refuses_an_unknown_reason():
+    from cognee.modules.integrations.credentials import record_sync_result
+
+    existing, session = _record_target(None)
+    with (
+        patch(
+            "cognee.modules.integrations.credentials.get_relational_engine",
+            return_value=make_engine(session),
+        ),
+        pytest.raises(ValueError, match="not_a_reason"),
+    ):
+        await record_sync_result(existing, status="degraded", reason="not_a_reason")
+
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_sync_for_a_connection_that_changed_stores_no_reason():
+    from cognee.modules.integrations.credentials import (
+        LAST_FAILURE_REASON_KEY,
+        record_sync_result,
+    )
+
+    ran_for = make_existing(USER_A, STATUS_ACTIVE)
+    ran_for.provider = PROVIDER
+    ran_for.provider_account_id = ACCOUNT_ID
+    current = make_existing(USER_A, STATUS_REVOKED, provider_metadata={"x": 1})
+    session = make_session(current)
+    with patch(
+        "cognee.modules.integrations.credentials.get_relational_engine",
+        return_value=make_engine(session),
+    ):
+        stamped = await record_sync_result(ran_for, status="degraded", reason="reconnect")
+
+    assert stamped is None
+    assert LAST_FAILURE_REASON_KEY not in current.provider_metadata

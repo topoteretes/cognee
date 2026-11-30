@@ -128,6 +128,7 @@ async def test_empty_selection_does_not_require_a_connector_or_token(sync_mocks)
     assert sync_mocks.record.await_args.kwargs == {
         "status": "ok",
         "counts": {"scanned": 0, "skipped": 0, "failed": 0},
+        "reason": None,
     }
 
 
@@ -161,6 +162,7 @@ async def test_one_failed_source_does_not_prevent_remaining_folders(failure, syn
     assert sync_mocks.record.await_args.kwargs == {
         "status": "degraded",
         "counts": {"scanned": 0, "skipped": 0, "failed": 1, "failed_ingestion": 1},
+        "reason": "internal",
     }
 
 

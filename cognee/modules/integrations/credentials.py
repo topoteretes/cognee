@@ -21,6 +21,7 @@ from sqlalchemy import and_, or_, select, update
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.locks.loop_agnostic_lock import LoopAgnosticLock
 from cognee.modules.integrations.crypto import decrypt_credentials, encrypt_credentials
+from cognee.modules.integrations.failure_reasons import FAILURE_REASONS, FailureReason
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,9 @@ STATUS_REVOKED = "revoked"
 # Who revoked a connection (``IntegrationCredential.revoked_by``).
 REVOKED_BY_OWNER: Final = "owner"
 REVOKED_BY_PROVIDER: Final = "provider"
+# The ``provider_metadata`` key holding why the last sync failed (a ``FailureReason``). It is
+# absent while the last recorded sync recorded no failure.
+LAST_FAILURE_REASON_KEY: Final = "last_failure_reason"
 
 
 class CredentialInactiveError(RuntimeError):
@@ -543,6 +547,7 @@ async def record_sync_result(
     skipped: int | None = None,
     failed: int | None = None,
     counts: dict[str, int] | None = None,
+    reason: FailureReason | None = None,
 ) -> IntegrationCredential | None:
     """Stamp when a connector last synced a connection and how it went.
 
@@ -577,7 +582,16 @@ async def record_sync_result(
     sync result has nothing to do with the token. Best-effort by contract —
     the caller is a detached background task and a failed stamp must never
     take down a sync that otherwise worked.
+
+    ``reason`` is why the sync failed, one of ``FAILURE_REASONS``, stored as
+    ``provider_metadata[LAST_FAILURE_REASON_KEY]``. ``None`` removes the key, so a reason
+    cannot outlive a recovery; it is written on every call that reaches the write, with or
+    without counts. It is validated before the best-effort block below, so an unknown value
+    raises here instead of being logged and swallowed. Nothing is written for a connection
+    that is gone or owned by someone else, and so no reason is stored for it.
     """
+    if reason is not None and reason not in FAILURE_REASONS:
+        raise ValueError(f"{reason!r} is not one of the failure reasons {FAILURE_REASONS}")
     try:
         # Read from the object inside the guard, not above it: this can run
         # from inside an ``except`` block (see ``sync_drive``), and anything
@@ -621,16 +635,20 @@ async def record_sync_result(
 
             current.last_synced_at = datetime.now(timezone.utc)
             current.sync_status = status
+            metadata = dict(current.provider_metadata or {})
             if counts is not None or any(value is not None for value in (scanned, skipped, failed)):
-                current.provider_metadata = {
-                    **(current.provider_metadata or {}),
-                    "last_sync_counts": {
-                        "scanned": scanned if scanned is not None else 0,
-                        "skipped": skipped if skipped is not None else 0,
-                        "failed": failed if failed is not None else 0,
-                        **(counts or {}),
-                    },
+                metadata["last_sync_counts"] = {
+                    "scanned": scanned if scanned is not None else 0,
+                    "skipped": skipped if skipped is not None else 0,
+                    "failed": failed if failed is not None else 0,
+                    **(counts or {}),
                 }
+            if reason is None:
+                metadata.pop(LAST_FAILURE_REASON_KEY, None)
+            else:
+                metadata[LAST_FAILURE_REASON_KEY] = reason
+            if metadata != (current.provider_metadata or {}):
+                current.provider_metadata = metadata
             await db.commit()
             await db.refresh(current)
             return current
