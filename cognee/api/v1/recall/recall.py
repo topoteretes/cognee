@@ -537,7 +537,13 @@ async def recall(
     ``SKILL_GATE_ENABLED=false`` turns it off.
 
     When ``cognee.serve()`` has connected a remote Cognee server, the call goes to that
-    server and returns its results.
+    server and returns its results. Only the query, ``query_type``, dataset, ``top_k``,
+    ``scope``, ``system_prompt``, node filter, session, ``only_context``, ``verbose``,
+    ``include_references``, ``response_model`` and tool/code arguments are sent;
+    ``llm_config``, ``embedding_config``, ``auto_route``, ``user``,
+    ``system_prompt_path``, ``node_name_filter_operator``, the graph tuning arguments
+    and the rest of ``retriever_specific_config`` are dropped, and the server applies
+    its own settings.
 
     Args:
         query_text: Natural-language query.
@@ -560,7 +566,8 @@ async def recall(
             ``"session"`` (keyword-ranked QA entries of the session),
             ``"trace"`` (keyword-ranked agent trace steps), ``"session_context"``
             (distilled session guidance plus the latest session summary),
-            ``"session_first"`` (session, then graph only if the session had no hit),
+            ``"session_first"`` (session first; a session hit ends the recall there,
+            skipping the graph and any source listed after it),
             ``"all"`` (graph, session, trace and session_context), ``"tools"`` and
             ``"code"``. ``"tools"`` and ``"code"`` are never implied by ``"auto"`` or
             ``"all"``. Unknown names raise ``ValueError``.
@@ -598,6 +605,7 @@ async def recall(
             source chunks) to graph completions that support them.
         llm_config, embedding_config: Per-call provider overrides for the graph
             lane; ``llm_config`` also decides which search types the router can use.
+            Local only: not sent under ``serve()``.
         tool_connections: Names of authorized external database connections
             for the ``"tools"`` scope. ``None`` uses every connection visible
             to the user. Only consulted when ``scope`` includes ``"tools"``
@@ -619,8 +627,9 @@ async def recall(
             contribute nothing rather than failing the recall.
 
     Returns:
-        One merged list, lane by lane in ``scope`` order with ``"skills"`` entries
-        last, each entry tagged with ``source``:
+        One merged list, lane by lane in the resolved source order (``"session_first"``
+        puts session and graph first; ``"tools"`` with ``tools_trigger="on_empty"`` runs
+        last), with ``"skills"`` entries last, each entry tagged with ``source``:
         ``"graph"``, ``"session"``, ``"trace"``, ``"session_context"``,
         ``"tools"``, ``"code"``, ``"skills"``, or ``"system"`` for memory-state
         markers. Lanes with nothing to contribute add nothing.
@@ -629,8 +638,8 @@ async def recall(
         CogneeValidationError: Cognee has no database or default user yet when the
             graph or code lane runs; the two
             ``response_model`` values conflict; ``tools_trigger`` is invalid;
-            ``code_query`` was given without the ``"code"`` scope; or ``"tools"`` was
-            requested while tool calls are disabled.
+            ``code_query`` was given without the ``"code"`` scope; or the ``"tools"`` lane
+            runs while tool calls are disabled.
         DatasetNotFoundError: When the graph or code lane runs, a name in
             ``datasets`` did not resolve to a dataset the user owns.
         PermissionDeniedError: When the graph or code lane runs, the user cannot
