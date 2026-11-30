@@ -10,7 +10,7 @@ listing and the sync itself are stand-ins.
 import asyncio
 import base64
 import importlib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
@@ -28,6 +28,7 @@ from fastapi.testclient import TestClient
 
 from cognee_connector_slack import source as slack_source_module
 from cognee_connector_slack.cognee_host import adapter
+from cognee_connector_slack.cognee_host import options as options_module
 from cognee_connector_slack.cognee_host.adapter import SlackIntegration, access_token_for
 
 
@@ -527,3 +528,124 @@ def test_a_state_signed_with_the_slack_signing_secret_is_refused(monkeypatch, in
 
     assert not isinstance(fields, tuple)
     assert not hasattr(integration, "state_signing_secret")
+
+
+# --- the history bound (SDK-1782) ---
+
+
+def stateful(metadata):
+    """``change_provider_metadata`` over one dict, the way the store merges a patch."""
+
+    async def change(provider, account_id, compute):
+        metadata.update(compute(metadata))
+        return SimpleNamespace(provider_account_id=account_id, provider_metadata=metadata)
+
+    return change
+
+
+def test_the_owner_saves_a_history_bound_and_an_unchanged_save_starts_no_sync(client, monkeypatch):
+    monkeypatch.setattr(options_module, "_today", lambda: date(2026, 11, 30))
+    sync_now = AsyncMock()
+    monkeypatch.setattr(supported_integrations["slack"], "sync_now", sync_now)
+    credential = make_credential(["C1"])
+    stored = credential.provider_metadata
+
+    def put(options):
+        body = {"resourceIds": ["C1"], **({} if options is None else {"options": options})}
+        return client.put("/api/v1/integrations/slack/resources", json=body)
+
+    with (
+        connected(credential),
+        patch.object(_router_module, "change_provider_metadata", stateful(stored)),
+    ):
+        thirty = put({"history_since": 30})
+        sent_back = put({"history_since": "2026-10-31"})
+        left_out = put(None)
+        everything = put({"history_since": "all"})
+        everything_again = put(everything.json()["options"])
+        cleared = put({})
+
+    assert thirty.json()["options"] == {"history_since": "2026-10-31"}
+    assert sent_back.status_code == left_out.status_code == 200
+    assert left_out.json()["options"] == {"history_since": "2026-10-31"}
+    assert everything.json()["options"] is None
+    assert everything_again.status_code == 200, "what the owner got back is a valid save"
+    assert cleared.json()["options"] is None
+    assert stored["sync_options"] is None
+    assert options_module.history_since(stored) is None, "a cleared bound reads everything"
+    # The bound saved and "all" are two changes; the same day sent back, an omitted ``options``
+    # and {} after "all" (both no bound) start nothing.
+    assert sync_now.call_count == 2
+
+
+def test_a_history_bound_that_is_not_a_preset_or_a_day_is_refused_and_not_stored(client):
+    update = AsyncMock()
+    with (
+        connected(make_credential(["C1"])),
+        patch.object(_router_module, "change_provider_metadata", update),
+    ):
+        responses = [
+            client.put(
+                "/api/v1/integrations/slack/resources",
+                json={"resourceIds": ["C1"], "options": options},
+            )
+            for options in (
+                {"history_since": "30"},
+                {"history_since": 45},
+                {"history_since": "1761868800"},
+                {"history_since": "2999-01-01"},
+                {"days": 30},
+            )
+        ]
+
+    assert [response.status_code for response in responses] == [422] * 5
+    assert "UTC day, YYYY-MM-DD" in responses[0].json()["detail"]
+    assert "30, 60, 180, 365" in responses[1].json()["detail"]
+    assert "later than today" in responses[3].json()["detail"]
+    assert "Supported: history_since" in responses[4].json()["detail"]
+    update.assert_not_awaited()
+
+
+def test_the_picker_returns_the_saved_bound_and_none_for_a_connection_that_never_chose(client):
+    chosen = make_credential(["C1"], metadata={"sync_options": {"history_since": "2026-10-31"}})
+    never = make_credential(["C1"])
+
+    with_bound, _ = picker(client, chosen)
+    without, _ = picker(client, never)
+
+    assert with_bound.json()["options"] == {"history_since": "2026-10-31"}
+    assert without.json()["options"] is None
+
+
+def test_a_reconnect_installation_never_carries_the_bound_so_the_merge_keeps_it():
+    """The store merges the installation's keys over the stored ones: a key the installation
+    does not carry stays as it was."""
+    installation = SlackIntegration().parse_installation(
+        {"team": {"id": TEAM}, "access_token": "xoxb", "authed_user": {"id": "U1"}}
+    )
+
+    assert "sync_options" not in installation.provider_metadata
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_by_the_owner_keeps_the_saved_bound_in_the_real_store(credential_db):
+    from cognee.modules.integrations import credentials as store
+    from cognee.modules.integrations.connect import complete_installation
+
+    class Slack(SlackIntegration):
+        async def exchange_code(self, code):
+            return {"team": {"id": TEAM}, "access_token": "xoxb", "authed_user": {"id": "U1"}}
+
+    await complete_installation(Slack(), code="first", user_id=USER_ID)
+    await store.upsert_credential(
+        provider="slack",
+        provider_account_id=TEAM,
+        user_id=USER_ID,
+        token_payload={"access_token": "xoxb"},
+        provider_metadata={"sync_options": {"history_since": "2026-10-31"}},
+    )
+
+    await complete_installation(Slack(), code="reconnect", user_id=USER_ID)
+
+    row = await store.get_credential_by_account("slack", TEAM)
+    assert row.provider_metadata["sync_options"] == {"history_since": "2026-10-31"}

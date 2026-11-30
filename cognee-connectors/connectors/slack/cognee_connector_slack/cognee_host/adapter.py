@@ -1,6 +1,6 @@
 """Slack as an ``OAuthIntegration`` adapter.
 
-Copied from cognee.modules.integrations.slack.adapter (cognee dev, 2026-11-12).
+Copied from cognee.modules.integrations.slack.adapter (cognee dev, 2026-11-30).
 
 Wraps the already-tested free functions in
 :mod:`cognee_connector_slack.cognee_host.oauth` behind the generic contract so
@@ -31,6 +31,7 @@ from sqlalchemy import update
 
 from cognee_connector_slack.cognee_host import oauth as _oauth
 from cognee_connector_slack.cognee_host.channels import list_channels
+from cognee_connector_slack.cognee_host.options import SlackSyncOptions
 from cognee_connector_slack.cognee_host.remember_message import forget_remembered
 from cognee_connector_slack.cognee_host.sync import (
     _CHANNEL,
@@ -72,6 +73,7 @@ class SlackIntegration(OAuthIntegration):
     provider = "slack"
     settings_cls = SlackSettings
     resource_selection_key = SELECTION_KEY
+    sync_options_model = SlackSyncOptions
     # Nothing syncs until the user picks channels: channel history costs LLM tokens.
     resource_selection_allows_all = False
 
