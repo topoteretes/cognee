@@ -56,8 +56,9 @@ async def forget(
     A dataset target needs ``delete`` permission, checked before any of its
     data is touched; ``everything`` covers only the datasets the user may
     delete. Dataset-scoped deletes take the same per-dataset lock as
-    pipeline runs, so they wait for an in-flight cognify on that dataset rather
-    than racing it. After ``cognee.serve()`` the call is forwarded to the
+    pipeline runs, so they wait for an in-flight cognify on that dataset in
+    the same process rather than racing it; the lock does not reach other
+    processes or workers. After ``cognee.serve()`` the call is forwarded to the
     connected instance, which authenticates the request itself (``user`` is not
     sent).
 
