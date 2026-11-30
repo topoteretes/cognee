@@ -1,4 +1,13 @@
-"""SQLAlchemy models for session lifecycle."""
+"""Relational tables behind session tracking, usage accounting and the sessions API.
+
+``SessionRecord`` holds one dashboard row per session and ``SessionModelUsage`` splits
+that session's spend by model. Cognee writes both: SessionManager activity, remember()
+and session capture keep the session row alive, and LLM and embedding calls made
+inside a ``track_session_usage`` scope (recall, improve, session turns) add their
+token and cost counts. The ``/api/v1/sessions`` endpoints read these tables for
+session lists, status stats and cost breakdowns without scanning the session cache,
+and ``delete_session`` removes a session's rows from both tables.
+"""
 
 from datetime import datetime, timezone
 
@@ -8,19 +17,29 @@ from cognee.infrastructure.databases.relational import Base
 
 
 class SessionRecord(Base):
-    """One row per (user, session_id).
+    """Lifecycle and usage totals for one session, keyed by (user_id, session_id).
 
-    Narrow by design: lifecycle + aggregate counters only. The QA
-    entries and trace steps themselves live in the session cache
-    (Redis / FS) and are referenced here only indirectly via
-    ``session_id`` (which is a string, not a FK — cache IDs aren't
-    FK-able).
+    The same caller-chosen ``session_id`` under two users is two sessions. The
+    row holds only lifecycle and aggregate counters. The QA entries and trace
+    steps live in the session cache (Redis / FS) and are linked only by
+    ``session_id``, a string rather than a foreign key.
 
-    Status is stored as a string but treated as an enum at the app
-    layer (see ``SessionStatus``). The ``abandoned`` transition is
-    inferred at read time from ``last_activity_at`` rather than
-    written — a running session that's been idle past the threshold
-    is reported as abandoned without any sweeper touching the row.
+    ``dataset_id`` widens what the row reaches. Users with read permission on
+    that dataset can see the session through the sessions API. Dataset-scoped
+    session deletion and invalidation also find the session through it. It is
+    filled when the first writer that knows the dataset touches the row, and it
+    stays null for sessions with no dataset.
+
+    Status is stored as a string and treated as ``SessionStatus`` by the app.
+    ``running`` is the default; ``completed`` and ``failed`` are written by
+    ``mark_ended`` and freeze the row's counters and activity time. ``abandoned``
+    is never written: a running session idle longer than
+    ``SESSION_ABANDON_AFTER_SECONDS`` (default 30 min) is reported as abandoned
+    at read time, so no sweeper job is needed.
+
+    LLM token counts are exact when the LLM path exposes provider usage and are
+    estimated from text length otherwise. Costs come from Cognee's rough
+    pricing table, and models missing from it add $0.
     """
 
     __tablename__ = "session_records"
@@ -76,6 +95,11 @@ class SessionRecord(Base):
     last_model = Column(Text, nullable=True)
 
     def to_dict(self) -> dict:
+        """Return the row as JSON-ready values: UUIDs as strings, timestamps as ISO 8601.
+
+        ``status`` is the stored value, so it never reads ``abandoned``. Session
+        listings add the computed ``effective_status`` next to it.
+        """
         started = getattr(self, "started_at", None)
         last_act = getattr(self, "last_activity_at", None)
         ended = getattr(self, "ended_at", None)
@@ -100,13 +124,17 @@ class SessionRecord(Base):
 
 
 class SessionModelUsage(Base):
-    """Per-(session, user, model) token + cost aggregate.
+    """Token and cost totals for one model within one session, keyed by (session, user, model).
 
-    Populated by ``accumulate_usage`` when an LLM call fires inside a
-    tracked session scope. Normalizing this out of ``SessionRecord``
-    lets mixed-model sessions (e.g. embedding calls + completion calls
-    on different models) attribute cost correctly in
-    ``GET /api/v1/sessions/cost-by-model``.
+    ``accumulate_usage`` upserts this row for each named-model LLM or embedding
+    call that records usage inside a tracked session scope. Keeping it apart
+    from ``SessionRecord`` lets a session that mixes models, such as a
+    completion model and an embedding model, attribute spend to each one in
+    ``GET /api/v1/sessions/cost-by-model``. That endpoint joins back to the
+    session row for visibility and its time range.
+
+    ``kind`` is a ``UsageKind`` value. An ``embedding`` row stores its input
+    tokens in ``tokens_in`` and keeps ``tokens_out`` at 0.
     """
 
     __tablename__ = "session_model_usage"
@@ -129,6 +157,7 @@ class SessionModelUsage(Base):
     )
 
     def to_dict(self) -> dict:
+        """Return the row as JSON-ready values: UUIDs as strings, timestamps as ISO 8601."""
         updated = getattr(self, "updated_at", None)
         return {
             "session_id": self.session_id,
