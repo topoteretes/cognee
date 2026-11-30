@@ -254,7 +254,9 @@ baml = ["baml-py (==0.206.0)"]
 # The legacy structured-output framework (STRUCTURED_OUTPUT_FRAMEWORK=instructor). Not in
 # the default call path, and it caps openai at <3, so it stays out of the core install.
 instructor = ["instructor>=1.9.1,<1.15.3"]
+llm-call-scrubbing = ["scrubadub>=2.0.1,<3"]
 dev = [
+    "cognee[llm-call-scrubbing]",
     # The legacy LLM adapters' unit tests build the instructor client.
     "instructor>=1.9.1,<1.15.3",
     # The Azure Blob Storage unit tests and type checks import adlfs and azure-core.
