@@ -499,8 +499,8 @@ async def cognify(
                           If False, waits for completion before returning.
                           Use each run's pipeline_run_id from the return value to monitor
                           progress. A failure after a run has started lands on its run
-                          record instead of raising; setup failures (e.g. permission or
-                          dataset not found) still raise.
+                          record instead of raising; setup failures (e.g. no write
+                          permission, or no dataset to process) still raise.
         incremental_loading: Skip data items this pipeline already completed in the dataset,
                           so re-running cognify after ``add()`` processes only new or changed
                           items. ``data_cache`` has the same effect: items are reprocessed
@@ -515,8 +515,8 @@ async def cognify(
                           step after a completed run raise ``AfterRunHookError``. False
                           returns errored runs as ``PipelineRunErrored`` and the after-run
                           failure as ``after_run_error``, and re-raises run-level exceptions
-                          unwrapped. Typed cognee API errors (e.g. permission or dataset not
-                          found) raise unchanged either way.
+                          unwrapped. Typed cognee API errors (e.g. no write permission, or
+                          no dataset to process) raise unchanged either way.
         custom_prompt: Optional custom prompt string to use for entity extraction and graph generation.
                       If provided, this prompt will be used instead of the default prompts for
                       knowledge graph extraction. The prompt should guide the LLM on how to
