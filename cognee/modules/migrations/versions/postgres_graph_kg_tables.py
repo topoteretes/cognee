@@ -54,11 +54,19 @@ The runner holds its cross-process migration lock around the chain, but a proces
 an older release may still write to the previous tables while they are copied. Such a
 write is caught before anything is dropped: the last transaction takes the previous
 layout's graph write lock and an exclusive lock on every table it drops (so no write is
-in flight or can start until it ends, and a later one fails on the missing tables), and
-counts, in the same scan as each table's rows, the row versions written by a
-transaction that ran after the conversion started. Any such row version, or a count
-that differs, means the copy cannot be trusted: nothing is dropped, the new tables are
-emptied and the next run copies again.
+in flight or can start until it ends), and counts, in the same scan as each table's
+rows, the row versions written by a transaction that had not committed when the
+conversion started: one that was running then, or a later one. Transactions that
+committed before the start do not count, however long another transaction has been
+open on the server. Any such row version, or a count that differs, means the copy
+cannot be trusted: nothing is dropped, the new tables are emptied and the next run
+copies again.
+
+The last transaction also marks the schema as converted (``kg_current_layout``, the
+mark ``PostgresDemoAdapter`` reads). A process of an older release that opens the
+dataset afterwards creates its tables again, empty: with the mark there, the adapter
+serves the converted graph and this migration leaves the schema alone. What such a
+process writes stays in its own tables.
 
 There is no way back: a downgrade would have to rebuild properties only Python
 rebuilds, so the entry has no ``down``. The SQL is a frozen snapshot: nothing is
@@ -167,6 +175,9 @@ _LOOKUP_INDEXES = (
     ("kg_edge_ref_source_idx", "kg_edge_ref (source)"),
     ("kg_edge_ref_run_idx", "kg_edge_ref (run)"),
 )
+
+# The adapter's mark of a schema whose graph is in the current layout.
+_MARK_CURRENT_LAYOUT = "CREATE TABLE IF NOT EXISTS kg_current_layout ()"
 
 _HAS_TABLE = """
     SELECT EXISTS (
@@ -720,19 +731,25 @@ async def _start(conversion: _Conversion) -> None:
         await connection.execute(text(_SAVE_FOREIGN_KEYS))
         for table, name in (await connection.execute(text(_SAVED_FOREIGN_KEYS))).all():
             await connection.execute(text(f"ALTER TABLE {table} DROP CONSTRAINT {_quote(name)}"))
-        # Every transaction that may still write the previous tables has an id from here on:
-        # the last transaction tells their row versions from the ones the copy read.
+        # The last transaction tells the row versions written by a transaction that had
+        # not committed here from the ones the copy read.
         await connection.execute(text(_NOTE_START))
 
 
-# The oldest transaction id still running when the conversion starts (the low 32 bits,
-# as row versions carry it): a row version of the previous tables written by any
-# transaction that ran after the copy began has this id or a later one, this id
-# included (it is a writer that was already running at the start).
+# The transactions that had not committed when the conversion starts, from its snapshot:
+# the first id not yet given out, then every id still running (the low 32 bits, as row
+# versions carry them). A row version of the previous tables that the copy may not have
+# read was written by one of those running transactions or by a later one. A snapshot
+# lists top-level transactions only, which is enough: no release's writer of the
+# previous tables opens a savepoint.
 _NOTE_START = """
     INSERT INTO kg_conversion (step, last_key, done)
-    VALUES ('started', ARRAY[((pg_snapshot_xmin(pg_current_snapshot())::text::bigint
-                               % 4294967296)::text)], true)
+    SELECT 'started',
+           ARRAY[(pg_snapshot_xmax(s)::text::bigint % 4294967296)::text]
+           || ARRAY(SELECT (running::text::bigint % 4294967296)::text
+                    FROM pg_snapshot_xip(s) AS running),
+           true
+    FROM pg_current_snapshot() AS s
 """
 # The foreign keys of the new tables, saved as (table, name, definition) before they
 # are dropped for the copy.
@@ -792,26 +809,31 @@ async def _count(connection: AsyncConnection, statement: str) -> int:
     return int((await connection.execute(text(statement))).scalar())
 
 
-async def _old_count(connection: AsyncConnection, table: str, started: str) -> tuple[int, int]:
-    """Rows of a previous table, and how many of them a transaction after the start wrote.
+async def _old_count(
+    connection: AsyncConnection, table: str, started: list[str]
+) -> tuple[int, int]:
+    """Rows of a previous table, and how many of them a transaction that had not
+    committed at the start wrote.
 
     An insert or an update leaves such a row version; a delete changes the count.
-    One scan for both. A row version counts when its ``xmin`` lies from ``started``
-    (included: the writer that was already running at the start) up to now. ``age``
-    is the distance back from now, modulo 2^32 as a signed number, so the lower
-    bound keeps out a row whose raw ``xmin`` (a frozen row keeps it) is more than
+    One scan for both. ``started`` is what ``_NOTE_START`` kept: the first id not yet
+    given out at the start, then the ids running then. A row version counts when its
+    ``xmin`` is one of the running ids, or lies from the first id not given out up to
+    now. ``age`` is the distance back from now, modulo 2^32 as a signed number, so the
+    lower bound keeps out a row whose raw ``xmin`` (a frozen row keeps it) is more than
     2^31 transactions old, whose age is negative. A frozen row whose raw ``xmin`` is
-    a whole wraparound old can fall in the window by chance; that run is refused,
-    and the next run's window is a different one.
+    a whole wraparound old can count by chance; that run is refused, and the next
+    run's ids are different ones.
     """
     row = (
         await connection.execute(
             text(
                 "SELECT count(*), count(*) FILTER (WHERE age(xmin) BETWEEN 0 "
-                "AND age(CAST(CAST(:started AS text) AS xid))) "
+                "AND age(CAST(CAST(:next AS text) AS xid)) "
+                "OR CAST(xmin AS text) = ANY(CAST(:running AS text[]))) "
                 f"FROM {table}"
             ),
-            {"started": started},
+            {"next": started[0], "running": started[1:]},
         )
     ).one()
     return int(row[0]), int(row[1])
@@ -852,10 +874,10 @@ async def _finish(conversion: _Conversion) -> None:
     """Check the copy against the previous tables and drop them, in one transaction.
 
     The transaction first takes the graph write lock and an exclusive lock on every
-    table it drops, so no write to them is in flight or can start before it ends (a
-    writer of the previous layout then fails on the missing tables). It then counts
-    each previous table and, in the same scan, the row versions a transaction after the
-    conversion's start wrote. Any such row version, or a count that differs from the
+    table it drops, so no write to them is in flight or can start before it ends. It
+    then counts each previous table and, in the same scan, the row versions written by
+    a transaction that had not committed at the conversion's start. Any such row
+    version, or a count that differs from the
     new rows', means something wrote to the previous tables while they were copied:
     nothing is dropped, the new tables are emptied and the next run copies again.
     """
@@ -870,7 +892,7 @@ async def _finish(conversion: _Conversion) -> None:
             )
             started = (
                 await connection.execute(
-                    text("SELECT last_key[1] FROM kg_conversion WHERE step = 'started'")
+                    text("SELECT last_key FROM kg_conversion WHERE step = 'started'")
                 )
             ).scalar()
             counted, problems = [], []
@@ -895,6 +917,7 @@ async def _finish(conversion: _Conversion) -> None:
             for table in dropped:
                 await connection.execute(text(f"DROP TABLE {_quote(table)}"))
             await connection.execute(text("DROP TABLE kg_conversion"))
+            await connection.execute(text(_MARK_CURRENT_LAYOUT))
             if not left_out:
                 await connection.execute(text("DROP TABLE kg_conversion_left_out"))
     except _WrittenDuringConversion as error:
@@ -962,10 +985,17 @@ def _postgres_engine(engine_owner) -> AsyncEngine | None:
 
 async def convert_schema(engine: AsyncEngine) -> None:
     """Convert the previous graph tables in the engine's current schema, when
-    ``graph_node`` is there; otherwise a no-op."""
+    ``graph_node`` is there and the schema is not marked as converted; otherwise a no-op."""
     async with engine.connect() as connection:
         schema = (await connection.execute(text("SELECT current_schema()"))).scalar()
         if schema is None or not await _has_table(connection, "graph_node"):
+            return
+        if await _has_table(connection, "kg_current_layout"):
+            logger.warning(
+                "Schema %r is in the current layout and also holds tables of the previous "
+                "one, which a process of an older release created: they are left as they are.",
+                schema,
+            )
             return
     logger.info("Converting the graph of schema %r to the kg_* tables.", schema)
     await _convert(_Conversion(engine, schema))

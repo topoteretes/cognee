@@ -63,3 +63,13 @@ def test_words_are_letters_and_digits_and_stop_words_do_not_count():
     assert relation_text_matches("Who joined in 2021?", ["joined on 2021-03-14"]) == [1.0]
     assert relation_text_matches("what is it?", ["anything"]) == [0.0]
     assert relation_text_matches("Oslo", ["Osloville"]) == [0.0]
+
+
+def test_a_match_that_lowercases_to_another_string_counts_as_the_query_s_word():
+    """ "İstanbul" matches "istanbul" without regard to case, and its lowercase is
+    "i̇stanbul" (with a combining dot), which is no word of the query."""
+    assert relation_text_matches("istanbul", ["Ada lives in İstanbul.", "Ada lives in Oslo."]) == [
+        1.0,
+        0.0,
+    ]
+    assert relation_text_matches("Who lives in İstanbul?", ["Ada lives in istanbul."]) != []

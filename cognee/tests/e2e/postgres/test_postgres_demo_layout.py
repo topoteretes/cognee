@@ -10,6 +10,7 @@ Requires a running Postgres (the ``DB_*`` settings). Each test works in a schema
 its own, dropped afterwards.
 """
 
+import logging
 import os
 from uuid import uuid4
 
@@ -147,15 +148,30 @@ async def test_a_dataset_schema_that_does_not_exist_is_refused():
 
 
 async def test_the_previous_layout_is_refused(store):
-    await store.initialize()
+    """A schema that held ``graph_node`` before this adapter first opened it."""
+    async with store.engine.begin() as connection:
+        await connection.execute(text("CREATE TABLE graph_node (id text PRIMARY KEY)"))
+    with pytest.raises(PostgresGraphPreviousLayoutError):
+        await store.get_graph_data()
+    with pytest.raises(PostgresGraphPreviousLayoutError):
+        await store.add_nodes([Entity(name="Ada", description="d")])
+
+
+async def test_previous_tables_created_after_the_current_layout_do_not_stop_the_graph(
+    store, caplog
+):
+    """A process of an older release opens the dataset and creates its tables again."""
+    await store.add_nodes([Entity(name="Ada", description="d")])
     async with store.engine.begin() as connection:
         await connection.execute(text("CREATE TABLE graph_node (id text PRIMARY KEY)"))
     fresh = PostgresDemoAdapter(_url(), schema=store.schema)
     try:
-        with pytest.raises(PostgresGraphPreviousLayoutError):
-            await fresh.get_graph_data()
-        with pytest.raises(PostgresGraphPreviousLayoutError):
-            await fresh.add_nodes([Entity(name="Ada", description="d")])
+        with caplog.at_level(logging.WARNING):
+            nodes, _ = await fresh.get_graph_data()
+        assert [properties["name"] for _, properties in nodes] == ["Ada"]
+        assert "older cognee release" in caplog.text
+        await fresh.add_nodes([Entity(name="Alan", description="d")])
+        assert len((await fresh.get_graph_data())[0]) == 2
     finally:
         await fresh.close()
 
@@ -638,6 +654,7 @@ async def test_the_graph_tables_hold_no_vectors(store):
     )
     assert (vector_columns, vector_indexes) == (0, 0)
     assert tables == [
+        "kg_current_layout",
         "kg_edge",
         "kg_edge_ref",
         "kg_metadata",

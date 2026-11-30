@@ -63,12 +63,16 @@ from .tables import _meta
 
 logger = get_logger(__name__)
 
-_HAS_PREVIOUS_LAYOUT = text("""
-    SELECT EXISTS (
-        SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = current_schema() AND c.relname = 'graph_node'
-    )
+# ``graph_node`` is the previous layout's node table. ``kg_current_layout`` (no columns,
+# no rows) marks a schema whose graph is in the current layout: ``initialize`` creates
+# it where it finds no ``graph_node``, and the conversion creates it as it drops the
+# previous tables. A process of an older release creates its tables again when it opens
+# the dataset; with the mark there, those are known not to hold the dataset's graph.
+_LAYOUT_TABLES = text("""
+    SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema() AND c.relname IN ('graph_node', 'kg_current_layout')
 """)
+_MARK_CURRENT_LAYOUT = text("CREATE TABLE IF NOT EXISTS kg_current_layout ()")
 
 
 async def _require_schema(connection: AsyncConnection, schema: str) -> None:
@@ -730,21 +734,39 @@ class PostgresDemoAdapter(GraphDBInterface):
                 if self.schema:
                     await _require_schema(connection, self.schema)
                 await connection.run_sync(_meta.create_all, checkfirst=True)
+                # Neither the previous layout's tables nor the mark: a schema this adapter
+                # is the first to open.
+                if not (await connection.execute(_LAYOUT_TABLES)).scalars().all():
+                    await connection.execute(_MARK_CURRENT_LAYOUT)
             self._initialized = True
 
     async def _require_current_layout(self, session: AsyncSession) -> None:
         """Raise ``PostgresGraphPreviousLayoutError`` when the schema holds the previous
-        graph tables.
+        graph tables and is not marked as being in the current layout.
 
         Such a dataset is converted by a data migration; until then it is refused rather
         than served half from one layout and half from the other. Only the answer
         "current" is kept, so a database converted while this adapter is alive is served
         from then on.
+
+        A marked schema that holds the previous tables too is served: a process of an
+        older release created them after the conversion. What that process writes stays
+        in those tables, which this release does not read, so it is logged.
         """
         if self._layout_is_current:
             return
-        if (await session.execute(_HAS_PREVIOUS_LAYOUT)).scalar():
-            raise PostgresGraphPreviousLayoutError()
+        found = (await session.execute(_LAYOUT_TABLES)).scalars().all()
+        if "graph_node" in found:
+            if "kg_current_layout" not in found:
+                raise PostgresGraphPreviousLayoutError()
+            logger.warning(
+                "The graph of schema %r is in the current layout, and the schema also holds "
+                "tables of the previous layout (graph_node and the rest): a process of an "
+                "older cognee release created them. This release does not read them, so "
+                "what that process writes is not in the graph. Stop every process of an "
+                "older release.",
+                self.schema or "public",
+            )
         self._layout_is_current = True
 
     @asynccontextmanager

@@ -633,28 +633,77 @@ async def test_a_writer_already_running_when_the_conversion_starts_is_caught(wri
 
 
 async def test_the_writer_window_keeps_out_old_and_future_row_versions(previous):
-    """The last transaction's check counts a row version from the noted start up to now.
+    """The last transaction's check counts a row version of a transaction that was running
+    at the noted start, or of one from the first id not given out then up to now.
     A view stands in for a table so that ``xmin`` can hold any id: a raw id more than
-    2^31 transactions old (negative age, as a frozen row keeps it), one just before the
-    start, the start itself, one after it, and the current one."""
+    2^31 transactions old (negative age, as a frozen row keeps it), one that was running
+    at the start, one that committed after that one began and before the start, the
+    first id not given out, one after it, and the current one."""
     async with previous.graph.engine.begin() as connection:
         now = (await connection.execute(text("SELECT pg_current_xact_id()::text::bigint"))).scalar()
-        started = (now - 100) % 2**32
+        first_free = (now - 100) % 2**32
         ids = {
             "ancient": (now - 2**31 - 1000) % 2**32,
-            "before start": (started - 1) % 2**32,
-            "start": started,
-            "after start": (started + 50) % 2**32,
+            "running at the start": (first_free - 50) % 2**32,
+            "committed before the start": (first_free - 1) % 2**32,
+            "first not given out": first_free,
+            "after the start": (first_free + 50) % 2**32,
             "now": now % 2**32,
         }
+        started = [str(first_free), str(ids["running at the start"])]
         counted = {}
         for name, xid in ids.items():
             view = "written_" + name.replace(" ", "_")
             await connection.execute(
                 text(f"CREATE TEMP VIEW {view} AS SELECT CAST('{xid}' AS xid) AS xmin")
             )
-            counted[name] = (await migration._old_count(connection, view, str(started)))[1]
-    assert counted == {"ancient": 0, "before start": 0, "start": 1, "after start": 1, "now": 1}
+            counted[name] = (await migration._old_count(connection, view, started))[1]
+    assert counted == {
+        "ancient": 0,
+        "running at the start": 1,
+        "committed before the start": 0,
+        "first not given out": 1,
+        "after the start": 1,
+        "now": 1,
+    }
+
+
+async def test_a_transaction_open_elsewhere_does_not_make_earlier_writes_look_concurrent(written):
+    """A transaction that writes nothing to the graph stays open from before the dataset's
+    last write until after the conversion. That write committed before the conversion
+    started, so it is copied and nothing is refused."""
+    previous, _ = written
+    idle = await previous.graph.engine.connect()
+    try:
+        await idle.execute(text("SELECT pg_current_xact_id()"))
+        await previous.graph.add_edges([("module:beta", "module:alpha", "imported_by", {})])
+        before = await _read_graph(previous.graph)
+        await migration.migrate(previous.context())
+    finally:
+        await idle.close()
+    assert not _OLD_TABLES & await _tables(previous.graph.engine, previous.schema)
+    assert (await _read_converted(previous))["graph"]["edges"] == before["edges"]
+
+
+async def test_previous_tables_an_older_release_creates_again_do_not_stop_a_converted_graph(
+    written,
+):
+    """After the conversion a process of an older release opens the dataset: its adapter
+    creates the previous tables again, empty. The converted graph is still served, and
+    another run of the migration changes nothing."""
+    previous, before = written
+    await migration.migrate(previous.context())
+    older = PostgresPreviousLayoutAdapter(_url(), schema=previous.schema)
+    try:
+        await older.initialize()
+    finally:
+        await older.close()
+    assert _OLD_TABLES <= await _tables(previous.graph.engine, previous.schema)
+
+    assert (await _read_converted(previous))["graph"] == before["graph"]
+    await migration.migrate(previous.context())
+    assert _OLD_TABLES <= await _tables(previous.graph.engine, previous.schema)
+    assert (await _read_converted(previous))["graph"] == before["graph"]
 
 
 async def test_a_graph_another_adapter_serves_is_left_alone_by_the_whole_chain(

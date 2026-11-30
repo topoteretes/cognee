@@ -18,6 +18,9 @@ lookups refer to nodes by integer id, and every uuid is stored once:
 ``kg_edge_ref``   one row per (edge, source ref): three integers
 ``kg_metadata``   graph-level key/value markers
 
+``kg_current_layout`` is not among them: the adapter creates it, without columns or
+rows, to mark a schema whose graph is in this layout (``adapter._LAYOUT_TABLES``).
+
 The names do not clash with the tables of the previous layout (``graph_node`` and the
 rest, in ``previous_layout.tables`` with a metadata of their own) or with pgvector
 collections, which are named ``<Class>_<field>``: a database can hold the graph and the

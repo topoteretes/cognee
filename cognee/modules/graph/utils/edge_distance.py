@@ -50,11 +50,18 @@ def relation_text_matches(query: str, relation_texts: Sequence[str]) -> list[flo
     words = query_words(query)
     if not words or not relation_texts:
         return [0.0] * len(relation_texts)
+    # Each word is a group, so a match names the query word it is: the matched text can
+    # lowercase to another string ("İstanbul" matches "istanbul" and lowercases to
+    # "i̇stanbul", with a combining dot).
+    ordered = sorted(words)
     pattern = re.compile(
-        r"(?<![^\W_])(?:" + "|".join(map(re.escape, sorted(words))) + r")(?![^\W_])",
+        r"(?<![^\W_])(?:" + "|".join(f"({re.escape(word)})" for word in ordered) + r")(?![^\W_])",
         re.IGNORECASE,
     )
-    carried = [{word.lower() for word in pattern.findall(text)} for text in relation_texts]
+    carried = [
+        {ordered[match.lastindex - 1] for match in pattern.finditer(text)}
+        for text in relation_texts
+    ]
     frequency = Counter(word for found in carried for word in found)
     count = len(relation_texts)
     weight = {
