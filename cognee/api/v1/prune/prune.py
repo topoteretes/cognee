@@ -3,7 +3,7 @@ from cognee.modules.data.deletion import prune_system as _prune_system
 
 
 class prune:
-    """Reset Cognee's local state, exposed as ``cognee.prune``.
+    """Reset Cognee's stored state, exposed as ``cognee.prune``.
 
     Use these to start from a clean slate in development, tests and examples. A full reset is
     ``await cognee.prune.prune_data()`` followed by
