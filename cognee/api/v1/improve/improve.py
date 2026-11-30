@@ -160,18 +160,19 @@ async def improve(
 
     This is how short-lived session memory and usage signals become durable,
     searchable knowledge. Given ``session_ids``, it cognifies the sessions' Q&A
-    and agent traces into the dataset's graph, distills them into lessons and
-    user preferences, and moves ``feedback_weight`` on the graph elements that
-    rated answers used, which ``recall()`` / ``search()`` rank by through their
-    ``feedback_influence`` argument. Without sessions it still reviews changed
+    and agent traces into the dataset's graph, distills them into lessons and,
+    with ``PERSONALIZATION_ENABLED``, user preferences, and moves
+    ``feedback_weight`` on the graph elements that rated answers used, which
+    ``recall()`` / ``search()`` use for ranking when their
+    ``feedback_influence`` is above 0 (the default is 0). Without sessions it still reviews changed
     dated facts for conflicts (with an LLM) and refreshes the global context
     index that dataset routing reads. ``remember()`` calls it automatically
     (``self_improvement=True``, the default) unless ``IMPROVE_AUTO_ENABLED``
     is false; call it directly to bridge sessions on your
     own schedule or to refresh a dataset after other writes. The caller
     supplies only the dataset and, optionally, session ids: dataset
-    resolution and write authorization, locking against concurrent writes,
-    watermarks that keep already-bridged content from being bridged again,
+    resolution and write authorization, locking against concurrent writes in
+    this process, watermarks that keep already-bridged content from being bridged again,
     and per-stage gating are handled here.
 
     The stages are ``cognee.modules.improve.DEFAULT_STAGES``, in order:
