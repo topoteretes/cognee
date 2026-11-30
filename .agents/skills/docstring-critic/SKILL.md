@@ -12,13 +12,13 @@ description: >-
 ## Shared rules
 
 - Edit only docstrings in the named target; the critic also writes the requested ledger.
-  Leave code, imports, annotations, comments, other formatting, tests, and the allowlist
+  Leave code, imports, annotations, comments, other formatting, and tests
   unchanged. Stop if the prompt names no target.
-- The workflow validates the target against the ten-file allowlist and owns Git operations
+- The workflow validates the target path and owns Git operations
   and the final diff check. Do not create commits or branches or perform Git writes.
 - Use `AGENTS.md` for project rules and follow its links to relevant topic guides for context.
-  Ground behavior and benefits in repository code or tests. Other docstrings and selection
-  notes are not evidence.
+  Ground behavior and benefits in repository code or tests. Other docstrings are not
+  evidence.
 - Published product docs in `topoteretes/cognee-docs` and at docs.cognee.ai are unavailable
   to these passes. Do not use unseen documentation as evidence.
 <!-- shared-rules:end -->
@@ -34,8 +34,8 @@ behavior when verified, but add no unrelated capabilities, examples or recommend
 
 The prompt supplies the author's patch, edited target, and ledger output path. Read the
 patch and target in fresh context, locating evidence in repository code and tests.
-Do not read the author's instructions, reasoning, or `pilot_files.md`, including copies
-in other checkouts. An empty patch is valid and still requires a ledger.
+Do not read the author's instructions or reasoning, including copies in other
+checkouts. An empty patch is valid and still requires a ledger.
 
 ## 3. Investigation
 

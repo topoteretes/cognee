@@ -1,7 +1,7 @@
 ---
 name: docstring-author
 description: >-
-  Write or improve Python docstrings on the files in pilot_files.md, making supported
+  Write or improve Python docstrings on the target file named in the prompt, making supported
   Cognee benefits and connections between capabilities explicit. Pass 1 of the docstring pilot;
   a separate critic verifies the patch and writes the claim ledger.
 ---
@@ -12,13 +12,13 @@ description: >-
 ## Shared rules
 
 - Edit only docstrings in the named target; the critic also writes the requested ledger.
-  Leave code, imports, annotations, comments, other formatting, tests, and the allowlist
+  Leave code, imports, annotations, comments, other formatting, and tests
   unchanged. Stop if the prompt names no target.
-- The workflow validates the target against the ten-file allowlist and owns Git operations
+- The workflow validates the target path and owns Git operations
   and the final diff check. Do not create commits or branches or perform Git writes.
 - Use `AGENTS.md` for project rules and follow its links to relevant topic guides for context.
-  Ground behavior and benefits in repository code or tests. Other docstrings and selection
-  notes are not evidence.
+  Ground behavior and benefits in repository code or tests. Other docstrings are not
+  evidence.
 - Published product docs in `topoteretes/cognee-docs` and at docs.cognee.ai are unavailable
   to these passes. Do not use unseen documentation as evidence.
 <!-- shared-rules:end -->
@@ -33,9 +33,8 @@ their value invisible. A separate critic checks truthfulness and tone.
 
 ## 2. Inputs
 
-Read the whole target, its row in [pilot_files.md](pilot_files.md), and repository guidance.
-Establish value from code, including surrounding callers, implementations and tests;
-selection notes explain purpose, not evidence.
+Read the whole target and repository guidance. Establish value from code, including
+surrounding callers, implementations and tests.
 
 ## 3. Investigation
 
