@@ -518,9 +518,10 @@ async def recall(
     Recall also reports on memory that is not fully built. If a dataset's graph is
     still cold or its last build failed, a graph-only recall returns one
     ``source="system"`` marker that names the state, instead of an empty or
-    misleading answer. If chunks are indexed but the graph is not yet built, an
-    unpinned recall that picked a graph-based type answers from the chunks with
-    RAG_COMPLETION instead. A marker saying so is appended. ``RECALL_WARMUP_*``
+    misleading answer. If chunks are indexed but the graph is not yet built, a
+    marker saying so is appended to the graph results, and an unpinned recall
+    that picked a graph-based type answers from the chunks with RAG_COMPLETION.
+    ``RECALL_WARMUP_*``
     settings control this; it is skipped when ``only_context=True``.
 
     When ``"graph"`` is among the sources and one dataset is targeted, a
@@ -533,8 +534,10 @@ async def recall(
     Args:
         query_text: Natural-language query.
         query_type: Search strategy. When provided, the router is bypassed.
-        datasets: Dataset names to search within, resolved for the current user
-            with read permission; a name that resolves to nothing raises
+        datasets: Dataset names to search within. Names resolve only among the
+            datasets the current user owns in the current tenant; pass
+            ``dataset_ids`` for datasets shared with you. When the graph or code
+            lane runs, a name that resolves to nothing raises
             ``DatasetNotFoundError``.
         dataset_ids: Dataset UUIDs to search within. Takes precedence over datasets.
         top_k: Maximum results per session or trace lane, and the ``top_k`` passed
@@ -620,8 +623,10 @@ async def recall(
             ``response_model`` values conflict; ``tools_trigger`` is invalid;
             ``code_query`` was given without the ``"code"`` scope; or ``"tools"`` was
             requested while tool calls are disabled.
-        DatasetNotFoundError: a name in ``datasets`` did not resolve to a readable
-            dataset.
+        DatasetNotFoundError: When the graph or code lane runs, a name in
+            ``datasets`` did not resolve to a dataset the user owns.
+        PermissionDeniedError: When the graph or code lane runs, the user cannot
+            read one of the ``dataset_ids``.
     """
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
