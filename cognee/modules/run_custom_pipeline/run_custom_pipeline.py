@@ -43,9 +43,9 @@ async def run_custom_pipeline(
     one-element list holding the item, and each task's output feeds the next.
 
     Args:
-        tasks: Required. The list of ``Task`` objects every data item runs (any other
-               element raises WrongTaskTypeError), or a task resolver that picks each
-               item's list. A run whose items may go to workers is given the resolver of
+        tasks: Required (``None`` raises ``TypeError``). The list of ``Task`` objects every
+               data item runs (any other element raises WrongTaskTypeError), or a task
+               resolver that picks each item's list. A run whose items may go to workers is given the resolver of
                registered task lists (``cognee.modules.pipelines.execution.registered_tasks``).
         data: The items to process; any type your first task accepts, and a single value
               is treated as one item. Omitted, the run covers every Data row in the
@@ -64,6 +64,10 @@ async def run_custom_pipeline(
                             dataset processes only new content. Data rows are matched
                             directly; other items are stored and matched to a Data row by
                             content hash, so they are skipped only once such a row exists.
+                            With either flag, every item that is not a Data row is first
+                            saved to cognee's storage to hash it, so it must be text, a
+                            path or URL, a file or a ``DataItem``; any other type raises
+                            ``IngestionError``.
         data_cache: Same skipping behavior as incremental_loading; either flag enables it.
         data_per_batch: Maximum number of data items processed concurrently.
         run_in_background: If False, waits for completion and returns a mapping of
