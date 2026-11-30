@@ -18,6 +18,7 @@ from cognee.infrastructure.databases.exceptions import EntityNotFoundError
 from cognee.modules.integrations.ingestion import sync_is_running
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
 from cognee.modules.integrations.slack import channel_membership
+from cognee.modules.integrations.slack.options import history_since
 from cognee.modules.integrations.slack.persistence import PROVIDER, channel_allowed
 from cognee.modules.integrations.slack.slack_settings import slack_settings
 from cognee.modules.integrations.slack.sync import (
@@ -58,6 +59,7 @@ async def status_message(
         ],
         [
             ("Memory", await _memory(credential)),
+            ("History", _history(credential)),
             ("Last sync", _last_sync(credential)),
             ("Next sync", await _next_sync(credential)),
         ],
@@ -135,6 +137,11 @@ async def _memory(credential: IntegrationCredential) -> str:
         f"{_count(len(selected), 'channel')} synced"
         f" ({shown} public, {len(selected) - shown} private) · {_count(items, 'conversation')}"
     )
+
+
+def _history(credential: IntegrationCredential) -> str:
+    since = history_since(credential.provider_metadata)
+    return "Everything" if since is None else f"From {since}"
 
 
 def _count(number: int, noun: str) -> str:
