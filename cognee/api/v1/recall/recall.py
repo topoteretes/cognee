@@ -496,30 +496,67 @@ async def recall(
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
 ) -> list[RecallResponse]:
-    """Search the knowledge graph for relevant information.
+    """Answer a query from Cognee's memory in one call, returning one merged result list.
 
-    When ``session_id`` is provided without ``datasets`` or
-    ``query_type``, searches session cache entries directly by keyword
-    matching. This returns matching QA entries from the session without
-    hitting the permanent graph. If no session entries match, falls
-    through to the permanent graph search.
+    ``recall()`` is the memory API's default read path. It merges the permanent knowledge graph
+    built by ``remember()``/``cognify()`` with short-term session memory and, when you
+    opt in, external SQL databases and the code graph. Each result carries a ``source``
+    tag, so a caller can tell where it came from. The graph lane runs through the
+    same ``authorized_search()`` as ``search()``, so dataset read permissions,
+    per-dataset database routing and retriever selection are already handled. Each
+    answered graph query is also written to search history, as ``search()`` does.
 
-    Each result includes a ``source`` field (``"session"`` or
-    ``"graph"``) so callers can tell where the result came from.
+    The caller only needs a query. Without ``query_type``, a rule-based router
+    (no LLM call) picks the search type for the query and limits that choice to
+    what the deployment can run. Without an LLM, it only picks types that work
+    without one, and completion types return context only. If the backend rejects a
+    routed type or its lane cannot answer (no code symbol, a BROAD query error or
+    limit), or a routed lexical, coding-rules, code or BROAD search returns nothing,
+    recall retries once with the default type (HYBRID_COMPLETION). A pinned ``query_type`` is
+    never rerouted or retried.
 
-    When ``query_type`` is omitted and ``auto_route`` is True (default),
-    a lightweight rule-based classifier picks the best search strategy.
-    Set ``auto_route=False`` to skip the classifier and use
-    HYBRID_COMPLETION as the default, or pass ``query_type`` explicitly.
+    Recall also reports on memory that is not fully built. If a dataset's graph is
+    still cold or its last build failed, a graph-only recall returns one
+    ``source="system"`` marker that names the state, instead of an empty or
+    misleading answer. If chunks are indexed but the graph is not yet built, an
+    unpinned recall that picked a graph-based type answers from the chunks with
+    RAG_COMPLETION instead. A marker saying so is appended. ``RECALL_WARMUP_*``
+    settings control this; it is skipped when ``only_context=True``.
+
+    When ``"graph"`` is among the sources and one dataset is targeted, a
+    procedural-looking query also starts a metadata-only SKILLS lookup. It is skipped with ``only_context`` or
+    a pinned SKILLS/AGENTIC_COMPLETION type. The lookup runs alongside the other lanes, adds
+    ``source="skills"`` entries and never fails the recall. ``SKILL_GATE_ENABLED=false``
+    turns it off. When ``cognee.serve()`` has connected a remote Cognee server, the
+    call goes to that server and returns its results.
 
     Args:
         query_text: Natural-language query.
         query_type: Search strategy. When provided, the router is bypassed.
-        datasets: Dataset names to search within.
+        datasets: Dataset names to search within, resolved for the current user
+            with read permission; a name that resolves to nothing raises
+            ``DatasetNotFoundError``.
         dataset_ids: Dataset UUIDs to search within. Takes precedence over datasets.
-        top_k: Maximum results to return (default *15*).
+        top_k: Maximum results per session or trace lane, and the ``top_k`` passed
+            to the graph and code searches (default *15*).
         auto_route: If True and query_type is None, classify the query
-            automatically. If False, fall back to HYBRID_COMPLETION.
+            automatically. If False, use HYBRID_COMPLETION.
+        scope: Which sources to read, as one name or a list. ``"auto"`` (the default,
+            also ``None``) reads only the graph unless ``session_id`` is given and
+            ``query_type`` is not. In that case it reads session QA entries, then the
+            graph. Without ``datasets`` or ``dataset_ids``, a session hit skips the
+            graph; with them, both contribute. Explicit values are ``"graph"``,
+            ``"session"`` (keyword-ranked QA entries of the session),
+            ``"trace"`` (keyword-ranked agent trace steps), ``"session_context"``
+            (distilled session guidance plus the latest session summary),
+            ``"session_first"`` (session, then graph only if the session had no hit),
+            ``"all"`` (graph, session, trace and session_context), ``"tools"`` and
+            ``"code"``. ``"tools"`` and ``"code"`` are never implied by ``"auto"`` or
+            ``"all"``. Unknown names raise ``ValueError``.
+        session_id: Session whose short-term memory the session lanes read. You can
+            read another user's session when you have read access to its dataset.
+            When set, model and embedding usage for the whole recall is attributed
+            to this session.
         node_type: What the names in ``node_name`` are, as in ``search()``:
             ``NodeSet`` (the default) means node-set tags; any other graph node
             type (``SchemaColumn``, ``TextDocument``, ``Entity``, ...) means the
@@ -539,6 +576,17 @@ async def recall(
             AGENTIC completion). With a remote Cognee server the model's JSON
             Schema is sent (``model_json_schema()``); the server validates
             structure only — Python-side validators do not travel.
+        context_profile: Which session-context lessons ``"session_context"`` renders:
+            ``"qa"`` (default) for question answering, or ``"agent"`` for tool-loop
+            agents.
+        record_context_usage: Stamp ``last_served_at`` on the returned session
+            guidance, which later context ranking reads as recency. Off by default, so
+            recall is read-only. It writes only to the caller's own session; a read
+            grant on another user's session never writes to it.
+        include_references: Attach structured evidence references (edge evidence,
+            source chunks) to graph completions that support them.
+        llm_config, embedding_config: Per-call provider overrides for the graph
+            lane; ``llm_config`` also decides which search types the router can use.
         tool_connections: Names of authorized external database connections
             for the ``"tools"`` scope. ``None`` uses every connection visible
             to the user. Only consulted when ``scope`` includes ``"tools"``
@@ -560,8 +608,20 @@ async def recall(
             contribute nothing rather than failing the recall.
 
     Returns:
-        Search results. When searching session-only, returns a list of
-        matching QA entries with ``source="session"``.
+        One merged list, lane by lane in ``scope`` order with ``"skills"`` entries
+        last, each entry tagged with ``source``:
+        ``"graph"``, ``"session"``, ``"trace"``, ``"session_context"``,
+        ``"tools"``, ``"code"``, ``"skills"``, or ``"system"`` for memory-state
+        markers. Lanes with nothing to contribute add nothing.
+
+    Raises:
+        CogneeValidationError: Cognee has no database or default user yet when the
+            graph or code lane runs; the two
+            ``response_model`` values conflict; ``tools_trigger`` is invalid;
+            ``code_query`` was given without the ``"code"`` scope; or ``"tools"`` was
+            requested while tool calls are disabled.
+        DatasetNotFoundError: a name in ``datasets`` did not resolve to a readable
+            dataset.
     """
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
