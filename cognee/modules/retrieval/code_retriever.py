@@ -5681,3 +5681,13 @@ class CodeRetriever(BaseRetriever):
                 }
             )
         return steps
+
+
+async def code_graph_snapshot() -> _CodeGraphSnapshot:
+    """The code graph of the dataset in context, as the CODE operations read it.
+
+    The snapshot the operations share (cached per dataset), for code outside a
+    search that needs the graph's own indexes: name lookup, declarations, the
+    text index. Read-only.
+    """
+    return await CodeRetriever(config={"operation": "capabilities"})._snapshot()

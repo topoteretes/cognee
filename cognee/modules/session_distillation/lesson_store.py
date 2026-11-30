@@ -83,14 +83,18 @@ def render_coding_lesson_document(
     lesson_type: str,
     state_key: str = "",
     seen_in_sessions: int | None = None,
+    title: str | None = None,
 ) -> str:
+    """One lesson document. ``title`` replaces the session title for a lesson that
+    comes from no session (an imported memory file)."""
     headers = [f"{LESSON_TYPE_HEADER} {lesson_type}"]
     if state_key:
         headers.append(f"{STATE_KEY_HEADER} {state_key}")
     body = statement.strip()
     if lesson_type == "pitfall" and seen_in_sessions:
         body = f"{body} (seen in {seen_in_sessions} sessions)"
-    return "\n".join(headers) + f"\n# Session learning (session {session_id})\n\n{body}\n"
+    title = title or f"Session learning (session {session_id})"
+    return "\n".join(headers) + f"\n# {title}\n\n{body}\n"
 
 
 # -- Scope ---------------------------------------------------------------------------
