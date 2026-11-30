@@ -416,6 +416,46 @@ class datasets:
         return await get_memory_status(dataset_ids)
 
     @staticmethod
+    async def coding_memory(
+        dataset: str | UUID,
+        project_node_sets: list[str],
+        *,
+        file: str | None = None,
+        lesson_types: list[str] | None = None,
+        if_revision: str | None = None,
+        limit: int | None = None,
+        user: User | None = None,
+    ) -> dict:
+        """The coding lessons and open worklist of one project of a dataset, in one read.
+
+        ``dataset`` is a name (one of your own datasets) or an id; read permission is
+        required and a dataset you cannot read is a ``DatasetNotFoundError``.
+        ``project_node_sets`` is the project scope the lessons and session summaries
+        were stored under (the session's pinned node set; ``[]`` for none). The
+        answer, its ``revision`` and the ``file``, ``lesson_types``, ``if_revision``
+        and ``limit`` parameters are described on
+        ``cognee.modules.session_distillation.coding_memory.read_coding_memory``.
+        """
+        from cognee.modules.data.exceptions import DatasetNotFoundError
+        from cognee.modules.session_distillation.coding_memory import read_coding_memory
+
+        if user is None:
+            user = await get_default_user()
+
+        authorized = await get_authorized_existing_datasets([dataset], "read", user, strict=True)
+        if not authorized:
+            raise DatasetNotFoundError(message=f"Dataset ({dataset}) not found.")
+
+        return await read_coding_memory(
+            authorized[0].id,
+            project_node_sets,
+            file=file,
+            lesson_types=lesson_types,
+            if_revision=if_revision,
+            limit=limit,
+        )
+
+    @staticmethod
     async def empty_dataset(dataset_id: UUID, user: User | None = None):
         from cognee.modules.data.methods import delete_data, delete_dataset
         from cognee.modules.search.operations import delete_dataset_search_history

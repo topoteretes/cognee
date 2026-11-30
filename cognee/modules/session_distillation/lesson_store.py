@@ -41,6 +41,7 @@ logger = get_logger("session_distillation.lesson_store")
 
 LESSON_TYPE_HEADER = "Lesson-Type:"
 STATE_KEY_HEADER = "State-Key:"
+LESSON_TITLE_PREFIX = "# Session learning (session "
 
 # A path-like token with an extension: ``src/app.py``, ``README.md``, ``.env.template``.
 _FILE_TOKEN_RE = re.compile(
@@ -89,7 +90,7 @@ def render_coding_lesson_document(
     body = statement.strip()
     if lesson_type == "pitfall" and seen_in_sessions:
         body = f"{body} (seen in {seen_in_sessions} sessions)"
-    return "\n".join(headers) + f"\n# Session learning (session {session_id})\n\n{body}\n"
+    return "\n".join(headers) + f"\n{LESSON_TITLE_PREFIX}{session_id})\n\n{body}\n"
 
 
 # -- Scope ---------------------------------------------------------------------------
