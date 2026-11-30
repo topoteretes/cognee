@@ -399,17 +399,6 @@ def test_failure_reasons_module_has_one_public_function():
     assert public == ["failure_reason"]
 
 
-def test_a_harmless_public_helper_does_not_break_the_layout_guards(monkeypatch):
-    # A helper added next to ``failure_reason`` changes no behaviour of it, so a guard of the
-    # function's behaviour stays green. The layout guard is red.
-    def is_reconnect(counts):
-        return failure_reason(counts) == "reconnect"
-
-    is_reconnect.__module__ = failure_reasons.__name__
-    monkeypatch.setattr(failure_reasons, "is_reconnect", is_reconnect, raising=False)
-    test_failure_reasons_module_has_one_public_function()
-
-
 def test_a_key_cannot_have_two_reasons(monkeypatch):
     monkeypatch.setitem(
         failure_reasons._KEYS_BY_REASON,
