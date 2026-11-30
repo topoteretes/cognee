@@ -9,9 +9,10 @@ cognify run. This judge answers one bounded question first, with one small call:
 so the expensive step can run only when it is likely to pay off. It returns a
 ``probability`` and the decision ``learn`` (``probability >= threshold``) or ``skip``.
 
-What the probability is: the model's own stated estimate that distilling the turns
-would store at least one lesson. The gateway returns no token log-probabilities, so
-the number is SELF-REPORTED and uncalibrated. Do not trust a threshold before
+What the probability is: the model answers yes or no and says how confident it is in
+that answer; ``probability`` is that confidence for a yes and one minus it for a no.
+The gateway returns no token log-probabilities, so the number is SELF-REPORTED and
+uncalibrated. Do not trust a threshold before
 ``learning_judge_evaluation.evaluate_learning_judge`` has shown, on sessions that
 were already distilled, how its values compare with what distillation stored.
 
@@ -138,8 +139,18 @@ class LearningValueAnswer(BaseModel):
     model_config = ConfigDict(revalidate_instances="always")
 
     worth_learning: bool
-    probability: float = Field(ge=0, le=1)
+    # How sure the model is of ``worth_learning``, whichever way it answered. Asked
+    # for this way because a model asked for "the probability of a lesson" next to a
+    # yes/no reports its certainty in the yes/no: a confident "false" came back 0.98.
+    confidence: float = Field(ge=0.5, le=1)
     kinds: list[LessonType] = Field(default_factory=list)
+
+    @property
+    def probability(self) -> float:
+        """The estimate that a lesson would result: the confidence of a "true", and
+        one minus the confidence of a "false"."""
+        return self.confidence if self.worth_learning else round(1 - self.confidence, 6)
+
     reason: str = Field(min_length=1, max_length=400)
 
 

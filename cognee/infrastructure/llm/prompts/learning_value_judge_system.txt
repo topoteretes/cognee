@@ -22,8 +22,9 @@ from general knowledge, progress reports, and anything that only matters inside 
 
 Answer with:
 - worth_learning: true or false.
-- probability: your estimate, from 0 to 1, that distilling these turns would store at least one
-  lesson. Use the whole range; 0.5 means you cannot tell.
+- confidence: how sure you are that your worth_learning answer is right, from 0.5 (you cannot
+  tell) to 1 (certain). It is about your answer, whichever way it went: a clear "false" has a
+  high confidence too.
 - kinds: the kinds you expect, from the list above; empty when worth_learning is false.
 - reason: one sentence that names the turn you rely on by its number and quotes or points at
   the words or the tool call that decided it. When nothing is worth learning, say what the turns

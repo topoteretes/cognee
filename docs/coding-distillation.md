@@ -273,8 +273,9 @@ count what the bounds dropped (the signals still cover those turns). The prompt
 The judge does not see the stored lessons, so it cannot tell a turn that restates one.
 
 **The answer.** `worth_learning`, `probability`, `kinds` (the lesson types above) and a
-one-sentence `reason` that names the turn it relies on. `probability` is the model's own
-estimate that distilling the turns would store a lesson. It is **self-reported**: the
+one-sentence `reason` that names the turn it relies on. The model also states its
+`confidence` in the yes or no (0.5 to 1); `probability` is that confidence for a yes and
+one minus it for a no. It is **self-reported**: the
 LLM gateway returns no token log-probabilities, so nothing calibrates it. `decision` is
 `learn` when `probability >= threshold`, else `skip`; the result records the threshold.
 `IMPROVE_LEARNING_JUDGE_THRESHOLD` defaults to 0.5, the point where the model says a

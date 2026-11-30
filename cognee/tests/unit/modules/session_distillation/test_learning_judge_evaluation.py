@@ -57,7 +57,7 @@ def env(monkeypatch):
         probability = float(re.search(r"p=([0-9.]+)", text_input).group(1))
         return LearningValueAnswer(
             worth_learning=probability >= 0.5,
-            probability=probability,
+            confidence=probability if probability >= 0.5 else round(1 - probability, 6),
             kinds=["pitfall"] if probability >= 0.5 else [],
             reason=f"Turn 1 says p={probability}.",
         )

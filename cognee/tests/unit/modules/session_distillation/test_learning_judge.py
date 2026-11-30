@@ -125,9 +125,15 @@ FIX_TRACES = [
 CHAT_TURN = qa("qa-2", "No, what does HTTP 204 mean?", "204 No Content.", minute=7, prompt_minute=6)
 
 
-def answer(probability=0.9, worth=True, kinds=("pitfall",), reason="Turn 1: pytest failed, fixed."):
+def answer(probability=0.9, kinds=("pitfall",), reason="Turn 1: pytest failed, fixed."):
+    """An answer whose derived probability is ``probability``: a "true" with that
+    confidence from 0.5 up, a "false" with the complement below."""
+    worth = probability >= 0.5
     return LearningValueAnswer(
-        worth_learning=worth, probability=probability, kinds=list(kinds), reason=reason
+        worth_learning=worth,
+        confidence=probability if worth else round(1 - probability, 6),
+        kinds=list(kinds),
+        reason=reason,
     )
 
 
@@ -391,13 +397,26 @@ async def test_the_model_reads_signals_and_excerpt_as_data(env):
     [(0.5, 0.5, "learn"), (0.49, 0.5, "skip"), (0.2, 0.1, "learn"), (0.9, 0.95, "skip")],
 )
 async def test_decision_is_probability_against_the_threshold(env, probability, threshold, decision):
-    # The model's yes/no does not decide: only its probability does.
-    env.llm.result = answer(probability=probability, worth=False, kinds=())
+    env.llm.result = answer(probability=probability, kinds=())
 
     result = await _judge(env, threshold=threshold)
 
     assert (result.decision, result.threshold) == (decision, threshold)
-    assert result.worth_learning is False
+    assert result.probability == pytest.approx(probability)
+
+
+async def test_a_confident_no_is_a_low_probability(env):
+    """The model reports how sure it is of its own yes/no. A confident "false" must
+    not read as a high chance of a lesson (a real model returned 0.98 next to
+    "routine rename, no durable lesson" when asked for a probability directly)."""
+    env.llm.result = LearningValueAnswer(
+        worth_learning=False, confidence=0.98, kinds=[], reason="Turn 1 is a routine rename."
+    )
+
+    result = await _judge(env, threshold=0.5)
+
+    assert result.decision == "skip" and result.worth_learning is False
+    assert result.probability == pytest.approx(0.02)
 
 
 async def test_threshold_outside_the_unit_interval_is_rejected(env):
@@ -420,7 +439,7 @@ async def test_the_judge_uses_its_own_model_when_one_is_configured(env):
 
 async def test_a_malformed_answer_is_an_error_not_a_skip(env):
     env.llm.result = LearningValueAnswer.model_construct(
-        worth_learning=True, probability=1.7, kinds=["pitfall"], reason="sure"
+        worth_learning=True, confidence=1.7, kinds=["pitfall"], reason="sure"
     )
 
     with pytest.raises(ValidationError):
@@ -429,7 +448,7 @@ async def test_a_malformed_answer_is_an_error_not_a_skip(env):
     assert _watermark(env) is None
     assert env.recorder.operations[0].failed is True
 
-    env.llm.result = SimpleNamespace(worth_learning=True, probability=0.4, kinds=["gossip"])
+    env.llm.result = SimpleNamespace(worth_learning=True, confidence=0.9, kinds=["gossip"])
     with pytest.raises(ValidationError):
         await _judge(env)
 
