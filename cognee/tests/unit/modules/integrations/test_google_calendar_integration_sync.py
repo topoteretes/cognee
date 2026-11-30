@@ -182,7 +182,6 @@ async def test_connector_exception_is_visible_and_counted(sync_mocks):
     assert sync_mocks.record.await_args.kwargs == {
         "status": "degraded",
         "counts": {"scanned": 0, "skipped": 0, "failed": 1},
-        "reason": "internal",
     }
     sync_mocks.retire.assert_not_awaited()
 

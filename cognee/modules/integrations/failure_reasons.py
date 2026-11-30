@@ -1,17 +1,9 @@
-"""One closed set of reasons an integration sync fails or stops, and one function that picks it.
+"""One closed set of reasons an integration sync fails or stops, and the function that picks it.
 
-Every connector counts its own ``failed_*`` keys and the host classifiers turn a raised error
-into one of them. That says what happened inside one connector; it does not say what the owner
-of the connection can do about it. ``FailureReason`` is that answer, the same nine values for
-every integration, and ``failure_reason`` reads a counts dictionary and returns one of them.
-
-``FailureReason`` is not ``SyncReason``. ``SyncReason`` describes the run (``incomplete``,
-``provider_error``) and stored progress rows are validated against it, so its values do not
-change here.
-
-The function reads count keys only. It never reads an exception message, which can quote a
-credential-bearing URL. A connector that writes a new ``failed_*`` key needs one row in
-``_KEYS_BY_REASON``; until it has one the key reads as ``internal``, and a unit test fails.
+``failure_reason`` reads a counts dictionary and returns one of the nine ``FailureReason``
+values, the same for every integration. It reads count keys only, never an exception message,
+which can quote a credential-bearing URL. A key with no row in ``_KEYS_BY_REASON`` reads as
+``internal``. ``FailureReason`` is not ``SyncReason``, whose stored values do not change.
 """
 
 from collections.abc import Mapping
@@ -28,28 +20,13 @@ FailureReason = Literal[
     "catching_up",
     "internal",
 ]
-"""The nine reasons, in the order ``failure_reason`` prefers them.
+"""The nine reasons, in the order ``failure_reason`` prefers them. Each one's meaning is in
+``docs/integration-sync-progress.md``, under "Failure reasons"."""
 
-- ``reconnect``: the owner must connect again (token refused, scope missing, wrong account).
-- ``access_blocked``: the provider refuses the access and the owner must unblock it (a
-  channel the app cannot read, another process holding the same bot).
-- ``selection_gone``: something the owner selected no longer exists at the provider (a
-  folder, a team, a channel).
-- ``limit_reached``: a hard limit stopped the work and the owner must narrow the selection.
-- ``item_unreadable``: one item could not be read this time and stays unread until the item
-  or the environment changes.
-- ``provider_unavailable``: the provider failed or answered something unusable; nothing is
-  asked of the owner, and it may not clear on its own.
-- ``rate_limited``: the provider's rate limit stopped the run; the next run continues.
-- ``catching_up``: the run's own budget ended it; the next run continues.
-- ``internal``: not classified, or a defect on our side.
-"""
+FAILURE_REASONS: Final[tuple[FailureReason, ...]] = get_args(FailureReason)
 
-FAILURE_REASONS: Final[tuple[str, ...]] = get_args(FailureReason)
-
-# One entry per ``failed_*`` key a connector or host classifier writes, found by reading each
-# connector's own documentation and code (the draft technical document keeps the source of
-# every row). ``failed_not_found`` is written by the Cloud pod, not by an SDK connector.
+# One entry per ``failed_*`` key a connector or host classifier writes. ``failed_not_found`` is
+# written by the Cloud pod, not by an SDK connector.
 _KEYS_BY_REASON: Final[dict[FailureReason, tuple[str, ...]]] = {
     "reconnect": (
         "failed_auth",
@@ -103,7 +80,7 @@ _KEYS_BY_REASON: Final[dict[FailureReason, tuple[str, ...]]] = {
 }
 
 
-def _reason_by_key() -> dict[str, FailureReason]:
+def _build_reason_by_key() -> dict[str, FailureReason]:
     table: dict[str, FailureReason] = {}
     for reason, keys in _KEYS_BY_REASON.items():
         for key in keys:
@@ -113,7 +90,7 @@ def _reason_by_key() -> dict[str, FailureReason]:
     return table
 
 
-_REASON_BY_KEY: Final[dict[str, FailureReason]] = _reason_by_key()
+_REASON_BY_KEY: Final[dict[str, FailureReason]] = _build_reason_by_key()
 
 
 def failure_reason(counts: Mapping[str, int]) -> FailureReason | None:
@@ -122,13 +99,13 @@ def failure_reason(counts: Mapping[str, int]) -> FailureReason | None:
     Only ``failed_*`` keys with a value above zero count. When several are present the first
     reason in ``FAILURE_REASONS`` wins, so a broken item is reported before a wait. A positive
     ``failed_*`` key that has no row gives ``internal``, and so does a positive plain
-    ``failed`` count with no keyed failure. It never raises: it runs while a sync is being
-    reported, and reporting does not change the outcome of the sync.
+    ``failed`` count with no keyed failure. The counts are integers: any other value raises
+    ``TypeError``.
     """
     found = {
         _REASON_BY_KEY.get(key, "internal")
         for key, value in counts.items()
-        if key.startswith("failed_") and value and value > 0
+        if key.startswith("failed_") and value > 0
     }
     if not found and counts.get("failed", 0) > 0:
         found = {"internal"}

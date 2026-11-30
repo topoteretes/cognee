@@ -20,21 +20,44 @@ REPO_ROOT = Path(__file__).resolve().parents[5]
 TREE_CONNECTORS = REPO_ROOT / "cognee" / "tasks" / "ingestion" / "connectors"
 HOST_MODULES = REPO_ROOT / "cognee" / "modules" / "integrations"
 PACKAGED_CONNECTORS = REPO_ROOT / "cognee-connectors" / "connectors"
+DOCS = REPO_ROOT / "docs" / "integration-sync-progress.md"
 
-KEY = re.compile(r"failed_[a-z_]+")
+# The documented priority, written here and not read from the code under test.
+DOCUMENTED_ORDER = (
+    "reconnect",
+    "access_blocked",
+    "selection_gone",
+    "limit_reached",
+    "item_unreadable",
+    "provider_unavailable",
+    "rate_limited",
+    "catching_up",
+    "internal",
+)
 
-# The connectors that build a key at run time as ``f"failed_{reason}"``, and every suffix those
-# builders produce (read from each connector's cut or failure reason, not guessed).
-CONNECTORS_WITH_A_DYNAMIC_BUILDER = {
-    "apollo",
-    "asana",
-    "dropbox",
-    "google_calendar",
-    "google_drive",
-    "granola",
-    "linear",
-    "slack",
-    "vercel",
+KEY = re.compile(r"failed_\w+")
+
+# The files that build a key at run time as ``f"failed_{reason}"``, by path from the repository
+# root, and every suffix those builders produce (read from each connector's cut or failure
+# reason, not guessed). A builder in any other file fails the test below.
+FILES_WITH_A_DYNAMIC_BUILDER = {
+    "cognee/tasks/ingestion/connectors/apollo.py",
+    "cognee/tasks/ingestion/connectors/asana.py",
+    "cognee/tasks/ingestion/connectors/dropbox.py",
+    "cognee/tasks/ingestion/connectors/google_calendar.py",
+    "cognee/tasks/ingestion/connectors/google_drive.py",
+    "cognee/tasks/ingestion/connectors/granola.py",
+    "cognee/tasks/ingestion/connectors/linear.py",
+    "cognee/tasks/ingestion/connectors/slack.py",
+    "cognee/tasks/ingestion/connectors/vercel.py",
+    "cognee-connectors/connectors/apollo/cognee_connector_apollo/source.py",
+    "cognee-connectors/connectors/asana/cognee_connector_asana/source.py",
+    "cognee-connectors/connectors/dropbox/cognee_connector_dropbox/source.py",
+    "cognee-connectors/connectors/google-calendar/cognee_connector_google_calendar/source.py",
+    "cognee-connectors/connectors/google-drive/cognee_connector_google_drive/source.py",
+    "cognee-connectors/connectors/linear/cognee_connector_linear/source.py",
+    "cognee-connectors/connectors/slack/cognee_connector_slack/source.py",
+    "cognee-connectors/connectors/vercel/cognee_connector_vercel/source.py",
 }
 DYNAMIC_SUFFIXES = {
     "auth",
@@ -47,17 +70,20 @@ DYNAMIC_SUFFIXES = {
 }
 
 
-def _connector_sources() -> list[tuple[str, Path]]:
-    """(connector name, file) for the in-tree connectors, the host sync modules and the
-    packaged copies. The packaged ``templates`` folder is not a connector."""
-    sources = [(path.stem, path) for path in sorted(TREE_CONNECTORS.glob("*.py"))]
-    sources += [(path.parent.name, path) for path in sorted(HOST_MODULES.glob("*/sync.py"))]
-    for directory in sorted(PACKAGED_CONNECTORS.iterdir()):
-        name = directory.name.replace("-", "_")
-        for path in sorted(directory.rglob("source.py")):
-            if {"tests", "templates"}.isdisjoint(path.parts):
-                sources.append((name, path))
-    return sources
+def _connector_sources() -> list[Path]:
+    """Every Python file of the in-tree connectors, the host integration modules and the
+    packaged connectors (their ``cognee_host`` classifiers included). Tests and the packaged
+    ``templates`` folder are not connector code."""
+    return [
+        path
+        for root in (TREE_CONNECTORS, HOST_MODULES, PACKAGED_CONNECTORS)
+        for path in sorted(root.rglob("*.py"))
+        if {"tests", "templates"}.isdisjoint(path.relative_to(root).parts)
+    ]
+
+
+def _relative(path: Path) -> str:
+    return path.relative_to(REPO_ROOT).as_posix()
 
 
 def _parse(path: Path) -> ast.AST:
@@ -65,51 +91,158 @@ def _parse(path: Path) -> ast.AST:
 
 
 def test_the_nine_reasons_are_exactly_the_set():
-    assert FAILURE_REASONS == (
-        "reconnect",
-        "access_blocked",
-        "selection_gone",
-        "limit_reached",
-        "item_unreadable",
-        "provider_unavailable",
-        "rate_limited",
-        "catching_up",
-        "internal",
-    )
+    assert FAILURE_REASONS == DOCUMENTED_ORDER
+
+
+# Every key and the reason it was given, written out so that moving a key to another reason
+# is a visible decision in a diff and not only an edit of the table.
+KEY_TO_REASON = {
+    "failed_auth": "reconnect",
+    "failed_reconnect": "reconnect",
+    "failed_missing_scope": "reconnect",
+    "failed_account": "reconnect",
+    "failed_bot_mismatch": "reconnect",
+    "failed_access": "access_blocked",
+    "failed_channel_access": "access_blocked",
+    "failed_conflict": "access_blocked",
+    "failed_team_not_found": "selection_gone",
+    "failed_folder_gone": "selection_gone",
+    "failed_folder_not_found": "selection_gone",
+    "failed_not_found": "selection_gone",
+    "failed_channel_unavailable": "selection_gone",
+    "failed_cap": "limit_reached",
+    "failed_day_too_large": "limit_reached",
+    "failed_export_too_large": "limit_reached",
+    "failed_thread_unreadable": "item_unreadable",
+    "failed_message_fetch": "item_unreadable",
+    "failed_content_extraction": "item_unreadable",
+    "failed_unreadable": "item_unreadable",
+    "failed_read": "item_unreadable",
+    "failed_unavailable": "provider_unavailable",
+    "failed_provider": "provider_unavailable",
+    "failed_listing": "provider_unavailable",
+    "failed_retry": "provider_unavailable",
+    "failed_deletion_check": "provider_unavailable",
+    "failed_rate_limit": "rate_limited",
+    "failed_budget": "catching_up",
+    "failed_ingestion": "internal",
+    "failed_unexpected": "internal",
+    "failed_error": "internal",
+    "failed_state": "internal",
+    "failed_response": "internal",
+    "failed_calendar_sync": "internal",
+    "failed_loader_unavailable": "internal",
+}
+
+
+def test_every_key_has_the_reason_it_was_given():
+    assert _REASON_BY_KEY == KEY_TO_REASON
 
 
 def test_each_of_the_nine_reasons_has_a_key():
     assert set(_REASON_BY_KEY.values()) == set(FAILURE_REASONS)
 
 
+def _fstring_fragments(tree: ast.AST) -> set[int]:
+    """The ids of the fixed parts of every f-string: ``failed_rate_`` in ``f"failed_rate_{x}"``
+    is the start of a key, not a key."""
+    return {
+        id(part)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.JoinedStr)
+        for part in node.values
+        if isinstance(part, ast.Constant)
+    }
+
+
+def _literal_keys(tree: ast.AST) -> list[str]:
+    """Every complete ``failed_*`` key written as a string or as a keyword argument name."""
+    fragments = _fstring_fragments(tree)
+    keys = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) not in fragments:
+                keys.append(node.value)
+        elif isinstance(node, ast.keyword) and node.arg:
+            keys.append(node.arg)
+    return [key for key in keys if KEY.fullmatch(key)]
+
+
+def _dynamic_builders(tree: ast.AST) -> list[ast.Constant]:
+    """Every string that starts like a key but is not a whole one: the fixed part of an
+    f-string, ``"failed_" + x``, ``"failed_%s" % x`` or ``"failed_{}".format(x)``. The prefix
+    test ``name.startswith("failed_")`` is a check, not a key, and is left out."""
+    prefix_tests = {
+        id(node.args[0])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "startswith"
+        and node.args
+    }
+    fragments = _fstring_fragments(tree)
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.startswith("failed_")
+        and (id(node) in fragments or not KEY.fullmatch(node.value))
+        and id(node) not in prefix_tests
+    ]
+
+
 def test_every_literal_failed_key_in_the_connectors_has_a_reason():
     missing: dict[str, set[str]] = {}
-    for name, path in _connector_sources():
-        for node in ast.walk(_parse(path)):
-            if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and KEY.fullmatch(node.value)
-                and node.value not in _REASON_BY_KEY
-            ):
-                missing.setdefault(node.value, set()).add(f"{name}:{path.name}")
+    for path in _connector_sources():
+        for key in _literal_keys(_parse(path)):
+            if key not in _REASON_BY_KEY:
+                missing.setdefault(key, set()).add(_relative(path))
     assert not missing, f"a failed_* key has no row in failure_reasons: {missing}"
 
 
+def test_the_scan_reaches_the_host_classifiers():
+    scanned = {_relative(path) for path in _connector_sources()}
+    assert FILES_WITH_A_DYNAMIC_BUILDER <= scanned
+    assert any("/cognee_host/" in path for path in scanned)
+    assert "cognee/modules/integrations/slack/sync.py" in scanned
+
+
 def test_every_dynamic_failed_key_builder_is_known():
-    unknown = set()
-    for name, path in _connector_sources():
-        for node in ast.walk(_parse(path)):
-            if (
-                isinstance(node, ast.JoinedStr)
-                and node.values
-                and isinstance(node.values[0], ast.Constant)
-                and node.values[0].value == "failed_"
-                and name not in CONNECTORS_WITH_A_DYNAMIC_BUILDER
-            ):
-                unknown.add(f"{name}:{path}")
+    unknown = {
+        _relative(path)
+        for path in _connector_sources()
+        if _dynamic_builders(_parse(path)) and _relative(path) not in FILES_WITH_A_DYNAMIC_BUILDER
+    }
     assert not unknown, f"a new failed_{{...}} builder needs its suffixes in the table: {unknown}"
     assert {f"failed_{suffix}" for suffix in DYNAMIC_SUFFIXES} <= set(_REASON_BY_KEY)
+
+
+# What a connector added later could write. The first row of each table is the shape the scan
+# was built for; the others are the same thing written another way.
+BUILDERS = {
+    "f-string": 's[f"failed_{reason}"] += 1',
+    "f-string with a longer prefix": 's[f"failed_rate_{reason}"] += 1',
+    "concatenation": 's["failed_" + reason] += 1',
+    "percent format": 's["failed_%s" % reason] += 1',
+    "str.format": 's["failed_{}".format(reason)] += 1',
+}
+LITERAL_KEYS = {
+    "string constant": 's["failed_quota"] += 1',
+    "keyword argument": "stats.update(failed_quota=1)",
+    "digit in the key": 's["failed_s3_read"] += 1',
+    "capitals in the key": 's["failed_HTTP"] += 1',
+}
+
+
+@pytest.mark.parametrize("source", BUILDERS.values(), ids=BUILDERS.keys())
+def test_a_dynamic_builder_in_a_new_file_is_found(source):
+    assert _dynamic_builders(ast.parse(source)), f"the scan does not see this builder: {source}"
+
+
+@pytest.mark.parametrize("source", LITERAL_KEYS.values(), ids=LITERAL_KEYS.keys())
+def test_a_literal_key_in_a_new_file_is_found(source):
+    assert _literal_keys(ast.parse(source)), f"the scan does not see this key: {source}"
 
 
 def test_failure_reason_is_none_when_nothing_failed():
@@ -129,8 +262,8 @@ def test_reconnect_wins_over_item_unreadable():
 def test_the_priority_order_is_the_documented_one():
     # One key per reason, in the documented order: each wins over every reason after it.
     key_for = {reason: keys[0] for reason, keys in failure_reasons._KEYS_BY_REASON.items()}
-    for position, reason in enumerate(FAILURE_REASONS):
-        later = FAILURE_REASONS[position + 1 :]
+    for position, reason in enumerate(DOCUMENTED_ORDER):
+        later = DOCUMENTED_ORDER[position + 1 :]
         counts = {key_for[r]: 1 for r in (reason, *later)}
         assert failure_reason(counts) == reason
 
@@ -144,9 +277,34 @@ def test_an_unlisted_failed_key_is_internal():
 
 
 def test_a_plain_failed_count_is_internal():
+    assert failure_reason({"failed": 1}) == "internal"
     assert failure_reason({"failed": 3}) == "internal"
     # A keyed failure names the cause, so the plain count adds nothing.
     assert failure_reason({"failed": 3, "failed_rate_limit": 1}) == "rate_limited"
+
+
+# The counts are integers. A value that is not one is our own data gone wrong, so it raises on
+# both reads (``failed_*`` and plain ``failed``) and is not read as zero.
+NOT_COUNTS = {
+    "keyed failure is None": {"failed_auth": None},
+    "keyed failure is a string": {"failed_auth": "1"},
+    "plain failed is None": {"failed": None},
+    "plain failed is a string": {"failed": "1"},
+}
+
+
+@pytest.mark.parametrize("counts", NOT_COUNTS.values(), ids=NOT_COUNTS.keys())
+def test_a_count_that_is_not_an_integer_raises(counts):
+    with pytest.raises(TypeError):
+        failure_reason(counts)
+
+
+def test_the_docs_say_when_no_reason_is_returned():
+    # A plain `failed` count gives `internal`, so "no reason" needs that count at zero too.
+    assert failure_reason({"failed": 3}) == "internal"
+    sentence = re.search(r"or `None` when ([^.:]*)[.:]", " ".join(DOCS.read_text().split()))
+    assert sentence, "the docs no longer say when failure_reason returns None"
+    assert "plain `failed`" in sentence.group(1), sentence.group(0)
 
 
 def test_failure_reason_returns_a_plain_string():
@@ -180,6 +338,17 @@ def test_failure_reasons_module_has_one_public_function():
     assert public == ["failure_reason"]
 
 
+def test_a_harmless_public_helper_does_not_break_the_layout_guards(monkeypatch):
+    # A helper added next to ``failure_reason`` changes no behaviour of it, so a guard of the
+    # function's behaviour stays green. The layout guard is red.
+    def is_reconnect(counts):
+        return failure_reason(counts) == "reconnect"
+
+    is_reconnect.__module__ = failure_reasons.__name__
+    monkeypatch.setattr(failure_reasons, "is_reconnect", is_reconnect, raising=False)
+    test_failure_reasons_module_has_one_public_function()
+
+
 def test_a_key_cannot_have_two_reasons(monkeypatch):
     monkeypatch.setitem(
         failure_reasons._KEYS_BY_REASON,
@@ -187,7 +356,7 @@ def test_a_key_cannot_have_two_reasons(monkeypatch):
         (*failure_reasons._KEYS_BY_REASON["internal"], "failed_auth"),
     )
     with pytest.raises(ValueError, match="failed_auth"):
-        failure_reasons._reason_by_key()
+        failure_reasons._build_reason_by_key()
 
 
 def test_sync_reason_values_are_unchanged():

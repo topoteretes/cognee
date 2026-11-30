@@ -46,14 +46,11 @@ been attempted. Partial completion is not success.
 
 `reason` in the response is a `SyncReason`: it describes the run. A separate closed
 set, `FailureReason`, says what the owner of a connection can do about a failed or
-partial sync. It is not `SyncReason`, and no route returns it yet. Each sync's result
-stores it on the connection as `last_failure_reason` in `provider_metadata`, next to
-`last_sync_counts`; the key is removed when a sync records no failure, and nothing is
-stored for a connection that was disconnected or replaced while the sync ran.
+partial sync. It is not `SyncReason`, and no route returns it yet (SDK-1594 asks for the outcome reason).
 
 A host gets it from `failure_reason(counts)`, imported from
 `cognee.modules.integrations.ingestion`. It reads a sync's counts and returns one of
-nine values, or `None` when no `failed_*` count is above zero:
+nine values, or `None` when neither a `failed_*` count nor the plain `failed` count is above zero:
 
 - `reconnect`: the owner must connect again (token refused, scope missing, wrong account).
 - `access_blocked`: the provider refuses the access and the owner must unblock it.
@@ -72,6 +69,10 @@ wins, so a broken item is reported before a wait. A `failed_*` key with no row i
 `cognee/modules/integrations/failure_reasons.py` gives `internal`, and so does a plain
 `failed` count with no keyed failure. The function reads count keys only, never an
 exception message.
+
+`failed_unavailable` is `provider_unavailable` here, although Slack retries it on the next
+run (`RESUMABLE_COUNT_KEYS`): the reason says what the owner can do, which is nothing, and
+the Slack list says what the next run does. The two answer different questions.
 
 ## Percentages and estimates
 

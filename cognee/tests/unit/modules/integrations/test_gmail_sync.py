@@ -100,7 +100,6 @@ async def test_connector_exception_is_visible_and_does_not_advance_a_core_cursor
     assert sync_mocks.record.await_args.kwargs == {
         "status": "degraded",
         "counts": {"scanned": 0, "skipped": 0, "failed": 1},
-        "reason": "internal",
     }
 
 

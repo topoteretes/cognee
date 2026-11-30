@@ -17,8 +17,8 @@ from hashlib import sha256
 from importlib import import_module
 from typing import Any
 
-# The Cloud pod imports only this module from the integrations package, so the failure-reason
-# names are importable from here; ``_run_sync_once`` uses ``failure_reason``.
+# Re-exported so a host reads the failure reason with the other host-facing names. Nothing in
+# this module uses them.
 from cognee.modules.integrations.failure_reasons import (
     FAILURE_REASONS,
     FailureReason,
@@ -690,13 +690,6 @@ def request_rerun_if_running(provider: str, account_id: str) -> bool:
     return True
 
 
-def _run_failure_reason(status: str, counts: dict[str, int]) -> FailureReason | None:
-    """The reason stored with a run's result: what the counts say went wrong, ``internal`` for
-    a run the source called degraded without counting a failure, ``None`` for a run that
-    recorded none (which removes the stored reason)."""
-    return failure_reason(counts) or ("internal" if status == "degraded" else None)
-
-
 async def _run_sync_once(provider: str, credential: Any, sync_source: Any) -> None:
     """One sync of the account: progress, the outcome stamped on the connection."""
     from cognee.modules.integrations.credentials import (
@@ -731,19 +724,9 @@ async def _run_sync_once(provider: str, credential: Any, sync_source: Any) -> No
                     else "provider_error"
                 )
                 await progress.finish("failed", counts=counts, reason=reason)
-                await record_sync_result(
-                    credential,
-                    status="degraded",
-                    counts=counts,
-                    reason=_run_failure_reason("degraded", counts),
-                )
+                await record_sync_result(credential, status="degraded", counts=counts)
                 raise
-            await record_sync_result(
-                credential,
-                status=status,
-                counts=counts,
-                reason=_run_failure_reason(status, counts),
-            )
+            await record_sync_result(credential, status=status, counts=counts)
             partial = status == "degraded" or bool(counts.get("failed"))
             await progress.finish(
                 "partial" if partial else "succeeded",
@@ -761,12 +744,7 @@ async def _run_sync_once(provider: str, credential: Any, sync_source: Any) -> No
             # Refused at the entry: track_sync recorded the failed run, and this
             # stamps the connection so it does not keep reading as healthy.
             counts["failed"] = 1
-            await record_sync_result(
-                credential,
-                status="degraded",
-                counts=counts,
-                reason=_run_failure_reason("degraded", counts),
-            )
+            await record_sync_result(credential, status="degraded", counts=counts)
         raise
 
 
