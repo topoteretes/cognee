@@ -1,13 +1,31 @@
-# Proposed cloud LLM call batch
+# How LLM call metadata reaches MotherDuck
 
-The capture proxy and MotherDuck loader can use the same [sample batch](../cognee/tests/unit/modules/observability/fixtures/cloud_llm_call_batch.json) to develop against the SDK's existing schema-v2 call records. This proposal covers a first metadata-only delivery. The existing [product telemetry contract](cloud-telemetry-contract.md) governs a separate stream.
+The SDK sends one record per LLM call. The capture proxy checks the records and saves them for the loader, which writes them to MotherDuck. This proposal covers call metadata only. Product telemetry has its own [contract](cloud-telemetry-contract.md).
 
-## SDK to proxy
+## What the SDK sends
 
-Send a JSON object with a `records` array to `POST /capture`. Each array element contains exactly the seven fields in the sample. Copy the existing call's UUID, schema version, UTC start time, duration in milliseconds, status and input/output token counts. Unknown counts are null. Preserve zero counts. Project these fields explicitly so new local record fields cannot enter a batch automatically.
+The SDK sends a JSON object with a `records` array to `POST /capture`. Each record copies exactly seven fields from the local call record. See the [sample batch](../cognee/tests/unit/modules/observability/fixtures/cloud_llm_call_batch.json).
 
-## Proxy to loader
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Record format version, currently `2` |
+| `event_id` | UUID assigned to the call by the SDK |
+| `started_at` | Time the call started, in UTC |
+| `duration_ms` | How long the call took, in milliseconds |
+| `status` | `ok` or `error` |
+| `tokens_in` | Number of input tokens |
+| `tokens_out` | Number of output tokens |
 
-Validate the entire batch before accepting it, including field types, schema version 2, UUID, timestamp and the closed status values `ok` and `error`. Reject unknown fields. Derive tenant identity from the authenticated request and attach it to each accepted record as `tenant_id`. A successful response means the whole batch has been durably accepted for loading. A sender retry uses the original event IDs, including after a lost response.
+Send `null` for an unknown token count and `0` for a known count of zero. Select the seven fields by name so that adding a local field cannot accidentally expose it.
 
-The loader writes one row per `(tenant_id, event_id)`. Loading the sample twice for one tenant should leave two rows, one successful call and one failed call. The private proxy and analytics repositories own authentication, durable handoff and table implementation. Their maintainers should confirm these proposed boundaries before rollout.
+## When the proxy reports success
+
+1. Check every record against the table above, including field types, UUID and timestamp format. Reject the whole batch if any record is invalid or includes an unknown field.
+2. Add `tenant_id` to each record using the tenant identity from the authenticated request.
+3. Report success only after the whole batch is saved and can survive a proxy restart.
+
+## What happens on a retry
+
+If the SDK loses the response, it resends the original event IDs. The loader uses `(tenant_id, event_id)` to identify a call. Sending the sample twice for one tenant should leave exactly two rows in MotherDuck, one for the successful call and one for the failed call.
+
+Before rollout, the proxy and analytics maintainers should confirm who handles authentication, how the proxy saves batches for the loader, and how the loader writes the table.
