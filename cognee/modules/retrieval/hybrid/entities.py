@@ -66,12 +66,17 @@ HUB_RELATIONS = 1_000
 #
 # Where one statement can join the graph's edges to the stored vectors (a Postgres graph
 # and pgvector in one database, ``EngineCapability.HYBRID_SEARCH``), an unscoped search
-# takes the hub's own neighbours nearest the question: as many per hub as the relation
-# candidates the search can show (``facts_reach``), read from the hub's edges. Measured
-# locally on a simulated graph of 960,000 nodes with one hub of 80,000 relations, 19
-# questions with known answers: 79 right answers and 532 of the 584 edges a whole read
-# shows, median search about 215 ms; the read below gave 48, 441 and about 170 ms.
-# Keeping the floor below per hub showed 534 edges and took 300 ms against 249 ms.
+# takes the hub's own neighbours nearest the question, read from the hub's edges: of
+# each scored type, as many per hub as the relation candidates the search can show
+# (``facts_reach``). Each type has its own places because every chunk that mentions a
+# hub is near a question about it: under one limit for all types they took every place,
+# their mentions (one text) were shown as one bullet, and the hub's relations to other
+# entities were not read. Measured locally on a simulated graph of 960,000 nodes with
+# one hub of 80,000 relations, 19 questions with known answers, under one limit for all
+# types: 79 right answers and 532 of the 584 edges a whole read shows, median search
+# about 215 ms; the read below gave 48, 441 and about 170 ms. Keeping the floor below
+# per hub showed 534 edges and took 300 ms against 249 ms. A limit per type was measured
+# on a hub with 20,000 entity and 5,000 chunk neighbours: 79 ms a statement against 61.
 #
 # Everywhere else, and for a search scoped to a node set, the nearest nodes of the whole
 # dataset are taken, connected to the hub or not: of each scored collection (entities,
@@ -323,9 +328,9 @@ async def _hub_neighborhood(
     between them.
 
     Where the stores can join (``EngineCapability.HYBRID_SEARCH``), the nearest nodes
-    of an unscoped search are the hubs' own neighbours: ``facts_reach`` per hub, read
-    from the hub's edges by one statement each. A failure of that read is raised, not
-    replaced by the read below.
+    of an unscoped search are the hubs' own neighbours: ``facts_reach`` of each scored
+    type per hub, read from the hub's edges by one statement each. A failure of that
+    read is raised, not replaced by the read below.
 
     Otherwise they are the ``hub_nearest_nodes`` nodes of each scored collection nearest
     the question in the whole dataset (index searches, so the read does not grow with

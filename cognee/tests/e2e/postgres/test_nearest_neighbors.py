@@ -210,7 +210,7 @@ async def test_a_neighbour_of_another_type_with_an_id_that_is_no_uuid_is_left_ou
 
 
 @pytest.mark.asyncio
-async def test_two_collections_with_two_node_types_are_ranked_together(stores):
+async def test_two_node_types_are_ranked_together_and_each_cut_to_the_limit(stores):
     graph, vectors = stores
     hub = await _hub(graph)
     entity_second = await _node(graph, vectors, SECOND)
@@ -233,10 +233,13 @@ async def test_two_collections_with_two_node_types_are_ranked_together(stores):
         entity_third,
         chunk_last,
     ]
-    assert await graph.nearest_neighbors([hub], tables, 3) == [
+    # The limit is per type: the nearest chunk and the nearest entity.
+    assert await graph.nearest_neighbors([hub], tables, 1) == [chunk_nearest, entity_second]
+    assert await graph.nearest_neighbors([hub], tables, 2) == [
         chunk_nearest,
         entity_second,
         entity_third,
+        chunk_last,
     ]
 
 
@@ -319,3 +322,79 @@ async def test_the_unified_engine_reads_the_neighbours_of_a_postgres_pair(stores
     )
 
     assert found == [near]
+
+
+@pytest.mark.asyncio
+async def test_a_hub_s_chunk_mentions_do_not_take_the_places_of_its_relations(stores):
+    """Every chunk that mentions a hub is near a question about it, and their mentions
+    carry one text, shown once. They must not fill the places of the hub's neighbours:
+    the relation that answers the question is to an entity farther away than any of them."""
+    from types import SimpleNamespace
+
+    from cognee.infrastructure.databases.unified import EngineCapability, UnifiedStoreEngine
+    from cognee.modules.retrieval.hybrid.entities import HUB_RELATIONS, build_entities
+
+    graph, vectors = stores
+    hub, founder = _id(), _id()
+    chunks = [_id() for _ in range(30)]
+    others = [_id() for _ in range(HUB_RELATIONS)]
+    await graph.add_nodes(
+        [(hub, {"name": "Hub", "type": "Entity"}), (founder, {"name": "Alice", "type": "Entity"})]
+        + [(chunk, {"name": "", "type": "DocumentChunk"}) for chunk in chunks]
+        + [
+            (other, {"name": f"other {index}", "type": "Entity"})
+            for index, other in enumerate(others)
+        ]
+    )
+    await vectors.upsert_raw_vectors(
+        "DocumentChunk_text",
+        [
+            {
+                "id": chunk,
+                "vector": [1.0, 0.001 * index, 0, 0, 0, 0, 0, 0],
+                "payload": {"text": "c"},
+            }
+            for index, chunk in enumerate(chunks)
+        ],
+    )
+    await vectors.upsert_raw_vectors(
+        "Entity_name",
+        [
+            {"id": hub, "vector": NEAREST, "payload": {"text": "Hub"}},
+            {"id": founder, "vector": [1.0, 0.5, 0, 0, 0, 0, 0, 0], "payload": {"text": "Alice"}},
+        ]
+        + [
+            {
+                "id": other,
+                "vector": [0.001 * index, 1.0, 0, 0, 0, 0, 0, 0],
+                "payload": {"text": "o"},
+            }
+            for index, other in enumerate(others)
+        ],
+    )
+    mention = {"edge_text": "Document chunk mentions hub: A company."}
+    await graph.add_edges(
+        [(chunk, hub, "contains", mention) for chunk in chunks]
+        + [(founder, hub, "founded", {"edge_text": "Alice founded Hub."})]
+        + [(other, hub, "works_at", {"edge_text": "Someone works at Hub."}) for other in others]
+    )
+    unified = UnifiedStoreEngine(
+        graph,
+        vectors,
+        EngineCapability.GRAPH | EngineCapability.VECTOR | EngineCapability.HYBRID_SEARCH,
+    )
+
+    entities, _facts = await build_entities(
+        graph,
+        [SimpleNamespace(id=hub, score=0.0, payload={"id": hub, "name": "Hub", "type": "Entity"})],
+        max_edges_per_entity=5,
+        vector_engine=vectors,
+        query="Who founded Hub?",
+        query_vector=QUESTION,
+        facts_reach=10,
+        unified_engine=unified,
+    )
+
+    bullets = [edge["text"] for edge in entities[0]["edges"]]
+    assert "Alice founded Hub." in bullets
+    assert bullets.count("Document chunk mentions hub: A company.") == 1

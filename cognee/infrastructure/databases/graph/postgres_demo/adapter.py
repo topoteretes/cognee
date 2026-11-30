@@ -138,13 +138,15 @@ def decode_json(value: Any) -> Any:
 
 
 # One branch of ``nearest_neighbors``' statement: a node's neighbours of one type, over
-# its incoming and its outgoing edges, with their distance to the query vector. The
-# edges subquery is written into every branch (a WITH clause shared by the branches is
-# stored first, which was four times slower). Only nodes of the scored type reach the
-# cast to uuid, so a neighbour of another type with an id that is no uuid cannot fail
-# it. The table and the cast type come from the vector adapter, never from a caller.
+# its incoming and its outgoing edges, nearest the query vector first and cut to the
+# limit. The edges subquery is written into every branch (a WITH clause shared by the
+# branches is stored first, which was four times slower). Only nodes of the scored type
+# reach the cast to uuid, so a neighbour of another type with an id that is no uuid
+# cannot fail it. DISTINCT: a neighbour joined to the node by several edges is scored
+# once per edge, and must take one place of the limit, not one per edge. The table and
+# the cast type come from the vector adapter, never from a caller.
 _NEAREST_NEIGHBORS_BRANCH = """
-    SELECT n.uid, v.vector <=> CAST(:q{index} AS {cast_type}) AS distance
+    (SELECT DISTINCT n.uid, v.vector <=> CAST(:q{index} AS {cast_type}) AS distance
     FROM (
         SELECT e.source_id AS id FROM kg_edge e WHERE e.target_id = :node
         UNION ALL
@@ -152,6 +154,8 @@ _NEAREST_NEIGHBORS_BRANCH = """
     ) nb
     JOIN kg_node n ON n.id = nb.id AND n.type = ANY(:types{index})
     JOIN {table} v ON v.id = n.uid::uuid
+    ORDER BY distance
+    LIMIT :limit)
 """
 
 
@@ -1690,13 +1694,17 @@ class PostgresDemoAdapter(GraphDBInterface):
         tables_by_type: dict[str, tuple[str, str, Sequence[float]]],
         limit: int,
     ) -> list[str]:
-        """The ids of each node's ``limit`` neighbours nearest a query vector, nearest
-        first for each node, without repeats.
+        """The ids of each node's neighbours nearest a query vector: up to ``limit`` of
+        each type in ``tables_by_type``, nearest first for each node, without repeats.
 
         ``tables_by_type`` gives, for a node type name, the vector table its nodes are
         scored from, the SQL type of that table's vector column and the query vector
         (``PGVectorAdapter.scoring_tables``); the tables are in this database. A
         neighbour of another type, or without a stored vector, is not returned.
+
+        The limit is per type, so the neighbours of one type cannot take the places of
+        another's: every chunk that mentions an entity is near a question about it, and
+        together they would leave no place for the entities it is related to.
 
         One statement per node joins the node's edges to the stored vectors, so the
         read follows the node's own edges and not the whole collection. A neighbour
@@ -1743,12 +1751,10 @@ class PostgresDemoAdapter(GraphDBInterface):
                 text("SELECT uid, id FROM kg_node WHERE uid = ANY(:uids)"), {"uids": uids}
             )
             ids = {row.uid: row.id for row in rows}
-            # DISTINCT: a neighbour joined to the node by several edges is scored once
-            # per edge, and must take one place of the limit, not one per edge.
+            # Each type is cut to the limit on its own, then the types are ordered
+            # together.
             statement = text(
-                "SELECT DISTINCT uid, distance FROM ("
-                + " UNION ALL ".join(branches)
-                + ") scored ORDER BY distance LIMIT :limit"
+                "SELECT uid FROM (" + " UNION ALL ".join(branches) + ") scored ORDER BY distance"
             )
             nearest = []
             # One statement per node: the planner needs the node id as a known value.

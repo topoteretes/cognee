@@ -88,8 +88,9 @@ class UnifiedStoreEngine(GraphVectorStoreInterface):
         collections_by_type: dict[str, str],
         limit: int,
     ) -> list[str]:
-        """The ids of each node's ``limit`` graph neighbours nearest ``query_vector``,
-        read by one store that holds both the edges and the vectors.
+        """The ids of each node's graph neighbours nearest ``query_vector``, up to
+        ``limit`` of each node type, read by one store that holds both the edges and
+        the vectors.
 
         ``collections_by_type`` maps a node type name to the vector collection its nodes
         are scored from; a type whose collection does not exist is left out.

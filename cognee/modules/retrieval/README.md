@@ -106,10 +106,13 @@ nodes those are depends on the stores:
 - **A Postgres graph and pgvector in one database** (the unified engine has
   `EngineCapability.HYBRID_SEARCH`), unscoped search: the hub's own neighbours nearest the
   question, read from the hub's edges by one statement that joins them to the stored
-  vectors (`PostgresDemoAdapter.nearest_neighbors`). As many per hub as the relation
-  candidates the search can show (`facts_top_k + entities_top_k * max_edges_per_entity`).
-  The read grows with the hub's relations, not with the dataset. If it fails, the entities
-  are shown without relations; the read below does not take its place.
+  vectors (`PostgresDemoAdapter.nearest_neighbors`). Of each scored type (entities,
+  chunks, and the DLT ones), as many per hub as the relation candidates the search can
+  show (`facts_top_k + entities_top_k * max_edges_per_entity`). Each type has its own
+  places, so the chunks that mention a hub, all near a question about it, cannot take
+  those of the entities it is related to. The read grows with the hub's relations, not
+  with the dataset. If it fails, the entities of that search are shown without relations;
+  the read below does not take its place.
 - **Every other pair of stores, and every search scoped to a node set**: the nodes nearest
   the question in each scored collection of the whole dataset, connected to the hub or
   not: twice the relation candidates the search can show, and never fewer than
