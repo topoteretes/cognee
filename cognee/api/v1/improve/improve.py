@@ -166,10 +166,11 @@ async def improve(
     ``recall()`` / ``search()`` use for ranking when their
     ``feedback_influence`` is above 0 (the default is 0). Without sessions it still reviews changed
     dated facts for conflicts (with an LLM) and refreshes the global context
-    index that dataset routing reads. ``remember()`` calls it automatically
-    (``self_improvement=True``, the default) unless ``IMPROVE_AUTO_ENABLED``
-    is false; call it directly to bridge sessions on your
-    own schedule or to refresh a dataset after other writes. The caller
+    index that dataset routing reads. ``remember()`` calls it automatically by
+    default (``self_improvement=True``); ``IMPROVE_AUTO_ENABLED=false`` turns that
+    off, and the host's admission check or the session debounce can skip a
+    call. Call it directly to bridge sessions on your own schedule or to refresh
+    a dataset after other writes. The caller
     supplies only the dataset and, optionally, session ids: dataset
     resolution and write authorization, locking against concurrent writes in
     this process, watermarks that keep already-bridged content from being bridged again,
