@@ -28,6 +28,7 @@ from cognee.modules.integrations.models.IntegrationCredential import Integration
 from cognee.modules.integrations.outbound import client_session
 from cognee.modules.integrations.slack import oauth as _oauth
 from cognee.modules.integrations.slack.channels import list_channels
+from cognee.modules.integrations.slack.options import SlackSyncOptions
 from cognee.modules.integrations.slack.remember_message import forget_remembered
 from cognee.modules.integrations.slack.slack_settings import SlackSettings, require
 from cognee.modules.integrations.slack.sync import (
@@ -70,6 +71,7 @@ class SlackIntegration(OAuthIntegration):
     provider = "slack"
     settings_cls = SlackSettings
     resource_selection_key = SELECTION_KEY
+    sync_options_model = SlackSyncOptions
     # Nothing syncs until the user picks channels: channel history costs LLM tokens.
     resource_selection_allows_all = False
 
