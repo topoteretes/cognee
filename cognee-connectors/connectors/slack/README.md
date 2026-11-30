@@ -441,7 +441,11 @@ dlt state.
   back. A thread belongs to the period by its first message: a reply today does not keep a thread
   whose first message is older. A walk cut short forgets nothing, as for any deletion. The
   bound is the keyword of each run, not part of the state; a host that wants it kept stores it
-  with the connection.
+  with the connection. The cognee host does: `PUT /api/v1/integrations/slack/resources` takes
+  `options: {"history_since": 30 | 60 | 180 | 365 | "all" | "YYYY-MM-DD"}`, resolves a preset
+  once to the UTC day and keeps it under `sync_options`. The day is fixed, so a save that sends
+  it back moves nothing; leaving `options` out keeps it, `{}` clears it, and a connection that
+  never chose reads the whole channel.
 - A message without replies that is gone marks its day, which is rendered again from what
   Slack shows; a day with nothing left is a tombstone.
 - A thread that Slack reports as gone while the walk reads it (`thread_not_found`) is a
