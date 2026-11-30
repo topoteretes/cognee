@@ -1,5 +1,11 @@
 """A session's pinned ``node_set``, carried into the graph by ``improve()``.
 
+Tagging a session once is enough to scope everything it later contributes to
+the graph: the caller supplies the node-set names, and Cognee keeps them on the
+session and applies them when session memory is bridged, so knowledge learned
+in that session is found by the same ``node_name`` filter as documents added
+under those names.
+
 A typed QA or trace entry may carry ``node_set`` (``cognee/memory/entries.py``),
 the same node-set names ``add()`` takes and ``recall(node_name=...)`` filters
 on; the call-level ``remember(..., session_id=..., node_set=[...])`` is the same
@@ -11,7 +17,9 @@ remember routes answer other failures with 409 too. The pinned set lives in an
 internal session-context row, like the improve watermarks, and the stages
 that bridge the session into the graph (Q&A, traces, distilled lessons)
 append it to their own node set (``bridge_node_set``), so a
-``node_name``-scoped recall sees what the session stored.
+``node_name``-scoped recall sees what the session stored. Coding-unit
+extraction also reads the pin as the session's project, so its search for
+earlier lessons in the dataset keeps only those scoped to that same set.
 
 Every input path goes through ``normalize_node_set``, so the entry field, the
 call-level kwarg and the pin accept and refuse exactly the same values.
