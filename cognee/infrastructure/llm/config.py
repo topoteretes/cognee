@@ -11,7 +11,7 @@ except ImportError:
     ClientRegistry = None
 
 # Module-level constant (not a class attribute, to avoid pydantic field detection).
-_STAGE_NAMES = {"extraction", "summarization", "query"}
+_STAGE_NAMES = {"extraction", "summarization", "query", "judge"}
 
 
 # Providers cognee can dispatch to. Duplicated from the ``LLMProvider`` enum
@@ -130,6 +130,14 @@ class LLMConfig(BaseSettings):
     llm_query_endpoint: str = ""
     llm_query_api_key: str | None = None
     llm_query_api_version: str | None = None
+
+    # The learning-value judge (session_distillation.learning_judge): one small
+    # yes/no call per judgement, meant for a cheaper model than the base one.
+    llm_judge_model: str = ""
+    llm_judge_provider: str = ""
+    llm_judge_endpoint: str = ""
+    llm_judge_api_key: str | None = None
+    llm_judge_api_version: str | None = None
 
     llm_temperature: float = 0.0
     llm_seed: int | None = None

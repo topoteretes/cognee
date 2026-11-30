@@ -60,6 +60,8 @@ flag). The CLI side of session memory is reading and bridging:
 cognee-cli recall "question" -s chat_1       # session cache first: without -d/-t
                                              # this searches the session directly
 cognee-cli sessions get                      # retrieve session Q&A history
+cognee-cli sessions evaluate-judge my_project  # check the learning-value judge against
+                                             # the lessons distillation stored (LLM calls)
 cognee-cli improve -d my_project -s chat_1   # bridge session content into the graph
 cognee-cli improve -d my_project             # enrich/index the graph (no session)
 cognee-cli feedback ...                      # attach feedback to results

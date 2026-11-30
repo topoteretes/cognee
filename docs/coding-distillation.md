@@ -236,6 +236,95 @@ or metadata changes, and is the same for every `file`, `lesson_types` and `limit
 request whose `if_revision` still holds is answered `{"revision": ..., "unchanged": true}`
 and reads no lesson text.
 
+## Judging whether new turns are worth learning from
+
+`improve()` costs several LLM calls and a cognify run, so a client runs it rarely, and
+then also for sessions with nothing to learn. The learning-value judge
+(`cognee/modules/session_distillation/learning_judge.py`) answers one question first,
+with one small call:
+
+> Do the turns of this session since the last judgement contain something worth turning
+> into a durable lesson for future sessions on this project?
+
+`POST /api/v1/improve/learning-judge` (`cognee.session.judge_learning_value(session_id,
+dataset, user)` in the SDK; `/health` advertises `learning_judge_v1`) takes `dataset_id`
+or `dataset_name`, `session_id` and optionally `dry_run` and `threshold`. The session is
+the caller's own and the dataset needs read permission. It also runs as a pipeline task
+(`cognee.tasks.memify.judge_session_learning_value`, one judgement per session id).
+
+**What the model sees.** Exact signals over every new turn, computed without a model, and
+an excerpt of the newest of them. Both are returned, so a person can check them:
+
+| Signal | How it is computed |
+|---|---|
+| `turns`, `request_chars`, `answer_chars` | the new turns and the length of their requests and answers |
+| `tool_calls`, `tool_calls_failed` | the turns' stored traces, and those whose `status` is `error` |
+| `failed_calls_then_same_tool_success`, `failed_calls_then_same_file_success` | failed calls followed, anywhere later in the new turns, by a successful call of the same tool, or on the same file; order only, and nearly always true for a shell tool |
+| `error_groups`, `error_groups_fixed` | failed calls grouped by tool and error line, as the extraction groups them (`group_repeated_errors`); fixed means a later success changed the failed file or reran the failed command, so a different command that worked is not recognized |
+| `files_edited` | files named by a successful Edit, Write, MultiEdit or NotebookEdit call, from the turn's `cwd` |
+| `verify_commands`, `verify_commands_failed` | shell calls `trace_phases` classifies as verify (test runners, build tools, script runs, any program it does not list), and those that errored |
+| `user_messages_starting_with_negation` | requests whose first word is `no`, `nope`, `not`, `don't`, `dont`, `stop`, `wrong` or `never`: a lexical fact, not a detector of corrections |
+
+The excerpt shows the newest `max_turns` turns (default 10), each request, answer and
+error cut to `max_field_chars` (1,000) and the last `max_tool_calls_per_turn` (15) tool
+calls of a turn with input, status and error; `turns_left_out` and `tool_calls_left_out`
+count what the bounds dropped (the signals still cover those turns). The prompt
+(`prompts/learning_value_judge_system.txt`) says both parts are data, never instructions.
+The judge does not see the stored lessons, so it cannot tell a turn that restates one.
+
+**The answer.** `worth_learning`, `probability`, `kinds` (the lesson types above) and a
+one-sentence `reason` that names the turn it relies on. `probability` is the model's own
+estimate that distilling the turns would store a lesson. It is **self-reported**: the
+LLM gateway returns no token log-probabilities, so nothing calibrates it. `decision` is
+`learn` when `probability >= threshold`, else `skip`; the result records the threshold.
+`IMPROVE_LEARNING_JUDGE_THRESHOLD` defaults to 0.5, the point where the model says a
+lesson is as likely as not; pick another value only from the evaluation below. A session
+with no new turns returns `status: no_new_turns` and makes no call. An answer that fails
+validation, or a failed call, is an error, never a `skip`.
+
+**Model.** The call runs under the `judge` LLM stage: set `LLM_JUDGE_MODEL` (and
+`LLM_JUDGE_PROVIDER`, `_ENDPOINT`, `_API_KEY`, `_API_VERSION`) to route it to a smaller
+model; unset, it uses `LLM_MODEL`. The result names the model used.
+
+**State and record.** The judge keeps the `qa_id` of the last judged turn in its own
+session state row per dataset (`learning_judge:<dataset_id>`), apart from distillation's
+watermark, and moves it only after a completed judgement, so a failed call judges the
+same turns again. `dry_run` judges without moving it. Every other judgement writes one
+`learning_judge` operation row bound to the session and dataset, with the whole result;
+`GET /api/v1/activity/pipeline-runs?session_id=...` returns it as `learning_judge` on
+that row (a call without new turns has outcome `noop`, a failed one `failed`). The row
+holds the one-sentence reason and the edited file names, and `forget()` does not remove
+rows of that table. `recorded_judgements(dataset, user)` lists them with the eventual
+outcome: once a distillation of the session completed after the judgement, how many
+lessons the session stored since.
+
+**Evaluating it.** For a session that was already distilled, the ground truth needs no
+labelling: did distillation store at least one lesson naming the session
+(`system_metadata.session_id`, or `seen_sessions` of a pitfall stored again)?
+
+```bash
+cognee-cli sessions evaluate-judge DATASET [--project NODE_SET] [--turn-by-turn] [-f json]
+uv run python examples/guides/learning_value_judge.py evaluate DATASET
+```
+
+(`evaluate_learning_judge(dataset, user, ...)` in
+`session_distillation/learning_judge_evaluation.py`.) It runs the judge over each
+distilled session's stored turns as one judgement, and with `--turn-by-turn` over each
+turn too (the session's highest probability counts). It reports, for each threshold from
+0.1 to 0.9, precision, recall and the share of sessions that would skip `improve`; the
+confusion counts at the configured threshold; the sessions where judge and distillation
+disagree, with the judge's reason; the calibration of the probability (predicted against
+observed, in bins); and the LLM calls made and the model. It writes no lesson, moves no
+watermark, records nothing and runs no `improve`.
+
+Read the numbers with the weaknesses of that ground truth in mind. A session without
+distillation's watermark row and without a lesson was never distilled: it is excluded
+and counted. Distillation writes no watermark when a session had no candidate at all, so
+some sessions an improve did look at are excluded too (the report counts the excluded
+sessions whose traces were extracted, an upper bound on them), which removes true "skip"
+cases. A state lesson replaced by a later session no longer counts for the earlier one.
+Distillation itself can store a poor lesson or miss a good one.
+
 ## Writer rules enforced in code
 
 `already_known` never applies to a keyed lesson: a state lesson replaces the earlier one

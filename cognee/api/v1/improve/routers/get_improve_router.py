@@ -3,12 +3,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from cognee import __version__ as cognee_version
 from cognee.api.DTO import InDTO
 from cognee.exceptions import CogneeApiError
+from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.improve import ImproveResult
+from cognee.modules.session_distillation.learning_judge import LearningJudgement
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
@@ -45,6 +47,42 @@ class ImprovePayloadDTO(InDTO):
     # distillation, preferences, truth subspace) are skipped with
     # ``no_session_ids`` and only the graph-kind stages can run.
     session_ids: list[str] | None = Field(default=None, examples=[[]])
+
+
+class LearningJudgePayloadDTO(InDTO):
+    dataset_id: UUID | None = Field(
+        default=None,
+        examples=[None],
+        description="Dataset UUID. Pass exactly one of dataset_id and dataset_name.",
+    )
+    dataset_name: str | None = Field(
+        default=None,
+        examples=["agent_sessions"],
+        description="Name of one of your own datasets; use dataset_id for a shared one.",
+    )
+    session_id: str = Field(
+        ...,
+        min_length=1,
+        examples=["claude_1234"],
+        description="One of your own sessions (sessions are stored per user).",
+    )
+    dry_run: bool = Field(
+        default=False,
+        description="Judge without moving the judge's watermark and without a record.",
+    )
+    threshold: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        examples=[None],
+        description="Decide 'learn' at this probability. Omit for the server's setting.",
+    )
+
+    @model_validator(mode="after")
+    def _one_dataset(self):
+        if (self.dataset_id is None) == (self.dataset_name is None):
+            raise ValueError("Pass exactly one of dataset_id and dataset_name.")
+        return self
 
 
 def get_improve_router() -> APIRouter:
@@ -189,6 +227,93 @@ def get_improve_router() -> APIRouter:
             return JSONResponse(
                 status_code=409,
                 content={"error": "An error occurred during graph improvement."},
+            )
+
+    @router.post(
+        "/learning-judge",
+        summary="Judge whether a session's new turns are worth learning from",
+        response_model=LearningJudgement,
+    )
+    @log_usage(function_name="POST /v1/improve/learning-judge", log_type="api_endpoint")
+    async def judge_session_learning_value(
+        payload: LearningJudgePayloadDTO, user: User = Depends(get_authenticated_user)
+    ):
+        """
+        Decide cheaply whether to run `improve` for a session: one small LLM call over
+        the session's turns since the last judgement.
+
+        The session is the caller's own; the dataset is the one its lessons would land
+        in and needs read permission. The health endpoint advertises this as the
+        `learning_judge_v1` capability.
+
+        ## Request Parameters
+        - **dataset_id** (Optional[UUID]): Dataset UUID.
+        - **dataset_name** (Optional[str]): Name of one of the caller's own datasets.
+          Exactly one of the two must be given.
+        - **session_id** (str): The session to judge.
+        - **dry_run** (bool): Judge without moving the judge's watermark and without
+          writing a record (default: false).
+        - **threshold** (Optional[float]): Decide `learn` at this probability, 0 to 1.
+          Omitted means the server's `IMPROVE_LEARNING_JUDGE_THRESHOLD` (default 0.5).
+
+        ## Response
+        Keys are snake_case.
+        - **status**: `judged`, or `no_new_turns` (no LLM call was made)
+        - **decision**: `learn` when `probability >= threshold`, else `skip`
+        - **probability**: the model's own estimate (0 to 1) that distilling the turns
+          would store a lesson; `probability_source` is `self_reported`. Null without
+          new turns.
+        - **threshold**: the threshold used
+        - **worth_learning**, **kinds**, **reason**: the model's yes/no, the lesson
+          kinds it expects and one sentence pointing at the turn it relies on
+        - **signals**: exact counts over every new turn (tool calls and failures,
+          failures followed by a success of the same tool or on the same file, error
+          groups and how many were fixed, edited files, verify commands and failures,
+          requests starting with a negation, text lengths)
+        - **turns_judged**, **turns_left_out**, **tool_calls_left_out**: what the model
+          was shown and what the excerpt bounds left out
+        - **model**, **llm_called**, **started_at**, **duration_ms**
+        - **judged_through**: the qa_id of the last turn covered
+        - **watermark_advanced**: false with `dry_run` and without new turns
+
+        A failed or unreadable judgement is an error, never a `skip`, and leaves the
+        watermark where it was, so the same turns are judged again on the next call.
+
+        ## Error Codes
+        - **404 Not Found**: Dataset doesn't exist or the caller cannot read it
+        - **422 Unprocessable Entity**: Neither or both of dataset_id and dataset_name
+        - **500 Internal Server Error**: The judgement failed (details in the server
+          log); Cognee errors such as an exhausted LLM budget keep their own status
+        """
+        send_telemetry(
+            "Improve API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": "POST /v1/improve/learning-judge",
+                "cognee_version": cognee_version,
+            },
+        )
+
+        try:
+            from cognee.modules.session_distillation.learning_judge import judge_learning_value
+
+            return await judge_learning_value(
+                payload.session_id,
+                payload.dataset_id or payload.dataset_name,
+                user,
+                dry_run=payload.dry_run,
+                threshold=payload.threshold,
+            )
+        except DatasetNotFoundError as error:
+            return JSONResponse(status_code=404, content={"message": error.message})
+        except CogneeApiError:
+            raise
+        except Exception:
+            # Generic body on purpose, as for improve: details go to the server log.
+            logger.exception("Learning-value judge endpoint error")
+            return JSONResponse(
+                status_code=500,
+                content={"error": "The learning-value judgement failed."},
             )
 
     return router

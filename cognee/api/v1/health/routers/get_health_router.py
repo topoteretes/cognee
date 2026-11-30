@@ -24,6 +24,7 @@ def get_health_router():
                 "session_summary_v1",
                 "session_worklist_v1",
                 "coding_memory_v1",
+                "learning_judge_v1",
                 "context_usage_v1",
             ]
             if supported():
