@@ -1454,6 +1454,49 @@ def test_a_selection_is_compared_with_what_is_stored_when_it_is_written(client, 
     sync_now.assert_called_once_with(updated)
 
 
+def test_options_are_compared_with_what_is_stored_when_they_are_written(client, monkeypatch):
+    """The options twin of the selection test above: a save that agrees with its own stale copy
+    but not with what a concurrent save left must still start the sync."""
+    integration = supported_integrations["fake"]
+    stale = type(
+        "Cred",
+        (),
+        {
+            "provider_account_id": "ACC1",
+            "provider_metadata": {"picked": ["x"], "sync_options": {"days": 30}},
+        },
+    )()
+    updated = type(
+        "Cred", (), {"provider_account_id": "ACC1", "provider_metadata": {"picked": ["x"]}}
+    )()
+
+    async def change_provider_metadata(provider, account_id, change):
+        patch_ = change({"picked": ["x"], "sync_options": {"days": 60}})  # the concurrent save
+        assert patch_ == {"picked": ["x"], "sync_options": {"days": 30}}
+        return updated
+
+    sync_now = AsyncMock()
+    monkeypatch.setattr(integration, "sync_options_model", _Options)
+    monkeypatch.setattr(integration, "resource_selection_key", "picked")
+    monkeypatch.setattr(integration, "resource_selection_allows_all", False)
+    monkeypatch.setattr(integration, "sync_now", sync_now)
+    monkeypatch.setattr(
+        "cognee.modules.integrations.ingestion.sync_is_paused", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        _router_module, "get_active_credential_for_user", AsyncMock(return_value=stale)
+    )
+    monkeypatch.setattr(_router_module, "change_provider_metadata", change_provider_metadata)
+
+    response = client.put(
+        "/api/v1/integrations/fake/resources",
+        json={"resourceIds": ["x"], "options": {"days": 30}},
+    )
+
+    assert response.status_code == 200
+    sync_now.assert_called_once_with(updated)
+
+
 def test_deleting_the_data_waits_for_no_running_sync(client):
     """A sync running while its data is deleted could store a scope it already started into
     the dataset just deleted; the owner is told to retry once it has finished."""
@@ -1755,6 +1798,13 @@ def test_the_options_the_owner_set_are_stored_with_the_selection_and_returned(cl
     assert response.status_code == 200
     assert patches == [{"picked": ["a"], "sync_options": {"days": 30}}]
     assert response.json()["options"] == {"days": 30}
+
+
+def test_an_option_set_to_null_is_no_choice_and_is_not_stored(client, monkeypatch):
+    response, patches = put_options(client, monkeypatch, {"options": {"days": None}})
+
+    assert response.status_code == 200
+    assert patches == [{"picked": ["a"], "sync_options": None}]
 
 
 def test_a_save_without_options_leaves_the_stored_options_alone(client, monkeypatch):

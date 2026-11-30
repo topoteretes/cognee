@@ -556,17 +556,20 @@ def test_the_owner_saves_a_history_bound_and_an_unchanged_save_starts_no_sync(cl
         sent_back = put({"history_since": "2026-10-31"})
         left_out = put(None)
         everything = put({"history_since": "all"})
+        everything_again = put(everything.json()["options"])
         cleared = put({})
 
     assert thirty.json()["options"] == {"history_since": "2026-10-31"}
     assert sent_back.status_code == left_out.status_code == 200
     assert left_out.json()["options"] == {"history_since": "2026-10-31"}
-    assert everything.json()["options"] == {"history_since": None}
+    assert everything.json()["options"] is None
+    assert everything_again.status_code == 200, "what the owner got back is a valid save"
     assert cleared.json()["options"] is None
     assert stored["sync_options"] is None
-    # The bound saved, "all", and {} are three changes; the same day sent back and an
-    # omitted ``options`` start nothing.
-    assert sync_now.call_count == 3
+    assert options_module.history_since(stored) is None, "a cleared bound reads everything"
+    # The bound saved and "all" are two changes; the same day sent back, an omitted ``options``
+    # and {} after "all" (both no bound) start nothing.
+    assert sync_now.call_count == 2
 
 
 def test_a_history_bound_that_is_not_a_preset_or_a_day_is_refused_and_not_stored(client):

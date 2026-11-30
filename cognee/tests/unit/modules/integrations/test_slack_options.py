@@ -1,8 +1,11 @@
 """Slack's sync options: a preset is resolved once, at save, to a fixed UTC day."""
 
-from datetime import date
+import sys
+import time
+from datetime import date, datetime, timezone
 
 import pytest
+from pydantic import ValidationError
 
 from cognee.modules.integrations.base import SYNC_OPTIONS_KEY, validated_sync_options
 from cognee.modules.integrations.slack import options as options_module
@@ -10,6 +13,7 @@ from cognee.modules.integrations.slack.adapter import SlackIntegration
 from cognee.modules.integrations.slack.options import SlackSyncOptions, history_since
 
 TODAY = date(2026, 11, 30)
+REAL_TODAY = options_module._today
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +38,7 @@ def test_a_preset_is_stored_as_the_day_it_names(preset, day):
 
 
 def test_all_is_stored_as_no_bound_and_so_is_a_connection_that_never_chose():
-    assert validated({"history_since": "all"}) == {"history_since": None}
+    assert validated({"history_since": "all"}) == {}
     assert history_since({SYNC_OPTIONS_KEY: {"history_since": None}}) is None
     assert history_since({}) is None and history_since(None) is None
 
@@ -80,3 +84,42 @@ def test_a_day_later_than_today_is_refused_at_save_not_at_the_next_sync():
 def test_an_unknown_option_is_refused_with_the_supported_one():
     with pytest.raises(ValueError, match="Supported: history_since"):
         validated({"days": 30})
+
+
+def test_what_the_owner_gets_back_is_accepted_again():
+    """``all`` stores nothing, so GET and PUT return no options, never a null to send back."""
+    stored = validated({"history_since": "all"})
+
+    assert stored == {}
+    assert validated(stored) == stored
+    with pytest.raises(ValueError, match="history_since"):
+        validated({"history_since": None})
+
+
+@pytest.mark.parametrize("day", ["1970-01-01", "1969-12-31", "0001-01-01"])
+def test_a_day_that_starts_at_or_before_the_epoch_is_refused_at_save(day):
+    """Its ``oldest`` would be zero or negative, a ``ts`` Slack does not document."""
+    with pytest.raises(ValueError, match="later than 1970-01-01"):
+        validated({"history_since": day})
+    assert validated({"history_since": "1970-01-02"}) == {"history_since": "1970-01-02"}
+
+
+def test_the_model_refuses_a_key_it_does_not_declare():
+    with pytest.raises(ValidationError, match="days"):
+        SlackSyncOptions.model_validate({"history_since": None, "days": 30})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="time.tzset is POSIX only")
+@pytest.mark.parametrize("zone", ["Pacific/Kiritimati", "Etc/GMT+12"])
+def test_today_is_the_utc_day_in_any_local_time_zone(zone, monkeypatch):
+    """Not patched like the rest: UTC+14 and UTC-12 differ from UTC on the date for half a day each."""
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        before = datetime.now(timezone.utc).date()
+        got = REAL_TODAY()
+        after = datetime.now(timezone.utc).date()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert before <= got <= after

@@ -48,9 +48,10 @@ def validated_sync_options(
     Raises :class:`ValueError` with a message safe to show the owner: a provider without a
     model takes none, an unknown key is named together with the supported ones, so a typo is
     refused and not an option that is never applied, and a value the model refuses is
-    reported by field. Only what the owner set is returned, so a default the provider
-    changes later does not stay frozen in connections that never chose it, keyed as the
-    model reads it (by alias) so the provider validates what is stored with the same model.
+    reported by field. Only what the owner set to a value is returned (a ``None`` is no choice,
+    like an omitted field), so a default the provider changes later does not stay frozen in
+    connections that never chose it, keyed as the model reads it (by alias) so the provider
+    validates what is stored with the same model.
     """
     provider = integration.provider
     model = integration.sync_options_model
@@ -77,7 +78,7 @@ def validated_sync_options(
         raise ValueError(
             f"The {provider} sync options model ignores part of: {', '.join(sorted(options))}"
         )
-    return validated.model_dump(mode="json", exclude_unset=True, by_alias=True)
+    return validated.model_dump(mode="json", exclude_unset=True, exclude_none=True, by_alias=True)
 
 
 class IntegrationSettings(BaseSettings):

@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 HISTORY_PRESETS = (30, 60, 180, 365)
 HISTORY_SINCE = "history_since"
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_EPOCH_DAY = date(1970, 1, 1)  # a day starting at second 0 or before is no Slack ``oldest``
 
 
 class SlackSyncOptions(BaseModel):
@@ -45,8 +46,12 @@ class SlackSyncOptions(BaseModel):
     @field_validator(HISTORY_SINCE)
     @classmethod
     def _not_in_the_future(cls, value: date | None) -> date | None:
-        if value is not None and value > _today():
+        if value is None:
+            return None
+        if value > _today():
             raise ValueError("must not be later than today (UTC)")
+        if value <= _EPOCH_DAY:
+            raise ValueError("must be later than 1970-01-01")
         return value
 
 
