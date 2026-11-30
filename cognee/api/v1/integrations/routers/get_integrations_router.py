@@ -43,7 +43,7 @@ import hmac
 import logging
 import secrets
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
@@ -65,9 +65,11 @@ from cognee.modules.agents.registry import (
 )
 from cognee.modules.integrations.background import spawn_background
 from cognee.modules.integrations.base import (
+    SYNC_OPTIONS_KEY,
     OAuthIntegration,
     ResourceParentError,
     ResourceParentNotFoundError,
+    validated_sync_options,
 )
 from cognee.modules.integrations.connect import complete_installation
 from cognee.modules.integrations.credentials import (
@@ -226,14 +228,17 @@ class IntegrationResourceDTO(OutDTO):
 class IntegrationResourceListDTO(OutDTO):
     resources: list[IntegrationResourceDTO]
     selected: list[str] | None = None
+    options: dict | None = None
 
 
 class IntegrationResourceSelectionPayload(InDTO):
     resource_ids: list[str] | None = None
+    options: dict[str, Any] | None = None
 
 
 class IntegrationResourceSelectionResultDTO(OutDTO):
     selected: list[str] | None = None
+    options: dict | None = None
 
 
 class IntegrationSyncResultDTO(OutDTO):
@@ -1281,6 +1286,7 @@ def get_integrations_router():
         )
         selected_set = set(selected or []) if selected is not None else None
         return IntegrationResourceListDTO(
+            options=metadata.get(SYNC_OPTIONS_KEY),
             resources=[
                 IntegrationResourceDTO(
                     id=str(resource["id"]),
@@ -1343,10 +1349,20 @@ def get_integrations_router():
           ids; duplicates are dropped, blank or whitespace-only ids give 422. Null (also the
           value when omitted) means every resource and is a 422 for providers that do not
           allow it.
+        - **options** (Optional[Dict]): The connection's sync options, a full replacement
+          validated against the provider's `sync_options_model`: a provider without one,
+          an unknown key or a value its model refuses gives 422 (an unknown key names the
+          supported ones). Omitted or null leaves the stored options as they are; `{}`
+          clears them, and so does any key left out of a non-empty dict. Because the call
+          replaces the selection too, a call that only changes options must send
+          `resourceIds` again: omitted, they mean every resource.
+          Moving `history_since` later forgets the older messages from memory when the next
+          sync completes. A preset is resolved to a day on every save, so send `options`
+          only when the owner changed them, or send back the stored day that GET returns.
 
-        A changed selection starts a sync at once, or one more run of the sync already
-        running, so added resources arrive and removed ones leave memory without waiting
-        for the schedule. An unchanged selection starts nothing.
+        A changed selection or changed options start a sync at once, or one more run of the
+        sync already running, so added resources arrive and removed ones leave memory without
+        waiting for the schedule. An unchanged request starts nothing.
         """
         integration = _integration_or_404(provider)
         selection_key = integration.resource_selection_key
@@ -1360,6 +1376,14 @@ def get_integrations_router():
                 status_code=422,
                 detail=f"{provider} needs an explicit list of resource ids; null is not supported",
             )
+        options = None
+        if payload.options is not None:
+            # Stored as ``None`` when empty, so a connection that never set options and one
+            # whose options were cleared read the same.
+            try:
+                options = validated_sync_options(integration, payload.options) or None
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
         resource_ids = None
         if payload.resource_ids is not None:
             # A stored blank id fails every later sync of the providers that check the
@@ -1383,7 +1407,11 @@ def get_integrations_router():
             # read above: of two saves at once, the second must see the first's selection.
             nonlocal changed
             changed = _as_set(current.get(selection_key)) != _as_set(resource_ids)
-            return {selection_key: resource_ids}
+            patch = {selection_key: resource_ids}
+            if payload.options is not None:
+                changed = changed or current.get(SYNC_OPTIONS_KEY) != options
+                patch[SYNC_OPTIONS_KEY] = options
+            return patch
 
         updated = await change_provider_metadata(provider, credential.provider_account_id, select)
         if changed:
@@ -1399,8 +1427,9 @@ def get_integrations_router():
                     integration.sync_now(updated),
                     description=f"{provider} sync after a selection change",
                 )
+        stored = updated.provider_metadata or {}
         return IntegrationResourceSelectionResultDTO(
-            selected=(updated.provider_metadata or {}).get(selection_key)
+            selected=stored.get(selection_key), options=stored.get(SYNC_OPTIONS_KEY)
         )
 
     @integrations_router.post("/{provider}/sync")
