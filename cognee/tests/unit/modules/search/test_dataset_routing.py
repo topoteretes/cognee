@@ -335,7 +335,7 @@ async def test_a_routing_collection_of_another_width_turns_routing_off(monkeypat
     assert decision.unindexed == (a, b)
     assert decision.narrowed is False
     assert engine.embedded == [] and engine.scored_ids == []
-    assert "3-dimensional" in caplog.text and "produces 2" in caplog.text
+    assert "3-dimensional" in caplog.text and "configured width is 2" in caplog.text
 
 
 @pytest.mark.asyncio

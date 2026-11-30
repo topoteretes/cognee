@@ -384,7 +384,9 @@ class RemoteLanceDBTable:
         )
         return resp.result
 
-    async def rewrite_vector_precision(self, value_type: str) -> dict:
+    async def rewrite_vector_precision(
+        self, value_type: str | None, dimensions: int | None = None
+    ) -> dict:
         """Mirrors ``lancedb_vector_precision.rewrite_vector_precision`` on the worker's
         handle. Sent without a deadline: it rewrites the whole table and is not safe to
         re-issue while the first attempt still runs."""
@@ -392,7 +394,7 @@ class RemoteLanceDBTable:
             Request(
                 op=OP_TABLE_REWRITE_VECTOR_PRECISION,
                 handle_id=self.handle_id,
-                args=(value_type,),
+                args=(value_type, dimensions),
             ),
             timeout=None,
         )

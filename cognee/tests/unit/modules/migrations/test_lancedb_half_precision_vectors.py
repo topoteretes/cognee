@@ -17,7 +17,6 @@ from cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter import (
 )
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.modules.migrations.versions import lancedb_half_precision_vectors as migration
-from cognee_db_workers import lancedb_vector_precision
 from cognee_db_workers.lancedb_vector_precision import (
     VectorPrecisionRewriteError,
     rewrite_vector_precision,
@@ -115,17 +114,20 @@ def test_a_failed_rewrite_commits_nothing_and_can_run_again(tmp_path, monkeypatc
     assert _vector_type(lance.dataset(uri)) == pa.float16()
 
 
-def test_a_rewrite_that_loses_rows_restores_the_old_version(tmp_path, monkeypatch):
+def test_a_rewrite_with_missing_rows_does_not_publish(tmp_path, monkeypatch):
     uri = str(tmp_path / "t.lance")
     dataset = lance.write_dataset(_float32_table(10), uri)
-    ids = iter([pa.array(["a", "b"]), pa.array(["a"])])
-    monkeypatch.setattr(lancedb_vector_precision, "_sorted_ids", lambda _dataset: next(ids))
+    read_batches = dataset.to_batches
+    monkeypatch.setattr(
+        dataset, "to_batches", lambda **kwargs: [next(read_batches(**kwargs)).slice(1)]
+    )
 
     with pytest.raises(VectorPrecisionRewriteError):
         rewrite_vector_precision(dataset, "float16")
 
-    restored = lance.dataset(uri)
-    assert _vector_type(restored) == pa.float32() and restored.count_rows() == 10
+    unchanged = lance.dataset(uri)
+    assert unchanged.version == dataset.version
+    assert _vector_type(unchanged) == pa.float32() and unchanged.count_rows() == 10
 
 
 def test_the_downgrade_stores_single_precision_again(tmp_path):

@@ -186,7 +186,7 @@ async def _op_table_rewrite_vector_precision(registry: HandleRegistry, req: Requ
     table = registry.get(req.handle_id)
     await table.checkout_latest()
     dataset = await open_as_lance(table)
-    stats = await asyncio.to_thread(rewrite_vector_precision, dataset, req.args[0])
+    stats = await asyncio.to_thread(rewrite_vector_precision, dataset, *req.args)
     await table.checkout_latest()
     return stats
 

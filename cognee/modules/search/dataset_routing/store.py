@@ -145,16 +145,18 @@ async def routing_width_matches(engine) -> bool:
     read_stored_size = getattr(engine, "get_stored_vector_size", None)
     if read_stored_size is None:
         return True
-    stored = await read_stored_size()
-    # Awaited: a sync get_vector_size() may block this loop to ask a remote
-    # embedding worker for its size (embedding_worker without EMBEDDING_DIMENSIONS).
-    configured = await engine_vector_size(engine.embedding_engine)
+    configured = get_vectordb_config().vector_collection_dimensions.get(DATASET_ROUTE_COLLECTION)
+    if configured is None:
+        stored = await read_stored_size()
+        configured = await engine_vector_size(engine.embedding_engine)
+    else:
+        stored = await engine.get_collection_vector_size(DATASET_ROUTE_COLLECTION)
     if stored is None or stored == configured:
         return True
     logger.warning(
         "Dataset routing is off: the routing collection holds %d-dimensional vectors and "
-        "the configured embedding model produces %d. Searches cover every readable "
-        "dataset until the vector stores are pruned and rebuilt with one model.",
+        "the configured width is %d. Searches cover every readable "
+        "dataset until the routing collection is rebuilt at the configured width.",
         stored,
         configured,
     )

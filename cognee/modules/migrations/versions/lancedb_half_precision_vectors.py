@@ -3,11 +3,10 @@
 New collections store ``float16`` vectors (``LanceDBAdapter``). Collections written by
 earlier releases hold ``float32``, twice the size, and a write of half-precision rows into
 them would not match their schema. This rewrites each such table at half precision
-(``LanceDBAdapter.rewrite_vector_precision``): the rows are written as a new version of
-the table, checked against the old version (same row count, same ids), and the old
-version is restored if they differ. Nothing is committed until the new version is
-complete, so a failed run leaves the table as it was and the next run starts again; the
-old version stays readable until the adapter's compaction prunes it.
+(``LanceDBAdapter.rewrite_vector_precision``): the rows are staged at the new
+precision and counted before commit. If another writer has committed since the
+source version, the overwrite fails and the next run starts from the latest
+version. Compaction eventually prunes earlier versions.
 
 A table already at half precision is left alone, so a run against a migrated or an empty
 store reads one schema per table. Only the LanceDB backend is affected; for every other

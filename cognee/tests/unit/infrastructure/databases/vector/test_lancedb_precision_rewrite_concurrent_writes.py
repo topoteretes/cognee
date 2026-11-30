@@ -71,9 +71,7 @@ def test_a_stale_handle_of_the_table_is_not_rewritten_over_newer_versions(tmp_pa
     assert lance.dataset(uri).count_rows() == 6
 
 
-def test_a_write_on_top_of_the_rewritten_version_is_not_undone(tmp_path, monkeypatch):
-    """The rewrite is found to have overwritten a concurrent write, but another writer has
-    already written on top of it: restoring would undo that too, so it is refused."""
+def test_a_conflicting_rewrite_never_publishes_a_version(tmp_path, monkeypatch):
     uri = str(tmp_path / "t.lance")
     dataset = lance.write_dataset(_float32_rows(10), uri)
     read_batches = dataset.to_batches
@@ -84,17 +82,15 @@ def test_a_write_on_top_of_the_rewritten_version_is_not_undone(tmp_path, monkeyp
             real_write(_float32_rows(1), uri, mode="append")
             yield batch
 
-    def write_then_another_append(*args, **kwargs):
-        written = real_write(*args, **kwargs)
-        real_write(_float32_rows(1).cast(written.schema), uri, mode="append")
-        return written
-
     monkeypatch.setattr(dataset, "to_batches", batches_with_a_concurrent_append)
-    monkeypatch.setattr(lance, "write_dataset", write_then_another_append)
-    with pytest.raises(VectorPrecisionRewriteError, match="was not undone"):
+    with pytest.raises(VectorPrecisionRewriteError, match="run again"):
         rewrite_vector_precision(dataset, "float16")
 
-    assert lance.dataset(uri).count_rows() == 11
+    latest = lance.dataset(uri)
+    assert latest.version == dataset.version + 1
+    assert latest.count_rows() == 11
+    real_write(_float32_rows(1), uri, mode="append")
+    assert lance.dataset(uri).count_rows() == 12
 
 
 class _Embeddings:

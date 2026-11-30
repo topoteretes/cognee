@@ -47,9 +47,9 @@ OP_TABLE_PRUNE_VERSIONS = 128
 # model default), required (list of field names the model requires a value
 # for), batch_size. Returns the stats dict.
 OP_TABLE_EVOLVE_PAYLOAD = 129
-# handle_id; store the table's ``vector`` column at another float precision
-# (``lancedb_vector_precision.rewrite_vector_precision``). args: (value_type,) with
-# value_type "float16" or "float32". Returns the stats dict.
+# handle_id; rewrite the table's vector precision or width
+# (``lancedb_vector_precision.rewrite_vector_precision``). args: (value_type, dimensions)
+# with value_type "float16", "float32", or None. Returns the stats dict.
 OP_TABLE_REWRITE_VECTOR_PRECISION = 133
 
 # Builder ops. args: (root_args, chain_steps, terminal_name, terminal_args,
