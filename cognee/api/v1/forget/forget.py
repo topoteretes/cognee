@@ -51,7 +51,7 @@ async def forget(
     from the target with it: graph nodes/edges, vector embeddings, session
     memory that would keep replaying the removed content (best-effort, except
     that ``everything`` raises if its sessions cannot be deleted), and search
-    history as described under ``clean_history``. The caller supplies only the target.
+    history as described under ``clean_history``.
 
     A dataset target needs ``delete`` permission, checked before any of its
     data is touched; ``everything`` covers only the datasets the user may
@@ -117,8 +117,9 @@ async def forget(
         Dict summarizing the deletion; its keys depend on the mode, and every
         mode reports ``history_cleaned`` (whether the caller's own search
         history was removed). A dataset forget reports ``dataset_id`` and
-        ``search_history_removed``; ``everything`` adds ``datasets_removed`` and
-        ``sessions_removed``; ``memory_only`` on a dataset reports
+        ``search_history_removed``; ``everything`` reports ``datasets_removed``,
+        ``sessions_removed`` and ``search_history_removed``; ``memory_only`` on a
+        dataset reports
         ``data_records_reset``. A data-item forget returns the
         ``datasets.delete_data`` receipt, whose ``status`` is ``"not_found"``
         when nothing existed for the id, so a repeated forget is safe. Removing
@@ -131,6 +132,11 @@ async def forget(
             the user.
         DatasetNotFoundError: A dataset name is not found or not deletable by
             the user (one message for both, so names do not leak).
+
+        A data-item forget can also raise the errors of ``datasets.delete_data``
+        (e.g. ``DataDeletionIncompleteError``). After ``cognee.serve()``, every check
+        above except passing both ``dataset`` and ``dataset_id`` runs on the remote
+        instance, and its failures raise ``RuntimeError``.
 
     What stays on disk:
         Every mode removes the records and the memory it names; it does not
