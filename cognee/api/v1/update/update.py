@@ -141,7 +141,11 @@ async def update(
         preferred_loaders: Loader names to try first, each mapped to that loader's options,
                  as on ``add()``. Applies to both paths.
         incremental_loading: Forwarded to ``add()`` and ``cognify()`` on the full rebuild.
-        data_cache: Forwarded to ``add()`` and ``cognify()`` on the full rebuild.
+                 The rebuild's cognify runs over the whole dataset, so ``False``
+                 (together with ``data_cache=False``) re-extracts every document in
+                 it, not only this one.
+        data_cache: Forwarded to ``add()`` and ``cognify()`` on the full rebuild; see
+                 ``incremental_loading``.
         graph_model: Graph schema used for extraction, as on ``cognify()``. Anything other
                  than the default ``KnowledgeGraph`` runs the full rebuild. The stored
                  chunks do not record which model built them, so extracting only the
