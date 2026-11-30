@@ -6,7 +6,6 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from cognee.modules.integrations.base import SYNC_OPTIONS_KEY
-from cognee.tasks.ingestion.connectors.slack import history_floor
 
 # What the owner can pick besides ``"all"``, in days back from the day of saving.
 HISTORY_PRESETS = (30, 60, 180, 365)
@@ -36,6 +35,9 @@ class SlackSyncOptions(BaseModel):
                 raise ValueError(f"a preset is one of {presets}")
             return _today() - timedelta(days=value)
         if isinstance(value, str):
+            # Lazy, like the sync's: the connectors package imports every connector.
+            from cognee.tasks.ingestion.connectors.slack import history_floor
+
             history_floor(value)  # the source's own definition of a day it can read
             return value
         raise ValueError(f'must be one of {presets}, "all" or a UTC day, YYYY-MM-DD')

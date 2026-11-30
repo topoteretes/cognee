@@ -1356,7 +1356,7 @@ def get_integrations_router():
           clears them, and so does any key left out of a non-empty dict. Because the call
           replaces the selection too, a call that only changes options must send
           `resourceIds` again: omitted, they mean every resource.
-          Moving `history_since` later forgets the older threads from memory when the next
+          Moving `history_since` later forgets the older messages from memory when the next
           sync completes. A preset is resolved to a day on every save, so send `options`
           only when the owner changed them, or send back the stored day that GET returns.
 
