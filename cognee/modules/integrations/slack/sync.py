@@ -41,6 +41,7 @@ from sqlalchemy import select
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.modules.integrations import ingestion
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
+from cognee.modules.integrations.slack.options import history_since
 from cognee.modules.integrations.slack.slack_settings import slack_settings
 from cognee.shared.logging_utils import get_logger
 
@@ -384,6 +385,7 @@ async def _sync_channels(
     marked = thread_marks(credential.provider_metadata or {})
     unread = {channel: set(stamps) for channel, stamps in marked.items()}
     excluded = (credential.provider_metadata or {}).get(EXCLUDED_MESSAGES_KEY) or {}
+    since = history_since(credential.provider_metadata)
 
     sources: dict[str, Any] = {}
 
@@ -396,6 +398,7 @@ async def _sync_channels(
             check_active=check_active,
             changed_roots=unread.setdefault(channel, set()),
             excluded_messages=set(excluded.get(channel, [])),
+            history_since=since,
         )
         return sources[channel]
 

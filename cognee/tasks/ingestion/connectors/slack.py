@@ -445,11 +445,16 @@ def _day_end(day: str) -> int:
     return _day_start(day) + 86_400
 
 
-def _history_floor(history_since: Any) -> int | None:
+def history_floor(history_since: Any) -> int | None:
     """The first second of the UTC day ``history_since`` names; ``None`` is no bound.
 
+    The one definition of a valid day: ``slack_source`` applies it at sync time and the host's
+    options at save time.
+
     Only ``YYYY-MM-DD`` is accepted. A day that has not started is refused: the walk
-    would find nothing, and a complete walk forgets what it does not find.
+    would find nothing, and a complete walk forgets what it does not find. So is a day whose
+    first second is not after the epoch: ``oldest`` would be zero or negative, a ``ts`` Slack
+    does not document.
     """
     if history_since is None:
         return None
@@ -457,11 +462,14 @@ def _history_floor(history_since: Any) -> int | None:
         floor = _day_start(history_since)
     except (TypeError, ValueError):
         floor = None
+    # Before the round trip: `fromtimestamp` of a negative number is an OSError on Windows.
+    if floor is not None and floor <= 0:
+        raise ValueError("history_since must be later than 1970-01-01")
     # strptime also takes "2026-11-5"; the one form is the one `_day` writes.
     if floor is None or _day(str(floor)) != history_since:
-        raise ValueError("slack_source needs history_since as a UTC day, YYYY-MM-DD")
+        raise ValueError("history_since must be a UTC day, YYYY-MM-DD")
     if floor > time.time():
-        raise ValueError("slack_source needs a history_since that is not later than today")
+        raise ValueError("history_since must not be later than today (UTC)")
     return floor
 
 
@@ -1214,7 +1222,7 @@ def slack_source(
         raise ValueError("slack_source needs a resource_name, one per channel")
     if service is None and not access_token:
         raise ValueError("slack_source needs a service or an access_token")
-    floor = _history_floor(history_since)
+    floor = history_floor(history_since)
 
     # Built here so a malformed token fails at construction, and the closure holds
     # the client, not the raw token.
