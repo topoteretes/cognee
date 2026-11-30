@@ -1,6 +1,6 @@
 """Sync selected Slack channels through the SDK source's incremental, deletion-aware path.
 
-Copied from cognee.modules.integrations.slack.sync (cognee dev, 2026-11-12).
+Copied from cognee.modules.integrations.slack.sync (cognee dev, 2026-11-30).
 
 Core owns OAuth, the channel selection, the authorization guards and the dataset.
 ``slack_source`` owns the walk, rendering, fingerprints and tombstones. One channel is
@@ -48,6 +48,7 @@ from sqlalchemy import select
 # on a cognee that bundles Slack those resolve to its own copy, whose errors are not the
 # classes this module catches.
 from cognee_connector_slack import source as slack_source_module
+from cognee_connector_slack.cognee_host.options import history_since
 from cognee_connector_slack.settings import slack_settings
 
 logger = logging.getLogger(__name__)
@@ -391,6 +392,7 @@ async def _sync_channels(
     marked = thread_marks(credential.provider_metadata or {})
     unread = {channel: set(stamps) for channel, stamps in marked.items()}
     excluded = (credential.provider_metadata or {}).get(EXCLUDED_MESSAGES_KEY) or {}
+    since = history_since(credential.provider_metadata)
 
     sources: dict[str, Any] = {}
 
@@ -403,6 +405,7 @@ async def _sync_channels(
             check_active=check_active,
             changed_roots=unread.setdefault(channel, set()),
             excluded_messages=set(excluded.get(channel, [])),
+            history_since=since,
         )
         return sources[channel]
 
