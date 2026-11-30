@@ -26,6 +26,13 @@ class CodeRepository(DataPoint):
     # the snapshot id, so SearchType.CODE's delta operation can report how the
     # graph was produced and how complete the extraction was.
     last_receipt: dict | None = None
+    # The relations of the last loaded snapshot that edge resolution could not
+    # tie to one fact, by cause and relation kind (see
+    # ``_SnapshotScan.count_relation_gap``): ``{"unresolved": {<relation>: n},
+    # "ambiguous": {...}, "ambiguous_kept": {...}, "malformed": n}``. Replaced
+    # by each load; None on a node an older mapping wrote. SearchType.CODE's
+    # test_plan and review report it under ``blind_spots``.
+    last_relation_gaps: dict | None = None
     # Where cognee keeps the facts.jsonl of last_snapshot_id for this
     # repository (see kept_snapshot.py), stamped with the snapshot id: what
     # SearchType.CODE's locate has enola check stamps against. None for a

@@ -190,7 +190,7 @@ async def snapshot_dataset_code_repos(
     """
     from cognee.tasks.code_graph.extract_code_graph import (
         _require_code_graph_lookups,
-        build_code_graph_edges,
+        resolve_code_graph_edges,
     )
 
     members = []
@@ -230,14 +230,22 @@ async def snapshot_dataset_code_repos(
     # Every cluster fact carries its repo, so the fallback repo (the first
     # member's) never names an edge endpoint; resolving the edges once here
     # saves one pass per member.
-    edges, _skipped = await asyncio.to_thread(build_code_graph_edges, facts, repo_paths[0])
+    edges, _skipped, relation_gaps = await asyncio.to_thread(
+        resolve_code_graph_edges, facts, repo_paths[0]
+    )
     return DatasetCodeSnapshot(
         snapshot_dir=snapshot_dir,
         members=[
             ClusterMember(data=data, repo_path=repo_path, label=label)
             for (data, repo_path), label in zip(members, labels)
         ],
-        parsed=ParsedSnapshot(snapshot_dir=snapshot_dir, facts=facts, receipt=receipt, edges=edges),
+        parsed=ParsedSnapshot(
+            snapshot_dir=snapshot_dir,
+            facts=facts,
+            receipt=receipt,
+            edges=edges,
+            relation_gaps=relation_gaps,
+        ),
     )
 
 

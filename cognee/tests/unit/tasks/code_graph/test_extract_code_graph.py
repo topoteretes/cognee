@@ -18,6 +18,7 @@ from cognee.tasks.code_graph.extract_code_graph import (
     fact_node_id,
     get_code_graph_tasks,
     map_facts_to_data_points,
+    resolve_code_graph_edges,
 )
 from cognee.tasks.code_graph.models import (
     ApiEndpoint,
@@ -140,6 +141,64 @@ def test_build_code_graph_edges_resolves_and_skips():
     }
     assert len(edges) == 9
     assert not any("ghost_function" in str(edge[1]) for edge in edges)
+
+
+def test_relations_tied_to_no_fact_are_counted_by_repository_cause_and_kind():
+    def symbol(name, file, repo="shop", relations=()):
+        return {
+            "kind": "symbol",
+            "name": name,
+            "file": file,
+            "repo": repo,
+            "relations": [{"kind": kind, "target": target} for kind, target in relations],
+        }
+
+    facts = [
+        # Two functions of one name in one repository: a call to it is kept for each.
+        symbol("web.format", "web/a.ts"),
+        symbol("web.format", "web/b.ts"),
+        # A bare name that only ends the names of two facts is no reference to either.
+        symbol("a.Store", "a.py"),
+        symbol("b.Store", "b.py"),
+        symbol(
+            "app.run",
+            "app.py",
+            relations=[
+                ("calls", "web.format"),
+                ("calls", "Store"),
+                ("calls", "requests.get"),
+                ("imports", "requests"),
+                ("imports", "os"),
+            ],
+        ),
+        {
+            "kind": "symbol",
+            "name": "other.run",
+            "file": "o.py",
+            "repo": "other",
+            "relations": [{"foo": "bar"}, {"kind": "calls", "target": "nowhere"}],
+        },
+    ]
+
+    edges, skipped, gaps = resolve_code_graph_edges(facts)
+
+    assert gaps == {
+        "shop": {
+            "unresolved": {"calls": 1, "imports": 2},
+            "ambiguous": {"calls": 1},
+            "ambiguous_kept": {"calls": 1},
+            "malformed": 0,
+        },
+        "other": {
+            "unresolved": {"calls": 1},
+            "ambiguous": {},
+            "ambiguous_kept": {},
+            "malformed": 1,
+        },
+    }
+    # Every skipped relation is counted once; a kept one is no skip.
+    assert skipped == 6
+    assert sum(1 for edge in edges if edge[2] == "ambiguous_calls") == 2
 
 
 def test_edge_tuples_have_correct_source_relationship_target():
@@ -704,10 +763,18 @@ def test_build_code_graph_edges_skips_self_served_match_and_counts_unresolved_re
         ),
     ]
 
-    edges, skipped = build_code_graph_edges(facts)
+    edges, skipped, gaps = resolve_code_graph_edges(facts)
 
     assert edges == []
     assert skipped == 3
+    assert gaps == {
+        "ui": {
+            "unresolved": {"makes_request": 1, "reaches_route": 1},
+            "ambiguous": {},
+            "ambiguous_kept": {},
+            "malformed": 1,
+        }
+    }
 
 
 def test_build_code_graph_edges_keeps_handled_by_from_route_to_handler():

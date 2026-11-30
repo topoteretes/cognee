@@ -7,7 +7,10 @@ What it shows:
     - Reading the stored verdict back with SearchType.CODE's `review` operation,
       which never runs enola; given the change as a diff it also says where to look
     - SearchType.CODE's `test_plan` operation: for the same diff, the changed
-      symbols, the test files that reference each and what to run first
+      symbols, the test files that reference each and what to run first, who
+      depends on the change by area, and what the graph did not see
+    - Diagrams of the change and of the declared rules (Mermaid), bounded, with
+      what the bound left out counted
     - Mining candidate architecture rules (`constraints_mine`) and reading them
       back, ranked, with the `rule_proposals` operation
     - The architecture history cognee keeps in the graph: every index that
@@ -88,8 +91,26 @@ async def main():
         # What to test for the same change, from the graph alone: the test files
         # that reference each changed symbol (nearest first), the endpoints and
         # flows through it, and what the graph cannot tell ("not_determined").
-        plan = await code({"operation": "test_plan", **change})
+        # search() returns one {dataset_id, dataset_name, search_result} per dataset.
+        answer = await code({"operation": "test_plan", "diagram": "mermaid", **change})
+        plan = answer[0]["search_result"]
+        diagram = plan.pop("diagram")
         print(json.dumps(plan, indent=2, default=str)[:1500])
+        # Who depends on the change, by area (a repository and its first
+        # directory), and what the graph did not see of the repository.
+        print("dependents by area:", plan["impact"]["dependents_by"]["area"])
+        print("blind spots:", json.dumps(plan["blind_spots"], default=str)[:600])
+        # The change as a Mermaid flowchart (paste it into a GitHub comment):
+        # changed symbols, their direct dependents, tests and endpoints. The
+        # picture is bounded, and the block counts what it left out.
+        print(diagram["source"])
+        print("not drawn:", diagram.get("not_drawn"))
+
+    # The declared components and rules as a diagram, with the rules the
+    # stored verdict reports as violated drawn in red.
+    answer = await code({"operation": "review", "diagram": "mermaid", "view": "rules"})
+    rules = answer[0]["search_result"]["diagram"]
+    print(rules["source"] or rules["note"])
 
     # Candidate rules the code almost follows. The mining run stores them with
     # the graph; `rule_proposals` ranks them and returns each rule's YAML, which

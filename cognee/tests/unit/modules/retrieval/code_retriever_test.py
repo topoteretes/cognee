@@ -985,12 +985,12 @@ async def test_review_nodes_stay_out_of_fact_operations_and_counts():
     assert "review" in capabilities["operations"]
 
 
-def test_review_operation_rejects_a_diagram():
+def test_review_operation_rejects_a_view_without_a_diagram():
     with pytest.raises(CodeSearchValidationError) as exc_info:
-        CodeRetriever(config={"operation": "review", "diagram": "mermaid"})
+        CodeRetriever(config={"operation": "review", "view": "rules"})
 
     assert exc_info.value.error_code == "invalid_argument"
-    assert exc_info.value.error_param == "diagram"
+    assert exc_info.value.error_param == "view"
 
 
 # --- enola 0.4.x: insights, writer ids, receipt, new kinds ---------------------

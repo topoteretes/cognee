@@ -68,8 +68,9 @@ DEFAULT_TOOLS = [
                                 "capabilities reports what the graph and server support; "
                                 "test_plan lists, for a change (diff or locations), the changed "
                                 "symbols, the test files that reference each, the endpoints and "
-                                "flows through them and what to run first; review returns the "
-                                "stored check verdict and, with a change, where to look; "
+                                "flows through them and what to run first, with dependents "
+                                "grouped by area and the graph's blind spots; review returns "
+                                "the stored check verdict and, with a change, where to look; "
                                 "rules_for_file returns the stored declared rules governing a "
                                 "file; rule_proposals returns the stored mined candidate rules; "
                                 "history lists the stored revisions of each repository (one per "
@@ -108,6 +109,16 @@ DEFAULT_TOOLS = [
                             "description": (
                                 "Also render the result as diagram source (returned under "
                                 "'diagram'); architecture draws Mermaid by default"
+                            ),
+                        },
+                        "view": {
+                            "type": "string",
+                            "enum": ["change", "rules"],
+                            "description": (
+                                "test_plan, review with diagram: which picture. change "
+                                "draws the changed symbols, their dependents, tests and "
+                                "endpoints; rules (review) the declared components and "
+                                "rules, violated ones marked"
                             ),
                         },
                         "source": {
@@ -196,6 +207,27 @@ DEFAULT_TOOLS = [
                         "to": {"type": "string"},
                         "target": {"type": "string"},
                         "max_depth": {"type": "integer"},
+                        "diagram_depth": {
+                            "type": "integer",
+                            "description": (
+                                "test_plan, review change diagram: hops of dependents drawn "
+                                "one by one (default 1); the rest is collapsed and counted"
+                            ),
+                        },
+                        "diagram_max_nodes": {
+                            "type": "integer",
+                            "description": (
+                                "test_plan, review diagrams: most nodes drawn (default 40, "
+                                "at most 200); what is left out is counted in the block"
+                            ),
+                        },
+                        "diagram_max_edges": {
+                            "type": "integer",
+                            "description": (
+                                "test_plan, review diagrams: most edges drawn (default 120, "
+                                "at most 500)"
+                            ),
+                        },
                         "max_nodes": {"type": "integer"},
                         "text": {
                             "type": "string",

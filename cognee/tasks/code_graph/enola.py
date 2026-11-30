@@ -413,13 +413,16 @@ class ParsedSnapshot:
     ``snapshot_dir`` so a load that covers several repositories (a dataset's
     cluster) parses ``facts.jsonl`` once, not once per task per member.
     ``edges`` are the typed relation edges already resolved from these facts
-    (``build_code_graph_edges``), when the caller resolved them once as well.
+    (``iter_code_graph_edges``), when the caller resolved them once as well,
+    and ``relation_gaps`` what that resolution could not tie to one fact, by
+    repository (``_SnapshotScan.relation_gaps``).
     """
 
     snapshot_dir: Path
     facts: list
     receipt: dict | None
     edges: list | None = None
+    relation_gaps: dict | None = None
 
     @property
     def fact_count(self) -> int:

@@ -105,7 +105,9 @@ def add_code_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "Also render the CODE result as a diagram (Mermaid or Graphviz DOT source). "
-            "The architecture operation draws Mermaid by default."
+            "The architecture operation draws Mermaid by default. test_plan and review "
+            'draw a bounded view of a change; for review, "view": "rules" in '
+            "--code-query draws the declared components and rules instead."
         ),
     )
     parser.add_argument(

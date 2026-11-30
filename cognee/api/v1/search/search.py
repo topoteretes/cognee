@@ -215,7 +215,13 @@ async def search(
                     ``"dot"``) to get the result rendered as diagram source under
                     ``result["diagram"]`` (search, ask, flows, hubs and capabilities
                     have no graph to draw); architecture includes a Mermaid diagram
-                    unless ``"diagram": False``. Rejections raise
+                    unless ``"diagram": False``. test_plan and review draw a bounded
+                    view of their answer, chosen by ``"view"``: ``"change"`` (the
+                    changed symbols, their dependents, tests and endpoints) or, for
+                    review, ``"rules"`` (the declared components and rules, violated
+                    ones marked); the block says what the bound left out. Both also
+                    group dependents by area (``dependents_by``) and report what the
+                    graph did not see (``blind_spots``). Rejections raise
                     ``CodeSearchValidationError`` with a stable ``error_code`` and
                     ``error_param``.
         skills: Explicit skill names or Skill objects to load into the agentic retriever.

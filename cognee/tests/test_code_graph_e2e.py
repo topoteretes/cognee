@@ -213,6 +213,15 @@ def _assert_typed_code_graph(nodes: dict, edges: list, repo_name: str) -> None:
     assert receipt.get("enola_version") == ENOLA_PINNED_VERSION, (
         f"Graph was built by enola {receipt.get('enola_version')!r}, pinned {ENOLA_PINNED_VERSION!r}"
     )
+    gaps = repository.get("last_relation_gaps")
+    if isinstance(gaps, str):
+        gaps = json.loads(gaps)
+    assert isinstance(gaps, dict) and set(gaps) == {
+        "unresolved",
+        "ambiguous",
+        "ambiguous_kept",
+        "malformed",
+    }, f"CodeRepository.last_relation_gaps should count the relations no fact was tied to: {gaps!r}"
 
     # 3. Known modules, symbols (with symbol_kind), files, dependencies.
     modules = {p.get("name") for p in _by_type(nodes, "CodeModule").values()}
@@ -497,11 +506,23 @@ async def _assert_change_and_rule_operations(data_id: UUID) -> None:
     assert symbol["tests"] == [] and plan["run_first"] == [], plan
     assert [one["name"] for one in plan["untested"]] == ["inventory/pricing.line_total"], plan
     assert plan["repositories"][0]["graph_snapshot_id"], plan["repositories"]
+    # Grouped as enola's impact tally groups them, and the stored blind spots.
+    assert sum(symbol["dependents_by"]["area"].values()) == symbol["dependents"], symbol
+    assert plan["impact"]["dependents"] == symbol["dependents"], plan["impact"]
+    assert "not_recorded" not in json.dumps(plan["blind_spots"]), plan["blind_spots"]
+    drawn = await _code({"operation": "test_plan", "locations": change, "diagram": "mermaid"})
+    assert "inventory/pricing.line_total (changed, no test)" in drawn["diagram"]["source"], drawn
+    assert drawn["diagram"]["drawn"]["dependents"] == symbol["direct_dependents"], drawn["diagram"]
 
     reviewed = await _code({"operation": "review", "locations": change})
     where = reviewed["where_to_look"]
     assert [place["symbol"] for place in where["places"]] == ["inventory/pricing.line_total"], where
     assert where["places"][0]["direct_dependents"] == 1 and where["not_determined"] == [], where
+    assert where["places"][0]["dependents_by"] == symbol["dependents_by"] or (
+        where["max_depth"] < plan["max_depth"]
+    ), where
+    rules = await _code({"operation": "review", "diagram": "mermaid"})
+    assert rules["diagram"]["view"] == "rules", rules["diagram"]
 
     # Nothing mined or planned yet.
     assert (await _code({"operation": "rule_proposals"}))["proposals"] == []

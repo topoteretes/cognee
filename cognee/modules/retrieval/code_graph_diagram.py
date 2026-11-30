@@ -10,6 +10,12 @@ a database or the network.
 
 Mermaid is the default because it renders natively on GitHub, in most docs
 sites and chat clients; DOT is for Graphviz tooling.
+
+``test_plan`` and ``review`` have no node/edge graph in their answer, so they
+hand the renderers a view of it (code_change_diagram): nodes that carry a
+``label``, a ``group`` (drawn as a subgraph) and ``roles`` (drawn as styles),
+and edges that carry a ``line`` (dashed, thick), an ``arrow`` (cross) and a
+``stroke``. A node or edge without those fields is drawn as before.
 """
 
 from __future__ import annotations
@@ -44,9 +50,45 @@ _DOT_SHAPES = {
     "repository": "folder",
 }
 _ROOT_MODULE_LABEL = "(root)"
+# What a node is in a change or rules view, as (Mermaid classDef, Graphviz
+# attributes). A node may carry several; they are applied in this order, so a
+# later one wins where two set the same property (a finding's red border over
+# a changed symbol's).
+ROLE_STYLES = {
+    "dependent": ("fill:#eef2f7,stroke:#6b7a8f", 'style=filled fillcolor="#eef2f7"'),
+    "component": ("fill:#eef2f7,stroke:#6b7a8f", 'style=filled fillcolor="#eef2f7"'),
+    "changed": (
+        "fill:#ffe8b3,stroke:#b36b00,stroke-width:3px",
+        'style=filled fillcolor="#ffe8b3" color="#b36b00" penwidth=3',
+    ),
+    "untested": (
+        "fill:#ffd6d6,stroke:#c0392b,stroke-width:3px",
+        'style=filled fillcolor="#ffd6d6" color="#c0392b" penwidth=3',
+    ),
+    "part": ("fill:#fff4d6,stroke:#b36b00", 'style=filled fillcolor="#fff4d6" color="#b36b00"'),
+    "test": ("fill:#d9f2d9,stroke:#2e7d32", 'style=filled fillcolor="#d9f2d9" color="#2e7d32"'),
+    "endpoint": ("fill:#d6e9ff,stroke:#1f5fa8", 'style=filled fillcolor="#d6e9ff" color="#1f5fa8"'),
+    "collapsed": (
+        "fill:#f5f5f5,stroke:#999999,stroke-dasharray:2 2",
+        'style="filled,dotted" fillcolor="#f5f5f5" color="#999999"',
+    ),
+    "note": ("fill:#fffbe6,stroke:#999999", 'style=filled fillcolor="#fffbe6" color="#999999"'),
+    "ambiguous": ("stroke-dasharray:5 5", 'style="filled,dashed"'),
+    "finding": ("stroke:#d64545,stroke-width:4px", 'color="#d64545" penwidth=4'),
+}
+# How an edge of a view is drawn: Mermaid (around a label, and without one;
+# the arrow head follows) and the Graphviz style.
+_MERMAID_LINES = {
+    None: ("--", "--", "--"),
+    "dashed": ("-.", ".-", "-.-"),
+    "thick": ("==", "==", "=="),
+}
+_DOT_LINES = {"dashed": "style=dashed", "thick": "penwidth=3"}
 
 
 def _label(node: Mapping[str, Any]) -> str:
+    if node.get("label") is not None:
+        return str(node["label"])
     name = str(node.get("name") or node.get("id") or "")
     if node.get("kind") == "module" and name == ".":
         return _ROOT_MODULE_LABEL
@@ -85,11 +127,45 @@ def _dot_text(text: str) -> str:
 
 
 def _edge_label(edge: Mapping[str, Any]) -> str:
+    if edge.get("label") is not None:
+        return str(edge["label"])
     label = str(edge.get("type") or "")
     count = edge.get("count")
     if isinstance(count, int) and not isinstance(count, bool) and count > 1:
         label = f"{label} x{count}"
     return label
+
+
+def _subgraphs(nodes: list[Mapping[str, Any]]) -> list[tuple[str | None, list]]:
+    """The nodes as ``(subgraph label, nodes)`` in drawing order; None is no subgraph.
+
+    A view's nodes are grouped by their ``group`` (one without stays outside);
+    facts are grouped by repository when more than one is present.
+    """
+    if any(node.get("group") is not None for node in nodes):
+        groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        loose = []
+        for node in nodes:
+            if node.get("group") is None:
+                loose.append(node)
+            else:
+                groups[str(node["group"])].append(node)
+        return [*((label, groups[label]) for label in sorted(groups)), (None, loose)]
+    by_repo: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for node in nodes:
+        by_repo[str(node.get("repo") or "")].append(node)
+    if len(by_repo) > 1:
+        return [(repo or "(no repo)", by_repo[repo]) for repo in sorted(by_repo)]
+    return [(None, nodes)]
+
+
+def _roles(nodes: list[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Each role some node carries -> the ids of its nodes, in ROLE_STYLES' order."""
+    carried: dict[str, list[str]] = defaultdict(list)
+    for node in nodes:
+        for role in node.get("roles") or ():
+            carried[role].append(str(node["id"]))
+    return {role: carried[role] for role in ROLE_STYLES if role in carried}
 
 
 def render_mermaid(
@@ -102,8 +178,9 @@ def render_mermaid(
     """A Mermaid ``flowchart LR`` of the given facts and edges.
 
     Nodes are grouped into one subgraph per repository when more than one
-    repository is present; shapes follow the fact kind; highlighted nodes
-    (the seeds, focus or path of the operation) get a distinct class.
+    repository is present (a view's by their ``group``); shapes follow the
+    fact kind; highlighted nodes (the seeds, focus or path of the operation)
+    get a distinct class, and a view's nodes the classes of their roles.
     """
     nodes = list(nodes)
     alias = {str(node["id"]): f"n{index}" for index, node in enumerate(nodes)}
@@ -116,34 +193,43 @@ def render_mermaid(
         lines.extend(["---", f"title: {_yaml_string(title)}", "---"])
     lines.append("flowchart LR")
 
-    by_repo: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for node in nodes:
-        by_repo[str(node.get("repo") or "")].append(node)
-
     def node_line(node: Mapping[str, Any], indent: str) -> str:
         open_shape, close_shape = _MERMAID_SHAPES.get(str(node.get("kind")), ("[", "]"))
         return f'{indent}{alias[str(node["id"])]}{open_shape}"{_mermaid_text(_label(node))}"{close_shape}'
 
-    if len(by_repo) > 1:
-        for index, repo in enumerate(sorted(by_repo)):
-            lines.append(f'    subgraph repo{index}["{_mermaid_text(repo or "(no repo)")}"]')
-            lines.extend(node_line(node, "        ") for node in by_repo[repo])
-            lines.append("    end")
-    else:
-        lines.extend(node_line(node, "    ") for node in nodes)
+    index = 0
+    for group, members in _subgraphs(nodes):
+        if group is None:
+            lines.extend(node_line(node, "    ") for node in members)
+            continue
+        lines.append(f'    subgraph repo{index}["{_mermaid_text(group)}"]')
+        lines.extend(node_line(node, "        ") for node in members)
+        lines.append("    end")
+        index += 1
 
+    strokes = []
+    drawn = 0
     for edge in edges:
         source = alias.get(str(edge.get("source_id")))
         target = alias.get(str(edge.get("target_id")))
         if source is None or target is None:
             continue
         label = _mermaid_text(_edge_label(edge))
-        arrow = f'-- "{label}" -->' if label else "-->"
+        opening, closing, bare = _MERMAID_LINES[edge.get("line")]
+        head = "x" if edge.get("arrow") == "cross" else ">"
+        arrow = f'{opening} "{label}" {closing}{head}' if label else f"{bare}{head}"
         lines.append(f"    {source} {arrow} {target}")
+        if edge.get("stroke"):
+            strokes.append(f"    linkStyle {drawn} stroke:{edge['stroke']},stroke-width:3px")
+        drawn += 1
 
     if highlighted:
         lines.append("    classDef highlight stroke:#d64545,stroke-width:3px")
         lines.append(f"    class {','.join(highlighted)} highlight")
+    for role, node_ids in _roles(nodes).items():
+        lines.append(f"    classDef {role} {ROLE_STYLES[role][0]}")
+        lines.append(f"    class {','.join(alias[node_id] for node_id in node_ids)} {role}")
+    lines.extend(strokes)
     return "\n".join(lines) + "\n"
 
 
@@ -163,10 +249,6 @@ def render_dot(
     if title:
         lines.append(f'    label="{_dot_text(title)}"; labelloc=t;')
 
-    by_repo: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    for node in nodes:
-        by_repo[str(node.get("repo") or "")].append(node)
-
     def node_line(node: Mapping[str, Any], indent: str) -> str:
         node_id = str(node["id"])
         attributes = [
@@ -175,16 +257,22 @@ def render_dot(
         ]
         if node_id in highlight:
             attributes.append('color="#d64545" penwidth=3')
+        # Graphviz keeps the last value of a repeated attribute, as the roles' order needs.
+        attributes.extend(
+            ROLE_STYLES[role][1] for role in ROLE_STYLES if role in (node.get("roles") or ())
+        )
         return f"{indent}{alias[node_id]} [{' '.join(attributes)}];"
 
-    if len(by_repo) > 1:
-        for index, repo in enumerate(sorted(by_repo)):
-            lines.append(f"    subgraph cluster_{index} {{")
-            lines.append(f'        label="{_dot_text(repo or "(no repo)")}";')
-            lines.extend(node_line(node, "        ") for node in by_repo[repo])
-            lines.append("    }")
-    else:
-        lines.extend(node_line(node, "    ") for node in nodes)
+    index = 0
+    for group, members in _subgraphs(nodes):
+        if group is None:
+            lines.extend(node_line(node, "    ") for node in members)
+            continue
+        lines.append(f"    subgraph cluster_{index} {{")
+        lines.append(f'        label="{_dot_text(group)}";')
+        lines.extend(node_line(node, "        ") for node in members)
+        lines.append("    }")
+        index += 1
 
     for edge in edges:
         source = alias.get(str(edge.get("source_id")))
@@ -192,9 +280,16 @@ def render_dot(
         if source is None or target is None:
             continue
         label = _dot_text(_edge_label(edge))
+        attributes = [f'label="{label}"'] if label else []
+        if edge.get("line"):
+            attributes.append(_DOT_LINES[edge["line"]])
+        if edge.get("arrow") == "cross":
+            attributes.append("arrowhead=tee")
+        if edge.get("stroke"):
+            attributes.append(f'color="{edge["stroke"]}"')
         lines.append(
-            f'    {source} -> {target} [label="{label}"];'
-            if label
+            f"    {source} -> {target} [{' '.join(attributes)}];"
+            if attributes
             else f"    {source} -> {target};"
         )
     lines.append("}")

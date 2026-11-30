@@ -40,6 +40,14 @@ from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.graph.config import get_graph_context_config
 from cognee.modules.retrieval.base_retriever import BaseRetriever
+from cognee.modules.retrieval.code_blind_spots import blind_spots
+from cognee.modules.retrieval.code_change_diagram import (
+    DIAGRAM_BOUNDS,
+    DIAGRAM_VIEWS,
+    change_view,
+    render_view,
+    rules_view,
+)
 from cognee.modules.retrieval.code_diff import parse_unified_diff
 from cognee.modules.retrieval.code_graph_diagram import DIAGRAM_FORMATS, render_result_diagram
 from cognee.modules.retrieval.code_history import (
@@ -141,15 +149,16 @@ _UNDRAWABLE_OPERATIONS = {
     "flows",
     "hubs",
     "ask",
-    "review",
     "locate",
-    "test_plan",
     "rules_for_file",
     "rule_proposals",
     "history",
     "revision",
     "blame",
 }
+# The diagrams of the operations that draw a view of their answer rather than
+# its facts (code_change_diagram), the first being the one drawn unasked.
+_DIAGRAM_VIEWS = {"test_plan": ("change",), "review": ("change", "rules")}
 # How many hops of dependents the operations that take a change follow by
 # default: test_plan as far as the plugin's test plan asked enola's impact
 # (6), review's "where to look" as far as enola's impact goes unasked (3).
@@ -1760,6 +1769,7 @@ class CodeRetriever(BaseRetriever):
         self.operation = operation
         self.config = combined
         self.diagram_format = self._diagram_format(combined.get("diagram"), operation)
+        self.diagram_view = self._diagram_view(combined.get("view"))
 
     @staticmethod
     def _diagram_format(value: Any, operation: str) -> str | None:
@@ -1769,7 +1779,8 @@ class CodeRetriever(BaseRetriever):
         False/None (none). The architecture overview draws itself by default,
         since a picture is the point of it; every other operation is opt-in.
         Operations whose result has no graph (search, ask, flows, hubs,
-        capabilities) reject a diagram request.
+        capabilities) reject a diagram request. ``test_plan`` and ``review``
+        draw a view of their answer (see ``_diagram_view``).
         """
         if value is None:
             return "mermaid" if operation == "architecture" else None
@@ -1792,6 +1803,44 @@ class CodeRetriever(BaseRetriever):
                 param="diagram",
             )
         return diagram_format
+
+    def _diagram_view(self, value: Any) -> str | None:
+        """Which of an operation's diagrams ``view`` asks for; None is its default.
+
+        ``test_plan`` draws the ``change``; ``review`` the ``change`` when one
+        is passed and the declared ``rules`` otherwise, or whichever ``view``
+        names. ``view`` chooses a diagram, so it needs ``diagram``, and an
+        operation that draws its facts has no views.
+        """
+        if value is None:
+            return None
+        views = _DIAGRAM_VIEWS.get(self.operation, ())
+        if not isinstance(value, str) or value.strip().lower() not in views:
+            raise CodeSearchValidationError(
+                f"Unsupported CODE view {value!r} for {self.operation}; "
+                + (
+                    f"expected one of {', '.join(views)}."
+                    if views
+                    else f"only {', '.join(sorted(_DIAGRAM_VIEWS))} have diagram views "
+                    f"({', '.join(DIAGRAM_VIEWS)})."
+                ),
+                param="view",
+            )
+        if self.diagram_format is None:
+            raise CodeSearchValidationError(
+                "CODE view chooses a diagram; pass diagram ('mermaid' or 'dot') with it.",
+                param="view",
+            )
+        return value.strip().lower()
+
+    def _diagram_bounds(self) -> dict[str, int]:
+        """How much a change or rules diagram draws: ``DIAGRAM_BOUNDS``, as the caller set them."""
+        return {
+            field: _count(
+                self.config.get(field), field=field, default=bound["default"], maximum=bound["max"]
+            )
+            for field, bound in DIAGRAM_BOUNDS.items()
+        }
 
     async def prepare_session_turn_for_retrieval(self, query: str):
         """Bypass session interpretation, which may use LLMs or vector search."""
@@ -1859,7 +1908,8 @@ class CodeRetriever(BaseRetriever):
             # per changed symbol, which on a large graph takes long enough to
             # stall other requests. Handlers only read the snapshot.
             result = await asyncio.to_thread(handler, snapshot, query or "")
-        if self.diagram_format is not None:
+        # test_plan and review draw a view of their answer themselves.
+        if self.diagram_format is not None and "diagram" not in result:
             result["diagram"] = render_result_diagram(result, self.diagram_format)
         return result
 
@@ -3268,8 +3318,19 @@ class CodeRetriever(BaseRetriever):
           a repository with changed symbols and no stored verdict is listed in
           ``not_determined`` (its findings are unknown, not absent).
 
+        - ``impact`` and ``blind_spots`` as in ``test_plan``; each changed
+          symbol and each place of one also has ``dependents_by`` and
+          ``ambiguous_dependents_by``.
+
         How often a symbol was fixed before is git history, which the graph
         does not hold: the ``touched`` analysis answers that.
+
+        ``diagram`` ("mermaid", "dot" or true) attaches one picture, chosen by
+        ``view``: ``change`` (the default with a change; see ``test_plan``,
+        here also marking what a failure or new finding names) or ``rules``
+        (the default without one): the declared components and the declared
+        rules between them, a rule a stored verdict reports as violated drawn
+        as such with the offending relation (code_change_diagram.rules_view).
         """
         repo_filter = self.config.get("repo") or self.config.get("name") or query or ""
         repo_filter = str(repo_filter).strip().casefold()
@@ -3297,8 +3358,31 @@ class CodeRetriever(BaseRetriever):
             )
         result = {"operation": "review", "reviews": reviews}
         changes = self._changes()
+        view = None
+        if self.diagram_format is not None:
+            view = self.diagram_view or ("change" if changes else "rules")
+            if view == "change" and not changes:
+                raise CodeSearchValidationError(
+                    "CODE review draws the change diagram of a change: pass diff or "
+                    "locations, or view 'rules'.",
+                    param="view",
+                )
         if changes:
-            result["where_to_look"] = self._where_to_look(graph, changes, repo_filter, reviews)
+            result["where_to_look"], diagram = self._where_to_look(
+                graph, changes, repo_filter, reviews, draw=view == "change"
+            )
+            if diagram is not None:
+                result["diagram"] = diagram
+        if view == "rules":
+            result["diagram"] = render_view(
+                rules_view(
+                    graph,
+                    in_repo=lambda repo: repo_filter in repo.casefold(),
+                    reviews=reviews,
+                    bounds=self._diagram_bounds(),
+                ),
+                self.diagram_format,
+            )
         return result
 
     def _where_to_look(
@@ -3307,7 +3391,9 @@ class CodeRetriever(BaseRetriever):
         changes: list[dict[str, Any]],
         repo_filter: str,
         reviews: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+        draw: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """``where_to_look`` of a review, and with ``draw`` the change's diagram block."""
         max_depth = self._change_depth(_WHERE_TO_LOOK_DEPTH)
         symbols, outside = self._changed_symbols(graph, changes, repo_filter)
 
@@ -3361,17 +3447,20 @@ class CodeRetriever(BaseRetriever):
                     "dependents": None,
                     "direct_dependents": None,
                     "ambiguous_dependents": None,
+                    "dependents_by": None,
+                    "ambiguous_dependents_by": None,
                     "findings": [],
                 },
             )
 
+        tested = set()
         for symbol in symbols:
-            self._count_dependents(
-                symbol,
-                *_dependent_depths(
-                    graph, self._impact_seeds(graph, [symbol["node_id"]]), max_depth=max_depth
-                ),
+            depths, unsure = _dependent_depths(
+                graph, self._impact_seeds(graph, [symbol["node_id"]]), max_depth=max_depth
             )
+            self._count_dependents(graph, symbol, depths, unsure)
+            if any(graph.nodes[node_id].get("type") == "CodeTestReference" for node_id in depths):
+                tested.add(symbol["node_id"])
             key = (symbol["repo"], symbol["name"], symbol["file"])
             symbol["findings"] = list(named.get(key, ()))
             if symbol["dependents"] or symbol["findings"]:
@@ -3381,6 +3470,8 @@ class CodeRetriever(BaseRetriever):
                     dependents=symbol["dependents"],
                     direct_dependents=symbol["direct_dependents"],
                     ambiguous_dependents=symbol["ambiguous_dependents"],
+                    dependents_by=symbol["dependents_by"],
+                    ambiguous_dependents_by=symbol["ambiguous_dependents_by"],
                 )
         for key, findings in named.items():
             place(key, lines[key])["findings"] = list(findings)
@@ -3397,9 +3488,24 @@ class CodeRetriever(BaseRetriever):
                     "analysis to have its findings here",
                 }
             )
-        return {
+        impact, walk = self._change_impact(graph, symbols, max_depth)
+        diagram = None
+        if draw:
+            # The graph nodes a failure or new finding names, with how many name each.
+            named_nodes = {
+                node_id: len(findings)
+                for (repo, name, file_path), findings in named.items()
+                for node_id in graph.by_name.get(name, ())
+                if str(graph.nodes[node_id].get("repo") or "") == repo
+                and graph.file_of(graph.nodes[node_id]) == file_path
+            }
+            diagram = self._change_diagram(
+                graph, "review", symbols, walk, tested, named_nodes, repo_filter, max_depth
+            )
+        where = {
             "max_depth": max_depth,
             "source": self._graph_source(graph),
+            "impact": impact,
             "changed_symbols": symbols,
             "places": sorted(
                 places.values(),
@@ -3415,7 +3521,9 @@ class CodeRetriever(BaseRetriever):
             ),
             "files_without_symbols": outside,
             "not_determined": not_determined,
+            "blind_spots": self._blind_spots(graph, symbols, changes, outside, repo_filter),
         }
+        return where, diagram
 
     def _changes(self) -> list[dict[str, Any]]:
         """The change a caller passed, per file: ``diff`` and/or ``locations``.
@@ -3580,18 +3688,205 @@ class CodeRetriever(BaseRetriever):
         return symbols, outside
 
     @staticmethod
-    def _count_dependents(symbol: dict[str, Any], depths: dict[str, int], unsure: set[str]) -> None:
+    def _area_of(graph: _CodeGraphSnapshot, node: Mapping[str, Any]) -> str:
+        """The area of a fact, as enola's ``impact`` defines it.
+
+        Its repository and the first directory of its file in that repository
+        (``shop/app`` for ``app/api/orders.py`` of ``shop``): a package root,
+        an app, a dbt project. A fact whose file is at the repository's root,
+        or that has no file, is in the area named after the repository alone.
+        """
+        repo = str(node.get("repo") or "")
+        first, separator, _rest = graph.file_of(node).removeprefix(repo + "/").partition("/")
+        return f"{repo}/{first}" if separator and first else repo
+
+    @classmethod
+    def _dependents_by(
+        cls, graph: _CodeGraphSnapshot, depths: Mapping[str, int], node_ids: Iterable[str]
+    ) -> dict[str, dict[str, int]]:
+        """The dependents among ``node_ids`` counted by repository, area, kind and depth.
+
+        The grouping of enola's ``impact`` tally (``by_repo``, ``by_area``,
+        ``by_kind``, ``by_depth``), over cognee's walk; a depth is keyed by
+        its number as text, as JSON has it.
+        """
+        by_depth: dict[int, int] = defaultdict(int)
+        by = {"repo": defaultdict(int), "area": defaultdict(int), "kind": defaultdict(int)}
+        for node_id in node_ids:
+            if depths[node_id] <= 0:
+                continue
+            node = graph.nodes[node_id]
+            by_depth[depths[node_id]] += 1
+            by["repo"][str(node.get("repo") or "")] += 1
+            by["area"][cls._area_of(graph, node)] += 1
+            by["kind"][_KIND_BY_TYPE[str(node["type"])]] += 1
+        return {
+            **{key: dict(sorted(counts.items())) for key, counts in by.items()},
+            "depth": {str(depth): by_depth[depth] for depth in sorted(by_depth)},
+        }
+
+    @classmethod
+    def _count_dependents(
+        cls,
+        graph: _CodeGraphSnapshot,
+        symbol: dict[str, Any],
+        depths: dict[str, int],
+        unsure: set[str],
+    ) -> None:
         """Set a changed symbol's dependent counts from ``_dependent_depths``' answer.
 
         ``dependents`` and ``direct_dependents`` count everything that reaches
         it; ``ambiguous_dependents`` and ``ambiguous_direct_dependents`` say how
         many of each are there only through a reference to its name that
-        several symbols carry.
+        several symbols carry. ``dependents_by`` groups the first and
+        ``ambiguous_dependents_by`` the third (see ``_dependents_by``).
         """
         symbol["dependents"] = sum(1 for depth in depths.values() if depth > 0)
         symbol["direct_dependents"] = sum(1 for depth in depths.values() if depth == 1)
         symbol["ambiguous_dependents"] = len(unsure)
         symbol["ambiguous_direct_dependents"] = sum(1 for node_id in unsure if depths[node_id] == 1)
+        symbol["dependents_by"] = cls._dependents_by(graph, depths, depths)
+        symbol["ambiguous_dependents_by"] = cls._dependents_by(graph, depths, sorted(unsure))
+
+    def _change_impact(
+        self, graph: _CodeGraphSnapshot, symbols: list[dict[str, Any]], max_depth: int
+    ) -> tuple[dict[str, Any], tuple[list[str], dict[str, int], set[str]]]:
+        """The dependents of a change as a whole, and the walk that found them.
+
+        One walk back from every changed symbol (and a changed type's methods
+        and constructor) at once: each dependent is counted once, at its
+        nearest hop to any of them, and a changed symbol is no dependent of
+        another. The counts are those ``_count_dependents`` sets on a symbol.
+        """
+        seeds = self._impact_seeds(graph, [symbol["node_id"] for symbol in symbols])
+        depths, unsure = _dependent_depths(graph, seeds, max_depth=max_depth)
+        impact: dict[str, Any] = {}
+        self._count_dependents(graph, impact, depths, unsure)
+        return impact, (seeds, depths, unsure)
+
+    @staticmethod
+    def _route_handlers(
+        graph: _CodeGraphSnapshot, repo_filter: str
+    ) -> tuple[dict[str, list[str]], list[str]]:
+        """Handler symbol -> the routes it serves, and the served routes with no handler symbol.
+
+        The second are the routes of ``repo_filter``'s repositories that name
+        a handler the graph ties to no symbol: whether they reach a change is
+        unknown.
+        """
+        handlers: dict[str, list[str]] = defaultdict(list)
+        unresolved_routes = []
+        for route_id in sorted(graph.by_type.get("ApiEndpoint", ()), key=graph.node_sort_key):
+            handled_by = [
+                edge["target_id"]
+                for edge in graph.forward.get(route_id, ())
+                if edge["type"] == "handled_by"
+            ]
+            for handler_id in handled_by:
+                handlers[handler_id].append(route_id)
+            route = graph.nodes[route_id]
+            properties = graph.properties_of(route)
+            if (
+                not handled_by
+                and properties.get("handler")
+                and properties.get("role") != "client"
+                and repo_filter in str(route.get("repo") or "").casefold()
+            ):
+                unresolved_routes.append(CodeRetriever._endpoint_key(graph, route_id))
+        return handlers, unresolved_routes
+
+    def _change_diagram(
+        self,
+        graph: _CodeGraphSnapshot,
+        title: str,
+        symbols: list[dict[str, Any]],
+        walk: tuple[list[str], dict[str, int], set[str]],
+        tested: set[str],
+        named: Mapping[str, int],
+        repo_filter: str,
+        max_depth: int,
+    ) -> dict[str, Any]:
+        """The ``diagram`` block of a change (code_change_diagram.change_view).
+
+        ``walk`` is ``_change_impact``'s, ``tested`` the changed symbols a test
+        file references and ``named`` the nodes a finding names.
+        """
+        seeds, depths, unsure = walk
+        bounds = self._diagram_bounds()
+        reach, unsure_reach = _dependent_depths(
+            graph, seeds, max_depth=_ENDPOINT_WALK_MAX_DEPTH, relation_types=_ENDPOINT_RELATIONS
+        )
+        handlers, _unresolved = self._route_handlers(graph, repo_filter)
+        routes: dict[str, dict[str, Any]] = {}
+        for handler_id in sorted(reach, key=lambda node_id: (reach[node_id], node_id)):
+            for route_id in handlers.get(handler_id, ()):
+                routes.setdefault(
+                    route_id,
+                    {
+                        "handler_id": handler_id,
+                        "key": self._endpoint_key(graph, route_id),
+                        "ambiguous": handler_id in unsure_reach,
+                    },
+                )
+        shown = min(bounds["diagram_depth"], max_depth)
+        view = change_view(
+            graph,
+            title=f"{title}: {len(symbols)} changed symbol(s), dependents within "
+            f"{shown} of {max_depth} hop(s)",
+            changed=[
+                {
+                    "node_id": symbol["node_id"],
+                    "tested": symbol["node_id"] in tested,
+                    "name_shared_by": symbol["name_shared_by"],
+                }
+                for symbol in symbols
+            ],
+            seeds=seeds,
+            depths=depths,
+            unsure=unsure,
+            reach=reach,
+            routes=routes,
+            named={
+                **named,
+                **{
+                    symbol["node_id"]: len(symbol["findings"])
+                    for symbol in symbols
+                    if symbol.get("findings")
+                },
+            },
+            endpoint_relations=_ENDPOINT_RELATIONS,
+            bounds=bounds,
+        )
+        return render_view(view, self.diagram_format)
+
+    def _blind_spots(
+        self,
+        graph: _CodeGraphSnapshot,
+        symbols: list[dict[str, Any]],
+        changes: list[dict[str, Any]],
+        outside: list[dict[str, Any]],
+        repo_filter: str,
+    ) -> dict[str, Any]:
+        """What the graph did not see of the change's repositories (code_blind_spots).
+
+        The repositories are those of the changed symbols. A changed file the
+        graph has nothing of could be any repository's, so with one, every
+        repository ``repo`` admits is looked at.
+        """
+        repos = {symbol["repo"] for symbol in symbols}
+        if any(entry["reason"] == "not_in_graph" for entry in outside):
+            repos |= {
+                name
+                for name in (str(node.get("name") or "") for node in graph.repositories.values())
+                if repo_filter in name.casefold()
+            }
+        return blind_spots(
+            graph,
+            repos=repos,
+            changed_files=[change["file"] for change in changes],
+            files_without_symbols=outside,
+            normalize=_normalize_value,
+        )
 
     @staticmethod
     def _graph_source(graph: _CodeGraphSnapshot) -> dict[str, Any]:
@@ -3681,6 +3976,25 @@ class CodeRetriever(BaseRetriever):
         walked on cognee's graph of those snapshots, not asked of enola, whose
         ``impact`` needs the repository; ``test_enola_test_plan_parity`` holds
         them to it.
+
+        Each symbol also has ``dependents_by`` (its dependents counted
+        ``{"repo", "area", "kind", "depth"}``, each a name -> count mapping;
+        an area is a repository and the first directory in it, see
+        ``_area_of``) and ``ambiguous_dependents_by`` (the same for its
+        ambiguous dependents). ``impact`` has the six counts for the change
+        as a whole (``_change_impact``).
+
+        ``blind_spots`` says what the graph did not see of the change's
+        repositories (code_blind_spots.blind_spots): files enola did not
+        parse, relations no fact could be tied to, and the changed files that
+        have no symbols for that reason.
+
+        ``diagram`` ("mermaid", "dot" or true) attaches a picture of the
+        change (code_change_diagram.change_view): the changed symbols, their
+        dependents within ``diagram_depth`` hops (default 1), the test files
+        and the endpoints, at most ``diagram_max_nodes`` nodes (default 40)
+        and ``diagram_max_edges`` edges (default 120). The block says what it
+        left out: ``not_drawn`` (counts) and ``collapsed`` (per package).
         """
         changes = self._changes()
         if not changes:
@@ -3693,25 +4007,7 @@ class CodeRetriever(BaseRetriever):
         symbols, outside = self._changed_symbols(graph, changes, repo_filter)
         not_determined: list[dict[str, Any]] = []
 
-        handlers: dict[str, list[str]] = defaultdict(list)
-        unresolved_routes = []
-        for route_id in sorted(graph.by_type.get("ApiEndpoint", ()), key=graph.node_sort_key):
-            handled_by = [
-                edge["target_id"]
-                for edge in graph.forward.get(route_id, ())
-                if edge["type"] == "handled_by"
-            ]
-            for handler_id in handled_by:
-                handlers[handler_id].append(route_id)
-            route = graph.nodes[route_id]
-            properties = graph.properties_of(route)
-            if (
-                not handled_by
-                and properties.get("handler")
-                and properties.get("role") != "client"
-                and repo_filter in str(route.get("repo") or "").casefold()
-            ):
-                unresolved_routes.append(self._endpoint_key(graph, route_id))
+        handlers, unresolved_routes = self._route_handlers(graph, repo_filter)
         if symbols and unresolved_routes:
             not_determined.append(
                 {
@@ -3731,7 +4027,7 @@ class CodeRetriever(BaseRetriever):
             node_id = symbol["node_id"]
             seeds = self._impact_seeds(graph, [node_id])
             depths, unsure = _dependent_depths(graph, seeds, max_depth=max_depth)
-            self._count_dependents(symbol, depths, unsure)
+            self._count_dependents(graph, symbol, depths, unsure)
             symbol["tests"] = sorted(
                 (
                     {
@@ -3819,10 +4115,12 @@ class CodeRetriever(BaseRetriever):
                 )
 
         current_snapshots = graph.snapshot_ids()
-        return {
+        impact, walk = self._change_impact(graph, symbols, max_depth)
+        result = {
             "operation": "test_plan",
             "max_depth": max_depth,
             "source": self._graph_source(graph),
+            "impact": impact,
             "repositories": [
                 {"repo": repo, "graph_snapshot_id": current_snapshots.get(repo)}
                 for repo in sorted({symbol["repo"] for symbol in symbols})
@@ -3844,7 +4142,20 @@ class CodeRetriever(BaseRetriever):
             ),
             "files_without_symbols": outside,
             "not_determined": self._ambiguous_reference_notes(symbols) + not_determined,
+            "blind_spots": self._blind_spots(graph, symbols, changes, outside, repo_filter),
         }
+        if self.diagram_format is not None:
+            result["diagram"] = self._change_diagram(
+                graph,
+                "test plan",
+                symbols,
+                walk,
+                {symbol["node_id"] for symbol in symbols if symbol["tests"]},
+                {},
+                repo_filter,
+                max_depth,
+            )
+        return result
 
     @staticmethod
     def _endpoint_key(graph: _CodeGraphSnapshot, route_id: str) -> str:
@@ -4468,6 +4779,12 @@ class CodeRetriever(BaseRetriever):
             },
             "enola_versions": sorted(versions),
             "limits": copy.deepcopy(_LIMITS),
+            # The operations that draw a view of their answer, with their views
+            # and the bounds of those pictures (request parameters).
+            "diagram_views": {
+                operation: list(views) for operation, views in sorted(_DIAGRAM_VIEWS.items())
+            },
+            "diagram_bounds": copy.deepcopy(DIAGRAM_BOUNDS),
         }
 
     def _search(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
