@@ -53,9 +53,13 @@ surrounding callers, implementations and tests.
 - Explain public roles, meaningful choices, results and errors. For enums, explain when
   each option helps. Put relevant conditions beside benefits; let signatures carry obvious
   names and types. Avoid vague praise and unsupported comparisons or guarantees.
-- Rewrite repetition and incidental mechanics while preserving useful connections and
-  caller obligations. Keep simple helpers simple. Match the existing docstring style and
-  100-character line limit. Leave private helpers alone unless their docstrings are wrong.
+- Keep existing text that is accurate and clear, and keep its structure: summary lines,
+  per-item lists and entries, defaults and their history, examples, the reasons behind a
+  design, and statements of what the caller must provide. Add new facts beside it rather
+  than rewriting it. Change existing wording only to correct it, to make it more precise,
+  or to remove a real repetition, and never turn a list into prose. Keep simple helpers
+  simple. Match the existing docstring style and 100-character line limit. Leave private
+  helpers alone unless their docstrings are wrong.
 
 ## 5. Quality check
 
@@ -63,6 +67,9 @@ Read as an agent seeing only this text: what does this enable, how does it fit, 
 can I rely on or must I supply? Make those answers explicit and verify their evidence.
 Remove repeated explanations across module, class, method and parameter sections while
 retaining the brief context each needs. Confirm edits stay in scope.
+Compare your result with the original: anything accurate you removed or reworded (a
+default, a reason, an example, a summary line, a list) must come back unless the new text
+says the same thing more precisely.
 
 ## 6. Output
 

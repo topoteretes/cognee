@@ -46,6 +46,9 @@ checkouts. An empty patch is valid and still requires a ledger.
   alone do not prove integration. Code can prove reuse; speed comparisons need measurements.
 - Before cutting a plausible, useful claim, search its symbol and relevant callers again.
   If evidence remains unclear, remove the claim and flag it for human review.
+- Read the removed lines in the patch too. Accurate text the author deleted or reworded
+  without making it more precise (a summary line, a default, a reason, an example, a
+  per-item list, a caller obligation) is a degradation, even when every new claim holds.
 
 ## 4. Main work
 
@@ -57,6 +60,8 @@ checkouts. An empty patch is valid and still requires a ledger.
   uncertainty with "generally" or "typically".
 - Remove empty praise and unsupported comparisons or guarantees. You may shorten repeated
   or incidental mechanics while preserving benefits, conditions and caller obligations.
+- Restore degraded text: put back the original wording or structure, keeping any new,
+  verified facts beside it. This is a correction of the author's patch, not new coverage.
 
 ## 5. Quality check
 
@@ -77,6 +82,7 @@ usually `docstring_pilot_ledger.md`. Use these Markdown sections:
   symbol and specific repository paths and symbols or tests supporting it.
 - **Critic pass:** record what you corrected, narrowed or removed and why. If nothing
   needed changing, explain the evidence supporting the positive framing.
+  Also list any original text you restored, and why.
 - **Reviewer should check:** list useful claims whose evidence remained unclear, or
   missing connections needing author investigation. Omit this section when there are none.
 
