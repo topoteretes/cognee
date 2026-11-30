@@ -112,42 +112,75 @@ async def search(
             feedback_influence > 0, or a missing chunk collection. node_name with
             node_type=None raises QueryValidationError, as on every type.
 
-        **GRAPH_COMPLETION** (and its _COT, _CONTEXT_EXTENSION, _DECOMPOSITION and
-        GRAPH_SUMMARY_COMPLETION variants):
-            Triplet search over the knowledge graph, then LLM completion. Best for
-            relationship-heavy questions and typed graph scopes. The variants spend extra
-            LLM calls during retrieval to reason iteratively, widen context, split the
-            question or summarize the graph context.
+        **GRAPH_COMPLETION**:
+            Natural language Q&A: triplet search over the knowledge graph, then LLM completion.
+            Best for: relationship-heavy questions, analysis, typed graph scopes.
+            Returns: LLM answers grounded in graph context.
+            Variants (_COT, _CONTEXT_EXTENSION, _DECOMPOSITION, GRAPH_SUMMARY_COMPLETION)
+            spend extra LLM calls during retrieval to reason iteratively, widen context,
+            split the question or summarize the graph context.
 
         **RAG_COMPLETION**:
-            Vector search over document chunks, then LLM completion; no graph needed.
+            Traditional RAG: vector search over document chunks, then LLM completion; no
+            graph needed.
+            Best for: direct document retrieval, specific fact-finding.
+            Returns: LLM answers based on relevant text chunks.
 
-        **TEMPORAL** / **BROAD** / **AGENTIC_COMPLETION**:
-            Time-window reranking; whole-dataset questions (counts, totals, lists); a
-            multi-step LLM loop with ``skills`` and ``tools`` over exactly one dataset.
+        **CHUNKS**:
+            Text chunks that match the query by vector similarity; no LLM.
+            Best for: finding specific passages, citations, exact content.
+            Returns: ranked text chunks with metadata.
 
-        **CHUNKS** / **CHUNKS_LEXICAL** / **SUMMARIES**:
-            No LLM: matching chunks by vector similarity, by BM25 keyword ranking (exact
-            terms and phrases), or matching stored summaries.
+        **CHUNKS_LEXICAL**:
+            BM25 keyword ranking over chunks; no LLM.
+            Best for: exact-term and phrase matching.
+            Returns: ranked text chunks.
+
+        **SUMMARIES**:
+            Stored summaries that match the query; no LLM.
+            Best for: quick overviews, document abstracts, topic summaries.
+            Returns: the matching summaries.
+
+        **TEMPORAL**:
+            Retrieval reranked by the time window the question names, then LLM completion.
+            Best for: questions about a period ("what happened in March 2024?").
+
+        **BROAD**:
+            Questions about a whole dataset rather than a passage.
+            Best for: counts, totals and lists across the dataset.
+
+        **AGENTIC_COMPLETION**:
+            A multi-step LLM loop that can load ``skills`` and call ``tools``.
+            Best for: multi-step tasks over exactly one dataset.
 
         **CODE**:
             Deterministic, LLM-free operations over the code graph built from ingested code,
-            selected with ``code_query``: fact filtering, symbol exploration, dependency
-            paths, traversal and reverse impact analysis.
+            selected with ``code_query``.
+            Best for: fact filtering, symbol exploration, dependency paths, traversal and
+            reverse impact analysis.
+            Returns: structured facts, nodes, edges, paths and traversal statistics.
 
         **CYPHER** / **NATURAL_LANGUAGE**:
-            Raw Cypher from query_text, or Cypher an LLM writes from the question; the rows
-            are the result. Disabled by default (``SearchTypeDisabledError``); set
-            ALLOW_CYPHER_QUERY=true, since raw Cypher gives any reader arbitrary graph access.
+            Raw Cypher from query_text, or Cypher an LLM writes from the question.
+            Best for: advanced users, specific graph traversals, debugging.
+            Returns: the query's rows.
+            Disabled by default (``SearchTypeDisabledError``); set ALLOW_CYPHER_QUERY=true,
+            since raw Cypher gives any reader arbitrary graph access.
 
         **FEELING_LUCKY**:
-            An LLM picks a member for the query (never CODE, and only members that can apply
-            a given node_name filter) and returns that member's results.
+            An LLM picks the search type for the query (never CODE, and only types that can
+            apply a given node_name filter).
+            Best for: general-purpose queries, or when you're unsure which type fits.
+            Returns: the results of the type it picked.
 
         Also: HYBRID_COMPLETION_DECOMPOSITION, CODING_RULES, SKILLS and GRAPH_REPORT.
 
     Args:
         query_text: The question or search string; for CYPHER, the Cypher query.
+            Examples:
+            - "What are the main themes in this research?"
+            - "How do these concepts relate to each other?"
+            - "What functions handle user authentication?"
 
         query_type: Retrieval strategy (default HYBRID_COMPLETION). The deprecated
             TRIPLET_COMPLETION runs as GRAPH_COMPLETION with a ``FutureWarning``.
@@ -270,7 +303,9 @@ async def search(
         could not be searched (e.g. empty graph, missing collection), so "nothing matched"
         stays distinguishable from "not searched". With it off, the search runs once and
         returns the bare result (a single list result is returned as that list itself), or
-        the ``verbose`` dicts without dataset fields. ``search_result`` is the LLM answer for answering types (a string, or the
+        the ``verbose`` dicts without dataset fields.
+
+        ``search_result`` is the LLM answer for answering types (a string, or the
         ``response_model`` object), the retrieved items for retrieval-only types (chunks,
         summaries, rows), and for CODE the structured operation result.
 
