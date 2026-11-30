@@ -496,40 +496,48 @@ async def recall(
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
 ) -> list[RecallResponse]:
-    """Answer a query from Cognee's memory in one call, returning one merged result list.
+    """Search Cognee's memory, the memory API's default read path.
 
-    ``recall()`` is the memory API's default read path. It merges the permanent knowledge graph
-    built by ``remember()``/``cognify()`` with short-term session memory and, when you
-    opt in, external SQL databases and the code graph. Each result carries a ``source``
-    tag, so a caller can tell where it came from. The graph lane runs through the
-    same ``authorized_search()`` as ``search()``, so dataset read permissions,
-    per-dataset database routing and retriever selection are already handled. Each
-    answered graph query is also written to search history, as ``search()`` does.
+    Without ``session_id``, recall searches the permanent knowledge graph built by
+    ``remember()``/``cognify()``. When ``session_id`` is provided without ``query_type``,
+    it first searches the session's Q&A entries by keyword matching. Without
+    ``datasets``/``dataset_ids`` a session hit is the answer and the graph is searched
+    only when no entry matches; with them, both contribute. ``scope`` picks the sources
+    explicitly, including the opt-in external SQL databases (``"tools"``) and code
+    graph (``"code"``).
 
-    The caller only needs a query. Without ``query_type``, a rule-based router
-    (no LLM call) picks the search type for the query and limits that choice to
-    what the deployment can run. Without an LLM, it only picks types that work
-    without one, and completion types return context only. If the backend rejects a
-    routed type or its lane cannot answer (no code symbol, a BROAD query error or
-    limit), or a routed lexical, coding-rules, code or BROAD search returns nothing,
-    recall retries once with the default type (HYBRID_COMPLETION). A pinned ``query_type`` is
-    never rerouted or retried.
+    Each result includes a ``source`` field (``"graph"``, ``"session"``, ...) so callers
+    can tell where it came from.
 
-    Recall also reports on memory that is not fully built. If a dataset's graph is
-    still cold or its last build failed, a graph-only recall returns one
-    ``source="system"`` marker that names the state, instead of an empty or
-    misleading answer. If chunks are indexed but the graph is not yet built, a
-    marker saying so is appended to the graph results, and an unpinned recall
-    that picked a graph-based type answers from the chunks with RAG_COMPLETION.
-    ``RECALL_WARMUP_*``
-    settings control this; it is skipped when ``only_context=True``.
+    When ``query_type`` is omitted and ``auto_route`` is True (default), a rule-based
+    classifier (no LLM call) picks the search type, limited to what the deployment can
+    run: without an LLM it picks only types that work without one, and completion types
+    return context only. Set ``auto_route=False`` to use HYBRID_COMPLETION, or pass
+    ``query_type`` explicitly; a pinned type is never rerouted or retried. A routed type
+    that the backend rejects or whose lane cannot answer (no code symbol, a BROAD query
+    error or limit), or a routed lexical, coding-rules, code or BROAD search that
+    returns nothing, is retried once as HYBRID_COMPLETION.
+
+    The graph lane runs through the same ``authorized_search()`` as ``search()``, so
+    dataset read permissions, per-dataset database routing and retriever selection are
+    handled there, and each answered graph query is written to search history.
+
+    Memory that is not fully built is reported instead of answered from. If a dataset's
+    graph is still cold or its last build failed, a graph-only recall returns one
+    ``source="system"`` marker that names the state. If chunks are indexed but the graph
+    is not yet built, a marker saying so is appended to the graph results, and an
+    unpinned recall that picked a graph-based type answers from the chunks with
+    RAG_COMPLETION. ``RECALL_WARMUP_*`` settings control this; it is skipped when
+    ``only_context=True``.
 
     When ``"graph"`` is among the sources and one dataset is targeted, a
-    procedural-looking query also starts a metadata-only SKILLS lookup. It is skipped with ``only_context`` or
-    a pinned SKILLS/AGENTIC_COMPLETION type. The lookup runs alongside the other lanes, adds
-    ``source="skills"`` entries and never fails the recall. ``SKILL_GATE_ENABLED=false``
-    turns it off. When ``cognee.serve()`` has connected a remote Cognee server, the
-    call goes to that server and returns its results.
+    procedural-looking query also starts a metadata-only SKILLS lookup alongside the
+    other lanes. It adds ``source="skills"`` entries and never fails the recall. It is
+    skipped with ``only_context`` or a pinned SKILLS/AGENTIC_COMPLETION type, and
+    ``SKILL_GATE_ENABLED=false`` turns it off.
+
+    When ``cognee.serve()`` has connected a remote Cognee server, the call goes to that
+    server and returns its results.
 
     Args:
         query_text: Natural-language query.
