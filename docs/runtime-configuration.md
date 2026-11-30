@@ -310,7 +310,8 @@ redirects and renamed repositories. Supply the final canonical URL. HTTP(S) Git
 hosts must be ASCII; use the IDNA/punycode form of an internationalized hostname.
 Git preserves credential helpers, CA/client-certificate settings and `safe.directory`
 from system/global configuration, but never copies another checkout's local settings.
-SSRF refusals propagate to the caller without retrying or returning empty content.
+HTTP and robots.txt SSRF refusals propagate to the caller without retrying or
+returning empty content. Blocked browser subresources are aborted.
 
 The pinned Git cache now stores clones below a URL-hash parent while retaining the
 historical repository basename and code-graph identity. Each previously indexed
