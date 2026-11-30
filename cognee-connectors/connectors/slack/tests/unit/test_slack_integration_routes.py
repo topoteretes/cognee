@@ -599,7 +599,8 @@ def test_a_history_bound_that_is_not_a_preset_or_a_day_is_refused_and_not_stored
         ]
 
     assert [response.status_code for response in responses] == [422] * 5
-    assert "30, 60, 180, 365" in responses[0].json()["detail"]
+    assert "UTC day, YYYY-MM-DD" in responses[0].json()["detail"]
+    assert "30, 60, 180, 365" in responses[1].json()["detail"]
     assert "later than today" in responses[3].json()["detail"]
     assert "Supported: history_since" in responses[4].json()["detail"]
     update.assert_not_awaited()

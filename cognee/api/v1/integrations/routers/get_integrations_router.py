@@ -1353,8 +1353,12 @@ def get_integrations_router():
           validated against the provider's `sync_options_model`: a provider without one,
           an unknown key or a value its model refuses gives 422 (an unknown key names the
           supported ones). Omitted or null leaves the stored options as they are; `{}`
-          clears them, and so does any key left out of a non-empty dict. Because the call replaces the selection too, a call that only
-          changes options must send `resourceIds` again: omitted, they mean every resource.
+          clears them, and so does any key left out of a non-empty dict. Because the call
+          replaces the selection too, a call that only changes options must send
+          `resourceIds` again: omitted, they mean every resource.
+          Moving `history_since` later forgets the older threads from memory when the next
+          sync completes. A preset is resolved to a day on every save, so send `options`
+          only when the owner changed them, or send back the stored day that GET returns.
 
         A changed selection or changed options start a sync at once, or one more run of the
         sync already running, so added resources arrive and removed ones leave memory without

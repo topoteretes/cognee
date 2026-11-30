@@ -2,7 +2,7 @@
 
 import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -66,7 +66,7 @@ def test_a_value_that_is_not_a_preset_or_a_day_is_refused(value):
 @pytest.mark.parametrize("value", ["1761868800", 1761868800.0, "2026-10-31T00:00:00Z", "20261031"])
 def test_only_a_day_string_a_preset_or_all_is_taken_not_an_epoch_or_a_datetime(value):
     """One way to write a day: pydantic would also read an epoch as a date."""
-    with pytest.raises(ValueError, match=r"30, 60, 180, 365, \"all\" or a UTC day"):
+    with pytest.raises(ValueError, match=r"UTC day, YYYY-MM-DD"):
         validated({"history_since": value})
 
 
@@ -76,9 +76,12 @@ def test_the_message_for_a_wrong_preset_lists_the_presets():
 
 
 def test_a_day_later_than_today_is_refused_at_save_not_at_the_next_sync():
+    """The source's own check, so it follows the real clock, not the patched ``_today``."""
+    today = datetime.now(timezone.utc).date()
+    tomorrow = (today + timedelta(days=1)).isoformat()
     with pytest.raises(ValueError, match="must not be later than today"):
-        validated({"history_since": "2026-12-01"})
-    assert validated({"history_since": "2026-11-30"}) == {"history_since": "2026-11-30"}
+        validated({"history_since": tomorrow})
+    assert validated({"history_since": today.isoformat()}) == {"history_since": today.isoformat()}
 
 
 def test_an_unknown_option_is_refused_with_the_supported_one():

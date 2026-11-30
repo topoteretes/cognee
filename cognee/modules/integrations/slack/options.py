@@ -1,18 +1,16 @@
 """Slack's per-connection sync options: how far back a channel is read."""
 
-import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from cognee.modules.integrations.base import SYNC_OPTIONS_KEY
+from cognee.tasks.ingestion.connectors.slack import history_floor
 
 # What the owner can pick besides ``"all"``, in days back from the day of saving.
 HISTORY_PRESETS = (30, 60, 180, 365)
 HISTORY_SINCE = "history_since"
-_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-_EPOCH_DAY = date(1970, 1, 1)  # a day starting at second 0 or before is no Slack ``oldest``
 
 
 class SlackSyncOptions(BaseModel):
@@ -37,20 +35,10 @@ class SlackSyncOptions(BaseModel):
             if value not in HISTORY_PRESETS:
                 raise ValueError(f"a preset is one of {presets}")
             return _today() - timedelta(days=value)
-        if isinstance(value, str) and _DAY.fullmatch(value):
+        if isinstance(value, str):
+            history_floor(value)  # the source's own definition of a day it can read
             return value
         raise ValueError(f'must be one of {presets}, "all" or a UTC day, YYYY-MM-DD')
-
-    @field_validator(HISTORY_SINCE)
-    @classmethod
-    def _not_in_the_future(cls, value: date | None) -> date | None:
-        if value is None:
-            return None
-        if value > _today():
-            raise ValueError("must not be later than today (UTC)")
-        if value <= _EPOCH_DAY:
-            raise ValueError("must be later than 1970-01-01")
-        return value
 
 
 def _today() -> date:
