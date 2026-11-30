@@ -2,8 +2,8 @@
 
 ``failure_reason`` reads a counts dictionary and returns one of the nine ``FailureReason``
 values, the same for every integration. It reads count keys only, never an exception message,
-which can quote a credential-bearing URL. A key with no row in ``_KEYS_BY_REASON`` reads as
-``internal``. ``FailureReason`` is not ``SyncReason``, whose stored values do not change.
+which can quote a credential-bearing URL. A ``failed_*`` key with no row reads as ``internal``.
+``FailureReason`` is not ``SyncReason``, whose stored values do not change.
 """
 
 from collections.abc import Mapping
@@ -99,8 +99,8 @@ def failure_reason(counts: Mapping[str, int]) -> FailureReason | None:
     Only ``failed_*`` keys with a value above zero count. When several are present the first
     reason in ``FAILURE_REASONS`` wins, so a broken item is reported before a wait. A positive
     ``failed_*`` key that has no row gives ``internal``, and so does a positive plain
-    ``failed`` count with no keyed failure. The counts are integers: any other value raises
-    ``TypeError``.
+    ``failed`` count with no keyed failure. The counts are integers: a value that cannot be
+    compared with 0, such as ``None`` or a string, raises ``TypeError`` where it is read.
     """
     found = {
         _REASON_BY_KEY.get(key, "internal")

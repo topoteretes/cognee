@@ -143,52 +143,83 @@ def test_each_of_the_nine_reasons_has_a_key():
     assert set(_REASON_BY_KEY.values()) == set(FAILURE_REASONS)
 
 
-def _fstring_fragments(tree: ast.AST) -> set[int]:
-    """The ids of the fixed parts of every f-string: ``failed_rate_`` in ``f"failed_rate_{x}"``
-    is the start of a key, not a key."""
+# Calls whose string arguments only mention the prefix: a prefix test or a log line.
+PREFIX_AND_LOG_CALLS = {
+    "startswith", "endswith", "removeprefix", "removesuffix",
+    "debug", "info", "warning", "error", "exception", "critical", "log",
+}  # fmt: skip
+
+
+def _is_str(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _placeholder_fragments(tree: ast.AST) -> set[int]:
+    """The ids of the fixed parts of every f-string that has a placeholder: ``failed_rate_`` in
+    ``f"failed_rate_{x}"`` is the start of a key, not a key."""
     return {
         id(part)
         for node in ast.walk(tree)
         if isinstance(node, ast.JoinedStr)
+        and any(isinstance(value, ast.FormattedValue) for value in node.values)
         for part in node.values
-        if isinstance(part, ast.Constant)
     }
 
 
+def _only_mentions_the_prefix(tree: ast.AST) -> set[int]:
+    """The ids of the strings that mention ``failed_`` without building or writing a key: a
+    direct argument of a prefix test or a log call (also as the template of ``%`` or the fixed
+    part of an f-string), and an operand of ``in``."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in PREFIX_AND_LOG_CALLS
+        ):
+            operands = []
+            for arg in node.args:
+                operands += arg.elts if isinstance(arg, ast.Tuple) else [arg]
+                operands = [o.left if isinstance(o, ast.BinOp) else o for o in operands]
+        elif isinstance(node, ast.Compare) and any(
+            isinstance(op, (ast.In, ast.NotIn)) for op in node.ops
+        ):
+            operands = [node.left, *node.comparators]
+        else:
+            continue
+        for operand in operands:
+            parts = operand.values if isinstance(operand, ast.JoinedStr) else [operand]
+            ids |= {id(part) for part in parts if _is_str(part)}
+    return ids
+
+
 def _literal_keys(tree: ast.AST) -> list[str]:
-    """Every complete ``failed_*`` key written as a string or as a keyword argument name."""
-    fragments = _fstring_fragments(tree)
+    """Every complete ``failed_*`` key written as a string or as a keyword argument name. A
+    string that ends in an underscore, or is the fixed part of an f-string with a placeholder,
+    is the start of a key and is found by ``_dynamic_builders`` instead."""
+    fragments = _placeholder_fragments(tree)
     keys = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if id(node) not in fragments:
-                keys.append(node.value)
+        if _is_str(node) and id(node) not in fragments and not node.value.endswith("_"):
+            keys.append(node.value)
         elif isinstance(node, ast.keyword) and node.arg:
             keys.append(node.arg)
     return [key for key in keys if KEY.fullmatch(key)]
 
 
 def _dynamic_builders(tree: ast.AST) -> list[ast.Constant]:
-    """Every string that starts like a key but is not a whole one: the fixed part of an
-    f-string, ``"failed_" + x``, ``"failed_%s" % x`` or ``"failed_{}".format(x)``. The prefix
-    test ``name.startswith("failed_")`` is a check, not a key, and is left out."""
-    prefix_tests = {
-        id(node.args[0])
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "startswith"
-        and node.args
-    }
-    fragments = _fstring_fragments(tree)
+    """Every string that starts like a key but is not a whole one: ``"failed_"`` held in a name,
+    ``"failed_" + x``, ``"failed_%s" % x``, ``"failed_{}".format(x)``, ``"".join(["failed_", x])``
+    and the fixed part of an f-string. Strings that only mention the prefix are left out."""
+    fragments = _placeholder_fragments(tree)
+    mentions = _only_mentions_the_prefix(tree)
     return [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
+        if _is_str(node)
         and node.value.startswith("failed_")
-        and (id(node) in fragments or not KEY.fullmatch(node.value))
-        and id(node) not in prefix_tests
+        and id(node) not in mentions
+        and (id(node) in fragments or node.value.endswith("_") or not KEY.fullmatch(node.value))
     ]
 
 
@@ -226,18 +257,47 @@ BUILDERS = {
     "concatenation": 's["failed_" + reason] += 1',
     "percent format": 's["failed_%s" % reason] += 1',
     "str.format": 's["failed_{}".format(reason)] += 1',
+    "two placeholders": 's["failed_{}_{}".format(a, b)] += 1',
+    "named placeholder": 's["failed_%(r)s" % d] += 1',
+    "format_map": 's["failed_{r}".format_map(d)] += 1',
+    "prefix held in a name": 'P = "failed_"\ns[P + reason] += 1',
+    "prefix in an f-string": 'P = "failed_"\ns[f"{P}{reason}"] += 1',
+    "join": 's["".join(["failed_", reason])] += 1',
+    "longer prefix and concatenation": 's["failed_rate_" + reason] += 1',
+    "f-string start that looks like a key": 's[f"failed_quota{n}"] += 1',
 }
 LITERAL_KEYS = {
     "string constant": 's["failed_quota"] += 1',
     "keyword argument": "stats.update(failed_quota=1)",
     "digit in the key": 's["failed_s3_read"] += 1',
     "capitals in the key": 's["failed_HTTP"] += 1',
+    "f-string without a placeholder": 's["x"] = f"failed_quota"',
+}
+
+# Code that mentions the prefix but builds nothing and writes no key.
+HARMLESS = {
+    "startswith with a tuple": 'key.startswith(("failed_", "skipped_"))',
+    "removeprefix": 'key.removeprefix("failed_")',
+    "membership test": '"failed_" in key',
+    "log text": 'logger.info("failed_ingestion for %s", x)',
+    "f-string log text": 'logger.info(f"failed_count={n}")',
+    "percent log text": 'logger.info("failed_items=%d" % n)',
 }
 
 
 @pytest.mark.parametrize("source", BUILDERS.values(), ids=BUILDERS.keys())
 def test_a_dynamic_builder_in_a_new_file_is_found(source):
-    assert _dynamic_builders(ast.parse(source)), f"the scan does not see this builder: {source}"
+    tree = ast.parse(source)
+    assert _dynamic_builders(tree), f"the scan does not see this builder: {source}"
+    # The start of a builder is not a complete key, so the key scan leaves it alone.
+    assert _literal_keys(tree) == []
+
+
+@pytest.mark.parametrize("source", HARMLESS.values(), ids=HARMLESS.keys())
+def test_code_that_only_mentions_the_prefix_is_not_a_key_or_a_builder(source):
+    tree = ast.parse(source)
+    assert _dynamic_builders(tree) == []
+    assert _literal_keys(tree) == []
 
 
 @pytest.mark.parametrize("source", LITERAL_KEYS.values(), ids=LITERAL_KEYS.keys())
@@ -283,8 +343,9 @@ def test_a_plain_failed_count_is_internal():
     assert failure_reason({"failed": 3, "failed_rate_limit": 1}) == "rate_limited"
 
 
-# The counts are integers. A value that is not one is our own data gone wrong, so it raises on
-# both reads (``failed_*`` and plain ``failed``) and is not read as zero.
+# The counts are integers. A value that cannot be compared with 0 is our own data gone wrong, so
+# it raises where it is read and is not read as zero. A plain ``failed`` is read only when no
+# ``failed_*`` count is above zero.
 NOT_COUNTS = {
     "keyed failure is None": {"failed_auth": None},
     "keyed failure is a string": {"failed_auth": "1"},
