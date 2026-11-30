@@ -1,8 +1,10 @@
 """Which engines the factories build for a Postgres graph and pgvector vectors.
 
 The Postgres graph is ``PostgresDemoAdapter`` and pgvector is ``PGVectorAdapter``, also
-when both are in one database or one schema, and the unified engine gives the pair no
-hybrid capability. Building an adapter opens no connection, so no database is needed.
+when both are in one database or one schema. They stay two adapters, so the unified
+engine gives the pair no hybrid write; a pair in one database can be joined in one
+statement and gets the hybrid search capability. Building an adapter opens no connection,
+so no database is needed.
 """
 
 import pytest
@@ -83,15 +85,10 @@ def test_the_postgres_demo_adapter_is_no_vector_engine():
     assert not vector_only & set(dir(PostgresDemoAdapter))
 
 
-@pytest.mark.asyncio
-async def test_the_unified_engine_gives_a_postgres_pair_no_hybrid_capability(monkeypatch):
+async def _unified_engine(monkeypatch, graph, vectors):
     import importlib
 
-    from cognee.infrastructure.databases.unified.capabilities import EngineCapability
-
     module = importlib.import_module("cognee.infrastructure.databases.unified.get_unified_engine")
-    graph = _graph_engine()
-    vectors = _vector_engine()
 
     async def graph_engine():
         return graph
@@ -101,8 +98,43 @@ async def test_the_unified_engine_gives_a_postgres_pair_no_hybrid_capability(mon
 
     monkeypatch.setattr(module, "get_graph_engine", graph_engine)
     monkeypatch.setattr(module, "get_vector_engine_async", vector_engine)
-    unified = await module.get_unified_engine()
+    return await module.get_unified_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("graph_schema", "vector_schema", "handler"),
+    [
+        ("", "", "pgvector"),
+        ("ds_1", "ds_1", "pgvector_shared"),
+        ("ds_1", "ds_2", "pgvector_shared"),
+    ],
+)
+async def test_the_unified_engine_gives_a_postgres_pair_in_one_database_hybrid_search_only(
+    monkeypatch, graph_schema, vector_schema, handler
+):
+    """One statement can join the graph's edges to the vectors of the same database,
+    whatever schemas the two are pinned to; writes stay two adapters' writes."""
+    from cognee.infrastructure.databases.unified.capabilities import EngineCapability
+
+    unified = await _unified_engine(
+        monkeypatch,
+        _graph_engine(schema=graph_schema),
+        _vector_engine(schema=vector_schema, handler=handler),
+    )
+
     assert unified.has_capability(EngineCapability.GRAPH)
     assert unified.has_capability(EngineCapability.VECTOR)
+    assert unified.has_capability(EngineCapability.HYBRID_SEARCH)
     assert not unified.has_capability(EngineCapability.HYBRID_WRITE)
+    assert not unified.is_same_backend
+
+
+@pytest.mark.asyncio
+async def test_a_postgres_pair_in_two_databases_gets_no_hybrid_search(monkeypatch):
+    from cognee.infrastructure.databases.unified.capabilities import EngineCapability
+
+    unified = await _unified_engine(monkeypatch, _graph_engine(), _vector_engine(database="other"))
+
     assert not unified.has_capability(EngineCapability.HYBRID_SEARCH)
+    assert not unified.has_capability(EngineCapability.HYBRID_WRITE)

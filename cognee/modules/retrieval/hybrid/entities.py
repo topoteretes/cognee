@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from typing import Any, NamedTuple
 from uuid import UUID
 
+from cognee.infrastructure.databases.unified import EngineCapability
 from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
 from cognee.modules.chunking.models.DltRow import DltRow
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
@@ -60,22 +61,37 @@ NODE_VECTOR_COLLECTIONS = {
 # nearest nodes, also when the relation's own text carries the question's words.
 HUB_RELATIONS = 1_000
 
-# How many nodes of each scored collection (entities, chunks, and the DLT ones when they
-# exist), nearest the question, a hub's relations are read to: twice the relation
-# candidates the search can show (``facts_reach``), and never fewer than this floor, so
-# a hub's edge bullets and the related facts are filled from them. A node farther than
-# these is not reached from a hub; a search that asks for a larger answer reads more.
-# 1,000 is the most a vector search serves through its index, so a default search reads
-# that many. Measured locally on a simulated graph of 960,000 nodes and 1.15 million
-# edges (a company with 80,000 relations, roles and cities with about 3,000 each), 13
-# questions with known answers, default answer: 321 right answers in the context at
-# 1,000, 299 at 200 and 298 at 500 or without the bound; median search 1.24 s, 0.73 s,
-# 0.86 s and 34.5 s.
+# A hub's relations are read toward the nodes nearest the question, in one of two ways
+# (``_hub_neighborhood``).
+#
+# Where one statement can join the graph's edges to the stored vectors (a Postgres graph
+# and pgvector in one database, ``EngineCapability.HYBRID_SEARCH``), an unscoped search
+# takes the hub's own neighbours nearest the question: as many per hub as the relation
+# candidates the search can show (``facts_reach``), read from the hub's edges. Measured
+# locally on a simulated graph of 960,000 nodes with one hub of 80,000 relations, 19
+# questions with known answers: 79 right answers and 532 of the 584 edges a whole read
+# shows, median search about 215 ms; the read below gave 48, 441 and about 170 ms.
+# Keeping the floor below per hub showed 534 edges and took 300 ms against 249 ms.
+#
+# Everywhere else, and for a search scoped to a node set, the nearest nodes of the whole
+# dataset are taken, connected to the hub or not: of each scored collection (entities,
+# chunks, and the DLT ones when they exist), twice the relation candidates the search
+# can show, and never fewer than this floor, so a hub's edge bullets and the related
+# facts are filled from them. 1,000 is the most a vector search serves through its
+# index, so a default search reads that many. Measured locally on a simulated graph of
+# 960,000 nodes and 1.15 million edges (a company with 80,000 relations, roles and
+# cities with about 3,000 each), 13 questions with known answers, default answer: 321
+# right answers in the context at 1,000, 299 at 200 and 298 at 500 or without the
+# bound; median search 1.24 s, 0.73 s, 0.86 s and 34.5 s.
+#
+# Either way a node farther than these is not reached from a hub; a search that asks
+# for a larger answer reads more.
 HUB_NEAREST_NODES_FLOOR = 1_000
 
 
 def hub_nearest_nodes(facts_reach: int | None) -> int:
-    """The nodes of each scored collection a hub's relations are read to (see above).
+    """The nodes of each scored collection a hub's relations are read to when they are
+    the nearest of the whole dataset (see above).
 
     Without ``facts_reach`` (a caller that does not cut the fact candidates) it is the
     floor.
@@ -171,6 +187,7 @@ async def build_entities(
     query_vector: list[float],
     facts_reach: int | None = None,
     resolutions: Sequence[dict] = (),
+    unified_engine: Any = None,
 ) -> tuple[list[dict], list[dict]]:
     """Entities for the hits with their one-hop edges as bullets, and the related-fact candidates.
 
@@ -197,6 +214,9 @@ async def build_entities(
     A hub (more than ``HUB_RELATIONS`` relations, found by ``count_relations``) is read
     with its type edges and its relations to the nodes nearest the question only
     (``_hub_neighborhood``); every other hit's neighbourhood is read whole, as one read.
+    ``unified_engine`` is the stores' unified engine when the caller has one: where it
+    can join the graph to the vectors, a hub is read from its own edges. None means the
+    stores cannot join.
     """
     if not entity_hits:
         return [], []
@@ -222,9 +242,10 @@ async def build_entities(
                     vector_engine,
                     sorted(hub_ids),
                     query_vector,
-                    hub_nearest_nodes(facts_reach),
+                    facts_reach,
                     node_name,
                     node_name_filter_operator,
+                    unified_engine,
                 )
             )
         if class_ids:
@@ -290,44 +311,63 @@ async def _hub_neighborhood(
     vector_engine: Any,
     hub_ids: list[str],
     query_vector: list[float],
-    nearest_nodes: int,
+    facts_reach: int | None,
     node_name: list[str] | None,
     node_name_filter_operator: str,
+    unified_engine: Any,
 ) -> tuple[list, list]:
     """What is read of hubs instead of their whole one-hop neighbourhood.
 
-    Their type edges; their relations to the ``nearest_nodes`` nodes of each scored
-    collection nearest the question (index searches, so the read does not grow with
-    the hub or the graph); and the edges between the neighbours that leaves, the fact
-    candidates a full read would have between them.
+    Their type edges; their relations to the nodes nearest the question; and the edges
+    between the neighbours that leaves, the fact candidates a full read would have
+    between them.
 
-    A search scoped to a node set takes the nearest nodes of that node set: a
-    neighbour outside it is dropped afterwards (``_keep_scoped_connections``), so it
-    must not take the place of one inside it.
+    Where the stores can join (``EngineCapability.HYBRID_SEARCH``), the nearest nodes
+    of an unscoped search are the hubs' own neighbours: ``facts_reach`` per hub, read
+    from the hub's edges by one statement each. A failure of that read is raised, not
+    replaced by the read below.
+
+    Otherwise they are the ``hub_nearest_nodes`` nodes of each scored collection nearest
+    the question in the whole dataset (index searches, so the read does not grow with
+    the hub or the graph). A search scoped to a node set takes the nearest nodes of that
+    node set: a neighbour outside it is dropped afterwards (``_keep_scoped_connections``),
+    so it must not take the place of one inside it.
     """
-    searches = await asyncio.gather(
-        *(
-            search_collection(
-                vector_engine,
-                collection,
-                None,
-                nearest_nodes,
-                node_name,
-                node_name_filter_operator,
-                query_vector=query_vector,
-            )
-            for collection in sorted(set(NODE_VECTOR_COLLECTIONS.values()))
-        )
-    )
     hubs = set(hub_ids)
-    nearest = list(
-        dict.fromkeys(
-            node_id
-            for hits in searches
-            for hit in hits
-            if (node_id := result_id(hit)) and node_id not in hubs
-        )
+    joins = (
+        unified_engine is not None
+        and not node_name
+        and unified_engine.has_capability(EngineCapability.HYBRID_SEARCH)
     )
+    if joins:
+        limit = facts_reach if facts_reach is not None else hub_nearest_nodes(None)
+        found = await unified_engine.nearest_neighbors(
+            hub_ids, query_vector, NODE_VECTOR_COLLECTIONS, limit
+        )
+        nearest = [node_id for node_id in found if node_id not in hubs]
+    else:
+        searches = await asyncio.gather(
+            *(
+                search_collection(
+                    vector_engine,
+                    collection,
+                    None,
+                    hub_nearest_nodes(facts_reach),
+                    node_name,
+                    node_name_filter_operator,
+                    query_vector=query_vector,
+                )
+                for collection in sorted(set(NODE_VECTOR_COLLECTIONS.values()))
+            )
+        )
+        nearest = list(
+            dict.fromkeys(
+                node_id
+                for hits in searches
+                for hit in hits
+                if (node_id := result_id(hit)) and node_id not in hubs
+            )
+        )
     (type_nodes, type_edges), (nodes, edges) = await asyncio.gather(
         graph_engine.get_neighborhood(hub_ids, depth=1, edge_types=["is_a"]),
         graph_engine.get_edges_between(hub_ids, nearest),

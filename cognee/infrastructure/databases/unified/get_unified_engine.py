@@ -37,6 +37,26 @@ async def _create_hybrid_adapter(graph_config: dict, vector_config: dict):
     raise OSError(f"Unsupported hybrid provider: {provider}")
 
 
+def _same_postgres_database(graph_engine, vector_engine) -> bool:
+    """Whether the graph and the vectors are Postgres adapters of one database, so one
+    statement can join the graph's edges to the stored vectors.
+
+    The adapters announce their side of the join with a class attribute. They may be
+    pinned to different schemas of the database: the vector tables carry their schema
+    in the SQL.
+    """
+    if not getattr(graph_engine, "supports_nearest_neighbors", False):
+        return False
+    if not getattr(vector_engine, "supports_scoring_tables", False):
+        return False
+    graph_url, vector_url = graph_engine.engine.url, vector_engine.engine.url
+    return (graph_url.host, graph_url.port, graph_url.database) == (
+        vector_url.host,
+        vector_url.port,
+        vector_url.database,
+    )
+
+
 async def get_unified_engine() -> UnifiedStoreEngine:
     """Build a UnifiedStoreEngine for the current async context.
 
@@ -44,7 +64,9 @@ async def get_unified_engine() -> UnifiedStoreEngine:
       so multi-tenant routing works identically.
     - Detects hybrid providers (where graph and vector share a backend) and
       creates a single adapter instance with HYBRID_* capabilities.
-    - For separate backends, delegates to the existing cached factories.
+    - For separate backends, delegates to the existing cached factories. A Postgres
+      graph and pgvector in one database stay two adapters and get HYBRID_SEARCH:
+      their tables can be joined in one statement (``nearest_neighbors``).
 
     This function is NOT cached itself because it must respect per-request
     ContextVar values.  The underlying engine factories (get_graph_engine,
@@ -71,8 +93,11 @@ async def get_unified_engine() -> UnifiedStoreEngine:
     graph_engine = await get_graph_engine()
     vector_engine = await get_vector_engine_async()
 
+    capabilities = EngineCapability.GRAPH | EngineCapability.VECTOR
+    if _same_postgres_database(graph_engine, vector_engine):
+        capabilities |= EngineCapability.HYBRID_SEARCH
     return UnifiedStoreEngine(
         graph_engine=graph_engine,
         vector_engine=vector_engine,
-        capabilities=EngineCapability.GRAPH | EngineCapability.VECTOR,
+        capabilities=capabilities,
     )

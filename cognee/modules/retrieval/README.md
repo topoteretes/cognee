@@ -100,13 +100,25 @@ typed scope, because it would match nothing and penalise every scoped node.
 
 `HYBRID_COMPLETION` and its variants read each matched entity's one-hop neighbourhood
 (`hybrid/entities.py`). An entity with more than `HUB_RELATIONS` relations is a hub: its
-type edges are read, and only its relations to the nodes nearest the question in each
-scored collection. How many nearest nodes follows the size of the answer asked for:
-twice the relation candidates the search can show (`facts_top_k + entities_top_k *
-max_edges_per_entity`), and never fewer than `HUB_NEAREST_NODES_FLOOR`. A search that
-asks for a larger answer therefore reads more of a hub, and more slowly. A hub's relation
-whose other end is not among those nearest nodes is not shown. A search scoped to a node
-set takes the nearest nodes of that node set, so nodes outside it take none of the places.
+type edges are read, and only its relations to the nodes nearest the question. Which
+nodes those are depends on the stores:
+
+- **A Postgres graph and pgvector in one database** (the unified engine has
+  `EngineCapability.HYBRID_SEARCH`), unscoped search: the hub's own neighbours nearest the
+  question, read from the hub's edges by one statement that joins them to the stored
+  vectors (`PostgresDemoAdapter.nearest_neighbors`). As many per hub as the relation
+  candidates the search can show (`facts_top_k + entities_top_k * max_edges_per_entity`).
+  The read grows with the hub's relations, not with the dataset. If it fails, the entities
+  are shown without relations; the read below does not take its place.
+- **Every other pair of stores, and every search scoped to a node set**: the nodes nearest
+  the question in each scored collection of the whole dataset, connected to the hub or
+  not: twice the relation candidates the search can show, and never fewer than
+  `HUB_NEAREST_NODES_FLOOR`. A search scoped to a node set takes the nearest nodes of that
+  node set, so nodes outside it take none of the places.
+
+Either way a search that asks for a larger answer reads more of a hub, and more slowly,
+and a hub's relation whose other end is not among those nearest nodes is not shown. A
+neighbour with no stored vector in a scored collection is not among them.
 
 The bound is for entities only. `TEMPORAL` adds the chunks attached to the timestamps in
 the question's window (`temporal_hybrid/expansion.py`) and reads every timestamp it needs

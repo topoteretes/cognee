@@ -1,11 +1,15 @@
 """An entity with more relations than ``HUB_RELATIONS`` is read only toward the nodes
-nearest the question; every other entity is read whole, as before."""
+nearest the question; every other entity is read whole, as before.
+
+The nearest nodes are the hub's own neighbours where the stores can join the graph to
+the vectors (an unscoped search), and the nearest of the whole dataset everywhere else."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from cognee.infrastructure.databases.unified import EngineCapability
 from cognee.modules.retrieval.hybrid import entities as entities_module
 from cognee.modules.retrieval.hybrid.entities import (
     HUB_NEAREST_NODES_FLOOR,
@@ -240,8 +244,172 @@ async def test_the_retriever_reads_a_hub_to_twice_the_answer_it_can_show(
     monkeypatch.setattr(retriever_module, "search_entities", hub_hit)
     monkeypatch.setattr(resolved_context, "read_user_resolutions", AsyncMock(return_value=[]))
     retriever = HybridRetriever(**settings)
-    retriever._unified_engine = SimpleNamespace(graph=graph, vector=vectors)
+    retriever._unified_engine = SimpleNamespace(
+        graph=graph, vector=vectors, has_capability=lambda capability: False
+    )
 
     await retriever._retrieve_entities_and_facts("Who works with Hub?", [1.0], concepts=[])
 
     assert {call.kwargs["limit"] for call in vectors.search.await_args_list} == {nearest}
+
+
+def _joining_engine(found=(NEAR,)):
+    """A unified engine whose stores can join the graph's edges to the vectors."""
+    return SimpleNamespace(
+        has_capability=lambda capability: capability is EngineCapability.HYBRID_SEARCH,
+        nearest_neighbors=AsyncMock(return_value=list(found)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stores_that_can_join_read_a_hub_toward_its_own_nearest_neighbours():
+    graph = _graph(HUB_RELATIONS + 1)
+    vectors = _vectors()
+    unified = _joining_engine()
+
+    entities, _ = await build_entities(
+        graph,
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=vectors,
+        query="Who works with Hub?",
+        query_vector=[1.0],
+        facts_reach=55,
+        unified_engine=unified,
+    )
+
+    unified.nearest_neighbors.assert_awaited_once_with(
+        [HUB], [1.0], entities_module.NODE_VECTOR_COLLECTIONS, 55
+    )
+    # The nearest nodes of the whole dataset are not searched for.
+    vectors.search.assert_not_awaited()
+    graph.get_neighborhood.assert_awaited_once_with([HUB], depth=1, edge_types=["is_a"])
+    assert graph.get_edges_between.await_args_list[0].args == ([HUB], [NEAR])
+    texts = [edge["text"] for edge in entities[0]["edges"]]
+    assert texts[0] == "Hub -- is_a -- company"
+    assert texts[1:] == ["Near works with Hub."]
+
+
+@pytest.mark.asyncio
+async def test_the_joint_read_asks_for_the_floor_when_the_fact_candidates_are_not_cut():
+    unified = _joining_engine()
+
+    await build_entities(
+        _graph(HUB_RELATIONS + 1),
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=_vectors(),
+        query="Who works with Hub?",
+        query_vector=[1.0],
+        unified_engine=unified,
+    )
+
+    assert unified.nearest_neighbors.await_args.args[3] == hub_nearest_nodes(None)
+
+
+@pytest.mark.asyncio
+async def test_a_hub_among_another_hub_s_neighbours_is_not_read_as_a_neighbour():
+    graph = _graph(HUB_RELATIONS + 1)
+
+    await build_entities(
+        graph,
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=_vectors(),
+        query="Who works with Hub?",
+        query_vector=[1.0],
+        unified_engine=_joining_engine(found=(HUB, NEAR)),
+    )
+
+    assert graph.get_edges_between.await_args_list[0].args == ([HUB], [NEAR])
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_search_keeps_the_nearest_nodes_of_its_node_set_where_stores_can_join():
+    vectors = _vectors()
+    unified = _joining_engine()
+
+    await build_entities(
+        _graph(HUB_RELATIONS + 1),
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        node_name=["wanted"],
+        vector_engine=vectors,
+        query="Who works with Hub?",
+        query_vector=[1.0],
+        unified_engine=unified,
+    )
+
+    unified.nearest_neighbors.assert_not_awaited()
+    assert vectors.search.await_count == len(set(entities_module.NODE_VECTOR_COLLECTIONS.values()))
+    assert all(call.kwargs["node_name"] == ["wanted"] for call in vectors.search.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_stores_that_cannot_join_keep_the_nearest_nodes_of_the_dataset():
+    vectors = _vectors()
+    unified = SimpleNamespace(
+        has_capability=lambda capability: False, nearest_neighbors=AsyncMock()
+    )
+
+    entities, _ = await build_entities(
+        _graph(HUB_RELATIONS + 1),
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=vectors,
+        query="Who works with Hub?",
+        query_vector=[1.0],
+        unified_engine=unified,
+    )
+
+    unified.nearest_neighbors.assert_not_awaited()
+    assert vectors.search.await_count == len(set(entities_module.NODE_VECTOR_COLLECTIONS.values()))
+    assert "Near works with Hub." in [edge["text"] for edge in entities[0]["edges"]]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_joint_read_is_not_replaced_by_the_other_read():
+    """The entity is shown without relations, as for any failed neighbourhood read."""
+    vectors = _vectors()
+    graph = _graph(HUB_RELATIONS + 1)
+    unified = _joining_engine()
+    unified.nearest_neighbors = AsyncMock(side_effect=RuntimeError("statement timeout"))
+
+    entities, facts = await build_entities(
+        graph,
+        [_hit(HUB)],
+        max_edges_per_entity=10,
+        vector_engine=vectors,
+        query="Who works with Hub?",
+        query_vector=[1.0],
+        unified_engine=unified,
+    )
+
+    vectors.search.assert_not_awaited()
+    graph.get_edges_between.assert_not_awaited()
+    assert [entity["id"] for entity in entities] == [HUB]
+    assert entities[0]["edges"] == [] and facts == []
+
+
+@pytest.mark.asyncio
+async def test_the_retriever_gives_its_unified_engine_to_the_hub_read(monkeypatch):
+    from cognee.modules.retrieval import hybrid_retriever as retriever_module
+    from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
+    from cognee.modules.retrieval.utils import resolved_context
+
+    async def hub_hit(*args, **kwargs):
+        return [_hit(HUB)]
+
+    monkeypatch.setattr(retriever_module, "search_entities", hub_hit)
+    monkeypatch.setattr(resolved_context, "read_user_resolutions", AsyncMock(return_value=[]))
+    retriever = HybridRetriever()
+    unified = _joining_engine()
+    unified.graph, unified.vector = _graph(HUB_RELATIONS + 1), _vectors()
+    retriever._unified_engine = unified
+
+    await retriever._retrieve_entities_and_facts("Who works with Hub?", [1.0], concepts=[])
+
+    # The retriever's defaults: 5 facts + 5 entities x 10 edges.
+    unified.nearest_neighbors.assert_awaited_once_with(
+        [HUB], [1.0], entities_module.NODE_VECTOR_COLLECTIONS, 55
+    )

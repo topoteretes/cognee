@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import threading
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
@@ -24,6 +25,7 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.inspection import inspect
@@ -1294,6 +1296,10 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
 
     supports_payload_update = True
 
+    # The collections can be joined to in SQL by another adapter of the same database
+    # (``scoring_tables``).
+    supports_scoring_tables = True
+
     async def update_payload(
         self, collection_name: str, payload_updates: dict[str, dict[str, Any]]
     ) -> None:
@@ -1449,6 +1455,27 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                     for row in rows.all()
                 )
         return scores
+
+    async def scoring_tables(
+        self, collection_names: list[str], query_vector: list[float]
+    ) -> dict[str, tuple[str, str, Sequence[float]]]:
+        """What a statement of this database needs to score rows of the collections
+        itself: ``{collection: (table, cast_type, vector)}``, for those that exist.
+
+        ``table`` is the collection's table as SQL, named with its schema when pinned.
+        ``cast_type`` is the SQL type of its vector column (``HALFVEC(384)``, or
+        ``VECTOR(384)`` for a collection of an earlier release). ``vector`` is the query
+        vector at the length the collection holds, to be cast to that type.
+        """
+        tables = {}
+        for name in await self.existing_collections(collection_names):
+            column = (await self.get_table(name)).c.vector
+            tables[name] = (
+                self._qualified_table(name),
+                column.type.compile(dialect=postgresql.dialect()),
+                query_for_collection(name, query_vector, column.type.dim),
+            )
+        return tables
 
     async def score_by_ids_batch(
         self, collection_name: str, data_point_ids: list[str], query_vectors: list[list[float]]

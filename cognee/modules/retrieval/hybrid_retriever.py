@@ -270,6 +270,7 @@ class HybridRetriever(BaseRetriever):
             # never goes further down the candidates (``leading_fact_bullets``).
             facts_reach=self.facts_top_k + self.entities_top_k * max(0, self.max_edges_per_entity),
             resolutions=resolutions,
+            unified_engine=self._unified_engine,
         )
         apply_entity_resolutions(entities, resolutions)
         return entities, FactCandidates(

@@ -11,7 +11,7 @@ us at social@cognee.ai to explore the options.
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Hashable, Iterable, Mapping
+from collections.abc import AsyncIterator, Hashable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -135,6 +135,24 @@ _INSERT_TYPES = text("""
 def decode_json(value: Any) -> Any:
     """A JSONB value as Python: asyncpg hands jsonb columns over as text."""
     return json.loads(value) if isinstance(value, str) else value
+
+
+# One branch of ``nearest_neighbors``' statement: a node's neighbours of one type, over
+# its incoming and its outgoing edges, with their distance to the query vector. The
+# edges subquery is written into every branch (a WITH clause shared by the branches is
+# stored first, which was four times slower). Only nodes of the scored type reach the
+# cast to uuid, so a neighbour of another type with an id that is no uuid cannot fail
+# it. The table and the cast type come from the vector adapter, never from a caller.
+_NEAREST_NEIGHBORS_BRANCH = """
+    SELECT n.uid, v.vector <=> CAST(:q{index} AS {cast_type}) AS distance
+    FROM (
+        SELECT e.source_id AS id FROM kg_edge e WHERE e.target_id = :node
+        UNION ALL
+        SELECT e.target_id FROM kg_edge e WHERE e.source_id = :node
+    ) nb
+    JOIN kg_node n ON n.id = nb.id AND n.type = ANY(:types{index})
+    JOIN {table} v ON v.id = n.uid::uuid
+"""
 
 
 def uid_list(ids: Iterable[Any]) -> list[str]:
@@ -563,6 +581,10 @@ class PostgresDemoAdapter(GraphDBInterface):
     # A write takes one source ref key per row and stores the rows and their refs in
     # one transaction (``add_nodes``, ``add_edges``).
     supports_per_row_source_refs = True
+
+    # A node's nearest neighbours are read by joining its edges to the vector tables of
+    # this database (``nearest_neighbors``).
+    supports_nearest_neighbors = True
 
     def __init__(self, connection_string: str, schema: str = "") -> None:
         """Build the engine; the relational settings (``POOL_ARGS``) size its pool.
@@ -1661,6 +1683,78 @@ class PostgresDemoAdapter(GraphDBInterface):
         # An edge with both ends in both sets is found in both directions.
         unique = list({(edge[0], edge[1], edge[2]): edge for edge in edges}.values())
         return [graph_node(record) for record in known.values()], unique
+
+    async def nearest_neighbors(
+        self,
+        node_ids: list[str],
+        tables_by_type: dict[str, tuple[str, str, Sequence[float]]],
+        limit: int,
+    ) -> list[str]:
+        """The ids of each node's ``limit`` neighbours nearest a query vector, nearest
+        first for each node, without repeats.
+
+        ``tables_by_type`` gives, for a node type name, the vector table its nodes are
+        scored from, the SQL type of that table's vector column and the query vector
+        (``PGVectorAdapter.scoring_tables``); the tables are in this database. A
+        neighbour of another type, or without a stored vector, is not returned.
+
+        One statement per node joins the node's edges to the stored vectors, so the
+        read follows the node's own edges and not the whole collection.
+        """
+        uids = uid_list(node_ids)
+        if not uids or not tables_by_type:
+            return []
+        async with self._bounded_read_session() as session:
+            known_types = (await self._types(session))["by_id"].values()
+            branches = []
+            params: dict[str, Any] = {"limit": limit}
+            for index, (type_name, (table, cast_type, vector)) in enumerate(
+                sorted(tables_by_type.items())
+            ):
+                # A class name can have several rows (``class_key``); a name with none
+                # is a type this graph holds no node of.
+                type_ids = [
+                    node_type.id for node_type in known_types if node_type.name == type_name
+                ]
+                if not type_ids:
+                    continue
+                branches.append(
+                    _NEAREST_NEIGHBORS_BRANCH.format(index=index, table=table, cast_type=cast_type)
+                )
+                params[f"types{index}"] = type_ids
+                # Bound as text, so the vector is parsed once per statement.
+                params[f"q{index}"] = "[" + ",".join(str(float(value)) for value in vector) + "]"
+            if not branches:
+                return []
+            # Nested loops only: the join then looks up the node's neighbours one by one
+            # through the indexes, where a hash or merge join reads every stored vector.
+            await session.execute(text("SET LOCAL enable_hashjoin = off"))
+            await session.execute(text("SET LOCAL enable_mergejoin = off"))
+            if self.schema:
+                # pgvector's types and operators are in public, which a pinned
+                # connection's search path leaves out.
+                quoted = '"' + self.schema.replace('"', '""') + '"'
+                await session.execute(
+                    text("SELECT set_config('search_path', :path, true)"),
+                    {"path": f"{quoted}, public"},
+                )
+            rows = await session.execute(
+                text("SELECT uid, id FROM kg_node WHERE uid = ANY(:uids)"), {"uids": uids}
+            )
+            ids = {row.uid: row.id for row in rows}
+            statement = text(
+                "SELECT uid FROM ("
+                + " UNION ALL ".join(branches)
+                + ") scored ORDER BY distance LIMIT :limit"
+            )
+            nearest = []
+            # One statement per node: the planner needs the node id as a known value.
+            for uid in uids:
+                if uid not in ids:
+                    continue
+                rows = await session.execute(statement, {**params, "node": ids[uid]})
+                nearest.extend(row.uid for row in rows)
+        return list(dict.fromkeys(nearest))
 
     @asynccontextmanager
     async def _bounded_read_session(self) -> AsyncIterator[AsyncSession]:
