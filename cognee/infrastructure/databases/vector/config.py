@@ -2,6 +2,7 @@ import json
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 import pydantic
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -52,6 +53,13 @@ class VectorConfig(BaseSettings):
     # collection keeps the embedding model's length. See ``collection_vector_length``.
     # Not part of ``to_dict()``: it does not change which engine is built.
     vector_collection_dimensions: dict[str, int] = pydantic.Field(default_factory=dict)
+    # Where the text of a graph node's vector row is read from, ``VECTOR_PAYLOAD_SOURCE``.
+    # ``graph``: a row written for a node the graph holds keeps no copy of the node's
+    # text, and a search reads it from the graph (``payload_text_from_graph``).
+    # ``vector``: every row keeps its text. Applies to new writes, on a vector store that
+    # supports it (pgvector); rows written before keep their text either way.
+    # Not part of ``to_dict()``: it does not change which engine is built.
+    vector_payload_source: Literal["graph", "vector"] = "graph"
 
     model_config = SettingsConfigDict(extra="allow")
 

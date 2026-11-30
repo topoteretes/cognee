@@ -419,7 +419,7 @@ async def emit_dlt_schema_graph(
     )
     if nodes_to_add:
         await graph_engine.add_nodes(nodes_to_add, **provenance_kwargs)
-        await index_data_points(nodes_to_add)
+        await index_data_points(nodes_to_add, text_in_graph=True)
         logger.info(
             "Added %d nodes to graph (%d tables, %d relationships, %d columns, %d column values, "
             "%d timestamps).",
