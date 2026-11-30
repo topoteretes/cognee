@@ -16,6 +16,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognee.infrastructure.databases.exceptions import PostgresGraphPreviousLayoutError
 from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
@@ -519,6 +520,46 @@ async def test_a_read_takes_a_node_of_a_class_written_after_it_read_the_classes(
     finally:
         await other.close()
     assert records[str(chunk.id)].type.name == "DocumentChunk"
+
+
+@pytest.mark.parametrize(
+    "read", ["get_connections", "get_id_filtered_graph_data", "get_neighborhood"]
+)
+async def test_a_read_that_overlaps_a_delete_leaves_the_deleted_edge_out(store, monkeypatch, read):
+    """A search runs while a document is forgotten. Reads take no lock and read an edge's
+    ends after the edge, so a node can be deleted in between: the read must leave its
+    edge out, not fail."""
+    await store.add_nodes(
+        [("left", {"name": "left", "type": "Thing"}), ("right", {"name": "right", "type": "Thing"})]
+    )
+    await store.add_edge("left", "right", "rel", {"edge_text": "left rel right"})
+    other = PostgresDemoAdapter(_url(), schema=store.schema)
+    execute = AsyncSession.execute
+    deleted = False
+
+    async def delete_after_the_edges_are_read(session, statement, *args, **kwargs):
+        nonlocal deleted
+        result = await execute(session, statement, *args, **kwargs)
+        if not deleted and "FROM kg_edge e" in str(statement):
+            deleted = True
+            await other.delete_node("right")
+        return result
+
+    monkeypatch.setattr(AsyncSession, "execute", delete_after_the_edges_are_read)
+    try:
+        if read == "get_connections":
+            assert await store.get_connections("left") == []
+        elif read == "get_id_filtered_graph_data":
+            nodes, edges = await store.get_id_filtered_graph_data(["left"])
+            assert edges == []
+        else:
+            # Reads its nodes before its edges: the edge it returns has both ends.
+            nodes, edges = await store.get_neighborhood(["left"], depth=1)
+            returned = {node_id for node_id, _ in nodes}
+            assert all(edge[0] in returned and edge[1] in returned for edge in edges)
+    finally:
+        await other.close()
+    assert deleted
 
 
 async def test_two_dataset_schemas_do_not_see_each_other(schemas):

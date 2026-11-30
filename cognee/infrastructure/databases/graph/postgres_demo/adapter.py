@@ -1047,13 +1047,19 @@ class PostgresDemoAdapter(GraphDBInterface):
     async def _edge_tuples(
         self, session: AsyncSession, rows, known: dict[int, NodeRecord] | None = None
     ) -> list[tuple[str, str, str, dict]]:
-        """Rows of ``_EDGE_COLUMNS`` as edges; their ends are read unless ``known`` has them."""
+        """Rows of ``_EDGE_COLUMNS`` as edges; their ends are read unless ``known`` has them.
+
+        Reads take no lock, and the ends are read by a later statement than the edges: an
+        end deleted in between is not found, and its edge, which went with it, is left out.
+        """
         known = {} if known is None else known
         missing = {row.source_id for row in rows} | {row.target_id for row in rows}
         missing -= set(known)
         known.update(await self._nodes_by_id(session, list(missing)))
         edges = []
         for row in rows:
+            if row.source_id not in known or row.target_id not in known:
+                continue
             source, target = known[row.source_id].node, known[row.target_id].node
             properties = rebuilt_properties.build_edge(
                 source,
