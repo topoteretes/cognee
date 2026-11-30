@@ -42,6 +42,34 @@ one file. Source `scanned` counts measure extraction, not successfully indexed
 documents. Skips and failures remain visible even when every selected scope has
 been attempted. Partial completion is not success.
 
+## Failure reasons
+
+`reason` in the response is a `SyncReason`: it describes the run. A separate closed
+set, `FailureReason`, says what the owner of a connection can do about a failed or
+partial sync. It is not `SyncReason`, and no route returns it yet.
+
+A host gets it from `failure_reason(counts)`, imported from
+`cognee.modules.integrations.ingestion`. It reads a sync's counts and returns one of
+nine values, or `None` when no `failed_*` count is above zero:
+
+- `reconnect`: the owner must connect again (token refused, scope missing, wrong account).
+- `access_blocked`: the provider refuses the access and the owner must unblock it.
+- `selection_gone`: something the owner selected no longer exists at the provider.
+- `limit_reached`: a hard limit stopped the work and the selection must be narrowed.
+- `item_unreadable`: one item could not be read this time and stays unread until the
+  item or the environment changes.
+- `provider_unavailable`: the provider failed or answered something unusable; nothing is
+  asked of the owner, and it may not clear on its own.
+- `rate_limited`: the provider's rate limit stopped the run; the next run continues.
+- `catching_up`: the run's own budget ended it; the next run continues.
+- `internal`: not classified, or a defect on our side.
+
+The order above is the priority: when the counts hold several failures, the first listed
+wins, so a broken item is reported before a wait. A `failed_*` key with no row in
+`cognee/modules/integrations/failure_reasons.py` gives `internal`, and so does a plain
+`failed` count with no keyed failure. The function reads count keys only, never an
+exception message.
+
 ## Percentages and estimates
 
 A percentage belongs to one phase with a known total. It must not be displayed
