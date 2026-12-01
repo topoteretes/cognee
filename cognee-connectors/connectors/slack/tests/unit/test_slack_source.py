@@ -1116,6 +1116,32 @@ def test_a_bound_later_than_today_is_refused_because_it_would_forget_the_channel
         _source(_six_messages(), history_since=tomorrow)
 
 
+@pytest.mark.parametrize("day", ["1970-01-01", "1969-12-31"])
+def test_a_bound_that_starts_at_or_before_the_epoch_is_refused_without_a_request(day):
+    """``oldest`` would be zero or negative, a ``ts`` Slack does not document."""
+    fake = _six_messages()
+    with pytest.raises(ValueError, match="later than 1970-01-01"):
+        _source(fake, history_since=day)
+    assert fake.calls == []
+
+
+def test_the_epoch_check_comes_before_a_negative_timestamp_is_formatted(monkeypatch):
+    """``fromtimestamp`` of a negative number is an OSError on Windows."""
+
+    def day(ts):
+        raise OSError("negative time_t")
+
+    monkeypatch.setattr(slack_module, "_day", day)
+    with pytest.raises(ValueError, match="later than 1970-01-01"):
+        _source(_six_messages(), history_since="1969-12-31")
+
+
+def test_the_first_day_after_the_epoch_is_a_bound():
+    fake = _six_messages()
+    _source(fake, history_since="1970-01-02")
+    assert fake.calls == []
+
+
 def test_the_bound_reaches_the_destination_through_a_real_pipeline(tmp_path):
     fake = _six_messages()
     assert len(_run(tmp_path, _source(fake))) == 6
