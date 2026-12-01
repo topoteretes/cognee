@@ -301,6 +301,9 @@ def normalize_scope(scope: str | list[str] | None) -> list[str]:
         expanded = ["graph", "session", "trace", "session_context"]
         if "tools" in scopes:
             expanded.append("tools")
+        # "code" is opt-in like "tools": kept when the caller lists it with "all".
+        if "code" in scopes:
+            expanded.append("code")
         # "session_first" is a strategy over sources rather than a source, so
         # "all" neither implies nor replaces it; carry it through when asked.
         if "session_first" in scopes:
