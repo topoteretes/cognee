@@ -21,6 +21,26 @@ description: >-
   evidence.
 - Published product docs in `topoteretes/cognee-docs` and at docs.cognee.ai are unavailable
   to these passes. Do not use unseen documentation as evidence.
+
+### Prose
+
+Apply these rules to every sentence you write or change. Do not restyle untouched text.
+
+- Use the established word combinations of the topic. Do not invent compressed labels by
+  joining words together.
+- In a compound of three or more nouns, find the main noun and express the relationships
+  with "of", "for", "in" or a clause. Keep established technical terms intact.
+- Keep the subject next to its main verb, objects next to their verbs, and descriptions next
+  to the words they describe. Move long qualifications and asides after the main clause or
+  into a separate sentence.
+- Introduce object relative clauses with "that", "which" or "whom". Do not nest one relative
+  clause inside another; state the inner one as a separate sentence.
+- Use established verbs. Do not turn a noun into a new verb; write an existing verb and its
+  object.
+- Describe what systems, objects and concepts do. Replace intentions, feelings or bodily
+  actions with the specific behavior or effect.
+- Do not drop connecting words or merge phrases just to save words. Keep the words that make
+  grammatical relationships explicit.
 <!-- shared-rules:end -->
 
 ## 1. Understand the task

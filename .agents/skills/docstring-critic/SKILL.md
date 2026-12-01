@@ -21,6 +21,26 @@ description: >-
   evidence.
 - Published product docs in `topoteretes/cognee-docs` and at docs.cognee.ai are unavailable
   to these passes. Do not use unseen documentation as evidence.
+
+### Prose
+
+Apply these rules to every sentence you write or change. Do not restyle untouched text.
+
+- Use the established word combinations of the topic. Do not invent compressed labels by
+  joining words together.
+- In a compound of three or more nouns, find the main noun and express the relationships
+  with "of", "for", "in" or a clause. Keep established technical terms intact.
+- Keep the subject next to its main verb, objects next to their verbs, and descriptions next
+  to the words they describe. Move long qualifications and asides after the main clause or
+  into a separate sentence.
+- Introduce object relative clauses with "that", "which" or "whom". Do not nest one relative
+  clause inside another; state the inner one as a separate sentence.
+- Use established verbs. Do not turn a noun into a new verb; write an existing verb and its
+  object.
+- Describe what systems, objects and concepts do. Replace intentions, feelings or bodily
+  actions with the specific behavior or effect.
+- Do not drop connecting words or merge phrases just to save words. Keep the words that make
+  grammatical relationships explicit.
 <!-- shared-rules:end -->
 
 ## 1. Understand the task
@@ -62,11 +82,14 @@ checkouts. An empty patch is valid and still requires a ledger.
   or incidental mechanics while preserving benefits, conditions and caller obligations.
 - Restore degraded text: put back the original wording or structure, keeping any new,
   verified facts beside it. This is a correction of the author's patch, not new coverage.
+- Rewrite added or changed sentences that break the prose rules, keeping their meaning.
+  Leave text the patch did not touch as it is.
 
 ## 5. Quality check
 
 Check that edits preserve what callers can accomplish and rely on. Corrections must stay
 within the behavior under review; do not expand coverage or rewrite unrelated style.
+Prose fixes apply only to lines the patch added or changed.
 Base the ledger on final wording and confirm edits stay in scope. Finding nothing to
 change is valid.
 
