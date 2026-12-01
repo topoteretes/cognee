@@ -86,7 +86,8 @@ surrounding callers, implementations and tests.
 Read as an agent seeing only this text: what does this enable, how does it fit, and what
 can I rely on or must I supply? Make those answers explicit and verify their evidence.
 Remove repeated explanations across module, class, method and parameter sections while
-retaining the brief context each needs. Confirm edits stay in scope.
+retaining the brief context each needs. Shorten by removing content, not the connecting
+words that keep sentences readable. Confirm edits stay in scope.
 Compare your result with the original: anything accurate you removed or reworded (a
 default, a reason, an example, a summary line, a list) must come back unless the new text
 says the same thing more precisely.

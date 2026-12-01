@@ -80,6 +80,7 @@ checkouts. An empty patch is valid and still requires a ledger.
   uncertainty with "generally" or "typically".
 - Remove empty praise and unsupported comparisons or guarantees. You may shorten repeated
   or incidental mechanics while preserving benefits, conditions and caller obligations.
+  Shorten by removing content, not the connecting words that keep sentences readable.
 - Restore degraded text: put back the original wording or structure, keeping any new,
   verified facts beside it. This is a correction of the author's patch, not new coverage.
 - Rewrite added or changed sentences that break the prose rules, keeping their meaning.
