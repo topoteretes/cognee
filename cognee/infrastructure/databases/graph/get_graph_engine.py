@@ -4,6 +4,9 @@ import inspect
 import os
 from numbers import Number
 
+from cognee.infrastructure.databases.check_database_location import (
+    ensure_database_location_allowed,
+)
 from cognee.infrastructure.databases.dataset_queue.pinning import dataset_queue_pin_predicate
 from cognee.infrastructure.databases.utils.closing_lru_cache import closing_lru_cache
 from cognee.infrastructure.databases.utils.engine_cache_ops import EngineCacheOps
@@ -340,6 +343,7 @@ def _create_graph_engine(
         Returns an instance of the appropriate graph adapter depending on the provider type
         specified.
     """
+    ensure_database_location_allowed(graph_database_provider, graph_file_path)
 
     if graph_database_provider in supported_databases:
         adapter = supported_databases[graph_database_provider]

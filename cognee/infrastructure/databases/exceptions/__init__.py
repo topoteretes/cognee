@@ -23,4 +23,5 @@ from .exceptions import (
     Neo4jMultiDatabaseSupportError,
     PostgresGraphLayoutError,
     TursoDatabaseInUseError,
+    DatabaseOnObjectStoreError,
 )

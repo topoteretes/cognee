@@ -2,6 +2,9 @@ import inspect
 import os
 from numbers import Number
 
+from cognee.infrastructure.databases.check_database_location import (
+    ensure_database_location_allowed,
+)
 from cognee.infrastructure.databases.dataset_queue.pinning import dataset_queue_pin_predicate
 from cognee.infrastructure.databases.utils.closing_lru_cache import closing_lru_cache
 from cognee.infrastructure.databases.utils.engine_cache_ops import EngineCacheOps
@@ -164,6 +167,8 @@ def _create_vector_engine(
 
         An instance of the corresponding database adapter class for the specified provider.
     """
+    ensure_database_location_allowed(vector_db_provider, vector_db_url)
+
     embedding_engine = EmbeddingGateway(get_embedding_engine())
 
     if vector_db_provider in supported_databases:

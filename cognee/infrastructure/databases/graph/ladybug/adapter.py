@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import tempfile
 import threading
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -620,76 +619,61 @@ class LadybugAdapter(GraphDBInterface):
         )
 
         try:
-            if "s3://" in self.db_path:
-                with tempfile.NamedTemporaryFile(mode="w", delete=False) as temp_file:
-                    self.temp_graph_file = temp_file.name
+            # Ensure the parent directory exists before creating the database
+            db_dir = os.path.dirname(self.db_path)
 
-                run_sync(self.pull_from_s3())
+            # If db_path is just a filename, db_dir will be empty string
+            # In this case, use the directory containing the db_path or current directory
+            if not db_dir:
+                # If no directory in path, use the absolute path's directory
+                abs_path = os.path.abspath(self.db_path)
+                db_dir = os.path.dirname(abs_path)
 
+            file_storage = get_file_storage(db_dir)
+
+            run_sync(file_storage.ensure_directory_exists())
+
+            try:
                 self.db = Database(
-                    self.temp_graph_file,
+                    self.db_path,
                     buffer_pool_size=self.kuzu_buffer_pool_size,
                     max_num_threads=self.kuzu_num_threads,
                     max_db_size=self.kuzu_max_db_size,
                 )
-            else:
-                # Ensure the parent directory exists before creating the database
-                db_dir = os.path.dirname(self.db_path)
-
-                # If db_path is just a filename, db_dir will be empty string
-                # In this case, use the directory containing the db_path or current directory
-                if not db_dir:
-                    # If no directory in path, use the absolute path's directory
-                    abs_path = os.path.abspath(self.db_path)
-                    db_dir = os.path.dirname(abs_path)
-
-                file_storage = get_file_storage(db_dir)
-
-                run_sync(file_storage.ensure_directory_exists())
-
-                try:
-                    self.db = Database(
-                        self.db_path,
-                        buffer_pool_size=self.kuzu_buffer_pool_size,
-                        max_num_threads=self.kuzu_num_threads,
-                        max_db_size=self.kuzu_max_db_size,
+            except RuntimeError as e:
+                if "wal" in str(e).lower():
+                    wal_path = self.db_path + ".wal"
+                    logger.warning(
+                        "Corrupted WAL detected at %s — removing to recover. "
+                        "Uncommitted transactions from the previous session will be lost.",
+                        wal_path,
                     )
-                except RuntimeError as e:
-                    if "wal" in str(e).lower():
-                        wal_path = self.db_path + ".wal"
-                        logger.warning(
-                            "Corrupted WAL detected at %s — removing to recover. "
-                            "Uncommitted transactions from the previous session will be lost.",
-                            wal_path,
+                    try:
+                        os.remove(wal_path)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    import ladybug
+
+                    from .ladybug_migrate import ladybug_migration, needs_migration
+
+                    should_migrate, old_version = needs_migration(self.db_path, ladybug.__version__)
+                    if should_migrate:
+                        ladybug_migration(
+                            new_db=self.db_path + "_new",
+                            old_db=self.db_path,
+                            new_version=ladybug.__version__,
+                            old_version=old_version,
+                            overwrite=True,
                         )
-                        try:
-                            os.remove(wal_path)
-                        except FileNotFoundError:
-                            pass
-                    else:
-                        import ladybug
 
-                        from .ladybug_migrate import ladybug_migration, needs_migration
-
-                        should_migrate, old_version = needs_migration(
-                            self.db_path, ladybug.__version__
-                        )
-                        if should_migrate:
-                            ladybug_migration(
-                                new_db=self.db_path + "_new",
-                                old_db=self.db_path,
-                                new_version=ladybug.__version__,
-                                old_version=old_version,
-                                overwrite=True,
-                            )
-
-                    # After WAL or migration mitigation try initialization again
-                    self.db = Database(
-                        self.db_path,
-                        buffer_pool_size=self.kuzu_buffer_pool_size,
-                        max_num_threads=self.kuzu_num_threads,
-                        max_db_size=self.kuzu_max_db_size,
-                    )
+                # After WAL or migration mitigation try initialization again
+                self.db = Database(
+                    self.db_path,
+                    buffer_pool_size=self.kuzu_buffer_pool_size,
+                    max_num_threads=self.kuzu_num_threads,
+                    max_db_size=self.kuzu_max_db_size,
+                )
 
             self.db.init_database()
             self.connection = Connection(self.db)
@@ -726,32 +710,6 @@ class LadybugAdapter(GraphDBInterface):
         except Exception as e:
             logger.error(f"Failed to initialize Ladybug database: {e}")
             raise
-
-    def needs_push_to_s3(self) -> bool:
-        """Whether writes live in a local copy of an S3 database until ``push_to_s3``."""
-        return os.getenv("STORAGE_BACKEND", "").lower() == "s3" and hasattr(self, "temp_graph_file")
-
-    async def push_to_s3(self) -> None:
-        if not self.needs_push_to_s3():
-            return
-        from cognee.infrastructure.files.storage.S3FileStorage import S3FileStorage
-
-        s3_file_storage = S3FileStorage("")
-
-        if self.connection:
-            async with self.LADYBUG_ASYNC_LOCK:
-                self.connection.execute("CHECKPOINT;")
-
-        s3_file_storage.s3.put(self.temp_graph_file, self.db_path, recursive=True)
-
-    async def pull_from_s3(self) -> None:
-        from cognee.infrastructure.files.storage.S3FileStorage import S3FileStorage
-
-        s3_file_storage = S3FileStorage("")
-        try:
-            s3_file_storage.s3.get(self.db_path, self.temp_graph_file, recursive=True)
-        except FileNotFoundError:
-            logger.warning(f"Ladybug S3 storage file not found: {self.db_path}")
 
     async def is_empty(self) -> bool:
         # Scoped to :Node so the GraphMetadata marker table (and any future

@@ -226,7 +226,13 @@ AWS_ACCESS_KEY_ID="your_access_key"
 AWS_SECRET_ACCESS_KEY="your_secret_key"
 DATA_ROOT_DIRECTORY="s3://your-bucket/cognee/data"
 SYSTEM_ROOT_DIRECTORY="s3://your-bucket/cognee/system"
+# Databases a bucket system root allows (requires postgres extra for Postgres)
+DB_PROVIDER="postgres"
+GRAPH_DATABASE_PROVIDER="neo4j"
+VECTOR_DB_PROVIDER="lancedb"
 ```
+
+With `SYSTEM_ROOT_DIRECTORY` on a bucket, every database must be LanceDB, which keeps its tables in the bucket, or a server database: Postgres, pgvector or Neo4j. SQLite and Ladybug, the default relational and graph databases, refuse to start with a configuration error, because they would need a whole-file copy of the database synced to the bucket. To keep them, set `SYSTEM_ROOT_DIRECTORY` to a local directory and put only `DATA_ROOT_DIRECTORY` on the bucket. Existing setups that kept SQLite or Ladybug files in the bucket can download those files into the new local system root, or move to Postgres and Neo4j.
 
 ## Security Considerations
 

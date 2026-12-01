@@ -56,6 +56,8 @@ SAMPLE_ARGUMENTS = {
     "requested": ["project-b"],
     # SyncPausedError names the row that holds the connection paused.
     "level": "default",
+    # DatabaseOnObjectStoreError names the database location it refused.
+    "location": "s3://sample-bucket/system/databases/cognee_db",
     # StoredFileNotRemovedError: the files that stayed, each with its error, and the document's state.
     "not_removed": {"s3://sample-bucket/data/text_sample.txt": "OSError: sample reason"},
     "outcome": "The update was applied: the document holds its new content.",

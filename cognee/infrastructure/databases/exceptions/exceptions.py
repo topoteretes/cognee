@@ -318,6 +318,27 @@ class TursoDatabaseInUseError(CogneeConfigurationError):
         super().__init__(message, name, status_code)
 
 
+class DatabaseOnObjectStoreError(CogneeConfigurationError):
+    """
+    Raised when a database other than LanceDB, Postgres, pgvector or Neo4j gets a location
+    on an object store, such as an ``s3://`` SYSTEM_ROOT_DIRECTORY.
+    """
+
+    def __init__(
+        self,
+        provider: str,
+        location: str,
+        name: str = "DatabaseOnObjectStoreError",
+        status_code: int = status.HTTP_400_BAD_REQUEST,
+    ):
+        message = (
+            f"The {provider} database can't be kept on an object store ({location}). "
+            "Use Postgres, pgvector, Neo4j or LanceDB, or set SYSTEM_ROOT_DIRECTORY "
+            "to a local directory."
+        )
+        super().__init__(message, name, status_code)
+
+
 class DatabaseCredentialsError(CogneeConfigurationError):
     """
     Raised when database credentials are incomplete or invalid.
