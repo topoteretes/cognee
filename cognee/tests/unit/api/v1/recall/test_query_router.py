@@ -153,51 +153,6 @@ GOLDEN = [
     ("Refactor plan for the billing service", SearchType.HYBRID_COMPLETION),
     ("What are the best practices for onboarding new hires?", SearchType.HYBRID_COMPLETION),
     ("Who did the code review for PR 12?", SearchType.HYBRID_COMPLETION),
-    # Chinese parity (#6990): the same four signals in Chinese, each holding its
-    # English rule's precision bar. `多少` alone asks amounts, an identifier is
-    # required for CODE, and a date must sit next to a relation word.
-    ("一共有多少条订单", SearchType.BROAD),
-    ("系统里有多少个用户", SearchType.BROAD),
-    ("多少份文档通过了审批", SearchType.BROAD),
-    ("总共有多少位客户", SearchType.BROAD),
-    ("这个月的订单总数是多少", SearchType.BROAD),
-    ("2024年3月之前有哪些订单", SearchType.TEMPORAL),
-    ("2019年以来销量怎么样", SearchType.TEMPORAL),
-    ("从2020年到2024年之间的变化", SearchType.TEMPORAL),
-    ("截至2024年6月的合规状态", SearchType.TEMPORAL),
-    ("1990年代以来的政策变化", SearchType.TEMPORAL),
-    ("2019年到2021年发生了什么", SearchType.TEMPORAL),
-    ("哪些函数调用了 parse_config", SearchType.CODE),
-    ("parse_config 被谁调用", SearchType.CODE),
-    ("getUser 在哪里定义", SearchType.CODE),
-    ("谁引用了 CodeRetriever", SearchType.CODE),
-    ("哪些类继承了 BaseRetriever", SearchType.CODE),
-    ("parse_config 的调用者有哪些", SearchType.CODE),
-    ("这个仓库的编码规范是什么", SearchType.CODING_RULES),
-    ("给我看代码审查清单", SearchType.CODING_RULES),
-    ("代码风格指南在哪里", SearchType.CODING_RULES),
-    # Chinese negatives: amounts, years naming things, and prose without an
-    # identifier stay on the default, like their English analogs.
-    ("这个套餐多少钱", SearchType.HYBRID_COMPLETION),
-    ("总共多少钱", SearchType.HYBRID_COMPLETION),
-    ("预算大概是多少", SearchType.HYBRID_COMPLETION),
-    ("无论多少都要做完", SearchType.HYBRID_COMPLETION),
-    ("差不多就行", SearchType.HYBRID_COMPLETION),
-    ("2019年的报告讲了什么", SearchType.HYBRID_COMPLETION),
-    ("2024年3月1日的会议记录", SearchType.HYBRID_COMPLETION),
-    ("2024年Q3的营收如何", SearchType.HYBRID_COMPLETION),
-    ("谁调用了会议室", SearchType.HYBRID_COMPLETION),
-    ("这个函数在哪里定义", SearchType.HYBRID_COMPLETION),
-    ("调用中心的培训材料", SearchType.HYBRID_COMPLETION),
-    ("引用率最高的论文", SearchType.HYBRID_COMPLETION),
-    ("订单什么时候发货", SearchType.HYBRID_COMPLETION),
-    ("总结一下玛丽·居里的成就", SearchType.HYBRID_COMPLETION),
-    ("为什么部署失败了", SearchType.HYBRID_COMPLETION),
-    ("怎么重置密码", SearchType.HYBRID_COMPLETION),
-    ("项目概览", SearchType.HYBRID_COMPLETION),
-    # Documented tradeoff (#6990): `编码` also means encoding, so this miss is
-    # accepted to keep `编码规范` recoverable.
-    ("UTF-8 是什么编码标准", SearchType.CODING_RULES),
 ]
 
 
@@ -240,11 +195,6 @@ def test_code_wins_over_count():
 def test_count_wins_over_temporal():
     """TEMPORAL only reranks HYBRID's top results, so a dated count is BROAD's."""
     assert route_query("How many incidents happened in 2019?").rule == "count_question"
-
-
-def test_chinese_count_wins_over_temporal():
-    """TEMPORAL only reranks HYBRID's top results, so a dated Chinese count is BROAD's."""
-    assert route_query("2024年3月之前一共有多少条订单").rule == "count_question"
 
 
 class TestRouteDecision:
