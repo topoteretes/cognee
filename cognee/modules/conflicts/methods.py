@@ -130,23 +130,32 @@ async def resolve_conflict(
     dataset_id: UUID,
     selected_fact_id: UUID | None = None,
     reason: str | None = None,
+    explanation: str | None = None,
     user: User | None = None,
 ) -> ConflictDetail:
     """Choose an existing competing fact, or explain why the listed facts stand.
 
-    With ``selected_fact_id`` the other facts are rejected and kept as historical evidence.
-    Without it ``reason`` is required: the explanation closes the conflict, rejects
-    nothing, and is retrieved as the conflict's text. A blank ``reason`` is refused with a
-    422 before any permission check. A decision is idempotent over the same facts and a
-    new one revises it; automatic improve preserves it while a fact it stands on exists.
+    Exactly one of ``selected_fact_id`` and ``explanation`` is given; anything else is
+    refused with a 422 before any permission check. A choice rejects the other facts,
+    keeps them as historical evidence, and may carry a ``reason``. An explanation closes
+    the conflict, rejects nothing, and is retrieved as the conflict's text. A decision is
+    idempotent over the same facts and a new one revises it; automatic improve preserves
+    it while a fact it stands on exists.
     """
     from cognee.api.v1.serve.state import get_remote_client
 
-    reason = reason.strip() if reason else None
-    if selected_fact_id is None and not reason:
+    reason = (reason or "").strip() or None
+    explanation = (explanation or "").strip() or None
+    if (selected_fact_id is None) == (explanation is None):
         raise CogneeValidationError(
-            message="reason is required when no fact is selected: explain why the listed "
-            "facts are correct, or what is correct when none of them is",
+            message="send exactly one of selected_fact_id, to accept one fact, or a "
+            "non-blank explanation, to say why the listed facts are correct or what is "
+            "correct when none of them is",
+            status_code=422,
+        )
+    if explanation is not None and reason is not None:
+        raise CogneeValidationError(
+            message="reason belongs to a selected fact; an explanation is the whole decision",
             status_code=422,
         )
     client = get_remote_client()
@@ -156,6 +165,7 @@ async def resolve_conflict(
             dataset_id=dataset_id,
             selected_fact_id=selected_fact_id,
             reason=reason,
+            explanation=explanation,
         )
     user, dataset = await _authorized_dataset(dataset_id, user, "write")
     conflict_id = str(conflict_id)
@@ -204,11 +214,11 @@ async def resolve_conflict(
                 kept_fact_ids, rejected_fact_ids = sorted(statuses), []
                 fact_statuses = dict.fromkeys(statuses, "current")
                 selected_text = None
-                subject = scope.nodes.get(stored["about_id"], {}).get("name", stored["about_id"])
+                subject = scope.nodes[stored["about_id"]]["name"]
                 text = (
                     f"Explained by user about {subject} {stored['attribute'].replace('_', ' ')} "
                     f"(none of the competing claims is rejected; read them with this "
-                    f"explanation): {reason}"
+                    f"explanation): {explanation}"
                 )
             else:
                 kept_fact_ids = []
@@ -218,12 +228,14 @@ async def resolve_conflict(
                 }
                 selected_text = _fact_text(scope.facts[selected_fact_id], scope.nodes)
                 text = f"Resolved by user: {selected_text}. Use this accepted fact; competing claims are superseded."
+            # An explanation is the whole decision, so it is stored where a choice's reason is.
+            resolution_reason = explanation or reason
             # The same decision over the same competing facts changes nothing. A fact a review
             # listed since makes it a new decision, one that rejects that fact as well.
             same_choice = (
                 stored.get("resolution_source") == "user"
                 and stored.get("selected_fact_id") == selected_fact_id
-                and stored.get("resolution_reason") == reason
+                and stored.get("resolution_reason") == resolution_reason
                 and sorted(stored.get("rejected_fact_ids", [])) == rejected_fact_ids
                 and sorted(stored["kept_fact_ids"]) == kept_fact_ids
             )
@@ -246,7 +258,7 @@ async def resolve_conflict(
                 resolved_at=stored.get("resolved_at")
                 if same_choice
                 else datetime.now(timezone.utc).isoformat(),
-                resolution_reason=reason,
+                resolution_reason=resolution_reason,
                 text=text,
             )
             accepted = AcceptedConflict(resolved, fact_statuses)

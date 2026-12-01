@@ -31,6 +31,8 @@ def lane(store, monkeypatch):  # noqa: F811 -- imported pytest fixture
     dataset = SimpleNamespace(id=UUID(store.scope.dataset_id), owner_id=uuid4())
     stored = store.nodes[store.cid]
     store.scope.entities[stored["about_id"]] = {"id": stored["about_id"], "name": "Company"}
+    # read_entity_facts lists every entity among the scope's nodes.
+    store.scope.nodes[stored["about_id"]] = store.scope.entities[stored["about_id"]]
     for fact in store.scope.facts.values():
         fact["properties"]["edge_text"] = (
             f"Company has CEO {'Alice' if fact['target'] == store.alice else 'Bob'}"
@@ -385,7 +387,11 @@ async def test_sdk_calls_follow_serve_to_the_remote_instance(monkeypatch):
         conflict_id, dataset_id=dataset_id, selected_fact_id=fact_id, reason="Verified"
     )
     client.resolve_conflict.assert_awaited_once_with(
-        conflict_id, dataset_id=dataset_id, selected_fact_id=fact_id, reason="Verified"
+        conflict_id,
+        dataset_id=dataset_id,
+        selected_fact_id=fact_id,
+        reason="Verified",
+        explanation=None,
     )
 
 
@@ -513,9 +519,13 @@ async def test_a_choice_made_after_a_competing_document_was_forgotten_lists_live
 EXPLANATION = "The check failed first and passed after a ticket was attached."
 
 
-async def explain(lane, reason=EXPLANATION):
+async def explain(lane, explanation=EXPLANATION, **kwargs):
     return await methods.resolve_conflict(
-        UUID(lane.store.cid), dataset_id=lane.dataset.id, reason=reason, user=lane.user
+        UUID(lane.store.cid),
+        dataset_id=lane.dataset.id,
+        explanation=explanation,
+        user=lane.user,
+        **kwargs,
     )
 
 
@@ -547,14 +557,48 @@ async def test_an_explanation_closes_the_conflict_and_rejects_no_fact(lane):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", [None, "", "  \n "])
-async def test_no_fact_and_no_explanation_is_refused_before_anything_else_runs(lane, reason):
+@pytest.mark.parametrize("explanation", [None, "", "  \n "])
+async def test_no_fact_and_no_explanation_is_refused_before_anything_else_runs(lane, explanation):
     with pytest.raises(CogneeValidationError) as error:
-        await explain(lane, reason)
-    assert error.value.status_code == 422 and "reason" in error.value.message
+        await explain(lane, explanation)
+    assert error.value.status_code == 422 and "exactly one" in error.value.message
     lane.permissions.assert_not_awaited()
     assert not lane.store.calls
     lane.invalidation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_reason_without_a_fact_is_refused_not_read_as_an_explanation(lane):
+    """A misspelt fact key leaves only the reason; that must not close the conflict."""
+    with pytest.raises(CogneeValidationError) as error:
+        await methods.resolve_conflict(
+            UUID(lane.store.cid),
+            dataset_id=lane.dataset.id,
+            reason="Keep this one, it is newer",
+            user=lane.user,
+        )
+    assert error.value.status_code == 422 and "exactly one" in error.value.message
+    lane.permissions.assert_not_awaited()
+    assert not lane.store.calls
+
+
+@pytest.mark.asyncio
+async def test_a_fact_together_with_an_explanation_is_refused(lane):
+    fact_id = UUID(next(iter(lane.store.scope.facts)))
+    with pytest.raises(CogneeValidationError) as error:
+        await explain(lane, selected_fact_id=fact_id)
+    assert error.value.status_code == 422 and "exactly one" in error.value.message
+    lane.permissions.assert_not_awaited()
+    assert not lane.store.calls
+
+
+@pytest.mark.asyncio
+async def test_a_reason_next_to_an_explanation_is_refused(lane):
+    with pytest.raises(CogneeValidationError) as error:
+        await explain(lane, reason="Confirmed with the owner")
+    assert error.value.status_code == 422 and "reason belongs" in error.value.message
+    lane.permissions.assert_not_awaited()
+    assert not lane.store.calls
 
 
 @pytest.mark.asyncio
@@ -669,9 +713,13 @@ async def test_an_explanation_reaches_the_remote_instance_and_an_empty_one_never
     client = SimpleNamespace(resolve_conflict=AsyncMock(return_value={}))
     monkeypatch.setattr(state, "get_remote_client", lambda: client)
     dataset_id, conflict_id = uuid4(), uuid4()
-    await methods.resolve_conflict(conflict_id, dataset_id=dataset_id, reason="Both held")
+    await methods.resolve_conflict(conflict_id, dataset_id=dataset_id, explanation=" Both held ")
     client.resolve_conflict.assert_awaited_once_with(
-        conflict_id, dataset_id=dataset_id, selected_fact_id=None, reason="Both held"
+        conflict_id,
+        dataset_id=dataset_id,
+        selected_fact_id=None,
+        reason=None,
+        explanation="Both held",
     )
     with pytest.raises(CogneeValidationError):
         await methods.resolve_conflict(conflict_id, dataset_id=dataset_id)
@@ -680,8 +728,6 @@ async def test_an_explanation_reaches_the_remote_instance_and_an_empty_one_never
 
 @pytest.mark.asyncio
 async def test_the_explanation_text_names_its_conflict_and_keeps_the_reason_whole(lane):
-    stored = lane.store.nodes[lane.store.cid]
-    lane.store.scope.nodes[stored["about_id"]] = {"name": "Company"}
     await explain(lane, "  Both held at different times.  ")
     saved = lane.store.nodes[lane.store.cid]
     # The subject and attribute keep the indexed text from colliding with another

@@ -122,5 +122,5 @@ async def test_resolve_conflict_without_a_fact_sends_only_the_explanation(monkey
     client, captured = _client(
         monkeypatch, _FakeResponse(payload=_server_conflict(conflict_id, dataset_id, fact_id))
     )
-    await client.resolve_conflict(conflict_id, dataset_id=dataset_id, reason="Both held")
-    assert captured["json"] == {"datasetId": str(dataset_id), "reason": "Both held"}
+    await client.resolve_conflict(conflict_id, dataset_id=dataset_id, explanation="Both held")
+    assert captured["json"] == {"datasetId": str(dataset_id), "explanation": "Both held"}

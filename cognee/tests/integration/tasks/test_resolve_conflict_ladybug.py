@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+import pytest_asyncio
 
 from cognee.infrastructure.databases.graph.ladybug.adapter import LadybugAdapter
 from cognee.infrastructure.databases.provenance import make_source_ref_key
@@ -20,6 +21,7 @@ from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.graph.utils.fact_conflicts import is_rejected_fact
 from cognee.modules.graph.utils.resolve_edges_to_text import resolve_edges_to_text
 from cognee.modules.pipelines.models import PipelineContext
+from cognee.modules.retrieval import graph_completion_retriever as graph_completion
 from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
 from cognee.modules.retrieval.hybrid.entities import _conflict_explanations, _partition_neighborhood
 from cognee.modules.retrieval.utils.conflict_context import attach_chunk_conflicts
@@ -283,11 +285,9 @@ async def test_deleting_every_document_behind_the_chosen_fact_retires_the_decisi
         await graph.close()
 
 
-@pytest.mark.asyncio
-async def test_an_explanation_reaches_every_retrieval_path_and_outlives_review_until_its_facts_go(
-    tmp_path, monkeypatch
-):
-    """Both facts stay valid and visible; the explanation is retrieved next to them."""
+@pytest_asyncio.fixture
+async def explained(tmp_path, monkeypatch):
+    """Two true facts about one pull request, in conflict, resolved with an explanation."""
     graph = LadybugAdapter(str(tmp_path / "graph"), kuzu_buffer_pool_size=128 * 1024 * 1024)
     vector = RecordingVectors()
     unified = UnifiedStoreEngine(
@@ -314,6 +314,7 @@ async def test_an_explanation_reaches_every_retrieval_path_and_outlives_review_u
     user = SimpleNamespace(id=uuid4())
     monkeypatch.setattr(storage, "get_unified_engine", engine)
     monkeypatch.setattr(write_conflicts, "get_unified_engine", engine)
+    monkeypatch.setattr(graph_completion, "get_unified_engine", engine)
     monkeypatch.setattr(methods, "get_graph_engine", AsyncMock(return_value=graph))
     monkeypatch.setattr(
         methods, "get_authorized_existing_datasets", AsyncMock(return_value=[dataset])
@@ -322,7 +323,6 @@ async def test_an_explanation_reaches_every_retrieval_path_and_outlives_review_u
     monkeypatch.setattr(methods, "record_operation", no_operation)
     monkeypatch.setattr(methods, "invalidate_sessions_for_deleted_data", AsyncMock(return_value={}))
     monkeypatch.setattr(read_facts, "get_graph_engine", AsyncMock(return_value=graph))
-    monkeypatch.setattr(read_facts, "get_edge_sources", AsyncMock(return_value=[]))
     monkeypatch.setattr(read_facts, "backend_access_control_enabled", lambda: True)
     monkeypatch.setattr(
         review, "get_llm_tokenizer", lambda: SimpleNamespace(count_tokens=lambda t: len(t.split()))
@@ -387,66 +387,118 @@ async def test_an_explanation_reaches_every_retrieval_path_and_outlives_review_u
             [ConflictsToWrite(scope, [reviewed], shown_fact_ids=set(facts))], ctx
         )
         await write_conflicts.write_conflicts([ConflictsToFinalize([reviewed])], ctx)
-
         result = await methods.resolve_conflict(
-            conflict.id, dataset_id=dataset.id, reason=explanation, user=user
+            conflict.id, dataset_id=dataset.id, explanation=explanation, user=user
         )
-        assert (result.status, result.selected_fact_id) == ("resolved", None)
-        assert {fact.status for fact in result.facts} == {"current"}
-        # Both facts are still stored, and nothing about them is rejected.
-        _, edges = await graph.get_neighborhood([str(company.id)], depth=1)
-        results = [edge for edge in edges if edge[2] == "has_result"]
-        assert len(results) == 2 and not any(is_rejected_fact(edge[3]) for edge in results)
-        assert await read_user_resolutions(graph) == []
 
-        # Passage retrieval annotates the cited chunk with the explanation.
-        passages = [{"id": chunks[0], "text": "The check failed."}]
-        await attach_chunk_conflicts(passages, graph_engine=graph)
-        assert explanation in passages[0]["conflicts"][0]
-        assert "resolved_facts" not in passages[0]
-        # Entity retrieval lists it among the subject's conflict explanations.
-        nodes, edges = await graph.get_neighborhood([str(company.id)], depth=1)
-        connections = _partition_neighborhood([str(company.id)], nodes, edges)[str(company.id)]
-        assert any(explanation in text for text in _conflict_explanations(connections))
-        # Graph retrieval finds it as an indexed edge text, and drops neither fact.
-        assert any(explanation in t for t in vector.points["EdgeType_relationship_name"].values())
-        triplets = [
-            Edge(Node(s), Node(t), attributes={**props, "relationship_name": rel})
-            for s, t, rel, props in results
-        ]
-        context = await resolve_edges_to_text(apply_graph_resolutions(triplets, []))
-        assert "Pull request check failed" in context and "Pull request check passed" in context
-        # The retriever states it next to the facts even when no chunk and no conflict edge
-        # was retrieved, as for a keep-one decision.
-        retriever = GraphCompletionRetriever()
-        retriever._unified_engine = unified
-        async with user_resolution_scope():
-            rendered = await retriever.resolve_edges_to_text(triplets)
-        assert "## Fact conflicts" in rendered and explanation in rendered
+        async def fact_edges():
+            _, edges = await graph.get_neighborhood([str(company.id)], depth=1)
+            return [edge for edge in edges if edge[2] == "has_result"]
 
-        async def review_drops_every_conflict(prompt, system_prompt):
-            labels = [
-                label
-                for label, node_id in prompt.node_labels.items()
-                if node_id in prompt.shown_facts
-            ]
-            return ReviewResponse(reviewed=labels, drop=list(prompt.conflict_labels))
-
-        monkeypatch.setattr(review, "_ask_llm", review_drops_every_conflict)
-        scope = await read_facts.read_entity_facts(None, entity_ids=[str(company.id)], ctx=ctx)
-        async for batch in review.review_entities(scope, [], []):
-            await write_conflicts.write_conflicts([batch], ctx)
-        kept, _ = await graph.get_filtered_graph_data([{"type": ["FactConflict"]}])
-        assert len(kept) == 1
-        assert kept[0][1]["resolution_source"] == "user" and kept[0][1]["status"] == "resolved"
-        assert explanation in kept[0][1]["text"]
-
-        # The decision stands while any fact it covers exists, and goes with the last one.
-        await unified.delete_by_document(str(dataset.id), str(documents[failed.name]))
-        assert await methods.retire_forgotten_decisions(dataset, user) == set()
-        await unified.delete_by_document(str(dataset.id), str(documents[passed.name]))
-        assert await methods.retire_forgotten_decisions(dataset, user) == {str(conflict.id)}
-        remaining, _ = await graph.get_filtered_graph_data([{"type": ["FactConflict"]}])
-        assert remaining == []
+        yield SimpleNamespace(
+            graph=graph,
+            vector=vector,
+            unified=unified,
+            methods=methods,
+            review=review,
+            dataset=dataset,
+            user=user,
+            ctx=ctx,
+            company=company,
+            documents={"failed": documents[failed.name], "passed": documents[passed.name]},
+            chunks=chunks,
+            conflict=conflict,
+            explanation=explanation,
+            result=result,
+            fact_edges=fact_edges,
+        )
     finally:
         await graph.close()
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_closes_the_conflict_and_leaves_both_facts_stored_and_unrejected(
+    explained,
+):
+    assert (explained.result.status, explained.result.selected_fact_id) == ("resolved", None)
+    assert {fact.status for fact in explained.result.facts} == {"current"}
+    edges = await explained.fact_edges()
+    assert len(edges) == 2 and not any(is_rejected_fact(edge[3]) for edge in edges)
+    # Nothing is rejected, so there is no choice for retrieval to overlay.
+    assert await read_user_resolutions(explained.graph) == []
+    # The explanation is indexed as an edge text, so a vector search can find it.
+    texts = explained.vector.points["EdgeType_relationship_name"].values()
+    assert any(explained.explanation in text for text in texts)
+
+
+@pytest.mark.asyncio
+async def test_passage_retrieval_annotates_a_cited_chunk_with_the_explanation(explained):
+    passages = [{"id": explained.chunks[0], "text": "The check failed."}]
+    await attach_chunk_conflicts(passages, graph_engine=explained.graph)
+    assert explained.explanation in passages[0]["conflicts"][0]
+    assert "resolved_facts" not in passages[0]
+
+
+@pytest.mark.asyncio
+async def test_the_hybrid_entity_helpers_list_the_explanation_for_its_subject(explained):
+    subject = str(explained.company.id)
+    nodes, edges = await explained.graph.get_neighborhood([subject], depth=1)
+    connections = _partition_neighborhood([subject], nodes, edges)[subject]
+    assert any(explained.explanation in text for text in _conflict_explanations(connections))
+
+
+@pytest.mark.asyncio
+async def test_graph_completion_context_states_the_explanation_next_to_both_facts(
+    explained, monkeypatch
+):
+    """From retrieval to the context the LLM reads, with no chunk and no conflict edge."""
+    triplets = [
+        Edge(Node(source), Node(target), attributes={**props, "relationship_name": relationship})
+        for source, target, relationship, props in await explained.fact_edges()
+    ]
+    retriever = GraphCompletionRetriever()
+    monkeypatch.setattr(retriever, "_use_session_cache", lambda: False)
+    monkeypatch.setattr(retriever, "get_triplets", AsyncMock(return_value=triplets))
+    async with user_resolution_scope():  # One search, as run_session_aware_completion opens it.
+        retrieved = await retriever.get_retrieved_objects(query="Did the check pass?")
+        context = await retriever.get_context_from_objects(
+            query="Did the check pass?", retrieved_objects=retrieved
+        )
+    assert len(retrieved) == 2
+    assert "Pull request check failed" in context and "Pull request check passed" in context
+    assert "## Fact conflicts" in context and explained.explanation in context
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_outlives_a_review_that_drops_it_and_goes_with_its_last_fact(
+    explained, monkeypatch
+):
+    graph, methods, review = explained.graph, explained.methods, explained.review
+
+    async def review_drops_every_conflict(prompt, system_prompt):
+        labels = [
+            label for label, node_id in prompt.node_labels.items() if node_id in prompt.shown_facts
+        ]
+        return ReviewResponse(reviewed=labels, drop=list(prompt.conflict_labels))
+
+    monkeypatch.setattr(review, "_ask_llm", review_drops_every_conflict)
+    scope = await read_facts.read_entity_facts(
+        None, entity_ids=[str(explained.company.id)], ctx=explained.ctx
+    )
+    async for batch in review.review_entities(scope, [], []):
+        await write_conflicts.write_conflicts([batch], explained.ctx)
+    kept, _ = await graph.get_filtered_graph_data([{"type": ["FactConflict"]}])
+    assert len(kept) == 1
+    assert kept[0][1]["resolution_source"] == "user" and kept[0][1]["status"] == "resolved"
+    assert explained.explanation in kept[0][1]["text"]
+
+    # The decision stands while any fact it covers exists, and goes with the last one.
+    dataset_id = str(explained.dataset.id)
+    await explained.unified.delete_by_document(dataset_id, str(explained.documents["failed"]))
+    assert await methods.retire_forgotten_decisions(explained.dataset, explained.user) == set()
+    await explained.unified.delete_by_document(dataset_id, str(explained.documents["passed"]))
+    assert await methods.retire_forgotten_decisions(explained.dataset, explained.user) == {
+        str(explained.conflict.id)
+    }
+    remaining, _ = await graph.get_filtered_graph_data([{"type": ["FactConflict"]}])
+    assert remaining == []

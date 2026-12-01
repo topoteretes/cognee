@@ -13,6 +13,7 @@ from cognee.modules.retrieval.graph_completion_context_extension_retriever impor
     GraphCompletionContextExtensionRetriever,
 )
 from cognee.modules.retrieval.graph_completion_cot_retriever import GraphCompletionCotRetriever
+from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.utils.resolved_context import (
     read_user_explanations,
@@ -155,3 +156,42 @@ async def test_a_choice_and_an_explanation_are_read_apart_from_one_scan():
     assert [item["id"] for item in explanations] == ["b"]
     assert explanations[0]["kept_fact_ids"] == ["f1"]
     graph.get_filtered_graph_data.assert_awaited_once()
+
+
+def _covered_edge():
+    return Edge(
+        Node("subject"),
+        Node("value"),
+        attributes={
+            "edge_object_id": "f1",
+            "edge_text": "The check passed",
+            "relationship_name": "r",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_explanation_read_fails_the_context_as_a_failed_choice_read_does():
+    graph = SimpleNamespace(get_filtered_graph_data=AsyncMock(side_effect=RuntimeError("offline")))
+    retriever = GraphCompletionRetriever()
+    retriever._unified_engine = SimpleNamespace(graph=graph)
+    with pytest.raises(RuntimeError, match="offline"):
+        await retriever.resolve_edges_to_text([_covered_edge()])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_chunk_conflict_read_still_states_the_explanation(monkeypatch):
+    import cognee.modules.retrieval.graph_completion_retriever as module
+
+    explanation = {"resolution_source": "user", "text": "Both held", "kept_fact_ids": ["f1"]}
+    graph = SimpleNamespace(
+        get_filtered_graph_data=AsyncMock(return_value=([("b", explanation)], []))
+    )
+    monkeypatch.setattr(module, "_document_chunk_ids", lambda edges: ["chunk"])
+    monkeypatch.setattr(
+        module, "get_chunk_conflicts", AsyncMock(side_effect=RuntimeError("chunks offline"))
+    )
+    retriever = GraphCompletionRetriever()
+    retriever._unified_engine = SimpleNamespace(graph=graph)
+    rendered = await retriever.resolve_edges_to_text([_covered_edge()])
+    assert rendered.endswith("## Fact conflicts\n- Both held")

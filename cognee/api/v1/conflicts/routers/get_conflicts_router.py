@@ -19,13 +19,16 @@ class ResolveConflictRequest(InDTO):
     )
     selected_fact_id: UUID | None = Field(
         default=None,
-        description="Fact id from the conflict's facts list to accept. Omit it to explain "
-        "instead why several facts are correct, or what is correct when none is.",
+        description="Fact id from the conflict's facts list to accept. Send this or "
+        "explanation, never both.",
     )
     reason: str | None = Field(
+        default=None, description="Optional note on why selectedFactId was accepted."
+    )
+    explanation: str | None = Field(
         default=None,
-        description="Explanation of the decision. Optional with selectedFactId; required, "
-        "and stored as the conflict's explanation, without it.",
+        description="Why several of the listed facts are correct, or what is correct when "
+        "none is. Send this or selectedFactId, never both.",
     )
 
 
@@ -60,11 +63,12 @@ def get_conflicts_router() -> APIRouter:
         """Accept one competing fact, or explain why the listed facts stand, and mark the
         conflict resolved.
 
-        With selectedFactId the other facts are rejected: they remain stored for
-        inspection, but normal retrieval uses the selected information. Without it,
-        reason is required and nothing is rejected: the explanation closes the conflict
-        and retrieval presents it next to the listed facts. A missing or blank reason
-        returns 422.
+        Send exactly one of selectedFactId and explanation; a request with neither, with
+        both, with a blank explanation, or with a reason next to an explanation returns
+        422. With selectedFactId the other facts are rejected: they remain stored for
+        inspection, but normal retrieval uses the selected information. With explanation
+        nothing is rejected: it closes the conflict and retrieval presents it next to
+        the listed facts.
 
         Repeating a decision over the same facts is idempotent; a choice repeated after a
         review listed new evidence also rejects that evidence. Deciding again revises the
@@ -78,16 +82,18 @@ def get_conflicts_router() -> APIRouter:
 
         ## Request Parameters
         - **datasetId** (UUID): Dataset containing the conflict. Requires write permission.
-        - **reason** (Optional[str]): Explanation of the decision. Optional with
-          selectedFactId; required without it.
+        - **explanation** (Optional[str]): Why several of the listed facts are correct, or
+          what is correct when none is. Send it instead of selectedFactId.
+        - **reason** (Optional[str]): Optional note on why selectedFactId was accepted.
         - **selectedFactId** (Optional[UUID]): Fact id from the conflict's facts list to
-          accept; any other id returns 422. Omit it to resolve with an explanation only.
+          accept; any other id returns 422. Send it instead of explanation.
         """
         return await resolve_conflict(
             conflict_id,
             dataset_id=request.dataset_id,
             selected_fact_id=request.selected_fact_id,
             reason=request.reason,
+            explanation=request.explanation,
             user=user,
         )
 

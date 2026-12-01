@@ -202,7 +202,7 @@ class GraphCompletionRetriever(BaseRetriever):
         Converts retrieved graph edges into a human-readable string format.
 
         Renders the triplets, then appends the conflicts stored for the chunks
-        behind them. Subclasses override ``render_edges``, never this method, so
+        behind them and the user explanations covering them. Subclasses override ``render_edges``, never this method, so
         the conflict block is appended exactly once however the edges are rendered.
 
         Parameters:
@@ -227,20 +227,20 @@ class GraphCompletionRetriever(BaseRetriever):
         """Conflicts stored for the chunks behind these triplets, and the user explanations
         covering their facts, as a trailing block.
 
-        The guard covers the id collection too, not just the I/O: subclasses in
-        this family hand ``resolve_edges_to_text`` shapes other than a flat list
-        of ``Edge``, and an additive block must never fail the search.
+        An explanation is a user decision, so reading it fails the search as reading a
+        choice does. Only the chunk conflicts are additive: their guard covers the id
+        collection too, not just the I/O, and they must never fail the search.
         """
+        engine = self._unified_engine or await get_unified_engine()
+        explanations = explanation_texts(await read_user_explanations(engine.graph), edges)
         try:
-            engine = self._unified_engine or await get_unified_engine()
             chunk_ids = _document_chunk_ids(edges)
             chunks = await get_chunk_conflicts(engine.graph, chunk_ids) if chunk_ids else {}
             texts = [text for chunk in chunks.values() for text in chunk.conflicts.values()]
-            explanations = await read_user_explanations(engine.graph)
-            return format_conflicts([*texts, *explanation_texts(explanations, edges)])
         except Exception:
-            logger.warning("Could not read graph context conflicts", exc_info=True)
-            return ""
+            logger.warning("Could not read chunk conflicts for graph context", exc_info=True)
+            texts = []
+        return format_conflicts([*texts, *explanations])
 
     async def get_triplets(
         self,
