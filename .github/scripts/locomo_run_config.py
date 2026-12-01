@@ -14,32 +14,38 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
+from cognee.eval_framework.locomo import answer, dates, run_locomo_eval
+from cognee.eval_framework.locomo.metrics import llm_judge
+
 
 def write_run_config(run_dir: Path) -> None:
     manifests = list(run_dir.glob("run_manifest_*.json"))
     if len(manifests) != 1:
         raise ValueError(f"Expected one driver manifest in {run_dir}, found {len(manifests)}")
     manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
-    locomo = Path("cognee/eval_framework/locomo")
     files = {
-        "dataset": Path("temp/locomo_data/locomo10.json"),
+        "dataset": run_locomo_eval.DEFAULT_DATA_PATH,
         "retrieval_config": Path(manifest["config_json_path"]),
         "gold_exclusions": Path(manifest["scope"]["gold_exclusions"]),
-        "answer_prompt": locomo / "qa_prompts/unified.txt",
-        "judge_prompt": locomo / "prompts/locomo_judge_prompt.txt",
+        "answer_prompt": answer.QA_PROMPT_PATH,
+        "judge_prompt": llm_judge._PROMPT_PATH,
     }
     for option in ("extraction_prompt", "summary_prompt"):
         if manifest[option]:
             files[option] = Path(manifest[option])
     if manifest["resolve_dates"]:
-        files["date_prompt"] = locomo / "prompts/resolve_dates.txt"
+        files["date_prompt"] = dates.PROMPT_PATH
 
     # The dataset can be absent if its download failed. Keep the failed run's
     # configuration useful without claiming a hash for data that was not read.
-    hashes = {
-        name: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-        for name, path in files.items()
-    }
+    hashes = {}
+    for name, path in files.items():
+        try:
+            hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            if name != "dataset":
+                raise
+            hashes[name] = None
     config = {
         **manifest,
         "dataset_sha256": hashes["dataset"],

@@ -27,17 +27,26 @@ Only evaluated questions are answered and judged: `answer.py` drops the excluded
 
 ## Running in GitHub Actions
 
-The **Release Test Workflow** calls the LoCoMo benchmark for same-repository PRs
-targeting `main` (normally the `dev` → `main` release PR), and when release tests
-are manually dispatched. It runs all conversations (`0-9`) once with the standard
-`20-20-20` configuration. It evaluates the checked-out source, so the release
-workflow's `cognee_version` input does not apply to this job. Execution failures
-fail the job; accuracy is reported for review without an accuracy threshold.
+LoCoMo is an **opt-in release test**, off by default. In **Actions → Release Test
+Workflow → Run workflow**, select the release candidate branch or tag and enable
+**Run the full paid LoCoMo benchmark** (`run_locomo`). This runs all conversations
+(`0-9`) once with the standard `20-20-20` configuration. It evaluates the checked-out
+source, so the release workflow's `cognee_version` input does not apply to this job.
+Execution failures fail the job; accuracy is reported without an accuracy threshold.
 
-LoCoMo does **not** run on ordinary PRs to `dev`, pushes, nightly tests or scheduled
-canary releases. Updates to a release PR rerun the release tests, including LoCoMo;
-the release workflow cancels the superseded run, but already-spent model tokens
-are not recovered. The additional `5-5-5-gci` experiment is manual only.
+LoCoMo does **not** run automatically on any PR, including release PRs and drafts,
+or on pushes, nightly tests or scheduled canary releases. Release branches have
+varied names (for example `release-v1.6.10` and `feature/sdk-1758-release-v1611-...`);
+the explicit opt-in avoids guessing from a branch name or its target. A full run
+makes paid model calls and can take several hours. PR updates do not restart it.
+The additional `5-5-5-gci` experiment remains a standalone manual option.
+
+To run release tests with LoCoMo using the CLI (replace the ref with the candidate):
+
+```bash
+gh workflow run release_test.yml --repo topoteretes/cognee --ref release-v1.6.10 \
+  -f run_locomo=true
+```
 
 For a standalone run in `topoteretes/cognee`, open **Actions → LoCoMo benchmark →
 Run workflow** and select the branch or tag to evaluate (normally `dev`). Choose:
@@ -58,10 +67,11 @@ gh workflow run locomo_eval.yml --repo topoteretes/cognee --ref dev \
 
 You need repository write access. GitHub must first have the workflow on the
 [default branch (`main`)](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow);
-merging it only to `dev` does not enable the initial manual dispatch. This
-restriction does not prevent the release PR workflow from calling the benchmark.
-The selected branch or tag must also contain the workflow and harness. To evaluate
-an exact commit, use a branch or tag pointing to it; the actual checkout SHA is recorded.
+merging it only to `dev` does not enable the initial standalone dispatch. The
+existing Release Test Workflow can call the benchmark when dispatched on a ref
+containing these changes with `run_locomo=true`. The selected branch or tag must
+contain the workflow and harness. To evaluate an exact commit, use a branch or tag
+pointing to it; the actual checkout SHA is recorded.
 
 The workflow uses the existing **`OPENAI_API_KEY` repository secret** for all model
 calls. The key must have access to `gpt-5-mini` (ingestion and answers),
@@ -69,17 +79,19 @@ calls. The key must have access to `gpt-5-mini` (ingestion and answers),
 in this workflow, independent of the generic CI model secrets. It uses
 `./.github/actions/cognee_setup` with the `evals` extra and calls the existing driver;
 it adds no prompts, grading rules or accuracy gate. The reusable workflow also
-checks the caller's event and repository, so forks, PRs to `dev`, pushes and
-scheduled callers cannot spend the upstream model budget.
+accepts only dispatches in the upstream repository from **LoCoMo benchmark** or
+an explicitly opted-in **Release Test Workflow**. A nightly workflow started by
+dispatch is rejected too: the caller's workflow name is checked along with its event.
 
 Download **`locomo-<run-id>-<attempt>`** from the workflow run's **Artifacts** section.
 It contains the run directory: per-conversation `qa/` records, ingestion reports and
 logs, memory data, `locomo_summary.json`, `locomo_summary.md`, the driver's manifest,
 and CI `run_config.json` with the commit, models, installed versions and hashes.
 The accuracy Markdown is also copied to the job summary. Failed runs still attempt
-to publish partial output and are labeled incomplete; runner termination or the
-six-hour job limit can prevent final uploads. Reruns use a new attempt number and do
-not replace earlier artifacts. Retention follows the repository policy (normally
+to publish partial output and are labeled incomplete. Cancelled runs skip final
+metadata, summaries and uploads; cancellation does not recover tokens already spent.
+Runner termination or the six-hour job limit can prevent final uploads. Reruns use
+a new attempt number and do not replace earlier artifacts. Retention follows the repository policy (normally
 90 days); download results before they expire. Nothing is committed to `report_artifacts/`.
 
 For the first full `dev` run, compare the 1,762 evaluated questions with the published

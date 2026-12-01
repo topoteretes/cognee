@@ -4,6 +4,11 @@ run-name: LoCoMo ${{ inputs.configuration }} · conversations ${{ inputs.convers
 on:
   workflow_call:
     inputs:
+      run_locomo:
+        description: "Explicit opt-in from the release-test workflow"
+        type: boolean
+        required: false
+        default: false
       conversations:
         description: "Conversation indices (0-9 for the full release benchmark)"
         type: string
@@ -38,13 +43,13 @@ permissions:
 
 jobs:
   benchmark:
-    # Called by release_test.yml for PRs to main, or explicitly dispatched.
-    # Reusable workflows retain the caller's event; do not allow dev PRs or forks.
+    # Reusable workflows retain the caller's event AND workflow name. Nightlies
+    # also use dispatch, so require either our own dispatch or an opted-in release.
     if: >-
       github.repository == 'topoteretes/cognee' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+      github.event_name == 'workflow_dispatch' &&
+      (github.workflow == 'LoCoMo benchmark' ||
+       (github.workflow == 'Release Test Workflow' && inputs.run_locomo))
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     defaults:
@@ -134,13 +139,13 @@ jobs:
           test -s "$RUN_DIR/locomo_summary.md"
 
       - name: Record run configuration
-        if: ${{ always() && steps.benchmark.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
         env:
           BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
         run: uv run --no-sync python .github/scripts/locomo_run_config.py "$RUN_DIR"
 
       - name: Publish accuracy summary
-        if: ${{ always() && steps.benchmark.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
         env:
           BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
         run: |
@@ -165,7 +170,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload run directory
-        if: ${{ always() && steps.benchmark.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: locomo-${{ github.run_id }}-${{ github.run_attempt }}
