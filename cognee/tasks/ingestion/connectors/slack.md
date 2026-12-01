@@ -20,10 +20,11 @@ The bot token needs these scopes:
 |---|---|
 | `channels:history` / `groups:history` | `conversations.history` and `conversations.replies` of a public / private channel |
 | `channels:read` / `groups:read` | `conversations.info` (the channel name) and, in the integration, the channel picker and the membership check |
+| `channels:join` | in the integration only: `conversations.join`, when a saved selection adds a public channel the app is not in |
 | `users:read` | `users.info`: authors and mentions are rendered by name |
 
 The app must be a member of the channel. Workspaces connected through the Slack integration
-before `users:read` was added have to reconnect once (see "Limits").
+before `users:read` or `channels:join` was added have to reconnect once (see "Limits").
 
 ## Setup
 
@@ -73,9 +74,9 @@ before `users:read` was added have to reconnect once (see "Limits").
    workspace at once), then in the app's Event Subscriptions page retry the Request URL
    verification.
 5. Connect the workspace (`POST /api/v1/integrations/slack/authorize`, then open the returned
-   URL in the browser where you are logged in to Cognee), invite the app to each channel
-   (`/invite @<bot name>`, public channels included) and pick them (`GET`, then `PUT
-   /api/v1/integrations/slack/resources`). Members link
+   URL in the browser where you are logged in to Cognee), pick the channels (`GET`,
+   then `PUT /api/v1/integrations/slack/resources`); the app joins the public ones it is not
+   in when the selection is saved, and each private one needs an `/invite @<bot name>` first. Members link
    their own Cognee account with `@cognee link`.
 
 ## Usage
@@ -112,8 +113,9 @@ Run the same call again to sync. A runnable script is in `examples/guides/slack.
 A self-hosted server with the Slack app configured (`SLACK_CLIENT_ID` and friends in
 `.env`) syncs through the generic integration routes:
 
-- `GET /api/v1/integrations/slack/resources` lists the channels the app is a member of. The
-  command allowlist (`PUT /api/v1/slack/channels`) never narrows it: the allowlist decides
+- `GET /api/v1/integrations/slack/resources` lists every public channel and the private
+  channels the app is in, with `attributes.is_member` saying whether the app is in the
+  channel. The command allowlist (`PUT /api/v1/slack/channels`) never narrows it: the allowlist decides
   where Cognee's commands and "Remember this" work, never what is synced. A private channel is
   listed only when the Slack user who connected the workspace is a member too, so the picker
   never names a private channel that person cannot see. A private channel whose members cannot be read right now is
@@ -124,7 +126,22 @@ A self-hosted server with the Slack app configured (`SLACK_CLIENT_ID` and friend
   selected channel Slack has archived since is added to the list, with `attributes.is_archived`
   true, named under the same rule; a client that saves back the listed ids then keeps it selected.
   `PUT` the ids to sync. A new connection selects nothing, and nothing syncs until channels are
-  picked.
+  picked. Before the selection is stored, the app joins each public channel the save adds and
+  is not in (`conversations.join`) and posts one message there saying it joined because the
+  Slack user who connected the workspace selected it. A channel it cannot join refuses the
+  whole save with a 422 naming it, and nothing is stored: an archived channel, a Slack Connect
+  channel or one awaiting approval to become one, a private channel it was not invited to, one
+  Slack does not know, one Slack keeps it out of (a full channel, a workspace setting), or any
+  channel at all when the workspace connected before `channels:join` (the message says to
+  reconnect and names every channel the save would join). Every added channel is checked
+  before the first join; when Slack still refuses a join after an earlier channel of the same
+  save was joined, the app stays in that channel, whose message claims no reading, and a save
+  sent again without the refused channel finds it a member. A save that adds only channels the
+  app is already in needs no `channels:join`, and no record of who connected the workspace: a
+  connection without that record still stores such a save, but nothing syncs until it is
+  reconnected, because the sync refuses it. A save that needs a join without that record is
+  told to reconnect only after its channels were checked, so a channel that cannot be joined
+  is reported first.
 - `POST /api/v1/integrations/slack/sync` starts a sync now. An in-process tick also syncs every
   connection with a selection every six hours, and ten minutes after a run that was cut short by
   the request budget, a rate limit or a Slack outage; `SLACK_HISTORY_SYNC_ENABLED=false` turns it
@@ -413,6 +430,14 @@ naming who can. A thread's first message taken out leaves its replies in memory.
 
 ## Limits
 
+- **The app joins a public channel only when a save adds it.** It never joins a Slack
+  Connect channel by itself (only someone's `/invite` brings it there), it is not joined
+  back into a selected channel a person removed it from (the sync reports that channel
+  under `failed_channel_unavailable`), and deselecting a channel does not make it leave.
+  When a join succeeds and Slack refuses the message announcing it, the save goes on and
+  the server logs a warning: a save sent again finds the app already in the channel, so
+  that message is not sent later. When a later channel of the same save fails, the app
+  stays in the channels joined before it and the selection is not stored.
 - **A guest in a channel sees its answers.** An answer in a channel uses the selected public
   channels, which every full member of the workspace can read, but a single- or
   multi-channel guest cannot. A guest who asks is told apart (`users.info`'s `is_restricted`

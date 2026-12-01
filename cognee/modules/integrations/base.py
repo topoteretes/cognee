@@ -271,7 +271,9 @@ class OAuthIntegration(ABC):
 
         Default: accept. Raise :class:`ValueError` with a message safe to show the user
         (the resource picker answers 422 with it); the sync must still check, since a
-        stored selection can predate a change at the provider.
+        stored selection can predate a change at the provider. A provider may also prepare
+        the selection here before it is stored; that work must be safe to repeat, since a
+        refused save is sent again.
         """
         return
 
