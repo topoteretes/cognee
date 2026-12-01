@@ -141,3 +141,29 @@ def test_search_dto_carries_session_id_in_both_casings():
     assert SearchPayloadDTO(query="q", sessionId="s1").session_id == "s1"
     assert SearchPayloadDTO(query="q", session_id="s1").session_id == "s1"
     assert SearchPayloadDTO(query="q").session_id is None
+
+
+@pytest.mark.asyncio
+async def test_api_remote_search_forwards_session_id(monkeypatch, api_search_mod):
+    """Remote branch of search() must forward session_id to the cloud client."""
+    recorded = {}
+
+    class DummyClient:
+        async def search(self, query_text, **kwargs):
+            recorded.update(kwargs)
+            return ["ok"]
+
+    import importlib
+
+    serve_state = importlib.import_module("cognee.api.v1.serve.state")
+    monkeypatch.setattr(serve_state, "get_remote_client", lambda: DummyClient())
+
+    out = await api_search_mod.search(
+        query_text="q",
+        query_type=SearchType.CHUNKS,
+        user=_make_user(),
+        session_id="s1",
+    )
+
+    assert out == ["ok"]
+    assert recorded["session_id"] == "s1"
