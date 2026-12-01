@@ -144,13 +144,40 @@ _THE = r"(?:(?i:the)\s+)?"
 # linear time.
 _AT_MOST_5_WORDS = r"(?:\s+\S+){0,5}?\s+"
 
+# `\b` never matches between a CJK character and an ASCII letter (both are
+# word characters), so the boundary is a lookbehind that excludes only ASCII
+# identifier characters: equivalent for English, and `了parse_config` matches.
 _IDENTIFIER = (
     r"(?:"
-    r"\b_*[A-Za-z][A-Za-z0-9]*_\w+"  # snake_case: parse_config, MAX_SIZE
-    r"|\b[A-Z][a-z0-9]+[A-Z]\w*"  # UpperCamelCase: CodeRetriever
-    r"|\b[a-z][a-z0-9]*[A-Z]\w*"  # lowerCamelCase: getUser
-    r"|\b\w+\(\)"  # call: foo()
+    r"(?<![A-Za-z0-9_])_*[A-Za-z][A-Za-z0-9]*_\w+"  # snake_case: parse_config, MAX_SIZE
+    r"|(?<![A-Za-z0-9_])[A-Z][a-z0-9]+[A-Z]\w*"  # UpperCamelCase: CodeRetriever
+    r"|(?<![A-Za-z0-9_])[a-z][a-z0-9]*[A-Z]\w*"  # lowerCamelCase: getUser
+    r"|(?<![A-Za-z0-9_])\w+\(\)"  # call: foo()
     r")"
+)
+
+# Chinese alternatives for the same four signals (#6990). Each holds its English
+# counterpart's precision bar, so a bare `多少` (amounts), a year that names a
+# thing (`2019年的报告`), or a sentence without an identifier stays on the default.
+# `编码` means both coding and encoding; keeping it recovers `编码规范` at the cost
+# of `UTF-8 是什么编码标准` -> CODING_RULES, a documented tradeoff.
+_CN_COUNT = r"一共有多少|总共有多少|共有多少|多少[条个份位只项笔次页种篇]|总数[是为]多少"
+_CN_DATE = r"(?:1[0-9]{3}|20[0-9]{2})年(?:(?:\d{1,2})月)?(?:(?:\d{1,2})(?:日|号))?代?"
+_CN_TIME_SCOPED = (
+    rf"截至{_CN_DATE}"
+    rf"|从{_CN_DATE}到{_CN_DATE}"
+    rf"|{_CN_DATE}(?:之前|以来|以后|之后)"
+    rf"|{_CN_DATE}到{_CN_DATE}"
+)
+_CN_CODING_RULES = r"编码规范|编码标准|代码规范|代码审查清单|代码风格指南|代码风格规范"
+_CN_CODE_VERB = r"调用了?|引用了?|继承了"
+# The identifier requirement is what keeps `谁调用了会议室` and `这个函数在哪里定义`
+# on the default, like their English analogs.
+_CN_CODE_QUESTION = (
+    rf"(?:(?:谁|哪些[\u4e00-\u9fff]{{0,4}}|哪个[\u4e00-\u9fff]{{0,4}})\s*(?:{_CN_CODE_VERB})?\s*{_IDENTIFIER}"
+    rf"|{_IDENTIFIER}\s*被谁(?:调用|引用)"
+    rf"|{_IDENTIFIER}\s*在哪里定义"
+    rf"|{_IDENTIFIER}\s*的调用者)"
 )
 
 # Which functions call resolve_extractor / What does extract_code_docs depend on
@@ -179,7 +206,9 @@ _CODE_USAGE = (
 # parse_config?` has no code phrasing, and `who calls the shots at YouTube?` has
 # the identifier too far from the verb. Case-sensitive, because CamelCase is
 # detected by its capital letters.
-_CODE_QUESTION = re.compile(rf"{_CODE_VERB_QUESTION}|{_CODE_DEFINITION}|{_CODE_USAGE}")
+_CODE_QUESTION = re.compile(
+    rf"{_CODE_VERB_QUESTION}|{_CODE_DEFINITION}|{_CODE_USAGE}|{_CN_CODE_QUESTION}"
+)
 
 # Routed types that never call an LLM: with no LLM they run as they are. Any other
 # routed type that is not in COMPLETION_ONLY_TYPES resolves to the fallback, so a new
@@ -223,8 +252,9 @@ _RULES: tuple[tuple[str, re.Pattern, SearchType], ...] = (
     (
         "coding_rules_intent",
         re.compile(
-            r"\b(?:coding (?:rules?|standards?|conventions?|guidelines?)"
-            r"|code review (?:guidelines?|rules?|standards?|checklist|conventions?))\b",
+            rf"\b(?:coding (?:rules?|standards?|conventions?|guidelines?)"
+            rf"|code review (?:guidelines?|rules?|standards?|checklist|conventions?))\b"
+            rf"|{_CN_CODING_RULES}",
             re.IGNORECASE,
         ),
         SearchType.CODING_RULES,
@@ -237,8 +267,9 @@ _RULES: tuple[tuple[str, re.Pattern, SearchType], ...] = (
     (
         "count_question",
         re.compile(
-            r"^\s*(?:how\s+many"
-            r"|(?:what(?:'s|\s+is|\s+was|\s+are)\s+the\s+)?total\s+number\s+of)\b",
+            rf"^\s*(?:how\s+many"
+            rf"|(?:what(?:'s|\s+is|\s+was|\s+are)\s+the\s+)?total\s+number\s+of)\b"
+            rf"|{_CN_COUNT}",
             re.IGNORECASE,
         ),
         SearchType.BROAD,
@@ -246,7 +277,8 @@ _RULES: tuple[tuple[str, re.Pattern, SearchType], ...] = (
     (
         "time_scoped_question",
         re.compile(
-            rf"(?:\b{_TIME_PREPOSITION}\s+(?:{_ABSOLUTE_DATE}|the\s+{_YEAR}s)\b|{_FOR_DATE}\b)",
+            rf"(?:\b{_TIME_PREPOSITION}\s+(?:{_ABSOLUTE_DATE}|the\s+{_YEAR}s)\b|{_FOR_DATE}\b"
+            rf"|(?:{_CN_TIME_SCOPED}))",
             re.IGNORECASE,
         ),
         SearchType.TEMPORAL,
