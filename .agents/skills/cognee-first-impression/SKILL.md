@@ -18,7 +18,8 @@ retouch it, and say plainly when a demo did not show an advantage.
   `forget(everything=True)` unless the user asks for it.
 - **Show, don't summarize.** Paste each answer as returned. If an answer is wrong,
   vague, or identical to the baseline, say so.
-- **Name the cost.** `remember()` makes several LLM calls per document and each
+- **Name the cost.** `remember()` makes several LLM calls per document, plus a
+  self-improvement pass, and each
   answered `recall()` makes one or two. Tell the user before ingesting more than a
   handful of files.
 - One script, run step by step. Write it outside the repo (a temp or scratch
@@ -56,10 +57,15 @@ to a no-LLM run, because it can't show answers.
 
 ```python
 import asyncio
+import uuid
 import cognee
 from cognee import SearchType
 
 DATASET = "cognee_first_look"
+
+def fresh():
+    """A new session ID, so a recall sees no earlier turns."""
+    return f"eval_{uuid.uuid4().hex[:8]}"
 
 async def ingest(paths_or_texts):
     await cognee.remember(paths_or_texts, dataset_name=DATASET)
@@ -67,7 +73,13 @@ async def ingest(paths_or_texts):
 
 `remember()` accepts file paths, a directory, URLs, or raw strings, and runs the
 whole pipeline: parse, chunk, extract entities and relationships into a graph,
-embed, and index. Time it and report the time.
+embed, index, then a self-improvement pass (`improve()`). Time it and report the
+time.
+
+Pass `session_id=fresh()` to every `recall()` outside the session demo (step d).
+Without a `session_id`, recalls on a dataset share one default session, and its
+last turns go into the answer prompt: the RAG baseline would see cognee's answer
+to the same question.
 
 **Sample data** (use only when the user has none). Three short documents whose
 facts only connect across documents:
@@ -103,8 +115,12 @@ vector RAG:
 
 ```python
 for q in questions:
-    hybrid = await cognee.recall(q, datasets=[DATASET])  # auto-routed, usually HYBRID_COMPLETION
-    rag = await cognee.recall(q, datasets=[DATASET], query_type=SearchType.RAG_COMPLETION)
+    # auto-routed, usually HYBRID_COMPLETION
+    hybrid = await cognee.recall(q, datasets=[DATASET], session_id=fresh())
+    rag = await cognee.recall(
+        q, datasets=[DATASET], session_id=fresh(),
+        query_type=SearchType.RAG_COMPLETION,
+    )
     print("Q:", q, "\n  cognee:", hybrid[0].text, "\n  plain RAG:", rag[0].text)
 ```
 
@@ -118,7 +134,9 @@ win.
 ### b. Where each answer came from
 
 ```python
-r = await cognee.recall(questions[0], datasets=[DATASET], include_references=True)
+r = await cognee.recall(
+    questions[0], datasets=[DATASET], session_id=fresh(), include_references=True,
+)
 print(r[0].text)  # the answer plus an "Evidence" block: document, chunk, snippet
 ```
 
@@ -150,21 +168,20 @@ async def ask(q, session_id):
     )
     return r[0].text
 
-import uuid
-chat, fresh = f"chat_{uuid.uuid4().hex[:8]}", f"fresh_{uuid.uuid4().hex[:8]}"
+chat = fresh()
 
 print(await ask("Who leads the Search team?", chat))           # Aisha Bello
 print(await ask("What service does her team own?", chat))     # search-indexer
-print(await ask("What service does her team own?", fresh))    # no history: a guess
+print(await ask("What service does her team own?", fresh()))  # no history: a guess
 ```
 
 In the same session, the earlier turns go into the answer prompt, so "her"
 resolves to Aisha and the answer is search-indexer. The fresh session has two
 team leads to choose from and no history, so its answer is a guess. Say
 so even when the guess happens to be right. Use new session IDs on every run,
-because session history persists. Pin `query_type` as shown: without it, a
-session hit returns the earlier stored Q&A (matched by keywords) instead of a new
-answer. This is the headline demo for the agent-memory path. On the user's own
+because session history persists. Pin `query_type` as shown: with `datasets` and
+a `session_id` but no `query_type`, `recall()` also returns matching earlier
+session Q&A first, as entries without `.text`. This is the headline demo for the agent-memory path. On the user's own
 data, write a follow-up that only makes sense after the first question.
 
 ### e. Memory that updates
@@ -176,12 +193,16 @@ await cognee.remember(
     "In April 2026 Omar Haddad took over the CertNova contract from Lena Fischer.",
     dataset_name=DATASET,
 )
-print((await cognee.recall("Who manages the CertNova contract now?", datasets=[DATASET]))[0].text)
+r = await cognee.recall(
+    "Who manages the CertNova contract now?", datasets=[DATASET], session_id=fresh(),
+)
+print(r[0].text)
 ```
 
 The new text joins the existing graph without re-ingesting anything. Report the
 answer as it came back. If it still names the old owner, say so and mention
-`examples/guides/resolve_conflicts.py`, which covers this case.
+`examples/guides/review_conflicts.py`, which reviews dated facts that replace
+earlier ones (it needs `EDGE_EVIDENCE_ENABLED=true`).
 
 ### f. Forgetting
 
@@ -217,8 +238,8 @@ Close with a short report, in this shape:
 
 - `recall()` returns one item with `status="memory_warming_up"`: the dataset is
   empty or `remember()` failed. Check the remember output before going on.
-- Structured-output errors from the LLM: set
-  `LLM_INSTRUCTOR_MODE="json_schema_mode"`.
+- Structured-output errors from the LLM: see the `cognee-integrations` skill for
+  your provider's settings.
 - Slow `recall()` calls: `AUTO_FEEDBACK=false` drops the extra analysis call per
   answer (see `cognee-performance`).
 - Anything about search types or scopes: `cognee-recall` skill.
