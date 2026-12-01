@@ -7,6 +7,7 @@ and edges are added, the chunk vectors are repointed via ``update_payload`` (whi
 preserves the vector, so no re-embed), and no cognify/LLM path is taken.
 """
 
+import importlib
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -14,11 +15,13 @@ from uuid import uuid4
 
 import pytest
 
-import cognee.api.v1.change_node_set.change_node_set as module
 from cognee.api.v1.change_node_set import change_node_set
 from cognee.modules.engine.models.node_set import InvalidNodeSetError
 
-MODULE = "cognee.api.v1.change_node_set.change_node_set"
+# The package re-exports the function under the submodule's name, so attribute
+# lookup (``import a.b as m``, ``patch("a.b.x")``) lands on the function. Go
+# through sys.modules to get the module itself.
+module = importlib.import_module("cognee.api.v1.change_node_set.change_node_set")
 
 
 def _graph_engine() -> AsyncMock:
@@ -51,17 +54,18 @@ def wired():
     vector = _vector_engine()
 
     with (
-        patch(f"{MODULE}.get_default_user", AsyncMock(return_value=user)),
-        patch(f"{MODULE}.get_authorized_dataset", AsyncMock(return_value=SimpleNamespace())),
-        patch(f"{MODULE}.resolve_data_id", AsyncMock(return_value=document_id)),
-        patch(
-            f"{MODULE}.get_data",
+        patch.object(module, "get_default_user", AsyncMock(return_value=user)),
+        patch.object(module, "get_authorized_dataset", AsyncMock(return_value=SimpleNamespace())),
+        patch.object(module, "resolve_data_id", AsyncMock(return_value=document_id)),
+        patch.object(
+            module,
+            "get_data",
             AsyncMock(return_value=SimpleNamespace(node_set=json.dumps(["alpha"]))),
         ),
-        patch(f"{MODULE}.get_graph_engine", AsyncMock(return_value=graph)),
-        patch(f"{MODULE}.get_vector_engine_async", AsyncMock(return_value=vector)),
-        patch(f"{MODULE}._document_chunk_ids", AsyncMock(return_value=["chunk-1", "chunk-2"])),
-        patch(f"{MODULE}._publish_node_set", AsyncMock()) as publish,
+        patch.object(module, "get_graph_engine", AsyncMock(return_value=graph)),
+        patch.object(module, "get_vector_engine_async", AsyncMock(return_value=vector)),
+        patch.object(module, "_document_chunk_ids", AsyncMock(return_value=["chunk-1", "chunk-2"])),
+        patch.object(module, "_publish_node_set", AsyncMock()) as publish,
     ):
         yield SimpleNamespace(
             user=user,
@@ -134,7 +138,7 @@ async def test_clearing_node_set_removes_old_without_adding(wired):
 
 @pytest.mark.asyncio
 async def test_no_chunks_still_moves_relational(wired):
-    with patch(f"{MODULE}._document_chunk_ids", AsyncMock(return_value=[])):
+    with patch.object(module, "_document_chunk_ids", AsyncMock(return_value=[])):
         result = await change_node_set(
             data_id=wired.document_id,
             dataset_id=wired.dataset_id,
@@ -165,13 +169,15 @@ async def test_malformed_node_set_rejected_before_any_write(wired):
 async def test_unknown_document_raises(wired):
     from cognee.api.v1.exceptions import UpdateTargetNotFoundError
 
-    with patch(f"{MODULE}.resolve_data_id", AsyncMock(return_value=None)):
-        with pytest.raises(UpdateTargetNotFoundError):
-            await change_node_set(
-                data_id=wired.document_id,
-                dataset_id=wired.dataset_id,
-                node_set=["beta"],
-            )
+    with (
+        patch.object(module, "resolve_data_id", AsyncMock(return_value=None)),
+        pytest.raises(UpdateTargetNotFoundError),
+    ):
+        await change_node_set(
+            data_id=wired.document_id,
+            dataset_id=wired.dataset_id,
+            node_set=["beta"],
+        )
 
 
 def test_change_node_set_is_exported():
