@@ -1,7 +1,9 @@
-# Choose the accepted fact in a conflict
+# Resolve a conflict: choose a fact, or explain it
 
 Conflict review (`improve(review_conflicts=True)`) creates `FactConflict` nodes.
-A user with dataset write permission can choose one of a conflict's facts.
+A user with dataset write permission can choose one of a conflict's facts, or, when
+the facts are not really in conflict, explain why (see
+[Explain instead of choosing](#explain-instead-of-choosing)).
 The choice marks the conflict `resolved`, records who made it, when, and why,
 and survives subsequent automatic reviews while the selected fact still exists.
 If its supporting document is forgotten and the fact disappears, the next conflict
@@ -53,6 +55,48 @@ result = await cognee.resolve_conflict(
     reason="Confirmed with the document owner",
 )
 ```
+
+## Explain instead of choosing
+
+Often several facts are correct and the conflict is only that a fact changed over time
+(a check failed first and passed after a ticket was attached), or none of the listed
+facts is right. Leave out `selectedFactId` and send the explanation as `reason`, which
+is then required; an empty or blank `reason` returns HTTP 422:
+
+```http
+POST /api/v1/conflicts/<conflict UUID>/resolve
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "datasetId": "<dataset UUID>",
+  "reason": "The check failed first and passed after a ticket was attached"
+}
+```
+
+```python
+result = await cognee.resolve_conflict(
+    conflict_id,
+    dataset_id=dataset_id,
+    reason="The check failed first and passed after a ticket was attached",
+)
+```
+
+The conflict becomes `resolved` with `selectedFactId` left empty, and no fact is
+rejected: the listed facts keep their text, are labelled like any current fact, and
+stay in retrieval. The conflict's text is the explanation, prefixed with the subject
+and attribute it is about, and `keptFactIds` lists the facts it covers. Passage,
+entity, and graph retrieval present it next to those facts, including graph retrieval
+that returns the facts without a chunk or the conflict itself. A fact a later review
+finds is not covered and follows that review, until the same explanation is sent again,
+which then covers it too. Automatic reviews keep the explanation, and cannot drop or
+replace it, while any fact it covers exists, even if a rewrite removed the facts'
+conflict marks. When the last covered fact is forgotten the decision is retired with
+it. Repeating the same explanation is idempotent (surrounding whitespace is ignored),
+and a new explanation or a choice revises it. A conflict that currently lists no facts
+cannot be explained (HTTP 422).
+
+## How retrieval uses a choice
 
 Normal graph, hybrid, chunk, lexical, and summary retrieval uses the accepted
 information. Passages and summaries keep their full source text and carry

@@ -915,13 +915,16 @@ class CloudClient:
         conflict_id: UUID,
         *,
         dataset_id: UUID,
-        selected_fact_id: UUID,
+        selected_fact_id: UUID | None = None,
         reason: str | None = None,
     ) -> ConflictDetail:
-        """POST /api/v1/conflicts/{conflict_id}/resolve — accept one competing fact."""
+        """POST /api/v1/conflicts/{conflict_id}/resolve — accept one competing fact, or
+        explain why the listed facts stand when no fact is selected."""
         session = await self._get_session()
 
-        payload: dict = {"datasetId": str(dataset_id), "selectedFactId": str(selected_fact_id)}
+        payload: dict = {"datasetId": str(dataset_id)}
+        if selected_fact_id is not None:
+            payload["selectedFactId"] = str(selected_fact_id)
         if reason is not None:
             payload["reason"] = reason
 

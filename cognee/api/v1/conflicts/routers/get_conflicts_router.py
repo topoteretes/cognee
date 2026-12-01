@@ -17,8 +17,16 @@ class ResolveConflictRequest(InDTO):
     dataset_id: UUID = Field(
         description="Dataset containing the conflict. Requires write permission."
     )
-    selected_fact_id: UUID = Field(description="Fact id from the conflict's facts list to accept.")
-    reason: str | None = Field(default=None, description="Optional explanation of the decision.")
+    selected_fact_id: UUID | None = Field(
+        default=None,
+        description="Fact id from the conflict's facts list to accept. Omit it to explain "
+        "instead why several facts are correct, or what is correct when none is.",
+    )
+    reason: str | None = Field(
+        default=None,
+        description="Explanation of the decision. Optional with selectedFactId; required, "
+        "and stored as the conflict's explanation, without it.",
+    )
 
 
 def get_conflicts_router() -> APIRouter:
@@ -49,13 +57,18 @@ def get_conflicts_router() -> APIRouter:
         request: ResolveConflictRequest,
         user: User = Depends(get_authenticated_user),
     ):
-        """Accept one competing fact and mark the conflict resolved.
+        """Accept one competing fact, or explain why the listed facts stand, and mark the
+        conflict resolved.
 
-        Repeating a choice over the same facts is idempotent; repeated after a review
-        listed new evidence, it also rejects that evidence. Choosing another fact
-        revises the decision.
-        Automatic conflict review preserves the user decision. Rejected source facts
-        remain stored for inspection, but normal retrieval uses the selected information.
+        With selectedFactId the other facts are rejected: they remain stored for
+        inspection, but normal retrieval uses the selected information. Without it,
+        reason is required and nothing is rejected: the explanation closes the conflict
+        and retrieval presents it next to the listed facts. A missing or blank reason
+        returns 422.
+
+        Repeating a decision over the same facts is idempotent; a choice repeated after a
+        review listed new evidence also rejects that evidence. Deciding again revises the
+        decision. Automatic conflict review preserves the user decision.
         A caller without write permission on the dataset gets 403.
 
         ## Path Parameters
@@ -65,9 +78,10 @@ def get_conflicts_router() -> APIRouter:
 
         ## Request Parameters
         - **datasetId** (UUID): Dataset containing the conflict. Requires write permission.
-        - **reason** (Optional[str]): Optional explanation of the decision.
-        - **selectedFactId** (UUID): Fact id from the conflict's facts list to accept; any
-          other id returns 422.
+        - **reason** (Optional[str]): Explanation of the decision. Optional with
+          selectedFactId; required without it.
+        - **selectedFactId** (Optional[UUID]): Fact id from the conflict's facts list to
+          accept; any other id returns 422. Omit it to resolve with an explanation only.
         """
         return await resolve_conflict(
             conflict_id,

@@ -1,9 +1,10 @@
 """A persisted user decision changes retrieval without an LLM or re-embedding sources."""
 
 import importlib
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -19,11 +20,14 @@ from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.graph.utils.fact_conflicts import is_rejected_fact
 from cognee.modules.graph.utils.resolve_edges_to_text import resolve_edges_to_text
 from cognee.modules.pipelines.models import PipelineContext
+from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
+from cognee.modules.retrieval.hybrid.entities import _conflict_explanations, _partition_neighborhood
 from cognee.modules.retrieval.utils.conflict_context import attach_chunk_conflicts
 from cognee.modules.retrieval.utils.resolved_context import (
     apply_fact_hit_resolutions,
     apply_graph_resolutions,
     read_user_resolutions,
+    user_resolution_scope,
 )
 from cognee.tasks.memify.review_conflicts import read_facts, write_conflicts
 from cognee.tasks.memify.review_conflicts.models import (
@@ -275,5 +279,174 @@ async def test_deleting_every_document_behind_the_chosen_fact_retires_the_decisi
         _, edges = await graph.get_neighborhood([str(company.id)], depth=1)
         remaining = [e for e in edges if e[2] == "has_ceo"]
         assert len(remaining) == 1 and not is_rejected_fact(remaining[0][3])
+    finally:
+        await graph.close()
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_reaches_every_retrieval_path_and_outlives_review_until_its_facts_go(
+    tmp_path, monkeypatch
+):
+    """Both facts stay valid and visible; the explanation is retrieved next to them."""
+    graph = LadybugAdapter(str(tmp_path / "graph"), kuzu_buffer_pool_size=128 * 1024 * 1024)
+    vector = RecordingVectors()
+    unified = UnifiedStoreEngine(
+        graph_engine=graph,
+        vector_engine=vector,
+        capabilities=EngineCapability.GRAPH | EngineCapability.VECTOR,
+    )
+    storage = importlib.import_module("cognee.tasks.storage.add_data_points")
+    methods = importlib.import_module("cognee.modules.conflicts.methods")
+    review = importlib.import_module("cognee.tasks.memify.review_conflicts.review_entities")
+
+    async def engine():
+        return unified
+
+    @asynccontextmanager
+    async def no_context(*args):
+        yield
+
+    @asynccontextmanager
+    async def no_operation(*args, **kwargs):
+        yield SimpleNamespace(set_user=lambda user: None, set_dataset=lambda dataset: None)
+
+    dataset = SimpleNamespace(id=uuid4(), owner_id=uuid4())
+    user = SimpleNamespace(id=uuid4())
+    monkeypatch.setattr(storage, "get_unified_engine", engine)
+    monkeypatch.setattr(write_conflicts, "get_unified_engine", engine)
+    monkeypatch.setattr(methods, "get_graph_engine", AsyncMock(return_value=graph))
+    monkeypatch.setattr(
+        methods, "get_authorized_existing_datasets", AsyncMock(return_value=[dataset])
+    )
+    monkeypatch.setattr(methods, "set_database_global_context_variables", no_context)
+    monkeypatch.setattr(methods, "record_operation", no_operation)
+    monkeypatch.setattr(methods, "invalidate_sessions_for_deleted_data", AsyncMock(return_value={}))
+    monkeypatch.setattr(read_facts, "get_graph_engine", AsyncMock(return_value=graph))
+    monkeypatch.setattr(read_facts, "get_edge_sources", AsyncMock(return_value=[]))
+    monkeypatch.setattr(read_facts, "backend_access_control_enabled", lambda: True)
+    monkeypatch.setattr(
+        review, "get_llm_tokenizer", lambda: SimpleNamespace(count_tokens=lambda t: len(t.split()))
+    )
+    monkeypatch.setattr(review, "get_llm_token_ceiling", lambda: 16384)
+    ctx = PipelineContext(dataset=dataset, data_item={})
+    explanation = "The check failed first and passed after a ticket was attached."
+    try:
+        await mark_graph_provenance_if_empty(graph)
+        company, failed, passed = [
+            Entity(name=n, description=n) for n in ["Pull request", "check failed", "check passed"]
+        ]
+        facts, documents, chunks, records = {}, {}, [], []
+        for value in (failed, passed):
+            chunk = Entity(name=f"Source of {value.name}", description=value.name)
+            chunks.append(str(chunk.id))
+            documents[value.name] = uuid4()
+            owner = make_source_ref_key(dataset.id, documents[value.name])
+            await graph.add_nodes([company, value, chunk], source_ref_key=owner)
+            fid = str(generate_edge_object_id(str(company.id), str(value.id), "has_result"))
+            properties = {"edge_object_id": fid, "edge_text": f"Pull request {value.name}"}
+            facts[fid] = {
+                "id": fid,
+                "source": str(company.id),
+                "target": str(value.id),
+                "relationship": "has_result",
+                "properties": properties,
+                "effective_date": None,
+                "sources": [{"chunk_id": str(chunk.id), "document": "Log", "effective_date": None}],
+            }
+            await graph.add_edges(
+                [(str(company.id), str(value.id), "has_result", properties)], source_ref_key=owner
+            )
+            records.append(
+                SimpleNamespace(
+                    edge_id=UUID(fid),
+                    chunk_id=chunk.id,
+                    data_id=documents[value.name],
+                    document_name="Log",
+                    external_metadata={},
+                    observed_at=None,
+                )
+            )
+
+        async def edge_sources(dataset_id, edge_ids):
+            return [record for record in records if record.edge_id in set(edge_ids)]
+
+        monkeypatch.setattr(read_facts, "get_edge_sources", edge_sources)
+        conflict = FactConflict(
+            dataset_id=str(dataset.id),
+            about_id=str(company.id),
+            attribute="has_result",
+            kind="fixed",
+            status="unresolved",
+            text="The pull request has two different results.",
+            values=[str(failed.id), str(passed.id)],
+            sources=chunks,
+        )
+        reviewed = AcceptedConflict(conflict, dict.fromkeys(facts, "conflicting"))
+        scope = ReviewScope(str(dataset.id), {}, facts)
+        await write_conflicts.write_conflicts(
+            [ConflictsToWrite(scope, [reviewed], shown_fact_ids=set(facts))], ctx
+        )
+        await write_conflicts.write_conflicts([ConflictsToFinalize([reviewed])], ctx)
+
+        result = await methods.resolve_conflict(
+            conflict.id, dataset_id=dataset.id, reason=explanation, user=user
+        )
+        assert (result.status, result.selected_fact_id) == ("resolved", None)
+        assert {fact.status for fact in result.facts} == {"current"}
+        # Both facts are still stored, and nothing about them is rejected.
+        _, edges = await graph.get_neighborhood([str(company.id)], depth=1)
+        results = [edge for edge in edges if edge[2] == "has_result"]
+        assert len(results) == 2 and not any(is_rejected_fact(edge[3]) for edge in results)
+        assert await read_user_resolutions(graph) == []
+
+        # Passage retrieval annotates the cited chunk with the explanation.
+        passages = [{"id": chunks[0], "text": "The check failed."}]
+        await attach_chunk_conflicts(passages, graph_engine=graph)
+        assert explanation in passages[0]["conflicts"][0]
+        assert "resolved_facts" not in passages[0]
+        # Entity retrieval lists it among the subject's conflict explanations.
+        nodes, edges = await graph.get_neighborhood([str(company.id)], depth=1)
+        connections = _partition_neighborhood([str(company.id)], nodes, edges)[str(company.id)]
+        assert any(explanation in text for text in _conflict_explanations(connections))
+        # Graph retrieval finds it as an indexed edge text, and drops neither fact.
+        assert any(explanation in t for t in vector.points["EdgeType_relationship_name"].values())
+        triplets = [
+            Edge(Node(s), Node(t), attributes={**props, "relationship_name": rel})
+            for s, t, rel, props in results
+        ]
+        context = await resolve_edges_to_text(apply_graph_resolutions(triplets, []))
+        assert "Pull request check failed" in context and "Pull request check passed" in context
+        # The retriever states it next to the facts even when no chunk and no conflict edge
+        # was retrieved, as for a keep-one decision.
+        retriever = GraphCompletionRetriever()
+        retriever._unified_engine = unified
+        async with user_resolution_scope():
+            rendered = await retriever.resolve_edges_to_text(triplets)
+        assert "## Fact conflicts" in rendered and explanation in rendered
+
+        async def review_drops_every_conflict(prompt, system_prompt):
+            labels = [
+                label
+                for label, node_id in prompt.node_labels.items()
+                if node_id in prompt.shown_facts
+            ]
+            return ReviewResponse(reviewed=labels, drop=list(prompt.conflict_labels))
+
+        monkeypatch.setattr(review, "_ask_llm", review_drops_every_conflict)
+        scope = await read_facts.read_entity_facts(None, entity_ids=[str(company.id)], ctx=ctx)
+        async for batch in review.review_entities(scope, [], []):
+            await write_conflicts.write_conflicts([batch], ctx)
+        kept, _ = await graph.get_filtered_graph_data([{"type": ["FactConflict"]}])
+        assert len(kept) == 1
+        assert kept[0][1]["resolution_source"] == "user" and kept[0][1]["status"] == "resolved"
+        assert explanation in kept[0][1]["text"]
+
+        # The decision stands while any fact it covers exists, and goes with the last one.
+        await unified.delete_by_document(str(dataset.id), str(documents[failed.name]))
+        assert await methods.retire_forgotten_decisions(dataset, user) == set()
+        await unified.delete_by_document(str(dataset.id), str(documents[passed.name]))
+        assert await methods.retire_forgotten_decisions(dataset, user) == {str(conflict.id)}
+        remaining, _ = await graph.get_filtered_graph_data([{"type": ["FactConflict"]}])
+        assert remaining == []
     finally:
         await graph.close()

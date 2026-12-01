@@ -67,7 +67,7 @@ class TestGraphSummaryCompletionRetriever:
             ) as mock_summarize,
             patch.object(
                 retriever,
-                "_chunk_conflicts_block",
+                "_conflicts_block",
                 AsyncMock(return_value="## Fact conflicts\n- Bob succeeded Alice."),
             ),
         ):

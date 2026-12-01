@@ -15,6 +15,7 @@ from cognee.modules.retrieval.graph_completion_context_extension_retriever impor
 from cognee.modules.retrieval.graph_completion_cot_retriever import GraphCompletionCotRetriever
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.utils.resolved_context import (
+    read_user_explanations,
     read_user_resolutions,
     user_resolution_scope,
 )
@@ -134,3 +135,23 @@ async def test_followup_rounds_share_one_resolution_read(monkeypatch, retriever_
     await retriever.get_retrieved_objects(query="question")
     assert calls == 3
     assert graph.get_filtered_graph_data.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_choice_and_an_explanation_are_read_apart_from_one_scan():
+    choice = {"resolution_source": "user", "selected_fact": "Alice is CEO", "kept_fact_ids": []}
+    # Neo4j hands a list property back as JSON text under the `_json` alias.
+    explanation = {"resolution_source": "user", "text": "Both held", "kept_fact_ids_json": '["f1"]'}
+    review = {"resolution_source": "review", "text": "Bob followed Alice"}
+    graph = SimpleNamespace(
+        get_filtered_graph_data=AsyncMock(
+            return_value=([("a", choice), ("b", explanation), ("c", review)], [])
+        )
+    )
+    async with user_resolution_scope():
+        resolutions = await read_user_resolutions(graph)
+        explanations = await read_user_explanations(graph)
+    assert [item["id"] for item in resolutions] == ["a"]
+    assert [item["id"] for item in explanations] == ["b"]
+    assert explanations[0]["kept_fact_ids"] == ["f1"]
+    graph.get_filtered_graph_data.assert_awaited_once()

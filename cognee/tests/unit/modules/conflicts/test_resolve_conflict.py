@@ -18,6 +18,7 @@ from cognee.tasks.memify.review_conflicts.models import (
     ConflictsToFinalize,
     ConflictsToWrite,
 )
+from cognee.tasks.memify.review_conflicts.read_facts import _to_conflict_record
 from cognee.tests.unit.tasks.memify.review_conflicts.test_write_conflicts import (
     find_fact_id,
     store,
@@ -239,6 +240,19 @@ async def test_review_retires_a_user_choice_when_its_selected_fact_was_forgotten
     if not review_drops:
         assert lane.store.nodes[lane.store.cid]["resolution_source"] == "review"
         assert lane.store.nodes[lane.store.cid]["selected_fact"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_retired_choice_leaves_no_mark_on_a_fact_the_review_neither_labels_nor_shows(lane):
+    selected = await resolve(lane)
+    other = next(fid for fid in lane.store.scope.facts if fid != str(selected.selected_fact_id))
+    del lane.store.scope.facts[str(selected.selected_fact_id)]
+    batch = lane.store.batch
+    batch.accepted_conflicts[0].fact_statuses = {}
+    batch.shown_fact_ids.clear()
+    await write_conflicts.write_conflicts([batch], lane.store.ctx)
+    marks = lane.store.scope.facts[other]["properties"]["conflict_marks"]
+    assert marks == [{"conflict_id": "other", "status": "conflicting"}]
 
 
 @pytest.mark.asyncio
@@ -492,3 +506,271 @@ async def test_a_choice_made_after_a_competing_document_was_forgotten_lists_live
     saved = lane.store.nodes[lane.store.cid]
     assert saved["values"] == [lane.store.alice]
     assert (saved["rejected_fact_ids"], saved["rejected_fact_texts"]) == ([], [])
+
+
+# --- an explanation instead of a chosen fact ---------------------------------
+
+EXPLANATION = "The check failed first and passed after a ticket was attached."
+
+
+async def explain(lane, reason=EXPLANATION):
+    return await methods.resolve_conflict(
+        UUID(lane.store.cid), dataset_id=lane.dataset.id, reason=reason, user=lane.user
+    )
+
+
+def _marks_of(lane, fact_id: str) -> list[dict]:
+    return lane.store.scope.facts[fact_id]["properties"]["conflict_marks"]
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_closes_the_conflict_and_rejects_no_fact(lane):
+    result = await explain(lane)
+    facts = lane.store.scope.facts
+    saved = lane.store.nodes[lane.store.cid]
+    assert (result.status, result.resolution_source) == ("resolved", "user")
+    assert result.selected_fact_id is None and result.selected_fact is None
+    assert result.resolution_reason == EXPLANATION and result.resolved_by == lane.user.id
+    assert {fact.status for fact in result.facts} == {"current"}
+    assert (saved["selected_fact_id"], saved["rejected_fact_ids"]) == (None, [])
+    assert saved["rejected_fact_texts"] == []
+    assert sorted(saved["kept_fact_ids"]) == sorted(facts)
+    assert EXPLANATION in saved["text"] and not saved["write_pending"]
+    for fact_id in facts:
+        assert not is_rejected_fact(facts[fact_id]["properties"])
+        # The listed facts keep the review's plain marks; only this conflict's status moves.
+        assert {"conflict_id": lane.store.cid, "status": "current"} in _marks_of(lane, fact_id)
+        assert {"conflict_id": "other", "status": "conflicting"} in _marks_of(lane, fact_id)
+    # An explanation rejects nothing, so there is nothing for retrieval to overlay.
+    assert await read_user_resolutions(lane.store.graph) == []
+    assert lane.invalidation.call_args.kwargs["deleted_edge_ids"] == set(facts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, "", "  \n "])
+async def test_no_fact_and_no_explanation_is_refused_before_anything_else_runs(lane, reason):
+    with pytest.raises(CogneeValidationError) as error:
+        await explain(lane, reason)
+    assert error.value.status_code == 422 and "reason" in error.value.message
+    lane.permissions.assert_not_awaited()
+    assert not lane.store.calls
+    lane.invalidation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_repeating_an_explanation_is_idempotent_and_a_new_decision_revises_it(lane):
+    first = await explain(lane)
+    calls = len(lane.store.calls)
+    repeated = await explain(lane)
+    assert repeated.resolved_at == first.resolved_at and len(lane.store.calls) == calls
+    facts = lane.store.scope.facts
+
+    chosen = await resolve(lane)
+    saved = lane.store.nodes[lane.store.cid]
+    assert (
+        saved["selected_fact_id"] == str(chosen.selected_fact_id) and saved["kept_fact_ids"] == []
+    )
+    assert len(saved["rejected_fact_ids"]) == 1
+
+    revised = await explain(lane, "Both held at different times.")
+    assert revised.resolution_reason == "Both held at different times."
+    saved = lane.store.nodes[lane.store.cid]
+    assert (saved["selected_fact_id"], saved["selected_fact"]) == (None, None)
+    assert (saved["rejected_fact_ids"], saved["rejected_fact_texts"]) == ([], [])
+    assert sorted(saved["kept_fact_ids"]) == sorted(facts)
+    for fact in facts.values():
+        assert not is_rejected_fact(fact["properties"])
+        assert all(not mark.get("selected_fact") for mark in fact["properties"]["conflict_marks"])
+
+
+@pytest.mark.asyncio
+async def test_repeating_an_explanation_after_new_evidence_extends_it_to_that_evidence(lane):
+    await explain(lane)
+    facts = lane.store.scope.facts
+    alice, bob = (
+        find_fact_id(lane.store, lane.store.alice),
+        find_fact_id(lane.store, lane.store.bob),
+    )
+    carol = _add_fact(lane, "Carol")
+    await _review(lane, {alice: "superseded", bob: "current", carol: "current"}, set(facts))
+    assert lane.store.nodes[lane.store.cid]["kept_fact_ids"] == sorted([alice, bob])
+    writes = len(lane.store.calls)
+    await explain(lane)
+    # Carol is listed now, so the same words are a new decision that covers her too.
+    assert len(lane.store.calls) > writes
+    assert lane.store.nodes[lane.store.cid]["kept_fact_ids"] == sorted([alice, bob, carol])
+
+
+@pytest.mark.asyncio
+async def test_automatic_review_cannot_overturn_an_explanation_or_reject_what_it_covers(lane):
+    await explain(lane)
+    facts = lane.store.scope.facts
+    alice, bob = (
+        find_fact_id(lane.store, lane.store.alice),
+        find_fact_id(lane.store, lane.store.bob),
+    )
+    carol = _add_fact(lane, "Carol")
+    # The review would call Bob current and Alice superseded, and has read Carol since.
+    await _review(lane, {alice: "superseded", bob: "current", carol: "current"}, set(facts))
+    saved = lane.store.nodes[lane.store.cid]
+    assert saved["resolution_source"] == "user" and EXPLANATION in saved["text"]
+    assert (saved["rejected_fact_ids"], sorted(saved["kept_fact_ids"])) == (
+        [],
+        sorted([alice, bob]),
+    )
+    for fact_id in (alice, bob):
+        assert {"conflict_id": lane.store.cid, "status": "current"} in _marks_of(lane, fact_id)
+        assert not is_rejected_fact(facts[fact_id]["properties"])
+    # Evidence the user never saw follows the review and is not covered by the explanation.
+    assert _marks_of(lane, carol) == [{"conflict_id": lane.store.cid, "status": "current"}]
+
+    drop = ConflictsToWrite(lane.store.scope, dropped_conflict_ids=[lane.store.cid])
+    await write_conflicts.write_conflicts([drop], lane.store.ctx)
+    assert drop.dropped_conflict_ids == []
+    assert drop.accepted_conflicts[0].conflict.resolution_reason == EXPLANATION
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_is_retired_only_when_none_of_its_facts_exist_any_more(lane):
+    await explain(lane)
+    facts = lane.store.scope.facts
+    first, second = list(facts)
+    del facts[first]
+    assert await methods.retire_forgotten_decisions(lane.dataset, lane.user) == set()
+    assert lane.store.cid in lane.store.nodes
+    del facts[second]
+    assert await methods.retire_forgotten_decisions(lane.dataset, lane.user) == {lane.store.cid}
+    assert lane.store.cid not in lane.store.nodes
+
+
+@pytest.mark.asyncio
+async def test_a_review_forgetting_part_of_an_explanation_keeps_only_the_facts_that_exist(lane):
+    await explain(lane)
+    facts = lane.store.scope.facts
+    alice, bob = (
+        find_fact_id(lane.store, lane.store.alice),
+        find_fact_id(lane.store, lane.store.bob),
+    )
+    del facts[alice]
+    await _review(lane, {bob: "current"}, {bob})
+    saved = lane.store.nodes[lane.store.cid]
+    assert saved["resolution_source"] == "user" and saved["kept_fact_ids"] == [bob]
+
+
+def test_a_conflict_stored_before_kept_fact_ids_existed_covers_no_facts():
+    assert _to_conflict_record("c", {"about_id": "a"})["kept_fact_ids"] == []
+    assert _to_conflict_record("c", {"kept_fact_ids_json": '["f"]'})["kept_fact_ids"] == ["f"]
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_reaches_the_remote_instance_and_an_empty_one_never_does(monkeypatch):
+    from cognee.api.v1.serve import state
+
+    client = SimpleNamespace(resolve_conflict=AsyncMock(return_value={}))
+    monkeypatch.setattr(state, "get_remote_client", lambda: client)
+    dataset_id, conflict_id = uuid4(), uuid4()
+    await methods.resolve_conflict(conflict_id, dataset_id=dataset_id, reason="Both held")
+    client.resolve_conflict.assert_awaited_once_with(
+        conflict_id, dataset_id=dataset_id, selected_fact_id=None, reason="Both held"
+    )
+    with pytest.raises(CogneeValidationError):
+        await methods.resolve_conflict(conflict_id, dataset_id=dataset_id)
+    client.resolve_conflict.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_explanation_text_names_its_conflict_and_keeps_the_reason_whole(lane):
+    stored = lane.store.nodes[lane.store.cid]
+    lane.store.scope.nodes[stored["about_id"]] = {"name": "Company"}
+    await explain(lane, "  Both held at different times.  ")
+    saved = lane.store.nodes[lane.store.cid]
+    # The subject and attribute keep the indexed text from colliding with another
+    # conflict explained with the same words; the reason is last, so its punctuation stands.
+    assert saved["text"] == (
+        "Explained by user about Company has ceo (none of the competing claims is rejected; "
+        "read them with this explanation): Both held at different times."
+    )
+    assert saved["resolution_reason"] == "Both held at different times."
+
+
+@pytest.mark.asyncio
+async def test_repeating_an_explanation_with_other_padding_changes_nothing_and_still_cleans_up(
+    lane,
+):
+    first = await explain(lane, "Both held")
+    calls = len(lane.store.calls)
+    repeated = await explain(lane, " Both held \n")
+    assert repeated.resolved_at == first.resolved_at and len(lane.store.calls) == calls
+    # An identical request retries a pending session cleanup, so it runs again.
+    assert lane.invalidation.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_with_no_listed_facts_is_refused_not_stored_to_be_retired(lane):
+    for fact in lane.store.scope.facts.values():
+        fact["properties"]["conflict_marks"] = []
+    with pytest.raises(CogneeValidationError) as error:
+        await explain(lane)
+    assert error.value.status_code == 422 and "no facts" in error.value.message
+    assert not lane.store.calls
+    lane.invalidation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_empty_fact_id_is_refused_as_an_unknown_fact_not_read_as_an_explanation(lane):
+    with pytest.raises(CogneeValidationError) as error:
+        await methods.resolve_conflict(
+            UUID(lane.store.cid), dataset_id=lane.dataset.id, selected_fact_id="", reason="x"
+        )
+    assert error.value.status_code == 422 and "selected_fact_id" in error.value.message
+    assert not lane.store.calls
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_keeps_covering_facts_whose_marks_a_rewrite_removed(lane):
+    await explain(lane)
+    facts = lane.store.scope.facts
+    for fact in facts.values():
+        fact["properties"]["conflict_marks"] = [{"conflict_id": "other", "status": "conflicting"}]
+    drop = ConflictsToWrite(lane.store.scope, dropped_conflict_ids=[lane.store.cid])
+    await write_conflicts.write_conflicts([drop], lane.store.ctx)
+    await write_conflicts.write_conflicts(
+        [ConflictsToFinalize(drop.accepted_conflicts)], lane.store.ctx
+    )
+    saved = lane.store.nodes[lane.store.cid]
+    assert saved["kept_fact_ids"] == sorted(facts)
+    for fact_id in facts:
+        assert {"conflict_id": lane.store.cid, "status": "current"} in _marks_of(lane, fact_id)
+    assert await methods.retire_forgotten_decisions(lane.dataset, lane.user) == set()
+
+
+@pytest.mark.asyncio
+async def test_the_listing_names_the_facts_an_explanation_covers(lane):
+    result = await explain(lane)
+    assert sorted(map(str, result.kept_fact_ids)) == sorted(lane.store.scope.facts)
+    carol = _add_fact(lane, "Carol")
+    alice, bob = (
+        find_fact_id(lane.store, lane.store.alice),
+        find_fact_id(lane.store, lane.store.bob),
+    )
+    await _review(
+        lane, {alice: "superseded", bob: "current", carol: "current"}, set(lane.store.scope.facts)
+    )
+    listed = methods.conflict_detail(lane.store.nodes[lane.store.cid], lane.store.scope)
+    assert carol not in map(str, listed.kept_fact_ids)
+    assert carol in {str(fact.id) for fact in listed.facts}
+
+
+@pytest.mark.asyncio
+async def test_evidence_a_review_did_not_show_stays_cited_by_the_decision_it_follows(lane):
+    selected = await resolve(lane)
+    alice, bob = str(selected.selected_fact_id), find_fact_id(lane.store, lane.store.bob)
+    carol = _add_fact(lane, "Carol")
+    press = str(uuid4())
+    lane.store.scope.facts[carol]["sources"] = [
+        {**lane.store.scope.facts[bob]["sources"][0], "chunk_id": press}
+    ]
+    facts = lane.store.scope.facts
+    await _review(lane, {alice: "superseded", bob: "current", carol: "current"}, set(facts))
+    await _review(lane, {alice: "superseded", bob: "current"}, {alice, bob})
+    assert press in lane.store.nodes[lane.store.cid]["sources"]
