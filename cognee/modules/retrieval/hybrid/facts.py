@@ -125,7 +125,10 @@ def select_facts(edge_hits: list[Any], exclude_ids: set[str], facts_top_k: int) 
             continue
 
         used_ids.add(hit_id)
-        facts.append({"id": hit_id, "text": _fact_display_text(text)})
+        fact = {"id": hit_id, "text": _fact_display_text(text)}
+        if hit_payload.get("conflicts"):
+            fact["conflicts"] = hit_payload["conflicts"]
+        facts.append(fact)
     return facts
 
 

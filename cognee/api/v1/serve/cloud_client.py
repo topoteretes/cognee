@@ -918,6 +918,7 @@ class CloudClient:
         selected_fact_id: UUID | None = None,
         reason: str | None = None,
         explanation: str | None = None,
+        fact_ids: list[UUID] | None = None,
     ) -> ConflictDetail:
         """POST /api/v1/conflicts/{conflict_id}/resolve — accept one competing fact, or
         explain why the listed facts stand."""
@@ -930,6 +931,8 @@ class CloudClient:
             payload["reason"] = reason
         if explanation is not None:
             payload["explanation"] = explanation
+        if fact_ids is not None:
+            payload["factIds"] = [str(fact_id) for fact_id in fact_ids]
 
         async with session.post(
             f"{self.service_url}/api/v1/conflicts/{conflict_id}/resolve",

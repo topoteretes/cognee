@@ -392,6 +392,7 @@ async def test_sdk_calls_follow_serve_to_the_remote_instance(monkeypatch):
         selected_fact_id=fact_id,
         reason="Verified",
         explanation=None,
+        fact_ids=None,
     )
 
 
@@ -519,11 +520,19 @@ async def test_a_choice_made_after_a_competing_document_was_forgotten_lists_live
 EXPLANATION = "The check failed first and passed after a ticket was attached."
 
 
-async def explain(lane, explanation=EXPLANATION, **kwargs):
+def listed_fact_ids(lane) -> list[UUID]:
+    """The ids the conflict lists now, as a client reads them before it explains."""
+    detail = methods.conflict_detail(lane.store.nodes[lane.store.cid], lane.store.scope)
+    return [fact.id for fact in detail.facts]
+
+
+async def explain(lane, explanation=EXPLANATION, fact_ids=None, **kwargs):
+    """An explanation written against the facts the conflict lists at this moment."""
     return await methods.resolve_conflict(
         UUID(lane.store.cid),
         dataset_id=lane.dataset.id,
         explanation=explanation,
+        fact_ids=listed_fact_ids(lane) if fact_ids is None else fact_ids,
         user=lane.user,
         **kwargs,
     )
@@ -545,6 +554,8 @@ async def test_an_explanation_closes_the_conflict_and_rejects_no_fact(lane):
     assert (saved["selected_fact_id"], saved["rejected_fact_ids"]) == (None, [])
     assert saved["rejected_fact_texts"] == []
     assert sorted(saved["kept_fact_ids"]) == sorted(facts)
+    # The covered facts' retrieval texts, so a standalone fact hit is matched to the explanation.
+    assert saved["kept_fact_texts"] == ["Company has CEO Alice", "Company has CEO Bob"]
     assert EXPLANATION in saved["text"] and not saved["write_pending"]
     for fact_id in facts:
         assert not is_rejected_fact(facts[fact_id]["properties"])
@@ -565,6 +576,118 @@ async def test_no_fact_and_no_explanation_is_refused_before_anything_else_runs(l
     lane.permissions.assert_not_awaited()
     assert not lane.store.calls
     lane.invalidation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_this_release_refuses_to_write_an_explanation_before_anything_else_runs(
+    lane, monkeypatch
+):
+    """A release before it would delete the explanation, so none is written yet."""
+    monkeypatch.setattr(methods, "EXPLANATIONS_WRITABLE", False)
+    with pytest.raises(CogneeValidationError) as error:
+        await explain(lane)
+    assert error.value.status_code == 422 and error.value.name == "ExplanationsNotEnabled"
+    lane.permissions.assert_not_awaited()
+    assert not lane.store.calls
+    lane.invalidation.assert_not_awaited()
+    # Choosing a fact is unaffected.
+    assert (await resolve(lane)).status == "resolved"
+
+
+@pytest.mark.asyncio
+async def test_this_release_does_not_send_an_explanation_to_the_remote_instance(
+    monkeypatch,
+):
+    from cognee.api.v1.serve import state
+
+    monkeypatch.setattr(methods, "EXPLANATIONS_WRITABLE", False)
+    client = SimpleNamespace(resolve_conflict=AsyncMock(return_value={}))
+    monkeypatch.setattr(state, "get_remote_client", lambda: client)
+    with pytest.raises(CogneeValidationError, match="not available in this release"):
+        await methods.resolve_conflict(uuid4(), dataset_id=uuid4(), explanation="Both held")
+    client.resolve_conflict.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fact_ids", [None, []])
+async def test_an_explanation_without_the_facts_it_was_written_for_is_refused(lane, fact_ids):
+    with pytest.raises(CogneeValidationError) as error:
+        await methods.resolve_conflict(
+            UUID(lane.store.cid),
+            dataset_id=lane.dataset.id,
+            explanation=EXPLANATION,
+            fact_ids=fact_ids,
+            user=lane.user,
+        )
+    assert error.value.status_code == 422 and "fact_ids" in error.value.message
+    lane.permissions.assert_not_awaited()
+    assert not lane.store.calls
+
+
+@pytest.mark.asyncio
+async def test_fact_ids_next_to_a_selected_fact_are_refused(lane):
+    fact_id = UUID(next(iter(lane.store.scope.facts)))
+    with pytest.raises(CogneeValidationError) as error:
+        await methods.resolve_conflict(
+            UUID(lane.store.cid),
+            dataset_id=lane.dataset.id,
+            selected_fact_id=fact_id,
+            fact_ids=[fact_id],
+            user=lane.user,
+        )
+    assert error.value.status_code == 422 and "belongs to an explanation" in error.value.message
+    lane.permissions.assert_not_awaited()
+    assert not lane.store.calls
+
+
+@pytest.mark.asyncio
+async def test_a_replay_after_new_evidence_is_refused_until_it_names_the_new_fact(lane):
+    """The same words must not approve a claim the user never read."""
+    await explain(lane, "Alice before 2020; Bob since 2020")
+    read_by_the_user = listed_fact_ids(lane)
+    facts = lane.store.scope.facts
+    alice, bob = (
+        find_fact_id(lane.store, lane.store.alice),
+        find_fact_id(lane.store, lane.store.bob),
+    )
+    carol = _add_fact(lane, "Carol")  # A contradictory claim added after the user read it.
+    await _review(
+        lane, {alice: "conflicting", bob: "conflicting", carol: "conflicting"}, set(facts)
+    )
+    writes = len(lane.store.calls)
+
+    with pytest.raises(CogneeValidationError) as error:  # The replay of a lost response.
+        await explain(lane, "Alice before 2020; Bob since 2020", fact_ids=read_by_the_user)
+    assert error.value.status_code == 409 and error.value.name == "ConflictFactsChanged"
+    assert carol in error.value.message
+    assert len(lane.store.calls) == writes
+    saved = lane.store.nodes[lane.store.cid]
+    assert carol not in saved["kept_fact_ids"]
+    assert {"conflict_id": lane.store.cid, "status": "conflicting"} in _marks_of(lane, carol)
+
+    # A fresh submission that names the new fact covers it on purpose.
+    await explain(lane, "Alice before 2020; Bob since 2020; Carol is a typo")
+    saved = lane.store.nodes[lane.store.cid]
+    assert carol in saved["kept_fact_ids"]
+    assert {"conflict_id": lane.store.cid, "status": "current"} in _marks_of(lane, carol)
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_naming_a_fact_the_conflict_no_longer_lists_is_refused(lane):
+    read_by_the_user = listed_fact_ids(lane)
+    del lane.store.scope.facts[str(read_by_the_user[0])]
+    with pytest.raises(CogneeValidationError) as error:
+        await explain(lane, fact_ids=read_by_the_user)
+    assert error.value.status_code == 409 and str(read_by_the_user[0]) in error.value.message
+    assert not lane.store.calls
+
+
+@pytest.mark.asyncio
+async def test_a_replay_with_nothing_new_is_still_idempotent(lane):
+    first = await explain(lane)
+    calls = len(lane.store.calls)
+    repeated = await explain(lane, fact_ids=[fact.id for fact in first.facts])
+    assert repeated.resolved_at == first.resolved_at and len(lane.store.calls) == calls
 
 
 @pytest.mark.asyncio
@@ -699,6 +822,7 @@ async def test_a_review_forgetting_part_of_an_explanation_keeps_only_the_facts_t
     await _review(lane, {bob: "current"}, {bob})
     saved = lane.store.nodes[lane.store.cid]
     assert saved["resolution_source"] == "user" and saved["kept_fact_ids"] == [bob]
+    assert saved["kept_fact_texts"] == ["Company has CEO Bob"]
 
 
 def test_a_conflict_stored_before_kept_fact_ids_existed_covers_no_facts():
@@ -713,13 +837,17 @@ async def test_an_explanation_reaches_the_remote_instance_and_an_empty_one_never
     client = SimpleNamespace(resolve_conflict=AsyncMock(return_value={}))
     monkeypatch.setattr(state, "get_remote_client", lambda: client)
     dataset_id, conflict_id = uuid4(), uuid4()
-    await methods.resolve_conflict(conflict_id, dataset_id=dataset_id, explanation=" Both held ")
+    fact_ids = [uuid4(), uuid4()]
+    await methods.resolve_conflict(
+        conflict_id, dataset_id=dataset_id, explanation=" Both held ", fact_ids=fact_ids
+    )
     client.resolve_conflict.assert_awaited_once_with(
         conflict_id,
         dataset_id=dataset_id,
         selected_fact_id=None,
         reason=None,
         explanation="Both held",
+        fact_ids=fact_ids,
     )
     with pytest.raises(CogneeValidationError):
         await methods.resolve_conflict(conflict_id, dataset_id=dataset_id)
@@ -753,10 +881,11 @@ async def test_repeating_an_explanation_with_other_padding_changes_nothing_and_s
 
 @pytest.mark.asyncio
 async def test_an_explanation_with_no_listed_facts_is_refused_not_stored_to_be_retired(lane):
+    read_by_the_user = listed_fact_ids(lane)
     for fact in lane.store.scope.facts.values():
         fact["properties"]["conflict_marks"] = []
     with pytest.raises(CogneeValidationError) as error:
-        await explain(lane)
+        await explain(lane, fact_ids=read_by_the_user)
     assert error.value.status_code == 422 and "no facts" in error.value.message
     assert not lane.store.calls
     lane.invalidation.assert_not_awaited()
@@ -788,6 +917,38 @@ async def test_an_explanation_keeps_covering_facts_whose_marks_a_rewrite_removed
     for fact_id in facts:
         assert {"conflict_id": lane.store.cid, "status": "current"} in _marks_of(lane, fact_id)
     assert await methods.retire_forgotten_decisions(lane.dataset, lane.user) == set()
+
+
+@pytest.mark.asyncio
+async def test_an_explanation_whose_marks_a_rewrite_removed_still_lists_its_facts_and_can_be_revised(
+    lane,
+):
+    await explain(lane)
+    facts = lane.store.scope.facts
+    for fact in facts.values():  # Ingestion restated the edges: ids and kept ids stay, marks go.
+        fact["properties"]["conflict_marks"] = []
+    stored = lane.store.nodes[lane.store.cid]
+    listed = methods.conflict_detail(stored, lane.store.scope)
+    assert {str(fact.id): fact.status for fact in listed.facts} == dict.fromkeys(facts, "current")
+
+    revised = await explain(lane, "Alice before 2020; Bob since 2020.")
+    assert revised.resolution_reason == "Alice before 2020; Bob since 2020."
+    assert sorted(map(str, revised.kept_fact_ids)) == sorted(facts)
+    # The revision restates the marks the rewrite removed.
+    for fact_id in facts:
+        assert {"conflict_id": lane.store.cid, "status": "current"} in _marks_of(lane, fact_id)
+
+
+@pytest.mark.asyncio
+async def test_a_fact_an_explanation_covered_and_a_rewrite_deleted_is_not_listed(lane):
+    await explain(lane)
+    facts = lane.store.scope.facts
+    first, second = list(facts)
+    for fact in facts.values():
+        fact["properties"]["conflict_marks"] = []
+    del facts[first]
+    listed = methods.conflict_detail(lane.store.nodes[lane.store.cid], lane.store.scope)
+    assert [str(fact.id) for fact in listed.facts] == [second]
 
 
 @pytest.mark.asyncio

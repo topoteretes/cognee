@@ -16,7 +16,11 @@ from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.locks.dataset_lock import dataset_lock
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.graph.exceptions.exceptions import EntityNotFoundError
-from cognee.modules.graph.utils.fact_conflicts import is_user_decision_live, read_conflict_marks
+from cognee.modules.graph.utils.fact_conflicts import (
+    fact_retrieval_text,
+    is_user_decision_live,
+    read_conflict_marks,
+)
 from cognee.modules.operations import record_operation
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.session_lifecycle.invalidate_sessions import (
@@ -40,6 +44,13 @@ from cognee.tasks.memify.review_conflicts.write_conflicts import (
 
 from .models import ConflictDetail, ConflictFact
 
+# This release reads, keeps and retrieves explanations but does not write them. A release
+# without it reads an explanation as a decision whose fact was forgotten and deletes it at
+# the next document delete or conflict review, so writing one while any process of the
+# dataset still runs that release would lose it silently. The next release writes them and
+# removes this guard.
+EXPLANATIONS_WRITABLE = False
+
 
 def _fact_text(fact: dict, nodes: dict) -> str:
     return fact["properties"].get("edge_text") or " ".join(
@@ -51,13 +62,24 @@ def _fact_text(fact: dict, nodes: dict) -> str:
     )
 
 
-def _conflict_facts(conflict_id: str, scope) -> dict[str, str]:
-    return {
+def _conflict_facts(stored: dict, scope) -> dict[str, str]:
+    """The facts a conflict lists, with this conflict's status on each.
+
+    Its marks name them. A user explanation also covers the facts in ``kept_fact_ids`` that
+    still exist: an edge rewrite can drop the marks without deleting a fact, and the
+    explanation stands on the stored ids, so those facts stay listed as current.
+    """
+    conflict_id = str(stored["id"])
+    facts = {
         fact_id: mark["status"]
         for fact_id, fact in scope.facts.items()
         for mark in read_conflict_marks(fact["properties"])
         if str(mark.get("conflict_id")) == conflict_id
     }
+    for fact_id in stored["kept_fact_ids"]:
+        if fact_id in scope.facts:
+            facts.setdefault(fact_id, "current")
+    return facts
 
 
 def conflict_detail(stored: dict, scope) -> ConflictDetail:
@@ -71,7 +93,7 @@ def conflict_detail(stored: dict, scope) -> ConflictDetail:
             status=status,
             sources=scope.facts[fact_id]["sources"],
         )
-        for fact_id, status in sorted(_conflict_facts(str(stored["id"]), scope).items())
+        for fact_id, status in sorted(_conflict_facts(stored, scope).items())
     ]
     return ConflictDetail.model_validate({**stored, "facts": facts})
 
@@ -131,6 +153,7 @@ async def resolve_conflict(
     selected_fact_id: UUID | None = None,
     reason: str | None = None,
     explanation: str | None = None,
+    fact_ids: list[UUID] | None = None,
     user: User | None = None,
 ) -> ConflictDetail:
     """Choose an existing competing fact, or explain why the listed facts stand.
@@ -138,9 +161,12 @@ async def resolve_conflict(
     Exactly one of ``selected_fact_id`` and ``explanation`` is given; anything else is
     refused with a 422 before any permission check. A choice rejects the other facts,
     keeps them as historical evidence, and may carry a ``reason``. An explanation closes
-    the conflict, rejects nothing, and is retrieved as the conflict's text. A decision is
-    idempotent over the same facts and a new one revises it; automatic improve preserves
-    it while a fact it stands on exists.
+    the conflict, rejects nothing, and is retrieved as the conflict's text. It names the
+    facts it was written for in ``fact_ids``, the ids the conflict listed when the user
+    read it: a conflict that lists other facts now, a replay after a review added
+    evidence among them, is refused with a 409 and has to be sent again with its current
+    ids. A decision is idempotent over the same facts and a new one revises it; automatic
+    improve preserves it while a fact it stands on exists.
     """
     from cognee.api.v1.serve.state import get_remote_client
 
@@ -153,9 +179,28 @@ async def resolve_conflict(
             "correct when none of them is",
             status_code=422,
         )
+    if explanation is not None and not EXPLANATIONS_WRITABLE:
+        raise CogneeValidationError(
+            message="Resolving a conflict with an explanation is not available in this "
+            "release: a release before it deletes an explanation at the next document "
+            "delete or conflict review. It is written from the next release; until then "
+            "choose one of the listed facts.",
+            name="ExplanationsNotEnabled",
+        )
     if explanation is not None and reason is not None:
         raise CogneeValidationError(
             message="reason belongs to a selected fact; an explanation is the whole decision",
+            status_code=422,
+        )
+    if explanation is not None and not fact_ids:
+        raise CogneeValidationError(
+            message="an explanation names the facts it was written for: send fact_ids, "
+            "the ids of the facts the conflict lists",
+            status_code=422,
+        )
+    if explanation is None and fact_ids is not None:
+        raise CogneeValidationError(
+            message="fact_ids belongs to an explanation; a selected fact names itself",
             status_code=422,
         )
     client = get_remote_client()
@@ -166,6 +211,7 @@ async def resolve_conflict(
             selected_fact_id=selected_fact_id,
             reason=reason,
             explanation=explanation,
+            fact_ids=fact_ids,
         )
     user, dataset = await _authorized_dataset(dataset_id, user, "write")
     conflict_id = str(conflict_id)
@@ -195,7 +241,7 @@ async def resolve_conflict(
                 raise EntityNotFoundError(message="Conflict not found in this dataset")
             ctx = PipelineContext(user=user, dataset=dataset)
             scope = await read_entity_facts(None, entity_ids=[stored["about_id"]], ctx=ctx)
-            statuses = _conflict_facts(conflict_id, scope)
+            statuses = _conflict_facts(stored, scope)
             if selected_fact_id is not None and selected_fact_id not in statuses:
                 raise CogneeValidationError(
                     message="selected_fact_id must be an existing fact belonging to this conflict",
@@ -208,10 +254,22 @@ async def resolve_conflict(
                         "has nothing to cover; it is listed again once a review marks its facts",
                         status_code=422,
                     )
+                if {str(fact_id) for fact_id in fact_ids} != set(statuses):
+                    named = {str(fact_id) for fact_id in fact_ids}
+                    raise CogneeValidationError(
+                        message="the conflict does not list the facts this explanation was "
+                        f"written for any more. Listed now and not named: "
+                        f"{sorted(set(statuses) - named)}; named and not listed: "
+                        f"{sorted(named - set(statuses))}. Read the conflict again and send "
+                        "the explanation with its current fact_ids.",
+                        name="ConflictFactsChanged",
+                        status_code=409,
+                    )
                 # An explanation covers every listed fact and rejects none of them. Its text
                 # names the subject and attribute: an indexed text shared by two conflicts
                 # would lose its vector row when either one is rewritten.
                 kept_fact_ids, rejected_fact_ids = sorted(statuses), []
+                kept_fact_texts = sorted({fact_retrieval_text(scope.facts[f]) for f in statuses})
                 fact_statuses = dict.fromkeys(statuses, "current")
                 selected_text = None
                 subject = scope.nodes[stored["about_id"]]["name"]
@@ -221,7 +279,7 @@ async def resolve_conflict(
                     f"explanation): {explanation}"
                 )
             else:
-                kept_fact_ids = []
+                kept_fact_ids, kept_fact_texts = [], []
                 rejected_fact_ids = sorted(fid for fid in statuses if fid != selected_fact_id)
                 fact_statuses = {
                     fid: "current" if fid == selected_fact_id else "superseded" for fid in statuses
@@ -251,6 +309,7 @@ async def resolve_conflict(
                     {_fact_text(scope.facts[fid], scope.nodes) for fid in rejected_fact_ids}
                 ),
                 kept_fact_ids=kept_fact_ids,
+                kept_fact_texts=kept_fact_texts,
                 # Its links are rebuilt from the facts, so the node must agree with them.
                 sources=sorted(_collect_cited_sources(statuses, scope.facts)),
                 values=sorted(_collect_conflict_values(stored["about_id"], statuses, scope)),

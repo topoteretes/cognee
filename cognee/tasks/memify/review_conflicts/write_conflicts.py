@@ -22,6 +22,7 @@ from cognee.modules.graph.utils.fact_conflicts import (
     CONFLICT_CITES,
     CONFLICT_VALUE,
     STATUS_PRECEDENCE,
+    fact_retrieval_text,
     is_user_decision_live,
     read_conflict_marks,
 )
@@ -99,13 +100,17 @@ def _preserve_user_resolutions(to_write: ConflictsToWrite) -> None:
                 # A shown fact the review no longer labels has left the conflict.
                 statuses[fact_id] = reported or held
         rejected = sorted(fid for fid in statuses if fid in rejected_ids)
+        live_kept = sorted(kept_ids & to_write.scope.facts.keys())
         # Every list describes the facts that exist now. A forgotten fact leaves no
         # trace: a stale text would keep rewriting fact hits, a stale chunk sends the
         # conflict back to review on every run, a stale value keeps a deleted node in scope.
         replacement = _rebuild_stored_conflict(
             stored,
             rejected_fact_ids=rejected,
-            kept_fact_ids=sorted(kept_ids & to_write.scope.facts.keys()),
+            kept_fact_ids=live_kept,
+            kept_fact_texts=sorted(
+                {fact_retrieval_text(to_write.scope.facts[fid]) for fid in live_kept}
+            ),
             rejected_fact_texts=sorted(
                 {to_write.scope.facts[fid]["properties"].get("edge_text", "") for fid in rejected}
                 - {""}

@@ -85,6 +85,7 @@ async def _read_user_decisions(graph) -> list[dict]:
                         "rejected_fact_ids",
                         "rejected_fact_texts",
                         "kept_fact_ids",
+                        "kept_fact_texts",
                     )
                 },
             }
@@ -179,6 +180,15 @@ def apply_graph_resolutions(edges: list, resolutions: list[dict]) -> list:
     return result
 
 
+def _with_payload(hit, props: dict):
+    """The hit carrying ``props`` as its payload; the original stays untouched."""
+    if isinstance(hit, dict):
+        return props
+    item = copy(hit)
+    item.payload = props
+    return item
+
+
 def apply_fact_hit_resolutions(hits: list, resolutions: list[dict]) -> list:
     """Replace standalone obsolete EdgeType hits, which otherwise bypass graph marks."""
     replacements: dict[str, set[str]] = {}
@@ -194,13 +204,29 @@ def apply_fact_hit_resolutions(hits: list, resolutions: list[dict]) -> list:
             updated.append(hit)
             continue
         text = "\n".join(sorted(texts))
-        props = {**payload(hit), "text": text, "relationship_name": text}
-        if isinstance(hit, dict):
-            updated.append(props)
-        else:
-            item = copy(hit)
-            item.payload = props
-            updated.append(item)
+        updated.append(
+            _with_payload(hit, {**payload(hit), "text": text, "relationship_name": text})
+        )
+    return updated
+
+
+def attach_fact_hit_explanations(hits: list, explanations: list[dict]) -> list:
+    """Carry an explanation to the standalone EdgeType hits of the facts it covers.
+
+    A hit found by its text alone has no subject, chunk or conflict beside it, so nothing
+    else would state the explanation. It travels as the ``conflicts`` of the hit's payload,
+    where entity and chunk results carry theirs.
+    """
+    covering: dict[str, set[str]] = {}
+    for item in explanations:
+        for text in item["kept_fact_texts"]:
+            covering.setdefault(str(EdgeType.id_for(text)), set()).add(item["text"])
+    updated = []
+    for hit in hits:
+        texts = covering.get(result_id(hit))
+        updated.append(
+            _with_payload(hit, {**payload(hit), "conflicts": sorted(texts)}) if texts else hit
+        )
     return updated
 
 

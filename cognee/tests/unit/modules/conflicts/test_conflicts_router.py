@@ -53,6 +53,7 @@ async def test_http_lists_and_resolves_with_authenticated_user_and_typed_body(mo
             selected_fact_id=fact_id,
             reason="Verified",
             explanation=None,
+            fact_ids=None,
             user=user,
         )
         bad = await client.post(
@@ -63,7 +64,11 @@ async def test_http_lists_and_resolves_with_authenticated_user_and_typed_body(mo
         resolve.reset_mock()
         explained = await client.post(
             f"/api/v1/conflicts/{conflict_id}/resolve",
-            json={"datasetId": str(dataset_id), "explanation": "Both held at different times"},
+            json={
+                "datasetId": str(dataset_id),
+                "explanation": "Both held at different times",
+                "factIds": [str(fact_id)],
+            },
         )
         assert explained.status_code == 200
         resolve.assert_awaited_once_with(
@@ -72,6 +77,7 @@ async def test_http_lists_and_resolves_with_authenticated_user_and_typed_body(mo
             selected_fact_id=None,
             reason=None,
             explanation="Both held at different times",
+            fact_ids=[fact_id],
             user=user,
         )
     listing.assert_awaited_once_with(dataset_id, status="resolved", user=user)

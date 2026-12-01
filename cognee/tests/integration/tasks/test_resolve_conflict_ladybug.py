@@ -23,11 +23,15 @@ from cognee.modules.graph.utils.resolve_edges_to_text import resolve_edges_to_te
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.retrieval import graph_completion_retriever as graph_completion
 from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
+from cognee.modules.retrieval.hybrid.context import format_hybrid_context
 from cognee.modules.retrieval.hybrid.entities import _conflict_explanations, _partition_neighborhood
+from cognee.modules.retrieval.hybrid.facts import select_facts
 from cognee.modules.retrieval.utils.conflict_context import attach_chunk_conflicts
 from cognee.modules.retrieval.utils.resolved_context import (
     apply_fact_hit_resolutions,
     apply_graph_resolutions,
+    attach_fact_hit_explanations,
+    read_user_explanations,
     read_user_resolutions,
     user_resolution_scope,
 )
@@ -312,6 +316,7 @@ async def explained(tmp_path, monkeypatch):
 
     dataset = SimpleNamespace(id=uuid4(), owner_id=uuid4())
     user = SimpleNamespace(id=uuid4())
+    monkeypatch.setattr(methods, "EXPLANATIONS_WRITABLE", True)  # The release that writes them.
     monkeypatch.setattr(storage, "get_unified_engine", engine)
     monkeypatch.setattr(write_conflicts, "get_unified_engine", engine)
     monkeypatch.setattr(graph_completion, "get_unified_engine", engine)
@@ -388,7 +393,11 @@ async def explained(tmp_path, monkeypatch):
         )
         await write_conflicts.write_conflicts([ConflictsToFinalize([reviewed])], ctx)
         result = await methods.resolve_conflict(
-            conflict.id, dataset_id=dataset.id, explanation=explanation, user=user
+            conflict.id,
+            dataset_id=dataset.id,
+            explanation=explanation,
+            fact_ids=[UUID(fact_id) for fact_id in facts],
+            user=user,
         )
 
         async def fact_edges():
@@ -445,6 +454,25 @@ async def test_the_hybrid_entity_helpers_list_the_explanation_for_its_subject(ex
     nodes, edges = await explained.graph.get_neighborhood([subject], depth=1)
     connections = _partition_neighborhood([subject], nodes, edges)[subject]
     assert any(explained.explanation in text for text in _conflict_explanations(connections))
+
+
+@pytest.mark.asyncio
+async def test_hybrid_context_states_the_explanation_when_only_the_covered_claim_is_retrieved(
+    explained,
+):
+    """No entity, chunk or conflict hit: only the vector row of one covered claim survives."""
+    explanations = await read_user_explanations(explained.graph)
+    assert [item["text"] for item in explanations] == [explained.result.text]
+    assert explanations[0]["kept_fact_texts"] == [
+        "Pull request check failed",
+        "Pull request check passed",
+    ]
+    claim = "Pull request check failed"
+    hits = [{"id": str(EdgeType.id_for(claim)), "text": claim}]
+    facts = select_facts(attach_fact_hit_explanations(hits, explanations), set(), 5)
+    context = format_hybrid_context("", {"facts": facts})
+    assert f"- {claim}" in context and explained.explanation in context
+    assert context.count("## Fact conflicts") == 1
 
 
 @pytest.mark.asyncio

@@ -9,13 +9,17 @@ import pytest
 
 from cognee.context_global_variables import current_dataset_id
 from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge, Node
+from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.retrieval.graph_completion_context_extension_retriever import (
     GraphCompletionContextExtensionRetriever,
 )
 from cognee.modules.retrieval.graph_completion_cot_retriever import GraphCompletionCotRetriever
 from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
+from cognee.modules.retrieval.hybrid.context import format_hybrid_context
+from cognee.modules.retrieval.hybrid.facts import select_facts
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.utils.resolved_context import (
+    attach_fact_hit_explanations,
     read_user_explanations,
     read_user_resolutions,
     user_resolution_scope,
@@ -195,3 +199,29 @@ async def test_a_failed_chunk_conflict_read_still_states_the_explanation(monkeyp
     retriever._unified_engine = SimpleNamespace(graph=graph)
     rendered = await retriever.resolve_edges_to_text([_covered_edge()])
     assert rendered.endswith("## Fact conflicts\n- Both held")
+
+
+@pytest.mark.parametrize("as_object", [False, True])
+def test_a_standalone_fact_hit_carries_the_explanation_of_the_fact_it_names(as_object):
+    """The claim and its explanation reach the context when no entity or chunk was retrieved."""
+    failed, passed = "Pull request check failed", "Pull request check passed"
+    explanation = "Explained by user: the check failed first and passed later"
+
+    def hit(text):
+        payload = {"id": str(EdgeType.id_for(text)), "text": text}
+        return SimpleNamespace(id=payload["id"], payload=payload) if as_object else payload
+
+    covering = {"text": explanation, "kept_fact_texts": [failed]}
+    hits = attach_fact_hit_explanations([hit(failed), hit(passed)], [covering])
+    facts = select_facts(hits, set(), 5)
+    assert [fact.get("conflicts") for fact in facts] == [[explanation], None]
+    context = format_hybrid_context("", {"facts": facts})
+    assert f"- {failed}" in context and f"- {passed}" in context
+    assert context.endswith(f"## Fact conflicts\n- {explanation}")
+    assert context.count(explanation) == 1
+
+
+def test_a_fact_hit_no_explanation_covers_is_left_as_it_is():
+    hit = {"id": str(EdgeType.id_for("Alice is CEO")), "text": "Alice is CEO"}
+    other = {"text": "Both held", "kept_fact_texts": ["Bob is CEO"]}
+    assert attach_fact_hit_explanations([hit], [other]) == [hit]

@@ -5,8 +5,6 @@ disagreement as a conflict, but a founding city never changes, so the review can
 winner and leaves the conflict unresolved. cognee.list_conflicts() shows the competing facts
 with their ids; cognee.resolve_conflict() records which one the user accepts. Recall is
 printed before and after the decision, and a second review shows the decision is kept.
-The user then revises the decision with an explanation instead of a fact: both facts
-stand, nothing is rejected, and recall reads them with the explanation.
 
 Requires: LLM_API_KEY. Conflict review needs EDGE_EVIDENCE_ENABLED=true (the default).
 Run: uv run python examples/guides/resolve_conflicts.py
@@ -69,20 +67,6 @@ async def main():
     await cognee.improve(dataset=DATASET, review_conflicts=True)
     kept = (await cognee.list_conflicts(dataset_id))[0]
     print("After another review:", kept.status, "-", kept.selected_fact)
-
-    # 5. Both sources turn out to be right, so the user explains instead of choosing.
-    #    An explanation takes no fact id and rejects nothing; it revises the choice.
-    explained = await cognee.resolve_conflict(
-        conflict.id,
-        dataset_id=dataset_id,
-        explanation="Acme was founded in Berlin and moved its seat to Munich in 2019; "
-        "the speaker bio names the current seat.",
-    )
-    print("Explained:", explained.status, "-", [fact.status for fact in explained.facts])
-    with_explanation = await cognee.recall(
-        QUESTION, query_type=SearchType.GRAPH_COMPLETION, datasets=[DATASET]
-    )
-    print("With the explanation:", with_explanation[0].text)
 
 
 if __name__ == "__main__":
