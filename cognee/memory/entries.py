@@ -264,12 +264,12 @@ def normalize_scope(scope: str | list[str] | None) -> list[str]:
     - ``None`` becomes ``["auto"]``, which ``recall()`` resolves from whether a
       session_id, datasets or dataset_ids, or a query_type were given.
     - ``"all"`` expands to ``graph``, ``session``, ``trace`` and ``session_context``,
-      keeping ``"tools"`` and ``"session_first"`` only when listed with it (``"code"``
-      is dropped).
+      keeping ``"tools"``, ``"code"`` and ``"session_first"`` only when listed with it.
     - ``"tools"`` and ``"code"`` are opt-in and are never added by ``"all"`` or
       ``"auto"``.
-    - ``"session_first"`` is passed through: on a session hit ``recall()`` stops after
-      the session lane, skipping the graph and any source listed after it.
+    - ``"session_first"`` is passed through: ``recall()`` runs the session lane first,
+      then the graph, then the other sources, whatever order they were listed in.
+      On a session hit it stops there and skips the graph and every other source.
     - ``"graph_context"`` is a deprecated alias of ``"graph"`` and logs a warning.
 
     Raises ``ValueError`` on unknown scope names.
