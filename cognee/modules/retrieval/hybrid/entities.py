@@ -69,14 +69,14 @@ HUB_RELATIONS = 1_000
 # takes the hub's own neighbours nearest the question, read from the hub's edges: of
 # each scored type, as many per hub as the relation candidates the search can show
 # (``facts_reach``). Each type has its own places because every chunk that mentions a
-# hub is near a question about it: under one limit for all types they took every place,
-# their mentions (one text) were shown as one bullet, and the hub's relations to other
-# entities were not read. Measured locally on a simulated graph of 960,000 nodes with
-# one hub of 80,000 relations, 19 questions with known answers, under one limit for all
-# types: 79 right answers and 532 of the 584 edges a whole read shows, median search
-# about 215 ms; the read below gave 48, 441 and about 170 ms. Keeping the floor below
-# per hub showed 534 edges and took 300 ms against 249 ms. A limit per type was measured
-# on a hub with 20,000 entity and 5,000 chunk neighbours: 79 ms a statement against 61.
+# hub is near a question about it: under one limit for all types the chunks took a
+# median of 52 of a hub's 55 places. Measured locally with this statement on a
+# simulated graph of 960,000 nodes with one hub of 80,000 relations, 19 questions with
+# known answers: 79 right answers, median search about 230 ms; the read below gave 47
+# and about 185 ms, a whole read 131 and 4.8 s. With 19,000 chunks that mention the
+# hub: 76 right answers and about 310 ms; the read below gave 46 and about 210 ms.
+# Taking the floor below (1,000) of each type per hub gave 80 right answers at about
+# 280 ms, so the limit stays at what the search can show.
 #
 # Everywhere else, and for a search scoped to a node set, the nearest nodes of the whole
 # dataset are taken, connected to the hub or not: of each scored collection (entities,

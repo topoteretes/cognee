@@ -41,14 +41,16 @@ def _graph_engine(provider: str = "postgres_demo", database: str = "shared", sch
     )
 
 
-def _vector_engine(database: str = "shared", schema: str = "", handler: str = "pgvector"):
+def _vector_engine(
+    database: str = "shared", schema: str = "", handler: str = "pgvector", username: str = "u"
+):
     return create_vector_engine(
         vector_db_provider="pgvector",
         vector_db_url="",
         vector_db_name=database,
         vector_db_host="db.local",
         vector_db_port="5432",
-        vector_db_username="u",
+        vector_db_username=username,
         vector_db_password="p",
         vector_dataset_database_handler=handler,
         vector_db_schema=schema,
@@ -138,3 +140,14 @@ async def test_a_postgres_pair_in_two_databases_gets_no_hybrid_search(monkeypatc
 
     assert not unified.has_capability(EngineCapability.HYBRID_SEARCH)
     assert not unified.has_capability(EngineCapability.HYBRID_WRITE)
+
+
+@pytest.mark.asyncio
+async def test_a_postgres_pair_with_two_users_gets_no_hybrid_search(monkeypatch):
+    """The join runs on the graph's connection, so the graph's user must be the one
+    that reads the vector tables."""
+    from cognee.infrastructure.databases.unified.capabilities import EngineCapability
+
+    unified = await _unified_engine(monkeypatch, _graph_engine(), _vector_engine(username="other"))
+
+    assert not unified.has_capability(EngineCapability.HYBRID_SEARCH)

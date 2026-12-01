@@ -145,15 +145,27 @@ def decode_json(value: Any) -> Any:
 # cannot fail it. DISTINCT: a neighbour joined to the node by several edges is scored
 # once per edge, and must take one place of the limit, not one per edge. The table and
 # the cast type come from the vector adapter, never from a caller.
+#
+# OFFSET 0 keeps the join in a subquery that is planned before the limit is seen, so
+# each neighbour is looked up by its id. With the limit directly on the join, Postgres
+# can instead sort a whole vector table by distance and check every row against the
+# node's neighbours. Measured for one statement, with the same rows returned: 522 ms
+# without it and 285 ms with it on a hub with 19,000 chunk neighbours, 14.1 s and 1.9 s
+# on a hub with 1 million relations (past ``_BOUNDED_READ_TIMEOUT_MS`` on a slower
+# machine). The tables of a test are too small for the other plan, so no test holds
+# this in place.
 _NEAREST_NEIGHBORS_BRANCH = """
-    (SELECT DISTINCT n.uid, v.vector <=> CAST(:q{index} AS {cast_type}) AS distance
-    FROM (
-        SELECT e.source_id AS id FROM kg_edge e WHERE e.target_id = :node
-        UNION ALL
-        SELECT e.target_id FROM kg_edge e WHERE e.source_id = :node
-    ) nb
-    JOIN kg_node n ON n.id = nb.id AND n.type = ANY(:types{index})
-    JOIN {table} v ON v.id = n.uid::uuid
+    (SELECT DISTINCT uid, distance FROM (
+        SELECT n.uid, v.vector <=> CAST(:q{index} AS {cast_type}) AS distance
+        FROM (
+            SELECT e.source_id AS id FROM kg_edge e WHERE e.target_id = :node
+            UNION ALL
+            SELECT e.target_id FROM kg_edge e WHERE e.source_id = :node
+        ) nb
+        JOIN kg_node n ON n.id = nb.id AND n.type = ANY(:types{index})
+        JOIN {table} v ON v.id = n.uid::uuid
+        OFFSET 0
+    ) near
     ORDER BY distance
     LIMIT :limit)
 """

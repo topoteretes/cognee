@@ -111,7 +111,12 @@ nodes those are depends on the stores:
   show (`facts_top_k + entities_top_k * max_edges_per_entity`). Each type has its own
   places, so the chunks that mention a hub, all near a question about it, cannot take
   those of the entities it is related to. The read grows with the hub's relations, not
-  with the dataset. If it fails, the entities of that search are shown without relations;
+  with the dataset. Measured for relations to entities: 180 ms for 80,000 relations,
+  865 ms for 320,000 and 1.9 s for 1 million, which is about 2 ms for every 1,000
+  relations. Each further node type among the hub's neighbours adds to that, and each
+  matched hub is read on its own. Postgres stops the statement after 15 s
+  (`_BOUNDED_READ_TIMEOUT_MS`), and the search then shows its entities without
+  relations. If it fails, the entities of that search are shown without relations;
   the read below does not take its place.
 - **Every other pair of stores, and every search scoped to a node set**: the nodes nearest
   the question in each scored collection of the whole dataset, connected to the hub or

@@ -160,6 +160,22 @@ jobs:
           source .github/scripts/keyless_ci_env.sh
           uv run pytest cognee/tests/e2e/postgres/test_shared_schema_isolation.py -v
 
+      - name: Run Nearest Neighbours Tests
+        env:
+          DB_PROVIDER: postgres
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_USERNAME: cognee
+          DB_PASSWORD: cognee
+          DB_NAME: cognee_db
+          VECTOR_DB_PROVIDER: pgvector
+          GRAPH_DATABASE_PROVIDER: postgres
+          GRAPH_DATABASE_URL: "postgresql+asyncpg://cognee:cognee@localhost:5432/cognee_db"
+        shell: bash
+        run: |
+          source .github/scripts/keyless_ci_env.sh
+          uv run pytest cognee/tests/e2e/postgres/test_nearest_neighbors.py -v
+
       - name: Run Postgres Admin Helper Concurrency Tests
         env:
           DB_HOST: localhost

@@ -38,22 +38,24 @@ async def _create_hybrid_adapter(graph_config: dict, vector_config: dict):
 
 
 def _same_postgres_database(graph_engine, vector_engine) -> bool:
-    """Whether the graph and the vectors are Postgres adapters of one database, so one
-    statement can join the graph's edges to the stored vectors.
+    """Whether the graph and the vectors are Postgres adapters of one database with one
+    user, so one statement can join the graph's edges to the stored vectors.
 
     The adapters announce their side of the join with a class attribute. They may be
     pinned to different schemas of the database: the vector tables carry their schema
-    in the SQL.
+    in the SQL. The user must be the same because the statement runs on the graph's
+    connection and reads the vector tables.
     """
     if not getattr(graph_engine, "supports_nearest_neighbors", False):
         return False
     if not getattr(vector_engine, "supports_scoring_tables", False):
         return False
     graph_url, vector_url = graph_engine.engine.url, vector_engine.engine.url
-    return (graph_url.host, graph_url.port, graph_url.database) == (
+    return (graph_url.host, graph_url.port, graph_url.database, graph_url.username) == (
         vector_url.host,
         vector_url.port,
         vector_url.database,
+        vector_url.username,
     )
 
 
