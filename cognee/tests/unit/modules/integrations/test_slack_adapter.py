@@ -103,6 +103,14 @@ def test_the_only_write_scope_is_the_one_answers_need():
     assert "commands" in scopes and "channels:read" in scopes
 
 
+def test_the_bot_scopes_include_channels_join():
+    """Without channels:join a saved public channel nobody invited the app to is refused
+    with a reconnect message (``join_channels``)."""
+    from cognee.modules.integrations.slack import oauth
+
+    assert "channels:join" in oauth._BOT_SCOPES.split(",")
+
+
 @pytest.mark.asyncio
 async def test_forget_related_data_forgets_what_the_user_remembered_from_this_workspace():
     """And the answers recorded for rating under that user."""
