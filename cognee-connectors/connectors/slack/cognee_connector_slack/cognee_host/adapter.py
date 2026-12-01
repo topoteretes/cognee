@@ -178,7 +178,10 @@ class SlackIntegration(OAuthIntegration):
         """
         from cognee_connector_slack.cognee_host.join_channels import join_selected_channels
 
-        stored = set(selected_channels(credential))
+        # Read apart from selected_channels, which refuses a row holding anything but channel
+        # ids: a save overwrites that row, the one way to repair it (GET answers 502 for it).
+        row = (credential.provider_metadata or {}).get(SELECTION_KEY)
+        stored = {item for item in row if isinstance(item, str)} if isinstance(row, list) else set()
         await join_selected_channels(
             credential, [channel for channel in resource_ids if channel not in stored]
         )

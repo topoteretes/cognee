@@ -122,7 +122,36 @@ class FakeSlack:
                 "is_mpim": found.get("is_mpim", False),
                 "is_archived": found.get("is_archived", False),
                 "is_ext_shared": found.get("is_ext_shared", False),
+                "is_pending_ext_shared": found.get("is_pending_ext_shared", False),
             }
+        }
+
+    def _conversations_list(
+        self,
+        types: str = "public_channel",
+        exclude_archived: str = "false",
+        limit: int = 100,
+        cursor: str = "",
+    ) -> dict[str, Any]:
+        """Channels of the asked types, a page at a time. A private channel is listed only
+        when the app is in it; docs.slack.dev does not say what else decides that."""
+        wanted = types.split(",")
+        listed = [
+            self._conversations_info(channel_id)["channel"]
+            for channel_id, found in self.channels.items()
+            if (
+                "private_channel" in wanted and found["is_member"]
+                if found.get("is_private")
+                else "public_channel" in wanted
+            )
+            and not (exclude_archived == "true" and found.get("is_archived"))
+        ]
+        start = int(cursor or 0)
+        following = start + self.page_limit
+        next_cursor = str(following) if following < len(listed) else ""
+        return {
+            "channels": listed[start:following],
+            "response_metadata": {"next_cursor": next_cursor},
         }
 
     def _conversations_join(self, channel: str) -> dict[str, Any]:

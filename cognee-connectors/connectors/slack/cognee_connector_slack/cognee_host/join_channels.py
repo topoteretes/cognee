@@ -12,6 +12,7 @@ import logging
 from typing import Any
 
 import aiohttp
+from cognee.modules.integrations.ingestion import RateLimitedError
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
 from cognee.modules.integrations.outbound import require_outbound_http
 
@@ -37,10 +38,13 @@ async def join_selected_channels(credential: IntegrationCredential, channel_ids:
     """Make the app a member of each channel in ``channel_ids``, the ones a save adds.
 
     Raises ``SlackChannelSelectionError`` naming every channel that cannot be joined, before
-    any join; or the channel whose join Slack refused once earlier ones are joined (the app
-    stays in those, and a save sent again finds it a member). Any other failure propagates.
+    any join; or the channel whose join Slack refused or failed once earlier ones are joined
+    (the app stays in those, and a save sent again finds it a member), naming those too. A
+    rate limit is ``RateLimitedError`` (the router answers 429 with Slack's ``Retry-After``).
+    Any other failure propagates.
     """
     from cognee_connector_slack.cognee_host.adapter import _picker_client, access_token_for
+    from cognee_connector_slack.source import SlackAPIError, SlackRateLimitedError
 
     if not channel_ids:
         return
@@ -48,9 +52,17 @@ async def join_selected_channels(credential: IntegrationCredential, channel_ids:
     client = _picker_client(await access_token_for(credential))
 
     async def call(method: str, **params: Any) -> dict[str, Any]:
-        return await asyncio.to_thread(client.call, method, **params)
+        try:
+            return await asyncio.to_thread(client.call, method, **params)
+        except SlackRateLimitedError as error:
+            raise RateLimitedError(
+                f"Slack {method} is rate limited", retry_after=error.retry_after
+            ) from None
 
-    checks = {channel_id: await _describe(call, channel_id) for channel_id in sorted(channel_ids)}
+    known = await _list_channels(call)
+    checks = {
+        channel_id: await _describe(call, channel_id, known) for channel_id in sorted(channel_ids)
+    }
     refused = [f"{check.label} {check.refusal}" for check in checks.values() if check.refusal]
     if refused:
         raise SlackChannelSelectionError("Slack channel " + "; ".join(refused) + ".")
@@ -64,15 +76,56 @@ async def join_selected_channels(credential: IntegrationCredential, channel_ids:
         raise SlackChannelSelectionError(
             "Reconnect Slack to identify the user authorizing channel access."
         )
-    for channel_id in to_join:
-        if await _join(call, channel_id, to_join):
-            await _post_notice(credential, channel_id, installer)
+    joined: list[str] = []
+    for channel_id, label in to_join.items():
+        try:
+            if await _join(call, channel_id, to_join):
+                joined.append(label)
+                await _post_notice(credential, channel_id, installer)
+        except SlackAPIError as error:
+            if not joined:
+                raise
+            # The cause stays in the log; the person is told what is already done.
+            logger.warning("Slack join of %s failed after joining %s: %s", label, joined, error)
+            raise SlackChannelSelectionError(
+                f"Slack failed while Cognee was joining {label}. Cognee already joined "
+                f"{', '.join(joined)} and said so in the channel; save again to finish."
+            ) from error
 
 
-async def _describe(call: SlackCall, channel_id: str) -> ChannelCheck:
+async def _list_channels(call: SlackCall) -> dict[str, dict[str, Any]]:
+    """Every channel the app can see, archived ones too, by id, from one paginated listing.
+
+    The channel objects carry what ``check_channel`` reads, so a save asks Slack once per
+    page of 200 (the size its docs recommend) instead of once per channel it adds; only a
+    channel the listing lacks (a private one the app is not in, a deleted one) is described
+    on its own.
+    """
+    known: dict[str, dict[str, Any]] = {}
+    cursor = ""
+    while True:
+        params: dict[str, Any] = {
+            "types": "public_channel,private_channel",
+            "exclude_archived": "false",
+            "limit": 200,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        answer = await call("conversations.list", **params)
+        known.update({channel["id"]: channel for channel in answer.get("channels") or []})
+        cursor = (answer.get("response_metadata") or {}).get("next_cursor") or ""
+        if not cursor:
+            return known
+
+
+async def _describe(
+    call: SlackCall, channel_id: str, known: dict[str, dict[str, Any]]
+) -> ChannelCheck:
     """The verdict on the channel; one Slack does not know is refused under its bare id."""
     from cognee_connector_slack.source import SlackAPIError
 
+    if channel_id in known:
+        return check_channel(channel_id, known[channel_id])
     try:
         answer = await call("conversations.info", channel=channel_id)
     except SlackAPIError as error:

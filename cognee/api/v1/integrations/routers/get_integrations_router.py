@@ -1263,12 +1263,7 @@ def get_integrations_router():
         except ResourceParentError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
         except RateLimitedError as error:
-            # Never waited out inside the request: the client is told when to try again.
-            raise HTTPException(
-                status_code=429,
-                detail=f"{provider} is limiting requests; try again shortly",
-                headers={"Retry-After": str(error.retry_after)} if error.retry_after else None,
-            )
+            raise _rate_limited_http_error(provider, error)
         except Exception:
             logger.exception("Could not list %s resources for user %s", provider, user.id)
             raise HTTPException(status_code=502, detail=f"Could not list {provider} resources")
@@ -1300,19 +1295,32 @@ def get_integrations_router():
             selected=selected,
         )
 
+    def _rate_limited_http_error(provider: str, error) -> HTTPException:
+        """Never waited out inside the request: the client is told when to try again."""
+        return HTTPException(
+            status_code=429,
+            detail=f"{provider} is limiting requests; try again shortly",
+            headers={"Retry-After": str(error.retry_after)} if error.retry_after else None,
+        )
+
     async def _validate_selection_or_http_error(integration, credential, resource_ids):
         """Ask the provider to check a selection, mapped like the listing route's errors.
 
-        A refused selection is 422 with the provider's message. A connection that is no
-        longer active is 404, as on the progress route; outbound HTTP switched off is 503;
-        any other provider failure (a refused token, the network, a 5xx) is 502 as when
-        listing resources, with a fixed message and the cause in the server log only.
+        A refused selection is 422 with the provider's message. A rate limit is 429 with the
+        provider's ``Retry-After``. A connection that is no longer active is 404, as on the
+        progress route; outbound HTTP switched off is 503; any other provider failure (a
+        refused token, the network, a 5xx) is 502 as when listing resources, with a fixed
+        message and the cause in the server log only.
         """
+        from cognee.modules.integrations.ingestion import RateLimitedError
+
         provider = integration.provider
         try:
             await integration.validate_resource_selection(credential, resource_ids)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
+        except RateLimitedError as error:
+            raise _rate_limited_http_error(provider, error) from None
         except CredentialInactiveError:
             raise HTTPException(status_code=404, detail=f"{provider} is not connected") from None
         except OutboundHttpDisabledError as error:

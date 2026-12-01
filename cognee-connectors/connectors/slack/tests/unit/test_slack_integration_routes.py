@@ -530,7 +530,7 @@ def test_a_channel_still_selected_is_not_joined_again_after_the_app_was_removed(
     response, written, _ = save(client, make_credential(["C2"]), ["C2", "C1"], fake)
 
     assert response.status_code == 200
-    assert fake.methods() == ["conversations.info"]
+    assert fake.methods() == ["conversations.list"]
     assert written == [{"selected_channels": ["C2", "C1"]}]
 
 
@@ -697,17 +697,140 @@ def test_an_answer_about_another_channel_answers_502_and_joins_nothing(client):
     notices.assert_not_awaited()
 
 
-def test_a_slack_outage_while_checking_answers_502_and_joins_nothing(client):
+@pytest.mark.parametrize("method", ["conversations.list", "conversations.info"])
+def test_a_slack_outage_while_checking_answers_502_and_joins_nothing(client, method):
     from cognee_connector_slack.source import SlackUnavailableError
 
     fake = workspace()
-    fake.fail("conversations.info", SlackUnavailableError("conversations.info", "http_503"))
+    _private(fake)  # Not listed, so the app asks about it on its own.
+    fake.fail(method, SlackUnavailableError(method, "http_503"))
     response, written, notices = save(client, make_credential([]), ["C2"], fake)
 
     assert response.status_code == 502
     assert joined(fake) == []
     assert written == []
     notices.assert_not_awaited()
+
+
+def test_a_save_describes_every_added_channel_from_the_listing_not_one_call_each(client):
+    fake = FakeSlack(page_limit=2)
+    ids = [f"C1{number}" for number in range(5)]
+    for channel_id in ids:
+        fake.add_channel(channel_id, f"open-{channel_id.lower()}", is_member=False)
+    response, _written, notices = save(client, make_credential([]), ids, fake)
+
+    assert response.status_code == 200
+    assert fake.methods().count("conversations.list") == 3  # Six channels, two to a page.
+    assert "conversations.info" not in fake.methods()
+    assert sorted(joined(fake)) == ids
+    assert notices.await_count == 5
+
+
+def test_a_channel_the_listing_lacks_is_described_on_its_own(client):
+    """Slack does not list a private channel the app is not in; its own answer refuses it."""
+    fake = workspace()
+    _private(fake)
+    response, written, _ = save(client, make_credential([]), ["C2"], fake)
+
+    assert response.status_code == 422 and "private" in response.json()["detail"]
+    assert fake.methods() == ["conversations.list", "conversations.info"]
+    assert written == []
+
+
+def _limited(method):
+    from cognee_connector_slack.source import SlackRateLimitedError
+
+    return SlackRateLimitedError(method, retry_after=7)
+
+
+@pytest.mark.parametrize(
+    "method", ["conversations.list", "conversations.info", "conversations.join"]
+)
+def test_a_slack_rate_limit_answers_429_with_slacks_retry_after_and_stores_nothing(client, method):
+    fake = workspace()
+    if method == "conversations.info":
+        _private(fake)  # C2 is not listed, so the app asks about it on its own.
+    fake.fail(method, _limited(method))
+    response, written, _ = save(client, make_credential([]), ["C2", "C3"], fake)
+
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "7"
+    assert written == []
+
+
+def test_a_rate_limit_after_some_joins_keeps_them_and_a_save_sent_again_finishes(client):
+    fake = workspace()
+    fake.fail("conversations.join", _limited("conversations.join"), after=1)
+    response, written, _ = save(client, make_credential([]), ["C2", "C3"], fake)
+
+    assert response.status_code == 429 and written == []
+    assert fake.channels["C2"]["is_member"] and not fake.channels["C3"]["is_member"]
+    fake.heal()
+    response, written, notices = save(client, make_credential([]), ["C2", "C3"], fake)
+    assert response.status_code == 200
+    assert written == [{"selected_channels": ["C2", "C3"]}]
+    notices.assert_awaited_once()  # C3's: C2 was told already.
+
+
+def test_a_slack_failure_after_some_joins_says_which_channels_are_already_joined(client):
+    from cognee_connector_slack.source import SlackUnavailableError
+
+    fake = workspace()
+    fake.fail(
+        "conversations.join", SlackUnavailableError("conversations.join", "http_503"), after=1
+    )
+    response, written, notices = save(client, make_credential([]), ["C2", "C3"], fake)
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "joining #design (C3)" in detail and "already joined #random (C2)" in detail
+    assert written == []
+    notices.assert_awaited_once()
+
+
+def test_a_slack_failure_on_the_first_join_stays_a_502(client):
+    from cognee_connector_slack.source import SlackUnavailableError
+
+    fake = workspace()
+    fake.fail("conversations.join", SlackUnavailableError("conversations.join", "http_503"))
+    response, written, notices = save(client, make_credential([]), ["C2", "C3"], fake)
+
+    assert response.status_code == 502 and "already joined" not in response.text
+    assert written == []
+    notices.assert_not_awaited()
+
+
+def test_a_save_repairs_a_stored_selection_that_holds_something_that_is_not_a_channel_id(
+    client,
+):
+    """GET answers 502 for such a row, so the save that overwrites it is the way out."""
+    fake = workspace()
+    response, written, notices = save(client, make_credential(["not-an-id", "C1"]), ["C1"], fake)
+
+    assert response.status_code == 200
+    assert written == [{"selected_channels": ["C1"]}]
+    notices.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored, added",
+    [
+        (["not-an-id", "C1"], ["C2"]),
+        ("C1", ["C1", "C2"]),
+        ([5, "C1"], ["C2"]),
+        (None, ["C1", "C2"]),
+    ],
+)
+async def test_a_stored_selection_is_read_leniently_to_find_the_channels_a_save_adds(stored, added):
+    credential = make_credential()
+    credential.provider_metadata["selected_channels"] = stored
+    with patch(
+        "cognee_connector_slack.cognee_host.join_channels.join_selected_channels", AsyncMock()
+    ) as join:
+        await SlackIntegration().validate_resource_selection(credential, ["C1", "C2"])
+
+    join.assert_awaited_once_with(credential, added)
 
 
 def test_a_save_with_outbound_http_disabled_answers_503_and_calls_no_slack(client, monkeypatch):
@@ -731,7 +854,7 @@ def test_a_connection_without_an_installer_saves_channels_the_app_is_already_in(
 
     assert response.status_code == 200
     assert written == [{"selected_channels": ["C1"]}]
-    assert fake.methods() == ["conversations.info"]
+    assert fake.methods() == ["conversations.list"]
     notices.assert_not_awaited()
 
 
