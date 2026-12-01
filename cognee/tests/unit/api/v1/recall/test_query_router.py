@@ -153,6 +153,57 @@ GOLDEN = [
     ("Refactor plan for the billing service", SearchType.HYBRID_COMPLETION),
     ("What are the best practices for onboarding new hires?", SearchType.HYBRID_COMPLETION),
     ("Who did the code review for PR 12?", SearchType.HYBRID_COMPLETION),
+    # Chinese queries (issue #6990): the same four rules with Chinese
+    # alternatives, each holding its English counterpart's precision bar.
+    # No new rules, so the precedence above is unchanged.
+    # count_question: a measure word after 多少, an aggregate marker, or 总数是多少
+    ("一共有多少条订单", SearchType.BROAD),
+    ("系统里有多少个用户", SearchType.BROAD),
+    ("多少份文档通过了审批", SearchType.BROAD),
+    ("总共有多少位客户", SearchType.BROAD),
+    ("这个月的订单总数是多少", SearchType.BROAD),
+    # time_scoped_question: an absolute date tied to a relation word
+    ("2024年3月之前有哪些订单", SearchType.TEMPORAL),
+    ("2019年以来销量怎么样", SearchType.TEMPORAL),
+    ("从2020年到2024年之间的变化", SearchType.TEMPORAL),
+    ("截至2024年6月的合规状态", SearchType.TEMPORAL),
+    ("1990年代以来的政策变化", SearchType.TEMPORAL),
+    ("2019年到2021年发生了什么", SearchType.TEMPORAL),
+    # code_question: a code verb next to an identifier, or an identifier asked about
+    ("哪些函数调用了 parse_config", SearchType.CODE),
+    # No space before the identifier: `\b` can never match inside Chinese, so
+    # this is the case the `_IDENTIFIER` lookbehind exists for (cf. #5428).
+    ("哪些函数调用了parse_config", SearchType.CODE),
+    ("parse_config 被谁调用", SearchType.CODE),
+    ("getUser 在哪里定义", SearchType.CODE),
+    ("谁引用了 CodeRetriever", SearchType.CODE),
+    ("哪些类继承了 BaseRetriever", SearchType.CODE),
+    ("parse_config 的调用者有哪些", SearchType.CODE),
+    # coding_rules_intent: the compound noun, never a bare 编码
+    ("这个仓库的编码规范是什么", SearchType.CODING_RULES),
+    ("给我看代码审查清单", SearchType.CODING_RULES),
+    ("代码风格指南在哪里", SearchType.CODING_RULES),
+    # Chinese negatives: bare 多少 asks amounts, a year that names a thing has
+    # no relation word, a code verb without an identifier is prose — and 编码
+    # also means character encoding, so `UTF-8 是什么编码标准` stays default.
+    ("这个套餐多少钱", SearchType.HYBRID_COMPLETION),
+    ("总共多少钱", SearchType.HYBRID_COMPLETION),
+    ("预算大概是多少", SearchType.HYBRID_COMPLETION),
+    ("无论多少都要做完", SearchType.HYBRID_COMPLETION),
+    ("差不多就行", SearchType.HYBRID_COMPLETION),
+    ("2019年的报告讲了什么", SearchType.HYBRID_COMPLETION),
+    ("2024年3月1日的会议记录", SearchType.HYBRID_COMPLETION),
+    ("2024年Q3的营收如何", SearchType.HYBRID_COMPLETION),
+    ("谁调用了会议室", SearchType.HYBRID_COMPLETION),
+    ("这个函数在哪里定义", SearchType.HYBRID_COMPLETION),
+    ("调用中心的培训材料", SearchType.HYBRID_COMPLETION),
+    ("引用率最高的论文", SearchType.HYBRID_COMPLETION),
+    ("订单什么时候发货", SearchType.HYBRID_COMPLETION),
+    ("总结一下玛丽·居里的成就", SearchType.HYBRID_COMPLETION),
+    ("为什么部署失败了", SearchType.HYBRID_COMPLETION),
+    ("怎么重置密码", SearchType.HYBRID_COMPLETION),
+    ("项目概览", SearchType.HYBRID_COMPLETION),
+    ("UTF-8 是什么编码标准", SearchType.HYBRID_COMPLETION),
 ]
 
 
@@ -195,6 +246,16 @@ def test_code_wins_over_count():
 def test_count_wins_over_temporal():
     """TEMPORAL only reranks HYBRID's top results, so a dated count is BROAD's."""
     assert route_query("How many incidents happened in 2019?").rule == "count_question"
+
+
+def test_code_wins_over_count_zh():
+    """A counting code question in Chinese is CODE's, like the English one."""
+    assert route_query("有多少个函数调用了 parse_config").rule == "code_question"
+
+
+def test_count_wins_over_temporal_zh():
+    """A dated count in Chinese is BROAD's, like the English one."""
+    assert route_query("2024年之前有多少条订单").rule == "count_question"
 
 
 class TestRouteDecision:
