@@ -683,3 +683,66 @@ def test_default_store_failure_is_reported_and_other_stores_are_left_alone(monke
     }
     _patch_default_store(monkeypatch, "lancedb", None)
     assert asyncio.run(runner._migrate_default_vector_store()) is None
+
+
+def _patch_default_graph(monkeypatch, provider: str, engine):
+    from types import SimpleNamespace
+
+    from cognee.infrastructure.databases.graph import config as graph_config
+    from cognee.modules.migrations import runner
+    from cognee.modules.migrations.versions import postgres_graph_kg_tables
+
+    monkeypatch.setattr(
+        graph_config,
+        "get_graph_config",
+        lambda: SimpleNamespace(graph_database_provider=provider),
+    )
+
+    async def graph_engine():
+        return engine
+
+    monkeypatch.setattr(runner, "get_graph_engine", graph_engine)
+    converted = []
+
+    async def convert_schema(sql_engine):
+        if sql_engine == "broken":
+            raise RuntimeError("no")
+        converted.append(sql_engine)
+
+    monkeypatch.setattr(postgres_graph_kg_tables, "convert_schema", convert_schema)
+    return converted
+
+
+def test_default_postgres_graph_is_converted(monkeypatch):
+    """Under access control no dataset's chain reaches the default graph, so the
+    runner converts it itself; an adapter of another package keeps its tables."""
+    from cognee.modules.migrations import runner
+
+    converted = _patch_default_graph(
+        monkeypatch, "postgres", _Adapter("PostgresDemoAdapter", engine="sql")
+    )
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
+    assert converted == ["sql"]
+
+    converted = _patch_default_graph(
+        monkeypatch, "postgres", _Adapter("AnotherAdapter", engine="sql")
+    )
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
+    assert converted == []
+
+
+def test_default_graph_failure_is_reported_and_other_graphs_are_not_opened(monkeypatch):
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", _Adapter("PostgresDemoAdapter", engine="broken"))
+    assert asyncio.run(runner._migrate_default_graph_store()) == {
+        "database": "default graph store",
+        "result": "failed",
+    }
+
+    async def opened():
+        raise AssertionError("the default graph of another provider is not opened")
+
+    _patch_default_graph(monkeypatch, "ladybug", None)
+    monkeypatch.setattr(runner, "get_graph_engine", opened)
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
