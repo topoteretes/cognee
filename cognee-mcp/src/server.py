@@ -1172,8 +1172,8 @@ def _agent_scoped_default_dataset() -> str:
     # FastMCP 4 / MCP SDK 2.x dropped mcp.server.lowlevel.server.request_ctx;
     # get_context() is the supported accessor for the active request. mcp 2.x
     # also renamed the wire field clientInfo -> client_info. get_context() and
-    # Context.session both raise RuntimeError outside a request (LookupError
-    # kept for defensiveness), which is the "no client identity" fallback.
+    # Context.session both raise RuntimeError outside a request, which is the
+    # "no client identity" case.
     from fastmcp.server.dependencies import get_context
 
     try:
@@ -1181,7 +1181,7 @@ def _agent_scoped_default_dataset() -> str:
         params = getattr(ctx.session, "client_params", None)
         if params and params.client_info and params.client_info.name:
             return f"{_sanitize_client_name(params.client_info.name)}_memory"
-    except (LookupError, RuntimeError):
+    except RuntimeError:
         pass
     return "main_dataset"
 
