@@ -165,12 +165,31 @@ class SlackIntegration(OAuthIntegration):
         """Anything but a channel id (``C…`` or ``G…``): a DM, a name, a lowercase id (G51)."""
         return [resource_id for resource_id in resource_ids if not _CHANNEL.fullmatch(resource_id)]
 
+    async def validate_resource_selection(
+        self, credential: IntegrationCredential, resource_ids: list[str]
+    ) -> None:
+        """Join the public channels this save adds that the app is not in, or refuse the
+        save naming the ones it cannot join (``join_channels``).
+
+        Only the added channels: one still selected that a person removed the app from
+        is not joined back, the sync reports it.
+        """
+        from cognee.modules.integrations.slack.join_channels import join_selected_channels
+
+        stored = set(selected_channels(credential))
+        await join_selected_channels(
+            credential, [channel for channel in resource_ids if channel not in stored]
+        )
+
     async def list_resources(
         self, credential: IntegrationCredential, *, parent: str | None = None
     ) -> list[dict[str, Any]]:
-        """The channels a user can pick for the sync: the ones the app is in, and the
-        selected ones Slack has archived since.
+        """The channels a user can pick for the sync: every public channel, each private
+        channel the app is in, and the selected ones Slack has archived since.
 
+        ``attributes.is_member`` says whether the app is in the channel; saving a public
+        channel it is not in makes it join (``validate_resource_selection``). For an
+        archived channel it is what Slack says, which Slack does not promise to keep.
         Only names the person who connected the workspace may see (``visible_channels``).
         Which channels are synced is this selection's alone: the command allowlist never
         narrows it. The sync checks membership again, for every channel, before it reads one.
@@ -183,11 +202,7 @@ class SlackIntegration(OAuthIntegration):
         refuse_parent(self.provider, parent)
         token = await access_token_for(credential)
         selected = selected_channels(credential)
-        channels = [
-            channel
-            for channel in await visible_channels(credential, token, selected=selected)
-            if channel["is_member"]
-        ]
+        channels = await visible_channels(credential, token, selected=selected)
         listed = {channel["id"] for channel in channels}
         unlisted = [channel for channel in selected if channel not in listed]
         channels += await selected_archived_channels(credential, token, unlisted)
@@ -197,6 +212,7 @@ class SlackIntegration(OAuthIntegration):
                 "name": f"#{channel['name']}",
                 "description": None,
                 "attributes": {
+                    "is_member": channel["is_member"],
                     "is_private": channel["is_private"],
                     "is_archived": channel.get("is_archived", False),
                     "is_shared": channel.get("is_shared", False),
@@ -400,6 +416,7 @@ async def selected_archived_channels(
                     "id": channel_id,
                     "name": info.get("name") or channel_id,
                     "is_private": bool(info.get("is_private")),
+                    "is_member": bool(info.get("is_member")),
                     "is_archived": True,
                 }
             )

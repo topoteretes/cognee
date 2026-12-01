@@ -1,6 +1,6 @@
 """An in-memory Slack Web API, shaped like the methods ``slack_source`` calls.
 
-Copied from cognee.tests.unit.tasks.connectors.fake_slack (cognee dev, 2026-11-12).
+Copied from cognee.tests.unit.tasks.connectors.fake_slack (cognee dev, 2026-12-01).
 
 It follows Slack's documented behaviour where the source depends on it:
 ``conversations.history`` lists top-level messages (and replies also sent to the
@@ -126,6 +126,22 @@ class FakeSlack:
                 "is_ext_shared": found.get("is_ext_shared", False),
             }
         }
+
+    def _conversations_join(self, channel: str) -> dict[str, Any]:
+        """As docs.slack.dev describes it: a member gets ``already_in_channel``, an archived
+        or private channel is refused with Slack's code."""
+        found = self.channels.get(channel)
+        if found is None:
+            raise SlackAPIError("conversations.join", "channel_not_found")
+        if found.get("is_archived"):
+            raise SlackAPIError("conversations.join", "is_archived")
+        if found.get("is_private"):
+            raise SlackAPIError("conversations.join", "method_not_supported_for_channel_type")
+        answer: dict[str, Any] = {"channel": {"id": channel, "name": found["name"]}}
+        if found["is_member"]:
+            answer["warning"] = "already_in_channel"
+        found["is_member"] = True
+        return answer
 
     def _conversations_members(self, channel: str, limit: int, cursor: str = "") -> dict:
         members = self.members.get(channel, [])
