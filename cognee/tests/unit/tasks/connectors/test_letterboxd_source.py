@@ -276,8 +276,7 @@ def test_a_film_removed_from_the_export_is_tombstoned(export_folder):
         "reviews.csv": "Date,Film,Year,Letterboxd URI,Rating,Review,Spoiler,Rewatch\n",
         "diary.csv": "Date,Film,Year,Letterboxd URI,Rating,Rewatch\n",
         "lists/my-favorites.csv": (
-            "List Name,Film,Year,Letterboxd URI\n"
-            "My Favorites,Parasite,2019," + PARASITE_URI + "\n"
+            "List Name,Film,Year,Letterboxd URI\nMy Favorites,Parasite,2019," + PARASITE_URI + "\n"
         ),
     }
     _write(export_folder, parasite_only)

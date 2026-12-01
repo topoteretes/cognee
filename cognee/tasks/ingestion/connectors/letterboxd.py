@@ -281,8 +281,14 @@ def _iter_rows(
         if title or uri:
             record = films_by_uri.setdefault(
                 uri or "",
-                {"title": title, "year": year, "rating": rating,
-                 "review": review, "date": date, "rewatch": rewatch},
+                {
+                    "title": title,
+                    "year": year,
+                    "rating": rating,
+                    "review": review,
+                    "date": date,
+                    "rewatch": rewatch,
+                },
             )
             if review:
                 record["review"] = review
