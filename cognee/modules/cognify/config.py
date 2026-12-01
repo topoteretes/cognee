@@ -23,6 +23,18 @@ class CognifyConfig(BaseSettings):
         default="parallel",
         validation_alias=AliasChoices("COGNIFY_PROCESSING_MODE", "processing_mode"),
     )
+    # Chunks per storage/extraction batch when processing_mode is "sequential" and the call gives
+    # no chunks_per_batch (env: COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH). Default 16: the per-call
+    # storage cost is paid once per 16 chunks; measured 36% faster than 1 on the FR-0026 clean
+    # sample with about 1 GiB more peak memory (run I against run H, 2026-12-01). 1 restores the
+    # one-write-per-chunk behaviour.
+    sequential_chunks_per_batch: int = Field(
+        default=16,
+        ge=1,
+        validation_alias=AliasChoices(
+            "COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH", "sequential_chunks_per_batch"
+        ),
+    )
     # Opt-in contradiction detection (issue #3699). Default OFF so the standard
     # cognify pipeline is unchanged. Tunables gate the verdict and the LLM payload.
     contradiction_detection: bool = False
@@ -53,6 +65,7 @@ class CognifyConfig(BaseSettings):
             "triplet_embedding": self.triplet_embedding,
             "chunks_per_batch": self.chunks_per_batch,
             "processing_mode": self.processing_mode,
+            "sequential_chunks_per_batch": self.sequential_chunks_per_batch,
             "contradiction_detection": self.contradiction_detection,
             "contradiction_confidence_threshold": self.contradiction_confidence_threshold,
             "contradiction_max_facts": self.contradiction_max_facts,

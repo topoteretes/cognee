@@ -346,13 +346,14 @@ def stubbed_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, image_env: Path)
     return calls
 
 
-def _up_args(source: str, image: str | None) -> Any:
+def _up_args(source: str, image: str | None, no_ui: bool = True) -> Any:
     return types.SimpleNamespace(
         sources=[source],
         env_name="team-local",
         http_port=8000,
         debug_port=5678,
         with_ui=False,
+        no_ui=no_ui,
         skip_check=True,
         timeout_seconds=1,
         image=image,
@@ -420,3 +421,69 @@ def test_build_parser_accepts_image_on_up_only() -> None:
     assert parser.parse_args(["up", "--image", "cognee-team:dev"]).image == "cognee-team:dev"
     with pytest.raises(SystemExit):
         parser.parse_args(["down", "--image", "cognee-team:dev"])
+
+
+def test_up_starts_the_ui_profile_by_default_with_the_fork_tag(
+    stubbed_up: dict[str, Any], image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("COGNEE_UI_TAG", raising=False)
+    inspected: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_: Any) -> _Completed:
+        inspected.append(cmd)
+        return _Completed()
+
+    monkeypatch.setattr(team.subprocess, "run", fake_run)
+
+    team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", no_ui=False))
+
+    args, env = stubbed_up["compose"][0]
+    assert args == ["--profile", "ui", "up", "-d"]
+    assert env["COGNEE_UI_TAG"] == "fork"
+    assert ["docker", "image", "inspect", "cognee/cognee-ui:fork"] in inspected
+    assert not any(cmd[:2] == ["docker", "build"] for cmd in inspected)
+
+
+def test_up_builds_the_fork_ui_image_when_it_is_missing(
+    stubbed_up: dict[str, Any], image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("COGNEE_UI_TAG", raising=False)
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_: Any) -> _Completed:
+        commands.append(cmd)
+        return _Completed(returncode=1 if cmd[:3] == ["docker", "image", "inspect"] else 0)
+
+    monkeypatch.setattr(team.subprocess, "run", fake_run)
+
+    team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", no_ui=False))
+
+    build = next(cmd for cmd in commands if cmd[:2] == ["docker", "build"])
+    assert build[2:4] == ["-t", "cognee/cognee-ui:fork"]
+    assert build[-1] == str(team.FRONTEND_DIR)
+    assert stubbed_up["compose"][0][0] == ["--profile", "ui", "up", "-d"]
+
+
+def test_up_never_pulls_or_builds_an_explicit_ui_tag_that_is_missing(
+    stubbed_up: dict[str, Any], image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COGNEE_UI_TAG", "latest")
+    monkeypatch.setattr(team.subprocess, "run", lambda cmd, **_: _Completed(returncode=1))
+
+    with pytest.raises(team.TeamDeployError, match="not present locally"):
+        team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", no_ui=False))
+
+    assert stubbed_up["compose"] == []
+
+
+def test_up_with_no_ui_skips_the_ui_profile_and_the_image_check(
+    stubbed_up: dict[str, Any], image_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_run(cmd: list[str], **_: Any) -> _Completed:
+        raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(team.subprocess, "run", fail_run)
+
+    team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", no_ui=True))
+
+    assert stubbed_up["compose"][0][0] == ["up", "-d"]

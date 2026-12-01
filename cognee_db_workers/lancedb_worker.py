@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
 from .harness import (
     DEFAULT_DISPATCH,
@@ -167,7 +168,10 @@ async def _op_table_delete(registry: HandleRegistry, req: Request):
 
 async def _op_table_optimize(registry: HandleRegistry, req: Request):
     table = registry.get(req.handle_id)
-    await table.optimize()
+    if req.args:
+        await table.optimize(cleanup_older_than=timedelta(seconds=req.args[0]))
+    else:
+        await table.optimize()
 
 
 def _apply_chain(builder, chain_steps):

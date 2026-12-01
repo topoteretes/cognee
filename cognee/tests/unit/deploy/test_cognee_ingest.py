@@ -278,7 +278,7 @@ def test_other_http_errors_still_do_not_echo_the_response_body(
 
 @pytest.mark.parametrize(
     "mode,data,chunks",
-    [("sequential", 20, None), ("sequential", None, 36), ("sequential", 2, 2)],
+    [("sequential", 20, None), ("sequential", 2, None), ("sequential", 2, 2)],
 )
 def test_conflicting_processing_options_are_rejected_before_any_request(
     mode: str, data: int | None, chunks: int | None
@@ -289,7 +289,13 @@ def test_conflicting_processing_options_are_rejected_before_any_request(
 
 @pytest.mark.parametrize(
     "mode,data,chunks",
-    [(None, None, None), ("sequential", None, None), ("sequential", 1, 1), ("parallel", 50, 50)],
+    [
+        (None, None, None),
+        ("sequential", None, None),
+        ("sequential", 1, 1),
+        ("sequential", None, 16),
+        ("parallel", 50, 50),
+    ],
 )
 def test_compatible_processing_options_are_accepted(
     mode: str | None, data: int | None, chunks: int | None
@@ -351,3 +357,144 @@ def test_unrelated_400_detail_is_not_echoed(monkeypatch: pytest.MonkeyPatch) -> 
         post()
     assert str(error.value) == "Remember request failed with HTTP 400."
     assert "/Users/someone" not in str(error.value)
+
+
+# gitleaks preflight allowlist (FR-0026)
+
+import re  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+
+def _matches(regexes: list[str], path: str) -> bool:
+    return any(re.search(regex, path) for regex in regexes)
+
+
+def test_built_in_patterns_are_read_from_the_server_source_without_importing_cognee() -> None:
+    patterns = ingest.built_in_patterns()
+
+    assert {".git/", ".venv/", "venv/", "node_modules/", "__pycache__/"} <= set(patterns)
+    assert ".cogneeignore" not in patterns  # a Name node in the source, not a literal
+
+
+def test_only_directory_rules_become_allowlist_paths(tmp_path: Path) -> None:
+    regexes = ingest.directory_allowlist_regexes(
+        [".local-cache/", ".env", "*.pem", "*.html", "*.tfstate"], tmp_path
+    )
+
+    assert len(regexes) == 1  # file rules are still scanned
+    assert _matches(regexes, f"{tmp_path}/OPENSRC/cognee/.local-cache/uv/a.md")
+    assert not _matches(regexes, f"{tmp_path}/OPENSRC/local-cache/a.md")
+    assert not _matches(regexes, f"{tmp_path}/docs/not.local-cache.md")
+
+
+def test_glob_and_anchored_directory_rules(tmp_path: Path) -> None:
+    regexes = ingest.directory_allowlist_regexes(
+        ["*-worktrees/", "**/build/lib/", "a/b/"], tmp_path
+    )
+
+    assert _matches(regexes, f"{tmp_path}/ProjectMeta-worktrees/x/docs/a.md")
+    assert not _matches(regexes, f"{tmp_path}/ProjectMeta/worktrees-notes/a.md")
+    assert _matches(regexes, f"{tmp_path}/pkg/build/lib/x.py")
+    assert _matches(regexes, f"{tmp_path}/a/b/file.md")  # anchored to the root
+    assert not _matches(regexes, f"{tmp_path}/other/a/b/file.md")
+
+
+def test_a_reincluded_directory_is_not_allowlisted(tmp_path: Path) -> None:
+    regexes = ingest.directory_allowlist_regexes([".cache/", "!.cache/", "dist/"], tmp_path)
+
+    assert not _matches(regexes, f"{tmp_path}/x/.cache/a.md")
+    assert _matches(regexes, f"{tmp_path}/x/dist/a.md")
+
+
+def test_built_in_rules_are_case_insensitive_like_the_server(tmp_path: Path) -> None:
+    regexes = ingest.directory_allowlist_regexes(["node_modules/"], tmp_path, ignore_case=True)
+
+    assert _matches(regexes, f"{tmp_path}/web/Node_Modules/pkg/README.md")
+
+
+def test_config_extends_the_default_ruleset_or_the_sources_own_config(tmp_path: Path) -> None:
+    text, count = ingest.gitleaks_config_text(tmp_path, [".cache/"])
+    assert "useDefault = true" in text
+    assert count >= 2  # built-ins plus the global rule
+
+    (tmp_path / ".gitleaks.toml").write_text("title = 'mine'\n")
+    text, _ = ingest.gitleaks_config_text(tmp_path, [".cache/"])
+    assert "useDefault" not in text
+    assert str(tmp_path / ".gitleaks.toml") in text
+
+
+def test_config_includes_the_target_directorys_own_cogneeignore(tmp_path: Path) -> None:
+    (tmp_path / ".cogneeignore").write_text("scratch/\n*.html\n")
+
+    text, _ = ingest.gitleaks_config_text(tmp_path, [])
+
+    assert "scratch" in text
+    assert "html" not in text
+
+
+def _run_with_exit(monkeypatch: pytest.MonkeyPatch, returncode: int, stderr: str = "") -> list:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(ingest.shutil, "which", lambda _: "/usr/bin/gitleaks")
+
+    def fake_run(cmd: list[str], **_: object) -> types.SimpleNamespace:
+        calls.append(cmd)
+        config = Path(cmd[cmd.index("--config") + 1])
+        assert config.exists()  # present while gitleaks runs
+        return types.SimpleNamespace(returncode=returncode, stderr=stderr, stdout="")
+
+    monkeypatch.setattr(ingest.subprocess, "run", fake_run)
+    return calls
+
+
+def test_scan_passes_a_config_and_removes_it_afterwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _run_with_exit(monkeypatch, 0)
+
+    ingest.run_gitleaks_scan(tmp_path, [".cache/"])
+
+    assert calls[0][:5] == ["gitleaks", "detect", "--source", str(tmp_path), "--no-git"]
+    assert not Path(calls[0][calls[0].index("--config") + 1]).exists()
+
+
+def test_scan_findings_and_tool_errors_both_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run_with_exit(monkeypatch, 1)
+    with pytest.raises(ingest.IngestError, match="potential secrets"):
+        ingest.run_gitleaks_scan(tmp_path, [])
+
+    _run_with_exit(monkeypatch, 126, stderr="bad config")
+    with pytest.raises(ingest.IngestError, match="(?s)failing closed.*bad config"):
+        ingest.run_gitleaks_scan(tmp_path, [])
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks is not installed")
+def test_real_gitleaks_ignores_skipped_directories_but_still_catches_ingested_files(
+    tmp_path: Path,
+) -> None:
+    body = "\n".join("".join(chr(65 + (i * 7 + j * 13) % 26) for j in range(64)) for i in range(8))
+    secret = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n"
+    (tmp_path / ".cache" / "uv").mkdir(parents=True)
+    (tmp_path / ".cache" / "uv" / "fixture.md").write_text(secret)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "clean.md").write_text("# nothing here\n")
+
+    # The secret sits only in a directory cognee skips: the preflight passes.
+    ingest.run_gitleaks_scan(tmp_path, [".cache/"])
+
+    # The same secret in a file cognee would ingest: the preflight blocks.
+    (tmp_path / "docs" / "leak.md").write_text(secret)
+    with pytest.raises(ingest.IngestError, match="potential secrets"):
+        ingest.run_gitleaks_scan(tmp_path, [".cache/"])
+
+    # And without the allowlist the cached file alone would have blocked it.
+    (tmp_path / "docs" / "leak.md").unlink()
+    result = subprocess.run(
+        ["gitleaks", "detect", "--source", str(tmp_path), "--no-git"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1

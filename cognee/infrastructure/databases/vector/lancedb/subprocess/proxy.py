@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing as mp
+from datetime import timedelta
 from typing import Any
 
 import pyarrow as pa
@@ -293,14 +294,19 @@ class RemoteLanceDBTable:
             Request(op=OP_TABLE_DELETE, handle_id=self.handle_id, args=(where_expr,))
         )
 
-    async def optimize(self) -> None:
+    async def optimize(self, cleanup_older_than: timedelta | None = None) -> None:
         """Compact the table (mirrors ``lancedb.AsyncTable.optimize``).
 
         Materializes deletion vectors into clean fragments — lance 0.32 reads
         and merge_inserts can panic on tables carrying fresh deletion vectors,
-        so callers that bulk-delete (e.g. id migrations) compact afterwards."""
+        so callers that bulk-delete (e.g. id migrations) compact afterwards.
+
+        ``cleanup_older_than`` also deletes table versions older than that age
+        (LanceDB's own default keeps 7 days). Sent as seconds so the worker
+        needs no datetime on the wire."""
+        args = () if cleanup_older_than is None else (cleanup_older_than.total_seconds(),)
         await self._session.call_async(
-            Request(op=OP_TABLE_OPTIMIZE, handle_id=self.handle_id, args=())
+            Request(op=OP_TABLE_OPTIMIZE, handle_id=self.handle_id, args=args)
         )
 
     def query(self) -> RemoteQuery:

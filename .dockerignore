@@ -10,6 +10,8 @@ cognee-frontend
 
 examples/python/.dlt
 .venv
+.venv-runtime
+.local-cache
 .github
 
 .idea

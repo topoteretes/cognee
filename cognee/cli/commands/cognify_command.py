@@ -79,9 +79,9 @@ After successful cognify processing, use `cognee search` to query the knowledge 
             "--processing-mode",
             choices=PROCESSING_MODE_CHOICES,
             help=(
-                "'sequential' processes one data item, one chunk batch and one GLiNER runtime "
-                "batch at a time, for low-memory hosts. Default: the COGNIFY_PROCESSING_MODE "
-                "setting (parallel). Cannot be combined with --chunks-per-batch or "
+                "'sequential' processes one data item and one GLiNER runtime batch at a "
+                "time, for low-memory hosts; --chunks-per-batch may be raised with it. Default: "
+                "the COGNIFY_PROCESSING_MODE setting (parallel). Cannot be combined with "
                 "--data-per-batch above 1."
             ),
         )

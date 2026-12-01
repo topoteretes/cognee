@@ -112,9 +112,10 @@ uv run --with keyring distributed/deploy/team/cognee_team.py check
 uv run --with keyring scripts/cognee_ingest.py /sources/1/<subdir> --dataset sync_canary --background
 ```
 
-Optional, only if the merge touched `cognee-frontend`: also build the UI image
-(`docker build -t cognee/cognee-ui:fork cognee-frontend`) and add `--with-ui` to `up` with
-`COGNEE_UI_TAG=fork` set in the shell. The UI is not required to validate a sync.
+If the merge touched `cognee-frontend`, rebuild the UI image first
+(`docker build -t cognee/cognee-ui:fork cognee-frontend`); `up` starts the UI by default and only
+builds the image when no `fork` image exists. The UI is not required to validate a sync
+(`--no-ui` skips it).
 
 Delete the `sync_canary` dataset afterwards. Update the register if the merge changed the fork
 delta.

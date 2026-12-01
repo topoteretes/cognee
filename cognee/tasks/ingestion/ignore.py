@@ -193,6 +193,33 @@ class CogneeIgnore:
         self._rules += _parse_rules(list(exclude or []), REASON_INLINE)
 
         self._skipped: dict[str, dict[str, int]] = {}
+        self._pruned: dict[str, int] = {}
+
+    def _ignored_dir_by(self, parts: tuple[str, ...]) -> _Rule | None:
+        """Like ``_ignored_by`` for a path that is itself a directory."""
+        for depth in range(1, len(parts) + 1):
+            prefix = parts[:depth]
+            decision = None
+            for rule in self._rules:
+                if rule.matches(prefix, True):
+                    decision = rule
+            if decision is not None and not decision.negated:
+                return decision
+        return None
+
+    def should_prune(self, directory: PurePath) -> bool:
+        """True when a walk can skip ``directory`` without listing it.
+
+        Every file below an ignored directory is ignored too (a directory cannot be re-included
+        under an ignored parent), so entering it can only waste time. On a large tree, or a slow
+        mount, listing ``node_modules`` or a package cache is the whole cost of an ingest.
+        """
+        rule = self._ignored_dir_by(directory.relative_to(self._root).parts)
+        if rule is None:
+            return False
+        self._pruned[rule.text] = self._pruned.get(rule.text, 0) + 1
+        logger.debug("Pruning %s (%s: %s)", directory, rule.source, rule.text)
+        return True
 
     def _ignored_by(self, parts: tuple[str, ...]) -> _Rule | None:
         for depth in range(1, len(parts) + 1):
@@ -227,37 +254,62 @@ class CogneeIgnore:
     def summary(self) -> str | None:
         """One-line report of what was skipped, or None when nothing was."""
         total = sum(sum(details.values()) for details in self._skipped.values())
-        if not total:
+        pruned = sum(self._pruned.values())
+        if not total and not pruned:
             return None
-        groups = []
-        for label, details in self._skipped.items():
-            listed = sorted(details)[:_SUMMARY_MAX_LISTED]
-            more = ", ..." if len(details) > _SUMMARY_MAX_LISTED else ""
-            groups.append(f"{sum(details.values())} {label}: {', '.join(listed)}{more}")
-        return f"Skipped {total} file{'' if total == 1 else 's'} ({'; '.join(groups)})"
+        sections = []
+        if total:
+            groups = []
+            for label, details in self._skipped.items():
+                listed = sorted(details)[:_SUMMARY_MAX_LISTED]
+                more = ", ..." if len(details) > _SUMMARY_MAX_LISTED else ""
+                groups.append(f"{sum(details.values())} {label}: {', '.join(listed)}{more}")
+            sections.append(
+                f"Skipped {total} file{'' if total == 1 else 's'} ({'; '.join(groups)})"
+            )
+        if pruned:
+            listed = sorted(self._pruned)[:_SUMMARY_MAX_LISTED]
+            more = ", ..." if len(self._pruned) > _SUMMARY_MAX_LISTED else ""
+            noun = "directory" if pruned == 1 else "directories"
+            text = f"{pruned} ignored {noun} not listed ({', '.join(listed)}{more})"
+            sections.append(text if total else f"Skipped {text}")
+        return "; ".join(sections)
 
 
 _scoped_options: ContextVar[tuple[list[str] | None, bool]] = ContextVar(
     "cognee_ingest_ignore_options", default=(None, True)
 )
+_scoped_documents_only: ContextVar[bool] = ContextVar("cognee_ingest_documents_only", default=False)
 
 
 @contextmanager
-def ingest_ignore_scope(exclude: list[str] | None, use_default_ignores: bool) -> Iterator[None]:
-    """Make ``exclude``/``use_default_ignores`` the defaults of every directory walk inside the block.
+def ingest_ignore_scope(
+    exclude: list[str] | None, use_default_ignores: bool, documents_only: bool = False
+) -> Iterator[None]:
+    """Make the walk options the defaults of every directory walk inside the block.
+
+    ``exclude``/``use_default_ignores`` are the ignore options; ``documents_only`` restricts a
+    directory to its prose files (``.md``, ``.mdx``, ``.html``) wherever it is resolved, so the
+    pipeline's own up-front expansion does not turn every file of a repository into a work item.
 
     The pipeline resolves directories in places that add() does not call directly,
-    so the options travel in a context variable (copied into background tasks).
+    so the options travel in context variables (copied into background tasks).
     """
-    token = _scoped_options.set((exclude, use_default_ignores))
+    options_token = _scoped_options.set((exclude, use_default_ignores))
+    documents_token = _scoped_documents_only.set(documents_only)
     try:
         yield
     finally:
-        _scoped_options.reset(token)
+        _scoped_documents_only.reset(documents_token)
+        _scoped_options.reset(options_token)
 
 
 def scoped_ignore_options() -> tuple[list[str] | None, bool]:
     return _scoped_options.get()
+
+
+def scoped_documents_only() -> bool:
+    return _scoped_documents_only.get()
 
 
 def check_named_file_deny_rules(file_path: str | Path) -> tuple[bool, str, str]:

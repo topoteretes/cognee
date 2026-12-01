@@ -1,3 +1,4 @@
+import importlib
 import logging
 from pathlib import Path, PurePosixPath
 
@@ -481,3 +482,252 @@ def test_ignore_accepts_non_local_roots():
     )
     assert ignore.should_skip(PurePosixPath("bucket/docs/a.pdf")) == (True, REASON_INLINE)
     assert ignore.should_skip(PurePosixPath("bucket/docs/a.wav")) == (True, REASON_DIRECTORY)
+
+
+# The team's global.cogneeignore (FR-0026)
+
+
+def _team_global_ignore(isolated_home: Path, root: Path) -> CogneeIgnore:
+    team_file = (
+        Path(__file__).resolve().parents[5]
+        / "distributed"
+        / "deploy"
+        / "team"
+        / "global.cogneeignore"
+    )
+    (isolated_home / ".cognee").mkdir()
+    (isolated_home / ".cognee" / ".cogneeignore").write_text(team_file.read_text(encoding="utf-8"))
+    return CogneeIgnore(root)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "OPENSRC/cognee/.local-cache/uv/archive-v0/abc/locust/webui/dist/report.html",
+        "proj/.venv-runtime/lib/python3.13/site-packages/pkg/README.md",
+        "proj/myenv/lib/python3.13/site-packages/pkg/README.md",
+        "proj/.tox/py313/lib/README.md",
+        "proj/.pytest_cache/README.md",
+        "proj/.mypy_cache/3.13/index.html",
+        "proj/htmlcov/index.html",
+        "OPENSRC/visa/build/lib/pkg/rules/scoring.md",
+        "ProjectMeta-worktrees/td-0071-2026-11-13T19-19-58/docs/a.md",
+        "proj/.terraform/providers/README.md",
+        "proj/infra/prod.tfstate",
+        "proj/infra/prod.tfstate.backup",
+    ],
+)
+def test_team_global_ignore_skips_environments_and_caches(isolated_home, root, relative):
+    ignore = _team_global_ignore(isolated_home, root)
+
+    assert ignore.should_skip(root / relative)[0] is True
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "OPENSRC/Laptop-Setup/ohmyzsh/plugins/virtualenv/README.md",
+        "proj/docs/build/guide.md",
+        "proj/docs/dist/notes.md",
+        "proj/README.md",
+    ],
+)
+def test_team_global_ignore_keeps_legitimate_documents(isolated_home, root, relative):
+    ignore = _team_global_ignore(isolated_home, root)
+
+    assert ignore.should_skip(root / relative) == (False, "")
+
+
+# Directory pruning (FR-0026): ignored directories are never entered
+
+
+def test_should_prune_ignored_directories_but_not_others(root):
+    ignore = CogneeIgnore(root, exclude=["scratch/", "!keep/"])
+
+    assert ignore.should_prune(root / "node_modules") is True  # built-in
+    assert ignore.should_prune(root / "pkg" / "node_modules") is True  # at any depth
+    assert ignore.should_prune(root / "scratch") is True
+    assert ignore.should_prune(root / "docs") is False
+    assert ignore.should_prune(root / "keep") is False
+
+
+def test_a_directory_named_like_a_file_rule_is_still_judged_like_the_files_inside(root):
+    ignore = CogneeIgnore(root, exclude=["!notes/", "*.log"])
+
+    assert ignore.should_prune(root / "notes") is False
+    assert ignore.should_prune(root / "app.log") is True  # same verdict should_skip gives
+
+
+def test_pruning_matches_the_per_file_verdict_for_every_file_below(tree_with_ignored_dirs):
+    base, ignore = tree_with_ignored_dirs
+    pruned = {p for p in base.rglob("*") if p.is_dir() and ignore.should_prune(p)}
+
+    for file in base.rglob("*"):
+        if file.is_file() and any(parent in pruned for parent in file.parents):
+            assert ignore.should_skip(file)[0] is True
+
+
+@pytest.fixture
+def tree_with_ignored_dirs(root):
+    _touch(
+        root,
+        "docs/a.md",
+        "node_modules/pkg/README.md",
+        "node_modules/pkg/deep/more/README.md",
+        ".local-cache/uv/archive/README.md",
+        "app/.venv/lib/site/README.md",
+        "app/guide.md",
+    )
+    (root / ".cogneeignore").write_text(".local-cache/\n")
+    return root, CogneeIgnore(root)
+
+
+def test_the_walk_never_enters_ignored_directories(tree_with_ignored_dirs, monkeypatch):
+    module = importlib.import_module("cognee.tasks.ingestion.resolve_data_directories")
+
+    base, ignore = tree_with_ignored_dirs
+    entered: list[str] = []
+    real_walk = module.os.walk
+
+    def recording_walk(path, *args, **kwargs):
+        for current, dirs, files in real_walk(path, *args, **kwargs):
+            entered.append(current)
+            yield current, dirs, files
+
+    monkeypatch.setattr(module.os, "walk", recording_walk)
+
+    found = sorted(
+        p.relative_to(base).as_posix() for p in module.iter_repository_files(base, True, ignore)
+    )
+
+    assert not any("node_modules" in e or ".local-cache" in e or ".venv" in e for e in entered)
+    assert "docs/a.md" in found and "app/guide.md" in found
+    assert not any("node_modules" in f or ".local-cache" in f for f in found)
+
+
+def test_the_walk_without_an_ignore_still_lists_everything(tree_with_ignored_dirs):
+    module = importlib.import_module("cognee.tasks.ingestion.resolve_data_directories")
+
+    base, _ = tree_with_ignored_dirs
+
+    found = {p.relative_to(base).as_posix() for p in module.iter_repository_files(base, True)}
+
+    assert "node_modules/pkg/README.md" in found
+
+
+def test_listing_gives_the_same_files_as_before_and_reports_pruned_directories(
+    tree_with_ignored_dirs, caplog
+):
+    module = importlib.import_module("cognee.tasks.ingestion.resolve_data_directories")
+
+    base, _ = tree_with_ignored_dirs
+    with caplog.at_level(logging.INFO):
+        listed = module.list_local_directory_files(base, ingesting=False)
+        ignore = CogneeIgnore(base)
+        list(module.iter_repository_files(base, True, ignore))
+
+    assert sorted(Path(p).relative_to(base).as_posix() for p in listed) == [
+        "app/guide.md",
+        "docs/a.md",
+    ]
+    summary = ignore.summary()
+    assert summary is not None and summary.startswith("Skipped ")
+    assert "ignored directories not listed" in summary
+
+
+# The pre-ingest update check (FR-0026): documents-only reads prose only, and a vanished file
+# does not abort the request
+
+
+def test_update_check_lists_only_prose_files_for_a_documents_only_ingest(root, monkeypatch):
+    from cognee.tasks.ingestion.refuse_changed_existing_documents import _local_files
+
+    _touch(root, "docs/a.md", "docs/b.mdx", "docs/c.html", "src/app.py", "data/db.sqlite", "x.json")
+    monkeypatch.setenv("COGNEE_STRICT_INGEST_PATHS", "false")
+
+    everything = {p.relative_to(root).as_posix() for p in _local_files(root)}
+    prose = {p.relative_to(root).as_posix() for p in _local_files(root, documents_only=True)}
+
+    assert {"src/app.py", "data/db.sqlite", "x.json"} <= everything
+    assert prose == {"docs/a.md", "docs/b.mdx", "docs/c.html"}
+
+
+@pytest.mark.asyncio
+async def test_update_check_skips_a_file_that_vanished_after_listing(root, monkeypatch):
+    module = importlib.import_module("cognee.tasks.ingestion.refuse_changed_existing_documents")
+    _touch(root, "keep.md")
+    gone = root / "databases" / "cache.db-shm"  # listed, then removed before it was read
+    monkeypatch.setattr(
+        module, "_local_files", lambda item, documents_only=False: [gone, root / "keep.md"]
+    )
+
+    by_location, by_name = await module._origins([str(root)], documents_only=True)
+
+    assert list(by_location) == [(root / "keep.md").as_uri()]
+    assert by_name == {}
+
+
+def test_team_global_ignore_skips_the_hosts_own_cognee_runtime_directory(isolated_home, root):
+    ignore = _team_global_ignore(isolated_home, root)
+
+    assert ignore.should_skip(root / "OPENSRC/cognee/.cognee_system/databases/cache.db-shm")[0]
+
+
+# documents_only travels in the ingest scope (FR-0026): the pipeline's up-front expansion of a
+# directory must not turn every file of a repository into a work item
+
+
+@pytest.mark.asyncio
+async def test_scope_makes_a_directory_resolve_to_prose_only(root, monkeypatch):
+    from cognee.tasks.ingestion.ignore import ingest_ignore_scope
+
+    module = importlib.import_module("cognee.tasks.ingestion.resolve_data_directories")
+    _touch(root, "docs/a.md", "docs/b.mdx", "docs/c.html", "src/app.py", "data/x.json")
+    monkeypatch.setenv("COGNEE_STRICT_INGEST_PATHS", "false")
+
+    with ingest_ignore_scope(None, True, documents_only=True):
+        resolved = await module.resolve_data_directories([str(root)])
+
+    assert _names(resolved, root) == ["docs/a.md", "docs/b.mdx", "docs/c.html"]
+
+
+@pytest.mark.asyncio
+async def test_without_the_scope_a_directory_still_resolves_to_every_file(root, monkeypatch):
+    module = importlib.import_module("cognee.tasks.ingestion.resolve_data_directories")
+    _touch(root, "docs/a.md", "src/app.py")
+    monkeypatch.setenv("COGNEE_STRICT_INGEST_PATHS", "false")
+
+    resolved = await module.resolve_data_directories([str(root)])
+
+    assert "src/app.py" in _names(resolved, root)
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_argument_wins_over_the_scope(root, monkeypatch):
+    from cognee.tasks.ingestion.ignore import ingest_ignore_scope
+
+    module = importlib.import_module("cognee.tasks.ingestion.resolve_data_directories")
+    _touch(root, "docs/a.md", "src/app.py")
+    monkeypatch.setenv("COGNEE_STRICT_INGEST_PATHS", "false")
+
+    with ingest_ignore_scope(None, True, documents_only=True):
+        everything = await module.resolve_data_directories([str(root)], documents_only=False)
+
+    assert "src/app.py" in _names(everything, root)
+
+
+def test_the_scope_is_restored_and_two_argument_callers_still_work():
+    from cognee.tasks.ingestion.ignore import (
+        ingest_ignore_scope,
+        scoped_documents_only,
+        scoped_ignore_options,
+    )
+
+    assert scoped_documents_only() is False
+    with ingest_ignore_scope(["x/"], False):  # the old two-argument form
+        assert scoped_documents_only() is False
+        assert scoped_ignore_options() == (["x/"], False)
+        with ingest_ignore_scope(None, True, documents_only=True):
+            assert scoped_documents_only() is True
+        assert scoped_documents_only() is False
+    assert scoped_ignore_options() == (None, True)

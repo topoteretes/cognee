@@ -19,3 +19,35 @@ id_ed25519*
 .netrc
 .npmrc
 .pypirc
+
+# Virtual environments, package caches and tool caches (FR-0026). The built-in skips already
+# cover .venv/, venv/, node_modules/, __pycache__/ and .git/; these are the ones they miss.
+# Patterns containing a "/" in the middle are anchored to the ingestion root, hence "**/".
+.local-cache/
+.cognee_system/
+.venv-runtime/
+venv.bak/
+.virtualenvs/
+site-packages/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.cache/
+htmlcov/
+**/build/lib/
+.next/
+.turbo/
+.parcel-cache/
+.gradle/
+.pnpm-store/
+
+# Duplicate git worktree checkouts (folder-name convention; linked worktrees are also pruned
+# by their .git file).
+*-worktrees/
+
+# Terraform provider cache and state (state can hold secrets).
+.terraform/
+*.tfstate
+*.tfstate.*

@@ -2,8 +2,10 @@ import asyncio
 import copy
 import inspect
 import threading
+import time
 import types
 from collections import OrderedDict
+from datetime import timedelta
 from enum import Enum
 from os import path
 from typing import (  # noqa: UP035 - typing.List is a distinct origin key, not an annotation
@@ -21,6 +23,7 @@ from lancedb.pydantic import LanceModel, Vector
 from pydantic import BaseModel
 
 from cognee.infrastructure.databases.exceptions import MissingQueryParameterError
+from cognee.infrastructure.databases.vector.config import get_vectordb_config
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.infrastructure.databases.vector.pgvector.serialize_data import serialize_data
 from cognee.infrastructure.engine import DataPoint
@@ -34,6 +37,7 @@ from cognee.modules.observability.tracing import (
 )
 from cognee.modules.storage.utils import copy_model
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.step_timing import record_step, timed_step
 
 from ..embeddings.EmbeddingEngine import EmbeddingEngine
 from ..models.ScoredResult import ScoredResult
@@ -211,6 +215,19 @@ class LanceDBAdapter(VectorDBInterface):
         #   (*,     True)  — closed, not reusable in either mode
         self._subprocess_mode = session is not None
         self._permanently_closed = False
+        # Table maintenance (FR-0026). Every upsert makes a new table version and data
+        # file; without periodic compaction the per-write cost grows with the table (about
+        # 0.5 s per write at 3,000 rows, 10-25 s per chunk at ~2,000 versions in a real
+        # run). Writes per collection since its last compaction, touched under
+        # VECTOR_DB_LOCK only.
+        vector_config = get_vectordb_config()
+        self._optimize_every_n_writes = vector_config.lancedb_optimize_every_n_writes
+        self._optimize_cleanup_older_than = (
+            timedelta(seconds=vector_config.lancedb_optimize_cleanup_older_than_seconds)
+            if vector_config.lancedb_optimize_cleanup_older_than_seconds
+            else None
+        )
+        self._writes_since_optimize: dict[str, int] = {}
 
     async def get_connection(self):
         """
@@ -440,6 +457,37 @@ class LanceDBAdapter(VectorDBInterface):
         connection = await self.get_connection()
         return await connection.open_table(collection_name)
 
+    async def _maybe_optimize_collection(self, collection_name: str, collection) -> None:
+        """Count a write to ``collection_name`` and compact the table every K writes.
+
+        Must be called with ``VECTOR_DB_LOCK`` held, right after the write, so no
+        other write to this adapter overlaps the compaction. Maintenance never fails
+        a write: errors are logged and the counter restarts, so a broken compaction
+        is retried after another K writes rather than on every write.
+        """
+        every = self._optimize_every_n_writes
+        if every <= 0:
+            return
+        count = self._writes_since_optimize.get(collection_name, 0) + 1
+        if count < every:
+            self._writes_since_optimize[collection_name] = count
+            return
+        self._writes_since_optimize[collection_name] = 0
+        try:
+            # Pruning old versions needs a retention window: a reader in another process
+            # may still be using the files of an older version. Never delete_unverified.
+            if self._optimize_cleanup_older_than is None:
+                await collection.optimize()
+            else:
+                await collection.optimize(cleanup_older_than=self._optimize_cleanup_older_than)
+        except Exception as error:
+            logger.warning(
+                "Table maintenance failed for collection '%s' (write continues): %s",
+                collection_name,
+                error,
+                exc_info=True,
+            )
+
     async def create_data_points(self, collection_name: str, data_points: list[DataPoint]):
         """Upsert DataPoints into `collection_name`, merging belongs_to_set with any prior rows."""
         payload_schema = type(data_points[0])
@@ -454,9 +502,10 @@ class LanceDBAdapter(VectorDBInterface):
 
         collection = await self.get_collection(collection_name)
 
-        data_vectors = await self.embed_data(
-            [DataPoint.get_embeddable_data(data_point) for data_point in data_points]
-        )
+        with timed_step("lance_embed"):
+            data_vectors = await self.embed_data(
+                [DataPoint.get_embeddable_data(data_point) for data_point in data_points]
+            )
 
         vector_size = self.embedding_engine.get_vector_size()
 
@@ -475,7 +524,9 @@ class LanceDBAdapter(VectorDBInterface):
         # serializes upserts but is the only way to keep tag unions honest.
         lance_data_points: list = []
         try:
+            lock_requested = time.perf_counter()
             async with self.VECTOR_DB_LOCK:
+                record_step("lance_lock_wait", time.perf_counter() - lock_requested)
                 existing_belongs_to_set: dict[str, list] = {}
                 incoming_ids = [str(dp.id) for dp in data_points]
                 if incoming_ids:
@@ -490,7 +541,8 @@ class LanceDBAdapter(VectorDBInterface):
                         id_list = ", ".join(f"'{id_}'" for id_ in escaped_ids)
                         where_clause = f"id IN ({id_list})"
                     try:
-                        existing_rows = await collection.query().where(where_clause).to_list()
+                        with timed_step("lance_lookup"):
+                            existing_rows = await collection.query().where(where_clause).to_list()
                         for row in existing_rows:
                             row_payload = row.get("payload") or {}
                             prior = row_payload.get("belongs_to_set") or []
@@ -554,12 +606,15 @@ class LanceDBAdapter(VectorDBInterface):
                     deduped_lance_points[dp.id] = dp
                 lance_data_points = list(deduped_lance_points.values())
 
-                await (
-                    collection.merge_insert("id")
-                    .when_matched_update_all()
-                    .when_not_matched_insert_all()
-                    .execute(self._records_for_write(lance_data_points))
-                )
+                with timed_step("lance_merge"):
+                    await (
+                        collection.merge_insert("id")
+                        .when_matched_update_all()
+                        .when_not_matched_insert_all()
+                        .execute(self._records_for_write(lance_data_points))
+                    )
+                with timed_step("lance_optimize"):
+                    await self._maybe_optimize_collection(collection_name, collection)
         except (ValueError, OSError, RuntimeError) as e:
             # Two LanceDB schema-drift failure modes are recoverable by rebuilding
             # the table via Pydantic validation (which fills defaults from the
@@ -637,6 +692,7 @@ class LanceDBAdapter(VectorDBInterface):
                 .when_not_matched_insert_all()
                 .execute(self._records_for_write(raw_points))
             )
+            await self._maybe_optimize_collection(collection_name, collection)
 
     async def _migrate_collection_schema(
         self,

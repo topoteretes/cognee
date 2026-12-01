@@ -17,6 +17,7 @@ from cognee.tasks.ingestion.ignore import (
     IGNORE_FILE_NAME,
     CogneeIgnore,
     check_named_file_deny_rules,
+    scoped_documents_only,
     scoped_ignore_options,
 )
 
@@ -48,8 +49,14 @@ def is_linked_git_worktree(directory: Path) -> bool:
     return git_dir.parent.name == "worktrees" and git_dir.parent.parent.name == ".git"
 
 
-def iter_repository_files(directory: Path, include_subdirectories: bool = True):
-    """Walk a repository while pruning linked Git worktrees and their contents."""
+def iter_repository_files(
+    directory: Path, include_subdirectories: bool = True, ignore: CogneeIgnore | None = None
+):
+    """Walk a repository while pruning linked Git worktrees and ignored directories.
+
+    With ``ignore``, a directory its rules skip (``node_modules/``, ``.git/``, a package cache)
+    is never entered, so the walk does not list or stat what it would throw away.
+    """
     if not include_subdirectories:
         yield from (path for path in directory.iterdir() if path.is_file())
         return
@@ -59,7 +66,7 @@ def iter_repository_files(directory: Path, include_subdirectories: bool = True):
         pruned: list[str] = []
         for dirname in list(dirnames):
             child = root_path / dirname
-            if is_linked_git_worktree(child):
+            if (ignore is not None and ignore.should_prune(child)) or is_linked_git_worktree(child):
                 pruned.append(dirname)
         for dirname in pruned:
             dirnames.remove(dirname)
@@ -95,7 +102,7 @@ def list_local_directory_files(
         use_default_ignores=use_default_ignores,
         has_loader=_has_registered_loader if ingesting else None,
     )
-    candidates = iter_repository_files(directory, include_subdirectories)
+    candidates = iter_repository_files(directory, include_subdirectories, ignore)
     files = [str(path) for path in candidates if path.is_file() and not ignore.should_skip(path)[0]]
     if ingesting and (summary := ignore.summary()) is not None:
         logger.info(summary)
@@ -107,6 +114,7 @@ def list_repository_documents(
     include_subdirectories: bool = True,
     exclude: list[str] | None = None,
     use_default_ignores: bool = True,
+    quiet: bool = False,
 ) -> list[str]:
     """Return only Markdown/MDX/HTML files under a repository."""
     if is_linked_git_worktree(directory):
@@ -120,7 +128,7 @@ def list_repository_documents(
         exclude=exclude,
         use_default_ignores=use_default_ignores,
     )
-    candidates = iter_repository_files(directory, include_subdirectories)
+    candidates = iter_repository_files(directory, include_subdirectories, ignore)
     kept: list[str] = []
     allowlist_skipped = 0
 
@@ -138,6 +146,8 @@ def list_repository_documents(
             continue
         kept.append(str(path))
 
+    if quiet:  # a side listing (the pre-ingest check): no summary lines
+        return kept
     if (summary := ignore.summary()) is not None:
         logger.info(summary)
     if allowlist_skipped:
@@ -240,7 +250,7 @@ async def resolve_data_directories(
     dataset_id=None,
     exclude: list[str] | None = None,
     use_default_ignores: bool | None = None,
-    documents_only: bool = False,
+    documents_only: bool | None = None,
 ):
     """
     Resolves directories by replacing them with their contained files.
@@ -272,6 +282,9 @@ async def resolve_data_directories(
         dataset_id: Dataset used to pin repo-manifest data ids (optional).
         exclude: Gitignore-style patterns to skip in directory walks, highest precedence.
         use_default_ignores: False disables the built-in default patterns.
+        documents_only: Keep only ``.md``/``.mdx``/``.html`` files from directories. When not
+            given it comes from the enclosing ``ingest_ignore_scope``, so the pipeline's own
+            up-front expansion filters the same way as the per-item task.
 
     Returns:
         A list of resolved files, DataItems, and binary streams.
@@ -281,6 +294,8 @@ async def resolve_data_directories(
         exclude = scoped_exclude
     if use_default_ignores is None:
         use_default_ignores = scoped_use_default_ignores
+    if documents_only is None:
+        documents_only = scoped_documents_only()
 
     # Ensure `data` is a list
     if not isinstance(data, list):

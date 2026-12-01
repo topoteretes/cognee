@@ -32,9 +32,15 @@ from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadat
 from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
 from cognee.modules.data.models.Data import Data
 from cognee.modules.users.models import User
+from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.ignore import scoped_ignore_options
-from cognee.tasks.ingestion.resolve_data_directories import list_local_directory_files
+from cognee.tasks.ingestion.resolve_data_directories import (
+    list_local_directory_files,
+    list_repository_documents,
+)
+
+logger = get_logger(__name__)
 
 
 def _local_file(item: Any) -> Path | None:
@@ -48,8 +54,12 @@ def _local_file(item: Any) -> Path | None:
     return path if path.is_file() else None
 
 
-def _local_files(item: Any) -> list[Path]:
-    """``item`` as local files: itself, or every file under it when it is a directory."""
+def _local_files(item: Any, documents_only: bool = False) -> list[Path]:
+    """``item`` as local files: itself, or every file under it when it is a directory.
+
+    With ``documents_only`` a directory yields only the prose files that ingestion will take
+    (``.md``, ``.mdx``, ``.html``); hashing every other file under a repository is wasted I/O.
+    """
     if isinstance(item, (str, Path)):
         try:
             path = resolve_local_path(item, must_exist=True)
@@ -58,6 +68,13 @@ def _local_files(item: Any) -> list[Path]:
         if path.is_dir():
             # The files ingestion will actually take: ignored files are never compared.
             exclude, use_default_ignores = scoped_ignore_options()
+            if documents_only:
+                return sorted(
+                    Path(p)
+                    for p in list_repository_documents(
+                        path, exclude=exclude, use_default_ignores=use_default_ignores, quiet=True
+                    )
+                )
             return sorted(
                 Path(p)
                 for p in list_local_directory_files(
@@ -71,7 +88,9 @@ def _local_files(item: Any) -> list[Path]:
     return [single] if single else []
 
 
-async def _origins(data: Any) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+async def _origins(
+    data: Any, documents_only: bool = False
+) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
     """Origin keys of the unpinned inputs, each mapped to its content hash."""
     items = data if isinstance(data, list) else [data]
     by_location: dict[str, str] = {}
@@ -81,9 +100,14 @@ async def _origins(data: Any) -> tuple[dict[str, str], dict[tuple[str, str], str
             if item.data_id is not None:
                 continue
             item = item.data
-        for path in _local_files(item):
-            with open(path, "rb") as file:
-                metadata = await get_file_metadata(file, name=path.name)
+        for path in _local_files(item, documents_only):
+            try:
+                with open(path, "rb") as file:
+                    metadata = await get_file_metadata(file, name=path.name)
+            except OSError:
+                # Listed a moment ago, gone now (a temp or lock file): not part of this request.
+                logger.debug("Skipping %s in the update check: it vanished or is unreadable.", path)
+                continue
             by_location[path.as_uri()] = metadata["content_hash"]
         stream = getattr(item, "file", None)
         filename = getattr(item, "filename", None)
@@ -98,9 +122,11 @@ async def _origins(data: Any) -> tuple[dict[str, str], dict[tuple[str, str], str
     return by_location, by_name
 
 
-async def refuse_changed_existing_documents(data: Any, user: User, dataset) -> None:
+async def refuse_changed_existing_documents(
+    data: Any, user: User, dataset, documents_only: bool = False
+) -> None:
     """Raise ``DocumentUpdateRequiredError`` for every input that is an update in disguise."""
-    by_location, by_name = await _origins(data)
+    by_location, by_name = await _origins(data, documents_only)
     if not by_location and not by_name:
         return
 

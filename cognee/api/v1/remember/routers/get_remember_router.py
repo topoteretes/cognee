@@ -263,12 +263,12 @@ def get_remember_router() -> APIRouter:
         processing_mode: ProcessingMode | None = Form(
             default=None,
             description=(
-                "'sequential' makes the cognify stage process one data item, one chunk batch "
-                "and (with the GLiNER extractor) one runtime batch at a time, for low-memory "
-                "hosts. 'parallel' keeps the existing behaviour. Omit to use the server's "
-                "COGNIFY_PROCESSING_MODE setting (parallel by default). Does not change the "
-                "add stage. 'sequential' with chunks_per_batch or data_per_batch above 1 is "
-                "rejected with 400 before anything is stored; not supported with session_id or "
+                "'sequential' makes the cognify stage process one data item and (with the GLiNER "
+                "extractor) one runtime batch at a time, for low-memory hosts. 'parallel' keeps "
+                "the existing behaviour. Omit to use the server's COGNIFY_PROCESSING_MODE "
+                "setting (parallel by default). Does not change the add stage. 'sequential' with "
+                "data_per_batch above 1 is rejected with 400 before anything is stored; "
+                "chunks_per_batch may be raised with it. Not supported with session_id or "
                 "content_type."
             ),
         ),
@@ -375,7 +375,7 @@ def get_remember_router() -> APIRouter:
           (default: True). False gives a plain add + cognify ingestion.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction.
         - **chunk_size** (Optional[int]): Maximum tokens per chunk (default: 4096).
-        - **chunks_per_batch** (Optional[int]): Chunks per cognify batch (default 36; 1 in sequential mode).
+        - **chunks_per_batch** (Optional[int]): Chunks per cognify batch (default 36; in sequential mode the COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH setting, 16 by default).
         - **data_per_batch** (Optional[int]): Data items cognify processes concurrently (default 20; 1 in sequential mode).
         - **processing_mode** (Optional[str]): `sequential` or `parallel`; see the field description. Applies to the cognify stage only.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import http.client
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from fnmatch import fnmatch
 from pathlib import Path
@@ -25,6 +27,9 @@ TEAM_DIR = Path(__file__).resolve().parents[1] / "distributed" / "deploy" / "tea
 TEAM_SCRIPT = TEAM_DIR / "cognee_team.py"
 TEAM_ENV_FILE = TEAM_DIR / ".env"
 GLOBAL_IGNORE_FILE = TEAM_DIR / "global.cogneeignore"
+INGEST_IGNORE_SOURCE = (
+    Path(__file__).resolve().parents[1] / "cognee" / "tasks" / "ingestion" / "ignore.py"
+)
 
 SOURCE_PATH_RE = re.compile(r"^/sources/([1-3])(?:/(.*))?$")
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -120,14 +125,148 @@ def run_team_check(http_port: int) -> None:
         raise IngestError("Team deployment check failed. Fix the stack before ingesting.")
 
 
-def run_gitleaks_scan(host_path: Path) -> None:
+def built_in_patterns() -> list[str]:
+    """The server's built-in skip patterns, read from its source so the two cannot drift.
+
+    Importing ``cognee`` here would load the whole package, so the tuple is parsed instead. Only
+    string literals count; the ignore file's own name is a constant and is not a directory rule.
+    """
+    try:
+        tree = ast.parse(INGEST_IGNORE_SOURCE.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError) as exc:
+        raise IngestError(f"Cannot read the built-in ignore patterns: {exc}") from exc
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "BUILT_IN_PATTERNS" for t in node.targets)
+            and isinstance(node.value, ast.Tuple)
+        ):
+            return [
+                element.value
+                for element in node.value.elts
+                if isinstance(element, ast.Constant) and isinstance(element.value, str)
+            ]
+    raise IngestError("BUILT_IN_PATTERNS not found; cannot build the gitleaks allowlist.")
+
+
+def _glob_to_regex(body: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        if body.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif body[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif body[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(body[i]))
+            i += 1
+    return "".join(out)
+
+
+def directory_allowlist_regexes(
+    patterns: list[str], host_path: Path, ignore_case: bool = False
+) -> list[str]:
+    """Gitleaks path regexes for the directory rules cognee applies, and nothing else.
+
+    Only directory patterns (a trailing ``/``) become allowlist entries, and any pattern that is
+    re-included somewhere (``!pattern``) is left out. File rules (``.env``, ``*.pem``, ``*.html``)
+    are not allowlisted, so those files are still scanned: the preflight stays at least as strict
+    as the ingest for everything that would actually be read.
+    """
+    reincluded = {p.strip()[1:].strip() for p in patterns if p.strip().startswith("!")}
+    prefix = "(?i)" if ignore_case else ""
+    regexes: list[str] = []
+    for raw in patterns:
+        line = raw.strip()
+        if not line or line.startswith(("#", "!")) or not line.endswith("/"):
+            continue
+        if line in reincluded:
+            continue
+        body = line.rstrip("/").lstrip("/")
+        if not body:
+            continue
+        converted = _glob_to_regex(body)
+        if "/" in body:  # anchored to the ingestion root, like the server's matcher
+            regexes.append(f"{prefix}^{re.escape(str(host_path))}/{converted}/")
+        else:
+            regexes.append(f"{prefix}(?:^|/){converted}/")
+    return regexes
+
+
+def gitleaks_config_text(host_path: Path, global_patterns: list[str]) -> tuple[str, int]:
+    """A gitleaks config that scans everything except the directories cognee never ingests."""
+    local_ignore = host_path / ".cogneeignore"
+    local_patterns = (
+        [line.strip() for line in local_ignore.read_text(encoding="utf-8").splitlines()]
+        if local_ignore.exists()
+        else []
+    )
+    regexes = (
+        directory_allowlist_regexes(built_in_patterns(), host_path, ignore_case=True)
+        + directory_allowlist_regexes(global_patterns, host_path)
+        + directory_allowlist_regexes(local_patterns, host_path)
+    )
+    user_config = host_path / ".gitleaks.toml"
+    extend = (
+        f"path = {json.dumps(str(user_config))}" if user_config.exists() else "useDefault = true"
+    )
+    lines = [
+        'title = "cognee ingest preflight"',
+        "",
+        "[extend]",
+        extend,
+        "",
+        "[allowlist]",
+        'description = "Directories the cognee ingest skips (built-in, global and local rules)"',
+        "paths = [",
+        *[f"  {json.dumps(regex)}," for regex in regexes],
+        "]",
+        "",
+    ]
+    return "\n".join(lines), len(regexes)
+
+
+def run_gitleaks_scan(host_path: Path, global_patterns: list[str] | None = None) -> None:
     if shutil.which("gitleaks") is None:
         raise IngestError("gitleaks is not installed. Install it before ingesting.")
 
-    cmd = ["gitleaks", "detect", "--source", str(host_path), "--no-git"]
-    result = subprocess.run(cmd, check=False, text=True, capture_output=True)
-    if result.returncode != 0:
+    config_text, skipped = gitleaks_config_text(
+        host_path, load_global_patterns() if global_patterns is None else global_patterns
+    )
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".toml", prefix="cognee-gitleaks-", delete=False, encoding="utf-8"
+    ) as handle:
+        handle.write(config_text)
+        config_path = Path(handle.name)
+    try:
+        print(
+            f"gitleaks preflight: scanning {host_path} except {skipped} directory rules cognee "
+            "never ingests."
+        )
+        cmd = [
+            "gitleaks",
+            "detect",
+            "--source",
+            str(host_path),
+            "--no-git",
+            "--config",
+            str(config_path),
+        ]
+        result = subprocess.run(cmd, check=False, text=True, capture_output=True)
+    finally:
+        config_path.unlink(missing_ok=True)
+    if result.returncode == 1:
         raise IngestError("gitleaks detected potential secrets. Resolve findings before ingesting.")
+    if result.returncode != 0:
+        raise IngestError(
+            f"gitleaks failed (exit {result.returncode}); failing closed.\n"
+            + (result.stderr or "").strip()[-1500:]
+        )
 
 
 def get_write_api_key() -> str:
@@ -166,22 +305,15 @@ def check_processing_options(
 
     Mirrors ``cognee.modules.cognify.processing_mode.check_processing_request``, which the
     server applies again (HTTP 400). This script stays stdlib-only, so it cannot import it.
+    Sequential means one data item at a time; a chunk batch above 1 is allowed (FR-0026).
     """
     if processing_mode != "sequential":
         return
-    conflicts = [
-        f"{name}={value}"
-        for name, value in (
-            ("--data-per-batch", data_per_batch),
-            ("--chunks-per-batch", chunks_per_batch),
-        )
-        if value is not None and value > 1
-    ]
-    if conflicts:
+    if data_per_batch is not None and data_per_batch > 1:
         raise IngestError(
-            "--processing-mode sequential processes one data item and one chunk batch at a "
-            f"time, so it cannot be combined with {', '.join(conflicts)}. Drop the numeric "
-            "value (or pass 1), or use --processing-mode parallel."
+            "--processing-mode sequential processes one data item at a time, so it cannot be "
+            f"combined with --data-per-batch={data_per_batch}. Drop the value (or pass 1), or "
+            "use --processing-mode parallel. --chunks-per-batch may be raised with sequential."
         )
 
 
@@ -357,10 +489,11 @@ def main() -> int:
         choices=PROCESSING_MODES,
         default=None,
         help=(
-            "'sequential' makes cognify process one data item, one chunk batch and one GLiNER "
-            "runtime batch at a time (for 16 GB hosts). Default: the server's "
-            "COGNIFY_PROCESSING_MODE (parallel). Not combinable with --data-per-batch or "
-            "--chunks-per-batch above 1."
+            "'sequential' makes cognify process one data item and one GLiNER runtime batch at a "
+            "time (for 16 GB hosts); --chunks-per-batch sets how many chunks share one storage "
+            "batch (default: the server's COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH, 16). Default mode: "
+            "the server's COGNIFY_PROCESSING_MODE (parallel). Not combinable with "
+            "--data-per-batch above 1."
         ),
     )
     parser.add_argument(
@@ -391,7 +524,7 @@ def main() -> int:
             )
 
         run_team_check(http_port=http_port)
-        run_gitleaks_scan(host_path)
+        run_gitleaks_scan(host_path, global_patterns)
         api_key = get_write_api_key()
 
         log_dir = log_dir_from_env(env_values)

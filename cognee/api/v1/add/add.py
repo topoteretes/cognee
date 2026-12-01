@@ -330,8 +330,10 @@ async def add(
     # items ahead of it one by one, and point at update().
     # The scope carries exclude/use_default_ignores to every directory walk
     # below (this check and both pipeline resolution points).
-    with ingest_ignore_scope(exclude, use_default_ignores):
-        await refuse_changed_existing_documents(data, user, authorized_dataset)
+    with ingest_ignore_scope(exclude, use_default_ignores, documents_only):
+        await refuse_changed_existing_documents(
+            data, user, authorized_dataset, documents_only=documents_only
+        )
 
         # Background runs must not depend on caller/request-scoped stream lifetimes.
         # Materialize stream-like inputs into owned in-memory buffers up front.

@@ -40,6 +40,14 @@ ENV_FILE = TEAM_DIR / ".env"
 
 IMAGE_ENV_KEY = "COGNEE_IMAGE"
 
+# The web UI is part of the standard stack. Its image is built from this repository's
+# `cognee-frontend` (the fork's UI, FR-0006/FR-0008) and never pulled: upstream
+# `cognee/cognee-ui:latest` is unpinned and lacks the fork's logout and address fixes.
+UI_TAG_ENV_KEY = "COGNEE_UI_TAG"
+DEFAULT_UI_TAG = "fork"
+UI_IMAGE_REPOSITORY = "cognee/cognee-ui"
+FRONTEND_DIR = TEAM_DIR.parents[2] / "cognee-frontend"
+
 # Compose interpolates the whole file for every subcommand, so the required-image expression
 # also fires for `down` and `exec`. Those commands never pull or start the service, so they get
 # this clearly named stand-in when no real image resolves. `up` never uses it.
@@ -209,6 +217,50 @@ def run_compose(
         text=True,
         capture_output=capture_output,
     )
+
+
+def ensure_ui_image(runtime_env: dict[str, str]) -> str:
+    """Pin the UI image tag for Compose and make sure it exists locally before `up`.
+
+    The default tag is the fork build. A missing fork image is built from ``cognee-frontend``;
+    any other tag (an explicit ``COGNEE_UI_TAG``) must already exist, so `up` never pulls an
+    image it did not build.
+    """
+    tag = (runtime_env.get(UI_TAG_ENV_KEY) or DEFAULT_UI_TAG).strip()
+    if not tag or any(char.isspace() for char in tag):
+        raise TeamDeployError(f"Invalid {UI_TAG_ENV_KEY}: {tag!r}.")
+    runtime_env[UI_TAG_ENV_KEY] = tag
+    reference = f"{UI_IMAGE_REPOSITORY}:{tag}"
+
+    present = subprocess.run(
+        ["docker", "image", "inspect", reference],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if present.returncode == 0:
+        return reference
+
+    if tag != DEFAULT_UI_TAG:
+        raise TeamDeployError(
+            f"UI image {reference} is not present locally. Build it "
+            f"(docker build -t {reference} cognee-frontend), unset {UI_TAG_ENV_KEY} to use the "
+            f"default {DEFAULT_UI_TAG!r} build, or start without the UI (--no-ui)."
+        )
+
+    print(f"Building the fork UI image {reference} (first run only; takes a few minutes)...")
+    build = subprocess.run(
+        ["docker", "build", "-t", reference, str(FRONTEND_DIR)],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if build.returncode != 0:
+        raise TeamDeployError(
+            f"Building {reference} failed. Retry, or start without the UI (--no-ui):\n"
+            + build.stderr.strip()[-2000:]
+        )
+    return reference
 
 
 def ensure_docker_running() -> None:
@@ -418,7 +470,8 @@ def command_up(args: argparse.Namespace) -> None:
     # The shell value beats a stale .env for Compose interpolation, so pin the resolved image.
     runtime_env[IMAGE_ENV_KEY] = image
     compose_args = ["up", "-d"]
-    if args.with_ui:
+    if not args.no_ui:
+        ensure_ui_image(runtime_env)
         compose_args = ["--profile", "ui", *compose_args]
 
     up_result = run_compose(compose_args, env=runtime_env, capture_output=True)
@@ -484,9 +537,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     up_parser.add_argument(
+        "--no-ui",
+        action="store_true",
+        help=(
+            "Do not start the web UI. By default `up` also starts the fork UI on "
+            "127.0.0.1:3000 and builds its image from cognee-frontend when it is missing."
+        ),
+    )
+    up_parser.add_argument(
         "--with-ui",
         action="store_true",
-        help="Also start the frontend profile on 127.0.0.1:3000.",
+        help="Accepted for older commands; the UI is already on by default.",
     )
     up_parser.add_argument(
         "--skip-check",
