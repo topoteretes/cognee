@@ -247,3 +247,26 @@ async def test_one_litellm_attempt_makes_one_http_request_on_500(provider, monke
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.parametrize(
+    "elapsed,sleep,timeout,stops",
+    [
+        (60, 3, 60, False),
+        (123, 5, 60, True),
+        (67, 2, 60, True),
+        (180, 2, 180, True),
+        (1, 2, 180, True),
+    ],
+)
+def test_retry_reserves_a_full_attempt(elapsed, sleep, timeout, stops):
+    from cognee.infrastructure.databases.vector.embeddings.retry_config import (
+        stop_before_embedding_attempt,
+    )
+
+    state = SimpleNamespace(
+        args=(SimpleNamespace(attempt_timeout=timeout),),
+        seconds_since_start=elapsed,
+        upcoming_sleep=sleep,
+    )
+    assert stop_before_embedding_attempt(state) is stops

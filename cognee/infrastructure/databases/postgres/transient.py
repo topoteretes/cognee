@@ -6,30 +6,32 @@ commit can leave its outcome unknown. Embedding calls own their retry budget.
 
 import asyncio
 import errno
-import random
 import socket
 
+from sqlalchemy.exc import DBAPIError
+
 from cognee.infrastructure.databases.exceptions import EmbeddingException
+from cognee.infrastructure.databases.postgres.deadlock import iter_error_chain
+from cognee.infrastructure.utils.calculate_backoff import calculate_backoff
+from cognee.shared.logging_utils import get_logger
 
-
-def _error_chain(error):
-    seen = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        yield error
-        error = getattr(error, "orig", None) or error.__cause__
+logger = get_logger(__name__)
 
 
 def connection_retry_exhausted(error: Exception) -> bool:
     """Honor the Cloud connection hook's budget through driver wrappers."""
     return any(
         getattr(cause, "_cognee_connect_retries_exhausted", False) is True
-        for cause in _error_chain(error)
+        for cause in iter_error_chain(error)
     )
 
 
 def is_transient_postgres_error(exception: Exception) -> bool:
-    for error in _error_chain(exception):
+    chain = list(iter_error_chain(exception))
+    # Bare socket errors may come from an embedding provider or a remote vector
+    # store. Replaying those can bill embeddings twice. Require a DB boundary.
+    database_error = any(isinstance(cause, DBAPIError) for cause in chain)
+    for error in chain:
         if isinstance(error, EmbeddingException):
             return False
         state = getattr(error, "sqlstate", None)
@@ -37,13 +39,18 @@ def is_transient_postgres_error(exception: Exception) -> bool:
             return True
         if state == "08P01" and str(error).strip().lower() == "authentication timed out":
             return True
-        if isinstance(error, socket.gaierror):
+        if database_error and isinstance(error, socket.gaierror):
             return error.errno == socket.EAI_AGAIN
-        if isinstance(error, OSError) and error.errno in {
-            errno.ECONNRESET,
-            errno.ECONNREFUSED,
-            errno.ETIMEDOUT,
-        }:
+        if (
+            database_error
+            and isinstance(error, OSError)
+            and error.errno
+            in {
+                errno.ECONNRESET,
+                errno.ECONNREFUSED,
+                errno.ETIMEDOUT,
+            }
+        ):
             return True
     return False
 
@@ -59,4 +66,9 @@ async def retry_postgres(operation):
                 or not is_transient_postgres_error(error)
             ):
                 raise
-            await asyncio.sleep(random.uniform(0.5, 1.0) * (2**attempt))
+            delay = calculate_backoff(attempt, initial_backoff=0.75, jitter=1 / 3)
+            # Driver messages can contain SQL, parameters or private row data.
+            logger.warning(
+                "Retrying Postgres operation (%s), attempt %d/3", type(error).__name__, attempt + 2
+            )
+            await asyncio.sleep(delay)

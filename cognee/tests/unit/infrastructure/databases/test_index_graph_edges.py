@@ -146,3 +146,18 @@ async def test_terminal_index_failure_is_not_retried_and_preserves_cause():
         await index_graph_edges(edges_data=[], vector_engine=object())
     assert index.await_count == 1
     assert caught.value.__cause__ is error
+
+
+@pytest.mark.asyncio
+async def test_remote_non_postgres_failure_does_not_repeat_embedding_work():
+    import errno
+
+    error = OSError(errno.ECONNRESET, "remote vector write reset")
+    index = AsyncMock(side_effect=error)
+    with (
+        patch.dict(index_graph_edges.__globals__, {"index_data_points": index}),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        await index_graph_edges(edges_data=[("a", "b", "uses", {})], vector_engine=object())
+    index.assert_awaited_once()
+    assert caught.value.__cause__ is error

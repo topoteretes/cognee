@@ -24,7 +24,6 @@ from openai import AsyncOpenAI
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_before_delay,
     wait_exponential_jitter,
 )
 
@@ -50,9 +49,9 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     sane_limit,
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
-    EMBEDDING_RETRY_WINDOW,
     embedding_retry_condition,
     get_embedding_attempt_timeout,
+    stop_before_embedding_attempt,
 )
 from cognee.infrastructure.databases.vector.embeddings.utils import (
     count_input_tokens,
@@ -145,7 +144,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
 
     @observe(as_type="embeddings")
     @retry(
-        stop=stop_before_delay(EMBEDDING_RETRY_WINDOW),
+        stop=stop_before_embedding_attempt,
         wait=wait_exponential_jitter(2, 128),
         # Budget exhaustion is terminal too: this engine talks to any
         # OpenAI-compatible base URL, a LiteLLM proxy included. It is classified

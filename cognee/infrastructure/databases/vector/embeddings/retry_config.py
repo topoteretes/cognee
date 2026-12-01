@@ -39,13 +39,22 @@ from cognee.infrastructure.llm.exceptions import (
     is_budget_exhausted_error,
 )
 
-# Fit two full requests plus backoff inside the existing 128-second retry
-# window. stop_before_delay never starts a sleep that crosses that window;
-# a final in-flight attempt may extend it by the configured attempt timeout
-# (188s with the default). A slow endpoint can opt into a longer attempt.
-# Local rate-limiter queueing is outside the HTTP attempt timeout.
+# Reserve a whole HTTP attempt before retrying inside the existing 128s window.
+# With the default timeout, an unresponsive endpoint gets two attempts (~123s),
+# never a third paid request starting near the deadline. The initial attempt
+# always honors a user's longer timeout. Local rate-limiter queueing is outside
+# the HTTP timeout and can still extend total wall time.
 EMBEDDING_ATTEMPT_TIMEOUT = 60.0
 EMBEDDING_RETRY_WINDOW = 128.0
+
+
+def stop_before_embedding_attempt(retry_state) -> bool:
+    """Do not start a retry whose complete HTTP deadline cannot fit."""
+    engine = retry_state.args[0]
+    return (
+        retry_state.seconds_since_start + retry_state.upcoming_sleep + engine.attempt_timeout
+        > EMBEDDING_RETRY_WINDOW
+    )
 
 
 def get_embedding_attempt_timeout() -> float:

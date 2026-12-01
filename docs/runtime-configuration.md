@@ -296,4 +296,4 @@ For production deployments, review and tighten these settings.
 
 ### Embedding request deadlines
 
-`EMBEDDING_ATTEMPT_TIMEOUT` sets the per-request timeout in seconds for LiteLLM and OpenAI-compatible embedding engines (default `60`, finite and positive). Set it before creating the engine; increase it for slow self-hosted endpoints. The retry-start window remains 128 seconds: an in-flight attempt may extend it by the configured timeout, and a timeout longer than that window may leave no further attempt. Rate-limiter queueing is outside the HTTP deadline.
+`EMBEDDING_ATTEMPT_TIMEOUT` sets the per-request timeout in seconds for LiteLLM and OpenAI-compatible embedding engines (default `60`, finite and positive). Set it before creating the engine; increase it for slow self-hosted endpoints. A retry starts only if its full timeout plus backoff fits in the remaining 128-second retry window. An unresponsive endpoint gets two attempts with the default timeout (about 123 seconds). A configured timeout longer than the window is honored for the initial attempt but leaves no retry. Rate-limiter queueing is outside the HTTP deadline.

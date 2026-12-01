@@ -38,7 +38,10 @@ async def test_terminal_errors_and_cancellation_are_not_retried(error):
 def test_wrapped_driver_errors_and_cause_cycles():
     outer = RuntimeError("query failed")
     outer.__cause__ = OSError(errno.ECONNRESET, "reset")
-    assert transient.is_transient_postgres_error(outer)
+    assert not transient.is_transient_postgres_error(outer)
+    from sqlalchemy.exc import DBAPIError
+
+    assert transient.is_transient_postgres_error(DBAPIError(None, None, outer))
     outer.__cause__ = outer
     assert not transient.is_transient_postgres_error(outer)
 
