@@ -29,6 +29,21 @@ concurrency:
 
 jobs:
 
+  locomo-benchmark:
+    name: LoCoMo release benchmark
+    if: >-
+      github.repository == 'topoteretes/cognee' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/locomo_eval.yml
+    with:
+      conversations: "0-9"
+      configuration: "20-20-20"
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
   mcp-test:
     name: MCP Tests
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}

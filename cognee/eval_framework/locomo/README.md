@@ -27,8 +27,20 @@ Only evaluated questions are answered and judged: `answer.py` drops the excluded
 
 ## Running in GitHub Actions
 
-In `topoteretes/cognee`, open **Actions → LoCoMo benchmark → Run workflow** and select
-the branch or tag to evaluate (normally `dev`). Choose:
+The **Release Test Workflow** calls the LoCoMo benchmark for same-repository PRs
+targeting `main` (normally the `dev` → `main` release PR), and when release tests
+are manually dispatched. It runs all conversations (`0-9`) once with the standard
+`20-20-20` configuration. It evaluates the checked-out source, so the release
+workflow's `cognee_version` input does not apply to this job. Execution failures
+fail the job; accuracy is reported for review without an accuracy threshold.
+
+LoCoMo does **not** run on ordinary PRs to `dev`, pushes, nightly tests or scheduled
+canary releases. Updates to a release PR rerun the release tests, including LoCoMo;
+the release workflow cancels the superseded run, but already-spent model tokens
+are not recovered. The additional `5-5-5-gci` experiment is manual only.
+
+For a standalone run in `topoteretes/cognee`, open **Actions → LoCoMo benchmark →
+Run workflow** and select the branch or tag to evaluate (normally `dev`). Choose:
 
 - **conversations:** `0-9` for the full benchmark, `1` for one complete conversation,
   or a selection such as `0,3-5`. The quick check still ingests the whole selected
@@ -46,17 +58,19 @@ gh workflow run locomo_eval.yml --repo topoteretes/cognee --ref dev \
 
 You need repository write access. GitHub must first have the workflow on the
 [default branch (`main`)](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow);
-merging it only to `dev` does not enable the initial manual dispatch. The selected
-branch or tag must also contain the workflow and harness. To evaluate an exact
-commit, use a branch or tag pointing to it; the actual checkout SHA is recorded.
+merging it only to `dev` does not enable the initial manual dispatch. This
+restriction does not prevent the release PR workflow from calling the benchmark.
+The selected branch or tag must also contain the workflow and harness. To evaluate
+an exact commit, use a branch or tag pointing to it; the actual checkout SHA is recorded.
 
 The workflow uses the existing **`OPENAI_API_KEY` repository secret** for all model
 calls. The key must have access to `gpt-5-mini` (ingestion and answers),
 `text-embedding-3-large` (embeddings), and `gpt-5.1` (judge). Model names are fixed
 in this workflow, independent of the generic CI model secrets. It uses
 `./.github/actions/cognee_setup` with the `evals` extra and calls the existing driver;
-it adds no prompts, grading rules or accuracy gate. It runs only on manual dispatch
-in the upstream repository, never on a PR, a fork or a schedule.
+it adds no prompts, grading rules or accuracy gate. The reusable workflow also
+checks the caller's event and repository, so forks, PRs to `dev`, pushes and
+scheduled callers cannot spend the upstream model budget.
 
 Download **`locomo-<run-id>-<attempt>`** from the workflow run's **Artifacts** section.
 It contains the run directory: per-conversation `qa/` records, ingestion reports and

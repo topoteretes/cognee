@@ -2,6 +2,21 @@ name: LoCoMo benchmark
 run-name: LoCoMo ${{ inputs.configuration }} · conversations ${{ inputs.conversations }} · ${{ github.ref_name }}
 
 on:
+  workflow_call:
+    inputs:
+      conversations:
+        description: "Conversation indices (0-9 for the full release benchmark)"
+        type: string
+        required: false
+        default: "0-9"
+      configuration:
+        description: "Report A.2 configuration: 20-20-20 or 5-5-5-gci"
+        type: string
+        required: false
+        default: "20-20-20"
+    secrets:
+      OPENAI_API_KEY:
+        required: true
   workflow_dispatch:
     inputs:
       conversations:
@@ -23,8 +38,13 @@ permissions:
 
 jobs:
   benchmark:
-    # No PR/push/schedule trigger; forks cannot spend the upstream model budget.
-    if: github.repository == 'topoteretes/cognee' && github.event_name == 'workflow_dispatch'
+    # Called by release_test.yml for PRs to main, or explicitly dispatched.
+    # Reusable workflows retain the caller's event; do not allow dev PRs or forks.
+    if: >-
+      github.repository == 'topoteretes/cognee' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     defaults:
