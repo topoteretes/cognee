@@ -27,38 +27,58 @@ async def run_custom_pipeline(
     skip_connection_test: bool = False,
 ):
     """
-    Custom pipeline in Cognee, can work with already built graphs. Data needs to be provided which can be processed
-    with provided tasks.
+    Run your own list of Tasks over a dataset with the same run lifecycle as add and cognify.
 
-    Provided tasks and data will be arranged to run the Cognee pipeline and execute graph enrichment/creation.
+    Use it to build ingestion, extraction or enrichment flows from your own ``Task``
+    objects, or to re-run cognee's task lists (e.g. ``get_default_tasks`` from cognify)
+    on data already in a dataset. What the pipeline produces is up to the tasks; the
+    shared runner (``cognee.modules.pipelines.run_pipeline``) handles the rest without
+    extra code: the first-use LLM/embedding connection check, default-user resolution,
+    write-permission checks on the dataset (a new name creates it), the process-local
+    per-dataset lock that serializes runs and deletes on one dataset, the dataset's own
+    database context for the tasks, a recorded pipeline run, and concurrent processing
+    of data items.
 
-    This is the core processing step in Cognee that converts raw text and documents
-    into an intelligent knowledge graph. It analyzes content, extracts entities and
-    relationships, and creates semantic connections for enhanced search and reasoning.
+    Each data item runs through the task chain on its own: the first task receives a
+    one-element list holding the item, and each task's output feeds the next.
 
     Args:
-        tasks: List of Cognee Tasks to execute, or a task resolver that picks each item's
-               list. A run whose items may go to workers is given the resolver of registered
-               task lists (``cognee.modules.pipelines.execution.registered_tasks``).
-        data: The data to ingest. Can be anything when custom extraction and enrichment tasks are used.
-              Data provided here will be forwarded to the first extraction task in the pipeline as input.
+        tasks: Required (``None`` raises ``TypeError``). The list of ``Task`` objects every
+               data item runs (any other element raises WrongTaskTypeError), or a task
+               resolver that picks each item's list. A run whose items may go to workers is given the resolver of
+               registered task lists (``cognee.modules.pipelines.execution.registered_tasks``).
+        data: The items to process; any type your first task accepts, and a single value
+              is treated as one item. Omitted, the run covers every Data row in the
+              dataset, e.g. to process what ``add`` stored.
               Data rows (cognee's Data model) are read again under the dataset lock, so tasks get
               their current values; rows deleted since are dropped (a selection left empty runs
               over no data, not the whole dataset), and a row of another dataset raises
               CogneeValidationError.
         dataset: Dataset name or dataset uuid to process.
-        user: User context for authentication and data access. Uses default if None.
+        user: User whose permissions and data the run uses. Uses the default user if None.
         vector_db_config: Custom vector database configuration for embeddings storage.
         graph_db_config: Custom graph database configuration for relationship storage.
-        incremental_loading: If True, only new or modified data will be processed to avoid duplication. (Only works if data is used with the Cognee python Data model).
-                            The incremental system stores and compares hashes of processed data in the Data model and skips data with the same content hash.
-        data_cache: If True, only new or modified data will be processed to avoid duplication. (Only works if data is used with the Cognee python Data model).
-                            The data cache stores and compares hashes of processed data in the Data model and skips data with the same content hash.
-        data_per_batch: Number of data items to be processed in parallel.
-        run_in_background: If True, starts processing asynchronously and returns immediately.
-                          If False, waits for completion before returning.
-                          Background mode recommended for large datasets (>100MB).
-                          Use pipeline_run_id from return value to monitor progress.
+        incremental_loading: If True, an item whose Data row records this pipeline_name as
+                            completed in the dataset is skipped and reported as
+                            PipelineRunAlreadyCompleted, so re-running over a growing
+                            dataset processes only new content. Data rows are matched
+                            directly; other items are stored and matched to a Data row by
+                            content hash, so they are skipped only once such a row exists.
+                            With either flag, every item that is not a Data row is first
+                            saved to cognee's storage to hash it, so it must be text, a
+                            path or URL, a file or a ``DataItem``; any other type raises
+                            ``IngestionError``.
+        data_cache: Same skipping behavior as incremental_loading; either flag enables it.
+        data_per_batch: Maximum number of data items processed concurrently.
+        run_in_background: If False, waits for completion and returns a mapping of
+                          dataset_id to the final PipelineRunInfo; a failing task's error
+                          is raised after the run is recorded as errored (with
+                          incremental_loading or data_cache, only while
+                          RAISE_INCREMENTAL_LOADING_ERRORS is "true", the default;
+                          otherwise the PipelineRunErrored info is returned). If True,
+                          returns a mapping of dataset_id to the PipelineRunStarted info
+                          once the run is recorded and continues in the background; use
+                          its pipeline_run_id to follow progress.
         skip_connection_test: If True, skip the first-run LLM/embedding connection checks
                           for this pipeline. Use for pipelines whose tasks perform no LLM
                           or embedding calls (e.g. the deterministic code graph pipeline).
