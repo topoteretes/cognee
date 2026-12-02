@@ -67,12 +67,19 @@ Bring upstream in by **merge**, origin-first:
 After that, every new upstream release follows the same routine, and `git rerere` replays earlier
 conflict resolutions.
 
-**Prerequisite:** FR-0018 Part A. It links `origin/main` to upstream history with a one-time
+**Phase 0, in scope: FR-0018 Part A.** It links `origin/main` to upstream history with a one-time
 `-s ours b32d8afc5` merge, and makes "merge commit" the only merge method on `origin`. Without the
-link, `git merge <tag>` fails with "refusing to merge unrelated histories".
+link, `git merge <tag>` fails with "refusing to merge unrelated histories", whichever remote the
+tag is fetched from. FR-0018 keeps the specification (commands, merge settings, branch protection,
+acceptance criteria); this FR executes it as Phase 0 and does not close until FR-0018's acceptance
+criteria are checked.
 
-`origin-fork` (`gh-jcastano/cognee`) has no role in the intake. Optionally, it can be fast-forwarded
-to upstream with `gh repo sync gh-jcastano/cognee`, for clean upstream-candidate contributions only.
+`origin-fork` (`gh-jcastano/cognee`) has no role in the intake. It is already at upstream
+(`f63e43e4b` on 2026-12-02, 0 fork commits), so fetching from it returns the same commits as
+fetching from `upstream`, and it has no history in common with `origin` either. Fetch release tags
+from `upstream` directly: `gh repo sync` moves branches, not tags. Optionally, it can be
+fast-forwarded with `gh repo sync gh-jcastano/cognee`, for clean upstream-candidate contributions
+only.
 
 ---
 
@@ -92,10 +99,14 @@ to upstream with `gh repo sync gh-jcastano/cognee`, for clean upstream-candidate
 
 ## Acceptance Criteria
 
-- [ ] **Prerequisites are met:**
-  - FR-0018 Part A is complete: its acceptance criteria are checked, and
-    `git merge-base origin/main upstream/main` prints an upstream commit.
-  - `git config --get-regexp '^alias\.(pushboth|mirror)'` prints nothing.
+- [ ] **Phase 0 is complete (FR-0018 Part A):**
+  - every acceptance criterion in FR-0018 is checked;
+  - `git merge-base origin/main upstream/main` prints an upstream commit (`b32d8afc5` or later);
+  - `gh api repos/US-CHI-EVDN-MSP/sandbox-cognee --jq '[.allow_merge_commit,.allow_squash_merge,.allow_rebase_merge]'`
+    prints `[true,false,false]`, and the `main` protection API prints `[false,false]` for force-push
+    and deletion;
+  - the link commit SHA and the PR merge commit SHA are recorded in the sync guide.
+- [x] `git config --get-regexp '^alias\.(pushboth|mirror)'` prints nothing (done 2026-12-02).
 - [ ] `git merge-base --is-ancestor <tag> origin/main` exits 0 for the synced tag, recorded here:
   `<tag>` = [TBD at execution].
 - [ ] The commit that landed the sync on `origin/main` has two parents.
@@ -146,6 +157,9 @@ to upstream with `gh repo sync gh-jcastano/cognee`, for clean upstream-candidate
 
 ### In scope
 
+- **Phase 0: FR-0018 Part A**, as specified in FR-0018: the one-time `-s ours b32d8afc5` link merge
+  into `origin/main` through a PR, merge-commit-only and force-push/deletion protection on
+  `origin`, and the local git config. FR-0018 stays the specification.
 - The first sync, to the latest release tag at execution time: conflict resolution, verification,
   deployment to the team stack, and documentation.
 - **Retiring fork changes that upstream supersedes.** At minimum:
@@ -156,8 +170,7 @@ to upstream with `gh repo sync gh-jcastano/cognee`, for clean upstream-candidate
 
 ### Out of scope
 
-- FR-0018 Part A itself. It is a prerequisite with its own PR.
-- Anything that pushes `origin` content to `origin-fork` (FR-0018 Part B, parked).
+- FR-0018 Part B and anything that pushes `origin` content to `origin-fork` (parked).
 - Contributing `upstream-candidate` changes upstream.
 - Implementing FR-0028. After the sync it is re-scoped against upstream's remote GLiNER worker.
 - Syncing upstream `dev`. Only release tags are synced; `upstream/main` is used only for a specific
@@ -169,7 +182,8 @@ to upstream with `gh repo sync gh-jcastano/cognee`, for clean upstream-candidate
 
 | File or module | Change type | Notes |
 | --- | --- | --- |
-| `origin` refs: `sync/upstream-<tag>`, merge commit on `main` | Modify (git) | Merge commit only; never squash or rebase |
+| `origin` refs: `sync/link-upstream-base` (Phase 0), `sync/upstream-<tag>`, merge commits on `main` | Modify (git) | Merge commit only; never squash or rebase |
+| GitHub settings of `US-CHI-EVDN-MSP/sandbox-cognee` | Modify | Phase 0: merge commits only; block force-push and deletion on `main` (FR-0018 "Merge settings and protection") |
 | `pyproject.toml`, `uv.lock` | Modify | Taken from upstream, then fork pins reapplied, if any are still needed |
 | Conflicted files | Modify | Refreshed list at execution. Latest measurement: **38 files** against v1.6.11 on 2026-12-02 (simulated; see "Context Handover"). Older baselines: FR-0018 Appendix A (19 files on 2026-11-14); files changed by both sides since `b32d8afc5` (72 on 2026-12-01) |
 | `cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py`, `cognee/infrastructure/databases/vector/config.py`, `cognee/infrastructure/databases/vector/lancedb/subprocess/proxy.py`, `cognee_db_workers/lancedb_worker.py`, `cognee_db_workers/lancedb_protocol.py` | Modify | Retire the FR-0026 LanceDB maintenance in favour of upstream's compaction, unless measurement shows a regression |
@@ -188,7 +202,7 @@ to upstream with `gh repo sync gh-jcastano/cognee`, for clean upstream-candidate
 | Remote | Repository | Visibility | State |
 | --- | --- | --- | --- |
 | `upstream` | `topoteretes/cognee` | Public | Fetch only (`pushurl = DISABLED`). Newest release `v1.6.11` (2026-11-26). Local refs were fetched 2026-12-02 (`upstream/main` = `f63e43e4b`, 2026-11-28). |
-| `origin-fork` | `gh-jcastano/cognee` | Public, a GitHub fork | `main` is exactly upstream `b32d8afc5`, with 0 fork commits |
+| `origin-fork` | `gh-jcastano/cognee` | Public, a GitHub fork | `main` is exactly upstream: `b32d8afc5` on 2026-12-01, `f63e43e4b` (= `upstream/main`) on 2026-12-02. 0 fork commits |
 | `origin` | `US-CHI-EVDN-MSP/sandbox-cognee` | Private, not a fork | The squashed import plus fork PRs. **No shared history** with `upstream` or `origin-fork` until FR-0018 Part A |
 
 This working clone tracks `origin`. It was not cloned from `origin-fork`.
@@ -196,9 +210,14 @@ This working clone tracks `origin`. It was not cloned from `origin-fork`.
 ### Why the intake is origin-first, and not "reconcile in origin-fork, then pull"
 
 - **There is nothing to reconcile in `origin-fork`.** It carries no fork changes, so updating it
-  from upstream is a plain fast-forward with no conflicts.
-- **Pulling from `origin-fork` would not help `origin`.** `origin` shares no history with it, so the
-  pull hits the same unrelated-histories error. The FR-0018 link is needed either way.
+  from upstream is a plain fast-forward with no conflicts. Verified 2026-12-02: its `main` is
+  `f63e43e4b`, identical to `upstream/main`.
+- **Pulling from `origin-fork` would not help `origin`.** Its commits are upstream's commits, with
+  the same SHAs, and `origin` shares no history with them, so the pull hits the same
+  unrelated-histories error. The cause is the squashed import `12a91fb3c` (a root commit with no
+  parent), so only the FR-0018 link fixes it, whichever remote is fetched.
+- **Cherry-picking from either remote does not need the link, but it does not scale.** `v1.6.11` is
+  2,117 commits past `b32d8afc5`, and the fixes form dependency chains (see Problem).
 - **Resolving conflicts there would publish private work.** The conflicts exist only where fork
   changes live. Resolving them in `origin-fork` means pushing work the register tags `proprietary`,
   corporate commit emails and org-identifying documents to a public repository. FR-0018 parked that
@@ -244,10 +263,11 @@ cache is per clone, so run every sync on the same laptop.
 
 ### 2. Prerequisites and approvals
 
-- [ ] FR-0018 Part A merged. This is the history link, plus merge-commit-only and force-push and
-  deletion protection on `origin/main`.
-- [ ] `git config --unset alias.pushboth` and `git config --unset alias.mirror` have been run. Both
-  push to the public fork; this is FR-0018's immediate safety action.
+- [ ] **Phase 0 done: FR-0018 Part A merged.** This is the history link, plus merge-commit-only and
+  force-push and deletion protection on `origin/main`. Every later phase waits for it.
+- [x] `pushboth` and `mirror` aliases removed (done 2026-12-02). Both pushed to the public fork;
+  this was FR-0018's immediate safety action. Also set that day: `rerere.autoupdate false` and
+  `pull.ff only`.
 - [ ] The FR-0026 branch is merged into `origin/main` with a merge commit, or explicitly deferred.
   Its backports and LanceDB maintenance are among the files this sync resolves.
 - [ ] **No cognify run is active on the stack.** A full-corpus run must have finished or been
@@ -276,6 +296,21 @@ cache is per clone, so run every sync on the same laptop.
 
 ### 4. Procedure
 
+- **Phase 0, link (about 20 min, no stack impact): FR-0018 Part A.** Run FR-0018's "Merge settings
+  and protection" first, then its "One-time link" commands, from the work laptop with
+  `gh auth status` showing `mw-gh-jcastano`:
+  1. Set merge-commit-only and the `main` protection on `origin`.
+  2. `git switch -c sync/link-upstream-base origin/main`, then
+     `git merge --allow-unrelated-histories -s ours b32d8afc5`.
+  3. Check that the link changes no files (`git diff --stat origin/main HEAD` prints nothing) and
+     that `git merge-base HEAD upstream/main` prints `b32d8afc5…`.
+  4. Push the branch, open the PR, and merge it with **Create a merge commit**.
+  5. Record the link commit SHA and the PR merge commit SHA in the sync guide.
+  6. Re-run the preflight conflict count with the real merge base:
+     `git merge-tree --write-tree origin/main <tag>`. It replaces the simulated 38.
+
+  Phase 0 touches only the private `origin`. The link is effectively irreversible (reverting the
+  merge would not remove the history it added) and there is no reason to undo it.
 - **Phase 1, merge (about 5 min):**
   `git switch -c sync/upstream-<tag> origin/main && git merge <tag>`.
 - **Phase 2, resolve (hours, depending on conflicts):**
@@ -433,8 +468,9 @@ cache is per clone, so run every sync on the same laptop.
 | Does the FR-0026 branch merge before this sync? | **Resolved 2026-12-02:** yes. The requester merged it into `origin/main` before starting this FR, so the sync resolves its backports and LanceDB changes in one place. |
 | When can the stack go down? | **Resolved 2026-12-02:** the GIT-HOME full-corpus run was stopped by the requester, so no cognify run is active. The FR-0026 full-corpus rerun waits for this sync. |
 | Keep the FR-0026 LanceDB maintenance, or upstream's compaction? | Upstream's (default). Keep the fork's only if the Phase 6 benchmark shows a regression. [resolve in Phase 6] |
-| Require PRs on `origin/main`? | FR-0018 Open Question 4. [unresolved] |
-| Track FR-0018 in git? | It is untracked today (`git ls-files` is empty), yet the register and the guides cite it. Recommended: track it. [unresolved] |
+| Require PRs on `origin/main`? | FR-0018 Open Question 4. Phase 0 does not require them (force-push and deletion block only). [unresolved] |
+| Disable squash merging on `origin` for every PR, not only sync PRs? | FR-0018 Open Question 5. Phase 0 sets `[true,false,false]`, so this is decided by doing Phase 0; tell the team, since PRs #1 to #12 were squashed. [confirm before Phase 0] |
+| Track FR-0018 in git? | **Resolved 2026-12-02 by the requester: no.** FR-0018 stays untracked and is iterated on locally. Its content that other readers need (link commit SHAs, remote roles, routine, rules) goes in `docs/guides/cognee-fork-upstream-sync.md`, which is tracked. |
 
 ---
 
@@ -446,8 +482,14 @@ handover for the session that executes this FR, written on 2026-12-02 by the ses
 ### State at handover
 
 - **`origin/main`:** contains the FR-0026 branch (backports of `2b0eac807` and `2ab510cf3`, N=16
-  default, monitor changes), merged on 2026-12-02. FR-0018 Part A is **not** done, so `origin/main`
-  still shares no history with upstream.
+  default, monitor changes), merged on 2026-12-02 (`94f44b5b5`). FR-0018 Part A is **not** done, so
+  `origin/main` still shares no history with upstream: **do Phase 0 first.** Verified 2026-12-02:
+  `git merge-base origin/main upstream/main` and `... origin-fork/main` both print nothing; the only
+  root commit is `12a91fb3c`.
+- **Preflight run 2026-12-02:** newest tag `v1.6.11`; the five fix commits (`e4cd14967`,
+  `b43c8824b`, `f6052deff`, `2b0eac807`, `2ab510cf3`) are all ancestors of it; `pyproject.toml` pins
+  `ladybug==0.22.3`; the simulated conflict count is 38. The `Dockerfile` extension digest was not
+  checked.
 - **Team stack:** the GIT-HOME full-corpus run (`git-repository-prose`, `01a2cec4-…`) was stopped on
   2026-12-02 at 383 of 5,756 documents. Its status reads `DATASET_PROCESSING_ERRORED` because of
   one document that failed on 2026-12-01 at 22:19 (LanceDB "Too many concurrent writers"), not
@@ -459,7 +501,8 @@ handover for the session that executes this FR, written on 2026-12-02 by the ses
 - **Storage backups:** `~/.cognee/team-local-backup-2026-12-01-pre-ladybug-0.22.3` (before the
   Ladybug migration), and `~/.cognee/team-local-backup-2026-12-02-run-stopped` (after the run was
   stopped). Take a new pre-sync backup anyway (section 2).
-- **Aliases:** `pushboth` and `mirror` were still installed at handover. Check them first.
+- **Aliases:** removed on 2026-12-02 (local `.git/config` only). Re-check with
+  `git config --get-regexp '^alias\.(pushboth|mirror)'` on any other clone or laptop.
 
 ### Conflict preview (measured 2026-12-02)
 
@@ -538,7 +581,7 @@ the rerun skips the 383 completed documents, or re-processes them.
 ## References
 
 - [FR-0018](FR-0018-unify-fork-git-history-and-two-remote-sync-workflow.md): the history link
-  (Part A, a prerequisite), merge-only rules, and the dry-run conflict list (Appendix A).
+  (Part A, executed here as Phase 0), merge-only rules, and the dry-run conflict list (Appendix A).
 - [FR-0026](FR-0026-cognify-storage-throughput-and-llm-offload-experiments.md): the evidence that
   the fork's slowness and run failures came from missing upstream fixes; the "Upstream backports";
   benchmark run I.
