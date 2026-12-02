@@ -1,5 +1,17 @@
 """Distill a finished session's learnings into the persistent knowledge graph.
 
+Session memory collects scored context entries while an agent works; this module turns
+the ones that clear the gate (``is_entry_distillable``) into reviewed, standalone lesson
+documents in a dataset, so what one session learned is available to later sessions
+through the ordinary graph and vector search. It is reached through
+``cognee.session.distill_session`` and the ``distill_sessions`` stage of ``improve()``.
+The lessons go through the regular ``add()`` + ``cognify()`` path under the
+``session_learnings`` and ``session_learnings:<session_id>`` node sets plus the session's
+pinned node set, so they are chunked, embedded, graphed and permission-checked like any
+other data, and a node-set-scoped search finds them. The caller supplies the session and
+a dataset the user can write to (and delete from, in coding mode); the watermark makes
+repeated calls cheap.
+
 Flow (curator calls parallel by batch; accept/write calls parallel by lesson):
 
 1. LOAD    distillable session-context entries the watermark does not cover, plus the
@@ -1221,6 +1233,20 @@ async def distill_session(
     max_batches: int | None = None,
 ) -> DistillationResult:
     """Distill one finished session's distillable learnings into its dataset's knowledge graph.
+
+    Curates the session's new gated entries against the turns they came from, has a
+    writer accept or reject each proposed lesson against similar existing lessons and
+    graph entities, and publishes the accepted ones with ``add()`` + ``cognify()`` (see
+    the module docstring). ``user`` defaults to the session user, then the default user;
+    ``dataset`` must exist and be writable (and deletable in coding mode), else
+    ``CogneeValidationError``.
+
+    Returns a ``DistillationResult`` whose ``status`` is ``no_gated_entries``,
+    ``no_new_entries``, ``no_proposed_lessons``, ``no_accepted_lessons`` or
+    ``completed`` (with the published ``documents``); ``uncurated_entries`` counts the
+    entries a batch cap sealed without curation. Raises ``DistillationCallsFailedError``
+    when curator or writer calls failed (after publishing what survived) and
+    ``LLMPaymentRequiredError`` when the LLM budget ran out, sealing nothing.
 
     A per-(session, dataset) watermark records which gated entries a completed run
     already covered; when none are new the call returns ``no_new_entries`` and makes
