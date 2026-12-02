@@ -8,74 +8,82 @@ losing fork changes. The list of fork changes and conflict hotspots is in
 
 | Remote | URL | Use |
 | ------ | --- | --- |
-| `upstream` | `https://github.com/topoteretes/cognee.git` | Fetch only. Push is disabled (`pushurl = DISABLED`). |
-| `origin` | `git@github-work:US-CHI-EVDN-MSP/sandbox-cognee.git` | Team fork. `main` tracks `origin/main`. |
-| `origin-fork` | `git@github-personal:gh-jcastano/cognee.git` | Personal fork. |
+| `upstream` | `https://github.com/topoteretes/cognee.git` | Public. Fetch only; push is disabled (`pushurl = DISABLED`). Source of release tags. |
+| `origin` | `git@github-work:US-CHI-EVDN-MSP/sandbox-cognee.git` | Private team repo (not a GitHub fork). `main` tracks `origin/main`. Upstream is merged in here. |
+| `origin-fork` | `git@github-personal:gh-jcastano/cognee.git` | Public GitHub fork, plain upstream with no fork commits. Used only for clean upstream-contribution branches. Never push `origin` content to it. |
+
+`origin-fork` is not an intake path: its commits are upstream's own, so fetching from it brings
+the same commits as fetching from `upstream`, and release tags come from `upstream`.
 
 Check your clone against this table with `git remote -v`. The repository name on `origin` is
 `sandbox-cognee`, not `cognee`; an `origin` that points at `US-CHI-EVDN-MSP/cognee.git` is wrong
 for this fork.
 
-Track `upstream/main` (released code). Upstream's `dev` branch is ahead of `main` and less stable.
+Sync to released code: merge the newest `v1.6.*` release tag. Use `upstream/main` only for a
+specific fix that is not released yet. Upstream's `dev` branch is ahead of `main` and less stable.
 
-## One-Time Setup: Link the Fork to Upstream History
+## One-Time Setup: Link the Fork to Upstream History (done)
 
-> **Status: not done.** FR-0018 (unify fork git history and two-remote sync workflow) is still a
-> draft. It will supersede this one-time link workflow, so do not treat the procedure below as
-> completed or as the final design. Until FR-0018 lands, `main` and `upstream/main` share no
-> history, and the merge-base check below will fail.
+> **Status: done on 2026-12-02** (FR-0018 Part A, executed as Phase 0 of FR-0029). `origin/main`
+> now shares history with upstream: `git merge-base origin/main upstream/main` prints `b32d8afc5…`.
+> Do not repeat the procedure; it is recorded here so the history makes sense.
 
-`main` is a single squashed commit, `12a91fb3c` "Import cognee (single linear commit)". It shares
-no history with upstream, so a plain `git pull upstream main` stops with
-`refusing to merge unrelated histories`. Do not force it with `--allow-unrelated-histories` on a
-normal merge: with no common base, Git reports almost every file the two sides changed as a
-conflict.
+| Item | Value |
+| ---- | ----- |
+| Squashed import (root commit, no parent) | `12a91fb3c` "Import cognee (single linear commit)" |
+| Upstream base recorded as ancestor | `b32d8afc5` (2026-10-01, "fix(ci): Publish cognee-mcp with a token") |
+| Link commit (`-s ours`, no file changes) | `6330fef85` |
+| PR merge commit on `origin/main` | `179f5bde6` (PR #17, merged with a merge commit) |
+| `origin/main` tip before the link | `94f44b5b5` (still an ancestor: no history was rewritten) |
 
-The import's content is upstream commit `b32d8afc5` (2026-10-01, "fix(ci): Publish cognee-mcp with a
-token") plus the fork changes listed in the divergence register. Record `b32d8afc5` as an
-ancestor once, with a merge that keeps the fork's files unchanged:
+The import's content is upstream `b32d8afc5` plus the fork changes in the divergence register.
+Before the link, a plain `git merge <upstream ref>` stopped with
+`refusing to merge unrelated histories`. The link was one commit made with
+`git merge --allow-unrelated-histories -s ours b32d8afc5` on `sync/link-upstream-base`. Because
+`-s ours` keeps the fork's files, the commit and its PR change no files (`git diff --stat` is empty
+for both), and the PR can have no conflicts. The real conflicts appear at the first sync, when an
+upstream tag is merged: a merge of `v1.6.11` reports 38 conflicted files (2026-12-02).
 
-```bash
-git fetch upstream
-git switch -c sync/link-upstream-base main
-
-# Expect only the fork's own changes (about 120 files, all listed in the register).
-git diff --stat b32d8afc5 main | tail -1
-
-git merge --allow-unrelated-histories -s ours b32d8afc5 \
-  -m "chore: record upstream b32d8afc5 as the fork base"
-
-# The tree must not change, and upstream must now share a base with the fork.
-git diff --stat main HEAD          # expect no output
-git merge-base HEAD upstream/main  # expect b32d8afc5...
-```
-
-Push the branch to `origin` and merge it into `main` through a pull request. This adds a commit;
-it does not rewrite history, so no force-push is needed. Every later sync uses the normal
-workflow below.
+Repository settings on `origin`, set at the same time: only "Create a merge commit" is allowed
+(squash and rebase merges are off), and force-pushes and deletion of `main` are blocked.
 
 ## Routine Sync
 
-Enable conflict-resolution reuse once, so a conflict resolved in one sync is replayed in the next:
+Set the recommended local config once per clone. rerere replays a conflict resolved earlier, but its
+cache is per clone, so run every sync on the same laptop:
 
 ```bash
-git config rerere.enabled true
+git config fetch.prune true
+git config rerere.enabled true       # reuse recorded resolutions in this clone
+git config rerere.autoupdate false   # do not stage replayed resolutions unreviewed
+git config pull.ff only              # never create a surprise merge or rebase on pull
 ```
 
-Then, for each sync:
+Do not define aliases that push `origin` content to `origin-fork` (the removed `pushboth` and
+`mirror`): `origin` holds work that must not go to the public fork.
+
+Then, for each sync (the newest release tag by default):
 
 ```bash
-git fetch upstream
-git switch main && git pull origin main
-git switch -c sync/upstream-$(date +%Y-%m-%d)
-git merge upstream/main
+git fetch upstream --tags --prune
+git tag -l 'v1.6.*' --sort=-v:refname | head -3    # pick <tag>
+git merge-tree --write-tree --name-only origin/main <tag>   # conflict count before you start
+git switch -c sync/upstream-<tag> origin/main
+git merge <tag>
 ```
 
 Resolve conflicts, then run the checks below and open a pull request to `main` on `origin`. Merge
-it with a merge commit, not a squash: squashing drops the upstream parent and brings back the
-unrelated-history problem.
+it with **Create a merge commit**. The repository allows no other method (squash and rebase are
+off): a squashed sync PR throws away the parent that records the tag as already merged, so the next
+sync would meet the same conflicts again.
 
-Do not rebase fork branches onto `upstream/main` and do not force-push shared branches.
+Rules:
+
+- Never squash-merge or rebase-merge.
+- Never rebase a branch that exists on a remote, and never rebase the fork line onto upstream.
+- Never force-push `main` (GitHub blocks it).
+- Sync released code (a release tag), not `dev`.
+- Sync at least monthly, or at each upstream release, whichever comes first.
 
 ### Resolving Conflicts
 
@@ -122,9 +130,10 @@ delta.
 
 ### Updating Feature Branches
 
-After a sync lands on `main`, merge `main` into open fork branches (`git merge main`). Branches cut
-before the one-time setup still sit on the old history; merge `main` into them after the setup
-lands, before their next pull request.
+After a sync lands on `main`, merge `main` into open fork branches (`git merge origin/main`). Branches
+cut before the link (PR #17, 2026-12-02) still sit on the old history; merge `origin/main` into them
+before their next pull request. That merge changes no files, but it adds the upstream history to
+the branch.
 
 ## Keeping the Conflict Surface Small
 

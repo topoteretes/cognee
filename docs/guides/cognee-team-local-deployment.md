@@ -24,7 +24,7 @@ restricted to mounted source windows and keyring-backed credentials.
 | First-run API key bootstrap | Verified against the router code only. It has not been executed against a running stack. |
 | Web UI | On by default since 2026-11-30 (human decision); `up --no-ui` skips it. The default-on launcher path is covered by unit tests; a live start of the fork UI image has not been re-run since. |
 | Strict ingest of uploads and orphan datasets (FR-0019) | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope. |
-| Git history link between this fork and upstream (FR-0018) | Pending. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
+| Upstream changes in the deployed image (FR-0018, FR-0029) | The git history link to upstream landed on 2026-12-02 (PR #17), but **no upstream release has been merged yet**. The image carries none of upstream's changes since 2026-10-01 (`b32d8afc5`): no upstream security fixes, and no upstream fix for slow Ladybug edge writes on large graphs (COG-6773, v1.6.6). The first sync (FR-0029) brings them in; this row is updated after it lands and the stack runs the rebuilt image. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
 
 ## Prerequisites
 
