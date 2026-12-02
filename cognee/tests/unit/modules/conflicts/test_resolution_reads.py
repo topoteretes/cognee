@@ -225,3 +225,42 @@ def test_a_fact_hit_no_explanation_covers_is_left_as_it_is():
     hit = {"id": str(EdgeType.id_for("Alice is CEO")), "text": "Alice is CEO"}
     other = {"text": "Both held", "kept_fact_texts": ["Bob is CEO"]}
     assert attach_fact_hit_explanations([hit], [other]) == [hit]
+
+
+@pytest.mark.asyncio
+async def test_hybrid_retrieval_hands_the_stored_explanation_to_a_fact_hit_nothing_else_retrieved(
+    monkeypatch,
+):
+    """The retriever itself reads the stored explanations and joins them to the fact hits.
+
+    No entity, chunk or conflict hit survived the other lanes: only the vector row of one
+    covered claim did. The helpers are tested apart; this pins that the retriever calls them.
+    """
+    import cognee.modules.retrieval.hybrid_retriever as module
+
+    claim = "Pull request check failed"
+    explanation = {
+        "resolution_source": "user",
+        "text": "Explained by user: the check failed first and passed later",
+        "kept_fact_ids": ["f1"],
+        "kept_fact_texts": [claim, "Pull request check passed"],
+    }
+    graph = SimpleNamespace(
+        get_filtered_graph_data=AsyncMock(return_value=([("c1", explanation)], []))
+    )
+    hit = {"id": str(EdgeType.id_for(claim)), "text": claim}
+    monkeypatch.setattr(module, "search_entities", AsyncMock(return_value=[]))
+    monkeypatch.setattr(module, "search_collection", AsyncMock(return_value=[hit]))
+    monkeypatch.setattr(module, "build_entities", AsyncMock(return_value=([], set())))
+    retriever = HybridRetriever()
+    retriever._unified_engine = SimpleNamespace(graph=graph, vector=SimpleNamespace())
+
+    entities, candidates = await retriever._retrieve_entities_and_facts(
+        "did the check pass", [0.1], concepts=[]
+    )
+
+    assert entities == []
+    facts = select_facts(candidates.edge_hits, set(), 5)
+    context = format_hybrid_context("", {"facts": facts})
+    assert f"- {claim}" in context
+    assert context.endswith(f"## Fact conflicts\n- {explanation['text']}")
