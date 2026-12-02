@@ -69,6 +69,12 @@ async def get_session(
 ) -> list[SessionQAEntry]:
     """Return a session's Q&A entries.
 
+    These are the turns stored in the session, by session-aware answers or by
+    ``remember()`` QA entries. Each entry carries the question, context and answer, its ``qa_id``, any
+    feedback, and the graph node and edge ids the answer used. Pass the
+    ``qa_id`` to ``add_feedback`` to rate a turn. ``improve()`` reads the same
+    turns to apply those ratings to the graph.
+
     ``session_id=None`` resolves to the same per-dataset default session the
     write side uses — from the active dataset context, or, for a bare call,
     the caller's existing ``main_dataset``, so a default-session write is
@@ -76,6 +82,15 @@ async def get_session(
     raises: there is no default session before any data was added. Passing
     the literal ``"default_session"`` always reads the global (legacy)
     session.
+
+    Args:
+        session_id: Session to read; see above for ``None``.
+        last_n: If set, return only the latest N entries; otherwise all of them.
+        user: User that owns the session. If None, uses session/context user or default user.
+
+    Returns:
+        The session's entries. Empty when the session has no entries or
+        caching is disabled. Entries that fail validation are skipped with a warning.
     """
     resolved_user = await _resolve_user(user)
     user_id = str(resolved_user.id)
@@ -117,13 +132,24 @@ async def add_feedback(
     feedback_score: int | None = None,
     user: User | None = None,
 ) -> bool:
-    """Add or update feedback for a QA entry.
+    """Add or update feedback for a QA entry so ``improve()`` can learn from it.
+
+    The score is stored on the entry, and the entry is marked for feedback
+    weighting again, so a re-rated answer is re-applied. When ``improve()``
+    runs with this session on a graph backend that supports feedback weights,
+    it moves the ``feedback_weight`` of the nodes and edges that answer used
+    toward the rating. Graph retrieval in ``recall()`` and ``search()`` blends
+    those weights into ranking when ``feedback_influence`` (or the
+    ``DEFAULT_FEEDBACK_INFLUENCE`` default) is > 0. An
+    explicit score here takes precedence over a rating inferred from the user's
+    next message.
 
     Args:
         session_id: Session identifier.
-        qa_id: QA entry identifier.
+        qa_id: QA entry identifier, as returned in ``get_session`` entries.
         feedback_text: Optional free-text feedback.
-        feedback_score: Optional numeric feedback score.
+        feedback_score: Optional rating from 1 (worst) to 5 (best).
+            ``feedback_text`` alone does not change graph weights.
         user: User that owns the session. If None, uses session/context user or default user.
 
     Returns:
@@ -152,7 +178,8 @@ async def delete_feedback(
     """
     Clear feedback for a QA entry (sets feedback_text and feedback_score to None).
 
-    When user is None, uses session context or default user.
+    Graph weights an earlier ``improve()`` already moved from this feedback
+    are not reverted.
 
     Args:
         session_id: Session identifier.
