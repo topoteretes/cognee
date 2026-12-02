@@ -13,7 +13,6 @@ from cognee.infrastructure.databases.cache import SessionAgentTraceEntry, Sessio
 from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
-from cognee.infrastructure.session.session_id import normalize_session_id
 from cognee.memory.entries import normalize_scope
 from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_existing_datasets
@@ -57,6 +56,7 @@ from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.exceptions.exceptions import UserNotFoundError
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import telemetry_on_error
 
 logger = get_logger("recall")

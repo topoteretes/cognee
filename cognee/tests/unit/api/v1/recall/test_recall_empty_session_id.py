@@ -11,8 +11,8 @@ from uuid import uuid4
 import pytest
 
 from cognee.exceptions import CogneeValidationError
-from cognee.infrastructure.session.session_id import normalize_session_id
 from cognee.modules.search.types import SearchType
+from cognee.shared.session_id import normalize_session_id
 
 
 @pytest.mark.parametrize("session_id", [None, "", "   "])
