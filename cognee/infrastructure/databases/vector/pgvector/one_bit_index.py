@@ -56,7 +56,13 @@ MAX_EF_SEARCH = 1000
 # strict_order found 0.77 and 0.69.
 ITERATIVE_SCAN = "relaxed_order"
 # pgvector ends an iterative scan after hnsw.max_scan_tuples tuples (20,000 by default),
-# and returns what it has. The stop is lifted: this is the setting's maximum.
+# and returns what it has, with no sign that candidates are missing. A search takes up
+# to 10,000 candidates and a scan visits more tuples than it returns, so the default can
+# end it short. The stop is lifted: this is the setting's maximum. The scan then ends
+# when it has its candidates or has walked the whole index. The worst case is the whole
+# index: a collection where most index entries are rows deleted since the last vacuum
+# gives few live candidates for each entry visited, and every deleted entry costs a
+# look at its row in the table.
 MAX_SCAN_TUPLES = 2147483647
 # It also ends the scan when its memory passes work_mem * hnsw.scan_mem_multiplier (1 by
 # default). The memory grows with the candidates returned and with the width of their
