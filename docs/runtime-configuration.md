@@ -22,6 +22,8 @@ Default databases (no extra setup needed):
 - **Vector**: LanceDB (embeddings for semantic search)
 - **Graph**: Ladybug (knowledge graph and relationships)
 
+LanceDB creates new vector collections with `float16` vectors. Existing collections continue serving reads and writes at their stored precision after an upgrade.
+
 All stored in `.venv` by default. Override with `DATA_ROOT_DIRECTORY` and `SYSTEM_ROOT_DIRECTORY`.
 
 ### Switching Databases

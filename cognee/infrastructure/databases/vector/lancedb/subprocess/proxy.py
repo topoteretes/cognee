@@ -36,8 +36,8 @@ from cognee_db_workers.lancedb_protocol import (
     OP_TABLE_PRUNE_VERSIONS,
     OP_TABLE_QUERY_EXECUTE,
     OP_TABLE_RELEASE,
-    OP_TABLE_REWRITE_VECTOR_PRECISION,
     OP_TABLE_SCHEMA,
+    OP_TABLE_SHORTEN_VECTORS,
     OP_TABLE_TO_ARROW,
     OP_TABLE_VECTOR_SEARCH_EXECUTE,
 )
@@ -384,21 +384,16 @@ class RemoteLanceDBTable:
         )
         return resp.result
 
-    async def rewrite_vector_precision(
-        self, value_type: str | None, dimensions: int | None = None
-    ) -> dict:
-        """Mirrors ``lancedb_vector_precision.rewrite_vector_precision`` on the worker's
-        handle. Sent without a deadline: it rewrites the whole table and is not safe to
-        re-issue while the first attempt still runs."""
-        resp = await self._session.call_async(
+    async def shorten_vectors(self, dimensions: int) -> None:
+        """Shorten vectors on the worker, waiting for the table rewrite to finish."""
+        await self._session.call_async(
             Request(
-                op=OP_TABLE_REWRITE_VECTOR_PRECISION,
+                op=OP_TABLE_SHORTEN_VECTORS,
                 handle_id=self.handle_id,
-                args=(value_type, dimensions),
+                args=(dimensions,),
             ),
             timeout=None,
         )
-        return resp.result
 
     async def prune_versions(self, *, retention_seconds: int, max_versions: int) -> dict:
         resp = await self._session.call_async(

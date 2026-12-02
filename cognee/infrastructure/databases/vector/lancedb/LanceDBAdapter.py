@@ -61,9 +61,9 @@ from cognee_db_workers.lancedb_schema_evolution import (
     evolve_payload_schema,
     relax_nullability,
 )
-from cognee_db_workers.lancedb_vector_precision import (
-    needs_rewrite,
-    rewrite_vector_precision,
+from cognee_db_workers.lancedb_vector_shortening import (
+    needs_shortening,
+    shorten_vectors,
 )
 
 from ..collection_vector_length import (
@@ -1081,33 +1081,17 @@ class LanceDBAdapter(VectorDBInterface):
             collection = await self.get_collection(collection_name)
         except CollectionNotFoundError:
             return
-        await self._rewrite_collection_vectors(collection, None, dimensions)
-
-    async def rewrite_vector_precision(self, collection_name: str, value_type: str) -> dict:
-        """Store one collection's vectors as ``value_type`` (``"float16"`` / ``"float32"``).
-
-        Rewrites the table as a new version and checks it holds the old one's ids, under
-        ``VECTOR_DB_LOCK`` (see ``cognee_db_workers.lancedb_vector_precision``). A table
-        already at that precision costs one schema read. Returns the stats dict.
-        """
-        collection = await self.get_collection(collection_name)
-        return await self._rewrite_collection_vectors(collection, value_type, None)
-
-    async def _rewrite_collection_vectors(self, collection, value_type, dimensions) -> dict:
-        arrow_type = getattr(pa, value_type)() if value_type is not None else None
-        if not needs_rewrite(await collection.schema(), arrow_type, dimensions):
-            return {"rows": None, "rewritten": False}
+        if not needs_shortening(await collection.schema(), dimensions):
+            return
         self._require_lance_core()
         async with self.VECTOR_DB_LOCK:
             if self._subprocess_mode:
-                return await collection.rewrite_vector_precision(value_type, dimensions)
+                await collection.shorten_vectors(dimensions)
+                return
             await collection.checkout_latest()
             dataset = await open_as_lance(collection)
-            stats = await _in_thread_to_its_end(
-                rewrite_vector_precision, dataset, value_type, dimensions
-            )
+            await _in_thread_to_its_end(shorten_vectors, dataset, dimensions)
             await collection.checkout_latest()
-            return stats
 
     async def _prune_collection(self, collection, retention_seconds: int, max_versions: int):
         if self._subprocess_mode:

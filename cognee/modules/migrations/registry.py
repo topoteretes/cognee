@@ -21,12 +21,6 @@ from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import 
 from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import (
     migrate as ladybug_graph_provenance_columns,
 )
-from cognee.modules.migrations.versions.lancedb_half_precision_vectors import (
-    downgrade as lancedb_half_precision_vectors_down,
-)
-from cognee.modules.migrations.versions.lancedb_half_precision_vectors import (
-    migrate as lancedb_half_precision_vectors,
-)
 from cognee.modules.migrations.versions.namespace_edge_type_point_ids import (
     downgrade as namespace_edge_type_point_ids_down,
 )
@@ -176,16 +170,6 @@ MIGRATIONS: list[Migration] = [
         down_revision="postgres_graph_source_ref_tables",
         down=reembed_local_default_embedding_model_down,
     ),
-    # LanceDB collections store their vectors at half precision. Rewrites the tables
-    # earlier releases wrote at single precision, each as a new version checked against
-    # the old one. No-op on every other vector backend.
-    Migration(
-        slug="lancedb_half_precision_vectors",
-        cognee_version="1.6.12",
-        up=lancedb_half_precision_vectors,
-        down_revision="reembed_local_default_embedding_model",
-        down=lancedb_half_precision_vectors_down,
-    ),
     # A Postgres graph moves from graph_node, graph_edge and their source-ref tables
     # into the kg_* tables of PostgresDemoAdapter, in batches inside Postgres; the old
     # tables are dropped last, after their row counts are compared. pgvector tables stay
@@ -195,7 +179,7 @@ MIGRATIONS: list[Migration] = [
         slug="postgres_graph_kg_tables",
         cognee_version="1.6.12",
         up=postgres_graph_kg_tables,
-        down_revision="lancedb_half_precision_vectors",
+        down_revision="reembed_local_default_embedding_model",
     ),
     # Search no longer reads edge-text vectors: drops the
     # EdgeType_relationship_name collection on every vector store. No way back

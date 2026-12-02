@@ -1331,7 +1331,11 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             await connection.execute(text(f"DROP INDEX IF EXISTS {index}"))
 
     async def get_collection_vector_size(self, collection_name: str) -> int | None:
-        """Read the named collection's width from PostgreSQL."""
+        """Read the named collection's width from PostgreSQL.
+
+        If another process resized or dropped the table, discard the stale
+        SQLAlchemy definition so the next operation reflects the current schema.
+        """
         async with self.engine.connect() as connection:
             width = await self._catalog_vector_size(connection, collection_name)
         cached = self._metadata.tables.get(self._table_key(collection_name))

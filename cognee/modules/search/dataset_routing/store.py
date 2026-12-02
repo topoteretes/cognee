@@ -32,6 +32,7 @@ from __future__ import annotations
 from contextvars import copy_context
 
 from cognee.infrastructure.databases.vector import get_vectordb_config
+from cognee.infrastructure.databases.vector.collection_vector_length import collection_vector_length
 from cognee.infrastructure.databases.vector.embeddings.vector_size import engine_vector_size
 from cognee.infrastructure.databases.vector.get_vector_engine import _VectorEngineHandle
 from cognee.shared.logging_utils import get_logger
@@ -133,25 +134,21 @@ async def ensure_default_store() -> None:
 
 
 async def routing_width_matches(engine) -> bool:
-    """Whether the routing collection takes the configured model's vectors.
+    """Whether the routing collection takes vectors at its configured width.
 
-    The collection's vector width is fixed when it is created. After an
-    ``EMBEDDING_MODEL`` change without a prune every write and query on it
-    would fail inside the store, so the width is compared first and a mismatch
-    turns routing off with a warning. An adapter that cannot report its stored
-    width (Turso, community adapters) is not checked; an empty store matches,
-    the first write creates the collection at the configured width.
+    A mismatch turns routing off with a warning. If the collection is absent,
+    the first write creates it at the configured width. Adapters that cannot
+    report the named collection's width skip the check.
     """
-    read_stored_size = getattr(engine, "get_stored_vector_size", None)
+    read_stored_size = getattr(engine, "get_collection_vector_size", None)
     if read_stored_size is None:
         return True
-    configured = get_vectordb_config().vector_collection_dimensions.get(DATASET_ROUTE_COLLECTION)
-    if configured is None:
-        stored = await read_stored_size()
-        configured = await engine_vector_size(engine.embedding_engine)
-    else:
-        stored = await engine.get_collection_vector_size(DATASET_ROUTE_COLLECTION)
-    if stored is None or stored == configured:
+    stored = await read_stored_size(DATASET_ROUTE_COLLECTION)
+    if stored is None:
+        return True
+    model_width = await engine_vector_size(engine.embedding_engine)
+    configured = collection_vector_length(DATASET_ROUTE_COLLECTION, model_width)
+    if stored == configured:
         return True
     logger.warning(
         "Dataset routing is off: the routing collection holds %d-dimensional vectors and "
