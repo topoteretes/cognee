@@ -2,7 +2,7 @@
 the workspace's sync, each row from data the code already has. Slack and the stores are
 stood in for at the module's seams; a row that cannot be computed says "Unknown".
 
-Copied from cognee.tests.unit.modules.integrations.test_slack_status (cognee dev, 2026-11-12).
+Copied from cognee.tests.unit.modules.integrations.test_slack_status (cognee dev, 2026-11-30).
 """
 
 from datetime import datetime, timedelta, timezone
@@ -104,6 +104,7 @@ async def test_a_linked_member_in_a_synced_channel_sees_every_row(stores):
     assert rows["This channel"] == "Synced · commands on"
     assert rows["Answers here"] == "Read <#C1> and 1 public channel"
     assert rows["Memory"] == "3 channels synced (2 public, 1 private) · 40 conversations"
+    assert rows["History"] == "Everything"
     epoch = int(LAST.timestamp())
     assert rows["Last sync"].startswith(
         f"<!date^{epoch}^{{date_short_pretty}} at {{time}}|{LAST:%Y-%m-%d %H:%M} UTC>"
@@ -252,3 +253,10 @@ async def test_one_channel_and_one_conversation_read_in_the_singular(stores):
 
     assert _fields(message)["Memory"].startswith("1 channel synced (")
     assert _fields(message)["Memory"].endswith(" · 1 conversation")
+
+
+@pytest.mark.asyncio
+async def test_the_saved_history_bound_is_shown_as_a_day(stores):
+    rows = _fields(await _status(_credential(sync_options={"history_since": "2026-10-31"})))
+
+    assert rows["History"] == "From 2026-10-31"
