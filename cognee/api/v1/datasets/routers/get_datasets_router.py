@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -1259,10 +1259,11 @@ def get_datasets_router() -> APIRouter:
                             break
                         yield chunk
 
+            encoded_name = quote(download_name, safe="")
             return StreamingResponse(
                 file_iterator(),
                 media_type=media_type,
-                headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
             )
 
         if is_remote_path(raw_location):
