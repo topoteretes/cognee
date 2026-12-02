@@ -248,7 +248,7 @@ def validate_agent_memory_config(
         memory_top_k=memory_top_k,
         memory_only_context=memory_only_context,
         session_memory_last_n=session_memory_last_n,
-        session_id=session_id.strip() if session_id is not None else None,
+        session_id=session_id,
         user=user,
         dataset_name=dataset_name.strip() if isinstance(dataset_name, str) else None,
         session_trace_summary=session_trace_summary,

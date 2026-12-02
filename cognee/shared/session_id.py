@@ -2,11 +2,11 @@ from cognee.exceptions import CogneeValidationError
 
 
 def normalize_session_id(session_id: str | None) -> str | None:
-    """The session id a public entry point works with: ``None`` for no session.
+    """The session id every public entry point works with.
 
-    An empty or blank string means no session, as it already does for ``remember``,
-    ``improve``, the CLI and the HTTP forms ("leave empty"). Passed on as it was, it
-    reached the session layer, which rejected it and was read as a failure there.
+    ``None``, empty or blank is no session (``None``); a real id loses its surrounding
+    spaces, so one id names one session whichever entry point it came through. Anything
+    that is not a string is refused.
     """
     if session_id is None:
         return None
@@ -16,4 +16,4 @@ def normalize_session_id(session_id: str | None) -> str | None:
             name="InvalidSessionIdError",
             log=False,
         )
-    return session_id if session_id.strip() else None
+    return session_id.strip() or None

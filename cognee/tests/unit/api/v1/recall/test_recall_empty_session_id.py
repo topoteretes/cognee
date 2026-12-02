@@ -1,8 +1,4 @@
-"""A blank session_id is no session (CLO-1780).
-
-Passed on as it was, it reached the session layer, which rejected it on every call
-and logged it as a failure. The plugins sent one on every graph-only recall.
-"""
+"""A blank session_id is no session, and a real one is one session everywhere (CLO-1780)."""
 
 import importlib
 import types
@@ -20,8 +16,9 @@ def test_a_blank_session_id_is_no_session(session_id):
     assert normalize_session_id(session_id) is None
 
 
-def test_a_real_session_id_is_kept():
+def test_a_real_session_id_is_kept_without_surrounding_spaces():
     assert normalize_session_id("s1") == "s1"
+    assert normalize_session_id(" s1 ") == "s1"
 
 
 @pytest.mark.parametrize("session_id", [123, uuid4()])
