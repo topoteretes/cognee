@@ -55,7 +55,8 @@ def test_a_query_word_no_relation_carries_still_counts_in_the_whole():
 
 def test_words_are_letters_and_digits_and_stop_words_do_not_count():
     """A relationship name's words are joined by "_", a date's by "-"."""
-    assert query_words("Who has an office in Oslo?") == {"office", "oslo"}
+    assert query_words("Who has an office in Oslo?") == {"office", "Oslo"}
+    assert query_words("WHO moved to Oslo, and who left oslo?") == {"moved", "Oslo", "left"}
     office, other = relation_text_matches(
         "Who has an office in Oslo?", ["has_office_in", "works_at"]
     )
@@ -63,3 +64,16 @@ def test_words_are_letters_and_digits_and_stop_words_do_not_count():
     assert relation_text_matches("Who joined in 2021?", ["joined on 2021-03-14"]) == [1.0]
     assert relation_text_matches("what is it?", ["anything"]) == [0.0]
     assert relation_text_matches("Oslo", ["Osloville"]) == [0.0]
+
+
+def test_a_match_that_lowercases_to_another_string_counts_as_the_query_s_word():
+    """ "İstanbul" matches "istanbul" without regard to case, and its lowercase is
+    "i̇stanbul" (with a combining dot), which is no word of the query."""
+    assert relation_text_matches("istanbul", ["Ada lives in İstanbul.", "Ada lives in Oslo."]) == [
+        1.0,
+        0.0,
+    ]
+    # The other way round, and the same spelling on both sides.
+    assert query_words("Who lives in İstanbul?") == {"lives", "İstanbul"}
+    assert relation_text_matches("Who lives in İstanbul?", ["Ada lives in istanbul."]) == [1.0]
+    assert relation_text_matches("Who lives in İstanbul?", ["Ada lives in İstanbul."]) == [1.0]

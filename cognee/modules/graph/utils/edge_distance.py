@@ -35,8 +35,18 @@ _WORD = re.compile(r"[^\W_]+")
 
 
 def query_words(query: str) -> frozenset[str]:
-    """The words of a query that can tell relations apart: lowercase, no stop words."""
-    return frozenset(_WORD.findall(query.lower())) - DEFAULT_STOP_WORDS
+    """The words of a query that can tell relations apart: no stop words, and one word
+    for all its spellings in upper and lower case.
+
+    A word is kept as the query writes it. Lowercasing the query first would split some
+    words: "İstanbul" lowercases to "i", a combining dot and "stanbul", and the dot is no
+    word character.
+    """
+    words: dict[str, str] = {}
+    for word in _WORD.findall(query):
+        if word.lower() not in DEFAULT_STOP_WORDS:
+            words.setdefault(word.casefold(), word)
+    return frozenset(words.values())
 
 
 def relation_text_matches(query: str, relation_texts: Sequence[str]) -> list[float]:
@@ -50,11 +60,18 @@ def relation_text_matches(query: str, relation_texts: Sequence[str]) -> list[flo
     words = query_words(query)
     if not words or not relation_texts:
         return [0.0] * len(relation_texts)
+    # The words match without regard to case. Each word is a group, so a match names the
+    # query word it is: the matched text is not always the word in another case
+    # ("İstanbul" matches "istanbul" and lowercases to "i̇stanbul", with a combining dot).
+    ordered = sorted(words)
     pattern = re.compile(
-        r"(?<![^\W_])(?:" + "|".join(map(re.escape, sorted(words))) + r")(?![^\W_])",
+        r"(?<![^\W_])(?:" + "|".join(f"({re.escape(word)})" for word in ordered) + r")(?![^\W_])",
         re.IGNORECASE,
     )
-    carried = [{word.lower() for word in pattern.findall(text)} for text in relation_texts]
+    carried = [
+        {ordered[match.lastindex - 1] for match in pattern.finditer(text)}
+        for text in relation_texts
+    ]
     frequency = Counter(word for found in carried for word in found)
     count = len(relation_texts)
     weight = {

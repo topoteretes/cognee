@@ -504,6 +504,47 @@ async def _migrate_default_vector_store() -> dict | None:
     return None
 
 
+async def _migrate_default_graph_store() -> dict | None:
+    """Convert the deployment's default Postgres graph to the ``kg_*`` tables.
+
+    Under access control that graph belongs to no dataset, so no dataset's chain reaches
+    it, while a release with the previous layout created its tables there (what opens
+    the graph outside a dataset does, the health check for one). ``PostgresDemoAdapter``
+    refuses a schema in that layout, so the health check would report the graph as down
+    for good. ``convert_schema`` returns at once for a schema that is converted, so this
+    runs on every migration run. Returns a failure summary, or None.
+
+    An engine this run opens is taken out of the engine cache again: under access control
+    nothing else may ask for the default graph, and the cache would keep its connection
+    pool. An engine that was cached before stays.
+    """
+    from cognee.infrastructure.databases.graph.config import (
+        get_graph_config,
+        get_graph_context_config,
+    )
+
+    if get_graph_config().graph_database_provider not in ("postgres", "postgres_demo"):
+        return None
+    from cognee.infrastructure.databases.graph.get_graph_engine import graph_engine_cache
+    from cognee.modules.migrations.versions import postgres_graph_kg_tables
+
+    # The runner is outside every dataset's context here: this is the default graph.
+    config = get_graph_context_config()
+    opened_here = not graph_engine_cache.is_cached(**config)
+    try:
+        graph_engine = await get_graph_engine()
+        # An adapter another package registered for the provider keeps its tables.
+        if _is_postgres_demo(graph_engine):
+            await postgres_graph_kg_tables.convert_schema(graph_engine.engine)
+    except Exception:
+        logger.exception("Migrating the default graph store failed; retried on the next run.")
+        return {"database": "default graph store", "result": "failed"}
+    finally:
+        if opened_here:
+            graph_engine_cache.evict(**config)
+    return None
+
+
 def _dataset_context(row) -> DatabaseContextManager:
     """The dataset's context, entered without the embedding-model check.
 
@@ -619,9 +660,12 @@ async def run_database_migrations(target: str = "head") -> list[dict]:
 
     db_engine = get_relational_engine()
     summaries: list[dict] = []
-    default_store_failure = await _migrate_default_vector_store()
-    if default_store_failure is not None:
-        summaries.append(default_store_failure)
+    for default_store_failure in (
+        await _migrate_default_vector_store(),
+        await _migrate_default_graph_store(),
+    ):
+        if default_store_failure is not None:
+            summaries.append(default_store_failure)
 
     for row in rows:
         # Fast path: nothing pending AND no version change for this row — skip
