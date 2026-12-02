@@ -36,6 +36,7 @@ pytestmark = [
 ]
 
 try:
+    from cognee.infrastructure.databases.vector.pgvector import one_bit_index
     from cognee.infrastructure.databases.vector.pgvector.one_bit_index import (
         index_candidates,
         scan_settings,
@@ -571,49 +572,67 @@ async def test_an_indexed_search_is_an_iterative_scan_of_ten_times_its_limit(
         assert settings[0]["hnsw.ef_search"] == str(ef_search)
 
 
-async def test_more_candidates_than_one_pass_returns_come_from_the_index(cleanup):
+async def test_more_candidates_than_one_pass_returns_come_from_the_index(cleanup, monkeypatch):
     """One pass over the index returns at most ``hnsw.ef_search`` rows, 1,000 at most. A
-    search for 120 hits takes 1,200 candidates: the iterative scan continues past the
-    first pass until they are all there."""
-    adapter = _adapter(8)
+    search for 300 hits takes 3,000 candidates: the iterative scan continues past the
+    first pass until they are all there. Without it the search ranks one pass only."""
+    # 64 numbers: rows with the same code share one index entry, and with 8 numbers
+    # there are 256 codes, so one pass would return every row.
+    adapter = _adapter(64)
+    # One index: with partitions every partition's pass brings its own candidates, and
+    # together they are more than a search takes.
+    adapter.collection_partitions = 1
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
-    points = await _fill(adapter, collection, 1500)
+    points = await _fill(adapter, collection, 3000)
 
     query_vector = adapter.embedding_engine.vector("point 7")
-    results = await _assert_search_uses_index(adapter, collection, query_vector, limit=120)
+    results = await _assert_search_uses_index(adapter, collection, query_vector, limit=300)
     everything = await adapter.search(collection, query_vector=query_vector, limit=None)
 
-    assert len(results) == 120
+    assert len(results) == 300
     scores = [result.score for result in results]
     assert scores == sorted(scores)
     assert results[0].id == points[7].id
-    # The candidates of a pass of 1,000 would miss some of these; 1,200 find them all here.
-    assert [result.id for result in results] == [result.id for result in everything[:120]]
+    # The 3,000 candidates are every row, so the hits are the true nearest.
+    nearest = [result.id for result in everything[:300]]
+    assert [result.id for result in results] == nearest
+
+    # One pass has 1,000 of the 3,000 rows as candidates and misses some of the nearest.
+    monkeypatch.setattr(one_bit_index, "ITERATIVE_SCAN", "off")
+    one_pass = await adapter.search(collection, query_vector=query_vector, limit=300)
+    assert [result.id for result in one_pass] != nearest
 
 
-async def test_a_search_returns_limit_rows_while_deleted_rows_are_in_the_index(cleanup):
+async def test_a_search_returns_limit_rows_while_deleted_rows_are_in_the_index(
+    cleanup, monkeypatch
+):
     """A deleted row stays in the index until the table is vacuumed, and one pass counts
-    it among its candidates: with 400 of 500 rows deleted, a pass reaches only some of
-    the live rows. The iterative scan continues until the candidates are all there."""
-    adapter = _adapter(8)
+    it among its candidates: with 2,700 of 3,000 rows deleted, a pass of 1,000 reaches
+    about 100 live rows. The iterative scan continues until the candidates are all there."""
+    # 64 numbers, so that every row has its own index entry (see the test above).
+    adapter = _adapter(64)
     # One table, whatever the default layout is: autovacuum is switched off per table,
     # which the parent of a partitioned collection does not take, and with partitions
     # every partition's pass brings its own candidates.
     adapter.collection_partitions = 1
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
-    points = await _fill(adapter, collection, 500)
+    points = await _fill(adapter, collection, 3000)
     async with adapter.engine.begin() as conn:
         await conn.execute(text(f'ALTER TABLE "{collection}" SET (autovacuum_enabled = off)'))
-    kept = {point.id for index, point in enumerate(points) if index % 5 == 0}
+    kept = {point.id for index, point in enumerate(points) if index % 10 == 0}
     await adapter.delete_data_points(
         collection, [point.id for point in points if point.id not in kept]
     )
+    query_vector = adapter.embedding_engine.vector("x")
 
-    results = await adapter.search(
-        collection, query_vector=adapter.embedding_engine.vector("x"), limit=50
-    )
+    results = await adapter.search(collection, query_vector=query_vector, limit=200)
 
-    assert len(results) == 50
+    assert len(results) == 200
     assert {result.id for result in results} <= kept
+
+    # One pass returns 1,000 index entries, most of them deleted rows.
+    monkeypatch.setattr(one_bit_index, "ITERATIVE_SCAN", "off")
+    one_pass = await adapter.search(collection, query_vector=query_vector, limit=200)
+    assert len(one_pass) < 200
