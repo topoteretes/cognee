@@ -1,5 +1,7 @@
+import re
 from collections.abc import Mapping
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -90,25 +92,40 @@ def _parse_connection_string(connection_string: str) -> Mapping[str, str]:
 
 def _lance_options_from_connection_string(connection_string: str) -> dict[str, str]:
     parts = _parse_connection_string(connection_string)
-    if "accountname" not in parts:
+    endpoint = parts.get("blobendpoint")
+    account_name = parts.get("accountname")
+    if not account_name and endpoint and "sharedaccesssignature" in parts:
+        account_name = _account_name_from_blob_endpoint(endpoint)
+    if not account_name:
         raise AzureStorageConfigurationError("AZURE_STORAGE_CONNECTION_STRING has no AccountName.")
 
-    options = {"azure_storage_account_name": parts["accountname"]}
+    options = {"azure_storage_account_name": account_name}
     if "accountkey" in parts:
         options["azure_storage_account_key"] = parts["accountkey"]
     if "sharedaccesssignature" in parts:
         options["azure_storage_sas_token"] = parts["sharedaccesssignature"]
     # The blob host as the Azure SDK resolves it: BlobEndpoint (Azurite), or the account
     # under EndpointSuffix (sovereign clouds), which LanceDB can't derive itself.
-    endpoint = parts.get("blobendpoint")
     if endpoint is None and "endpointsuffix" in parts:
         protocol = parts.get("defaultendpointsprotocol", "https")
-        endpoint = f"{protocol}://{parts['accountname']}.blob.{parts['endpointsuffix']}"
+        endpoint = f"{protocol}://{account_name}.blob.{parts['endpointsuffix']}"
     if endpoint is not None:
         options["azure_storage_endpoint"] = endpoint
         if endpoint.startswith("http://"):
             options["allow_http"] = "true"
     return options
+
+
+def _account_name_from_blob_endpoint(endpoint: str) -> str | None:
+    try:
+        hostname = urlsplit(endpoint).hostname
+    except ValueError:
+        return None
+    match = re.fullmatch(
+        r"([a-z0-9]{3,24})\.blob\.core\.(?:windows\.net|usgovcloudapi\.net|chinacloudapi\.cn|cloudapi\.de)",
+        hostname or "",
+    )
+    return match.group(1) if match else None
 
 
 @lru_cache

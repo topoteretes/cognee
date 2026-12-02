@@ -54,11 +54,15 @@ async def test_az_branch_reads_through_the_azure_backend(monkeypatch):
     assert _FakeRemoteFileStorage.calls == [("file.txt", "r")]
 
 
-@pytest.mark.parametrize("scheme", ["s3", "az"])
-def test_object_store_urls_keep_their_scheme(scheme):
+@pytest.mark.parametrize(
+    ("scheme", "normalized_scheme"), [("s3", "s3"), ("S3", "s3"), ("az", "az"), ("AZ", "az")]
+)
+def test_object_store_urls_normalize_their_scheme(scheme, normalized_scheme):
     from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
 
-    assert get_data_file_path(f"{scheme}://box/dir/../docs/f.txt") == f"{scheme}://box/docs/f.txt"
+    assert get_data_file_path(f"{scheme}://box/dir/../Docs/F.txt") == (
+        f"{normalized_scheme}://box/Docs/F.txt"
+    )
 
 
 @pytest.mark.asyncio

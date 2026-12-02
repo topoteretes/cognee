@@ -101,7 +101,14 @@ def _storage_options_for(url: str | None) -> dict[str, str] | None:
         return None
     from cognee.infrastructure.files.storage.azure_config import get_azure_config
 
-    return get_azure_config().lance_storage_options()
+    config = get_azure_config()
+    if not (
+        config.azure_storage_connection_string
+        or config.azure_storage_account_key
+        or config.azure_storage_sas_token
+    ):
+        return None
+    return config.lance_storage_options()
 
 
 class IndexSchema(DataPoint):

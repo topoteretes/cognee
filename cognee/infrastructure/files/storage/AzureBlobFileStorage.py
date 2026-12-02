@@ -39,10 +39,10 @@ class AzureBlobFileStorage(RemoteFileStorage):
         return adlfs.AzureBlobFileSystem(**get_azure_config().adlfs_kwargs())
 
     async def _call(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-        await self._check_container()
+        await self.check_container()
         return await super()._call(func, *args, **kwargs)
 
-    async def _check_container(self) -> None:
+    async def check_container(self) -> None:
         """Once per process and container: fail fast on a missing container or refused access.
 
         adlfs reads a missing container as empty, so without this check it would surface

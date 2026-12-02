@@ -18,7 +18,9 @@ AZURE_OPTIONS = {"azure_storage_account_name": "acct", "azure_storage_account_ke
 def azure_settings(monkeypatch):
     from cognee.infrastructure.files.storage import azure_config
 
-    settings = SimpleNamespace(lance_storage_options=lambda: AZURE_OPTIONS)
+    settings = SimpleNamespace(
+        azure_storage_connection_string="configured", lance_storage_options=lambda: AZURE_OPTIONS
+    )
     monkeypatch.setattr(azure_config, "get_azure_config", lambda: settings)
 
 
@@ -35,8 +37,23 @@ def test_only_azure_stores_get_storage_options(azure_settings, url, expected):
     assert adapter_module._storage_options_for(url) == expected
 
 
+def test_native_azure_credentials_are_left_to_lancedb(monkeypatch):
+    from cognee.infrastructure.files.storage import azure_config
+
+    for field in azure_config.AzureConfig.model_fields:
+        monkeypatch.delenv(field.upper(), raising=False)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "acct")
+    monkeypatch.setenv("AZURE_STORAGE_ACCESS_KEY", "a2V5")
+    monkeypatch.setattr(azure_config, "get_azure_config", azure_config.AzureConfig)
+
+    assert adapter_module._storage_options_for("az://box/v") is None
+
+
 @pytest.mark.asyncio
-async def test_in_process_connect_passes_the_options(azure_settings, monkeypatch):
+@pytest.mark.parametrize("scheme", ["az", "AZ"])
+async def test_in_process_connect_passes_the_options(azure_settings, monkeypatch, scheme):
+    from cognee.infrastructure.databases.vector.config import VectorConfig
+
     calls = []
 
     async def fake_connect_async(url, **kwargs):
@@ -44,11 +61,12 @@ async def test_in_process_connect_passes_the_options(azure_settings, monkeypatch
         return SimpleNamespace()
 
     monkeypatch.setattr(adapter_module.lancedb, "connect_async", fake_connect_async)
-    adapter = adapter_module.LanceDBAdapter("az://box/v", None, embedding_engine=None)
+    config = VectorConfig(vector_db_url=f"{scheme}://box/Vectors")
+    adapter = adapter_module.LanceDBAdapter(config.vector_db_url, None, embedding_engine=None)
 
     await adapter.get_connection()
 
-    assert calls == [("az://box/v", {"api_key": None, "storage_options": AZURE_OPTIONS})]
+    assert calls == [("az://box/Vectors", {"api_key": None, "storage_options": AZURE_OPTIONS})]
 
 
 class _RecordingSession:

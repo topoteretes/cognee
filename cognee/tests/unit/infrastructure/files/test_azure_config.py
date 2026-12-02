@@ -94,9 +94,24 @@ def test_a_malformed_connection_string_is_a_configuration_error(monkeypatch):
             build()
 
 
-def test_lancedb_needs_the_account_name_in_a_connection_string(monkeypatch):
-    """adlfs works without one (a SAS connection string has none); LanceDB doesn't."""
-    connection_string = "SharedAccessSignature=sv=1&sig=x;BlobEndpoint=http://127.0.0.1:10000/a"
+def test_lancedb_derives_account_name_from_sas_blob_endpoint(monkeypatch):
+    endpoint = "https://exampleacct.blob.core.windows.net"
+    connection_string = f"BlobEndpoint={endpoint};SharedAccessSignature=sv=1&sig=x"
+    config = _config(monkeypatch, azure_storage_connection_string=connection_string)
+
+    assert config.lance_storage_options() == {
+        "azure_storage_account_name": "exampleacct",
+        "azure_storage_sas_token": "sv=1&sig=x",
+        "azure_storage_endpoint": endpoint,
+    }
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["http://127.0.0.1:10000/a", "https://exampleacct.blob.core.windows.net.example.com"],
+)
+def test_lancedb_needs_an_explicit_account_name_for_custom_endpoints(monkeypatch, endpoint):
+    connection_string = f"SharedAccessSignature=sv=1&sig=x;BlobEndpoint={endpoint}"
     config = _config(monkeypatch, azure_storage_connection_string=connection_string)
 
     assert config.adlfs_kwargs() == {"connection_string": connection_string}

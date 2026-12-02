@@ -2,7 +2,7 @@ import os
 import posixpath
 from urllib.parse import unquote, urlparse
 
-from cognee.infrastructure.files.storage.remote_storage import is_remote_path
+from cognee.infrastructure.files.storage.remote_storage import REMOTE_STORAGE_BACKENDS
 
 
 def get_data_file_path(file_path: str) -> str:
@@ -39,7 +39,7 @@ def get_data_file_path(file_path: str) -> str:
 
         return os.path.normpath(fs_path)
 
-    elif is_remote_path(file_path):
+    elif parsed.scheme in REMOTE_STORAGE_BACKENDS:
         # Object-store URLs (s3://, az://) without OS normalization (which corrupts them)
         if not parsed.path or parsed.path == "/":
             return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"

@@ -21,11 +21,12 @@ def ensure_absolute_path(path: str) -> str:
         raise ValueError("Path cannot be None")
 
     # Imported here: the storage package imports base_config, which imports this module.
-    from cognee.infrastructure.files.storage.remote_storage import is_remote_path
+    from cognee.infrastructure.files.storage.remote_storage import normalize_remote_url
 
     # Object-store URLs (s3://, az://) are absolute by definition
-    if is_remote_path(path):
-        return path
+    remote_url = normalize_remote_url(path)
+    if remote_url is not None:
+        return remote_url
 
     path_obj = Path(path).expanduser()
     if path_obj.is_absolute():

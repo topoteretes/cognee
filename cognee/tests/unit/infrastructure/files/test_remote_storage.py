@@ -81,3 +81,15 @@ def test_remote_backend_derives_the_cache_root_on_its_bucket(monkeypatch, backen
 
     assert config.cache_root_directory == f"{scheme}://box/cognee/cache"
     assert config.data_root_directory == f"{scheme}://box/data"
+
+
+@pytest.mark.parametrize("scheme", ["AZ", "aZ", "S3"])
+def test_configured_remote_roots_normalize_only_the_scheme(monkeypatch, scheme):
+    from cognee.base_config import BaseConfig
+
+    for field in ("data_root_directory", "system_root_directory", "cache_root_directory"):
+        monkeypatch.setenv(field.upper(), f"{scheme}://box/Cognee/Root")
+
+    config = BaseConfig()
+    for field in ("data_root_directory", "system_root_directory", "cache_root_directory"):
+        assert getattr(config, field) == f"{scheme.lower()}://box/Cognee/Root"

@@ -17,6 +17,7 @@ class S3FileStorage(RemoteFileStorage):
     """File storage on S3 or an S3-compatible store, through s3fs."""
 
     scheme = "s3"
+    fs: "s3fs.S3FileSystem"
 
     def _create_filesystem(self) -> "s3fs.S3FileSystem":
         try:
