@@ -73,94 +73,135 @@ async def search(
     code_query: dict[str, Any] | None = None,
 ) -> list[SearchResult]:
     """
-    Search and query the knowledge graph for insights, information, and connections.
+    Query the memory built by ``cognee.add()`` and ``cognee.cognify()``, in any retrieval mode.
 
-    This is the final step in the Cognee workflow that retrieves information from the
-    processed knowledge graph. It supports multiple search modes optimized for different
-    use cases - from simple fact retrieval to complex reasoning and code analysis.
+    One call picks a retrieval strategy (``query_type``) and runs it through the shared search
+    flow, so every strategy gets the same handling: the target datasets are checked for the
+    user's read permission, the query and answer are logged to search history, and the
+    session's conversation history feeds LLM answers.
+
+    With backend access control on (``ENABLE_BACKEND_ACCESS_CONTROL``, the default) each
+    dataset has its own stores and the query runs in the target datasets concurrently. A
+    query that names no dataset, with more than one readable, is then routed to the readable
+    datasets most likely to hold the answer and widened to the rest when those retrieve
+    nothing (never for ``CODE``). Name datasets to search exactly those.
+
+    After ``cognee.serve()`` connects this process to a remote instance, the call is sent
+    there: ``query_text``, ``query_type``, ``datasets``, ``dataset_ids``, ``system_prompt``,
+    ``top_k``, ``node_type``, ``node_name``, ``only_context``, ``verbose``,
+    ``include_references``, ``code_query``, ``skills``, ``tools`` and ``max_iter`` are
+    forwarded; the remaining arguments are not, and the remote's JSON response is returned.
 
     Search Prerequisites:
-        - **LLM_API_KEY**: Required for GRAPH_COMPLETION and RAG_COMPLETION search types
-        - **Data Added**: Must have data previously added via `cognee.add()`
-        - **Knowledge Graph Built**: Must have processed data via `cognee.cognify()`
-        - **Dataset Permissions**: User must have 'read' permission on target datasets
-        - **Vector Database**: Must be accessible for semantic search functionality
+        - **Memory built**: data added with ``cognee.add()`` and processed with
+          ``cognee.cognify()``. With no ``user`` passed and no database or default user,
+          a ``CogneeValidationError`` (``SearchPreconditionError``) says so.
+        - **Read permission** on the target datasets.
+        - **An LLM** (``LLM_API_KEY``) for types where an LLM answers or selects
+          (the completion types, TEMPORAL, BROAD, NATURAL_LANGUAGE, GRAPH_REPORT,
+          FEELING_LUCKY).
+          CHUNKS, CHUNKS_LEXICAL, SUMMARIES, CODE and CYPHER answer without one.
+        - **The same graph and vector providers** that cognify wrote to.
 
-    Search Types & Use Cases:
+    Search Types & Use Cases (``SearchType`` documents every member):
 
         **HYBRID_COMPLETION** (Default):
-            Document passages plus entity neighbourhoods, then LLM completion.
+            Document passages plus entity neighbourhoods, then LLM completion, so one call
+            answers both "what does the text say" and "how are these related".
             Defers to GRAPH_COMPLETION for a custom node_type, neighborhood_depth,
             feedback_influence > 0, or a missing chunk collection. node_name with
             node_type=None raises QueryValidationError, as on every type.
 
         **GRAPH_COMPLETION**:
-            Natural language Q&A using full graph context and LLM reasoning.
-            Best for: Complex questions, analysis, summaries, insights.
-            Returns: Conversational AI responses with graph-backed context.
+            Natural language Q&A: triplet search over the knowledge graph, then LLM completion.
+            Best for: relationship-heavy questions, analysis, typed graph scopes.
+            Returns: LLM answers grounded in graph context.
+            Variants (_COT, _CONTEXT_EXTENSION, _DECOMPOSITION, GRAPH_SUMMARY_COMPLETION)
+            spend extra LLM calls during retrieval to reason iteratively, widen context,
+            split the question or summarize the graph context.
 
         **RAG_COMPLETION**:
-            Traditional RAG using document chunks without graph structure.
-            Best for: Direct document retrieval, specific fact-finding.
-            Returns: LLM responses based on relevant text chunks.
+            Traditional RAG: vector search over document chunks, then LLM completion; no
+            graph needed.
+            Best for: direct document retrieval, specific fact-finding.
+            Returns: LLM answers based on relevant text chunks.
 
         **CHUNKS**:
-            Raw text segments that match the query semantically.
-            Best for: Finding specific passages, citations, exact content.
-            Returns: Ranked list of relevant text chunks with metadata.
-
-        **SUMMARIES**:
-            Pre-generated summaries of content.
-            Best for: Quick overviews, document abstracts, topic summaries.
-            Returns: Generated content summaries.
-
-        **CODE**:
-            Deterministic indexed queries and graph traversal over an Enola code graph.
-            Best for: Exact fact filtering, symbol exploration, dependency paths,
-            traversal, and reverse impact analysis without an LLM.
-            Returns: Structured facts, nodes, edges, paths, and traversal statistics.
-
-        **CYPHER**:
-            Direct graph database queries using Cypher syntax.
-            Best for: Advanced users, specific graph traversals, debugging.
-            Returns: Raw graph query results.
-            Disabled by default; set ALLOW_CYPHER_QUERY=true to enable it
-            (also covers NATURAL_LANGUAGE).
-
-        **FEELING_LUCKY**:
-            Intelligently selects and runs the most appropriate search type.
-            Best for: General-purpose queries or when you're unsure which search type is best.
-            Returns: The results from the automatically selected search type.
+            Text chunks that match the query by vector similarity; no LLM.
+            Best for: finding specific passages, citations, exact content.
+            Returns: ranked text chunks with metadata.
 
         **CHUNKS_LEXICAL**:
-            Token-based lexical chunk search (BM25-style lexical ranking). Best for: exact-term matching, stopword-aware lookups.
-            Returns: Ranked text chunks (optionally with scores).
+            BM25 keyword ranking over chunks; no LLM.
+            Best for: exact-term and phrase matching.
+            Returns: ranked text chunks.
+
+        **SUMMARIES**:
+            Stored summaries that match the query; no LLM.
+            Best for: quick overviews, document abstracts, topic summaries.
+            Returns: the matching summaries.
+
+        **TEMPORAL**:
+            Retrieval reranked by the time window the question names, then LLM completion.
+            Best for: questions about a period ("what happened in March 2024?").
+
+        **BROAD**:
+            Questions about a whole dataset rather than a passage.
+            Best for: counts, totals and lists across the dataset.
+
+        **AGENTIC_COMPLETION**:
+            A multi-step LLM loop that can load ``skills`` and call ``tools``.
+            Best for: multi-step tasks over exactly one dataset.
+
+        **CODE**:
+            Deterministic, LLM-free operations over the code graph built from ingested code,
+            selected with ``code_query``.
+            Best for: fact filtering, symbol exploration, dependency paths, traversal and
+            reverse impact analysis.
+            Returns: structured facts, nodes, edges, paths and traversal statistics.
+
+        **CYPHER** / **NATURAL_LANGUAGE**:
+            Raw Cypher from query_text, or Cypher an LLM writes from the question.
+            Best for: advanced users, specific graph traversals, debugging.
+            Returns: the query's rows.
+            Disabled by default (``SearchTypeDisabledError``); set ALLOW_CYPHER_QUERY=true,
+            since raw Cypher gives any reader arbitrary graph access.
+
+        **FEELING_LUCKY**:
+            An LLM picks the search type for the query (never CODE, and only types that can
+            apply a given node_name filter).
+            Best for: general-purpose queries, or when you're unsure which type fits.
+            Returns: the results of the type it picked.
+
+        Also: HYBRID_COMPLETION_DECOMPOSITION, CODING_RULES, SKILLS and GRAPH_REPORT.
 
     Args:
-        query_text: Your question or search query in natural language.
+        query_text: The question or search string; for CYPHER, the Cypher query.
             Examples:
             - "What are the main themes in this research?"
             - "How do these concepts relate to each other?"
-            - "Find information about machine learning algorithms"
             - "What functions handle user authentication?"
 
-        query_type: SearchType enum specifying the search mode.
-                   Defaults to HYBRID_COMPLETION.
+        query_type: Retrieval strategy (default HYBRID_COMPLETION). The deprecated
+            TRIPLET_COMPLETION runs as GRAPH_COMPLETION with a ``FutureWarning``.
 
-        user: User context for data access permissions. Uses default if None.
+        user: Whose permissions, history and sessions apply. ``None`` uses the default user.
 
-        datasets: Dataset name(s) to search within. Searches all accessible if None.
-            - Single dataset: "research_papers"
-            - Multiple datasets: ["docs", "reports", "analysis"]
-            - None: Search across all user datasets
+        datasets: Dataset name(s) to search. Names resolve only among the datasets the user
+            owns in the current tenant (use ``dataset_ids`` for shared ones); an unresolved
+            name raises ``DatasetNotFoundError`` rather than silently narrowing the scope.
+            ``None`` searches every readable dataset (routed as described above).
 
-        dataset_ids: Alternative to datasets - use specific UUID identifiers.
+        dataset_ids: Dataset UUID(s) to search; takes precedence over ``datasets``. An id
+            the user cannot read raises ``PermissionDeniedError``.
 
-        system_prompt_path: Custom system prompt file for LLM-based search types.
-                          Defaults to "answer_simple_question.txt".
+        system_prompt_path: Prompt template file for LLM-answered types
+            (default "answer_simple_question.txt").
 
-        top_k: Maximum number of results to return (1-N)
-              Higher values provide more comprehensive but potentially noisy results.
+        system_prompt: Inline system prompt; overrides ``system_prompt_path``.
+
+        top_k: Maximum retrieved objects per dataset (default 15). Higher values give more
+            context at the cost of noise and prompt size.
 
         node_type: What the names in node_name are. NodeSet (the default) means node-set
                    tags; any other graph node type (TextDocument, Entity, ...) means the
@@ -176,14 +217,57 @@ async def search(
                    QueryValidationError, node_name without a node_type raises too, and
                    FEELING_LUCKY picks only among the types that can apply it.
 
-        node_name_filter_operator: Operator determining how to filter based on node names.
-                                    Possible values: AND, OR (default is OR, i.e. disjunction).
+        node_name_filter_operator: How several node_name entries combine: "OR" (default,
+            any name) or "AND" (all names). Case-insensitive; other values raise
+            ``CogneeValidationError``.
 
-        session_id: Optional session identifier for caching Q&A interactions. Defaults to 'default_session' if None.
+        only_context: Return what the LLM would have received instead of its answer, to
+            inspect or reuse the retrieved context in your own prompt. Retrieval-only types
+            return their context as always. Pin query_type when parsing this shape:
+            HYBRID_COMPLETION may defer to GRAPH_COMPLETION, and the result does not say
+            which ran.
 
-        verbose: If True, returns detailed result information including graph representation (when possible).
+        session_id: Session whose conversation history is added to LLM answers and that
+            receives the Q&A entry. ``None`` uses the default session. Searching the
+            session cache itself is ``recall()``-only.
 
-        retriever_specific_config: Optional dictionary of additional configuration parameters specific to the retriever being used.
+        wide_search_top_k: Graph-completion tuning: how many initial vector hits per
+            collection bound the projected graph (retriever default 100; not applied with a
+            node_name scope). Any value with HYBRID_COMPLETION raises
+            ``CogneeValidationError``; pin a graph-completion type to use it.
+
+        triplet_distance_penalty: Graph-completion tuning: the default distance given in the
+            graph projection to elements the vector search did not score (retriever
+            default 6.5). Rejected on HYBRID_COMPLETION like ``wide_search_top_k``.
+
+        feedback_influence: Weight of learned user feedback in graph ranking (default from
+            DEFAULT_FEEDBACK_INFLUENCE, 0.0). Above 0, HYBRID_COMPLETION defers to
+            GRAPH_COMPLETION.
+
+        verbose: Return every result field per dataset (``text_result``, ``context_result``,
+            ``objects_result``, ``user_prompt_result``, ``system_prompt_result``,
+            ``evidence``) instead of the single ``search_result``.
+
+        retriever_specific_config: Extra options for the chosen retriever, e.g.
+            ``response_model`` for a structured completion, or the hybrid lane sizes
+            (``chunks_top_k`` / ``entities_top_k`` / ``facts_top_k``).
+
+        neighborhood_depth: Search the k-hop graph neighbourhood around the best-matching
+            seed nodes instead of the whole projected graph (positive integer, else
+            ``CogneeValidationError``). Makes HYBRID_COMPLETION defer to GRAPH_COMPLETION.
+
+        neighborhood_seed_top_k: Maximum seed nodes the neighbourhood expansion starts from
+            (positive integer; the retrievers default to 10).
+
+        include_references: Attach structured ``EvidenceReference`` objects (edge evidence,
+            source chunks) to completions that support them, so answers can cite where
+            they came from; read them under ``evidence`` with ``verbose=True``.
+
+        llm_config: Per-call LLM provider override, applied inside each dataset's context,
+            to answer with a different model without changing global configuration.
+
+        embedding_config: Per-call embedding provider override, applied the same way.
+
         code_query: Structured deterministic CODE operation and arguments. Supported
                     operations are query_facts, explore, traverse, find_path,
                     impact_analysis, insights (enola explainer findings with their
@@ -204,60 +288,48 @@ async def search(
                     unless ``"diagram": False``. Rejections raise
                     ``CodeSearchValidationError`` with a stable ``error_code`` and
                     ``error_param``.
-        skills: Explicit skill names or Skill objects to load into the agentic retriever.
-        tools: Optional whitelist of tool names available to the agentic retriever.
-        max_iter: Maximum number of agentic tool-call iterations before forcing a final answer.
+
+        skills: Skill names or Skill objects to load into AGENTIC_COMPLETION.
+        tools: Whitelist of tool names AGENTIC_COMPLETION may call. ``skills`` and ``tools``
+            raise ``CogneeValidationError`` with any other query_type.
+        max_iter: Iteration bound (positive integer) passed to the retriever: agentic
+            tool-call rounds before a forced final answer, or GRAPH_COMPLETION_COT
+            reasoning rounds.
 
     Returns:
-        list: Search results in format determined by query_type:
+        list: With backend access control on (the default), one dict per searched dataset
+        with ``dataset_id``, ``dataset_name``, ``dataset_tenant_id`` and
+        ``search_result`` (or the ``verbose`` fields), plus ``error`` when that dataset
+        could not be searched (e.g. empty graph, missing collection), so "nothing matched"
+        stays distinguishable from "not searched". With it off, the search runs once and
+        returns the bare result (a single list result is returned as that list itself), or
+        the ``verbose`` dicts without dataset fields.
 
-            **GRAPH_COMPLETION/RAG_COMPLETION**:
-                [List of conversational AI response strings]
+        ``search_result`` is the LLM answer for answering types (a string, or the
+        ``response_model`` object), the retrieved items for retrieval-only types (chunks,
+        summaries, rows), and for CODE the structured operation result.
 
-            **CHUNKS**:
-                [List of relevant text passages with source metadata]
-
-            **SUMMARIES**:
-                [List of generated content summaries]
-
-            **CODE**:
-                [List of structured code information with context]
-
-            **FEELING_LUCKY**:
-                [List of results in the format of the search type that is automatically selected]
-
-
-
-
+    Raises:
+        CogneeValidationError: Invalid argument combinations: ``code_query`` without CODE,
+            ``skills``/``tools`` without AGENTIC_COMPLETION, AGENTIC_COMPLETION or SKILLS
+            without exactly one explicit dataset, non-positive ``neighborhood_depth``,
+            ``neighborhood_seed_top_k`` or ``max_iter``, an unknown filter operator,
+            ``wide_search_top_k``/``triplet_distance_penalty`` on HYBRID_COMPLETION, or
+            missing prerequisites.
+        DatasetNotFoundError: A dataset name that does not resolve for this user.
+        PermissionDeniedError: A requested dataset the user cannot read.
+        NoDataError: No searched dataset has searchable memory.
+        QueryValidationError: A ``node_name`` scope the chosen type cannot apply.
 
     Performance & Optimization:
-        - **GRAPH_COMPLETION**: Slower but most intelligent, uses LLM + graph context
-        - **RAG_COMPLETION**: Medium speed, uses LLM + document chunks (no graph traversal)
-        - **CHUNKS**: Fastest, pure vector similarity search without LLM
-        - **SUMMARIES**: Fast, returns pre-computed summaries
-        - **CODE**: Deterministic and model-free; request cost scales with the selected code graph
-        - **FEELING_LUCKY**: Variable speed, uses LLM + search type selection intelligently
+        - CHUNKS, CHUNKS_LEXICAL, SUMMARIES and CODE make no LLM call; answering types add
+          one, and the graph-completion variants, decomposition types and FEELING_LUCKY add
+          more.
         - **top_k**: Default 15, applied per dataset. HYBRID_COMPLETION gives it to each of
           its lanes (chunks, entities, related facts); size one lane on its own with the
           `chunks_top_k` / `entities_top_k` / `facts_top_k` keys in
           `retriever_specific_config`.
-        - **datasets**: Specify datasets to improve speed and relevance
-
-    Next Steps After Search:
-        - Use results for further analysis or application integration
-        - Combine different search types for comprehensive understanding
-        - Export insights for reporting or downstream processing
-        - Iterate with refined queries based on initial results
-
-    Environment Variables:
-        Required for LLM-based search types (GRAPH_COMPLETION, RAG_COMPLETION):
-        - LLM_API_KEY: API key for your LLM provider
-
-        Optional:
-        - LLM_PROVIDER, LLM_MODEL: Configure LLM for search responses
-        - VECTOR_DB_PROVIDER: Must match what was used during cognify
-        - GRAPH_DATABASE_PROVIDER: Must match what was used during cognify
-
+        - **datasets**: Naming the datasets to search skips routing and searches only them.
     """
     query_type = resolve_deprecated_search_type(query_type)
     if neighborhood_depth is not None and (
