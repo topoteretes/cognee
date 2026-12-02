@@ -17,3 +17,15 @@ def normalize_session_id(session_id: str | None) -> str | None:
             log=False,
         )
     return session_id.strip() or None
+
+
+def require_session_id(session_id: str | None) -> str:
+    """``normalize_session_id`` for an operation that has no default session."""
+    normalized = normalize_session_id(session_id)
+    if normalized is None:
+        raise CogneeValidationError(
+            message="session_id is required: pass a non-blank session id.",
+            name="InvalidSessionIdError",
+            log=False,
+        )
+    return normalized

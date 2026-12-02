@@ -575,7 +575,8 @@ async def recall(
         session_id: Session whose short-term memory the session lanes read. You can
             read another user's session when you have read access to its dataset.
             When set, model and embedding usage for the whole recall is attributed
-            to this session.
+            to this session. An empty or blank value means no session, the same as
+            ``None``; surrounding spaces are removed.
         node_type: What the names in ``node_name`` are, as in ``search()``:
             ``NodeSet`` (the default) means node-set tags; any other graph node
             type (``SchemaColumn``, ``TextDocument``, ``Entity``, ...) means the

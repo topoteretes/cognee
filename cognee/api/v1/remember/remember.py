@@ -1177,8 +1177,10 @@ async def remember(
             checked before anything is cached, and the session is bound to
             that dataset. Not supported for ``MemorySource`` imports, which are
             dataset-name based.
-        session_id: Optional session ID. When set, stores data in the
-            session cache instead of the permanent graph.
+        session_id: Optional session ID. When set to a non-blank id, stores data in
+            the session cache instead of the permanent graph. An empty or blank value
+            means no session, the same as ``None``; surrounding spaces are removed. A
+            value that is not a string raises ``CogneeValidationError``.
         chunk_size: Max tokens per chunk. Auto-calculated when *None*.
         chunker: Text chunking strategy. None uses the chunker DEFAULT_CHUNKER
                  names (TextChunker when unset).
