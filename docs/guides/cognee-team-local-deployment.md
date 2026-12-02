@@ -2,8 +2,8 @@
 
 This is the canonical setup guide for the shared local cognee service on clones of this fork. It
 is headless first: you build one image, start the API in Docker, mint an API key, and connect MCP
-clients. The web UI is optional and is not needed for setup or verification (see
-[Optional: Web UI](#optional-web-ui)).
+clients. The web UI starts with the stack by default (demos and administration; see
+[Web UI](#optional-web-ui)) and is not needed for setup or verification (`up --no-ui` skips it).
 
 Upstream installation material (the root `README.md`, `docs/minimal-docker-compose.md`,
 `docs/docker-colima-setup.md`, `cognee-mcp/README.md`) describes upstream cognee, not this
@@ -22,7 +22,7 @@ restricted to mounted source windows and keyring-backed credentials.
 | Windows service | Documented, unverified. No Windows host has run these steps. |
 | Windows MCP launcher | Implemented, unverified. The launcher runs `cognee-mcp` as a child process on Windows; whether the child exits with the client, or leaves an orphan, is not tested. |
 | First-run API key bootstrap | Verified against the router code only. It has not been executed against a running stack. |
-| Web UI | Optional. Not verified in the work order that rewrote this guide. |
+| Web UI | On by default since 2026-11-30 (human decision); `up --no-ui` skips it. The default-on launcher path is covered by unit tests; a live start of the fork UI image has not been re-run since. |
 | Strict ingest of uploads and orphan datasets (FR-0019) | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope. |
 | Git history link between this fork and upstream (FR-0018) | Pending. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
 
@@ -115,7 +115,7 @@ are not, so set them in the shell for each `up`:
 | Variable | Purpose |
 | -------- | ------- |
 | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode. |
-| `COGNEE_UI_TAG` | UI image tag, only for the optional UI. |
+| `COGNEE_UI_TAG` | UI image tag. Default `fork`, built from `cognee-frontend` by `up` when missing. Any other tag must already exist locally. |
 
 ### LLM credentials
 
@@ -139,11 +139,23 @@ in Docker is what runs this checkout's core. `cognee-mcp` requires Python `>=3.1
 
 Run every command from the repository root in a terminal (zsh or bash).
 
-### 1. Build the image
+### 1. Build the images
+
+Two images, both built from this checkout with plain `docker build` (no `--build-arg`, no
+`--no-cache`):
 
 ```bash
-docker build -t cognee-team:dev .
+docker build -t cognee-team:dev .                              # API image (several minutes)
+docker build -t cognee/cognee-ui:fork cognee-frontend          # fork web UI image (minutes)
 ```
+
+The API image bakes in its Python extras, the GLiNER runtime and the Ladybug extension, so there
+are no install flags to pass. (The Dockerfile accepts an optional `COGNEE_EXTRAS` build argument
+for extra Python extras; the team stack does not use it.) The UI image is the one `up` starts by
+default. If you skip the second command, the first `up` builds it for you when no
+`cognee/cognee-ui:fork` image exists. Never use upstream `cognee/cognee-ui:latest`. Rebuild both
+after every upstream sync, and rebuild the UI whenever `cognee-frontend` changes: `up` only builds
+the UI image when none exists, so it never refreshes a stale one on its own.
 
 ### 2. Install tooling
 
@@ -190,6 +202,25 @@ key in the next step. What `up` does:
 
 Other `up` options: `--http-port`, `--debug-port`, `--env-name` (state folder name under
 `~/.cognee/`), `--timeout-seconds`.
+
+Every `up` also starts the web UI on `http://127.0.0.1:3000` (use `--no-ui` to skip it).
+
+#### Rebuild and restart an existing stack
+
+After a code change or an upstream sync, rebuild both images (step 1), then run `up` again with
+the same `--image` and `--source` values. Your datasets stay in `~/.cognee/team-local/`. `up`
+re-creates the containers, so run it when no ingestion is running. Environment variables set in
+the shell reach the API container, for example per-step timing for a long run:
+
+```bash
+COGNEE_STEP_TIMING=true uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --image cognee-team:dev \
+  --source ~/Documents/team-docs \
+  --source ~/Documents/team-notes
+```
+
+Verify afterwards: `curl http://127.0.0.1:8000/health`, `docker ps` (both `cognee-team` and
+`cognee-team-frontend` healthy) and `uv run --with keyring distributed/deploy/team/cognee_team.py check`.
 
 To pass LLM credentials, set them in the same shell command:
 
@@ -303,11 +334,15 @@ exact entry is in
 
 Run every command from the repository root in PowerShell.
 
-### 1. Build the image
+### 1. Build the images
 
 ```powershell
 docker build -t cognee-team:dev .
+docker build -t cognee/cognee-ui:fork cognee-frontend
 ```
+
+Plain `docker build`, no extra flags; see the macOS step 1 for what each image is and when to
+rebuild it.
 
 ### 2. Install tooling
 
@@ -629,6 +664,14 @@ Preflight behavior:
 - Scans host content with `gitleaks detect --source <path> --no-git`.
 - Rejects `.cogneeignore` re-includes that clash with `global.cogneeignore` deny patterns. Only
   the `.cogneeignore` in the target directory is checked.
+- `global.cogneeignore` also lists environments and caches the built-in skips do not cover
+  (`.local-cache/`, `.venv-runtime/`, `site-packages/`, `.tox/`, `.cache/`, `htmlcov/`,
+  `**/build/lib/`, `*-worktrees/`, `.terraform/`, `*.tfstate`, ...). cognee does not read
+  `.gitignore`, so a path ignored by git is still ingested unless one of these rules matches it.
+  FR-0026 found a 4.3 GB uv package cache (`.local-cache/`) contributing 655 documents, including
+  an 860 KB minified JavaScript report that took two hours to process. A pattern with a `/` in the
+  middle is anchored to the ingestion root; write `**/build/lib/` to match at any depth. A change
+  to this file reaches the container on the next `up`.
 - Reads the owner key from the keyring item `COGNEE_WRITE_API_KEY`.
 
 The call waits for the whole add and cognify run. Options:
@@ -749,10 +792,13 @@ should rise) and `GET /api/v1/datasets/status/progress?dataset=$DS_ID&pipeline=c
 Rerun only after a terminal failure or a `stalled: true` that also shows no CPU and no new log
 lines. Never run `forget` or delete the dataset to recover.
 
-**What `processing_mode` does.** `sequential` makes the cognify stage process one data item, one
-chunk batch and, on the GLiNER extractor, one runtime batch at a time. It reuses the existing
-controls: it sets `data_per_batch=1` and `chunks_per_batch=1` and passes a GLiNER runtime batch of
-1 internally. `parallel` (the default) changes nothing. On `remember`, it applies to the cognify
+**What `processing_mode` does.** `sequential` makes the cognify stage process one data item and,
+on the GLiNER extractor, one runtime batch at a time. It reuses the existing controls: it sets
+`data_per_batch=1`, passes a GLiNER runtime batch of 1 internally, and sets `chunks_per_batch` to
+`COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` (default 16) unless the call gives one. Every storage write
+pays a fixed cost, so 16 chunks per batch pay it once instead of 16 times, while memory stays
+bounded by the single item and runtime batch (FR-0026: 36% faster than 1 on a 50-document sample,
+about 1 GiB more peak memory). Set it to 1 for one write per chunk. `parallel` (the default) changes nothing. On `remember`, it applies to the cognify
 stage only; the add stage keeps its own `data_per_batch`.
 
 | Where | How |
@@ -763,11 +809,46 @@ stage only; the add stage keeps its own `data_per_batch`.
 | SDK | `cognee.cognify(processing_mode="sequential")`, `cognee.remember(..., processing_mode="sequential")` |
 | Whole stack | `COGNIFY_PROCESSING_MODE=sequential uv run ... cognee_team.py up ...` in the shell that runs `up` |
 
-An explicit `sequential` combined with `data_per_batch` or `chunks_per_batch` above 1 is rejected
-before any work starts (HTTP 400, this API's answer to invalid input); `1` is allowed.
-`COGNIFY_PROCESSING_MODE` is only a default: a per-call mode or numeric value overrides it and never causes that error. The `remember` HTTP
+An explicit `sequential` combined with `data_per_batch` above 1 is rejected before any work starts
+(HTTP 400, this API's answer to invalid input); `1` is allowed. `chunks_per_batch` may be raised
+with sequential. `COGNIFY_PROCESSING_MODE` is only a default: a per-call mode or numeric value
+overrides it and never causes that error. The `remember` HTTP
 default of 36 chunks per batch applies in parallel mode only. The mode is rejected for
 `session_id` and `content_type` calls, which never reach cognify.
+
+**Vector-store maintenance (FR-0026).** Every write to a LanceDB table makes a new table version
+and data file, and without maintenance the cost of each write grows with them. In a benchmark of
+one table, a write took about 0.5 s at 3,000 rows and kept growing; a long real run saw 10 to 25
+seconds per chunk. The API now compacts a table every 20 writes and deletes table versions older
+than five minutes while doing so; the same benchmark then held at 13 to 15 ms per write up to 30,000
+rows. Both are on by default, in parallel and sequential mode alike:
+
+| Setting | Default | Meaning |
+| ------- | ------- | ------- |
+| `LANCEDB_OPTIMIZE_EVERY_N_WRITES` | 20 | Compact a table after this many writes to it; 0 turns it off |
+| `LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS` | 300 | Delete table versions older than this when compacting; 0 keeps LanceDB's own 7 days |
+| `KUZU_BUFFER_POOL_SIZE` | 34359738368 (32 GiB) | Graph buffer pool in bytes; an integer, never empty. Set it in the shell that runs `up`, for example 2147483648 on a 16 GB Mac |
+
+Compaction raised peak memory by about 200 to 300 MiB in the benchmark process. On the stack
+(FR-0026 run A, 50 documents, 1,259 chunks, 81 minutes) container memory rose from 3.4 to about
+7.3 GiB, mostly in the graph and LanceDB worker processes, then stayed bounded. A 2 GiB graph
+buffer pool (run B) saved only about 0.7 GiB and did not change speed, so the default stays. The
+same runs missed their speed target (the per-chunk cycle grew 50 to 64% over the 981 chunks of
+the largest document); `COGNEE_STEP_TIMING=true` logs where each store call spends its time. If
+memory climbs on your host, set `LANCEDB_OPTIMIZE_EVERY_N_WRITES=0` and a smaller
+`KUZU_BUFFER_POOL_SIZE`, and tell the maintainers. Set all three in the shell that runs
+`cognee_team.py up` (the compose file passes them through; `up` rewrites `.env` from a fixed key
+list, so a value written there does not last). A smaller `KUZU_BUFFER_POOL_SIZE` is untested as a
+team default.
+
+**Turning maintenance off.** Set `LANCEDB_OPTIMIZE_EVERY_N_WRITES=0` in the shell that runs
+`cognee_team.py up`, then run `up` again; a value edited into `.env` is ignored because `up`
+rewrites that file and the compose `environment:` entry wins over it. Check with
+`docker exec cognee-team env | grep LANCEDB`. The cost: without compaction the table versions and
+data files pile up and every chunk gets slower as the run goes on (10 to 25 seconds per chunk at
+about 2,000 versions in the original incident), so turn it off only to rule maintenance out, not
+as a permanent setting. Outside the team stack (SDK, CLI or API from a checkout) put it in the
+project `.env` or the process environment.
 
 **Memory and time.** Docker Desktop's VM memory, not the Mac's, is the container's ceiling (about
 11.7 GiB on a 16 GB Mac in one measurement); the API worker already holds about 3.8 GiB after
@@ -813,8 +894,9 @@ classification boundary).
 
 ## Optional: Web UI
 
-> **Optional and not verified in the work order that rewrote this guide.** Setup, ingest and MCP
-> do not need the UI. The material below is kept from the earlier guide and was not re-run.
+> **On by default.** `up` starts the UI next to the API (human decision, 2026-11-30: the UI helps
+> demos and administrative actions). Setup, ingest and MCP do not need it; `up --no-ui` skips it.
+> The sign-in and logout material below was kept from the earlier guide and was not re-run.
 
 The UI is a separate container that shares the API container's network. The team Compose file
 publishes its loopback port from the API service, so the port is reserved even when the UI is not
@@ -822,26 +904,26 @@ running.
 
 ### Build and start
 
-The UI image defaults to upstream `cognee/cognee-ui:latest`, which lacks this fork's UI changes
-(FR-0006, FR-0008). To run the fork's UI, build it, then pass its tag and the UI flag to `up`.
-Neither `up` nor this guide builds or pins the UI image for you.
+`up` uses the fork's UI image `cognee/cognee-ui:fork`. When that image is missing it builds it
+from `cognee-frontend` (first run only, a few minutes); it never pulls the unpinned upstream
+`cognee/cognee-ui:latest`, which lacks this fork's UI changes (FR-0006, FR-0008). An explicit
+`COGNEE_UI_TAG` other than `fork` must already exist locally, or `up` stops with a message.
 
 ```bash
-docker build -t cognee/cognee-ui:fork cognee-frontend
-COGNEE_UI_TAG=fork uv run --with keyring distributed/deploy/team/cognee_team.py up \
-  --image cognee-team:dev --with-ui --source ~/Documents/team-docs
+uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --image cognee-team:dev --source ~/Documents/team-docs
 ```
 
 In PowerShell (documented, unverified):
 
 ```powershell
-docker build -t cognee/cognee-ui:fork cognee-frontend
-$env:COGNEE_UI_TAG = "fork"
 uv run --with keyring .\distributed\deploy\team\cognee_team.py up `
-  --image cognee-team:dev --with-ui --source "$HOME\Documents\team-docs"
+  --image cognee-team:dev --source "$HOME\Documents\team-docs"
 ```
 
-Rebuild the UI after every upstream sync, as for the API image. With the UI running, open
+`--with-ui` is still accepted and does nothing. Rebuild the UI image after every upstream sync
+that touches `cognee-frontend` (`docker build -t cognee/cognee-ui:fork cognee-frontend`), as for
+the API image: `up` only builds it when no `fork` image exists. With the UI running, open
 `http://127.0.0.1:3000` and sign in at `http://127.0.0.1:3000/local-login`; the dataset and its
 graph appear there after an ingest.
 

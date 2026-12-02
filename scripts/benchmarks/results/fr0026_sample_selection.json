@@ -1,0 +1,373 @@
+{
+  "seed": 20261127,
+  "anchor": {
+    "band": "anchor",
+    "id": "5976a452-7cd2-421a-80f8-74b51edb37ad",
+    "name": "report",
+    "bytes": 860727,
+    "source_uri": "file:///sources/3/OPENSRC/cognee/.local-cache/uv/archive-v0/YSLZcxqShY4YUWxz/locust/webui/dist/report.html"
+  },
+  "band_bounds_bytes": {
+    "small": [
+      7,
+      2376
+    ],
+    "medium": [
+      2376,
+      6854
+    ],
+    "large": [
+      6857,
+      889134
+    ]
+  },
+  "documents": [
+    {
+      "band": "small",
+      "id": "9b5ffe67-5c32-4eef-a146-e7ebef805a1c",
+      "name": "README",
+      "bytes": 75,
+      "source_uri": "file:///sources/3/OPENSRC/cognee/.local-cache/uv/sdists-v9/pypi/llama-cpp-python/0.3.35/8H0-BF0HcCB95Lc0/src/vendor/llama.cpp/examples/idle/README.md"
+    },
+    {
+      "band": "small",
+      "id": "28196a6f-8922-4bb5-9b17-c8a1164660f3",
+      "name": "SKILL",
+      "bytes": 1457,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/ai-ready/SKILL.md"
+    },
+    {
+      "band": "small",
+      "id": "d3fefb92-01e2-43f9-ab53-c8792d82cb5c",
+      "name": "n8n-litellm-setup",
+      "bytes": 470,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/atos-polaris-ai/my-agents/.copilot-skills/docs/getting-started/n8n-litellm-setup.md"
+    },
+    {
+      "band": "small",
+      "id": "7002ab6c-f3e5-4ad4-885c-6cdedb0a5a0b",
+      "name": "README",
+      "bytes": 2080,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/plugins/aws-cloud-development/README.md"
+    },
+    {
+      "band": "small",
+      "id": "d03cb3a0-14c4-4578-b87a-823841f7a6cd",
+      "name": "SKILL",
+      "bytes": 583,
+      "source_uri": "file:///sources/3/OPENSRC/cognee/.local-cache/uv/sdists-v9/pypi/llama-cpp-python/0.3.35/8H0-BF0HcCB95Lc0/src/vendor/llama.cpp/tools/ui/src/lib/components/app/SKILL.md"
+    },
+    {
+      "band": "small",
+      "id": "76b3bcb0-7b64-4561-ae07-3d76c9d4d7fc",
+      "name": "module-8-configuration",
+      "bytes": 1316,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/cli-mastery/references/module-8-configuration.md"
+    },
+    {
+      "band": "small",
+      "id": "84ba97b9-5c9e-406e-8a3c-c82be988d2dd",
+      "name": "critical-thinking.agent",
+      "bytes": 2153,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/agents/critical-thinking.agent.md"
+    },
+    {
+      "band": "small",
+      "id": "994a5bcb-4f62-4199-ab64-738817ddf30b",
+      "name": "README",
+      "bytes": 308,
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/tailscale/README.md"
+    },
+    {
+      "band": "small",
+      "id": "5c212a62-93b4-4073-8864-8a0d6e655cdd",
+      "name": "LICENSE",
+      "bytes": 332,
+      "source_uri": "file:///sources/3/OPENSRC/cognee/.local-cache/uv/archive-v0/TV_tD2sje10DISBK/numpy-2.5.3.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md"
+    },
+    {
+      "band": "small",
+      "id": "67aa93f6-164f-4ee6-8715-091bde2c26ff",
+      "name": "README",
+      "bytes": 522,
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/qodana/README.md"
+    },
+    {
+      "band": "small",
+      "id": "15f48b8a-ea60-4357-972e-4f01867c9349",
+      "name": "CHANGELOG",
+      "bytes": 866,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/conductor-database-monitoring-configuration/CHANGELOG.md"
+    },
+    {
+      "band": "small",
+      "id": "0b66f369-7c54-4495-a3f3-4f03f01b3a44",
+      "name": "README",
+      "bytes": 439,
+      "source_uri": "file:///sources/3/OPENSRC/KiroCrew/docs/task-specs/README.md"
+    },
+    {
+      "band": "small",
+      "id": "8fc74bf5-9679-4aec-bdd5-3bccf66f58bb",
+      "name": "evaluate-manual-process",
+      "bytes": 479,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/atos-polaris-ai/my-agents/.copilot-skills/docs/plugins/spectrumai-advisor/commands/evaluate-manual-process.md"
+    },
+    {
+      "band": "small",
+      "id": "030f8614-5607-42cd-8539-786f73075bd1",
+      "name": "README",
+      "bytes": 227,
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/arduino-cli/README.md"
+    },
+    {
+      "band": "small",
+      "id": "a3901245-009c-45f6-a19d-b5824dad9368",
+      "name": "ro",
+      "bytes": 2045,
+      "source_uri": "file:///sources/3/OPENSRC/cognee/.local-cache/uv/archive-v0/wPcb2xq-huaYvhV9/material/templates/partials/languages/ro.html"
+    },
+    {
+      "band": "small",
+      "id": "24192a52-8b5b-4c01-a1d9-510cfa5180b8",
+      "name": "README",
+      "bytes": 327,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/automated-patching/workflows/README.md"
+    },
+    {
+      "band": "small",
+      "id": "4c714dd3-71b9-49d8-a373-2facfbc7366a",
+      "name": "README",
+      "bytes": 1054,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/plugins/fastah-ip-geo-tools/README.md"
+    },
+    {
+      "band": "medium",
+      "id": "050d025c-e922-42f6-bce7-0cb47d54ccc8",
+      "name": "README",
+      "bytes": 2476,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/my-repos/aws-anfw-sandbox/README.md"
+    },
+    {
+      "band": "medium",
+      "id": "7afb28b3-a357-4880-86cf-67899610c660",
+      "name": "CHANGELOG",
+      "bytes": 2873,
+      "source_uri": "file:///sources/3/OPENSRC/mcp/src/amazon-bedrock-agentcore-mcp-server/CHANGELOG.md"
+    },
+    {
+      "band": "medium",
+      "id": "94fc682b-1bc0-48b5-ad28-91a9b77264ed",
+      "name": "README",
+      "bytes": 5671,
+      "source_uri": "file:///sources/3/OPENSRC/prowler/contrib/wazuh/README.md"
+    },
+    {
+      "band": "medium",
+      "id": "17851c38-688e-4789-af43-6fe52d462f69",
+      "name": "README",
+      "bytes": 3016,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/my-repos/ci-documentation-templates/README.md"
+    },
+    {
+      "band": "medium",
+      "id": "fdd9ed81-f276-4c63-951b-d9042d9da15b",
+      "name": "README",
+      "bytes": 2493,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/platform-engineering/util/pd-detector-retriggering/README.md"
+    },
+    {
+      "band": "medium",
+      "id": "c339dbab-496a-4913-83cd-3bf41826f99c",
+      "name": "pipelines-and-builds",
+      "bytes": 4807,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/azure-devops-cli/references/pipelines-and-builds.md"
+    },
+    {
+      "band": "medium",
+      "id": "3d18ce96-d057-4f5b-b57a-12015d796577",
+      "name": "README",
+      "bytes": 5651,
+      "source_uri": "file:///sources/3/OPENSRC/cognee/.local-cache/uv/archive-v0/5pT9SDn5r57jnuMO/litellm/llms/cohere/rerank/guardrail_translation/README.md"
+    },
+    {
+      "band": "medium",
+      "id": "915ea8f9-74e8-482a-b0b4-e982a86688ef",
+      "name": "tdd-refactor.agent",
+      "bytes": 5192,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/agents/tdd-refactor.agent.md"
+    },
+    {
+      "band": "medium",
+      "id": "084d456e-e7fa-4433-9ab1-4201e8f7ffd5",
+      "name": "starter-prompts",
+      "bytes": 4331,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/atos-polaris-ai/my-agents/.copilot-skills/docs/plugins/spectrumai-advisor/skills/agent-creation-orchestration/prompts/starter-prompts.md"
+    },
+    {
+      "band": "medium",
+      "id": "631eee91-9901-4bb2-8fbb-8ce0bd0a03c3",
+      "name": "CONTRIBUTING",
+      "bytes": 2830,
+      "source_uri": "file:///sources/3/ProjectMeta/CONTRIBUTING.md"
+    },
+    {
+      "band": "medium",
+      "id": "74eb075c-0489-40ea-8f6a-2aa74c78c9e4",
+      "name": "prd.agent",
+      "bytes": 5538,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/agents/prd.agent.md"
+    },
+    {
+      "band": "medium",
+      "id": "b65e28a7-6c10-476e-8b53-5a7094018069",
+      "name": "github-actions-expert.agent",
+      "bytes": 5521,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/agents/github-actions-expert.agent.md"
+    },
+    {
+      "band": "medium",
+      "id": "84a21aa4-3f57-4f4e-9715-a0cfac448292",
+      "name": "test-api-docs",
+      "bytes": 6043,
+      "source_uri": "file:///sources/3/OPENSRC/prowler/skills/prowler-test-api/references/test-api-docs.md"
+    },
+    {
+      "band": "medium",
+      "id": "ff1859e0-1117-491d-aa45-15b4806768f0",
+      "name": "README",
+      "bytes": 6373,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/asrng-conductor-servicenow/README.md"
+    },
+    {
+      "band": "medium",
+      "id": "6331f13c-24dc-4011-8875-51c122850f00",
+      "name": "apollo-details",
+      "bytes": 2465,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/react18-dep-compatibility/references/apollo-details.md"
+    },
+    {
+      "band": "medium",
+      "id": "7ee7da1b-c784-4284-a25d-53be57ec5559",
+      "name": "configurable-checks",
+      "bytes": 2526,
+      "source_uri": "file:///sources/3/OPENSRC/prowler/docs/developer-guide/configurable-checks.mdx"
+    },
+    {
+      "band": "large",
+      "id": "18d0d59b-48d6-445a-bb5d-f897450d4296",
+      "name": "hlbpa.agent",
+      "bytes": 12204,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/agents/hlbpa.agent.md"
+    },
+    {
+      "band": "large",
+      "id": "a30c84f4-ed13-4b03-a5dd-fef4d7ad51a0",
+      "name": "2026-07-06-sdd-plan-scoped-workspace",
+      "bytes": 48630,
+      "source_uri": "file:///sources/3/OPENSRC/superpowers/docs/superpowers/plans/2026-07-06-sdd-plan-scoped-workspace.md"
+    },
+    {
+      "band": "large",
+      "id": "a3584876-1ad6-40f1-84fb-7d4bd6fed068",
+      "name": "SKILL",
+      "bytes": 13907,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/ad-campaign-analyzer/SKILL.md"
+    },
+    {
+      "band": "large",
+      "id": "3ae00a64-835d-4943-af86-e35bf43d2cc9",
+      "name": "orchestrator",
+      "bytes": 55106,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/threat-model-analyst/references/orchestrator.md"
+    },
+    {
+      "band": "large",
+      "id": "32333e3f-9dee-4507-979a-1344d3a8c447",
+      "name": "RFC",
+      "bytes": 15849,
+      "source_uri": "file:///sources/3/OPENSRC/mcp/src/aws-transform-mcp-server/awslabs/RFC.md"
+    },
+    {
+      "band": "large",
+      "id": "acbe4d18-1fdf-4fae-923d-569625bdc49b",
+      "name": "index",
+      "bytes": 23341,
+      "source_uri": "file:///sources/3/OPENSRC/cognee/.local-cache/uv/archive-v0/5pT9SDn5r57jnuMO/litellm/proxy/_experimental/out/search-tools/index.html"
+    },
+    {
+      "band": "large",
+      "id": "46c6fd98-9f4f-4886-88a8-ee4d49ec1f4b",
+      "name": "scala2.instructions",
+      "bytes": 18585,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/instructions/scala2.instructions.md"
+    },
+    {
+      "band": "large",
+      "id": "ffdfb71d-6206-44cc-a327-0ce0dea7799b",
+      "name": "aurora-postgres",
+      "bytes": 19983,
+      "source_uri": "file:///sources/3/OPENSRC/mcp/src/postgres-mcp-server/kiro_power/steering/aurora-postgres.md"
+    },
+    {
+      "band": "large",
+      "id": "3797dd56-e020-467c-862a-575143958df3",
+      "name": "mcp-apps",
+      "bytes": 14705,
+      "source_uri": "file:///sources/3/OPENSRC/KiroCrew/docs/system-specs/modules/mcp-apps.md"
+    },
+    {
+      "band": "large",
+      "id": "4d3f76f9-18a8-4f85-b5c7-028aec63824a",
+      "name": "SKILL",
+      "bytes": 24385,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/excalidraw-diagram-generator/SKILL.md"
+    },
+    {
+      "band": "large",
+      "id": "3e086f11-7416-411f-8561-5ae9352a2e4e",
+      "name": "azure-functions-csharp.instructions",
+      "bytes": 9421,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/instructions/azure-functions-csharp.instructions.md"
+    },
+    {
+      "band": "large",
+      "id": "2fe4e2df-4fe9-48ad-ba9a-65469cee5769",
+      "name": "SKILL",
+      "bytes": 12885,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/gtm-0-to-1-launch/SKILL.md"
+    },
+    {
+      "band": "large",
+      "id": "1ddcc46d-69cc-4abe-9c48-95045cd3848e",
+      "name": "SKILL",
+      "bytes": 20825,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/containerize-aspnet-framework/SKILL.md"
+    },
+    {
+      "band": "large",
+      "id": "bcb57c95-c6bd-4385-a253-d9a2acff547b",
+      "name": "system-prompt",
+      "bytes": 7067,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/atos-polaris-ai/my-agents/.copilot-skills/docs/plugins/spectrumai-advisor/skills/agent-creation-orchestration/prompts/system-prompt.md"
+    },
+    {
+      "band": "large",
+      "id": "14bb782b-f77e-4a3b-8ef2-b7194cdba5ff",
+      "name": "README",
+      "bytes": 14219,
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/vault-config/README.md"
+    },
+    {
+      "band": "large",
+      "id": "27fc0531-15d4-42a9-8a60-e266c2a8d7df",
+      "name": "code-tour.agent",
+      "bytes": 7047,
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/agents/code-tour.agent.md"
+    }
+  ],
+  "source_dataset": {
+    "name": "git-repository-prose",
+    "id": "01a2cec4-d5f0-55ca-8959-fac5b5eab6cf"
+  }
+}

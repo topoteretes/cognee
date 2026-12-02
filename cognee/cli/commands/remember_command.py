@@ -88,10 +88,10 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
             "--processing-mode",
             choices=PROCESSING_MODE_CHOICES,
             help=(
-                "'sequential' makes the cognify step process one data item, one chunk batch "
-                "and one GLiNER runtime batch at a time, for low-memory hosts. The add step is "
-                "unchanged. Default: the COGNIFY_PROCESSING_MODE setting (parallel). Cannot be "
-                "combined with --chunks-per-batch or --data-per-batch above 1."
+                "'sequential' makes the cognify step process one data item and one GLiNER "
+                "runtime batch at a time, for low-memory hosts; --chunks-per-batch may be raised "
+                "with it. The add step is unchanged. Default: the COGNIFY_PROCESSING_MODE "
+                "setting (parallel). Cannot be combined with --data-per-batch above 1."
             ),
         )
         parser.add_argument(

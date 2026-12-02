@@ -36,8 +36,8 @@ COMMAND_DESCRIPTIONS = {
     "telemetry": "Generate local telemetry pseudonyms for sensitive values",
 }
 
-# Cognify processing modes (FR-0025). "sequential" = one data item, one chunk batch and one
-# GLiNER runtime batch at a time, for low-memory hosts. Kept in sync with
+# Cognify processing modes (FR-0025). "sequential" = one data item and one GLiNER runtime batch
+# at a time (chunks per storage batch default to 1), for low-memory hosts. Kept in sync with
 # cognee.modules.cognify.processing_mode.PROCESSING_MODES by a unit test.
 PROCESSING_MODE_CHOICES = ["parallel", "sequential"]
 

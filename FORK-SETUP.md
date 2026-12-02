@@ -6,7 +6,13 @@ secure local deployment.
 
 **Start here:** [docs/guides/cognee-team-local-deployment.md](docs/guides/cognee-team-local-deployment.md)
 is the canonical guide. It runs the API headless in Docker and connects MCP clients to it. The Web
-UI is optional and is not needed to set up or verify the service.
+UI starts with the stack by default (`up --no-ui` skips it) and is not needed to set up or verify the service.
+
+**Build commands** (plain `docker build`, no extra flags; details in the guide):
+`docker build -t cognee-team:dev .` for the API and
+`docker build -t cognee/cognee-ui:fork cognee-frontend` for the web UI. Then
+`uv run --with keyring distributed/deploy/team/cognee_team.py up --image cognee-team:dev --source <folder>`
+starts both. Rebuild after every upstream sync.
 
 Other fork guides are indexed in [docs/guides/README.md](docs/guides/README.md). Fork changes and
 upstream conflict hotspots are listed in [docs/divergence-register.md](docs/divergence-register.md).
@@ -22,7 +28,7 @@ open.
 | macOS team service (Docker, headless API + MCP) | Documented | Docker was not available when this documentation was reconciled, so Compose rendering and the live stack were not re-run. |
 | Windows team service | Documented, unverified | PowerShell steps only. No Windows host has run them. |
 | Windows MCP launcher | Documented, unverified | Implemented as a child process with inherited stdio. FR-0015 stays draft until a Windows run confirms the client session and that no `cognee-mcp` process is left behind. |
-| Web UI (`--with-ui`, `http://127.0.0.1:3000/local-login`) | Optional, unverified | Not part of the primary flow. Not exercised when this documentation was reconciled. |
+| Web UI (on by default, `--no-ui` skips it, `http://127.0.0.1:3000/local-login`) | Default since 2026-11-30, live start unverified | Launcher path covered by unit tests; the fork UI image has not been re-run live since the default changed. |
 | FR-0015 Windows launcher process handling | Draft | Windows manual criteria are open. |
 | FR-0016 `cognee-mcp` API mode import cost | Code landed | The targeted MCP test (`cognee-mcp/tests/test_api_mode_import_light.py`) passed. |
 | FR-0017 Fork-specific Claude Code guidance | Partial | `.github/copilot-instructions.md` exists. `docs/fork-agent-guide.md` and its test do not exist yet. |

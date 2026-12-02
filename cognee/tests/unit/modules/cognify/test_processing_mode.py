@@ -48,11 +48,12 @@ def test_explicit_parallel_with_numeric_values_uses_them():
 # --- sequential ---------------------------------------------------------------
 
 
-def test_sequential_sets_all_three_controls_to_one():
+def test_sequential_sets_one_item_one_runtime_batch_and_the_default_chunk_batch():
     result = plan("sequential")
     assert result.mode == "sequential"
     assert result.data_per_batch == 1
-    assert result.chunks_per_batch == 1
+    # COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH default (FR-0026).
+    assert result.chunks_per_batch == 16
     assert result.gliner_batch_size == 1
 
 
@@ -65,14 +66,55 @@ def test_sequential_accepts_explicit_one_as_redundant():
     "data,chunks,named",
     [
         (20, None, "data_per_batch=20"),
-        (None, 36, "chunks_per_batch=36"),
         (2, 2, "data_per_batch=2"),
+        (2, 16, "data_per_batch=2"),
     ],
 )
-def test_explicit_sequential_with_numeric_above_one_is_rejected(data, chunks, named):
+def test_explicit_sequential_with_data_per_batch_above_one_is_rejected(data, chunks, named):
     with pytest.raises(ProcessingModeError, match="cannot be combined") as error:
         plan("sequential", data, chunks)
     assert named in str(error.value)
+
+
+@pytest.mark.parametrize("chunks", [2, 16, 36])
+def test_explicit_sequential_accepts_a_chunk_batch_and_keeps_one_item_and_one_gliner_batch(chunks):
+    result = plan("sequential", None, chunks)
+
+    assert (result.data_per_batch, result.chunks_per_batch, result.gliner_batch_size) == (
+        1,
+        chunks,
+        1,
+    )
+
+
+def test_sequential_chunk_batch_comes_from_the_setting_and_an_explicit_value_wins():
+    config = SimpleNamespace(processing_mode="parallel", sequential_chunks_per_batch=16)
+
+    assert resolve_processing_plan("sequential", config=config).chunks_per_batch == 16
+    assert (
+        resolve_processing_plan("sequential", chunks_per_batch=4, config=config).chunks_per_batch
+        == 4
+    )
+    # Parallel mode never reads the sequential setting.
+    assert resolve_processing_plan("parallel", config=config).chunks_per_batch is None
+
+
+def test_sequential_chunk_batch_defaults_to_sixteen_and_ignores_a_bad_setting():
+    assert resolve_processing_plan("sequential", config=SimpleNamespace()).chunks_per_batch == 16
+    bad = SimpleNamespace(processing_mode="parallel", sequential_chunks_per_batch=0)
+    assert resolve_processing_plan("sequential", config=bad).chunks_per_batch == 16
+
+
+def test_config_reads_the_sequential_chunk_batch_from_the_environment(monkeypatch):
+    from cognee.modules.cognify.config import CognifyConfig
+
+    monkeypatch.setenv("COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH", "16")
+    assert CognifyConfig().sequential_chunks_per_batch == 16
+    monkeypatch.delenv("COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH")
+    assert CognifyConfig().sequential_chunks_per_batch == 16
+    monkeypatch.setenv("COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH", "0")
+    with pytest.raises(ValueError):
+        CognifyConfig()
 
 
 def test_conflict_error_is_a_value_error_for_sdk_callers():
@@ -100,6 +142,7 @@ def test_unknown_mode_is_rejected(bad):
 def test_check_is_pure_and_does_not_read_configuration():
     # No config argument and no environment access: usable from an HTTP DTO validator.
     check_processing_request("sequential", 1, 1)
+    check_processing_request("sequential", None, 16)
     check_processing_request(None, 50, 50)
     check_processing_request("parallel", 50, 50)
     with pytest.raises(ProcessingModeError):
@@ -112,7 +155,7 @@ def test_check_is_pure_and_does_not_read_configuration():
 def test_env_default_sequential_applies_when_nothing_is_passed():
     result = plan(config=SEQUENTIAL_CONFIG)
     assert result.mode == "sequential"
-    assert (result.data_per_batch, result.chunks_per_batch, result.gliner_batch_size) == (1, 1, 1)
+    assert (result.data_per_batch, result.chunks_per_batch, result.gliner_batch_size) == (1, 16, 1)
 
 
 def test_explicit_parallel_overrides_env_sequential():
@@ -130,7 +173,7 @@ def test_explicit_numeric_overrides_env_sequential_without_a_conflict_error():
 
 def test_env_sequential_fills_in_only_what_the_caller_left_unset():
     result = plan(data=5, config=SEQUENTIAL_CONFIG)
-    assert (result.data_per_batch, result.chunks_per_batch, result.gliner_batch_size) == (5, 1, 1)
+    assert (result.data_per_batch, result.chunks_per_batch, result.gliner_batch_size) == (5, 16, 1)
 
 
 def test_resolve_processing_mode_precedence():

@@ -14,6 +14,22 @@ Those edited files are where conflicts appear when merging upstream; the merge w
 | Shared history with upstream | None until the one-time link in the sync guide is merged (FR-0018, still draft) |
 | Remotes | `origin` = `git@github-work:US-CHI-EVDN-MSP/sandbox-cognee.git`; `origin-fork` = `git@github-personal:gh-jcastano/cognee.git`; `upstream` = `https://github.com/topoteretes/cognee.git` (push disabled) |
 
+### Upstream backports (drop on the next full sync)
+
+These are upstream commits copied into the fork ahead of a full sync. On the next
+`git merge upstream/main` they arrive again from upstream, so take upstream's side wherever they
+conflict.
+
+| Upstream commit | What it fixes | Files | Why it was taken early |
+| --------------- | ------------- | ----- | ---------------------- |
+| `2b0eac807` (2026-11-12) "fix(ladybug): Bump to 0.22.3 and raise max_db_size (COG-7530)" | ladybug 0.19.0 charged every CHECKPOINT about 9 MiB of the `max_db_size` budget for the life of the open database; a long cognify failed with "Maximum database size ... has been reached" | `pyproject.toml` (pin, hand-ported), `uv.lock` (regenerated, ladybug only), `Dockerfile`, `ladybug/adapter.py` (`DEFAULT_KUZU_MAX_DB_SIZE = 1 << 37`), `cognee_db_workers/ladybug_migrate.py`, `.env.template`, `scripts/fetch_ladybug_json_extension.sh`, `scripts/ladybug_extension_versions.py`, two tests | FR-0026 run G hit the cap; the full-corpus run would hit it at any chunk batch |
+| `2ab510cf3` (2026-11-04) "fix(chunking): Resolve the embedding engine once per chunking call" | `chunk_by_sentence` rebuilt the embedding config per word (a fastembed registry scan each time, about 15 s per MB, blocking the event loop) | `cognee/tasks/chunks/chunk_by_sentence.py`, `chunk_by_row.py`, `vector/embeddings/config.py`, two tests | Cuts chunking time and API stalls on the full corpus |
+
+**Overlap to resolve on the next sync:** upstream has its own LanceDB compaction since `f6052deff`
+(2026-10-02, `cognee_db_workers/lancedb_compaction.py`, fixed again in `2e80c6f24`). The FR-0026
+maintenance in `LanceDBAdapter.py` solves the same version growth with a different design. On the
+sync, take upstream's compaction and drop the FR-0026 change unless measurements show a regression.
+
 Regenerate the file lists below with:
 
 ```bash
@@ -49,7 +65,7 @@ git diff --name-status upstream/main...main   # after it
 | FR-0022 | Reconcile fork installation docs and deployment contracts | draft (in progress) | proprietary |
 | FR-0023 | Team helper `mint-key` subcommand | draft (follow-up from FR-0022; not started) | proprietary |
 | FR-0025 | Sequential cognify mode, GLiNER schema-probe memory cap, progress heartbeat and stalled hint | implemented (completed 2026-11-25 with bounded evidence: crash fix proven over a 113-minute real run; the full 6455-row pass was not completed) | sketch cap and `processing_mode` upstream-candidate; compose pass-through and team helper flags proprietary |
-| FR-0026 | Cognify storage throughput and LLM-offload experiments | draft (not started; follow-up from FR-0025's real run) | unresolved |
+| FR-0026 | Cognify storage throughput experiments (LanceDB table maintenance) | in progress (benchmark, adapter change, per-step timing and stack runs A to E done; default window set to 300 s) | upstream-candidate (adapter maintenance), proprietary (compose pass-through) |
 | FR-0027 | Cognify run lifecycle: background recovery, orphaned-run sweep, cancel | draft (not started; follow-up from FR-0025's real run) | unresolved |
 
 Work orders live in `work-orders/feature-request/`.
@@ -62,7 +78,7 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | File | FR | Fork change |
 | ---- | -- | ----------- |
 | `CLAUDE.md` | FR-0022 | One-line fork pointer to `FORK-SETUP.md` under the standard header (upstream edits this file often; FR-0017 plans one more line directly after it) |
-| `.env.template` | FR-0001, FR-0006, FR-0025 | `TELEMETRY_PSEUDONYM_KEY`, deprecated salt note, `ALLOWED_HOSTS`; `COGNIFY_PROCESSING_MODE`, `PIPELINE_*` timing |
+| `.env.template` | FR-0001, FR-0006, FR-0025, FR-0026 | `TELEMETRY_PSEUDONYM_KEY`, deprecated salt note, `ALLOWED_HOSTS`; `COGNIFY_PROCESSING_MODE`, `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`, `PIPELINE_*` timing; `LANCEDB_OPTIMIZE_*`, `COGNEE_STEP_TIMING` |
 | `.gitignore` | chore | OS metadata files, local scratch dirs (`.tmp/`, `.local-cache/`, `.venv-runtime`) |
 | `pyproject.toml` | chore | sdist excludes for local scratch dirs |
 | `cognee/shared/utils.py` | FR-0001 | HMAC-SHA256 pseudonyms, `TELEMETRY_CLEARTEXT_KEYS` allow-list, fail-closed send |
@@ -79,11 +95,15 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/api/v1/cognify/cognify.py`, `cognee/api/v1/cognify/routers/get_cognify_router.py` | FR-0025 | `processing_mode`; `data_per_batch` resolves from None (default 20); DTO validation (HTTP 400 via the global handler) |
 | `cognee/api/v1/remember/routers/get_remember_router.py` | FR-0025 | `processing_mode`, `data_per_batch` form fields; `chunks_per_batch` default 36 resolved in parallel mode only |
 | `cognee/api/v1/serve/cloud_client.py` | FR-0025 | Forwards explicit `processing_mode`, `data_per_batch` |
-| `cognee/modules/cognify/config.py` | FR-0025 | `COGNIFY_PROCESSING_MODE` setting |
+| `cognee/modules/cognify/config.py` | FR-0025, FR-0026 | `COGNIFY_PROCESSING_MODE` setting; `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` (default 16) |
 | `cognee/modules/pipelines/operations/run_tasks.py`, `run_tasks_data_item.py`, `log_pipeline_run_progress.py`, `get_pipeline_status.py` | FR-0025 | Time-based progress writes, `active_items`/`last_progress_at`, read-time `stalled` |
 | `cognee/api/v1/datasets/routers/get_datasets_router.py` | FR-0025 | Optional `stalled` in `/status/progress` (unset fields excluded) |
 | `cognee/tasks/graph/gliner_demo/schema.py` | FR-0025 | Schema-probe sketch capped at 384 words / 3,000 characters (was 3,000 words / 12,000 characters) |
-| `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0003 | `.cogneeignore` filtering in directory walks |
+| `cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py` | FR-0026 | Per-table write counter; `optimize(cleanup_older_than=...)` every K writes under `VECTOR_DB_LOCK`; failures logged, never raised; step timing hooks in `create_data_points` |
+| `cognee/shared/step_timing.py`, `cognee/tasks/storage/add_data_points.py` | FR-0026 | Opt-in `COGNEE_STEP_TIMING`: one `add_data_points timing` log line per call with per-stage milliseconds; no-op when off; the `add_data_points` signature and `__task_summary__` are unchanged |
+| `cognee/infrastructure/databases/vector/config.py` | FR-0026 | `lancedb_optimize_every_n_writes` (default 20), `lancedb_optimize_cleanup_older_than_seconds` (default 300) |
+| `cognee/infrastructure/databases/vector/lancedb/subprocess/proxy.py`, `cognee_db_workers/lancedb_worker.py`, `cognee_db_workers/lancedb_protocol.py` | FR-0026 | `OP_TABLE_OPTIMIZE` carries an optional retention window (seconds) |
+| `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0003, FR-0026 | `.cogneeignore` filtering in directory walks; ignored directories are pruned, not entered; `documents_only` follows the ingest scope |
 | `cognee/tasks/ingestion/refuse_changed_existing_documents.py` | FR-0003 | Passes ignore options through |
 | `cognee/api/client.py` | FR-0006 | Host-header middleware |
 | `cognee-frontend/src/middleware.ts` | FR-0006 | Host allow-list check |
@@ -97,8 +117,11 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/tasks/ingestion/save_data_item_to_storage.py` | FR-0007 | Refuse disallowed/path-shaped caller ingest in strict mode (no text fallback), 400 |
 | `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0007 | Strict named-file built-in+global deny and refuse path-shaped unresolved/outside entries |
 | `cognee/tasks/ingestion/ignore.py` | FR-0007 | Single-path deny helper for direct named files |
-| `distributed/deploy/team/docker-compose.yml` | FR-0007, FR-0020, FR-0025 | Pin `COGNEE_STRICT_INGEST_PATHS=true`; required `COGNEE_IMAGE` (no fallback digest); `COGNIFY_PROCESSING_MODE` pass-through, default parallel |
-| `distributed/deploy/team/cognee_team.py` | FR-0007, FR-0020 | Check pin for strict ingest; `up --image`, image precedence, `.env` persistence, teardown placeholder |
+| `cognee/tasks/ingestion/refuse_changed_existing_documents.py`, `cognee/api/v1/add/add.py` | FR-0026 | The pre-ingest update check reads only prose files for a documents-only ingest and skips a file that vanished; `add()` passes `documents_only` into the ingest scope |
+| `scripts/cognee_ingest.py` | FR-0004, FR-0026 | Gitleaks preflight scans everything except the directories cognee never ingests (config built from the built-in, global and local rules); sequential allows `--chunks-per-batch` |
+| `scripts/benchmarks/fr0026_run_monitor.py`, `scripts/benchmarks/fr0026_discovery_preview.py` | FR-0026 | Run monitor (DONE / BROKEN / WARN) and a read-only discovery preview |
+| `distributed/deploy/team/docker-compose.yml` | FR-0007, FR-0020, FR-0025, FR-0026 | Pin `COGNEE_STRICT_INGEST_PATHS=true`; required `COGNEE_IMAGE` (no fallback digest); `COGNIFY_PROCESSING_MODE` pass-through, default parallel; `KUZU_BUFFER_POOL_SIZE` pass-through, default upstream's `1 << 35`; `LANCEDB_OPTIMIZE_*` pass-through; UI image default tag `fork` (was upstream `latest`) |
+| `distributed/deploy/team/cognee_team.py` | FR-0007, FR-0020 | Check pin for strict ingest; `up --image`, image precedence, `.env` persistence, teardown placeholder; web UI on by default (`--no-ui` opts out), fork UI image built from `cognee-frontend` when missing, never pulled (human decision, 2026-11-30) |
 | `cognee/tasks/ingestion/strict_ingest_preflight.py` | FR-0019 | New: pre-dataset strict preflight (strings, uploads, code repos) and upload filename policy |
 | `cognee/api/v1/add/add.py`, `cognee/api/v1/remember/remember.py` | FR-0019 | Call the strict preflight before dataset resolution |
 | `docs/guides/cognee-team-local-deployment.md` | FR-0007, FR-0019 | Document server-enforced strict boundary, upload coverage, MCP boundary |
@@ -125,7 +148,7 @@ These paths do not exist upstream.
 
 | Path | FR | Purpose |
 | ---- | -- | ------- |
-| `distributed/deploy/team/` (`docker-compose.yml`, `cognee_team.py`, `global.cogneeignore`, `.gitignore`) | FR-0004, FR-0008 | Team-local stack and lifecycle wrapper; session lifetime pin and stable auth secrets |
+| `distributed/deploy/team/` (`docker-compose.yml`, `cognee_team.py`, `global.cogneeignore`, `.gitignore`) | FR-0004, FR-0008, FR-0026 | Team-local stack and lifecycle wrapper; session lifetime pin; global ignore list also skips virtual-environment, package-cache, tool-cache, worktree and Terraform-state paths (the built-ins miss `.local-cache/`, `*-worktrees/` and others) and stable auth secrets |
 | `scripts/cognee_ingest.py` | FR-0004 | Guarded ingestion with gitleaks preflight |
 | `scripts/cognee-mcp-launch/` | FR-0004, FR-0015 | Keyring-backed stdio MCP launcher; Windows child-process hand-over (unverified on Windows) |
 | `FORK-SETUP.md` | FR-0022 | Fork-only setup entry point and status matrix |
@@ -136,7 +159,7 @@ These paths do not exist upstream.
 | `cognee-frontend/src/modules/config/hostAllowlist.ts`, `defaultUserPassword.ts` and tests | FR-0006 | UI host allow-list and password handling |
 | `cognee-frontend/src/app/api/__tests__/defaultUserLogin.test.ts` | FR-0006 | UI login tests |
 | `cognee-frontend/src/app/api/local-signout/__tests__/route.test.ts` | FR-0008 | Logout cookie and redirect tests |
-| `cognee/tasks/ingestion/ignore.py` | FR-0003 | `CogneeIgnore` matcher |
+| `cognee/tasks/ingestion/ignore.py` | FR-0003, FR-0026 | `CogneeIgnore` matcher; `should_prune`, directory-skip summary, `documents_only` in `ingest_ignore_scope` |
 | `cognee/cli/commands/telemetry_command.py` | FR-0001 | `cognee-cli telemetry pseudonym` |
 | `cognee-mcp/src/_deps.py`, `cognee-mcp/src/_mode.py` | FR-0016 | Light imports in API mode |
 | `cognee-mcp/tests/test_cognee_client_dataset_ids.py` | FR-0005 | Tests |

@@ -202,12 +202,13 @@ async def cognify(
                    None means 20, or 1 when the effective processing mode is sequential.
                    Must be a positive integer.
         processing_mode: "parallel", "sequential", or None. Low-memory hosts should use
-                   "sequential": one data item, one chunk batch and (on the GLiNER extractor)
-                   one runtime batch at a time. None resolves to the COGNIFY_PROCESSING_MODE
-                   setting ("parallel" by default), so existing behaviour is unchanged. An
-                   explicit "sequential" combined with data_per_batch or chunks_per_batch
-                   above 1 raises ValueError before any work starts (an explicit 1 is
-                   allowed). The setting is only a default: with it at "sequential", an
+                   "sequential": one data item and (on the GLiNER extractor) one
+                   runtime batch at a time; chunks_per_batch may be raised (unset, it is
+                   COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH, 16 by default). None resolves to the
+                   COGNIFY_PROCESSING_MODE setting ("parallel" by default), so existing
+                   behaviour is unchanged. An explicit "sequential" combined with
+                   data_per_batch above 1 raises ValueError before any work starts (an
+                   explicit 1 is allowed). The setting is only a default: with it at "sequential", an
                    explicit numeric value wins and the mode fills in what you left unset.
         vector_db_config: Custom vector database configuration for embeddings storage.
         graph_db_config: Custom graph database configuration for relationship storage.

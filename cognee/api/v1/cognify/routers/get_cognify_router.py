@@ -129,11 +129,11 @@ class CognifyPayloadDTO(InDTO):
         default=None,
         examples=[None],
         description=(
-            "'sequential' processes one data item, one chunk batch and (with the GLiNER "
-            "extractor) one runtime batch at a time, for low-memory hosts. 'parallel' keeps "
-            "the existing behaviour. Null uses the server's COGNIFY_PROCESSING_MODE setting "
-            "(parallel by default). 'sequential' combined with data_per_batch or "
-            "chunks_per_batch above 1 is rejected before any work starts (HTTP 400: this "
+            "'sequential' processes one data item and (with the GLiNER extractor) one "
+            "runtime batch at a time, for low-memory hosts; chunks_per_batch may be raised "
+            "with it. 'parallel' keeps the existing behaviour. Null uses the server's "
+            "COGNIFY_PROCESSING_MODE setting (parallel by default). 'sequential' combined with "
+            "data_per_batch above 1 is rejected before any work starts (HTTP 400: this "
             "server reports request validation errors as 400)."
         ),
     )
@@ -194,7 +194,7 @@ def get_cognify_router() -> APIRouter:
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **chunks_per_batch** (Optional[int]): Number of chunks to process per task batch in Cognify. Uses the pipeline default when omitted.
         - **data_per_batch** (Optional[int]): Maximum number of data items to process concurrently within a dataset. Defaults to 20 (1 in sequential mode).
-        - **processing_mode** (Optional[str]): `"sequential"` for low-memory hosts (one data item, one chunk batch and one GLiNER runtime batch at a time) or `"parallel"`. Omitted uses the `COGNIFY_PROCESSING_MODE` server setting, `parallel` by default. `"sequential"` with `data_per_batch` or `chunks_per_batch` above 1 returns 400 (validation error) before any work starts.
+        - **processing_mode** (Optional[str]): `"sequential"` for low-memory hosts (one data item and one GLiNER runtime batch at a time; `chunks_per_batch` sets the storage batch, default `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`, 16) or `"parallel"`. Omitted uses the `COGNIFY_PROCESSING_MODE` server setting, `parallel` by default. `"sequential"` with `data_per_batch` above 1 returns 400 (validation error) before any work starts.
 
         ## Response
         - **Blocking execution**: Complete pipeline run information with entity counts, processing duration, and success/failure status

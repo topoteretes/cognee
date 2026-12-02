@@ -23,6 +23,7 @@ from cognee.modules.graph.utils import (
 from cognee.modules.pipelines.tasks.task import task_summary
 from cognee.modules.provenance.edge_evidence.capture import capture_graph_provenance
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.step_timing import log_step_timings, note_counts, timed_step
 from cognee.tasks.storage.exceptions import (
     InvalidDataPointsInAddDataPointsError,
 )
@@ -67,6 +68,7 @@ def _group_by_extra_keys(owner_map: dict) -> dict:
 
 
 @task_summary("Stored {n} data point(s)")
+@log_step_timings("add_data_points")
 async def add_data_points(
     data_points: list[DataPoint],
     custom_edges: list | None = None,
@@ -107,30 +109,32 @@ async def add_data_points(
     added_edges = {}
     visited_properties = {}
 
-    results = await asyncio.gather(
-        *[
-            get_graph_from_model(
-                data_point,
-                added_nodes=added_nodes,
-                added_edges=added_edges,
-                visited_properties=visited_properties,
-            )
-            for data_point in data_points
-        ]
-    )
+    with timed_step("graph_expand"):
+        results = await asyncio.gather(
+            *[
+                get_graph_from_model(
+                    data_point,
+                    added_nodes=added_nodes,
+                    added_edges=added_edges,
+                    visited_properties=visited_properties,
+                )
+                for data_point in data_points
+            ]
+        )
 
-    for result_nodes, result_edges in results:
-        nodes.extend(result_nodes)
-        edges.extend(result_edges)
+        for result_nodes, result_edges in results:
+            nodes.extend(result_nodes)
+            edges.extend(result_edges)
 
-    nodes, edges = deduplicate_nodes_and_edges(nodes, edges)
+        nodes, edges = deduplicate_nodes_and_edges(nodes, edges)
 
-    edges = ensure_default_edge_properties(edges, nodes=nodes)
-    custom_edges = (
-        ensure_default_edge_properties(custom_edges, nodes=nodes)
-        if isinstance(custom_edges, list) and custom_edges
-        else None
-    )
+        edges = ensure_default_edge_properties(edges, nodes=nodes)
+        custom_edges = (
+            ensure_default_edge_properties(custom_edges, nodes=nodes)
+            if isinstance(custom_edges, list) and custom_edges
+            else None
+        )
+    note_counts(nodes=len(nodes), edges=len(edges))
 
     if graph_only:
         from cognee.infrastructure.databases.graph.get_graph_engine import get_graph_engine
@@ -139,7 +143,8 @@ async def add_data_points(
         vector_engine = None
         use_hybrid = False
     else:
-        unified = await get_unified_engine()
+        with timed_step("engine_init"):
+            unified = await get_unified_engine()
         graph_engine = unified.graph
         vector_engine = unified.vector
         use_hybrid = unified.has_capability(EngineCapability.HYBRID_WRITE)
@@ -163,34 +168,17 @@ async def add_data_points(
         # graph write below (atomic — no window where an artifact exists without
         # its provenance). Hybrid backends still attach in a second pass and keep
         # that window; if the attach raises, the run is marked failed.
-        stores_provenance = await mark_graph_provenance_if_empty(graph_engine)
+        with timed_step("provenance_probe"):
+            stores_provenance = await mark_graph_provenance_if_empty(graph_engine)
 
         if not stores_provenance:
             # Single session for all upserts: one transaction, one commit. The
             # rollback ledger is written BEFORE the graph/vector writes so a
             # failed write can always be swept by the rollback handler.
-            async with get_async_session() as session:
-                await upsert_nodes(
-                    nodes,
-                    tenant_id=user.tenant_id,
-                    user_id=user.id,
-                    dataset_id=dataset.id,
-                    data_id=data_id,
-                    session=session,
-                    pipeline_run_id=pipeline_run_id,
-                )
-                await upsert_edges(
-                    edges,
-                    tenant_id=user.tenant_id,
-                    user_id=user.id,
-                    dataset_id=dataset.id,
-                    data_id=data_id,
-                    session=session,
-                    pipeline_run_id=pipeline_run_id,
-                )
-                if custom_edges:
-                    await upsert_edges(
-                        custom_edges,
+            with timed_step("ledger"):
+                async with get_async_session() as session:
+                    await upsert_nodes(
+                        nodes,
                         tenant_id=user.tenant_id,
                         user_id=user.id,
                         dataset_id=dataset.id,
@@ -198,7 +186,26 @@ async def add_data_points(
                         session=session,
                         pipeline_run_id=pipeline_run_id,
                     )
-                await session.commit()
+                    await upsert_edges(
+                        edges,
+                        tenant_id=user.tenant_id,
+                        user_id=user.id,
+                        dataset_id=dataset.id,
+                        data_id=data_id,
+                        session=session,
+                        pipeline_run_id=pipeline_run_id,
+                    )
+                    if custom_edges:
+                        await upsert_edges(
+                            custom_edges,
+                            tenant_id=user.tenant_id,
+                            user_id=user.id,
+                            dataset_id=dataset.id,
+                            data_id=data_id,
+                            session=session,
+                            pipeline_run_id=pipeline_run_id,
+                        )
+                    await session.commit()
 
     # Graph provenance is folded INTO the graph write so a node/edge is
     # created and stamped in one atomic statement (no write-then-attach window,
@@ -218,7 +225,8 @@ async def add_data_points(
     if stores_provenance:
         fold_source_ref_key = make_source_ref_key(dataset.id, data_id)
         fold_run_arg = str(pipeline_run_id) if pipeline_run_id else None
-        ownership = await collect_chunk_ownership(data_points, dataset.id, data_id)
+        with timed_step("ownership"):
+            ownership = await collect_chunk_ownership(data_points, dataset.id, data_id)
         if not ownership.has_chunks:
             ownership = None
 
@@ -327,23 +335,31 @@ async def add_data_points(
     # Concurrency bought a little latency and made the second case reachable
     # on every write, so the writes are sequenced instead.
     if use_hybrid:
-        await graph_engine.add_nodes_with_vectors(nodes)
+        with timed_step("hybrid_nodes"):
+            await graph_engine.add_nodes_with_vectors(nodes)
     elif graph_only:
-        await _write_nodes_grouped()
+        with timed_step("graph_nodes"):
+            await _write_nodes_grouped()
     else:
-        await _write_nodes_grouped()
-        await index_data_points(
-            [node.model_copy(deep=True) for node in nodes],
-            vector_engine=vector_engine,
-        )
+        with timed_step("graph_nodes"):
+            await _write_nodes_grouped()
+        with timed_step("vector_nodes"):
+            await index_data_points(
+                [node.model_copy(deep=True) for node in nodes],
+                vector_engine=vector_engine,
+            )
 
     if use_hybrid:
-        await graph_engine.add_edges_with_vectors(edges)
+        with timed_step("hybrid_edges"):
+            await graph_engine.add_edges_with_vectors(edges)
     elif graph_only:
-        await _write_edges_grouped(edges)
+        with timed_step("graph_edges"):
+            await _write_edges_grouped(edges)
     else:
-        await _write_edges_grouped(edges)
-        await index_graph_edges(edges, vector_engine=vector_engine)
+        with timed_step("graph_edges"):
+            await _write_edges_grouped(edges)
+        with timed_step("vector_edges"):
+            await index_graph_edges(edges, vector_engine=vector_engine)
 
     if custom_edges:
         # This must be handled separately from datapoint edges, created a task in linear to dig deeper but (COG-3488)
@@ -406,10 +422,11 @@ async def add_data_points(
             await graph_engine.attach_edge_source_refs(identities, [ref_key], run_arg)
 
     if embed_triplets:
-        triplets = _create_triplets_from_graph(nodes, edges)
-        if triplets:
-            await index_data_points(triplets, vector_engine=vector_engine)
-            logger.info(f"Created and indexed {len(triplets)} triplets from graph structure")
+        with timed_step("triplets"):
+            triplets = _create_triplets_from_graph(nodes, edges)
+            if triplets:
+                await index_data_points(triplets, vector_engine=vector_engine)
+                logger.info(f"Created and indexed {len(triplets)} triplets from graph structure")
 
     # Capture only after graph/vector writes succeeded. This is memory-only for
     # normal documents and is flushed once at data-item completion; very large
@@ -417,7 +434,8 @@ async def add_data_points(
     # The original ``data_points`` are passed, not the expanded ``nodes``: expansion
     # rebuilds nodes as stripped copies, and the chunks a cognify batch carries are
     # nested under its TextSummary objects — capture walks the object graph itself.
-    await capture_graph_provenance(data_points, edges, ctx)
+    with timed_step("edge_evidence"):
+        await capture_graph_provenance(data_points, edges, ctx)
 
     return data_points
 

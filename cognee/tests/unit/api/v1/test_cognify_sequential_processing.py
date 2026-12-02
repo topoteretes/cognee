@@ -70,11 +70,22 @@ async def test_omitted_mode_keeps_parallel_defaults(pipeline):
 
 
 @pytest.mark.asyncio
-async def test_sequential_sets_item_semaphore_and_chunk_batch_to_one(pipeline):
+async def test_sequential_accepts_a_chunk_batch_and_keeps_one_item_at_a_time(pipeline):
+    await cognify_module.cognify(
+        processing_mode="sequential", chunks_per_batch=16, raise_on_error=False
+    )
+
+    assert pipeline.executor.await_args.kwargs["data_per_batch"] == 1
+    assert pipeline.default_tasks.await_args.kwargs["chunks_per_batch"] == 16
+
+
+@pytest.mark.asyncio
+async def test_sequential_sets_item_semaphore_to_one_and_the_default_chunk_batch(pipeline):
     await cognify_module.cognify(processing_mode="sequential", raise_on_error=False)
 
     assert pipeline.executor.await_args.kwargs["data_per_batch"] == 1
-    assert pipeline.default_tasks.await_args.kwargs["chunks_per_batch"] == 1
+    # COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH default (FR-0026).
+    assert pipeline.default_tasks.await_args.kwargs["chunks_per_batch"] == 16
 
 
 @pytest.mark.asyncio
@@ -86,8 +97,10 @@ async def test_explicit_numeric_values_without_a_mode_pass_through(pipeline):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kwargs", [{"data_per_batch": 20}, {"chunks_per_batch": 36}])
-async def test_sequential_with_numeric_above_one_fails_before_any_work(pipeline, kwargs):
+@pytest.mark.parametrize(
+    "kwargs", [{"data_per_batch": 20}, {"data_per_batch": 2, "chunks_per_batch": 16}]
+)
+async def test_sequential_with_data_per_batch_above_one_fails_before_any_work(pipeline, kwargs):
     with pytest.raises(ValueError, match="cannot be combined"):
         await cognify_module.cognify(processing_mode="sequential", **kwargs)
 
@@ -119,7 +132,7 @@ async def test_env_default_sequential_is_applied(pipeline, monkeypatch):
     await cognify_module.cognify(raise_on_error=False)
 
     assert pipeline.executor.await_args.kwargs["data_per_batch"] == 1
-    assert pipeline.default_tasks.await_args.kwargs["chunks_per_batch"] == 1
+    assert pipeline.default_tasks.await_args.kwargs["chunks_per_batch"] == 16
 
 
 @pytest.mark.asyncio
@@ -155,7 +168,7 @@ async def test_sequential_drops_the_gliner_runtime_batch_to_one(gliner):
 
     kwargs = gliner.tasks.await_args.kwargs
     assert kwargs["gliner_batch_size"] == 1
-    assert kwargs["chunks_per_batch"] == 1
+    assert kwargs["chunks_per_batch"] == 16
     assert gliner.executor.await_args.kwargs["data_per_batch"] == 1
 
 
@@ -293,7 +306,6 @@ def test_http_cognify_accepts_camel_case(cognify_http):
     "body",
     [
         {"processing_mode": "sequential", "data_per_batch": 20},
-        {"processing_mode": "sequential", "chunks_per_batch": 36},
         {"processing_mode": "serial"},
         {"data_per_batch": 0},
         {"chunks_per_batch": -3},
@@ -312,6 +324,22 @@ def test_http_cognify_conflict_message_names_the_offending_value(cognify_http):
     response = _cognify_post(cognify_http, processing_mode="sequential", data_per_batch=20)
 
     assert "data_per_batch=20" in response.text
+
+
+def test_http_cognify_sequential_with_a_chunk_batch_is_accepted(cognify_http):
+    response = _cognify_post(cognify_http, processing_mode="sequential", chunks_per_batch=16)
+
+    assert response.status_code == 200, response.text
+    kwargs = cognify_http.stub.await_args.kwargs
+    assert (kwargs["processing_mode"], kwargs["chunks_per_batch"]) == ("sequential", 16)
+
+
+def test_http_remember_sequential_with_a_chunk_batch_is_accepted(remember_http):
+    response = _remember_post(remember_http, processing_mode="sequential", chunks_per_batch="16")
+
+    assert response.status_code == 200, response.text
+    kwargs = remember_http.stub.await_args.kwargs
+    assert (kwargs["processing_mode"], kwargs["chunks_per_batch"]) == ("sequential", 16)
 
 
 def test_http_cognify_sequential_with_explicit_ones_is_accepted(cognify_http):
@@ -362,7 +390,7 @@ def test_http_remember_sequential_does_not_mask_the_mode_with_36(remember_http):
     assert response.status_code == 200, response.text
     kwargs = remember_http.stub.await_args.kwargs
     assert kwargs["processing_mode"] == "sequential"
-    # None, so cognify resolves chunks_per_batch=1 itself.
+    # None, so cognify resolves the sequential chunk batch itself.
     assert kwargs["chunks_per_batch"] is None
 
 
@@ -397,7 +425,6 @@ def test_http_remember_explicit_numeric_values_are_forwarded(remember_http):
 @pytest.mark.parametrize(
     "form",
     [
-        {"processing_mode": "sequential", "chunks_per_batch": "36"},
         {"processing_mode": "sequential", "data_per_batch": "20"},
     ],
 )
@@ -500,7 +527,7 @@ async def test_remember_conflict_fails_before_add_stores_anything(remember_pipel
             dataset_id=uuid4(),
             user=SimpleNamespace(id=uuid4()),
             processing_mode="sequential",
-            chunks_per_batch=36,
+            data_per_batch=3,
         )
 
     assert remember_pipeline["add"] == []
@@ -652,7 +679,6 @@ def real_app_client(monkeypatch):
     "body",
     [
         {"processing_mode": "sequential", "data_per_batch": 20},
-        {"processing_mode": "sequential", "chunks_per_batch": 36},
         {"processing_mode": "serial"},
         {"data_per_batch": 0},
     ],
@@ -695,7 +721,6 @@ def real_app_remember(monkeypatch):
 @pytest.mark.parametrize(
     "form",
     [
-        {"processing_mode": "sequential", "chunks_per_batch": "36"},
         {"processing_mode": "sequential", "data_per_batch": "20"},
         {"processing_mode": "serial"},
         {"data_per_batch": "0"},
