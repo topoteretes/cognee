@@ -752,6 +752,45 @@ to back, with a `memoryOnly` forget between them.
   did 1,295 chunks in 58 minutes (2.7 s per chunk, parallel mode, 2026-10-07). The corpus is about
   16 times their combined size.
 
+### Full-corpus run (2026-12-01/02): stopped; blocked on upstream COG-6773
+
+The 25-hour estimate above assumed a constant store cost per chunk. It is not constant on this code.
+
+- **Run:** `git-repository-prose` (`01a2cec4-…`, 5,756 documents), N=16, ladybug 0.22.3. Started
+  2026-12-01 20:40 UTC, stopped by the requester on 2026-12-02 after 20.7 h, at **383 documents
+  completed and 1 failed**.
+- **Store time grew with the graph.** From the 887 `add_data_points timing` lines:
+
+  | Hour (UTC) | Documents | Median store call | `graph_edges` | `lance_lock_wait` |
+  | --- | --- | --- | --- | --- |
+  | 12-01 21:00-23:00 | 15-32 | 16-20 s | 3-7 s | 11-15 s |
+  | 12-02 08:00 | 21 | 83 s | 60 s | 13 s |
+  | 12-02 16:00-17:00 | 16 | 195-288 s | 141-187 s | 38-66 s |
+
+  Store work took about 52 of every 60 minutes by the end; GLiNER extraction took the rest.
+  Projected remaining time: at least 23 days, and about 236 days if the trend continued.
+- **Cause:** the fork's Ladybug `add_edges` runs a per-row relationship `MERGE`, whose cost grows
+  with graph size. Upstream fixed it in COG-6773 (`e4cd14967` #4530, `b43c8824b` #6210), first
+  released in v1.6.6. This is a third missing upstream fix, after the two backported in Track A.
+- **Errors during the run:**
+  - 12-01 22:19: one document failed on LanceDB "Too many concurrent writers" and was rolled back.
+    Because of it the dataset status reads `DATASET_PROCESSING_ERRORED`, although processing
+    continued.
+  - 12-01 22:05: opening the UI "Brains" overview crashed a Ladybug worker (SIGBUS on close) and
+    reported `fr0026-sample` as an invalid Lbug file. That dataset was never migrated to 0.22.3;
+    the requester deleted it. The nine production datasets were unaffected.
+- **Decision (requester, 2026-12-02):**
+  1. Stop the run.
+  2. Merge this branch.
+  3. Take the upstream sync ([FR-0029](FR-0029-merge-upstream-releases-into-the-fork.md), v1.6.6 or
+     later).
+  4. Return here for the full-corpus rerun.
+- **For the rerun:**
+  - Check whether cognify skips the 383 completed documents, or re-processes them.
+  - Confirm that `graph_edges` stays flat across the run.
+  - Watch whether the LanceDB writer conflict recurs on upstream's compaction.
+  - Keep the Brains overview closed while the run is active.
+
 ---
 
 ## Grill-me outcome
