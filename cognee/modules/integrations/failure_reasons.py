@@ -102,10 +102,10 @@ def failure_reason(counts: Mapping[str, int]) -> FailureReason | None:
 
     Only ``failed_*`` keys with a value above zero count. When several are present the first
     reason in ``FAILURE_REASONS`` wins, so a broken item is reported before a wait. A positive
-    ``failed_*`` key that has no row gives ``internal`` and is logged as a warning, and so
-    does a positive plain ``failed`` count with no keyed failure. The counts are integers: a
-    value that cannot be compared with 0, such as ``None`` or a string, raises ``TypeError``
-    where it is read.
+    ``failed_*`` key that has no row gives ``internal``, and so does a positive plain
+    ``failed`` count with no keyed failure. Only the unlisted key is logged, as one warning.
+    The counts are integers: a value that cannot be compared with 0, such as ``None`` or a
+    string, raises ``TypeError`` where it is read.
     """
     keys = [key for key, value in counts.items() if key.startswith("failed_") and value > 0]
     unlisted = sorted(key for key in keys if key not in _REASON_BY_KEY)
