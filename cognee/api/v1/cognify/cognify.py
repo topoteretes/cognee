@@ -413,14 +413,18 @@ async def cognify(
     """
     Transform ingested data into a structured knowledge graph.
 
-    This is the core processing step in Cognee that converts raw text and documents
-    into an intelligent knowledge graph. It analyzes content, extracts entities and
-    relationships, and creates semantic connections for enhanced search and reasoning.
+    This is the step between ``cognee.add()`` and ``cognee.search()``: it chunks the
+    documents of each dataset, extracts entities and relationships into the graph
+    database, and embeds chunks, nodes and summaries into the vector database, so the
+    chunk, graph-completion and summary search types have something to answer from.
+    Each data item is routed to the task list its kind needs (text documents, DLT
+    sources, code files and repositories), and every route runs under the same dataset
+    permissions, per-dataset database context, incremental skipping and error reporting.
 
     Prerequisites:
-        - **LLM_API_KEY**: Must be configured (required for entity extraction and graph generation
-          on the default ``llm`` extractor; ``extractor="gliner_demo"`` extracts the graph
-          and summaries with the local GLiNER demo model instead — see the ``gliner`` extra)
+        - **LLM_API_KEY**: Needed by the ``llm`` extractor. With the default
+          ``GRAPH_EXTRACTOR=auto`` and no usable key, cognify extracts the graph and
+          summaries with the local GLiNER demo model instead (see ``extractor``)
         - **Data Added**: Must have data previously added via `cognee.add()`
         - **Vector Database**: Must be accessible for embeddings storage
         - **Graph Database**: Must be accessible for relationship storage
@@ -461,11 +465,15 @@ async def cognify(
         - **Ontology Integration**: Use `ontology_file_path` for predefined vocabularies
 
     Args:
-        datasets: Dataset name(s) or dataset uuid to process. Processes all available data if None.
+        datasets: Dataset name(s) or dataset uuid to process. Each dataset gets its own run.
             - Single dataset: "my_dataset"
             - Multiple datasets: ["docs", "research", "reports"]
-            - None: Process all datasets for the user
+            - None: Process every dataset the user may write to
         user: User context for authentication and data access. Uses default if None.
+        config: Ontology configuration (resolver, mode, authoritative sources) used during
+                extraction and graph integration. None uses the ontology the environment
+                configures. ``ontology_file_path``, when given, supplies the resolver
+                instead of either.
         graph_model: Pydantic model defining the knowledge graph structure.
                     Defaults to KnowledgeGraph for general-purpose processing (None too).
                     Also accepts the model as a JSON schema dict, the form
@@ -489,8 +497,27 @@ async def cognify(
         graph_db_config: Custom graph database configuration for relationship storage.
         run_in_background: If True, starts processing asynchronously and returns immediately.
                           If False, waits for completion before returning.
-                          Background mode recommended for large datasets (>100MB).
-                          Use pipeline_run_id from return value to monitor progress.
+                          Use each run's pipeline_run_id from the return value to monitor
+                          progress. A failure after a run has started lands on its run
+                          record instead of raising; setup failures (e.g. no write
+                          permission on a named dataset) still raise. With datasets=None
+                          and no dataset the user may write to, it returns an empty dict.
+        incremental_loading: Skip data items this pipeline already completed in the dataset,
+                          so re-running cognify after ``add()`` processes only new or changed
+                          items. ``data_cache`` has the same effect: items are reprocessed
+                          only when both are False.
+        data_per_batch: How many data items run concurrently in this process.
+        llm_config: LLM settings for this run only, applied inside each dataset's database
+                          context instead of the process-wide configuration.
+        embedding_config: Embedding settings for this run only, applied like ``llm_config``.
+        data_cache: See ``incremental_loading``.
+        raise_on_error: True (default) makes a failed foreground run raise
+                          ``CognifyFailedError`` naming the dataset and error, and a failed
+                          step after a completed run raise ``AfterRunHookError``. False
+                          returns errored runs as ``PipelineRunErrored`` and the after-run
+                          failure as ``after_run_error``, and re-raises run-level exceptions
+                          unwrapped. Typed cognee API errors (e.g. no write permission on
+                          a named dataset) raise unchanged either way.
         custom_prompt: Optional custom prompt string to use for entity extraction and graph generation.
                       If provided, this prompt will be used instead of the default prompts for
                       knowledge graph extraction. The prompt should guide the LLM on how to
@@ -514,7 +541,8 @@ async def cognify(
                  Cost of "all": one stored edge per reachable node, so a model yielding N
                  nodes per chunk means roughly N extra edges per chunk (edges are not embedded).
         extractor: Which implementation fills the extract-and-summarize step of the
-                 standard pipeline. Accepts "llm", "gliner_demo", or None; the
+                 standard pipeline. Accepts "llm", "gliner_demo" ("gliner" is an
+                 alias for it), or None; the
                  explicit argument wins over the GRAPH_EXTRACTOR setting and None
                  resolves to that setting ("auto" by default: "llm" with a usable
                  LLM key, "gliner_demo" without). "gliner_demo" builds the graph and
@@ -553,14 +581,19 @@ async def cognify(
                  this process. Each process applies ``data_per_batch`` to the items
                  it runs, so more of the call's items run at a time than in one
                  process. Raises while connected to a remote instance.
+        **kwargs: Extra arguments forwarded to the extraction step of the standard route
+                 (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 
     Returns:
-        Union[dict, list[PipelineRunInfo], DryRunEstimate]:
-            - **Blocking mode**: Dictionary mapping dataset_id -> PipelineRunInfo with:
-                * Processing status (completed/failed/in_progress)
-                * Extracted entity and relationship counts
-                * Processing duration and resource usage
-                * Error details if any failures occurred
+        Union[dict, PipelineRunInfo, DryRunEstimate]:
+            - **Blocking mode**: Dictionary mapping dataset_id -> the cognify run's final
+              PipelineRunInfo with:
+                * ``status`` (``PipelineRunCompleted`` or ``PipelineRunErrored``),
+                  ``pipeline_run_id``, ``dataset_id`` and ``dataset_name``
+                * ``data_ingestion_info``: one entry per data item, including items
+                  skipped as ``PipelineRunAlreadyCompleted``; ``data_ids`` lists their ids
+                * ``error_class`` and ``error_message`` on an errored run
+                  (with ``raise_on_error=False``)
                 * ``after_run_error`` on a completed run whose step after the run
                   (document structure pass, vector store compaction) failed; with
                   ``raise_on_error=True`` (default) that raises ``AfterRunHookError``
@@ -569,6 +602,7 @@ async def cognify(
                 * Use pipeline_run_id to monitor status; while the indexing run works,
                   its subscriber receives progress with current_stage "indexing_pipeline"
                 * Check the memory state via the dataset status APIs
+            - **dry_run=True**: a ``DryRunEstimate``; nothing is extracted or written.
 
     Next Steps:
         After successful cognify processing, use search functions to query the knowledge:
@@ -617,11 +651,12 @@ async def cognify(
         )
 
         # Background processing for large datasets
-        run_info = await cognee.cognify(
+        run_infos = await cognee.cognify(
             datasets=["large_corpus"],
             run_in_background=True
         )
-        # Check status later with run_info.pipeline_run_id
+        # Check status later with each run's pipeline_run_id:
+        # [info.pipeline_run_id for info in run_infos.values()]
         ```
 
 

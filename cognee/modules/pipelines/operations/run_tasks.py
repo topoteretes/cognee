@@ -189,6 +189,37 @@ async def run_tasks(
 ):
     """Run a pipeline over a dataset as ONE logical run.
 
+    The engine behind the ``add`` and ``cognify`` pipelines: callers supply tasks and data.
+    The run handles:
+
+    - The dataset's database context. With backend access control enabled, graph and vector
+      engines resolve to this dataset's databases; ``llm_config`` and ``embedding_config``,
+      when given, override the LLM and embedding settings for the run.
+    - Concurrency: in this process, data items run at most ``data_per_batch`` at a time.
+    - ``ctx``: a task that declares it receives a ``PipelineContext`` with the user, dataset,
+      data item, run id, pipeline name and a per-item copy of ``extras``.
+    - The run record, start to finish: status, progress ("N of M items", current stage),
+      token usage and telemetry.
+
+    It does not authorize the user or lock the dataset; callers normally go through
+    ``run_pipeline``, which does both. ``user`` defaults to the default user.
+
+    This is an async generator. It yields ``PipelineRunStarted``, then either
+    ``PipelineRunCompleted``, whose ``data_ingestion_info`` holds the items' results, or
+    ``PipelineRunErrored``. With ``incremental_loading`` or ``data_cache``, directory inputs are
+    expanded into their files, items this pipeline already completed for the dataset are
+    skipped, and each finished item is marked completed, so a re-run processes only new or
+    failed data.
+
+    On failure, ``rollback_handler``, if one is given, is awaited with keyword arguments. This
+    happens only if the dataset's database context had opened, and any error it raises is
+    logged. The run is then recorded as errored with the root cause rather than a generic
+    wrapper, and ``PipelineRunErrored`` is yielded (a run closed by its caller is only recorded).
+    The error is then re-raised, except when item failures arrive as reported results rather
+    than raised: incremental mode with ``RAISE_INCREMENTAL_LOADING_ERRORS=false``, or items a
+    ``data_item_executor`` ran in another process. Storage that defers writes to S3 is pushed
+    before the run is marked complete, so a failed push fails the run.
+
     ``tasks`` is either the task list every item runs, or a callable mapping
     one data item to its task list (a task resolver — like
     ``rollback_handler``, a caller-supplied policy that keeps the engine

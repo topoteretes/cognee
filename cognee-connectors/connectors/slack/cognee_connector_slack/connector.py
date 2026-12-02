@@ -35,11 +35,12 @@ ACCESS_URL = "https://slack.com/api/oauth.v2.access"
 # also let a sync verify both bot and connecting-user membership; users:read renders
 # message authors by name; app_mentions:read and im:history receive ``@cognee`` in
 # channels and DMs; chat:write answers it with ``chat.postMessage`` or ``chat.postEphemeral``; commands is what
-# message shortcuts (Remember this, Forget this) need. The same list as
+# message shortcuts (Remember this, Forget this) need; channels:join lets a saved selection
+# bring the app into a public channel nobody invited it to. The same list as
 # ``cognee_host.oauth._BOT_SCOPES``, which the cognee server's install flow sends.
 BOT_SCOPES = (
     "app_mentions:read,chat:write,commands,im:history,channels:read,"
-    "channels:history,groups:read,groups:history,users:read"
+    "channels:history,channels:join,groups:read,groups:history,users:read"
 )
 
 DESCRIPTOR = ConnectorDescriptor(
