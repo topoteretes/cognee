@@ -54,7 +54,8 @@ nine values, or `None` when neither a `failed_*` count nor the plain `failed` co
 
 - `reconnect`: the owner must connect again (token refused, scope missing, wrong account).
 - `access_blocked`: the provider refuses the access and the owner must unblock it.
-- `selection_gone`: something the owner selected no longer exists at the provider.
+- `selection_gone`: something the owner selected no longer exists at the provider, or the
+  connection can no longer see it (some providers answer the same for both).
 - `limit_reached`: a hard limit stopped the work and the selection must be narrowed.
 - `item_unreadable`: one item could not be read this time and stays unread until the
   item or the environment changes.
@@ -67,8 +68,19 @@ nine values, or `None` when neither a `failed_*` count nor the plain `failed` co
 The order above is the priority: when the counts hold several failures, the first listed
 wins, so a broken item is reported before a wait. A `failed_*` key with no row in
 `cognee/modules/integrations/failure_reasons.py` gives `internal`, and so does a plain
-`failed` count with no keyed failure. The function reads count keys only, never an
-exception message.
+`failed` count with no keyed failure. `internal` is last, so a key with no row next to a
+keyed failure of another reason is not reported. The function reads count keys only,
+never an exception message.
+
+A few keys name where a connector failed, not why: `failed_message_fetch` (Gmail counts
+every provider error under it), `failed_calendar_sync`, `failed_channel_access` and
+`failed_content_extraction`. One row cannot be right for every cause of such a key, so
+each reads as one reason for all of its causes until the connector counts the causes apart.
+
+Seven rows were read from connector documentation, not confirmed by the connector's owner:
+`failed_conflict`, `failed_loader_unavailable`, `failed_retry`, `failed_deletion_check`,
+`failed_response`, `failed_error` and `failed_state`. They stand until the owner says
+otherwise.
 
 `failed_unavailable` is `provider_unavailable` here, although Slack retries it on the next
 run (`RESUMABLE_COUNT_KEYS`): the reason says what the owner can do, which is nothing, and
