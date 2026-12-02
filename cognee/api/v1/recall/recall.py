@@ -13,6 +13,7 @@ from cognee.infrastructure.databases.cache import SessionAgentTraceEntry, Sessio
 from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
+from cognee.infrastructure.session.session_id import normalize_session_id
 from cognee.memory.entries import normalize_scope
 from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_existing_datasets
@@ -638,13 +639,15 @@ async def recall(
         CogneeValidationError: Cognee has no database or default user yet when the
             graph or code lane runs; the two
             ``response_model`` values conflict; ``tools_trigger`` is invalid;
-            ``code_query`` was given without the ``"code"`` scope; or the ``"tools"`` lane
-            runs while tool calls are disabled.
+            ``code_query`` was given without the ``"code"`` scope; the ``"tools"`` lane
+            runs while tool calls are disabled; or ``session_id`` is not a string.
         DatasetNotFoundError: When the graph or code lane runs, a name in
             ``datasets`` did not resolve to a dataset the user owns.
         PermissionDeniedError: When the graph or code lane runs, the user cannot
             read one of the ``dataset_ids``.
     """
+    # Before any lane or the remote branch: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
     from cognee import __version__ as cognee_version

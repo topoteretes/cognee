@@ -7,6 +7,7 @@ from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
+from cognee.infrastructure.session.session_id import normalize_session_id
 from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.engine.models import Skill
@@ -331,6 +332,8 @@ async def search(
           `retriever_specific_config` (not capped).
         - **datasets**: Naming the datasets to search skips routing and searches only them.
     """
+    # Before anything reads it: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     query_type = resolve_deprecated_search_type(query_type)
     if neighborhood_depth is not None and (
         not isinstance(neighborhood_depth, int) or neighborhood_depth < 1
