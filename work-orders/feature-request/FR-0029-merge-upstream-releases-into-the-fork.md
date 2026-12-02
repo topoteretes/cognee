@@ -502,6 +502,10 @@ edge-write fix arrives without hand edits. Check after the merge that `add_edges
 - **Tests:**
   - Run the unit suite with `GRAPH_EXTRACTOR=llm`. With no LLM key the extractor resolves to
     GLiNER and some tests change behaviour.
+  - Also set `COGNEE_STRICT_INGEST_PATHS=false`. On this laptop the flag resolves to `true` even
+    with `COGNEE_ENV_FILE` pointing at an empty file; the source was not found. With it on, 12
+    `test_cogneeignore.py` tests fail with "Strict ingest requires configured external file roots",
+    on `main` too (checked 2026-12-02).
   - Two `test_save_data_item_to_storage` failures were already failing on `main` before the sync.
     List them as pre-existing.
 - **Installing dependencies:** `uv sync --dev --all-extras` fails building `psycopg2` on this
