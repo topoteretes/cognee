@@ -1,6 +1,6 @@
 """Slack sync: guards per channel, one source per channel, retirement, and the tick.
 
-Copied from cognee.tests.unit.modules.integrations.test_slack_sync (cognee dev, 2026-11-12).
+Copied from cognee.tests.unit.modules.integrations.test_slack_sync (cognee dev, 2026-11-30).
 
 The walk itself is ``slack_source``'s (tested next to it); here the source factory and
 ``remember`` are stand-ins, and the guard calls go to the in-memory Slack.
@@ -8,7 +8,8 @@ The walk itself is ``slack_source``'s (tested next to it); here the source facto
 
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from functools import cache
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
@@ -20,6 +21,7 @@ from cognee.modules.integrations import ingestion
 from fake_slack import TEAM, FakeSlack
 
 from cognee_connector_slack import source as slack_source_module
+from cognee_connector_slack.cognee_host import options as options_module
 from cognee_connector_slack.cognee_host import sync as sync_module
 from cognee_connector_slack.cognee_host.sync import sync_slack
 from cognee_connector_slack.source import (
@@ -29,6 +31,7 @@ from cognee_connector_slack.source import (
     SlackRateLimitedError,
     SlackUnavailableError,
 )
+from cognee_connector_slack.source import slack_source as real_slack_source
 
 INSTALLER = "U0INSTALLER"
 SCOPES = "commands,channels:read,channels:history,groups:read,groups:history,users:read"
@@ -133,6 +136,7 @@ async def test_each_channel_is_its_own_source_in_the_workspace_dataset(sync_mock
             "check_active": ANY,
             "changed_roots": set(),  # no thread was marked changed (G6)
             "excluded_messages": set(),  # nothing taken out of the workspace's memory
+            "history_since": None,  # the owner chose no bound: the whole channel
         }
         for channel in ("C1", "C2")
     ]
@@ -142,6 +146,201 @@ async def test_each_channel_is_its_own_source_in_the_workspace_dataset(sync_mock
         assert call.kwargs["dataset_name"] == dataset
         assert call.kwargs["write_disposition"] == "merge" and call.kwargs["user"] == "owner"
     assert sync_mocks.fake.methods().count("auth.test") == 1, "one auth.test per sync"
+
+
+@pytest.mark.asyncio
+async def test_the_owners_history_bound_reaches_every_channels_source(sync_mocks):
+    since = {"sync_options": {"history_since": "2026-10-31"}}
+    await sync_slack(make_credential("C1", "C2", metadata=since))
+
+    assert [call.kwargs["history_since"] for call in sync_mocks.source.call_args_list] == [
+        "2026-10-31",
+        "2026-10-31",
+    ]
+
+
+@cache
+def _midnight() -> int:
+    """Today's first UTC second, read once so a run across midnight cannot split a test."""
+    return int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0).timestamp())
+
+
+def _day_at(days_ago: int) -> int:
+    """Noon UTC, ``days_ago`` days back: one message a day is one day document each."""
+    return _midnight() - days_ago * 86400 + 43200
+
+
+def _six_days(fake: FakeSlack) -> None:
+    """Message ``n`` (1 oldest, 6 newest) is posted ``7 - n`` days ago; two to a history page."""
+    fake.page_limit = 2
+    fake.add_user("U1", "ana")
+    for n in range(1, 7):
+        fake.post(f"{_day_at(7 - n)}.000100", "U1", f"message {n}", channel="C1")
+
+
+def _bound(n: int | None) -> str | None:
+    """The UTC day message ``n`` falls on, as the owner's saved bound."""
+    if n is None:
+        return None
+    return datetime.fromtimestamp(_day_at(7 - n), timezone.utc).strftime("%Y-%m-%d")
+
+
+_NEVER = object()
+
+
+async def run_through_dlt(
+    sync_mocks,
+    tmp_path,
+    *,
+    bound=_NEVER,
+    max_requests=None,
+    synced_before=False,
+    channels=("C1",),
+):
+    """One ``sync_slack`` of ``channels`` with the real ``slack_source`` and a real dlt
+    pipeline in ``tmp_path`` (what ``remember`` does with it); returns ``{channel: {id: content}}``.
+
+    ``bound`` is the message whose day is the saved bound, ``None`` for "all"; left out, the
+    connection never chose and has no ``sync_options`` at all."""
+    import dlt
+
+    from cognee_connectors_core.dlt_conventions import DOCUMENT_COLUMN_HINTS
+
+    cut = {} if max_requests is None else {"max_requests": max_requests}
+    options = {} if bound is _NEVER else {"sync_options": {"history_since": _bound(bound)}}
+    credential = make_credential(
+        *channels,
+        metadata=options,
+        last_synced_at=datetime.now(timezone.utc) if synced_before else None,
+    )
+    pipeline = dlt.pipeline(
+        pipeline_name="slack_host",
+        destination=dlt.destinations.sqlalchemy(f"sqlite:///{tmp_path / 's.db'}"),
+        dataset_name="slack",
+        pipelines_dir=str(tmp_path / "pipelines"),
+    )
+
+    async def stage(source, **_kwargs):
+        # In a thread like ``remember`` does: the source's progress check waits on this loop.
+        await asyncio.to_thread(pipeline.run, source, columns=DOCUMENT_COLUMN_HINTS)
+        return SimpleNamespace(status="completed")
+
+    sync_mocks.source.side_effect = lambda **kwargs: real_slack_source(**kwargs, **cut)
+
+    sync_mocks.remember.side_effect = stage
+    await sync_slack(credential)
+    staged = {}
+    for channel in channels:
+        with (
+            pipeline.sql_client() as sql,
+            sql.execute_query(
+                f'SELECT id, content FROM "{table(credential, channel)}" ORDER BY id'
+            ) as cursor,
+        ):
+            staged[channel] = {row[0]: row[1] for row in cursor.fetchall()}
+    return staged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "cut", "second"),
+    [
+        (None, 3, 5),
+        (None, 3, 2),
+        (2, 3, 6),
+        (2, 3, 4),
+        (3, 2, 1),
+        (3, 2, 6),
+        (2, 3, None),
+        (3, 2, None),
+    ],
+)
+async def test_moving_the_owners_bound_ends_where_a_first_sync_at_that_bound_ends(
+    sync_mocks, tmp_path, first, cut, second
+):
+    """Through ``sync_slack``, the way the host runs it: a run cut under one saved bound, the
+    bound moved up or down, and the run after it holds the documents a first sync at the last
+    bound would have."""
+    _six_days(sync_mocks.fake)
+    moving, fresh = tmp_path / "moving", tmp_path / "fresh"
+    moving.mkdir()
+    fresh.mkdir()
+    assert len((await run_through_dlt(sync_mocks, moving))["C1"]) == 6
+
+    await run_through_dlt(sync_mocks, moving, bound=first, max_requests=cut, synced_before=True)
+    assert recorded_counts(sync_mocks).get("failed_budget"), "the run is cut, not finished"
+    ended = (await run_through_dlt(sync_mocks, moving, bound=second, synced_before=True))["C1"]
+
+    assert set(ended) == set((await run_through_dlt(sync_mocks, fresh, bound=second))["C1"])
+    assert len(ended) == (6 if second is None else 6 - (second - 1)), (
+        "days before the bound are gone"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_never_chose_reads_with_no_lower_bound(sync_mocks, tmp_path):
+    """Without the option the requests are the ones before it: no history request asks for
+    an ``oldest``."""
+    _six_days(sync_mocks.fake)
+    staged = await run_through_dlt(sync_mocks, tmp_path)
+
+    history = [
+        params for method, params in sync_mocks.fake.calls if method == "conversations.history"
+    ]
+    assert history and all("oldest" not in params for params in history)
+    assert len(staged["C1"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_a_saved_bound_makes_every_history_request_ask_for_an_oldest(sync_mocks, tmp_path):
+    _six_days(sync_mocks.fake)
+    staged = await run_through_dlt(sync_mocks, tmp_path, bound=4)
+
+    history = [
+        params for method, params in sync_mocks.fake.calls if method == "conversations.history"
+    ]
+    assert history and all("oldest" in params for params in history)
+    assert len(staged["C1"]) == 3, "the days from the bound on"
+
+
+@pytest.mark.asyncio
+async def test_the_bound_applies_to_every_channel_of_the_connection(sync_mocks, tmp_path):
+    _six_days(sync_mocks.fake)
+    for n in range(1, 7):
+        sync_mocks.fake.post(f"{_day_at(7 - n)}.000200", "U1", f"other {n}", channel="C2")
+    staged = await run_through_dlt(sync_mocks, tmp_path, bound=5, channels=("C1", "C2"))
+
+    assert [len(staged[channel]) for channel in ("C1", "C2")] == [2, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_saved_day_is_read_as_saved_not_worked_out_again_from_today(
+    sync_mocks, monkeypatch
+):
+    """The bound a preset became at save stays the day it was: a later sync does not move it."""
+    monkeypatch.setattr(options_module, "_today", lambda: date(2030, 1, 1))
+    saved = {"sync_options": {"history_since": "2026-10-31"}}
+    await sync_slack(make_credential("C1", metadata=saved))
+
+    assert sync_mocks.source.call_args.kwargs["history_since"] == "2026-10-31"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [30, "all", "", "2026-11-31", "2999-01-01"])
+async def test_a_saved_value_the_source_refuses_fails_the_channel_and_deletes_nothing(
+    sync_mocks, tmp_path, saved
+):
+    """Not a value the route stores, but one a hand edit or a clock could leave: the sync
+    names it as a failure instead of reading everything, and retires no channel's table."""
+    _six_days(sync_mocks.fake)
+    credential = make_credential("C1", metadata={"sync_options": {"history_since": saved}})
+    sync_mocks.source.side_effect = lambda **kwargs: real_slack_source(**kwargs)
+
+    await sync_slack(credential)
+
+    assert recorded_counts(sync_mocks)["failed"] == 1
+    sync_mocks.remember.assert_not_awaited()
+    sync_mocks.retire.assert_not_awaited()
 
 
 def synced_channels(mocks) -> list[str]:

@@ -44,10 +44,8 @@ async def main():
     )
     print("Sync counts:", source.cognee_sync_stats)
 
-    for answer in await cognee.recall(
-        "What did I decide about the Q4 plan?", datasets=["my_dropbox"]
-    ):
-        print(answer)
+    answer = await cognee.recall("What did I decide about the Q4 plan?", datasets=["my_dropbox"])
+    print(answer[0].text if answer else "No answer.")
 
 
 if __name__ == "__main__":
