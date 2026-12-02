@@ -29,12 +29,45 @@ in ``EmbeddingException``. ``is_missing_package_error`` walks ``__cause__`` and
 looks one ``__context__`` step down at each link, which covers exactly that shape.
 """
 
+import math
+import os
+
 from tenacity import retry_if_exception
 
 from cognee.infrastructure.llm.exceptions import (
     LLMPaymentRequiredError,
     is_budget_exhausted_error,
 )
+
+# Reserve a whole HTTP attempt before retrying inside the existing 128s window.
+# With the default timeout, an unresponsive endpoint gets two attempts (~123s),
+# never a third paid request starting near the deadline. The initial attempt
+# always honors a user's longer timeout. Local rate-limiter queueing is outside
+# the HTTP timeout and can still extend total wall time.
+EMBEDDING_ATTEMPT_TIMEOUT = 60.0
+EMBEDDING_RETRY_WINDOW = 128.0
+
+
+def stop_before_embedding_attempt(retry_state) -> bool:
+    """Do not start a retry whose complete HTTP deadline cannot fit."""
+    engine = retry_state.args[0]
+    return (
+        retry_state.seconds_since_start + retry_state.upcoming_sleep + engine.attempt_timeout
+        > EMBEDDING_RETRY_WINDOW
+    )
+
+
+def get_embedding_attempt_timeout() -> float:
+    """Read the per-request deadline when an engine is created; reject unbounded values."""
+    try:
+        timeout = float(os.getenv("EMBEDDING_ATTEMPT_TIMEOUT", str(EMBEDDING_ATTEMPT_TIMEOUT)))
+    except ValueError as error:
+        raise ValueError(
+            "EMBEDDING_ATTEMPT_TIMEOUT must be a finite positive number of seconds"
+        ) from error
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("EMBEDDING_ATTEMPT_TIMEOUT must be a finite positive number of seconds")
+    return timeout
 
 
 def is_missing_package_error(error: BaseException) -> bool:
