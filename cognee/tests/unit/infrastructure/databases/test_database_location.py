@@ -30,7 +30,8 @@ def test_any_engine_passes_off_the_bucket(location):
     ensure_database_location_allowed("sqlite", location)
 
 
-def test_the_relational_factory_refuses_sqlite_on_a_bucket(monkeypatch, tmp_path):
+@pytest.mark.parametrize("scheme", ["s3", "S3", "AZ", "aZ"])
+def test_the_relational_factory_refuses_sqlite_on_a_bucket(monkeypatch, tmp_path, scheme):
     from cognee.infrastructure.databases.relational.create_relational_engine import (
         create_relational_engine,
     )
@@ -39,7 +40,7 @@ def test_the_relational_factory_refuses_sqlite_on_a_bucket(monkeypatch, tmp_path
 
     with pytest.raises(DatabaseOnObjectStoreError, match="sqlite"):
         create_relational_engine(
-            db_path="s3://bucket/system/databases",
+            db_path=f"{scheme}://bucket/system/databases",
             db_name="cognee_db",
             db_host="",
             db_port="",

@@ -9,6 +9,7 @@ from cognee.infrastructure.files.storage.FileBufferedReader import FileBufferedR
 from cognee.infrastructure.utils.run_async import run_async
 from cognee.shared.logging_utils import get_logger
 
+from .remote_storage import normalize_remote_url
 from .storage import Storage
 
 logger = get_logger(__name__)
@@ -40,7 +41,7 @@ class RemoteFileStorage(Storage):
     fs: "AbstractFileSystem"
 
     def __init__(self, storage_path: str):
-        self.storage_path = storage_path
+        self.storage_path = normalize_remote_url(storage_path) or storage_path
         self.fs = self._create_filesystem()
 
     def _create_filesystem(self) -> "AbstractFileSystem":
@@ -49,7 +50,7 @@ class RemoteFileStorage(Storage):
 
     def _root(self) -> str:
         """The storage root as a filesystem path, without its scheme."""
-        return self.storage_path.replace(f"{self.scheme}://", "")
+        return self.storage_path.removeprefix(f"{self.scheme}://")
 
     def _full_path(self, file_path: str) -> str:
         return posixpath.join(self._root(), file_path)

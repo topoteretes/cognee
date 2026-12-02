@@ -50,10 +50,13 @@ def test_native_azure_credentials_are_left_to_lancedb(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scheme", ["az", "AZ"])
-async def test_in_process_connect_passes_the_options(azure_settings, monkeypatch, scheme):
+@pytest.mark.parametrize("set_through_sdk", [False, True])
+async def test_in_process_connect_passes_the_options(azure_settings, monkeypatch, set_through_sdk):
+    import cognee
     from cognee.infrastructure.databases.vector.config import VectorConfig
 
+    factory = importlib.import_module("cognee.infrastructure.databases.vector.create_vector_engine")
+    monkeypatch.setattr(factory, "get_embedding_engine", object)
     calls = []
 
     async def fake_connect_async(url, **kwargs):
@@ -61,12 +64,22 @@ async def test_in_process_connect_passes_the_options(azure_settings, monkeypatch
         return SimpleNamespace()
 
     monkeypatch.setattr(adapter_module.lancedb, "connect_async", fake_connect_async)
-    config = VectorConfig(vector_db_url=f"{scheme}://box/Vectors")
-    adapter = adapter_module.LanceDBAdapter(config.vector_db_url, None, embedding_engine=None)
+    config = VectorConfig(
+        vector_db_url="AZ://box/Vectors",
+        vector_db_key="",
+        vector_db_name=f"case-test-{set_through_sdk}",
+        vector_db_subprocess_enabled=False,
+    )
+    if set_through_sdk:
+        sdk_module = importlib.import_module("cognee.api.v1.config.config")
+        monkeypatch.setattr(sdk_module, "get_vectordb_config", lambda: config)
+        cognee.config.set_vector_db_url("AZ://box/Vectors")
+    adapter = factory.create_vector_engine(**config.to_dict())
 
     await adapter.get_connection()
 
-    assert calls == [("az://box/Vectors", {"api_key": None, "storage_options": AZURE_OPTIONS})]
+    assert calls == [("az://box/Vectors", {"api_key": "", "storage_options": AZURE_OPTIONS})]
+    assert factory.vector_engine_cache.is_cached(**config.to_dict())
 
 
 class _RecordingSession:

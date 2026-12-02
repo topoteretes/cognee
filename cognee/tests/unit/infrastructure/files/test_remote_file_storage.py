@@ -31,14 +31,14 @@ class _MemoryStorage(RemoteFileStorage):
 
 @pytest.fixture(params=["s3", "az"])
 def storage(request) -> _MemoryStorage:
-    return _MemoryStorage(f"{request.param}://bucket/root", scheme=request.param)
+    return _MemoryStorage(f"{request.param.upper()}://bucket/Root", scheme=request.param)
 
 
 @pytest.mark.asyncio
 async def test_store_returns_a_uri_under_the_root_and_open_reads_it(storage):
     uri = await storage.store("docs/a.bin", BytesIO(b"payload"))
 
-    assert uri == f"{storage.scheme}://bucket/root/docs/a.bin"
+    assert uri == f"{storage.scheme}://bucket/Root/docs/a.bin"
     async with storage.open("docs/a.bin", mode="rb") as file:
         assert file.read() == b"payload"
 

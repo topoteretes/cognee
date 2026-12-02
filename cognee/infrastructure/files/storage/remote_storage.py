@@ -16,16 +16,14 @@ REMOTE_STORAGE_BACKENDS = {"s3": "s3", "az": "azure"}
 
 def normalize_remote_url(path: str) -> str | None:
     """Lowercase an object-store URL's scheme while preserving the rest of the path."""
-    scheme, separator, remainder = path.partition("://")
-    scheme = scheme.lower()
-    if separator and scheme in REMOTE_STORAGE_BACKENDS:
-        return f"{scheme}{separator}{remainder}"
-    return None
+    scheme = get_remote_scheme(path)
+    return scheme + path[len(scheme) :] if scheme is not None else None
 
 
 def get_remote_scheme(path: str) -> str | None:
     """The object-store scheme (``s3``, ``az``) of ``path``; None for a local path or file URI."""
     scheme, separator, _ = path.partition("://")
+    scheme = scheme.lower()
     return scheme if separator and scheme in REMOTE_STORAGE_BACKENDS else None
 
 
