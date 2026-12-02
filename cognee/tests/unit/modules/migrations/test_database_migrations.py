@@ -9,6 +9,7 @@ revision changed meaning, which is forbidden).
 
 import asyncio
 import os
+import sys
 
 import pytest
 
@@ -685,6 +686,24 @@ def test_default_store_failure_is_reported_and_other_stores_are_left_alone(monke
     assert asyncio.run(runner._migrate_default_vector_store()) is None
 
 
+def _patch_graph_engine_cache(monkeypatch, cached_before: bool) -> list[dict]:
+    """Replace the graph engine cache; returns the configs evicted from it."""
+    from types import SimpleNamespace
+
+    from cognee.infrastructure.databases.graph import get_graph_engine
+
+    evicted: list[dict] = []
+    monkeypatch.setattr(
+        sys.modules[get_graph_engine.__module__],
+        "graph_engine_cache",
+        SimpleNamespace(
+            is_cached=lambda **config: cached_before,
+            evict=lambda **config: evicted.append(config),
+        ),
+    )
+    return evicted
+
+
 def _patch_default_graph(monkeypatch, provider: str, engine):
     from types import SimpleNamespace
 
@@ -697,6 +716,9 @@ def _patch_default_graph(monkeypatch, provider: str, engine):
         "get_graph_config",
         lambda: SimpleNamespace(graph_database_provider=provider),
     )
+
+    monkeypatch.setattr(graph_config, "get_graph_context_config", lambda: {"graph": "default"})
+    _patch_graph_engine_cache(monkeypatch, cached_before=True)
 
     async def graph_engine():
         return engine
@@ -729,6 +751,21 @@ def test_default_postgres_graph_is_converted(monkeypatch):
     )
     assert asyncio.run(runner._migrate_default_graph_store()) is None
     assert converted == []
+
+
+@pytest.mark.parametrize("cached_before", [False, True])
+def test_default_graph_engine_opened_for_the_conversion_leaves_the_cache(
+    monkeypatch, cached_before
+):
+    """Under access control nothing else asks for the default graph, so an engine the
+    runner opens is not left in the engine cache. One that was cached before stays."""
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", _Adapter("PostgresDemoAdapter", engine="sql"))
+    evicted = _patch_graph_engine_cache(monkeypatch, cached_before)
+
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
+    assert evicted == ([] if cached_before else [{"graph": "default"}])
 
 
 def test_default_graph_failure_is_reported_and_other_graphs_are_not_opened(monkeypatch):

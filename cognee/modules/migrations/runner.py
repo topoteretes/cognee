@@ -513,15 +513,25 @@ async def _migrate_default_graph_store() -> dict | None:
     refuses a schema in that layout, so the health check would report the graph as down
     for good. ``convert_schema`` returns at once for a schema that is converted, so this
     runs on every migration run. Returns a failure summary, or None.
+
+    An engine this run opens is taken out of the engine cache again: under access control
+    nothing else may ask for the default graph, and the cache would keep its connection
+    pool. An engine that was cached before stays.
     """
-    from cognee.infrastructure.databases.graph.config import get_graph_config
+    from cognee.infrastructure.databases.graph.config import (
+        get_graph_config,
+        get_graph_context_config,
+    )
 
     if get_graph_config().graph_database_provider not in ("postgres", "postgres_demo"):
         return None
+    from cognee.infrastructure.databases.graph.get_graph_engine import graph_engine_cache
     from cognee.modules.migrations.versions import postgres_graph_kg_tables
 
+    # The runner is outside every dataset's context here: this is the default graph.
+    config = get_graph_context_config()
+    opened_here = not graph_engine_cache.is_cached(**config)
     try:
-        # The runner is outside every dataset's context here: this is the default graph.
         graph_engine = await get_graph_engine()
         # An adapter another package registered for the provider keeps its tables.
         if _is_postgres_demo(graph_engine):
@@ -529,6 +539,9 @@ async def _migrate_default_graph_store() -> dict | None:
     except Exception:
         logger.exception("Migrating the default graph store failed; retried on the next run.")
         return {"database": "default graph store", "result": "failed"}
+    finally:
+        if opened_here:
+            graph_engine_cache.evict(**config)
     return None
 
 
