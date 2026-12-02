@@ -11,7 +11,9 @@ Those edited files are where conflicts appear when merging upstream; the merge w
 | ---- | ----- |
 | Upstream base | `b32d8afc5` (2026-10-01, "fix(ci): Publish cognee-mcp with a token (SDK-898) (#5310)") |
 | Fork import commit | `12a91fb3c` "Import cognee (single linear commit)", 2026-10-08 |
-| Shared history with upstream | None until the one-time link in the sync guide is merged (FR-0018, still draft) |
+| Shared history with upstream | Linked on 2026-12-02 (FR-0018 Part A, run as Phase 0 of FR-0029): `git merge-base origin/main upstream/main` prints `b32d8afc5`. Link commit `6330fef85` (`-s ours`, no file changes); PR #17 merge commit `179f5bde6`; `origin/main` before the link was `94f44b5b5` |
+| Size of the fork's changes | 210 files against `b32d8afc5` at `179f5bde6` (+29,070 / -855): 125 added, 84 modified, 1 deleted (`git diff --shortstat b32d8afc5 origin/main`). Measured 2026-12-02; was 146 files on 2026-11-14 |
+| First upstream sync | Not done yet. A merge of `v1.6.11` reports 38 conflicted files (2026-12-02; FR-0029). This register's "Upstream backports" section is emptied by that sync |
 | Remotes | `origin` = `git@github-work:US-CHI-EVDN-MSP/sandbox-cognee.git`; `origin-fork` = `git@github-personal:gh-jcastano/cognee.git`; `upstream` = `https://github.com/topoteretes/cognee.git` (push disabled) |
 
 ### Upstream backports (drop on the next full sync)
@@ -33,9 +35,13 @@ sync, take upstream's compaction and drop the FR-0026 change unless measurements
 Regenerate the file lists below with:
 
 ```bash
-git diff --name-status b32d8afc5 main   # before the one-time link
-git diff --name-status upstream/main...main   # after it
+git diff --name-status upstream/main...origin/main   # fork changes since the merge base
+git diff --shortstat b32d8afc5 origin/main           # file count (before the first sync)
 ```
+
+The three-dot form diffs from the merge base. Until the first sync the merge base is `b32d8afc5`;
+after a sync it is the synced release tag, so the lists then show only what the fork still carries
+on top of upstream.
 
 ## Work Orders
 
@@ -58,7 +64,7 @@ git diff --name-status upstream/main...main   # after it
 | FR-0015 | MCP launcher Windows process handling | draft (Windows child-process code and unit tests landed; Windows QA and no-orphan check pending) | proprietary |
 | FR-0016 | cognee-mcp API mode without importing the SDK | implemented (`test_api_mode_import_light.py` passes) | unresolved |
 | FR-0017 | Fork-specific agent guidance | draft (partial: `.github/copilot-instructions.md` exists; `docs/fork-agent-guide.md` and its test are missing) | proprietary |
-| FR-0018 | Unify fork git history and two-remote sync workflow | draft (history link not done; sync guide describes the planned workflow) | proprietary |
+| FR-0018 | Unify fork git history and two-remote sync workflow | Part A in progress: history link merged 2026-12-02 (PR #17), merge-commit-only and `main` protection set; documentation items open. Part B (two-remote mirror) parked. Local file only, not tracked in git | proprietary |
 | FR-0019 | Strict-ingest upload and orphan-dataset completeness | implemented (automated tests pass; manual Docker verification passed 2026-11-14) | unresolved |
 | FR-0020 | Team deployment image fail-fast and persistence | draft (code and unit tests landed; Docker `compose config` check pending) | proprietary |
 | FR-0021 | Cognee fork status-masking fix | superseded by FR-0012 | n/a |
@@ -67,6 +73,8 @@ git diff --name-status upstream/main...main   # after it
 | FR-0025 | Sequential cognify mode, GLiNER schema-probe memory cap, progress heartbeat and stalled hint | implemented (completed 2026-11-25 with bounded evidence: crash fix proven over a 113-minute real run; the full 6455-row pass was not completed) | sketch cap and `processing_mode` upstream-candidate; compose pass-through and team helper flags proprietary |
 | FR-0026 | Cognify storage throughput experiments (LanceDB table maintenance) | in progress (benchmark, adapter change, per-step timing and stack runs A to E done; default window set to 300 s) | upstream-candidate (adapter maintenance), proprietary (compose pass-through) |
 | FR-0027 | Cognify run lifecycle: background recovery, orphaned-run sweep, cancel | draft (not started; follow-up from FR-0025's real run) | unresolved |
+| FR-0028 | Cognify extraction offload to a network LLM host | draft (to be re-scoped after the first sync against upstream's remote GLiNER worker, SDK-980) | unresolved |
+| FR-0029 | Merge upstream releases into the fork, starting with the first sync | draft (Phase 0, the history link, done 2026-12-02; first sync not started) | proprietary |
 
 Work orders live in `work-orders/feature-request/`.
 
@@ -141,6 +149,17 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/tests/unit/api/v1/remember/test_remember_improve_result.py` | FR-0001 | Session-id pseudonym test |
 | `cognee/tests/cli_tests/cli_unit_tests/test_cli_main.py` | FR-0001 | Expects the `telemetry` command |
 | `examples/README.md` | FR-0001 | Lists `telemetry_pseudonym.py` |
+| `cognee/tests/integration/tasks/test_cognify_rollback_recovery.py` | FR-0012 | Asserts a recovery ERRORED row (carrying the abandoned run's own `started_at`) does not mask a newer completed run; conflicts with upstream edits (FR-0029 dry run) |
+| `cognee/modules/pipelines/methods/get_pipeline_run_by_dataset.py` | FR-0012 | Ranks a dataset's rows by run start (`started_at`, falling back to `created_at`), then `created_at`, so startup recovery cannot mask a newer run |
+| `cognee/modules/pipelines/models/PipelineRun.py` | FR-0012 | Comment only: the index note now says run start |
+| `cognee/api/v1/add/routers/get_add_router.py` | FR-0026 | `documents_only` form field for repository inputs (landed in the FR-0025 PR #15) |
+| `cognee/tasks/code_graph/code_repo.py` | FR-0026 | Longer skipped-items log message (landed in PR #15) |
+| `.dockerignore` | FR-0026 | Excludes `.venv-runtime` and `.local-cache` from the build context |
+| `.env.example` | FR-0007 | Documents the local-ingest-path enforcement settings (`COGNEE_STRICT_INGEST_PATHS`, `COGNEE_ALLOWED_LOCAL_FILE_ROOTS`) |
+| `cognee-frontend/Dockerfile` | FR-0008 | `COPY --chown=nextjs:nodejs` for the `public` directory |
+| `cognee/tests/journeys/README.md` | FR-0025 | One row for `test_sequential_processing.py`; conflicts with upstream edits (FR-0029 dry run) |
+| `cognee/tests/unit/infrastructure/files/test_local_path_safety.py`, `cognee/tests/unit/tasks/ingestion/test_save_data_item_to_storage.py` | FR-0007 | Strict-ingest cases (two `test_save_data_item_to_storage` tests already fail on `main`; see FR-0029) |
+| `cognee/tests/unit/tasks/graph/test_gliner_demo_tasks.py` | FR-0025 | Sketch-cap cases: the cap tracks the extraction window, and the schema-probe text stays within it for long-context and small-window models |
 
 ## Fork-Only Files (No Conflict Risk)
 
