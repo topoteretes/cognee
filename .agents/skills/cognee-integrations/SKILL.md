@@ -52,8 +52,7 @@ host services with `DB_HOST=host.docker.internal`.
 
 - **S3 storage** (`cognee[aws]`): `STORAGE_BACKEND=s3` + bucket/credentials,
   and point `DATA_ROOT_DIRECTORY`/`SYSTEM_ROOT_DIRECTORY` at `s3://` paths.
-  With the system root on S3, use LanceDB, Postgres/pgvector or Neo4j: SQLite
-  and Ladybug (the defaults) refuse a bucket path.
+  With the system root on S3, use Postgres for relational data, LanceDB or pgvector for vectors, and a server-backed graph provider such as Neo4j or `ladybug-remote`. SQLite and embedded Ladybug require local database paths.
 - **Azure Blob Storage** (`cognee[azure]`): `STORAGE_BACKEND=azure` +
   `STORAGE_BUCKET_NAME` (the container) + `AZURE_STORAGE_CONNECTION_STRING`, or
   `AZURE_STORAGE_ACCOUNT_NAME` with a key or SAS token; point the roots at

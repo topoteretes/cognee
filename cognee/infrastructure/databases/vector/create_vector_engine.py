@@ -167,7 +167,12 @@ def _create_vector_engine(
 
         An instance of the corresponding database adapter class for the specified provider.
     """
-    ensure_database_location_allowed(vector_db_provider, vector_db_url)
+    location_check_provider = (
+        vector_db_provider
+        if vector_db_provider in supported_databases
+        else vector_db_provider.lower()
+    )
+    ensure_database_location_allowed(location_check_provider, vector_db_url)
 
     embedding_engine = EmbeddingGateway(get_embedding_engine())
 

@@ -319,10 +319,7 @@ class TursoDatabaseInUseError(CogneeConfigurationError):
 
 
 class DatabaseOnObjectStoreError(CogneeConfigurationError):
-    """
-    Raised when a database other than LanceDB, Postgres, pgvector or Neo4j gets a location
-    on an object store, such as an ``s3://`` SYSTEM_ROOT_DIRECTORY.
-    """
+    """Raised when a database provider cannot use its configured object-store location."""
 
     def __init__(
         self,

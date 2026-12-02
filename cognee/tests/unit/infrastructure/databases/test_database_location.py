@@ -1,10 +1,6 @@
-"""On an object store (s3://), only LanceDB, Postgres, pgvector and Neo4j may be created.
+"""Check object-store locations for relational, vector, and file-based graph engines."""
 
-The configs derive every database location from SYSTEM_ROOT_DIRECTORY, so with a bucket
-system root even Postgres and Neo4j receive a bucket path, which they ignore. Any other
-engine there would open the URL as a local path, or need a whole-file copy of its
-database synced to the bucket, which loses writes.
-"""
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,19 +52,53 @@ def test_the_relational_factory_refuses_sqlite_on_a_bucket(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize("subprocess_mode", [True, False], ids=["subprocess", "in-process"])
-def test_the_graph_factory_refuses_ladybug_on_a_bucket(monkeypatch, tmp_path, subprocess_mode):
+@pytest.mark.parametrize("provider", ["ladybug", "kuzu"])
+def test_embedded_graph_refuses_bucket_path(monkeypatch, tmp_path, subprocess_mode, provider):
     from cognee.infrastructure.databases.graph.get_graph_engine import _create_graph_engine
 
     monkeypatch.chdir(tmp_path)
 
-    with pytest.raises(DatabaseOnObjectStoreError, match="ladybug"):
+    with pytest.raises(DatabaseOnObjectStoreError, match=provider):
         _create_graph_engine(
-            "ladybug",
+            provider,
             "s3://bucket/system/databases/cognee_graph.lbug",
             graph_database_subprocess_enabled=subprocess_mode,
         )
 
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("provider", ["ladybug-remote", "kuzu-remote"])
+@pytest.mark.parametrize("scheme", ["s3", "az"])
+def test_remote_graph_ignores_the_bucket_file_path(provider, scheme):
+    from cognee.infrastructure.databases.graph.get_graph_engine import _create_graph_engine
+
+    url = "http://127.0.0.1:8000"
+    assert _create_graph_engine(provider, f"{scheme}://bucket/graph", url).api_url == url
+
+
+def test_registered_graph_ignores_the_bucket_file_path(monkeypatch):
+    from cognee.infrastructure.databases.graph.get_graph_engine import _create_graph_engine
+    from cognee.infrastructure.databases.graph.supported_databases import supported_databases
+
+    provider = "registered_test_graph"
+    url = "https://graph.example.test"
+    monkeypatch.setitem(
+        supported_databases,
+        provider,
+        lambda **kwargs: SimpleNamespace(api_url=kwargs["graph_database_url"]),
+    )
+    assert _create_graph_engine(provider, BUCKET_PATH, url).api_url == url
+
+
+@pytest.mark.parametrize("url_override", ["", "az://container/graph.db"])
+def test_turso_checks_the_effective_graph_file_path(tmp_path, url_override):
+    from cognee.infrastructure.databases.graph.get_graph_engine import _create_graph_engine
+
+    default_path = str(tmp_path / "graph.db") if url_override else BUCKET_PATH
+    with pytest.raises(DatabaseOnObjectStoreError, match="turso") as refusal:
+        _create_graph_engine("turso", default_path, url_override)
+    assert (url_override or default_path) in str(refusal.value)
 
 
 def test_the_vector_factory_checks_before_building_anything():
@@ -89,6 +119,21 @@ def test_the_vector_factory_checks_before_building_anything():
             "",
             False,
         )
+
+
+def test_vector_factory_accepts_mixed_case_lancedb_on_s3(monkeypatch):
+    from importlib import import_module
+
+    factory = import_module("cognee.infrastructure.databases.vector.create_vector_engine")
+    adapter = import_module("cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter")
+    monkeypatch.setattr(factory, "get_embedding_engine", object)
+    monkeypatch.setattr(
+        adapter, "LanceDBAdapter", lambda **kwargs: SimpleNamespace(url=kwargs["url"])
+    )
+    engine = factory.create_vector_engine(
+        "LanceDB", BUCKET_PATH, "test", vector_db_subprocess_enabled=False
+    )
+    assert engine.url == BUCKET_PATH
 
 
 def test_an_azure_container_counts_as_an_object_store():

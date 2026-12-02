@@ -244,7 +244,7 @@ GRAPH_DATABASE_PROVIDER="neo4j"
 VECTOR_DB_PROVIDER="lancedb"
 ```
 
-With `SYSTEM_ROOT_DIRECTORY` on an S3 bucket or an Azure container, every database must be LanceDB, which keeps its tables in the bucket, or a server database: Postgres, pgvector or Neo4j. SQLite and Ladybug, the default relational and graph databases, refuse to start with a configuration error, because they would need a whole-file copy of the database synced to the bucket. To keep them, set `SYSTEM_ROOT_DIRECTORY` to a local directory and put only `DATA_ROOT_DIRECTORY` on the bucket. Existing setups that kept SQLite or Ladybug files in the bucket can download those files into the new local system root, or move to Postgres and Neo4j.
+With `SYSTEM_ROOT_DIRECTORY` on an S3 bucket or an Azure container, use Postgres for relational data and LanceDB or pgvector for vectors. LanceDB keeps its tables in object storage. Server-backed graph providers, including Neo4j and `ladybug-remote` (also named `kuzu-remote`), connect to their configured server URL. SQLite and embedded `ladybug` and `kuzu` require local database paths, as does the graph backend for `turso`. To keep using the embedded defaults, set `SYSTEM_ROOT_DIRECTORY` to a local directory and keep `DATA_ROOT_DIRECTORY` on the bucket. Existing setups that kept SQLite or Ladybug files in the bucket can download those files into the new local system root, or move to Postgres and Neo4j.
 
 ## Security Considerations
 
