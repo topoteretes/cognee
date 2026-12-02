@@ -1,13 +1,17 @@
 """One closed set of reasons an integration sync fails or stops, and the function that picks it.
 
-``failure_reason`` reads a counts dictionary and returns one of the nine ``FailureReason``
-values, the same for every integration. It reads count keys only, never an exception message,
-which can quote a credential-bearing URL. A ``failed_*`` key with no row reads as ``internal``.
+``failure_reason`` reads a counts dictionary and returns a ``FailureReason``, the same for
+every integration. It reads count keys only, never an exception message, which can quote a
+credential-bearing URL. A ``failed_*`` key with no row reads as ``internal`` and is logged.
 ``FailureReason`` is not ``SyncReason``, whose stored values do not change.
 """
 
 from collections.abc import Mapping
 from typing import Final, Literal, get_args
+
+from cognee.shared.logging_utils import get_logger
+
+logger = get_logger("integrations_failure_reasons")
 
 FailureReason = Literal[
     "reconnect",
@@ -37,7 +41,6 @@ _KEYS_BY_REASON: Final[dict[FailureReason, tuple[str, ...]]] = {
     ),
     "access_blocked": (
         "failed_access",
-        "failed_channel_access",
         "failed_conflict",
     ),
     "selection_gone": (
@@ -64,7 +67,7 @@ _KEYS_BY_REASON: Final[dict[FailureReason, tuple[str, ...]]] = {
         "failed_listing",
         "failed_retry",
         "failed_deletion_check",
-        "failed_message_fetch",
+        "failed_channel_access",
         "failed_response",
     ),
     "rate_limited": ("failed_rate_limit",),
@@ -74,6 +77,7 @@ _KEYS_BY_REASON: Final[dict[FailureReason, tuple[str, ...]]] = {
         "failed_unexpected",
         "failed_error",
         "failed_state",
+        "failed_message_fetch",
         "failed_calendar_sync",
         "failed_loader_unavailable",
     ),
@@ -98,15 +102,16 @@ def failure_reason(counts: Mapping[str, int]) -> FailureReason | None:
 
     Only ``failed_*`` keys with a value above zero count. When several are present the first
     reason in ``FAILURE_REASONS`` wins, so a broken item is reported before a wait. A positive
-    ``failed_*`` key that has no row gives ``internal``, and so does a positive plain
-    ``failed`` count with no keyed failure. The counts are integers: a value that cannot be
-    compared with 0, such as ``None`` or a string, raises ``TypeError`` where it is read.
+    ``failed_*`` key that has no row gives ``internal`` and is logged as a warning, and so
+    does a positive plain ``failed`` count with no keyed failure. The counts are integers: a
+    value that cannot be compared with 0, such as ``None`` or a string, raises ``TypeError``
+    where it is read.
     """
-    found = {
-        _REASON_BY_KEY.get(key, "internal")
-        for key, value in counts.items()
-        if key.startswith("failed_") and value > 0
-    }
+    keys = [key for key, value in counts.items() if key.startswith("failed_") and value > 0]
+    unlisted = sorted(key for key in keys if key not in _REASON_BY_KEY)
+    if unlisted:
+        logger.warning("No failure reason row for %s; read as internal", unlisted)
+    found = {_REASON_BY_KEY.get(key, "internal") for key in keys}
     if not found and counts.get("failed", 0) > 0:
         found = {"internal"}
     return next((reason for reason in FAILURE_REASONS if reason in found), None)

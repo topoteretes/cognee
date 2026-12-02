@@ -69,13 +69,18 @@ The order above is the priority: when the counts hold several failures, the firs
 wins, so a broken item is reported before a wait. A `failed_*` key with no row in
 `cognee/modules/integrations/failure_reasons.py` gives `internal`, and so does a plain
 `failed` count with no keyed failure. `internal` is last, so a key with no row next to a
-keyed failure of another reason is not reported. The function reads count keys only,
-never an exception message.
+keyed failure of another reason does not change the reason; the function logs a warning
+that names it. The function reads count keys only, never an exception message.
 
 A few keys name where a connector failed, not why: `failed_message_fetch` (Gmail counts
-every provider error under it), `failed_calendar_sync`, `failed_channel_access` and
-`failed_content_extraction`. One row cannot be right for every cause of such a key, so
-each reads as one reason for all of its causes until the connector counts the causes apart.
+every provider error under it, a 401 and a 429 included), `failed_calendar_sync`,
+`failed_channel_access` (Slack counts every error of the channel check that is not an
+authentication or a rate limit error) and `failed_content_extraction`. One row cannot be
+right for every cause of such a key, so each reads as one reason for all of its causes until
+the connector counts the causes apart. Two of them sit where they cannot hide a better
+answer: `failed_message_fetch` and `failed_calendar_sync` are `internal`, the last reason, so
+a specific key beside them wins (the host adds `failed_rate_limit` for a Gmail 429), and
+`failed_channel_access` is `provider_unavailable`, which asks nothing of the owner.
 
 Seven rows were read from connector documentation, not confirmed by the connector's owner:
 `failed_conflict`, `failed_loader_unavailable`, `failed_retry`, `failed_deletion_check`,

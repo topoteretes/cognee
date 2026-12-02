@@ -5,6 +5,7 @@ import inspect
 import re
 from pathlib import Path
 from typing import get_args
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -103,7 +104,6 @@ KEY_TO_REASON = {
     "failed_account": "reconnect",
     "failed_bot_mismatch": "reconnect",
     "failed_access": "access_blocked",
-    "failed_channel_access": "access_blocked",
     "failed_conflict": "access_blocked",
     "failed_team_not_found": "selection_gone",
     "failed_folder_gone": "selection_gone",
@@ -122,7 +122,7 @@ KEY_TO_REASON = {
     "failed_listing": "provider_unavailable",
     "failed_retry": "provider_unavailable",
     "failed_deletion_check": "provider_unavailable",
-    "failed_message_fetch": "provider_unavailable",
+    "failed_channel_access": "provider_unavailable",
     "failed_response": "provider_unavailable",
     "failed_rate_limit": "rate_limited",
     "failed_budget": "catching_up",
@@ -130,6 +130,7 @@ KEY_TO_REASON = {
     "failed_unexpected": "internal",
     "failed_error": "internal",
     "failed_state": "internal",
+    "failed_message_fetch": "internal",
     "failed_calendar_sync": "internal",
     "failed_loader_unavailable": "internal",
 }
@@ -333,6 +334,45 @@ def test_an_unlisted_failed_key_is_internal():
     # `internal` is the last reason, so a classified failure next to it wins.
     assert (
         failure_reason({"failed_rate_limit": 1, "failed_a_key_nobody_wrote": 2}) == "rate_limited"
+    )
+
+
+def test_an_unlisted_failed_key_is_logged_once_with_its_name(monkeypatch):
+    logger = MagicMock()
+    monkeypatch.setattr(failure_reasons, "logger", logger)
+    counts = {"failed_rate_limit": 1, "failed_b_key": 2, "failed_a_key": 1, "failed_zero": 0}
+    assert failure_reason(counts) == "rate_limited"
+    logger.warning.assert_called_once_with(
+        "No failure reason row for %s; read as internal", ["failed_a_key", "failed_b_key"]
+    )
+
+
+def test_listed_keys_a_plain_failed_and_zero_counts_log_nothing(monkeypatch):
+    logger = MagicMock()
+    monkeypatch.setattr(failure_reasons, "logger", logger)
+    failure_reason({"failed": 2, "failed_budget": 1})
+    failure_reason({"failed": 2})
+    failure_reason({"failed_a_key_nobody_wrote": 0})
+    logger.warning.assert_not_called()
+
+
+# A writer that counts every error of one call under one key reads as the cause its row names,
+# and a specific key the host writes beside it must win over that row.
+def test_a_slack_outage_in_the_channel_check_is_not_an_access_refusal():
+    # slack/sync.py counts a 5xx, an unreachable Slack or an unusable answer here.
+    assert failure_reason({"failed": 1, "failed_channel_access": 1}) == "provider_unavailable"
+    assert (
+        failure_reason({"failed": 1, "failed_channel_access": 1, "failed_rate_limit": 1})
+        == "provider_unavailable"
+    )
+
+
+def test_a_gmail_rate_limit_beside_the_message_fetch_key_reads_rate_limited():
+    # gmail.py counts every fetch error here, and the host adds failed_rate_limit for a 429.
+    assert failure_reason({"failed": 1, "failed_message_fetch": 1}) == "internal"
+    assert (
+        failure_reason({"failed": 1, "failed_message_fetch": 1, "failed_rate_limit": 1})
+        == "rate_limited"
     )
 
 
