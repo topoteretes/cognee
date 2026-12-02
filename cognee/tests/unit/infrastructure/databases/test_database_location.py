@@ -89,3 +89,11 @@ def test_the_vector_factory_checks_before_building_anything():
             "",
             False,
         )
+
+
+def test_an_azure_container_counts_as_an_object_store():
+    container_path = "az://box/system/databases/cognee_graph.lbug"
+
+    with pytest.raises(DatabaseOnObjectStoreError, match="ladybug"):
+        ensure_database_location_allowed("ladybug", container_path)
+    ensure_database_location_allowed("lancedb", "az://box/system/databases/cognee.lancedb")

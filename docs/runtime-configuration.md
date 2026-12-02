@@ -230,9 +230,21 @@ SYSTEM_ROOT_DIRECTORY="s3://your-bucket/cognee/system"
 DB_PROVIDER="postgres"
 GRAPH_DATABASE_PROVIDER="neo4j"
 VECTOR_DB_PROVIDER="lancedb"
+
+# Azure Blob Storage (requires azure extra: pip install cognee[azure])
+STORAGE_BACKEND="azure"
+STORAGE_BUCKET_NAME="your-container"
+# Or AZURE_STORAGE_ACCOUNT_NAME with AZURE_STORAGE_ACCOUNT_KEY or AZURE_STORAGE_SAS_TOKEN
+AZURE_STORAGE_CONNECTION_STRING="DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net"
+DATA_ROOT_DIRECTORY="az://your-container/cognee/data"
+SYSTEM_ROOT_DIRECTORY="az://your-container/cognee/system"
+# The same databases as for S3
+DB_PROVIDER="postgres"
+GRAPH_DATABASE_PROVIDER="neo4j"
+VECTOR_DB_PROVIDER="lancedb"
 ```
 
-With `SYSTEM_ROOT_DIRECTORY` on a bucket, every database must be LanceDB, which keeps its tables in the bucket, or a server database: Postgres, pgvector or Neo4j. SQLite and Ladybug, the default relational and graph databases, refuse to start with a configuration error, because they would need a whole-file copy of the database synced to the bucket. To keep them, set `SYSTEM_ROOT_DIRECTORY` to a local directory and put only `DATA_ROOT_DIRECTORY` on the bucket. Existing setups that kept SQLite or Ladybug files in the bucket can download those files into the new local system root, or move to Postgres and Neo4j.
+With `SYSTEM_ROOT_DIRECTORY` on an S3 bucket or an Azure container, every database must be LanceDB, which keeps its tables in the bucket, or a server database: Postgres, pgvector or Neo4j. SQLite and Ladybug, the default relational and graph databases, refuse to start with a configuration error, because they would need a whole-file copy of the database synced to the bucket. To keep them, set `SYSTEM_ROOT_DIRECTORY` to a local directory and put only `DATA_ROOT_DIRECTORY` on the bucket. Existing setups that kept SQLite or Ladybug files in the bucket can download those files into the new local system root, or move to Postgres and Neo4j.
 
 ## Security Considerations
 

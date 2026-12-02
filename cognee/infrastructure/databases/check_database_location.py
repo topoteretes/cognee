@@ -1,4 +1,5 @@
 from cognee.infrastructure.databases.exceptions import DatabaseOnObjectStoreError
+from cognee.infrastructure.files.storage.remote_storage import is_remote_path
 
 # The databases that may be created with a location on an object store. LanceDB reads
 # and writes the store itself; the others are servers and ignore the location, which the
@@ -13,5 +14,5 @@ def ensure_database_location_allowed(provider: str, location: str | None) -> Non
     Any other engine would open the URL as a local path, or work on a whole-file local
     copy synced to the store, which loses writes.
     """
-    if location and location.startswith("s3://") and provider not in OBJECT_STORE_DATABASES:
+    if location and is_remote_path(location) and provider not in OBJECT_STORE_DATABASES:
         raise DatabaseOnObjectStoreError(provider, location)
