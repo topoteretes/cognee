@@ -1287,6 +1287,37 @@ async def test_stored_vectors_rank_entity_bullets_and_fill_facts_section():
 
 
 @pytest.mark.asyncio
+async def test_a_relation_goes_before_a_nearer_chunk_s_mention_in_the_facts():
+    """The facts are ordered by the same distances as an entity's bullets: a chunk's
+    mention by the mean of its ends, so a relation with a nearer mean goes first."""
+    vector = MagicMock()
+    vector.has_collection = AsyncMock(return_value=False)
+    vector.search = _vector_search(
+        entities=[
+            SimpleNamespace(id="entity-1", score=0.4, payload={"id": "entity-1", "name": "Alice"})
+        ]
+    )
+    # works_at: (0.4 + 0.2) / 2 = 0.3; the mention: (0.4 + 0.25) / 2 = 0.325, though its
+    # chunk alone is at 0.25; plays: (0.4 + 1.0) / 2 = 0.7.
+    vector.score_by_ids = _scores({"acme-id": 0.2, "tennis-id": 1.0, "chunk-1": 0.25})
+    # The entity shows its type edge only, so the three other edges are all facts.
+    retriever = HybridRetriever(max_edges_per_entity=1, facts_top_k=5)
+
+    with patch(
+        "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
+        new_callable=AsyncMock,
+        return_value=_unified(vector=vector, graph=_alice_graph()),
+    ):
+        retrieved = await retriever.get_retrieved_objects(query="q")
+
+    assert [item["text"] for item in retrieved["facts"]] == [
+        "Alice works at Acme.",
+        "Alice: Alice is an engineer.",
+        "Alice plays tennis often.",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_neighbour_without_a_stored_vector_is_ranked_unscored_and_logged():
     vector = MagicMock()
     vector.has_collection = AsyncMock(return_value=False)
