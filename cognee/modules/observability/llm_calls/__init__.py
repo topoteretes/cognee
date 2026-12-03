@@ -23,29 +23,40 @@ Calls made elsewhere are still captured, without a ``caller``. With tracing on,
 the default ``litellm_native`` adapter also writes both to its LLM spans, as
 ``cognee.pipeline.stage`` and ``cognee.llm.caller``.
 
-Records are local JSONL files (see ``writer``); shipping them anywhere else is
-a deployment's choice, not this module's.
+Capture writes local JSONL by default. Proxy mode sends a metadata-only batch.
 """
 
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
 from cognee.shared.logging_utils import get_logger
 
-from .config import LLMCallCaptureConfig, get_llm_call_capture_config
+from .config import LLMCallCaptureConfig, get_llm_call_capture_config, proxy_capture_disabled
+from .proxy_writer import ProxyWriter
 from .record import SCHEMA_VERSION, LLMCallRecord, build_llm_call_record
 from .writer import JsonlWriter
 
 logger = get_logger("llm_call_capture")
 
-_writer: JsonlWriter | None = None
+_writer: JsonlWriter | ProxyWriter | None = None
+_writer_lock = threading.Lock()
+
+
+def _reset_writer_lock() -> None:
+    global _writer_lock
+    _writer_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_writer_lock)
 
 current_chunk_id: ContextVar[UUID | None] = ContextVar("llm_call_chunk_id", default=None)
 
@@ -65,12 +76,18 @@ def chunk_scope(chunk_id: UUID) -> Iterator[None]:
         current_chunk_id.reset(token)
 
 
-def _get_writer(directory: str) -> JsonlWriter:
-    """The process's writer, replaced after a fork so parent and child never share a file."""
+def _get_writer(config: LLMCallCaptureConfig) -> JsonlWriter | ProxyWriter:
+    """Create one writer per process, replacing the inherited writer after a fork."""
     global _writer
-    if _writer is None or _writer.pid != os.getpid():
-        _writer = JsonlWriter(directory)
-    return _writer
+    with _writer_lock:
+        if _writer is None or _writer.pid != os.getpid():
+            if config.sink == "proxy":
+                from cognee.shared.utils import TELEMETRY_REQUEST_TIMEOUT
+
+                _writer = ProxyWriter(config.proxy_url, TELEMETRY_REQUEST_TIMEOUT)
+            else:
+                _writer = JsonlWriter(config.directory)
+        return _writer
 
 
 def capture_enabled() -> bool:
@@ -80,7 +97,8 @@ def capture_enabled() -> bool:
     runs and logs why it cannot record.
     """
     try:
-        return get_llm_call_capture_config().enabled
+        config = get_llm_call_capture_config()
+        return config.enabled and (config.sink == "file" or not proxy_capture_disabled())
     except ValueError:
         return True
 
@@ -124,6 +142,26 @@ def capture_llm_call(
         if not config.enabled:
             return
 
+        if config.sink == "proxy":
+            if proxy_capture_disabled():
+                return
+            writer = _get_writer(config)
+            assert isinstance(writer, ProxyWriter)
+            writer.put(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "event_id": str(uuid4()),
+                    "started_at": started_at.astimezone(timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                    "duration_ms": duration_ms,
+                    "status": status,
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                }
+            )
+            return
+
         from cognee.context_global_variables import current_caller, current_pipeline_stage
         from cognee.modules.operations.usage_accumulator import get_parent_run_id
 
@@ -146,17 +184,19 @@ def capture_llm_call(
             tokens_in=tokens_in,
             tokens_out=tokens_out,
         )
-        _get_writer(config.directory).put(_record_json(record))
+        writer = _get_writer(config)
+        assert isinstance(writer, JsonlWriter)
+        writer.put(_record_json(record))
     except Exception:
         logger.warning("LLM call capture failed; the call itself is unaffected", exc_info=True)
 
 
 def flush_llm_call_capture(timeout: float = 5.0) -> bool:
-    """Wait until every captured record is on disk (scripts and tests).
+    """Wait for captured records to reach the configured destination (scripts and tests).
 
-    True once they are; False on timeout or after a write error lost records.
+    Return False on timeout or after the writer loses records to a delivery error.
     """
-    return True if _writer is None else _writer.flush(timeout)
+    return True if _writer is None or _writer.pid != os.getpid() else _writer.flush(timeout)
 
 
 __all__ = [
