@@ -703,7 +703,7 @@ def _patch_graph_engine_cache(monkeypatch, cached_before: bool) -> list[dict]:
     return evicted
 
 
-def _patch_default_graph(monkeypatch, provider: str, engine):
+def _patch_default_graph(monkeypatch, provider: str, engine, database_name: str = "graphs"):
     from types import SimpleNamespace
 
     from cognee.infrastructure.databases.graph import config as graph_config
@@ -713,7 +713,9 @@ def _patch_default_graph(monkeypatch, provider: str, engine):
     monkeypatch.setattr(
         graph_config,
         "get_graph_config",
-        lambda: SimpleNamespace(graph_database_provider=provider),
+        lambda: SimpleNamespace(
+            graph_database_provider=provider, graph_database_name=database_name
+        ),
     )
 
     monkeypatch.setattr(graph_config, "get_graph_context_config", lambda: {"graph": "default"})
@@ -782,3 +784,50 @@ def test_default_graph_failure_is_reported_and_other_graphs_are_not_opened(monke
     _patch_default_graph(monkeypatch, "ladybug", None)
     monkeypatch.setattr(runner, "get_graph_engine", opened)
     assert asyncio.run(runner._migrate_default_graph_store()) is None
+
+
+@pytest.mark.parametrize(
+    "database_name, expected",
+    [
+        ("", None),
+        ("graphs", {"database": "default graph store", "result": "failed"}),
+    ],
+)
+def test_missing_default_graph_database_is_skipped_only_when_no_name_is_set(
+    monkeypatch, database_name, expected
+):
+    """Without GRAPH_DATABASE_NAME Postgres opens the database named after the user. When
+    that database does not exist no release created tables in it, so there is nothing to
+    convert. A database that is named and missing may be a mistyped name: that fails."""
+    InvalidCatalogNameError = pytest.importorskip("asyncpg.exceptions").InvalidCatalogNameError
+
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", None, database_name=database_name)
+    evicted = _patch_graph_engine_cache(monkeypatch, cached_before=False)
+
+    async def missing_database():
+        raise InvalidCatalogNameError('database "cognee" does not exist')
+
+    monkeypatch.setattr(runner, "get_graph_engine", missing_database)
+    assert asyncio.run(runner._migrate_default_graph_store()) == expected
+    assert evicted == [{"graph": "default"}]
+
+
+def test_another_error_fails_the_default_graph_when_no_name_is_set(monkeypatch):
+    """Only a missing database is skipped: a refused login is a failure with or without
+    GRAPH_DATABASE_NAME."""
+    InvalidPasswordError = pytest.importorskip("asyncpg.exceptions").InvalidPasswordError
+
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", None, database_name="")
+
+    async def refused():
+        raise InvalidPasswordError("password authentication failed")
+
+    monkeypatch.setattr(runner, "get_graph_engine", refused)
+    assert asyncio.run(runner._migrate_default_graph_store()) == {
+        "database": "default graph store",
+        "result": "failed",
+    }
