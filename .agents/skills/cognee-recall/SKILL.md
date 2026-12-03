@@ -41,7 +41,7 @@ pin the scope yourself; an explicit scope is never routed.
    `only_context=True` (the assembled prompt instead of an answer), and a routed
    `TEMPORAL` or `BROAD` becomes `HYBRID_COMPLETION` with `only_context=True`;
    a routed `CODE` needs no LLM and runs as it is.
-3. Without an explicit type, the router (`auto_route=True`, the default). It is five regex
+3. Without an explicit type, the router (`auto_route=True`, the default). It is six regex
    rules, first match wins, no LLM call:
    - the whole query is one `"quoted phrase"` → `CHUNKS_LEXICAL`
    - mentions coding rules/standards/conventions or code-review guidelines
@@ -50,6 +50,8 @@ pin the scope yourself; an explicit scope is never routed.
      `where is CodeRetriever defined`, `callers of foo()`) → `CODE`, running
      its `ask` operation over the identifiers
    - opens with `how many` / `total number of` → `BROAD`
+   - opens by asking for everything (`list all`, `enumerate every`, `name each`,
+     `give me a complete list of`, `show the full list of`) → `BROAD`
    - an absolute date behind a time preposition (`in 2019`, `before 1900`,
      `on 7 November 1867`) → `TEMPORAL`
 4. Everything else → `HYBRID_COMPLETION`.
