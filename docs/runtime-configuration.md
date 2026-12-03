@@ -218,19 +218,43 @@ BAML_LLM_API_KEY="your_api_key"
 ```
 
 ### Storage Backend
-```bash
-# Local filesystem (default)
-STORAGE_BACKEND="local"
 
-# S3 (requires aws extra: pip install cognee[aws])
+The default `STORAGE_BACKEND` is `local`.
+
+```bash
+# S3 example: pip install "cognee[aws,postgres]"
 STORAGE_BACKEND="s3"
-STORAGE_BUCKET_NAME="your-bucket-name"
 AWS_REGION="us-east-1"
 AWS_ACCESS_KEY_ID="your_access_key"
 AWS_SECRET_ACCESS_KEY="your_secret_key"
 DATA_ROOT_DIRECTORY="s3://your-bucket/cognee/data"
 SYSTEM_ROOT_DIRECTORY="s3://your-bucket/cognee/system"
 ```
+
+```bash
+# Azure Blob Storage example: pip install "cognee[azure,postgres]"
+STORAGE_BACKEND="azure"
+# Or AZURE_STORAGE_ACCOUNT_NAME with AZURE_STORAGE_ACCOUNT_KEY or AZURE_STORAGE_SAS_TOKEN
+AZURE_STORAGE_CONNECTION_STRING="DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net"
+DATA_ROOT_DIRECTORY="az://your-container/cognee/data"
+SYSTEM_ROOT_DIRECTORY="az://your-container/cognee/system"
+```
+
+For either cloud example, configure your [Postgres connection](#relational-databases) and set these database options. Vectors use the default `lancedb` provider.
+
+```bash
+DB_PROVIDER="postgres"
+GRAPH_DATABASE_PROVIDER="postgres_demo"
+GRAPH_DATASET_DATABASE_HANDLER="postgres_graph_shared"
+```
+
+Create the Azure container before starting the API. The API checks that it can list blobs before serving requests. To try either setup, run the [hybrid retrieval example](../examples/guides/hybrid_retrieval_recall.py) with these settings.
+
+For session caching with a cloud system root, set `CACHE_BACKEND=postgres`. With `CACHE_DB_URL` unset, the session cache uses the same `DB_*` settings as the relational database.
+
+Both examples use the `postgres` extra and share one Postgres database between `DB_PROVIDER=postgres` and the `postgres_demo` graph. With access control enabled, `postgres_graph_shared` gives each dataset its own graph schema in that database. See [Graph databases](#graph-databases) for the scope of Postgres graph support.
+
+With `SYSTEM_ROOT_DIRECTORY` on an S3 bucket or an Azure container, use Postgres for relational data and LanceDB or pgvector for vectors. LanceDB keeps its tables in object storage. Server-backed graph providers, including Neo4j and `ladybug-remote` (also named `kuzu-remote`), connect to their configured server URL. SQLite and embedded `ladybug` and `kuzu` require local database paths, as does the graph backend for `turso`. To keep using the embedded defaults, set `SYSTEM_ROOT_DIRECTORY` to a local directory and keep `DATA_ROOT_DIRECTORY` on the bucket. Existing setups that kept SQLite or Ladybug files in the bucket can download those files into the new local system root, or move to Postgres and Neo4j.
 
 ## Security Considerations
 

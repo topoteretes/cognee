@@ -24,4 +24,5 @@ from .exceptions import (
     PostgresGraphLayoutError,
     PostgresGraphPreviousLayoutError,
     TursoDatabaseInUseError,
+    DatabaseOnObjectStoreError,
 )

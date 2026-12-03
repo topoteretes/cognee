@@ -7,6 +7,7 @@ import pydantic
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cognee.base_config import get_base_config
+from cognee.infrastructure.files.storage.remote_storage import is_remote_path
 from cognee.root_dir import ensure_absolute_path
 
 
@@ -103,8 +104,11 @@ class VectorConfig(BaseSettings):
     def validate_paths(self):
         base_config = get_base_config()
 
-        # If vector_db_url is provided and is not a path skip checking if path is absolute (as it can also be a url)
-        if self.vector_db_url and Path(self.vector_db_url).exists():
+        if (
+            self.vector_db_url
+            and not is_remote_path(self.vector_db_url)
+            and Path(self.vector_db_url).exists()
+        ):
             # Relative path to absolute
             self.vector_db_url = ensure_absolute_path(
                 self.vector_db_url,

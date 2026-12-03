@@ -2,9 +2,13 @@ import inspect
 import os
 from numbers import Number
 
+from cognee.infrastructure.databases.check_database_location import (
+    ensure_database_location_allowed,
+)
 from cognee.infrastructure.databases.dataset_queue.pinning import dataset_queue_pin_predicate
 from cognee.infrastructure.databases.utils.closing_lru_cache import closing_lru_cache
 from cognee.infrastructure.databases.utils.engine_cache_ops import EngineCacheOps
+from cognee.infrastructure.files.storage.remote_storage import normalize_remote_url
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.lru_cache import DATABASE_MAX_LRU_CACHE_SIZE
 
@@ -70,32 +74,7 @@ def create_vector_engine(
     For a detailed description, see _create_vector_engine.
     """
 
-    normalized_optional_params = _normalize_optional_create_vector_engine_params(locals())
-    vector_db_port = normalized_optional_params["vector_db_port"]
-    vector_db_key = normalized_optional_params["vector_db_key"]
-    vector_dataset_database_handler = normalized_optional_params["vector_dataset_database_handler"]
-    vector_db_username = normalized_optional_params["vector_db_username"]
-    vector_db_password = normalized_optional_params["vector_db_password"]
-    vector_db_host = normalized_optional_params["vector_db_host"]
-    # ``vector_db_subprocess_enabled`` also went through normalization;
-    # reassign so callers passing ``None`` see the function-default applied
-    # instead of having ``None`` flow into the cache key + factory.
-    vector_db_subprocess_enabled = normalized_optional_params["vector_db_subprocess_enabled"]
-    vector_db_schema = normalized_optional_params["vector_db_schema"]
-
-    return _create_vector_engine(
-        vector_db_provider,
-        vector_db_url,
-        vector_db_name,
-        vector_db_port,
-        vector_db_key,
-        vector_dataset_database_handler,
-        vector_db_username,
-        vector_db_password,
-        vector_db_host,
-        vector_db_subprocess_enabled,
-        vector_db_schema,
-    )
+    return _create_vector_engine(*_vector_engine_key_args(locals()))
 
 
 def _vector_engine_key_args(kwargs) -> tuple:
@@ -104,9 +83,12 @@ def _vector_engine_key_args(kwargs) -> tuple:
     matches. The single place this knowledge lives — every cache operation
     on ``vector_engine_cache`` routes through it."""
     normalized = _normalize_optional_create_vector_engine_params(kwargs)
+    url = kwargs.get("vector_db_url", "")
+    if url:
+        url = normalize_remote_url(url) or url
     return (
         kwargs.get("vector_db_provider", ""),
-        kwargs.get("vector_db_url", ""),
+        url,
         kwargs.get("vector_db_name", ""),
         normalized["vector_db_port"],
         normalized["vector_db_key"],
@@ -165,6 +147,13 @@ def _create_vector_engine(
 
         An instance of the corresponding database adapter class for the specified provider.
     """
+    location_check_provider = (
+        vector_db_provider
+        if vector_db_provider in supported_databases
+        else vector_db_provider.lower()
+    )
+    ensure_database_location_allowed(location_check_provider, vector_db_url)
+
     embedding_engine = EmbeddingGateway(get_embedding_engine())
     require_collection_lengths_apply(
         vector_db_provider,
