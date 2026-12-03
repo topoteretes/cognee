@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4, uuid5
 
@@ -6,7 +7,6 @@ import pytest
 
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.infrastructure.session.session_manager import SessionTurnPreparation
-from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.retrieval.exceptions.exceptions import QueryValidationError
 from cognee.modules.retrieval.hybrid.results import empty_hybrid_result
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
@@ -25,6 +25,11 @@ def _unified(vector=None, graph=None):
     unified = MagicMock()
     unified.vector = vector or MagicMock()
     unified.vector.embedding_engine.embed_text = AsyncMock(return_value=[QUERY_VECTOR])
+    if isinstance(unified.vector, MagicMock) and not isinstance(
+        unified.vector.score_by_ids, AsyncMock
+    ):
+        # Stored vectors of the neighbourhood: none unless a test sets them.
+        unified.vector.score_by_ids = AsyncMock(return_value=[])
     unified.graph = graph or MagicMock()
     if graph is None:
         unified.graph.get_filtered_graph_data = AsyncMock(return_value=([], []))
@@ -32,9 +37,7 @@ def _unified(vector=None, graph=None):
     return unified
 
 
-def _vector_search(
-    chunks=None, entities=None, summaries=None, edge_types=None, missing_collections=None
-):
+def _vector_search(chunks=None, entities=None, summaries=None, missing_collections=None):
     missing_collections = set(missing_collections or [])
 
     async def search(collection_name, *args, **kwargs):
@@ -47,7 +50,7 @@ def _vector_search(
         if collection_name == "Entity_name":
             return entities or []
         if collection_name == "EdgeType_relationship_name":
-            return edge_types or []
+            raise AssertionError("hybrid search must not read the edge-text collection")
         return []
 
     return AsyncMock(side_effect=search)
@@ -89,7 +92,6 @@ async def test_hybrid_retrieval_attaches_sources_and_deduplicates_conflicts():
     vector.search = _vector_search(
         chunks=[chunk],
         entities=[_result("acme", {"id": "acme", "text": "Acme"})],
-        edge_types=[_edge_hit(conflict)],
     )
     graph = _graph(
         nodes=[
@@ -796,35 +798,18 @@ async def test_missing_entity_collection_returns_empty_channel():
 
 
 @pytest.mark.asyncio
-async def test_empty_entities_fill_facts_with_entity_edge_budget():
-    fact_texts = [f"Alice works at Acme office {index}." for index in range(6)]
+async def test_no_entities_means_no_related_facts():
+    """Related facts are the edges around the matched entities; with none there are none."""
     vector = MagicMock()
     vector.has_collection = AsyncMock(return_value=False)
-    vector.search = _vector_search(edge_types=[_edge_hit(text) for text in fact_texts])
-    retriever = HybridRetriever(entities_top_k=2, max_edges_per_entity=2, facts_top_k=1)
+    vector.search = _vector_search(chunks=[_result("chunk-1", {"id": "chunk-1", "text": "Text"})])
+    graph = _graph()
+    retriever = HybridRetriever(entities_top_k=2, max_edges_per_entity=2, facts_top_k=3)
 
     with patch(
         "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
         new_callable=AsyncMock,
-        return_value=_unified(vector=vector),
-    ):
-        retrieved = await retriever.get_retrieved_objects(query="q")
-
-    assert retrieved["entities"] == []
-    assert [item["text"] for item in retrieved["facts"]] == fact_texts[:4]
-
-
-@pytest.mark.asyncio
-async def test_scoped_empty_entities_do_not_dump_unscoped_facts():
-    vector = MagicMock()
-    vector.has_collection = AsyncMock(return_value=False)
-    vector.search = _vector_search(edge_types=[_edge_hit("Alice works at Acme.")])
-    retriever = HybridRetriever(node_name=["KEN"], entities_top_k=2, max_edges_per_entity=2)
-
-    with patch(
-        "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
-        new_callable=AsyncMock,
-        return_value=_unified(vector=vector),
+        return_value=_unified(vector=vector, graph=graph),
     ):
         retrieved = await retriever.get_retrieved_objects(query="q")
 
@@ -833,19 +818,19 @@ async def test_scoped_empty_entities_do_not_dump_unscoped_facts():
 
 
 @pytest.mark.asyncio
-async def test_entity_search_error_uses_edge_fact_budget():
+async def test_entity_search_error_keeps_the_chunk_lane_and_returns_no_facts():
     async def search(collection_name, *args, **kwargs):
         if collection_name == "Entity_name":
             raise RuntimeError("backend down")
-        if collection_name == "EdgeType_relationship_name":
-            return [_edge_hit("Alice works at Acme.")]
+        if collection_name == "DocumentChunk_text":
+            return [_result("chunk-1", {"id": "chunk-1", "text": "Text"})]
         return []
 
     vector = MagicMock()
 
     vector.has_collection = AsyncMock(return_value=False)
     vector.search = AsyncMock(side_effect=search)
-    retriever = HybridRetriever(entities_top_k=2, max_edges_per_entity=2, facts_top_k=1)
+    retriever = HybridRetriever(text_summaries_top_k=0, facts_top_k=1)
 
     with patch(
         "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
@@ -854,8 +839,9 @@ async def test_entity_search_error_uses_edge_fact_budget():
     ):
         retrieved = await retriever.get_retrieved_objects(query="q")
 
+    assert [_payload_text(chunk) for chunk in retrieved["chunks"]] == ["Text"]
     assert retrieved["entities"] == []
-    assert [item["text"] for item in retrieved["facts"]] == ["Alice works at Acme."]
+    assert retrieved["facts"] == []
 
 
 @pytest.mark.asyncio
@@ -1163,19 +1149,16 @@ def _payload_text(chunk):
     return chunk.payload.get("text")
 
 
-def _edge_hit(text):
-    return _result(str(EdgeType.id_for(text)), {"text": text})
-
-
 def _graph(nodes=None, edges=None):
     graph = MagicMock()
     graph.get_filtered_graph_data = AsyncMock(return_value=([], []))
+    graph.count_relations = AsyncMock(return_value={})
     graph.get_neighborhood = AsyncMock(return_value=(nodes or [], edges or []))
     return graph
 
 
 @pytest.mark.asyncio
-async def test_user_resolution_preserves_passage_and_summary_and_replaces_standalone_fact():
+async def test_user_resolution_preserves_passage_and_summary_and_drops_the_rejected_fact():
     old, selected = "Company has CEO Bob", "Company has CEO Alice"
     passage = f"{old}. The company was founded in 1998."
     summary = "Founded in 1998, with Bob as CEO."
@@ -1184,9 +1167,19 @@ async def test_user_resolution_preserves_passage_and_summary_and_replaces_standa
     vector.search = _vector_search(
         chunks=[_result("chunk-1", {"id": "chunk-1", "text": passage})],
         summaries=[_result("summary", {"source_chunk_id": "chunk-1", "text": summary})],
-        edge_types=[_edge_hit(old)],
+        entities=[_result("company", {"id": "company", "name": "Company"})],
     )
-    graph = _graph()
+    graph = _graph(
+        nodes=[
+            ("company", {"name": "Company"}),
+            ("bob", {"name": "Bob"}),
+            ("founded", {"name": "1998"}),
+        ],
+        edges=[
+            ("company", "bob", "has_ceo", {"edge_text": old}),
+            ("company", "founded", "founded_in", {"edge_text": "Company was founded in 1998"}),
+        ],
+    )
     graph.get_filtered_graph_data.return_value = (
         [
             (
@@ -1194,6 +1187,7 @@ async def test_user_resolution_preserves_passage_and_summary_and_replaces_standa
                 {
                     "resolution_source": "user",
                     "selected_fact": selected,
+                    "about_id": "company",
                     "sources": ["chunk-1"],
                     "rejected_fact_texts": [old],
                 },
@@ -1201,7 +1195,7 @@ async def test_user_resolution_preserves_passage_and_summary_and_replaces_standa
         ],
         [],
     )
-    retriever = HybridRetriever(text_summaries_top_k=1, facts_top_k=1)
+    retriever = HybridRetriever(text_summaries_top_k=1, max_edges_per_entity=0, facts_top_k=5)
     with patch(
         "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
         new_callable=AsyncMock,
@@ -1214,45 +1208,218 @@ async def test_user_resolution_preserves_passage_and_summary_and_replaces_standa
     assert passage in context
     assert f"Accepted by user: {selected}" in context
     assert objects["chunk_summaries"] == {"chunk-1": summary}
-    assert [fact["text"] for fact in objects["facts"]] == [selected]
+    assert [fact["text"] for fact in objects["facts"]] == ["Company was founded in 1998"]
+
+
+def _scores(distances):
+    """``score_by_ids`` answering from a node id -> distance map; missing ids are omitted."""
+
+    async def score_by_ids(collection_name, data_point_ids, query_vector):
+        return [
+            SimpleNamespace(id=node_id, score=distances[node_id], payload=None)
+            for node_id in data_point_ids
+            if node_id in distances
+        ]
+
+    return AsyncMock(side_effect=score_by_ids)
+
+
+def _alice_graph():
+    """Alice with a type edge, two relations, and a chunk that mentions her."""
+    return _graph(
+        nodes=[
+            ("entity-1", {"name": "Alice", "type": "Entity"}),
+            ("tennis-id", {"name": "Tennis", "type": "Entity"}),
+            ("acme-id", {"name": "Acme", "type": "Entity"}),
+            ("person-id", {"name": "Person", "type": "EntityType"}),
+            ("chunk-1", {"name": "chunk", "type": "DocumentChunk"}),
+        ],
+        edges=[
+            ("entity-1", "tennis-id", "plays", {"edge_text": "Alice plays tennis often."}),
+            ("entity-1", "acme-id", "works_at", {"edge_text": "Alice works at Acme."}),
+            ("entity-1", "person-id", "is_a", {}),
+            (
+                "chunk-1",
+                "entity-1",
+                "contains",
+                {"edge_text": "Document chunk mentions alice: Alice is an engineer."},
+            ),
+        ],
+    )
 
 
 @pytest.mark.asyncio
-async def test_edge_hits_rank_entity_bullets_and_fill_facts_section():
-    ranked_bullet = "Alice works at Acme."
-    unranked_bullet = "Alice plays tennis."
-    fact = "Acme acquired Initech."
+async def test_stored_vectors_rank_entity_bullets_and_fill_facts_section():
+    """Type edges first; then a chunk's contains edge by the chunk's distance and other edges
+    by the mean of their endpoints'; the edges the entity does not show become facts."""
     vector = MagicMock()
     vector.has_collection = AsyncMock(return_value=False)
     vector.search = _vector_search(
-        entities=[_result("entity-1", {"id": "entity-1", "name": "Alice"})],
-        edge_types=[_edge_hit(fact), _edge_hit(ranked_bullet), _edge_hit("works at")],
+        entities=[
+            SimpleNamespace(id="entity-1", score=0.4, payload={"id": "entity-1", "name": "Alice"})
+        ]
     )
-    graph = _graph(
-        nodes=[
-            ("entity-1", {"name": "Alice"}),
-            ("tennis-id", {"name": "Tennis"}),
-            ("acme-id", {"name": "Acme"}),
-            ("person-id", {"name": "Person"}),
-        ],
-        edges=[
-            ("entity-1", "tennis-id", "plays", {"edge_text": unranked_bullet}),
-            ("entity-1", "acme-id", "works_at", {"edge_text": ranked_bullet}),
-            ("entity-1", "person-id", "is_a", {}),
-        ],
-    )
-    retriever = HybridRetriever(facts_top_k=2)
+    # works_at: (0.4 + 0.2) / 2 = 0.3; plays: (0.4 + 1.0) / 2 = 0.7; contains: chunk 0.5.
+    vector.score_by_ids = _scores({"acme-id": 0.2, "tennis-id": 1.0, "chunk-1": 0.5})
+    retriever = HybridRetriever(max_edges_per_entity=2, facts_top_k=5)
 
     with patch(
         "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
         new_callable=AsyncMock,
-        return_value=_unified(vector=vector, graph=graph),
+        return_value=_unified(vector=vector, graph=_alice_graph()),
     ):
         retrieved = await retriever.get_retrieved_objects(query="q")
 
     bullets = [edge["text"] for edge in retrieved["entities"][0]["edges"]]
-    assert bullets == ["Alice -- is_a -- Person", ranked_bullet, unranked_bullet]
-    assert [item["text"] for item in retrieved["facts"]] == [fact]
+    assert bullets == ["Alice -- is_a -- Person", "Alice works at Acme."]
+    assert [item["text"] for item in retrieved["facts"]] == [
+        "Alice: Alice is an engineer.",
+        "Alice plays tennis often.",
+    ]
+    scored = {
+        call.kwargs["collection_name"]: sorted(call.kwargs["data_point_ids"])
+        for call in vector.score_by_ids.await_args_list
+    }
+    assert scored == {"DocumentChunk_text": ["chunk-1"], "Entity_name": ["acme-id", "tennis-id"]}
+    assert all(
+        call.kwargs["query_vector"] == QUERY_VECTOR for call in vector.score_by_ids.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_relation_goes_before_a_nearer_chunk_s_mention_in_the_facts():
+    """The facts are ordered by the same distances as an entity's bullets: a chunk's
+    mention by the mean of its ends, so a relation with a nearer mean goes first."""
+    vector = MagicMock()
+    vector.has_collection = AsyncMock(return_value=False)
+    vector.search = _vector_search(
+        entities=[
+            SimpleNamespace(id="entity-1", score=0.4, payload={"id": "entity-1", "name": "Alice"})
+        ]
+    )
+    # works_at: (0.4 + 0.2) / 2 = 0.3; the mention: (0.4 + 0.25) / 2 = 0.325, though its
+    # chunk alone is at 0.25; plays: (0.4 + 1.0) / 2 = 0.7.
+    vector.score_by_ids = _scores({"acme-id": 0.2, "tennis-id": 1.0, "chunk-1": 0.25})
+    # The entity shows its type edge only, so the three other edges are all facts.
+    retriever = HybridRetriever(max_edges_per_entity=1, facts_top_k=5)
+
+    with patch(
+        "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
+        new_callable=AsyncMock,
+        return_value=_unified(vector=vector, graph=_alice_graph()),
+    ):
+        retrieved = await retriever.get_retrieved_objects(query="q")
+
+    assert [item["text"] for item in retrieved["facts"]] == [
+        "Alice works at Acme.",
+        "Alice: Alice is an engineer.",
+        "Alice plays tennis often.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_neighbour_without_a_stored_vector_is_ranked_unscored_and_logged():
+    vector = MagicMock()
+    vector.has_collection = AsyncMock(return_value=False)
+    vector.search = _vector_search(
+        entities=[
+            SimpleNamespace(id="entity-1", score=0.4, payload={"id": "entity-1", "name": "Alice"})
+        ]
+    )
+    # Only Tennis has a vector: Acme and the chunk are left out by the store.
+    vector.score_by_ids = _scores({"tennis-id": 1.0})
+    retriever = HybridRetriever(max_edges_per_entity=10, facts_top_k=0)
+
+    with (
+        patch(
+            "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
+            new_callable=AsyncMock,
+            return_value=_unified(vector=vector, graph=_alice_graph()),
+        ),
+        patch("cognee.modules.retrieval.hybrid.entities.logger") as logger,
+    ):
+        retrieved = await retriever.get_retrieved_objects(query="q")
+
+    bullets = [edge["text"] for edge in retrieved["entities"][0]["edges"]]
+    # works_at and the chunk's contains edge keep Alice's own distance (0.4), since neither
+    # other end has a vector; plays is (0.4 + 1.0) / 2 and goes last.
+    assert bullets == [
+        "Alice -- is_a -- Person",
+        "Alice works at Acme.",
+        "Document chunk mentions alice: Alice is an engineer.",
+        "Alice plays tennis often.",
+    ]
+    warned = [call.args for call in logger.warning.call_args_list]
+    assert (
+        "%d connected node(s) have no vector in %s; their edges are ranked unscored",
+        1,
+        "DocumentChunk_text",
+    ) in warned
+    assert (
+        "%d connected node(s) have no vector in %s; their edges are ranked unscored",
+        1,
+        "Entity_name",
+    ) in warned
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_cannot_score_by_id_keeps_graph_order():
+    from cognee.infrastructure.databases.vector.vector_db_interface import VectorDBInterface
+
+    class NoIdScoring:
+        score_by_ids = VectorDBInterface.score_by_ids
+
+        def __init__(self):
+            self.has_collection = AsyncMock(return_value=False)
+            self.search = _vector_search(
+                entities=[
+                    SimpleNamespace(
+                        id="entity-1", score=0.4, payload={"id": "entity-1", "name": "Alice"}
+                    )
+                ]
+            )
+            self.embedding_engine = MagicMock()
+
+    vector = NoIdScoring()
+    retriever = HybridRetriever(max_edges_per_entity=10, facts_top_k=0)
+
+    with patch(
+        "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
+        new_callable=AsyncMock,
+        return_value=_unified(vector=vector, graph=_alice_graph()),
+    ):
+        retrieved = await retriever.get_retrieved_objects(query="q")
+
+    # Every relation gets Alice's own distance, so the graph order decides after the type edge.
+    bullets = [edge["text"] for edge in retrieved["entities"][0]["edges"]]
+    assert bullets == [
+        "Alice -- is_a -- Person",
+        "Alice plays tennis often.",
+        "Alice works at Acme.",
+        "Document chunk mentions alice: Alice is an engineer.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_scoring_call_keeps_the_entities_and_their_edges():
+    vector = MagicMock()
+    vector.has_collection = AsyncMock(return_value=False)
+    vector.search = _vector_search(
+        entities=[
+            SimpleNamespace(id="entity-1", score=0.4, payload={"id": "entity-1", "name": "Alice"})
+        ]
+    )
+    vector.score_by_ids = AsyncMock(side_effect=RuntimeError("store unavailable"))
+    retriever = HybridRetriever(max_edges_per_entity=10, facts_top_k=0)
+
+    with patch(
+        "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
+        new_callable=AsyncMock,
+        return_value=_unified(vector=vector, graph=_alice_graph()),
+    ):
+        retrieved = await retriever.get_retrieved_objects(query="q")
+
+    assert len(retrieved["entities"][0]["edges"]) == 4
 
 
 @pytest.mark.asyncio
@@ -1284,24 +1451,26 @@ async def test_edge_between_two_retrieved_entities_appears_under_both():
 
 
 @pytest.mark.asyncio
-async def test_scoped_search_keeps_facts_expressed_by_scoped_entity_edges():
+async def test_scoped_search_takes_facts_from_scoped_neighbours_only():
     ranked_bullet = "Alice works at Acme."
     capped_fact = "Alice plays tennis professionally."
     vector = MagicMock()
     vector.has_collection = AsyncMock(return_value=False)
     vector.search = _vector_search(
         entities=[_result("entity-1", {"id": "entity-1", "name": "Alice"})],
-        edge_types=[_edge_hit(ranked_bullet), _edge_hit(capped_fact)],
     )
+    vector.score_by_ids = _scores({"acme-id": 0.1, "tennis-id": 0.5})
     graph = _graph(
         nodes=[
-            ("entity-1", {"name": "Alice", "belongs_to_set": ["KEN"]}),
-            ("tennis-id", {"name": "Tennis", "belongs_to_set": ["KEN"]}),
-            ("acme-id", {"name": "Acme", "belongs_to_set": ["KEN"]}),
+            ("entity-1", {"name": "Alice", "type": "Entity", "belongs_to_set": ["KEN"]}),
+            ("tennis-id", {"name": "Tennis", "type": "Entity", "belongs_to_set": ["KEN"]}),
+            ("acme-id", {"name": "Acme", "type": "Entity", "belongs_to_set": ["KEN"]}),
+            ("other-id", {"name": "Other", "type": "Entity", "belongs_to_set": ["OTHER"]}),
         ],
         edges=[
             ("entity-1", "tennis-id", "plays", {"edge_text": capped_fact}),
             ("entity-1", "acme-id", "works_at", {"edge_text": ranked_bullet}),
+            ("entity-1", "other-id", "knows", {"edge_text": "Alice knows Other well."}),
         ],
     )
     retriever = HybridRetriever(node_name=["KEN"], max_edges_per_entity=1)
@@ -1314,24 +1483,25 @@ async def test_scoped_search_keeps_facts_expressed_by_scoped_entity_edges():
         retrieved = await retriever.get_retrieved_objects(query="q")
 
     assert [item["text"] for item in retrieved["facts"]] == [capped_fact]
-    assert _search_call(vector, "EdgeType_relationship_name").kwargs["node_name"] is None
     bullets = [edge["text"] for edge in retrieved["entities"][0]["edges"]]
     assert bullets == [ranked_bullet]
 
 
 @pytest.mark.asyncio
-async def test_facts_top_k_zero_disables_facts_and_sizes_edge_search_for_ranking():
+async def test_facts_top_k_zero_disables_facts():
     vector = MagicMock()
     vector.has_collection = AsyncMock(return_value=False)
     vector.search = _vector_search(
         entities=[_result("entity-1", {"id": "entity-1", "name": "Alice"})],
-        edge_types=[_edge_hit("Alice works at Acme.")],
     )
     graph = _graph(
         nodes=[("entity-1", {"name": "Alice"}), ("acme-id", {"name": "Acme"})],
-        edges=[("entity-1", "acme-id", "works_at", {"edge_text": "Alice works at Acme."})],
+        edges=[
+            ("entity-1", "acme-id", "works_at", {"edge_text": "Alice works at Acme."}),
+            ("entity-1", "acme-id", "visits", {"edge_text": "Alice visits Acme often."}),
+        ],
     )
-    retriever = HybridRetriever(entities_top_k=4, max_edges_per_entity=3, facts_top_k=0)
+    retriever = HybridRetriever(entities_top_k=4, max_edges_per_entity=1, facts_top_k=0)
 
     with patch(
         "cognee.modules.retrieval.hybrid_retriever.get_unified_engine",
@@ -1341,17 +1511,15 @@ async def test_facts_top_k_zero_disables_facts_and_sizes_edge_search_for_ranking
         retrieved = await retriever.get_retrieved_objects(query="q")
 
     assert retrieved["facts"] == []
-    assert _search_call(vector, "EdgeType_relationship_name").kwargs["limit"] == 12
     assert retrieved["entities"][0]["edges"][0]["text"] == "Alice works at Acme."
 
 
 @pytest.mark.asyncio
-async def test_missing_edge_collection_keeps_bullets_and_returns_no_facts():
+async def test_hybrid_never_searches_the_edge_text_collection():
     vector = MagicMock()
     vector.has_collection = AsyncMock(return_value=False)
     vector.search = _vector_search(
         entities=[_result("entity-1", {"id": "entity-1", "name": "Alice"})],
-        missing_collections={"EdgeType_relationship_name"},
     )
     graph = _graph(
         nodes=[("entity-1", {"name": "Alice"}), ("acme-id", {"name": "Acme"})],
@@ -1366,21 +1534,21 @@ async def test_missing_edge_collection_keeps_bullets_and_returns_no_facts():
     ):
         retrieved = await retriever.get_retrieved_objects(query="q")
 
-    assert retrieved["facts"] == []
+    searched = {call.args[0] for call in vector.search.await_args_list}
+    assert "EdgeType_relationship_name" not in searched
     assert retrieved["entities"][0]["edges"][0]["text"] == "Alice works at Acme."
 
 
 @pytest.mark.asyncio
-async def test_graph_neighborhood_error_keeps_chunks_entities_and_facts():
-    fact = "Acme acquired Initech."
+async def test_graph_neighborhood_error_keeps_chunks_and_entities():
     vector = MagicMock()
     vector.has_collection = AsyncMock(return_value=False)
     vector.search = _vector_search(
         chunks=[_result("chunk-1", {"id": "chunk-1", "text": "Chunk text"})],
         entities=[_result("entity-1", {"id": "entity-1", "name": "Alice"})],
-        edge_types=[_edge_hit(fact)],
     )
     graph = MagicMock()
+    graph.count_relations = AsyncMock(return_value={})
     graph.get_neighborhood = AsyncMock(side_effect=RuntimeError("graph unavailable"))
     graph.get_filtered_graph_data = AsyncMock(return_value=([], []))
     retriever = HybridRetriever(text_summaries_top_k=0, facts_top_k=1)
@@ -1401,7 +1569,7 @@ async def test_graph_neighborhood_error_keeps_chunks_entities_and_facts():
             "edges": [],
         }
     ]
-    assert [item["text"] for item in retrieved["facts"]] == [fact]
+    assert retrieved["facts"] == []
 
 
 @pytest.mark.asyncio

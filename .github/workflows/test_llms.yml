@@ -87,8 +87,8 @@ jobs:
       - name: Run Claude Anthropic LLM Simple Example
         env:
           LLM_PROVIDER: "anthropic"
-          # Sonnet 4.5 retired on the Anthropic API on 2026-11-30.
-          LLM_MODEL: "anthropic/claude-sonnet-4-6"
+          # Note: If model becomes outdated update docs with new model as well
+          LLM_MODEL: "anthropic/claude-sonnet-5"
           LLM_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           LLM_ARGS: ${{ secrets.LLM_ARGS }}
           LLM_MAX_TOKENS: "16384"

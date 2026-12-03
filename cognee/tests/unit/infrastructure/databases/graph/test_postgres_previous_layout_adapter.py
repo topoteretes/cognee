@@ -22,11 +22,11 @@ if importlib.util.find_spec("asyncpg") is None:
 from sqlalchemy import NullPool  # noqa: E402
 
 from cognee.infrastructure.databases.exceptions import PostgresGraphLayoutError  # noqa: E402
-from cognee.infrastructure.databases.graph.postgres_demo.adapter import (  # noqa: E402
+from cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter import (  # noqa: E402
     _ENTITY_OWN_PROPERTIES,
     _NODE_REF_STAMP_COLUMNS,
     _SOURCE_STAMPS,
-    PostgresDemoAdapter,
+    PostgresPreviousLayoutAdapter,
     _component_sizes,
     _prepare_edge_rows,
     _prepare_node_rows,
@@ -253,7 +253,7 @@ def test_nodeset_neighbor_selection_rejects_unknown_operator():
 
 
 def _bare_adapter():
-    adapter = PostgresDemoAdapter.__new__(PostgresDemoAdapter)
+    adapter = PostgresPreviousLayoutAdapter.__new__(PostgresPreviousLayoutAdapter)
     adapter._write_gate = None
     adapter._write_gate_loop = None
     adapter._initialized = False

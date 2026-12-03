@@ -223,8 +223,8 @@ async def test_postgres_graph_schema_isolation(two_schemas):
         await a1.initialize()
         await a2.initialize()
 
-        assert set(await _tables_in_schema(s1)) >= {"graph_node", "graph_edge"}
-        assert set(await _tables_in_schema(s2)) >= {"graph_node", "graph_edge"}
+        assert set(await _tables_in_schema(s1)) >= {"kg_node", "kg_edge"}
+        assert set(await _tables_in_schema(s2)) >= {"kg_node", "kg_edge"}
 
         assert await a1.is_empty()
         await a1.add_node("n1", properties={"name": "Alice", "type": "Person"})
@@ -297,7 +297,7 @@ async def test_shared_handlers_create_and_delete_lifecycle():
         assert vinfo["vector_database_connection_info"]["schema"] == schema
         assert ginfo["graph_database_connection_info"]["graph_database_schema"] == schema
         assert await _schema_exists(schema)
-        assert set(await _tables_in_schema(schema)) >= {"graph_node", "graph_edge"}
+        assert set(await _tables_in_schema(schema)) >= {"kg_node", "kg_edge"}
     finally:
         record = DatasetDatabase(owner_id=uuid.uuid4(), dataset_id=dataset_id, **ginfo, **vinfo)
         await VH.delete_dataset(record)

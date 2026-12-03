@@ -201,3 +201,46 @@ def test_code_is_a_valid_scope_but_never_implied():
     # "all" expands to every passive source; "code" (like "tools") stays opt-in.
     assert "code" not in normalize_scope("all")
     assert normalize_scope(None) == ["auto"]
+
+
+def test_all_keeps_an_explicit_code_scope():
+    # Like "tools", "code" listed next to "all" is kept, not dropped.
+    assert "code" in normalize_scope(["all", "code"])
+    assert "code" in normalize_scope(["code", "all"])
+
+
+@pytest.mark.asyncio
+async def test_all_with_code_runs_the_code_lane(captured_search, graph_lane_stubs, monkeypatch):
+    graph_result = [
+        SearchResultPayload(
+            dataset_id=uuid4(),
+            completion="the graph answer",
+            search_type=SearchType.GRAPH_COMPLETION,
+        )
+    ]
+    code_result = [code_payload({"nodes": [{"name": "UserService"}]})]
+
+    async def routed(**kwargs):
+        captured_search["calls"].append(kwargs)
+        return code_result if kwargs["query_type"] is SearchType.CODE else graph_result
+
+    monkeypatch.setattr(search_mod, "authorized_search", routed)
+    code_query = {"operation": "explore", "seeds": ["UserService"]}
+
+    # Before the fix "all" dropped "code" and the code_query was refused.
+    results = await recall(
+        "what calls UserService?",
+        query_type=SearchType.GRAPH_COMPLETION,
+        auto_route=False,
+        scope=["all", "code"],
+        code_query=code_query,
+        dataset_ids=[uuid4()],
+        user=SimpleNamespace(id=uuid4()),
+    )
+
+    code_calls = [
+        call for call in captured_search["calls"] if call["query_type"] is SearchType.CODE
+    ]
+    assert len(code_calls) == 1
+    assert code_calls[0]["retriever_specific_config"] == code_query
+    assert "code" in {entry.source for entry in results}
