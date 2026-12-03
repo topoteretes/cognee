@@ -135,6 +135,15 @@ cut before the link (PR #17, 2026-12-02) still sit on the old history; merge `or
 before their next pull request. That merge changes no files, but it adds the upstream history to
 the branch.
 
+### Sync log and cadence
+
+| Tag | Merged | Merge commit | PR | Conflicts | Notes |
+| --- | ------ | ------------ | -- | --------- | ----- |
+| `v1.6.11` | 2026-12-02 | `5df98ac08` (parents `bea2fee00` and `8a8da0ea2`; the sync commit `8a8da0ea2` has the tag `c78a56ff4` as its second parent) | #19 (docs follow-up #20 to #22) | 38 | First sync, from base `b32d8afc5`. FR-0029. Rolled out to the team stack the same day |
+
+Add one row per sync. Cadence: merge each upstream release tag, or at least monthly, whichever comes
+first. Merge tags, not `upstream/main`, which carries unreleased commits (15 at the first sync).
+
 ### Lessons from the first sync (`v1.6.11`, 2026-12-02)
 
 38 files conflicted. What recurs, and how it was settled:

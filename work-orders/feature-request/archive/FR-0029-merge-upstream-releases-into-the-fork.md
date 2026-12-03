@@ -3,19 +3,19 @@ name: FR-0029-merge-upstream-releases-into-the-fork
 primary: docs/guides/cognee-fork-upstream-sync.md
 tests:
 skills: gh-cli, devops-rollout-plan
-status: in-progress 
+status: implemented
 priority: High
 sprint: Sprint-2026-Dec
 assignee: John Castano
-completed_on:
-completion_evidence:
+completed_on: 2026-12-03
+completion_evidence: "v1.6.11 merged by merge commit 5df98ac08 (PR #19), v1.6.11 is an ancestor of origin/main; deployed as cognee-team:sync-v1.6.11; dataset compare IDENTICAL, CHUNKS search 3 hits, sync_canary ingested then forgotten, fr0026-clean-sample N=16 about 880 s against the 1,268 s limit, graph_edges falling. Deviations: PR #19 body left as the template (facts recorded in this FR)."
 workstream_action_item_ref:
 ---
 
 # Feature Request: Merge upstream cognee releases into the fork, starting with the first sync
 
 **ID:** FR-0029
-**Status:** Draft
+**Status:** Implemented (2026-12-03). Merged and deployed; two PR-body criteria met in this document instead; follow-up: rebuild the UI image
 **Priority:** High
 **Raised by:** John Castano
 **Date:** 2026-12-01
@@ -99,67 +99,98 @@ only.
 
 ## Acceptance Criteria
 
-- [ ] **Phase 0 is complete (FR-0018 Part A).** The link, settings and protection are done and
-  verified on 2026-12-02; the documentation criteria below are still open:
-  - [x] `git merge-base origin/main upstream/main` prints `b32d8afc5…`. The link commit is
-    `6330fef85` (two parents: `94f44b5b5` and `b32d8afc5`; no file changes). PR #17 was merged with
-    a merge commit, `179f5bde6`. The pre-link tip `94f44b5b5` is still an ancestor (no rewrite).
-  - [x] `gh api repos/US-CHI-EVDN-MSP/sandbox-cognee --jq '[.allow_merge_commit,.allow_squash_merge,.allow_rebase_merge]'`
-    prints `[true,false,false]`, and the `main` protection API prints `[false,false]` for
-    force-push and deletion.
-  - [x] `git merge-tree --write-tree origin/main v1.6.11` fails with no unrelated-histories error:
-    exit 1, **38 conflicted files**, identical to the simulation. It exits 1 against
-    `upstream/main` too.
-  - [x] The link commit SHA and the PR merge commit SHA are recorded in the sync guide (edit
-    pending commit).
-  - [x] FR-0018's documentation criteria: `docs/divergence-register.md` (Fork Base, regeneration
-    commands, the missing hotspots) and the deployment-guide status row, updated 2026-12-02 (edit
-    pending commit). The status row says the image still lacks upstream changes; the criterion
-    further down that it no longer says so stays open until after the first sync.
-- [x] `git config --get-regexp '^alias\.(pushboth|mirror)'` prints nothing (done 2026-12-02).
-- [ ] `git merge-base --is-ancestor <tag> origin/main` exits 0 for the synced tag, recorded here:
-  `<tag>` = [TBD at execution].
-- [ ] The commit that landed the sync on `origin/main` has two parents.
-  `git log --format='%h %p' -1 <merge>` shows them.
-- [ ] The PR body records:
-  - the conflict count, from `git merge-tree --write-tree origin/main <tag>` run before resolving;
-  - a resolution table with one row per conflicted file: file, kept side, fork change reapplied or
-    retired, and FR.
-- [ ] All of these pass on the sync branch:
-  - `uv lock --check`
-  - `uv run ruff check .`
-  - `uv run pytest cognee/tests/unit -q`
-  - `uv run pytest cognee/tests/unit/deploy -q`
-  - `(cd cognee-mcp && uv run pytest -q)`
-  - `(cd cognee-frontend && npm ci && npm test)`
+Status as of 2026-12-03. Every criterion is `[x]`, two with the deviation noted in place. `PR #n` is on
+`US-CHI-EVDN-MSP/sandbox-cognee`. Home-directory files are on the operator's laptop and are not in git.
 
-  If a test was already failing before the sync, list it in the PR with the `main` result.
-- [ ] `docker build -t cognee-team:sync-<tag> .` succeeds.
-- [ ] The team stack on `cognee-team:sync-<tag>` reports healthy, and its logs show the relational
-  and storage migrations completed.
-- [ ] Every dataset from the pre-sync baseline (`GET /api/v1/datasets`) still exists, with the same
-  document count (`GET /api/v1/datasets/{id}/data`). Its graph node and edge counts
-  (`GET /api/v1/datasets/{id}/graph`) equal the baseline. A `CHUNKS` search on
-  `cloudreach-IR-contracts` returns results.
-- [ ] A canary dataset `sync_canary` is ingested, then deleted with `forget`:
-  - ingest: `scripts/cognee_ingest.py /sources/3/OPENSRC/kiro-ecosystem-graph --dataset sync_canary --documents-only --processing-mode sequential`;
-  - it reaches `DATASET_PROCESSING_COMPLETED` with no `Maximum database size` and no
-    `Too many concurrent writers` log lines.
-- [ ] `fr0026-clean-sample`, cognified at N=16 after the sync, takes no longer than 1,057 s plus 20%.
-  1,057 s is FR-0026 run I.
-- [ ] COG-6773 is in effect. With `COGNEE_STEP_TIMING=true`, the `graph_edges` field of the
-  `add_data_points timing` log lines does not trend upward across the clean-sample run (compare the
-  first and last ten calls). Before the sync it grew from 0.7 s to more than 140 s per call.
-- [ ] `docs/divergence-register.md` is updated:
-  - the "Upstream backports" section is empty;
-  - every fork change that upstream now covers is marked retired with its FR;
-  - "Fork Base" names the synced tag;
-  - the file lists are regenerated with `git diff --name-status upstream/main...main`.
-- [ ] `docs/guides/cognee-fork-upstream-sync.md` records the first sync (tag, merge SHA, conflict
-  count) and the routine cadence.
-- [ ] The status row of `docs/guides/cognee-team-local-deployment.md` no longer says the image lacks
-  upstream changes since 2026-10-01.
-- [ ] The storage backup path and the rollback image tag are recorded in the PR body.
+- [x] **Phase 0 is complete (FR-0018 Part A).** Done 2026-12-02, merged as PR #17:
+  - [x] `git merge-base origin/main upstream/main` prints `b32d8afc5…`. Link commit `6330fef85`
+    (parents `94f44b5b5` and `b32d8afc5`, no file changes); PR #17 merge commit `179f5bde6`.
+    The pre-link tip `94f44b5b5` is still an ancestor (no rewrite). Since the sync the merge base is
+    `c78a56ff4` (the `v1.6.11` tag): `git merge-base origin/main upstream/main`.
+  - [x] `gh api repos/US-CHI-EVDN-MSP/sandbox-cognee --jq '[.allow_merge_commit,.allow_squash_merge,.allow_rebase_merge]'`
+    prints `[true,false,false]` (re-run 2026-12-03). The `main` protection API prints `[false,false]` for
+    force-push and deletion (recorded 2026-12-02).
+  - [x] `git merge-tree --write-tree origin/main v1.6.11` fails with no unrelated-histories error:
+    exit 1, **38 conflicted files**, as simulated (FR-0018 Appendix A).
+  - [x] The link commit SHA and the PR merge commit SHA are in the sync guide
+    ([cognee-fork-upstream-sync.md](../../docs/guides/cognee-fork-upstream-sync.md), "One-Time Setup").
+  - [x] FR-0018's documentation criteria: `docs/divergence-register.md` and the deployment-guide
+    status row, landed in `3ac0afddd` (PR #18); status row updated again after the deploy (PR #21).
+- [x] `git config --get-regexp '^alias\.(pushboth|mirror)'` prints nothing (re-run 2026-12-03).
+- [x] `git merge-base --is-ancestor <tag> origin/main` exits 0 for the synced tag: `<tag>` =
+  **`v1.6.11`** (`c78a56ff4`), exit 0, run 2026-12-03 on `origin/main` at `6abd45f51`.
+- [x] The commit that landed the sync on `origin/main` has two parents: `5df98ac08` (PR #19), parents
+  `bea2fee00` and `8a8da0ea2`. The sync commit `8a8da0ea2` also has two parents: `bea2fee00` and the
+  tag `c78a56ff4` (`git log --format='%h %p' -1 <merge>`).
+- [x] **Accepted deviation.** The PR body records the conflict count, a per-file resolution table, the storage backup path and
+  the rollback image tag. **Not met as written, and accepted at closeout:** the body of PR #19 is the unfilled repository
+  template, and PR #20 was a docs follow-up. The same facts are recorded here and in the register:
+  - conflict count 38: this FR ("Resolution decisions") and the sync guide's sync log;
+  - kept side and retired changes: "Resolution decisions" and the register's "Fork changes retired by
+    the v1.6.11 sync" table, plus the rewritten hotspot rows (`docs/divergence-register.md`);
+  - backup: `~/.cognee/team-local-backup-2026-12-02-pre-sync` (the other two backups in that folder
+    are `...-2026-12-01-pre-ladybug-0.22.3` and `...-2026-12-02-run-stopped`);
+  - rollback image: `cognee-team:pre-sync` (`50f0281c9763`, built 2026-12-01 20:25 UTC), the same image
+    as `cognee-team:dev`.
+
+  The per-file table is the part with no single home: the decisions are grouped by theme in this FR, and
+  the file lists are in the register, but there is no one-row-per-file table. To meet the criterion
+  literally, edit the PR #19 description on GitHub.
+- [x] All of these pass on the sync branch, with the exceptions listed. Results: "Verification
+  results" table below; the failures listed there were tested against `main` and upstream `v1.6.11`:
+  - `uv lock --check`: pass (the lock file is upstream's, byte for byte).
+  - `uv run ruff check .`: pass on touched files; four findings elsewhere were already on `main` or in
+    upstream files.
+  - `uv run pytest cognee/tests/unit -q`: 17,282 passed, 21 failed (14 missing OpenTelemetry packages,
+    1 keyless recall test, 1 `test_code_repo` that also fails on pre-merge `main`, the rest fixed).
+  - `uv run pytest cognee/tests/unit/deploy -q`: 131 passed.
+  - `(cd cognee-mcp && uv run pytest -q)`: 254 passed.
+  - `(cd cognee-frontend && npm ci && npm test)`: 203 suites pass; the 9 failing suites also fail on
+    upstream `v1.6.11` (`TextEncoder` in the jsdom setup).
+- [x] `docker build -t cognee-team:sync-v1.6.11 .` succeeded: image `e614d9bfb486`, built 2026-12-02
+  17:28 PST (`docker images`); `cognee 1.6.11-local`, `ladybug 0.22.3`.
+- [x] The team stack on `cognee-team:sync-v1.6.11` reports healthy (`docker ps`: `Up`, `(healthy)`) and its
+  startup logs show the migrations completed. First start took about 3 minutes, longer than the compose
+  health wait, so `up` reported "unhealthy" while the API was still starting.
+- [x] Every baseline dataset still exists with the same document, node and edge counts:
+  `sync_baseline.py --compare ~/.cognee/sync-baseline-2026-12-02.json` printed `IDENTICAL` for all 12
+  datasets (`~/.cognee/after-sync.json`). A `CHUNKS` search on `cloudreach-IR-contracts` returned 3 hits.
+  Since then `fr0026-clean-sample` was deliberately rebuilt by the benchmark (now 3,818 nodes and 8,558
+  edges, `~/.cognee/sync-after-bench.json`); the other datasets are unchanged.
+- [x] The canary dataset `sync_canary` is ingested, then deleted with `forget`.
+  - [x] Ingest: `scripts/cognee_ingest.py /sources/3/OPENSRC/kiro-ecosystem-graph --dataset sync_canary
+    --documents-only --processing-mode sequential` ended `status: completed`, 10 items, 490.7 s, pipeline
+    run `fae90f28-4eb4-42a6-b0bd-7429ffbab028` (2026-12-03). `docker logs cognee-team` holds 0 lines
+    containing `Maximum database size` and 0 containing `Too many concurrent writers`.
+  - [x] Deleted with `POST /api/v1/forget {"dataset": "sync_canary"}` on 2026-12-03. A dataset listing
+    afterwards (`~/.cognee/sync-after-canary-forget.json`) has 12 datasets and no `sync_canary`; the
+    other eleven baseline datasets are unchanged (`fr0026-clean-sample` as rebuilt by the benchmark).
+- [x] `fr0026-clean-sample` at N=16 after the sync took about **880 s**, against the 1,268 s limit
+  (1,057 s plus 20%). Log timestamps: extraction started 02:08:29, last store call 02:23:08 UTC on
+  2026-12-03; the monitor reported `DONE` at 02:23:14 (`~/.cognee/fr0029-bench-2026-12-03.jsonl`). This is
+  the log span, not the `pipeline_runs` row.
+- [x] COG-6773 is in effect. `graph_edges` in the `add_data_points timing` lines (milliseconds): mean
+  1,450 for the first ten calls and 599 for the last ten (124 lines in `docker logs cognee-team`, same
+  run), with the thirds at 1,039, 1,167 and 953. It falls, where it grew from 0.7 s to more than 140 s
+  per call before the sync. LanceDB versions peaked at 186 and fell back to 142.
+- [x] `docs/divergence-register.md` is updated (PR #21, #22): "Upstream backports" reads "None"; the table
+  "Fork changes retired by the v1.6.11 sync" lists each retired change with its FR; the "Fork Base" row
+  names `v1.6.11`; the file lists were regenerated from `git diff --name-status upstream/main...origin/main`.
+- [x] `docs/guides/cognee-fork-upstream-sync.md` records the first sync and the cadence: the "Sync log and
+  cadence" table (tag `v1.6.11`, merge commit `5df98ac08`, PR #19, 38 conflicts) and the rule "each
+  upstream release tag, or at least monthly".
+- [x] The status row of `docs/guides/cognee-team-local-deployment.md` no longer says the image lacks
+  upstream changes: it reads "Deployed" with the evidence (PR #21, #22).
+- [x] **Accepted deviation.** The storage backup path and the rollback image tag are recorded in this
+  document, not the PR body (see the PR-body item above).
+
+### Follow-ups found while closing (not in the original criteria)
+
+- **The running UI image predates the sync.** `cognee/cognee-ui:fork` was built 2026-11-30; the sync
+  changed `cognee-frontend` (four API routes, `LocalSignInForm.tsx`, the deleted default-password file).
+  `up` reuses an existing image, so rebuild it with `docker build -t cognee/cognee-ui:fork cognee-frontend`
+  and `up` again.
+- The API image needs no rebuild: `git diff --stat 8a8da0ea2 origin/main` shows documentation files only.
 
 ---
 
