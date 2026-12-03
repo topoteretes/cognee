@@ -8,6 +8,7 @@ from botocore.config import Config
 
 from cognee.infrastructure.databases.graph.graph_db_interface import (
     EdgeData,
+    EdgeIdentity,
     GraphDBInterface,
     Node,
     NodeData,
@@ -259,6 +260,8 @@ class NeptuneGraphDB(GraphDBInterface):
         nodes: list[DataPoint],
         source_ref_key: str | None = None,
         pipeline_run_id: str | None = None,
+        *,
+        replace: bool = False,
     ) -> None:
         """
         Add multiple nodes to the graph in a single operation.
@@ -266,6 +269,7 @@ class NeptuneGraphDB(GraphDBInterface):
         Parameters:
         -----------
             - nodes (List[DataPoint]): A list of DataPoint objects to be added to the graph.
+            - replace (bool): Ignored: every write stores the incoming properties.
         """
         if not nodes:
             logger.debug("No nodes to add")
@@ -301,12 +305,17 @@ class NeptuneGraphDB(GraphDBInterface):
             logger.error(f"Failed to add nodes in bulk: {error_msg}")
             # Fallback to individual node creation
             logger.info("Falling back to individual node creation", exc_info=True)
+            failed = []
             for node in nodes:
                 try:
                     await self.add_node(node)
-                except Exception:
+                except Exception as node_error:
                     logger.exception(f"Failed to add individual node {node.id}")
-                    continue
+                    failed.append((node.id, node_error))
+            if failed:
+                raise RuntimeError(
+                    f"Failed to add {len(failed)} of {len(nodes)} nodes after bulk fallback"
+                ) from failed[0][1]
 
     async def delete_node(self, node_id: str) -> None:
         """
@@ -364,12 +373,17 @@ class NeptuneGraphDB(GraphDBInterface):
             logger.error(f"Failed to delete nodes in bulk: {error_msg}")
             # Fallback to individual node deletion
             logger.info("Falling back to individual node deletion", exc_info=True)
+            failed = []
             for node_id in node_ids:
                 try:
                     await self.delete_node(node_id)
-                except Exception:
+                except Exception as node_error:
                     logger.exception(f"Failed to delete individual node {node_id}")
-                    continue
+                    failed.append((node_id, node_error))
+            if failed:
+                raise RuntimeError(
+                    f"Failed to delete {len(failed)} of {len(node_ids)} nodes after bulk fallback"
+                ) from failed[0][1]
 
     async def get_node(self, node_id: str) -> NodeData | None:
         """
@@ -461,6 +475,39 @@ class NeptuneGraphDB(GraphDBInterface):
                     logger.exception(f"Failed to get individual node {node_id}")
                     continue
             return nodes
+
+    async def get_node_ids_by_property(
+        self, node_types: list[str], property_name: str, values: list[Any]
+    ) -> list[str]:
+        """Ids of typed nodes whose property is one of ``values``, filtered in openCypher."""
+        if not node_types or not values:
+            return []
+        if not property_name.isidentifier():
+            raise ValueError(f"Invalid property name: {property_name!r}")
+        query = f"""
+        MATCH (n:{self._GRAPH_NODE_LABEL})
+        WHERE n.type IN $types AND toString(n.`{property_name}`) IN $values
+        RETURN id(n) AS node_id
+        """
+        params = {"types": list(node_types), "values": [str(value) for value in values]}
+        result = await self.query(query, params)
+        return [str(record["node_id"]) for record in result]
+
+    async def get_outgoing_edge_keys(self, source_ids: list[str]) -> list[tuple[str, str, str]]:
+        """Keys of the edges leaving ``source_ids``, each source matched by its id."""
+        if not source_ids:
+            return []
+        query = f"""
+        UNWIND $source_ids AS source_id
+        MATCH (source:{self._GRAPH_NODE_LABEL})-[r]->(target:{self._GRAPH_NODE_LABEL})
+        WHERE id(source) = source_id
+        RETURN id(source) AS source_id, id(target) AS target_id, type(r) AS relationship_name
+        """
+        result = await self.query(query, {"source_ids": [str(i) for i in source_ids]})
+        return [
+            (str(row["source_id"]), str(row["target_id"]), row["relationship_name"])
+            for row in result
+        ]
 
     async def extract_node(self, node_id: str):
         """
@@ -584,6 +631,7 @@ class NeptuneGraphDB(GraphDBInterface):
                 edges_by_relationship[relationship_name] = [edge]
 
         results = {}
+        failed_edges = []
         for relationship_name, edges_for_relationship in edges_by_relationship.items():
             try:
                 quoted_relationship = _quote_relationship_type(relationship_name)
@@ -625,14 +673,44 @@ class NeptuneGraphDB(GraphDBInterface):
                         source_id, target_id, relationship_name = edge[0], edge[1], edge[2]
                         properties = edge[3] if len(edge) > 3 else {}
                         await self.add_edge(source_id, target_id, relationship_name, properties)
-                    except Exception:
+                    except Exception as edge_error:
                         logger.exception(f"Failed to add individual edge {edge[0]} -> {edge[1]}")
-                        continue
+                        failed_edges.append(((edge[0], edge[1]), edge_error))
 
         processed_count = 0
         for result in results.values():
             processed_count += result[0].get("edges_processed", 0) if result else 0
         logger.debug(f"Successfully processed {processed_count} edges in bulk operation")
+
+        if failed_edges:
+            raise RuntimeError(
+                f"Failed to add {len(failed_edges)} of {len(edges)} edges after bulk fallback"
+            ) from failed_edges[0][1]
+
+    async def delete_edge_triples(self, edges: list[EdgeIdentity]) -> None:
+        if not edges:
+            return
+        # DELETE r (not DETACH DELETE) removes only the matched relationships and
+        # preserves the endpoint nodes.
+        await self.query(
+            f"""
+            UNWIND $edges AS edge
+            MATCH (source:{self._GRAPH_NODE_LABEL})-[r]->(target:{self._GRAPH_NODE_LABEL})
+            WHERE id(source) = edge.source AND id(target) = edge.target
+                AND type(r) = edge.relationship
+            DELETE r
+            """,
+            {
+                "edges": [
+                    {
+                        "source": str(edge.source_id),
+                        "target": str(edge.target_id),
+                        "relationship": edge.relationship_name,
+                    }
+                    for edge in edges
+                ]
+            },
+        )
 
     async def delete_graph(self) -> None:
         """
@@ -788,6 +866,10 @@ class NeptuneGraphDB(GraphDBInterface):
             logger.error(f"Failed to check if graph is empty: {error_msg}")
             raise RuntimeError(f"Failed to check if graph is empty: {error_msg}") from e
 
+    async def get_graph_counts(self) -> tuple[int, int]:
+        """Count nodes and edges with one aggregation query."""
+        return await self._get_model_independent_graph_data()
+
     async def get_graph_metrics(self, include_optional: bool = False) -> dict[str, Any]:
         """
         Fetch metrics and statistics of the graph, possibly including optional details.
@@ -876,7 +958,7 @@ class NeptuneGraphDB(GraphDBInterface):
             logger.exception(
                 f"Failed to check edge existence {source_id} -> {target_id}: {error_msg}"
             )
-            return False
+            raise RuntimeError(f"Failed to check edge existence: {error_msg}") from e
 
     async def has_edges(self, edges: list[EdgeData]) -> list[EdgeData]:
         """
@@ -1329,7 +1411,9 @@ class NeptuneGraphDB(GraphDBInterface):
         projection is not supported in Neptune Anlaytics.
         """
 
-    async def get_filtered_graph_data(self, attribute_filters: list[dict[str, list]]):
+    async def get_filtered_graph_data(
+        self, attribute_filters: list[dict[str, list]], *, include_edges: bool = True
+    ):
         """
         Fetch nodes and edges filtered by specific attribute criteria.
 
@@ -1371,6 +1455,9 @@ class NeptuneGraphDB(GraphDBInterface):
             )
             for record in result_nodes
         ]
+
+        if not include_edges:
+            return nodes, []
 
         query_edges = f"""
            MATCH (n :{self._GRAPH_NODE_LABEL})-[r]->(m :{self._GRAPH_NODE_LABEL})

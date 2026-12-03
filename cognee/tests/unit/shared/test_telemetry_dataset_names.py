@@ -1,6 +1,12 @@
-"""Dataset names never leave the process in telemetry (SDK-739)."""
+"""Dataset names never leave the process in telemetry (SDK-739, SDK-775, FR-0001).
 
-import asyncio
+`Search API Endpoint Invoked` and `cognee.recall` carry the request's dataset
+names under ``datasets``; `cognee.remember` / `cognee.forget` carry one under
+``dataset_name`` and `cognee.push` / `cognee.export` under ``dataset``. Names
+are user-chosen and descriptive, so `send_telemetry` replaces each one with a
+keyed ``hmac:`` pseudonym; dataset ids pass through.
+"""
+
 import base64
 from typing import Any
 
@@ -78,17 +84,13 @@ def test_sanitizer_passes_uuid_shaped_string_value_through():
 async def test_send_telemetry_ships_fingerprints_not_names(monkeypatch, event_name):
     payloads: list[dict[str, Any]] = []
 
-    async def capture(payload: dict[str, Any]) -> None:
-        payloads.append(payload)
-
     monkeypatch.setenv("ENV", "prod")
     monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
-    monkeypatch.setattr(utils, "_send_telemetry_request", capture)
+    monkeypatch.setattr(utils._telemetry_sender, "enqueue", payloads.append)
     monkeypatch.setattr(utils, "get_anonymous_id", lambda: "anon")
     monkeypatch.setattr(utils, "get_persistent_id", lambda: "persistent")
 
     utils.send_telemetry(event_name, None, additional_properties={"datasets": NAMES})
-    await asyncio.sleep(0)
 
     assert len(payloads) == 1
     assert payloads[0]["properties"]["datasets"] == [
@@ -96,3 +98,50 @@ async def test_send_telemetry_ships_fingerprints_not_names(monkeypatch, event_na
     ]
     for name in NAMES:
         assert name not in repr(payloads[0])
+
+
+def test_sanitizer_masks_a_single_dataset_name_and_passes_an_id_through():
+    """remember/forget send ``dataset_name``, push/export send ``dataset`` — the
+    live 1.6.0 payloads carried both in clear. Same rule as the ``datasets`` list."""
+    dataset_id = "3f2c9a10-6b7d-4c1e-9a2b-8d5e4f6a7b8c"
+
+    out = utils._sanitize_nested_properties(
+        {"dataset_name": NAMES[0], "dataset": dataset_id, "dataset_id": dataset_id},
+        utils.TELEMETRY_CLEARTEXT_KEYS,
+    )
+
+    assert out["dataset_name"] == utils.telemetry_pseudonym(NAMES[0])
+    assert out["dataset"] == dataset_id
+    assert out["dataset_id"] == dataset_id
+
+
+def test_sanitizer_pseudonymizes_an_empty_dataset_name_like_any_other_string():
+    """forget() sends ``""`` when no dataset was given. Unlike upstream, which keeps it empty,
+    the fork's sanitizer pseudonymizes every non-allowlisted string; a constant keyed value
+    reveals nothing."""
+    out = utils._sanitize_nested_properties({"dataset_name": ""}, utils.TELEMETRY_CLEARTEXT_KEYS)
+
+    assert out["dataset_name"] == utils.telemetry_pseudonym("")
+
+
+@pytest.mark.parametrize(
+    ("event_name", "key"),
+    [
+        ("cognee.remember", "dataset_name"),
+        ("cognee.forget", "dataset_name"),
+        ("cognee.push", "dataset"),
+    ],
+)
+def test_send_telemetry_ships_a_pseudonym_for_a_single_dataset_name(monkeypatch, event_name, key):
+    payloads: list[dict[str, Any]] = []
+
+    monkeypatch.setenv("ENV", "prod")
+    monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
+    monkeypatch.setattr(utils._telemetry_sender, "enqueue", payloads.append)
+    monkeypatch.setattr(utils, "get_anonymous_id", lambda: "anon")
+    monkeypatch.setattr(utils, "get_persistent_id", lambda: "persistent")
+
+    utils.send_telemetry(event_name, None, additional_properties={key: NAMES[0]})
+
+    assert payloads[0]["properties"][key] == utils.telemetry_pseudonym(NAMES[0])
+    assert NAMES[0] not in repr(payloads[0])

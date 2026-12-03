@@ -29,8 +29,8 @@ jobs:
   digest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install duckdb
@@ -41,7 +41,7 @@ jobs:
           MOTHERDUCK_TOKEN: ${{ secrets.MOTHERDUCK_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
         run: python scripts/weekly_tickets/fetch_context.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digest
           path: digest.md
@@ -51,8 +51,8 @@ jobs:
     needs: digest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: digest
       - name: Install Claude Code
@@ -60,9 +60,15 @@ jobs:
       - name: Analyze and propose tickets
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        # digest.md is text typed by anonymous docs users: Claude gets no shell
+        # and no web access, reads only inside the checkout, and can write only
+        # its two output files, so it cannot change the script the next step runs.
         run: |
           claude -p "$(cat scripts/weekly_tickets/prompt.md)" \
-            --dangerously-skip-permissions \
+            --restricted \
+            --tools "Read,Grep,Glob,Write" \
+            --allowedTools "Read,Grep,Glob,Edit(proposals-report.md),Edit(proposals-issue.md)" \
+            --permission-prompts none \
             --output-format text
       - name: Shape issue section (tables, length cap)
         env:
@@ -74,7 +80,7 @@ jobs:
           else
             echo "_No proposals this week; see the run report._" > issue-baseline.md
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: proposals-baseline
           path: |
@@ -86,17 +92,18 @@ jobs:
     needs: digest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: digest
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install Claude Code and cognee
         run: |
           npm install -g @anthropic-ai/claude-code
-          pip install cognee cognee-cli
+          # cognee-cli is a command of the cognee package, not a package of its own.
+          pip install cognee
       - name: Install the cognee memory plugin
         # Adjust the marketplace/plugin name if it differs in your setup.
         run: |
@@ -111,6 +118,9 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        # digest.md is text typed by anonymous docs users: Claude gets no shell
+        # and no web access, reads only inside the checkout, and can write only
+        # its two output files, so it cannot change the script the next step runs.
         run: |
           {
             cat scripts/weekly_tickets/prompt.md
@@ -124,7 +134,10 @@ jobs:
             echo "answer."
           } > /tmp/prompt-cognee.md
           claude -p "$(cat /tmp/prompt-cognee.md)" \
-            --dangerously-skip-permissions \
+            --restricted \
+            --tools "Read,Grep,Glob,Write" \
+            --allowedTools "Read,Grep,Glob,Edit(proposals-report.md),Edit(proposals-issue.md)" \
+            --permission-prompts none \
             --output-format text
       - name: Shape issue section (tables, length cap)
         env:
@@ -136,7 +149,7 @@ jobs:
           else
             echo "_No proposals this week; see the run report._" > issue-cognee.md
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: proposals-cognee
           path: |
@@ -147,7 +160,7 @@ jobs:
     needs: [baseline, cognee-assisted]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - name: Open comparison issue (only step that writes to GitHub)

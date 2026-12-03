@@ -21,8 +21,11 @@ Resolution, by embedding provider:
   dependency); transformers is optional and only used for repos with no
   ``tokenizer.json``.
 * ollama / openai-compatible / custom / other -> an explicit
-  ``HUGGINGFACE_TOKENIZER`` override if set, otherwise the embedding model's own
-  HuggingFace repo.
+  ``HUGGINGFACE_TOKENIZER`` override if set; else ``TikTokenTokenizer`` when the
+  model is an OpenAI model tiktoken knows (``openai/text-embedding-3-large``
+  behind ``EMBEDDING_PROVIDER=custom``, or a gateway id such as
+  ``openrouter/openai/text-embedding-3-small``), resolved locally rather than
+  404ing on HuggingFace; otherwise the embedding model's own HuggingFace repo.
 
 Any failure to load a matching tokenizer falls back to TikToken and logs a
 warning. Resolution is advisory only and never raises: a wrong count is a
@@ -63,6 +66,23 @@ def _bare_model(model: str | None) -> str | None:
     return model.split("/", 1)[-1] if model and "/" in model else model
 
 
+def _tiktoken_model(model: str | None) -> str | None:
+    """The OpenAI model name tiktoken knows ``model`` by, or ``None``.
+
+    Every ``provider/`` tag is dropped (OpenAI model names carry no ``/``), so a
+    gateway id resolves too. Only tiktoken's name table is consulted; no encoding
+    is loaded.
+    """
+    from tiktoken.model import encoding_name_for_model
+
+    name = (model or "").rsplit("/", 1)[-1]
+    try:
+        encoding_name_for_model(name)
+    except KeyError:
+        return None
+    return name
+
+
 def _fastembed_hf_repo(model: str | None) -> str | None:
     """Return the HuggingFace repo whose tokenizer matches a fastembed model.
 
@@ -74,9 +94,11 @@ def _fastembed_hf_repo(model: str | None) -> str | None:
         return None
 
     try:
-        from fastembed import TextEmbedding
+        from cognee.infrastructure.databases.vector.embeddings.fastembed_models import (
+            fastembed_text_models,
+        )
 
-        supported = TextEmbedding.list_supported_models()
+        supported = fastembed_text_models()
     except Exception:
         # fastembed not installed here (e.g. CI unit tests): best-effort treat a
         # namespaced id as an HF repo, otherwise give up so the caller warns.
@@ -201,7 +223,19 @@ def resolve_embedding_tokenizer(
         )
 
     # ollama / openai-compatible / custom / other: an explicit HUGGINGFACE_TOKENIZER
-    # override wins, otherwise use the embedding model's own repo.
+    # override wins; else an OpenAI model name (the provider field never reaches
+    # litellm, so such a config embeds fine) is counted with TikToken instead of
+    # being looked up on HuggingFace; otherwise use the embedding model's own repo.
+    openai_model = None if huggingface_tokenizer else _tiktoken_model(model)
+    if openai_model:
+        return _load_or_tiktoken_fallback(
+            lambda: TikTokenTokenizer(
+                model=openai_model, max_completion_tokens=max_completion_tokens
+            ),
+            max_completion_tokens,
+            context=f"openai embedding model {model!r}",
+        )
+
     target = huggingface_tokenizer or model
     if not target:
         logger.warning(

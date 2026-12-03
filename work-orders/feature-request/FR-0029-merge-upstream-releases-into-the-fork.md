@@ -593,6 +593,52 @@ the rerun skips the 383 completed documents, or re-processes them.
 
 ---
 
+## Execution Log (2026-12-02)
+
+Phase 0 (history link, PR #17) and Phase 1 (rehearsal on a copy; production restored and compared
+`IDENTICAL`) are done. Phase 2 (merge `v1.6.11` into `sync/upstream-v1.6.11`) and Phase 3
+(verification) are done in the working tree; the commit, deploy and benchmark are not.
+
+### Resolution decisions
+
+- **Retired, upstream covers it:** LanceDB maintenance and its `LANCEDB_OPTIMIZE_*` settings; the UI
+  server-side default login (four routes) and `defaultUserPassword.ts`; `python-magic-bin`; cognify
+  contradiction settings. Listed in the register's "Fork changes retired" table.
+- **Kept over upstream:** FR-0001 HMAC telemetry (tests expect `hmac:`); no prefilled UI password;
+  FR-0007/FR-0019 strict ingest on top of upstream's `ACCEPT_LOCAL_FILE_PATH` gate; the embedding
+  pins; the hardened signout route.
+- **Rebuilt on upstream's structure:** FR-0025 progress and processing mode (`DataItemRunner`
+  `item_scope` hook, `plan_gliner_batch_size`); FR-0026 step timing (re-wrapped around upstream's
+  overlapped writes); `CLAUDE.md` (fork notice, import, "Fork additions").
+- **New fork changes (list in the PR):** `ACCEPT_LOCAL_FILE_PATH=true` in compose, the
+  `cognee_team.py` check table and two tests; `branch` passed through the documents-only path; the
+  strict preflight skips `literal_text` items; `remote_caller_scope` through `_deps` (no-op in API
+  mode); a deferred import in `save_data_item_to_storage.py` to break an import cycle.
+
+### Verification results
+
+| Check | Result |
+| ----- | ------ |
+| `uv lock --check`, `ruff check` on touched files | Pass; four pre-existing or upstream findings elsewhere |
+| Unit suite, local `.env` hidden | 17,282 passed, 21 failed: 14 missing OpenTelemetry packages, 1 keyless recall routing (passes with an LLM key), 1 `test_code_repo` (also fails on pre-merge `main`), the rest passed once stale tests were fixed |
+| `cognee-mcp` | 254 passed |
+| `cognee-frontend` (jest) | 9 suites / 52 tests fail, identical to upstream `v1.6.11` (`TextEncoder` in the Node/jsdom setup); 203 suites pass against 200 upstream |
+| `gitleaks` over 3,124 changed files | 32 findings, all in files identical to upstream; 0 in fork-authored files. Repeat `gitleaks git --log-opts="origin/main..HEAD"` after the commit |
+| `docker build` | `cognee-team:sync-v1.6.11` (`e614d9bfb486`); `cognee 1.6.11-local`, `ladybug 0.22.3`; extension digest matches the release |
+
+### Still to do
+
+1. Human: `git add`, commit the merge, repeat the gitleaks history scan, push `sync/upstream-v1.6.11`,
+   open the PR (body: rehearsal evidence, release-note findings, the new-fork-changes list above).
+2. Deploy `cognee-team:sync-v1.6.11` against the pre-sync backup state with `COGNEE_STEP_TIMING=true`
+   and the three `--source` flags; run `sync_baseline.py --compare`; run a `CHUNKS` search on
+   `cloudreach-IR-contracts`; ingest the `sync_canary` dataset.
+3. Run the `fr0026-clean-sample` N=16 benchmark (budget 1,057 s + 20%) and check `graph_edges` no
+   longer trends upward; record the result in the deployment guide.
+4. Merge the PR with a merge commit; update the register's size row; announce that squash and rebase
+   merging are off.
+5. Optional: delete the leftover `fr0026-sample` record (its graph file is invalid; pre-existing).
+
 ## References
 
 - [FR-0018](FR-0018-unify-fork-git-history-and-two-remote-sync-workflow.md): the history link

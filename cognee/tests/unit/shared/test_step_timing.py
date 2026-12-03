@@ -100,6 +100,8 @@ def test_add_data_points_keeps_its_signature_and_summary():
         "embed_triplets",
         "ctx",
         "graph_only",
+        "index_edges",
+        "replace_nodes",
     ]
     assert add_data_points.__task_summary__ == "Stored {n} data point(s)"
     assert inspect.iscoroutinefunction(add_data_points)

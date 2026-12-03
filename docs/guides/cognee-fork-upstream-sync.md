@@ -135,6 +135,30 @@ cut before the link (PR #17, 2026-12-02) still sit on the old history; merge `or
 before their next pull request. That merge changes no files, but it adds the upstream history to
 the branch.
 
+### Lessons from the first sync (`v1.6.11`, 2026-12-02)
+
+38 files conflicted. What recurs, and how it was settled:
+
+- **Restructured upstream files.** When upstream refactors a file the fork also edited
+  (`cognify.py`, `run_tasks.py`, `add_data_points.py`, `CLAUDE.md`), a hunk-by-hunk merge is
+  wrong. Start from upstream's file, then reapply the fork's delta (`git diff <base> HEAD -- file`)
+  at new anchors. `merge-tree` reports these as one huge hunk.
+- **Fork code that upstream now covers.** Upstream's own version wins and the fork change is listed
+  under "Fork changes retired" in the register (LanceDB compaction, the UI default login).
+- **Tests are half the work.** About a third of the conflicts and nearly all of the post-merge
+  failures were fork tests asserting old signatures or the fork's own rules (`hmac:` against
+  upstream's `fp:`). Update the expectation to the fork's intended behavior, not upstream's.
+- **Import cycles.** A new upstream import of a fork-touched module can close a cycle
+  (`save_data_item_to_storage` and `strict_ingest_preflight`). Use a deferred import in the
+  fork-owned side.
+- **Run tests with the repo's local `.env` hidden.** A developer `.env` is re-loaded mid-run and
+  injects strict-ingest roots and disabled auth, which fails dozens of tests depending on order.
+  Baseline any remaining failure against an export of the upstream tag
+  (`git archive v1.6.11 <dir> | tar -x -C <scratch>`) before blaming the merge.
+- **Order of work that held up:** config and lock files, docs, then leaf modules, then pipeline and
+  ingestion, then tests; `uv lock --check`, `ruff`, the unit suite, MCP and frontend suites,
+  `gitleaks` over the changed files, `docker build`.
+
 ## Keeping the Conflict Surface Small
 
 - Put new fork behavior in new files (new modules, new tests, new docs under `docs/guides/`)
@@ -142,8 +166,8 @@ the branch.
 - Do not edit upstream documentation (`README.md`, `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`,
   `cognee-mcp/README.md`, `docs/minimal-docker-compose.md`, `docs/docker-colima-setup.md`,
   `docs/how-to-guides/`). Document fork behavior in fork-only guides and link to them. The one
-  exception is the short fork pointer at the top of `CLAUDE.md` (FR-0022); keep it small and
-  registered in the divergence register as a conflict hotspot.
+  exception is `CLAUDE.md`, which upstream reduced to `@AGENTS.md`: the fork keeps a notice and a
+  "Fork additions" section there (FR-0022, FR-0025), and registers it as a conflict hotspot.
 - When an edit to an upstream file is unavoidable, keep it small, record it in the register, and
   reference the FR.
 - Offer `upstream-candidate` changes upstream. Each one accepted upstream removes a hotspot.

@@ -10,11 +10,15 @@ gets light stand-ins, so the process never imports ``cognee`` (FR-0016):
   server never reads;
 - ``JSONEncoder`` is the standard one, because API results come from
   ``response.json()`` and are already plain JSON;
-- remediation hints use the same fallback as cores that predate the table.
+- remediation hints use the same fallback as cores that predate the table;
+- ``remote_caller_scope`` does nothing, because the server-side path and database
+  gates it feeds live in the cognee core and an API-mode process holds none: the
+  API server applies its own gates to the request this process forwards.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -65,6 +69,10 @@ def _light_log_usage(
     return decorator
 
 
+def _light_remote_caller_scope() -> contextlib.AbstractContextManager[None]:
+    return contextlib.nullcontext()
+
+
 if API_MODE:
     JSONEncoder: type[json.JSONEncoder] = json.JSONEncoder
     REMEDIATION_MARKER = " Fix: "
@@ -73,6 +81,7 @@ if API_MODE:
     setup_logging = _light_setup_logging
     get_log_file_location = _light_get_log_file_location
     log_usage = _light_log_usage
+    remote_caller_scope = _light_remote_caller_scope
 else:
     from cognee.modules.storage.utils import JSONEncoder  # type: ignore[assignment]
 
@@ -85,6 +94,7 @@ else:
         REMEDIATION_MARKER = " Fix: "
         find_remediation = _fallback_find_remediation
 
+    from cognee.modules.operations import remote_caller_scope  # type: ignore[assignment]
     from cognee.shared.logging_utils import (  # type: ignore[assignment]
         get_log_file_location,
         get_logger,
@@ -100,5 +110,6 @@ __all__ = [
     "get_log_file_location",
     "get_logger",
     "log_usage",
+    "remote_caller_scope",
     "setup_logging",
 ]

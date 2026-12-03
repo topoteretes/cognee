@@ -39,6 +39,7 @@ from cognee.tasks.ingestion.resolve_data_directories import (
     list_local_directory_files,
     list_repository_documents,
 )
+from cognee.tasks.ingestion.save_data_item_to_storage import local_file_paths_accepted
 
 logger = get_logger(__name__)
 
@@ -59,7 +60,11 @@ def _local_files(item: Any, documents_only: bool = False) -> list[Path]:
 
     With ``documents_only`` a directory yields only the prose files that ingestion will take
     (``.md``, ``.mdx``, ``.html``); hashing every other file under a repository is wasted I/O.
+
+    Empty with the gate closed: the disk is never asked about a caller's item.
     """
+    if not local_file_paths_accepted():
+        return []
     if isinstance(item, (str, Path)):
         try:
             path = resolve_local_path(item, must_exist=True)
@@ -97,7 +102,8 @@ async def _origins(
     by_name: dict[tuple[str, str], str] = {}
     for item in items:
         if isinstance(item, DataItem):
-            if item.data_id is not None:
+            # Pinned items name their document; literal text is never a file.
+            if item.data_id is not None or item.literal_text:
                 continue
             item = item.data
         for path in _local_files(item, documents_only):

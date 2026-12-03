@@ -8,6 +8,7 @@ import sys
 from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from typing import Literal
 
 import fastmcp
 import uvicorn
@@ -32,6 +33,7 @@ try:
         get_log_file_location,
         get_logger,
         log_usage,
+        remote_caller_scope,
         setup_logging,
     )
 except ImportError:
@@ -43,6 +45,7 @@ except ImportError:
         get_log_file_location,
         get_logger,
         log_usage,
+        remote_caller_scope,
         setup_logging,
     )
 
@@ -275,6 +278,26 @@ def _get_cors_origins() -> list[str]:
     return [o.strip() for o in raw.split(",") if o.strip()]
 
 
+class RemoteCallerMiddleware:
+    """Run everything the HTTP app does as a remote caller's.
+
+    Over sse / streamable http every caller is treated as remote, whatever the
+    bind address, so the server-side path and database gates refuse what
+    they refuse an API request. Every ASGI scope is wrapped, lifespan
+    included: streamable http runs tool calls in tasks its session manager
+    starts from the lifespan, sse in the connection's request. The flag is set
+    from inside the app, so it does not depend on how the server or event
+    loop propagates context. The operation origin stays "mcp".
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        with remote_caller_scope():
+            await self.app(scope, receive, send)
+
+
 def _build_http_app(transport: str, host: str, path: str | None = None):
     """Build the ASGI app for an HTTP-family transport, guard and CORS included.
 
@@ -331,6 +354,7 @@ def _build_http_app(transport: str, host: str, path: str | None = None):
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(RemoteCallerMiddleware)
     return app
 
 
@@ -375,6 +399,7 @@ async def remember(
     background: bool = False,
     ontology_key: str | list[str] | None = None,
     self_improvement: bool = True,
+    node_set: list[str] | None = None,
 ) -> list:
     """Store data in memory.
 
@@ -428,6 +453,14 @@ async def remember(
         deadline shorter than ingestion takes. Ignored with session_id, which
         is already fast. Errors surface via cognify_status, not the return
         value.
+    node_set : list[str], optional
+        Node-set names to file the data under, the same names recall filters
+        on with node_name. Permanent memory tags the ingested data. With
+        session_id the first write that carries one pins it on the session;
+        later writes must repeat it or omit it, and a different set is
+        refused, so one session never spans two node sets. improve() keeps
+        the pinned set on everything it bridges from the session into the
+        graph. Used for per-project memory.
     """
     if content_base64 and data:
         return [
@@ -493,6 +526,7 @@ async def remember(
                 custom_prompt=custom_prompt,
                 ontology_key=ontology_key,
                 self_improvement=self_improvement,
+                node_set=node_set,
             ),
             dataset=dataset_name,
         )
@@ -522,6 +556,7 @@ async def remember(
                 custom_prompt=custom_prompt,
                 ontology_key=ontology_key,
                 self_improvement=self_improvement,
+                node_set=node_set,
             )
             status = result.get("status", "completed")
             if session_id:
@@ -548,6 +583,9 @@ async def recall(
     session_id: str | None = None,
     system_prompt: str | None = None,
     top_k: int = 15,
+    scope: str | None = None,
+    code_query: dict | None = None,
+    include_references: bool = False,
 ) -> list:
     """Search memory with auto-routing and session awareness.
 
@@ -567,8 +605,8 @@ async def recall(
         (answer written by an LLM): HYBRID_COMPLETION (the default when
         routing is off), GRAPH_COMPLETION, GRAPH_COMPLETION_COT,
         GRAPH_COMPLETION_CONTEXT_EXTENSION, GRAPH_COMPLETION_DECOMPOSITION,
-        GRAPH_SUMMARY_COMPLETION, RAG_COMPLETION, TRIPLET_COMPLETION,
-        TEMPORAL, AGENTIC_COMPLETION. Retrieval-only types (no LLM):
+        GRAPH_SUMMARY_COMPLETION, RAG_COMPLETION, TEMPORAL, BROAD,
+        AGENTIC_COMPLETION. Retrieval-only types (no LLM):
         CHUNKS, CHUNKS_LEXICAL, SUMMARIES, SKILLS, CODE. Other: CYPHER,
         NATURAL_LANGUAGE, CODING_RULES, GRAPH_REPORT, FEELING_LUCKY.
         An unknown name is rejected with a validation error.
@@ -582,6 +620,35 @@ async def recall(
         on the server.
     top_k : int
         Maximum results to return (default: 15).
+    scope : str, optional
+        Comma-separated memory sources to include: 'graph', 'session',
+        'session_first', 'trace', 'session_context', 'tools', 'code', 'all',
+        'auto'. Defaults to 'auto' (session first when session_id is set,
+        else graph). 'tools' and 'code' are explicit opt-in only. 'code' runs
+        a deterministic code-graph query and tags results source='code'.
+    code_query : dict, optional
+        'code' scope only: structured operation and arguments for the
+        deterministic code-graph query, e.g. {"operation": "query_facts",
+        "property": "language", "limit": 500}. Supported operations:
+        query_facts, explore, traverse, find_path, impact_analysis, insights,
+        architecture, delta, capabilities, search, neighbors, subgraph, flows,
+        hubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the
+        query text. Most operations take exact node names/IDs or structured
+        filters; search and ask take natural-language text.
+    include_references : bool
+        Show the ids `forget` needs to delete one stored item. Use it when
+        asked to forget something specific, then pass a data_id together
+        with its dataset_id to `forget`.
+        Each hit backed by stored data gets
+        `refs: data_id=..., dataset_id=..., document=...` lines, at most 5 per
+        hit, best match first. A chunk hit lists the one item its text came
+        from, and the default answer the items its `Evidence:` block cites. A
+        RAG or graph-completion answer lists every item in its context, and so
+        does the default answer when it falls back to graph completion (e.g.
+        no chunk index yet). To find one fact, prefer CHUNKS. Session hits
+        are not stored data and get no refs. With backend
+        access control off, ids are only shown when recall is scoped to a
+        single dataset.
 
     Returns a one-line memory-hit or empty-state summary followed by the original
     result text. Status markers do not count as hits. Empty-state checks are
@@ -591,6 +658,9 @@ async def recall(
         try:
             normalized_top_k = validate_top_k(top_k)
             dataset_list = parse_csv_list(datasets)
+            scope_list = parse_csv_list(scope)
+            if code_query is not None and not isinstance(code_query, dict):
+                raise ValueError("code_query must be a JSON object (dict).")
             results = await cognee_client.recall(
                 query_text=query,
                 search_type=search_type,
@@ -598,6 +668,9 @@ async def recall(
                 session_id=session_id,
                 system_prompt=system_prompt,
                 top_k=normalized_top_k,
+                scope=scope_list or None,
+                code_query=code_query,
+                include_references=include_references,
             )
             empty_state = recall_marker_state(results)
             items = recall_items(results)
@@ -625,6 +698,7 @@ async def recall(
                         json_encoder=JSONEncoder,
                         items=items,
                         empty_state=empty_state,
+                        include_references=include_references,
                     ),
                     _meta={
                         "cognee/memory": {
@@ -642,12 +716,84 @@ async def recall(
             return [types.TextContent(type="text", text=f"Error: {error_msg}")]
 
 
+@registry.tool(tags={DEFAULT_TAG})
+async def code_search(
+    operation: Literal[
+        "query_facts",
+        "explore",
+        "traverse",
+        "find_path",
+        "impact_analysis",
+        "insights",
+        "architecture",
+        "delta",
+        "capabilities",
+        "search",
+        "neighbors",
+        "subgraph",
+        "flows",
+        "hubs",
+        "ask",
+    ],
+    arguments: dict | None = None,
+    datasets: str | None = None,
+    query: str = "",
+    top_k: int = 15,
+) -> list:
+    """Search Cognee's indexed code graph with a structured operation.
+
+    This tool is for source-code structure, symbols, call/dependency paths,
+    impact, architecture, and index changes. It does not search conversational
+    memory. Choose an operation and pass its operation-specific fields in
+    ``arguments``. For example, use operation="query_facts" with
+    arguments={"kinds": ["module", "symbol"], "limit": 100}, or
+    operation="impact_analysis" with arguments={"seeds": ["UserService"]}.
+    For a question in plain words ("how does checkout work?"), use
+    operation="ask" with the question as ``query``: it returns matching
+    symbols, entry-point flows, their neighbourhood and file:line citations.
+
+    Parameters
+    ----------
+    operation : str
+        Code-graph operation: query_facts, explore, traverse, find_path,
+        impact_analysis, insights, architecture, delta, capabilities, search,
+        neighbors, subgraph, flows, hubs, or ask.
+    arguments : dict, optional
+        Operation-specific structured arguments. Do not include an "operation"
+        key here; select it with the operation parameter.
+    datasets : str, optional
+        Comma-separated Cognee dataset names containing indexed code.
+    query : str
+        Optional seed text, used by explore when no explicit seed is supplied
+        in arguments, and the text or question for search and ask.
+    top_k : int
+        Maximum number of results to return (default: 15).
+    """
+    code_arguments = arguments or {}
+    if "operation" in code_arguments:
+        return [
+            types.TextContent(
+                type="text",
+                text='Error: Select the operation with the "operation" parameter, not in arguments.',
+            )
+        ]
+    return await recall(
+        query=query,
+        search_type="CODE",
+        datasets=datasets,
+        top_k=top_k,
+        scope="code",
+        code_query={"operation": operation, **code_arguments},
+    )
+
+
 @registry.tool(tags={DEFAULT_TAG, MEMORY_TAG})
 async def forget(
     dataset: str | None = None,
     everything: bool = False,
     data_id: str | None = None,
     dataset_id: str | None = None,
+    clean_history: bool = False,
 ) -> list:
     """Delete data from memory.
 
@@ -663,20 +809,35 @@ async def forget(
         If true, delete ALL data across all datasets.
     data_id : str, optional
         UUID of a single data item to delete. Must be paired with `dataset`
-        or `dataset_id` so the owning dataset is unambiguous.
+        or `dataset_id` so the owning dataset is unambiguous. To find both,
+        call `recall` with include_references=true and copy them from the
+        `refs:` line of the hit to delete.
     dataset_id : str, optional
         UUID of the dataset to delete entirely, or to scope `data_id`.
+    clean_history : bool
+        If true, also delete the user's own search and recall history (in
+        every dataset) before the data is deleted; alone, with no target,
+        delete only the history. Default false: forgetting one item keeps the
+        history; forgetting a dataset or everything purges that data's
+        history regardless.
     """
     with redirect_stdout(sys.stderr):
         try:
-            if not dataset and not everything and not data_id and not dataset_id:
+            if (
+                not dataset
+                and not everything
+                and not data_id
+                and not dataset_id
+                and not clean_history
+            ):
                 return [
                     types.TextContent(
                         type="text",
                         text=(
                             "Error: Specify 'dataset' name or set 'everything' to true. "
                             "To remove a single item, pass 'data_id' with 'dataset' or "
-                            "'dataset_id'."
+                            "'dataset_id'. To delete only your search history, set "
+                            "'clean_history' to true."
                         ),
                     )
                 ]
@@ -704,10 +865,21 @@ async def forget(
                 everything=everything,
                 data_id=parsed_data_id,
                 dataset_id=parsed_dataset_id,
+                clean_history=clean_history,
             )
             status = result.get("status", "unknown") if isinstance(result, dict) else "completed"
             if everything:
                 text = f"All data deleted (status={status})."
+            elif clean_history and not dataset and not parsed_dataset_id:
+                # No target: the guards above let this through only for a history-only call.
+                text = f"Search history deleted (status={status})."
+            elif parsed_data_id and status == "not_found":
+                # The receipt says nothing existed for the id: a wrong id or an
+                # already-deleted item. Never word that as a deletion.
+                text = (
+                    f"Data item '{data_id}' was not found in dataset '{dataset or dataset_id}' "
+                    "(wrong id, or already deleted); nothing was deleted (status=not_found)."
+                )
             elif parsed_data_id:
                 text = f"Data item '{data_id}' deleted (status={status})."
             else:
@@ -723,7 +895,6 @@ async def forget(
 async def improve(
     dataset_name: str | None = None,
     session_ids: str | None = None,
-    node_name: str | None = None,
     build_global_context_index: bool = False,
     build_truth_subspace: bool = False,
 ) -> list:
@@ -738,8 +909,8 @@ async def improve(
     5. distill_sessions        - gated guidance becomes entity-anchored lessons
     6. update_user_preferences - ratings fold into preference weights
     7. build_truth_subspace    - opt-in (build_truth_subspace=True)
-    8. triplet_enrichment      - triplet embeddings, when the graph changed
-    9. global_context_index    - opt-in (build_global_context_index=True)
+    8. review_conflicts        - on unless IMPROVE_REVIEW_CONFLICTS=false; needs an LLM
+    9. global_context_index    - on unless IMPROVE_GLOBAL_CONTEXT_INDEX=false
 
     Stages 1-7 need session_ids and are skipped with `no_session_ids`
     otherwise. The reply lists every stage with its status (completed,
@@ -753,10 +924,8 @@ async def improve(
         detected.
     session_ids : str, optional
         Comma-separated session IDs to bridge into the permanent graph.
-    node_name : str, optional
-        Comma-separated entity names; restricts enrichment to those nodes.
     build_global_context_index : bool
-        Also build the global context index after enrichment.
+        Also build the global context index.
     build_truth_subspace : bool
         Also build the truth subspace from the sessions' distilled learnings
         (needs session_ids and a graph backend with truth state).
@@ -765,11 +934,9 @@ async def improve(
     with redirect_stdout(sys.stderr):
         try:
             session_list = parse_csv_list(session_ids)
-            node_list = parse_csv_list(node_name)
             result = await cognee_client.improve(
                 dataset_name=dataset_name,
                 session_ids=session_list,
-                node_name=node_list,
                 build_global_context_index=build_global_context_index,
                 build_truth_subspace=build_truth_subspace,
             )

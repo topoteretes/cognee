@@ -16,6 +16,10 @@ services:
       DATA_ROOT_DIRECTORY: /cognee-storage/data
       COGNEE_ALLOWED_LOCAL_FILE_ROOTS: /sources
       COGNEE_STRICT_INGEST_PATHS: "true"
+      # Upstream 1.6.7 refuses server-side paths from network callers unless this is set, and
+      # scripts/cognee_ingest.py posts the container path (/sources/...) to the API. The roots
+      # allowlist and strict ingest above stay the enforcing controls (FR-0029).
+      ACCEPT_LOCAL_FILE_PATH: "true"
       REQUIRE_AUTHENTICATION: "true"
       ENABLE_BACKEND_ACCESS_CONTROL: "true"
       HASH_API_KEY: "true"
@@ -50,11 +54,6 @@ services:
       # 2b0eac807 (ladybug 0.22.3; 0.19.0 charged each CHECKPOINT against this cap and a long cognify
       # hit "Maximum database size ... reached"). Accounting only, not memory.
       KUZU_MAX_DB_SIZE: ${KUZU_MAX_DB_SIZE:-137438953472}
-      # LanceDB table maintenance (FR-0026): compact a table every N writes (0 = off) and delete
-      # table versions older than this many seconds while doing so (0 = LanceDB's own 7 days).
-      # Same defaults as the code; set them in the shell that runs `cognee_team.py up`.
-      LANCEDB_OPTIMIZE_EVERY_N_WRITES: ${LANCEDB_OPTIMIZE_EVERY_N_WRITES:-20}
-      LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS: ${LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS:-300}
       # Opt-in: log the wall time of each store-step stage per chunk (FR-0026).
       COGNEE_STEP_TIMING: ${COGNEE_STEP_TIMING:-false}
       FALLBACK_LLM_PROVIDER: ""

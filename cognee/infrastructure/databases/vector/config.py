@@ -23,11 +23,6 @@ class VectorConfig(BaseSettings):
     - vector_db_name: The name of the vector database.
     - vector_db_key: The key for accessing the vector database.
     - vector_db_provider: The provider for the vector database.
-    - lancedb_optimize_every_n_writes: LanceDB only. Compact a table after this many writes to it
-      (0 turns maintenance off). Every upsert makes a new table version and data file, and the
-      per-write cost grows with them (FR-0026).
-    - lancedb_optimize_cleanup_older_than_seconds: LanceDB only. Old table versions older than this
-      are deleted when a table is compacted (0 keeps LanceDB's own 7-day retention).
     """
 
     vector_db_url: str = ""
@@ -41,19 +36,18 @@ class VectorConfig(BaseSettings):
     vector_db_host: str = ""
     vector_db_subprocess_enabled: bool = True
     vector_pool_args: str | None = None
-    lancedb_optimize_every_n_writes: int = 20
-    lancedb_optimize_cleanup_older_than_seconds: int = 300
+    # pgvector only: the number of hash partitions a new collection's table is
+    # created with (1 = one table, as before). See PGVectorAdapter.create_collection.
+    pgvector_collection_partitions: int = pydantic.Field(default=1, ge=1)
+    # Rows per vector write (one upsert per batch), ``VECTOR_WRITE_BATCH_SIZE``. Kept
+    # apart from the embedding request size: EmbeddingGateway embeds a batch larger
+    # than one request in provider-sized requests under the shared request concurrency
+    # limit. 128 measured best on pgvector (fewer statements and commits); larger
+    # batches stopped paying off and cost memory.
+    # Not part of ``to_dict()``, which only carries the engine-construction settings.
+    vector_write_batch_size: int = pydantic.Field(default=128, gt=0)
 
     model_config = SettingsConfigDict(extra="allow")
-
-    @pydantic.field_validator(
-        "lancedb_optimize_every_n_writes", "lancedb_optimize_cleanup_older_than_seconds"
-    )
-    @classmethod
-    def non_negative(cls, value: int) -> int:
-        if value < 0:
-            raise ValueError("must be 0 or greater")
-        return value
 
     @pydantic.model_validator(mode="after")
     def fill_derived(self):

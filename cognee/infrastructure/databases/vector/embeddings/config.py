@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,11 +23,18 @@ DEFAULT_EMBEDDING_MODEL = "openai/text-embedding-3-large"
 # What embeddings run on when nothing is configured and no usable LLM key
 # exists to reuse for the OpenAI default: a local CPU model (`fastembed`
 # extra), matching the local GLiNER extractor cognify picks in that state.
-# bge-small is the smallest download in the fastembed registry (67 MB) that
-# is a real retrieval model; its vector size is read from the registry so
-# the model is the only thing to change here.
+# pplx-embed-v1-0.6b (0.7 GB, 1024 dimensions, multilingual) replaced bge-small
+# (67 MB, 384 dimensions, English) and should provide better accuracy. It is not in
+# fastembed's own list: embeddings/fastembed_models.py registers it. Its vector
+# size is read from the registry. Datasets built with the previous default are
+# re-embedded by the reembed_local_default_embedding_model data migration.
 DEFAULT_LOCAL_EMBEDDING_PROVIDER = "fastembed"
-DEFAULT_LOCAL_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+DEFAULT_LOCAL_EMBEDDING_MODEL = "perplexity-ai/pplx-embed-v1-0.6b"
+# The chunk-token cap of the local default model when EMBEDDING_MAX_COMPLETION_TOKENS
+# is not set. The model reads 32,000 tokens, so without this chunks would grow to
+# DEFAULT_EMBEDDING_INPUT_CAP (4096), which a CPU embeds in about 14 s and 4 GB of
+# memory each (512 tokens: about 1 s). 512 is the budget the previous default had.
+DEFAULT_LOCAL_EMBEDDING_INPUT_CAP = 512
 
 
 class KeylessEmbedderNotInstalledError(CogneeConfigurationError):
@@ -63,9 +71,11 @@ def _resolve_embedding_dimensions(provider: str | None, model: str | None) -> in
 
     if provider_lower == "fastembed":
         try:
-            from fastembed import TextEmbedding
+            from cognee.infrastructure.databases.vector.embeddings.fastembed_models import (
+                fastembed_text_models,
+            )
 
-            for entry in TextEmbedding.list_supported_models():
+            for entry in fastembed_text_models():
                 if entry.get("model") in candidates:
                     # fastembed has shipped both `dim` and `embed_dim` over time
                     dim = entry.get("dim") or entry.get("embed_dim")
@@ -132,6 +142,11 @@ class EmbeddingConfig(BaseSettings):
     # so it has no effect on providers that don't recognize it. Configure via
     # the EMBEDDING_INPUT_TYPE env var.
     embedding_input_type: str | None = None
+    # Wire format of embedding responses. Unset: base64 on OpenAI's own API (much
+    # cheaper to parse), float everywhere else. "base64" opts any provider in except
+    # fastembed and ollama, which have no wire format; the first reply shows whether the
+    # route honours it. "float" opts out everywhere. See embeddings/encoding.py.
+    embedding_encoding_format: Literal["base64", "float"] | None = None
     # Rate-limiting for embedding requests. Lives here (not in LLMConfig) so the
     # knobs sit with the embedding settings they govern.
     embedding_rate_limit_enabled: bool = False
@@ -141,7 +156,10 @@ class EmbeddingConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="allow", populate_by_name=True)
 
     def model_post_init(self, context, /) -> None:
-        if self.embedding_dimensions is None:
+        # The embedding worker reports its own vector size; left unset, the engine
+        # takes it from the worker instead of from a registry or the fallback.
+        worker_reports_size = (self.embedding_provider or "").lower() == "embedding_worker"
+        if self.embedding_dimensions is None and not worker_reports_size:
             derived = _resolve_embedding_dimensions(self.embedding_provider, self.embedding_model)
             if derived is not None:
                 self.embedding_dimensions = derived
@@ -158,8 +176,11 @@ class EmbeddingConfig(BaseSettings):
                 )
                 self.embedding_dimensions = _FALLBACK_DIMENSIONS
 
+        # 32 is the most inputs one request may carry on common self-hosted
+        # servers (Text Embeddings Inference answers 422 above it), and the
+        # difference from the old 36 is not measurable on hosted providers.
         if not self.embedding_batch_size:
-            self.embedding_batch_size = 36
+            self.embedding_batch_size = 32
 
     def to_dict(self) -> dict:
         """
@@ -180,6 +201,7 @@ class EmbeddingConfig(BaseSettings):
             "embedding_max_completion_tokens": self.embedding_max_completion_tokens,
             "huggingface_tokenizer": self.huggingface_tokenizer,
             "embedding_input_type": self.embedding_input_type,
+            "embedding_encoding_format": self.embedding_encoding_format,
             "embedding_batch_size": self.embedding_batch_size,
             "embedding_max_concurrent_data_points": self.embedding_max_concurrent_data_points,
             "embedding_rate_limit_enabled": self.embedding_rate_limit_enabled,
@@ -204,8 +226,8 @@ def embedding_settings_configured(config) -> bool:
     )
 
 
-def resolve_embedding_defaults(config, llm_config) -> tuple[str | None, str | None, int | None]:
-    """Return the ``(provider, model, dimensions)`` the embedding engine runs with.
+def keyless_embedding_defaults_apply(config, llm_config) -> bool:
+    """True when embeddings run on the local fastembed default instead of the config.
 
     The OpenAI default embedder only works because ``LLM_API_KEY`` is reused
     for it. With no embedding setting configured and no usable LLM key, that
@@ -217,15 +239,36 @@ def resolve_embedding_defaults(config, llm_config) -> tuple[str | None, str | No
     """
     from cognee.modules.preflight import keyless_local_defaults_apply
 
-    if not embedding_settings_configured(config) and keyless_local_defaults_apply(llm_config):
-        dimensions = _resolve_embedding_dimensions(
-            DEFAULT_LOCAL_EMBEDDING_PROVIDER, DEFAULT_LOCAL_EMBEDDING_MODEL
-        )
+    return not embedding_settings_configured(config) and keyless_local_defaults_apply(llm_config)
+
+
+def resolve_embedding_names(config, llm_config) -> tuple[str | None, str | None]:
+    """The ``(provider, model)`` embeddings run with, without touching any registry.
+
+    Pure: the telemetry settings payload reports the embedder through this, so
+    it cannot raise ``KeylessEmbedderNotInstalledError`` — that stays with the
+    engine, in ``resolve_embedding_defaults``.
+    """
+    if keyless_embedding_defaults_apply(config, llm_config):
+        return DEFAULT_LOCAL_EMBEDDING_PROVIDER, DEFAULT_LOCAL_EMBEDDING_MODEL
+    return config.embedding_provider, config.embedding_model
+
+
+def resolve_embedding_defaults(config, llm_config) -> tuple[str | None, str | None, int | None]:
+    """Return the ``(provider, model, dimensions)`` the embedding engine runs with.
+
+    See ``keyless_embedding_defaults_apply`` for when the local default applies;
+    its vector size is read from fastembed's registry, so a missing ``fastembed``
+    surfaces here as ``KeylessEmbedderNotInstalledError``.
+    """
+    provider, model = resolve_embedding_names(config, llm_config)
+    if keyless_embedding_defaults_apply(config, llm_config):
+        dimensions = _resolve_embedding_dimensions(provider, model)
         if dimensions is None:
             # The registry lookup only fails when fastembed itself is absent.
             raise KeylessEmbedderNotInstalledError()
-        return DEFAULT_LOCAL_EMBEDDING_PROVIDER, DEFAULT_LOCAL_EMBEDDING_MODEL, dimensions
-    return config.embedding_provider, config.embedding_model, config.embedding_dimensions
+        return provider, model, dimensions
+    return provider, model, config.embedding_dimensions
 
 
 @lru_cache

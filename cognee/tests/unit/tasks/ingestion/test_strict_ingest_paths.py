@@ -332,7 +332,7 @@ async def test_remember_session_memory_is_not_preflighted(strict_sources_env):
 
     remember_impl = importlib.import_module("cognee.api.v1.remember.remember")
     user = SimpleNamespace(id=uuid.uuid4())
-    dataset = SimpleNamespace(id=uuid.uuid4())
+    dataset = SimpleNamespace(id=uuid.uuid4(), name="probe")
     with (
         patch.object(remember_impl, "_add_to_session", new=AsyncMock()) as add_to_session,
         patch.object(
