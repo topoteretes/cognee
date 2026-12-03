@@ -827,7 +827,8 @@ def _edge_bullet(
             # A chunk's contains edge is ranked like any other edge here (the mean of its
             # ends), not by the chunk's distance: every chunk about the entity is near a
             # question about it, so the chunk's distance would rank those mentions above
-            # the entity's own relations.
+            # the entity's own relations. The facts are ordered by this distance too, so
+            # a relation goes before a mention there as well.
             None if relationship == CONTAINS_RELATIONSHIP else relationship,
             display_value(source.get("type")),
             ranking.distances.get(display_value(source.get("id")) or ""),
