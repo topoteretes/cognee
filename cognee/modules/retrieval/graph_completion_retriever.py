@@ -8,6 +8,7 @@ from cognee.infrastructure.databases.unified import get_unified_engine
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.session.get_session_manager import get_session_manager
 from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge
+from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.graph.utils import resolve_edges_to_text
 from cognee.modules.graph.utils.convert_node_to_data_point import get_all_subclasses
 from cognee.modules.ontology.query_grounding import (
@@ -129,9 +130,15 @@ class GraphCompletionRetriever(BaseRetriever):
 
     @staticmethod
     def _get_vector_index_collections() -> list[str]:
-        """Collect vector index collection names from all DataPoint subclasses."""
+        """Collect vector index collection names from all DataPoint subclasses.
+
+        ``EdgeType`` is left out: its rows are edge texts, which are no longer embedded,
+        and a collection left from an earlier release would be read as node hits.
+        """
         collections = []
         for subclass in get_all_subclasses(DataPoint):
+            if subclass is EdgeType:
+                continue
             metadata = subclass.model_fields.get("metadata")
             if metadata is None:
                 continue

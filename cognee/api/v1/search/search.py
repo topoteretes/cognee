@@ -327,10 +327,10 @@ async def search(
         - CHUNKS, CHUNKS_LEXICAL, SUMMARIES and CODE make no LLM call; answering types add
           one, and the graph-completion variants, decomposition types and FEELING_LUCKY add
           more.
-        - **top_k**: Default 15, applied per dataset. HYBRID_COMPLETION gives each lane
-          `min(top_k, 10)`, so values above 10 do not widen it; set the lanes directly with
-          the `chunks_top_k` / `entities_top_k` / `facts_top_k` keys in
-          `retriever_specific_config` (not capped).
+        - **top_k**: Default 15, applied per dataset. HYBRID_COMPLETION gives it to each of
+          its lanes (chunks, entities, related facts); size one lane on its own with the
+          `chunks_top_k` / `entities_top_k` / `facts_top_k` keys in
+          `retriever_specific_config`.
         - **datasets**: Naming the datasets to search skips routing and searches only them.
     """
     # Before anything reads it: a blank session id is no session.

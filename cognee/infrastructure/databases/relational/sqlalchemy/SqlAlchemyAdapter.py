@@ -805,20 +805,11 @@ class SQLAlchemyAdapter:
                         gc.collect()
                         await asyncio.sleep(0.5)
             else:
-                async with self.engine.begin() as connection:
-                    # Create a MetaData instance to load table information
-                    metadata = MetaData()
-                    # Drop all tables from the public schema
-                    schema_list = ["public", "public_staging"]
-                    for schema_name in schema_list:
-                        # Load the schema information into the MetaData object
-                        await connection.run_sync(metadata.reflect, schema=schema_name)
-                        for table in metadata.sorted_tables:
-                            drop_table_query = text(
-                                f'DROP TABLE IF EXISTS {schema_name}."{table.name}" CASCADE'
-                            )
-                            await connection.execute(drop_table_query)
-                        metadata.clear()
+                from cognee.infrastructure.databases.postgres import drop_pg_schema_tables
+
+                # Drop all tables from the public schemas, one transaction per table.
+                for schema_name in ["public", "public_staging"]:
+                    await drop_pg_schema_tables(self.engine, schema_name)
 
         except Exception as e:
             logger.error(f"Error deleting database: {e}")

@@ -37,8 +37,9 @@ class VectorConfig(BaseSettings):
     vector_db_subprocess_enabled: bool = True
     vector_pool_args: str | None = None
     # pgvector only: the number of hash partitions a new collection's table is
-    # created with (1 = one table, as before). See PGVectorAdapter.create_collection.
-    pgvector_collection_partitions: int = pydantic.Field(default=1, ge=1)
+    # created with. 1 = one plain table, the layout of every collection created while
+    # that was the default. See PGVectorAdapter.create_collection.
+    pgvector_collection_partitions: int = pydantic.Field(default=16, ge=1)
     # Rows per vector write (one upsert per batch), ``VECTOR_WRITE_BATCH_SIZE``. Kept
     # apart from the embedding request size: EmbeddingGateway embeds a batch larger
     # than one request in provider-sized requests under the shared request concurrency
@@ -46,6 +47,11 @@ class VectorConfig(BaseSettings):
     # batches stopped paying off and cost memory.
     # Not part of ``to_dict()``, which only carries the engine-construction settings.
     vector_write_batch_size: int = pydantic.Field(default=128, gt=0)
+    # Collection name -> length of its vectors, ``VECTOR_COLLECTION_DIMENSIONS`` (JSON),
+    # for collections that keep only the first numbers of each vector. Empty: every
+    # collection keeps the embedding model's length. See ``collection_vector_length``.
+    # Not part of ``to_dict()``: it does not change which engine is built.
+    vector_collection_dimensions: dict[str, int] = pydantic.Field(default_factory=dict)
 
     model_config = SettingsConfigDict(extra="allow")
 
@@ -63,6 +69,19 @@ class VectorConfig(BaseSettings):
         elif provider == "turso" and vector_dataset_database_handler in ("lancedb", "turso"):
             self.vector_dataset_database_handler = "turso"
         return self
+
+    @pydantic.field_validator("vector_collection_dimensions")
+    @classmethod
+    def check_collection_dimensions(cls, lengths: dict[str, int]) -> dict[str, int]:
+        """Refuse an entry that cannot name a collection or a length below 1.
+
+        Whether a length fits the embedding model is checked when a vector engine is
+        built (``require_collection_lengths_apply``): the model is known there.
+        """
+        from .collection_vector_length import check_collection_dimensions_setting
+
+        check_collection_dimensions_setting(lengths)
+        return lengths
 
     @pydantic.model_validator(mode="after")
     def parse_vector_pool_args(self):

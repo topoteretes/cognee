@@ -36,6 +36,7 @@ from cognee_db_workers.lancedb_protocol import (
     OP_TABLE_PRUNE_VERSIONS,
     OP_TABLE_QUERY_EXECUTE,
     OP_TABLE_RELEASE,
+    OP_TABLE_REWRITE_VECTOR_PRECISION,
     OP_TABLE_SCHEMA,
     OP_TABLE_TO_ARROW,
     OP_TABLE_VECTOR_SEARCH_EXECUTE,
@@ -263,9 +264,14 @@ class RemoteLanceDBTable:
         except Exception:
             logger.debug("Ignoring exception in RemoteLanceDBTable.__del__", exc_info=True)
 
-    async def count_rows(self) -> int:
+    async def count_rows(self, filter: str | None = None) -> int:
+        """Mirrors ``lancedb.AsyncTable.count_rows`` (an optional SQL filter)."""
         resp = await self._session.call_async(
-            Request(op=OP_TABLE_COUNT_ROWS, handle_id=self.handle_id)
+            Request(
+                op=OP_TABLE_COUNT_ROWS,
+                handle_id=self.handle_id,
+                args=() if filter is None else (filter,),
+            )
         )
         return int(resp.result)
 
@@ -373,6 +379,20 @@ class RemoteLanceDBTable:
                     "required": sorted(required),
                     "batch_size": batch_size,
                 },
+            ),
+            timeout=None,
+        )
+        return resp.result
+
+    async def rewrite_vector_precision(self, value_type: str) -> dict:
+        """Mirrors ``lancedb_vector_precision.rewrite_vector_precision`` on the worker's
+        handle. Sent without a deadline: it rewrites the whole table and is not safe to
+        re-issue while the first attempt still runs."""
+        resp = await self._session.call_async(
+            Request(
+                op=OP_TABLE_REWRITE_VECTOR_PRECISION,
+                handle_id=self.handle_id,
+                args=(value_type,),
             ),
             timeout=None,
         )

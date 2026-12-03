@@ -8,6 +8,7 @@ from cognee.infrastructure.databases.utils.engine_cache_ops import EngineCacheOp
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.lru_cache import DATABASE_MAX_LRU_CACHE_SIZE
 
+from .collection_vector_length import require_collection_lengths_apply
 from .embeddings import EmbeddingGateway, get_embedding_engine
 from .supported_databases import supported_databases
 
@@ -165,6 +166,12 @@ def _create_vector_engine(
         An instance of the corresponding database adapter class for the specified provider.
     """
     embedding_engine = EmbeddingGateway(get_embedding_engine())
+    require_collection_lengths_apply(
+        vector_db_provider,
+        in_tree=vector_db_provider not in supported_databases,
+        # Asked only when the setting names a collection.
+        model_length=lambda: embedding_engine.get_vector_size(),
+    )
 
     if vector_db_provider in supported_databases:
         adapter = supported_databases[vector_db_provider]

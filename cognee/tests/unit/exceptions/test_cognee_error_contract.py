@@ -104,8 +104,8 @@ SAMPLE_ARGUMENTS = {
     "expected": "sample-org/required-model",
     "served": "sample-org/served-model",
     # PgvectorVersionError: the server's pgvector version vs the minimum the adapter needs.
-    "installed": "0.6.2",
-    "required": "0.7.0",
+    "installed": "0.7.4",
+    "required": "0.8.0",
     "value": 1,
 }
 
