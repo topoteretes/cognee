@@ -408,6 +408,7 @@ async def cognify(
     summary_method: Literal["llm", "from_extraction"] | None = None,
     early_chunk_indexing: bool | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    fail_if_busy: bool = False,
     **kwargs,
 ):
     """
@@ -428,6 +429,11 @@ async def cognify(
         - **Data Added**: Must have data previously added via `cognee.add()`
         - **Vector Database**: Must be accessible for embeddings storage
         - **Graph Database**: Must be accessible for relationship storage
+
+    With ``fail_if_busy=True`` the call does not wait for a run (add, improve,
+    another cognify, ...) already holding the dataset's lock: it raises
+    ``DatasetPipelineBusyError`` (HTTP 503) so the caller can back off and
+    retry, instead of blocking for the whole pass.
 
     Input Requirements:
         - **Datasets**: Must contain data previously added via `cognee.add()`
@@ -969,6 +975,7 @@ async def cognify(
                 data_cache=data_cache,
                 data_item_executor=data_item_executor,
                 extras={"graph_extractor": resolved_extractor},
+                fail_if_busy=fail_if_busy,
                 # Reconcile the structure document sources describe, also when an
                 # item failed: one bad page must not freeze the tree of the rest.
                 after_items_ran=reconcile_document_structure,
