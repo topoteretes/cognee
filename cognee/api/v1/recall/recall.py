@@ -92,11 +92,12 @@ def _ambiguous_code_entry(
 ) -> ResponseCodeEntry:
     """The code entry for a name the graph has in several places (SDK-1894).
 
-    ``marker`` is ``CodeSeedNotFoundError.marker()`` of an ambiguous name:
-    ``code`` ``"ambiguous"``, ``operation``, ``seeds``, ``candidates``
-    (``seed``, ``name``, ``repo``) and ``candidates_total``. The entry carries
-    it as ``raw``, so a caller can tell an ambiguous name from one the graph
-    does not have and ask again by a candidate's name and repo.
+    ``marker`` is ``CodeSeedNotFoundError.marker()`` of an ambiguous explore
+    name: ``code`` ``"ambiguous"``, ``operation``, ``seeds``, ``candidates``
+    (``seed``, ``id``, ``name``, ``kind``, ``file``, ``repo``) and
+    ``candidates_total``. The entry carries it as ``raw``, so a caller can tell
+    an ambiguous name from one the graph does not have and ask again by a
+    candidate's ``id``.
     """
     return ResponseCodeEntry(
         kind=SearchResultKind.CODE,
@@ -663,14 +664,16 @@ async def recall(
             (which is never implied by ``"auto"`` or ``"all"``); results are
             tagged ``source="code"``. A name the code graph does not have, a
             dataset without a code graph, or flows on a graph without them
-            contribute nothing rather than failing the recall. A name that
-            matches several nodes returns one ``source="code"`` entry whose
-            ``raw`` has ``code="ambiguous"``, ``operation``, ``seeds`` (the
-            ambiguous names), ``candidates`` (``seed``, ``name``, ``repo``;
-            the 10 most referenced per name, every one with
+            contribute nothing rather than failing the recall. An ``explore``
+            name (also the default without ``code_query``) that matches
+            several nodes returns one ``source="code"`` entry whose ``raw``
+            has ``code="ambiguous"``, ``operation``, ``seeds`` (the ambiguous
+            name), ``candidates`` (``seed``, ``id``, ``name``, ``kind``,
+            ``file``, ``repo``; the 10 most referenced, every one with
             ``"all_candidates": True`` in ``code_query``) and
-            ``candidates_total`` (per name); ask again with a candidate's
-            ``name`` and ``repo`` in place of its seed.
+            ``candidates_total``; ask again with
+            ``{"operation": "explore", "id": <candidate id>}``. Other
+            operations contribute nothing for an ambiguous name.
 
     Returns:
         One merged list, lane by lane in the resolved source order (``"session_first"``
@@ -1298,11 +1301,11 @@ async def recall(
                 except CodeSeedNotFoundError as error:
                     # A seed the code graph cannot resolve means "no code facts
                     # for this prompt", not an error — the lane contributes
-                    # nothing, like an empty session lane. An ambiguous name is
-                    # the exception: the nodes it may mean come back, so the
-                    # caller can ask again by id. Invalid operations or
+                    # nothing, like an empty session lane. An ambiguous explore
+                    # name is the exception: the nodes it may mean come back,
+                    # so the caller can ask again by id. Invalid operations or
                     # arguments still raise: those are caller bugs.
-                    if error.error_code != "ambiguous":
+                    if not error.lists_candidates:
                         return []
                     single_id = (
                         str(search_dataset_ids[0])
@@ -1320,8 +1323,8 @@ async def recall(
                         # Multi-dataset searches soften per-dataset seed misses
                         # into marker payloads; they carry no facts, so drop
                         # them here for the same reason as the except above,
-                        # except an ambiguous name's candidates.
-                        if isinstance(completion, dict) and completion.get("code") == "ambiguous":
+                        # except an ambiguous explore name's candidates.
+                        if isinstance(completion, dict) and "candidates" in completion:
                             tagged.append(
                                 _ambiguous_code_entry(
                                     completion,

@@ -273,13 +273,24 @@ async def test_tools_trigger_on_empty_treats_an_ambiguous_code_name_as_empty(
         )
 
     async def ambiguous(**kwargs):
-        raise CodeSeedNotFoundError(
+        error = CodeSeedNotFoundError(
             "CODE explore seed name 'remember' is ambiguous; use an exact id or repo.",
             code="ambiguous",
             param="name",
             seeds=["remember"],
-            candidates=[{"seed": "remember", "name": "pkg/api.remember", "repo": "r"}],
+            candidates=[
+                {
+                    "seed": "remember",
+                    "id": "n1",
+                    "name": "pkg/api.remember",
+                    "kind": "symbol",
+                    "file": "pkg/api.py",
+                    "repo": "r",
+                }
+            ],
         )
+        error.operation = "explore"
+        raise error
 
     monkeypatch.setattr(text_to_sql_mod, "run_text_to_sql", fake_run)
     monkeypatch.setattr(search_methods, "authorized_search", ambiguous)

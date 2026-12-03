@@ -165,8 +165,22 @@ async def test_softened_per_dataset_seed_misses_are_dropped(captured_search):
 
 
 CANDIDATES = [
-    {"seed": "remember", "name": "pkg/api.remember", "repo": "r"},
-    {"seed": "remember", "name": "pkg/cli.remember", "repo": "r"},
+    {
+        "seed": "remember",
+        "id": "n1",
+        "name": "pkg/api.remember",
+        "kind": "symbol",
+        "file": "pkg/api.py",
+        "repo": "r",
+    },
+    {
+        "seed": "remember",
+        "id": "n2",
+        "name": "pkg/cli.remember",
+        "kind": "symbol",
+        "file": "pkg/cli.py",
+        "repo": "r",
+    },
 ]
 
 
@@ -211,6 +225,34 @@ async def test_an_ambiguous_name_returns_its_candidates(captured_search):
         "candidates": CANDIDATES,
         "candidates_total": {"remember": 2},
     }
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_name_outside_explore_still_returns_nothing(captured_search):
+    """Only explore lists candidates: other operations keep returning nothing."""
+    captured_search["results"]["value"] = ambiguous_error("traverse")
+    results = await recall(
+        "remember",
+        scope=["code"],
+        code_query={"operation": "traverse", "start": "remember"},
+        dataset_ids=[uuid4()],
+        user=SimpleNamespace(id=uuid4()),
+    )
+    assert results == []
+
+    captured_search["results"]["value"] = [
+        code_payload(ambiguous_error("traverse").marker()),
+        code_payload({"nodes": [{"name": "remember"}]}),
+    ]
+    results = await recall(
+        "remember",
+        scope=["code"],
+        code_query={"operation": "traverse", "start": "remember"},
+        dataset_ids=[uuid4(), uuid4()],
+        user=SimpleNamespace(id=uuid4()),
+    )
+    assert results
+    assert all(not entry.raw.get("seed_not_found") for entry in results)
 
 
 @pytest.mark.asyncio

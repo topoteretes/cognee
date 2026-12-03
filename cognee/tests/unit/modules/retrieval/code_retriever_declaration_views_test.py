@@ -243,20 +243,34 @@ async def test_two_same_named_symbols_stay_ambiguous():
     with pytest.raises(CodeSeedNotFoundError) as error:
         await _run({"operation": "explore", "name": MODEL}, facts=facts)
     assert (error.value.error_code, error.value.status_code) == ("ambiguous", 422)
-    # The tied nodes come as data too, one per name and repo (SDK-1894): the
-    # storage twin of each class is the same declaration, not another choice.
+    # The tied nodes come as data too, one per node (SDK-1894): the storage
+    # twin of each class is the same declaration, not another choice.
     expected = [
-        {"seed": MODEL, "name": MODEL, "repo": "admin"},
-        {"seed": MODEL, "name": MODEL, "repo": REPO},
+        {
+            "seed": MODEL,
+            "id": _id("symbol", MODEL, repo),
+            "name": MODEL,
+            "kind": "symbol",
+            "file": MODEL_FILE,
+            "repo": repo,
+        }
+        for repo in ("admin", REPO)
     ]
     assert error.value.candidates == expected
     assert (error.value.operation, error.value.seeds) == ("explore", [MODEL])
     assert error.value.candidates_total == {MODEL: 2}
+    assert error.value.marker()["candidates"] == expected
 
+    # Only explore lists them: subgraph's ambiguous miss reports as before.
     with pytest.raises(CodeSeedNotFoundError) as error:
         await _run({"operation": "subgraph", "seeds": [MODEL]}, facts=facts)
     assert error.value.error_code == "ambiguous"
-    assert error.value.candidates == expected
+    assert error.value.marker() == {
+        "seed_not_found": True,
+        "error": str(error.value),
+        "code": "ambiguous",
+        "param": "seeds",
+    }
 
     with pytest.raises(CodeSeedNotFoundError) as error:
         await _run({"operation": "explore", "name": "NoSuchModel"}, facts=facts)
@@ -300,59 +314,67 @@ async def test_a_same_named_storage_from_another_file_stays_ambiguous():
 
 
 @pytest.mark.asyncio
-async def test_an_ambiguous_name_records_its_own_seed_whatever_the_field():
-    """SDK-1894: the seed is the ambiguous term, read where it is resolved."""
+async def test_only_an_ambiguous_explore_name_lists_its_candidates():
+    """SDK-1894: explore (also without code_query) lists them; other operations do not."""
     facts = [*_model(), *_model("admin")]
-    for config, operation in (
-        ({"operation": "traverse", "start": MODEL}, "traverse"),
-        ({"operation": "impact_analysis", "targets": [MODEL]}, "impact_analysis"),
-        ({"operation": "find_path", "from": MODEL, "to": "NoSuchModel"}, "find_path"),
-        ({"operation": "explore", "focus": MODEL}, "explore"),
-        ({}, "explore"),
+    for config in (
+        {"operation": "explore", "name": MODEL},
+        {"operation": "explore", "focus": MODEL},
+        {},
+    ):
+        with pytest.raises(CodeSeedNotFoundError) as error:
+            await _run(config, query=MODEL, facts=facts)
+        marker = error.value.marker()
+        assert (marker["code"], marker["operation"], marker["seeds"]) == (
+            "ambiguous",
+            "explore",
+            [MODEL],
+        )
+        assert {candidate["repo"] for candidate in marker["candidates"]} == {REPO, "admin"}
+
+    for config in (
+        {"operation": "traverse", "start": MODEL},
+        {"operation": "impact_analysis", "targets": [MODEL]},
+        {"operation": "find_path", "from": MODEL, "to": "NoSuchModel"},
     ):
         with pytest.raises(CodeSeedNotFoundError) as error:
             await _run(config, query=MODEL, facts=facts)
         assert error.value.error_code == "ambiguous"
-        assert (error.value.operation, error.value.seeds) == (operation, [MODEL])
-        assert {candidate["seed"] for candidate in error.value.candidates} == {MODEL}
+        assert "candidates" not in error.value.marker()
 
 
 @pytest.mark.asyncio
-async def test_candidates_rank_by_references_and_keep_ten_per_name():
+async def test_candidates_rank_by_references_and_keep_ten():
     repos = [f"r{index:02d}" for index in range(11)]
-    # The controller in REPO calls REPO's model and relation: the most referenced.
+    # The controller in REPO calls REPO's model: the most referenced.
     facts = [*_app(), *_model(), *(fact for repo in repos for fact in _model(repo))]
 
     with pytest.raises(CodeSeedNotFoundError) as error:
-        await _run({"operation": "subgraph", "seeds": [MODEL, RELATION]}, facts=facts)
+        await _run({"operation": "explore", "name": MODEL}, facts=facts)
     candidates = error.value.candidates
-    assert error.value.seeds == [MODEL, RELATION]
-    assert error.value.candidates_total == {MODEL: 12, RELATION: 12}
-    for seed in (MODEL, RELATION):
-        own = [candidate for candidate in candidates if candidate["seed"] == seed]
-        assert len(own) == 10
-        assert own[0]["repo"] == REPO
-    # The message keeps naming at most 10 nodes per name, as before.
-    assert str(error.value).count("id=") <= 20
+    assert error.value.candidates_total == {MODEL: 12}
+    assert len(candidates) == 10
+    assert candidates[0]["id"] == USER
+    # The message keeps naming at most 10 nodes, as before.
+    assert str(error.value).count("id=") <= 10
 
     with pytest.raises(CodeSeedNotFoundError) as error:
-        await _run({"operation": "subgraph", "seeds": [MODEL], "all_candidates": True}, facts=facts)
+        await _run({"operation": "explore", "name": MODEL, "all_candidates": True}, facts=facts)
     assert len(error.value.candidates) == 12
     assert {candidate["repo"] for candidate in error.value.candidates} == {REPO, *repos}
 
 
 @pytest.mark.asyncio
-async def test_an_ambiguous_and_an_unknown_seed_report_the_ambiguous_ones_candidates():
-    facts = [*_model(), *_model("admin")]
+async def test_a_candidate_id_picks_a_node_its_name_and_repo_cannot():
+    """Two nodes with one name in one repo: each is a candidate, and its id resolves."""
+    facts = [*_model(storage_file="database/migrations/2024_01_01_create_users_table.php")]
 
     with pytest.raises(CodeSeedNotFoundError) as error:
-        await _run({"operation": "subgraph", "seeds": [MODEL, "NoSuchModel"]}, facts=facts)
-    assert error.value.error_code == "ambiguous"
-    assert error.value.seeds == [MODEL]
-    assert {candidate["repo"] for candidate in error.value.candidates} == {REPO, "admin"}
-    assert "NoSuchModel" in str(error.value)
+        await _run({"operation": "explore", "name": MODEL, "repo": REPO}, facts=facts)
+    candidates = error.value.candidates
+    assert {candidate["id"] for candidate in candidates} == {USER, USER_STORAGE}
+    assert error.value.candidates_total == {MODEL: 2}
 
-    picked = await _run(
-        {"operation": "subgraph", "seeds": [MODEL, "NoSuchModel"], "repo": "admin"}, facts=facts
-    )
-    assert [seed["id"] for seed in picked["seeds"]] == [_id("symbol", MODEL, "admin")]
+    for candidate in candidates:
+        explored = await _run({"operation": "explore", "id": candidate["id"]}, facts=facts)
+        assert explored["focus"]["id"] == candidate["id"]

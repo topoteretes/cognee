@@ -628,10 +628,10 @@ async def recall(
         query_facts, explore, traverse, find_path, impact_analysis, insights,
         architecture, delta, capabilities, search, neighbors, subgraph, flows,
         hubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the
-        query text. If a name matches several nodes, the result lists them as
-        candidates (name, repo; the 10 most referenced, or every one with
-        "all_candidates": true); call again with the name and repo of the one
-        you meant. Most operations take exact node names/IDs or structured
+        query text. If an 'explore' name matches several nodes, the result
+        lists them as candidates (id, name, kind, file, repo; the 10 most
+        referenced, or every one with "all_candidates": true); call again with
+        {"operation": "explore", "id": <the id you meant>}. Most operations take exact node names/IDs or structured
         filters; search and ask take natural-language text.
     include_references : bool
         Show the ids `forget` needs to delete one stored item. Use it when
@@ -770,9 +770,10 @@ async def code_search(
     ``arguments``. For example, use operation="query_facts" with
     arguments={"kinds": ["module", "symbol"], "limit": 100}, or
     operation="impact_analysis" with arguments={"targets": ["UserService"]}.
-    If a name matches several nodes, the result lists them as candidates
-    (name, repo; the 10 most referenced, or every one with "all_candidates":
-    true); call again with the name and repo of the one you meant.
+    If an "explore" name matches several nodes, the result lists them as
+    candidates (id, name, kind, file, repo; the 10 most referenced, or every
+    one with "all_candidates": true); call again with
+    operation="explore" and arguments={"id": <the id you meant>}.
     For a question in plain words ("how does checkout work?"), use
     operation="ask" with the question as ``query``: it returns matching
     symbols, entry-point flows, their neighbourhood and file:line citations.

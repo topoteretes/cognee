@@ -243,13 +243,17 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
     that one dataset cannot resolve is a per-dataset miss, not a bad request,
     so the search layer reports it per dataset instead of failing the call.
 
-    An ambiguous name carries ``error_code="ambiguous"``, ``seeds`` (the
-    ambiguous names) and ``candidates``: the nodes each name may mean, as
-    ``{seed, name, repo}`` (``name`` plus ``repo`` picks one node), most
-    referenced first. ``candidates_total`` counts every candidate per name;
-    the retriever keeps each name's first ``_LIMITS["candidates"]`` unless the
-    query sets ``all_candidates``. The message names at most 10 per name, in
-    the graph's stable order, as it always has. Any other miss has none.
+    An ambiguous name carries ``error_code="ambiguous"``. When ``resolve``
+    raises it, it also carries ``seeds`` (the ambiguous name) and
+    ``candidates``: the nodes the name may mean, one per node, as
+    ``{seed, id, name, kind, file, repo}`` (the fields of subgraph's
+    ``seeds_missing`` plus ``seed`` and ``repo``), most referenced first.
+    ``candidates_total`` counts them per name; the retriever keeps each name's
+    first ``_LIMITS["candidates"]`` unless the query sets ``all_candidates``.
+    Only an ``explore`` miss reports them (``lists_candidates``), since asking
+    again there takes the candidate's ``id``; other operations report an
+    ambiguous name as before. The message names at most 10 nodes, in the
+    graph's stable order, as it always has.
     """
 
     def __init__(
@@ -280,6 +284,11 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
                 top.append(candidate)
         self.candidates = top
 
+    @property
+    def lists_candidates(self) -> bool:
+        """An ambiguous explore name: the miss that reports its candidates."""
+        return self.error_code == "ambiguous" and self.operation == "explore"
+
     def marker(self) -> dict[str, Any]:
         """This miss as a per-dataset result: search's fan-out and recall's code lane."""
         marker: dict[str, Any] = {
@@ -289,7 +298,7 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
         }
         if self.error_param:
             marker["param"] = self.error_param
-        if self.error_code == "ambiguous":
+        if self.lists_candidates:
             marker.update(
                 operation=self.operation,
                 seeds=self.seeds,
@@ -912,18 +921,30 @@ class _CodeGraphSnapshot:
             )
         return best[0]
 
+    def candidate(self, node_id: str) -> dict[str, Any]:
+        """A node a name may mean, as subgraph's seeds_missing and an ambiguous name list it."""
+        node = self.nodes[node_id]
+        return {
+            "id": node_id,
+            "name": node.get("name"),
+            "kind": _KIND_BY_TYPE[str(node["type"])],
+            "file": self.file_of(node) or None,
+        }
+
     def candidates(self, term: str, node_ids: list[str]) -> list[dict[str, Any]]:
-        """The nodes an ambiguous term may mean, most referenced first, one per name and repo."""
+        """The nodes an ambiguous term may mean, one per node, most referenced first."""
         ranked = sorted(
             node_ids,
             key=lambda node_id: (-self.reference_count(node_id), self.node_sort_key(node_id)),
         )
-        listed: dict[tuple[Any, Any], dict[str, Any]] = {}
-        for node_id in ranked:
-            node = self.nodes[node_id]
-            name, repo = node.get("name"), node.get("repo") or None
-            listed.setdefault((name, repo), {"seed": term, "name": name, "repo": repo})
-        return list(listed.values())
+        return [
+            {
+                "seed": term,
+                **self.candidate(node_id),
+                "repo": self.nodes[node_id].get("repo") or None,
+            }
+            for node_id in ranked
+        ]
 
     def count_edges(
         self,
@@ -2638,17 +2659,11 @@ class CodeRetriever(BaseRetriever):
             if node_id not in seeds:
                 seeds.append(node_id)
         if not seeds:
-            # Any ambiguous name makes the miss ambiguous: picking its node is
-            # enough to run, and the names that do not exist go to seeds_missing.
-            ambiguous = [
-                error for _value, _kind, error in missing if error.error_code == "ambiguous"
-            ]
+            codes = {error.error_code for _value, _kind, error in missing}
             raise CodeSeedNotFoundError(
                 "; ".join(error.message for _value, _kind, error in missing),
-                code="ambiguous" if ambiguous else "not_found",
+                code="ambiguous" if codes == {"ambiguous"} else "not_found",
                 param="seeds",
-                seeds=[seed for error in ambiguous for seed in error.seeds],
-                candidates=[candidate for error in ambiguous for candidate in error.candidates],
             )
 
         # max_nodes counts the seeds too: past it, the later seeds are cut.
@@ -2760,15 +2775,7 @@ class CodeRetriever(BaseRetriever):
         return {
             "seed": value,
             "reason": error.error_code,
-            "candidates": [
-                {
-                    "id": node_id,
-                    "name": graph.nodes[node_id].get("name"),
-                    "kind": _KIND_BY_TYPE[str(graph.nodes[node_id]["type"])],
-                    "file": graph.file_of(graph.nodes[node_id]) or None,
-                }
-                for node_id in candidates[:5]
-            ],
+            "candidates": [graph.candidate(node_id) for node_id in candidates[:5]],
         }
 
     def _flows(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
@@ -2888,19 +2895,11 @@ class CodeRetriever(BaseRetriever):
                     f"[repo={graph.flows[flow_id].get('repo') or '-'}, id={flow_id}]"
                     for flow_id in matches[:10]
                 )
-                # Flows have no references to rank by: Enola's order.
-                listed: dict[tuple[Any, Any], dict[str, Any]] = {}
-                for flow_id in matches:
-                    name = graph.flows[flow_id].get("name")
-                    repo = graph.flows[flow_id].get("repo") or None
-                    listed.setdefault((name, repo), {"seed": term, "name": name, "repo": repo})
                 raise CodeSeedNotFoundError(
                     f"CODE flow name {term!r} is ambiguous; use an exact id or repo. "
                     f"Candidates: {choices}",
                     code="ambiguous",
                     param="name",
-                    seeds=[term],
-                    candidates=list(listed.values()),
                 )
         raise CodeSeedNotFoundError(f"CODE could not resolve flow name {term!r}.", param="name")
 

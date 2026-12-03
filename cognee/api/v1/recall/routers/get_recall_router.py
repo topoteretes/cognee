@@ -158,12 +158,13 @@ class RecallPayloadDTO(InDTO):
             "Omit to run the default 'explore' operation with the query text as seed. "
             "A name the code graph does not have, a dataset without a code graph, or "
             "flows on a graph without them contribute no results rather than failing "
-            "the recall. A name that matches several nodes returns one 'code' entry whose "
-            "raw has code='ambiguous', operation, seeds (the ambiguous names), candidates "
-            "(seed, name, repo; the 10 most referenced per name, or every one with "
-            '"all_candidates": true) and candidates_total (per name); ask again with a '
-            "candidate's name and repo in place of its seed. An unknown operation or invalid argument answers 422 with a "
-            "stable 'code' and 'param'."
+            "the recall. An 'explore' name (also the default) that matches several nodes "
+            "returns one 'code' entry whose raw has code='ambiguous', operation, seeds (the "
+            "ambiguous name), candidates (seed, id, name, kind, file, repo; the 10 most "
+            'referenced, or every one with "all_candidates": true) and candidates_total; '
+            'ask again with {"operation": "explore", "id": <candidate id>}. Other operations '
+            "contribute no results for an ambiguous name. An unknown operation or invalid "
+            "argument answers 422 with a stable 'code' and 'param'."
         ),
     )
     record_context_usage: bool = Field(
