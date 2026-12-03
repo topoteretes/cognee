@@ -60,6 +60,11 @@ setting does not cap process RAM: SQLite storage, parsed rows and document batch
 consume memory, and concurrent retrievals each own a separate store. The 256 MB batching
 budget and token and result-row limits are independent of this threshold.
 
+In a query over the store, `norm()` folds case and accents, and `LIKE` and
+`words()` read a space, hyphen, dash, slash or underscore between two letters or
+digits as the same thing, so `'%long term%'` also finds `long-term`. A separator
+anywhere else stays itself (`A-`, `-5`), and so does a pattern used with `ESCAPE`.
+
 ## The contract
 
 All retrievers subclass `BaseRetriever` (`base_retriever.py`) and implement three
