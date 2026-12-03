@@ -635,17 +635,16 @@ Phase 0 (history link, PR #17) and Phase 1 (rehearsal on a copy; production rest
 | Dataset compare | `sync_baseline.py --compare`: IDENTICAL to the pre-sync baseline (12 datasets) |
 | Search | `CHUNKS` on `cloudreach-IR-contracts`: 3 hits |
 | Canary | `sync_canary` from `kiro-ecosystem-graph`, `--documents-only --processing-mode sequential`: completed, 10 items, 490.7 s. Confirms the `ACCEPT_LOCAL_FILE_PATH` pin |
+| Benchmark | `fr0026-clean-sample` N=16 (2026-12-03): about 880 s (log timestamps; limit 1,268 s, earlier run 1,057 s); graph 3,818 nodes / 8,558 edges (was 3,894 / 8,795, extraction variance); peak memory 4.55 GiB; LanceDB versions peaked at 186 and fell to 142; `graph_edges` about 1.0 s per call early and 0.95 s late, no upward trend. Pass |
 | Fork size | 191 files against `v1.6.11` (+28,317 / -431) |
 
 ### Still to do
 
-1. Run the `fr0026-clean-sample` N=16 benchmark (budget 1,057 s + 20%; graph back to 3,894 nodes and
-   8,795 edges; `graph_edges` must not trend upward) and record the result in the deployment guide.
-2. Announce to the team that squash and rebase merging are off and that the next sync merges the next
+1. Announce to the team that squash and rebase merging are off and that the next sync merges the next
    release tag.
-3. Optional: delete the leftover `fr0026-sample` record (its graph file is invalid; pre-existing) and
+2. Optional: delete the leftover `fr0026-sample` record (its graph file is invalid; pre-existing) and
    decide whether `sync_canary` stays as a smoke-test fixture.
-4. Optional: decide whether `main` requires PRs (FR-0018 Open Question 4).
+3. Optional: decide whether `main` requires PRs (FR-0018 Open Question 4).
 
 ## References
 

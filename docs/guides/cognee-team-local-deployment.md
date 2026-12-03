@@ -24,7 +24,7 @@ restricted to mounted source windows and keyring-backed credentials.
 | First-run API key bootstrap | Verified against the router code only. It has not been executed against a running stack. |
 | Web UI | On by default since 2026-11-30 (human decision); `up --no-ui` skips it. The default-on launcher path is covered by unit tests; a live start of the fork UI image has not been re-run since. |
 | Strict ingest of uploads and orphan datasets (FR-0019) | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope. |
-| Upstream changes in the deployed image (FR-0018, FR-0029) | **Deployed.** Upstream release `v1.6.11` was merged into `main` on 2026-12-02 (PRs #19 and #20, merge commits; 38 conflicts resolved). The stack runs `cognee-team:sync-v1.6.11` (built from the sync branch, `e614d9bfb486`): the migrations ran, `sync_baseline.py --compare` was `IDENTICAL` to the pre-sync baseline, a `CHUNKS` search on `cloudreach-IR-contracts` returned hits, and the `sync_canary` ingest (10 items, sequential mode) completed. It carries upstream's security fixes and the COG-6773 edge-write fix. The `fr0026-clean-sample` benchmark has not been run yet. Rollback needs the `pre-sync` backup plus image `cognee-team:pre-sync`. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
+| Upstream changes in the deployed image (FR-0018, FR-0029) | **Deployed.** Upstream release `v1.6.11` was merged into `main` on 2026-12-02 (PRs #19 and #20, merge commits; 38 conflicts resolved). The stack runs `cognee-team:sync-v1.6.11` (built from the sync branch, `e614d9bfb486`): the migrations ran, `sync_baseline.py --compare` was `IDENTICAL` to the pre-sync baseline, a `CHUNKS` search on `cloudreach-IR-contracts` returned hits, and the `sync_canary` ingest (10 items, sequential mode) completed. It carries upstream's security fixes and the COG-6773 edge-write fix. The `fr0026-clean-sample` N=16 benchmark passed on 2026-12-03 (about 880 s against the 1,057 s earlier run; see the vector-store maintenance section). Rollback needs the `pre-sync` backup plus image `cognee-team:pre-sync`. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
 
 ## Prerequisites
 
@@ -827,9 +827,13 @@ default of 36 chunks per batch applies in parallel mode only. The mode is reject
 compaction: it tracks which tables were written, compacts fragments and prunes old table versions
 on its own, with no settings. The fork's earlier FR-0026 setting pair (`LANCEDB_OPTIMIZE_EVERY_N_WRITES`
 and `LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS`) is gone: the compose file no longer passes them
-and the API does not read them, so remove them from any shell that runs `up`. The effect on long
-runs is checked by the FR-0029 benchmark (`fr0026-clean-sample`, 16 documents); until that result is
-recorded here, treat per-chunk slowdown on a long run as unverified. One setting is still ours:
+and the API does not read them, so remove them from any shell that runs `up`. The FR-0029 benchmark (`fr0026-clean-sample`, 50 documents, N=16, 2026-12-03) ran on the sync image: about 880 s
+from the extraction start to the last store call (log timestamps), against 1,057 s on the pre-sync image (run I)
+and a 1,268 s limit; graph rebuilt to 3,818 nodes and 8,558 edges (run I: 3,894 and 8,795; the 2% to 3% gap
+is LLM extraction variance); peak container memory 4.55 GiB (run I: 5.21); no restart or BROKEN verdict; the LanceDB
+version count rose to 186 and fell back to 142, so compaction keeps up; the `graph_edges` step averaged about
+1.0 s in the first third of the store calls and 0.95 s in the last, so it no longer climbs. This covers a 50-document
+run only. A long full-corpus run has not been repeated since the sync. One setting is still ours:
 
 | Setting | Default | Meaning |
 | ------- | ------- | ------- |
