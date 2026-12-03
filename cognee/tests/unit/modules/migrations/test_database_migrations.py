@@ -799,7 +799,7 @@ def test_missing_default_graph_database_is_skipped_only_when_no_name_is_set(
     """Without GRAPH_DATABASE_NAME Postgres opens the database named after the user. When
     that database does not exist no release created tables in it, so there is nothing to
     convert. A database that is named and missing may be a mistyped name: that fails."""
-    from asyncpg.exceptions import InvalidCatalogNameError
+    InvalidCatalogNameError = pytest.importorskip("asyncpg.exceptions").InvalidCatalogNameError
 
     from cognee.modules.migrations import runner
 
@@ -817,7 +817,7 @@ def test_missing_default_graph_database_is_skipped_only_when_no_name_is_set(
 def test_another_error_fails_the_default_graph_when_no_name_is_set(monkeypatch):
     """Only a missing database is skipped: a refused login is a failure with or without
     GRAPH_DATABASE_NAME."""
-    from asyncpg.exceptions import InvalidPasswordError
+    InvalidPasswordError = pytest.importorskip("asyncpg.exceptions").InvalidPasswordError
 
     from cognee.modules.migrations import runner
 

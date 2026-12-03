@@ -531,9 +531,6 @@ async def _migrate_default_graph_store() -> dict | None:
     graph_config = get_graph_config()
     if graph_config.graph_database_provider not in ("postgres", "postgres_demo"):
         return None
-    # asyncpg comes with the Postgres extra, which this provider needs.
-    from asyncpg.exceptions import InvalidCatalogNameError
-
     from cognee.infrastructure.databases.graph.get_graph_engine import graph_engine_cache
     from cognee.modules.migrations.versions import postgres_graph_kg_tables
 
@@ -546,7 +543,8 @@ async def _migrate_default_graph_store() -> dict | None:
         if _is_postgres_demo(graph_engine):
             await postgres_graph_kg_tables.convert_schema(graph_engine.engine)
     except Exception as error:
-        if isinstance(error, InvalidCatalogNameError) and not graph_config.graph_database_name:
+        # SQLSTATE 3D000 is invalid_catalog_name: the database does not exist.
+        if getattr(error, "sqlstate", None) == "3D000" and not graph_config.graph_database_name:
             logger.info(
                 "No default graph database to convert: GRAPH_DATABASE_NAME is not set and "
                 "the database Postgres opens instead does not exist (%s).",
