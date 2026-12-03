@@ -48,12 +48,8 @@ async def test_id_scoring_reuses_embeddings_and_preserves_query_shapes(batch):
     await search.embed_and_retrieve_distances(
         query=None if batch else queries[0],
         query_batch=queries if batch else None,
-        collections=["Entity_name", search.edge_collection, "Missing_text", "Unrequested_text"],
-        ids_by_collection={
-            "Entity_name": ["far", "near"],
-            search.edge_collection: ["edge-type"],
-            "Missing_text": ["missing"],
-        },
+        collections=["Entity_name", "Missing_text", "Unrequested_text"],
+        ids_by_collection={"Entity_name": ["far", "near"], "Missing_text": ["missing"]},
     )
     engine.embedding_engine.embed_text.assert_awaited_once_with(queries)
     engine.search.assert_not_awaited()
@@ -62,25 +58,20 @@ async def test_id_scoring_reuses_embeddings_and_preserves_query_shapes(batch):
         assert call.kwargs["collection_name"] != "Unrequested_text"
         assert (
             call.kwargs["data_point_ids"]
-            == {
-                "Entity_name": ["far", "near"],
-                search.edge_collection: ["edge-type"],
-                "Missing_text": ["missing"],
-            }[call.kwargs["collection_name"]]
+            == {"Entity_name": ["far", "near"], "Missing_text": ["missing"]}[
+                call.kwargs["collection_name"]
+            ]
         )
     nodes = search.node_distances["Entity_name"]
-    edges = search.edge_distances
     if batch:
         assert search.query_list_length == 2
         assert [[row.id for row in rows] for rows in nodes] == [["far", "near"]] * 2
         assert [[row.score for row in rows] for rows in nodes] == [[1.0, 2.0], [0.0, 1.0]]
-        assert [[row.id for row in rows] for rows in edges] == [["edge-type"]] * 2
         assert search.node_distances["Missing_text"] == [[], []]
         assert search.node_distances["Unrequested_text"] == [[], []]
     else:
         assert [row.id for row in nodes] == ["far", "near"]
         assert [row.score for row in nodes] == [1.0, 2.0]
-        assert [row.id for row in edges] == ["edge-type"]
         assert search.node_distances["Missing_text"] == []
         assert search.node_distances["Unrequested_text"] == []
 
@@ -204,26 +195,20 @@ async def test_node_edge_vector_search_single_query_shape():
     mock_vector_engine.embedding_engine.embed_text = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
 
     node_results = [MockScoredResult("node1", 0.95), MockScoredResult("node2", 0.87)]
-    edge_results = [MockScoredResult("edge1", 0.92)]
-
-    def search_side_effect(*args, **kwargs):
-        collection_name = kwargs.get("collection_name")
-        if collection_name == "EdgeType_relationship_name":
-            return edge_results
-        return node_results
-
-    mock_vector_engine.search = AsyncMock(side_effect=search_side_effect)
+    mock_vector_engine.search = AsyncMock(return_value=node_results)
 
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
-    collections = ["Entity_name", "EdgeType_relationship_name"]
+    collections = ["Entity_name", "TextSummary_text"]
 
     await vector_search.embed_and_retrieve_distances(
         query="test query", query_batch=None, collections=collections, wide_search_limit=10
     )
 
     assert vector_search.query_list_length is None
-    assert vector_search.edge_distances == edge_results
-    assert vector_search.node_distances["Entity_name"] == node_results
+    assert vector_search.node_distances == {
+        "Entity_name": node_results,
+        "TextSummary_text": node_results,
+    }
     mock_vector_engine.embedding_engine.embed_text.assert_called_once_with(["test query"])
 
 
@@ -236,14 +221,10 @@ async def test_node_edge_vector_search_batch_query_shape_and_empties():
     query_batch = ["query a", "query b"]
     node_results_query_a = [MockScoredResult("node1", 0.95)]
     node_results_query_b = [MockScoredResult("node2", 0.87)]
-    edge_results_query_a = [MockScoredResult("edge1", 0.92)]
-    edge_results_query_b = []
 
     def batch_search_side_effect(*args, **kwargs):
         collection_name = kwargs.get("collection_name")
-        if collection_name == "EdgeType_relationship_name":
-            return [edge_results_query_a, edge_results_query_b]
-        elif collection_name == "Entity_name":
+        if collection_name == "Entity_name":
             return [node_results_query_a, node_results_query_b]
         elif collection_name == "MissingCollection":
             raise CollectionNotFoundError("Collection not found")
@@ -252,21 +233,13 @@ async def test_node_edge_vector_search_batch_query_shape_and_empties():
     mock_vector_engine.batch_search = AsyncMock(side_effect=batch_search_side_effect)
 
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
-    collections = [
-        "Entity_name",
-        "EdgeType_relationship_name",
-        "MissingCollection",
-        "EmptyCollection",
-    ]
+    collections = ["Entity_name", "MissingCollection", "EmptyCollection"]
 
     await vector_search.embed_and_retrieve_distances(
         query=None, query_batch=query_batch, collections=collections, wide_search_limit=None
     )
 
     assert vector_search.query_list_length == 2
-    assert len(vector_search.edge_distances) == 2
-    assert vector_search.edge_distances[0] == edge_results_query_a
-    assert vector_search.edge_distances[1] == edge_results_query_b
     assert len(vector_search.node_distances["Entity_name"]) == 2
     assert vector_search.node_distances["Entity_name"][0] == node_results_query_a
     assert vector_search.node_distances["Entity_name"][1] == node_results_query_b
@@ -357,15 +330,12 @@ async def test_node_edge_vector_search_has_results_single_query():
     mock_vector_engine = vector_engine_mock()
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
 
-    vector_search.edge_distances = [MockScoredResult("edge1", 0.92)]
-    vector_search.node_distances = {}
-    assert vector_search.has_results() is True
-
-    vector_search.edge_distances = []
     vector_search.node_distances = {"Entity_name": [MockScoredResult("node1", 0.95)]}
     assert vector_search.has_results() is True
 
-    vector_search.edge_distances = []
+    vector_search.node_distances = {"Entity_name": []}
+    assert vector_search.has_results() is False
+
     vector_search.node_distances = {}
     assert vector_search.has_results() is False
 
@@ -377,17 +347,11 @@ async def test_node_edge_vector_search_has_results_batch():
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
     vector_search.query_list_length = 2
 
-    vector_search.edge_distances = [[MockScoredResult("edge1", 0.92)], []]
-    vector_search.node_distances = {}
-    assert vector_search.has_results() is True
-
-    vector_search.edge_distances = [[], []]
     vector_search.node_distances = {
         "Entity_name": [[MockScoredResult("node1", 0.95)], []],
     }
     assert vector_search.has_results() is True
 
-    vector_search.edge_distances = [[], []]
     vector_search.node_distances = {"Entity_name": [[], []]}
     assert vector_search.has_results() is False
 
@@ -451,7 +415,6 @@ async def test_node_edge_vector_search_has_results_batch_nodes_only():
     mock_vector_engine = vector_engine_mock()
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
     vector_search.query_list_length = 2
-    vector_search.edge_distances = [[], []]
     vector_search.node_distances = {
         "Entity_name": [[MockScoredResult("node1", 0.95)], []],
     }
@@ -460,21 +423,8 @@ async def test_node_edge_vector_search_has_results_batch_nodes_only():
 
 
 @pytest.mark.asyncio
-async def test_node_edge_vector_search_has_results_batch_edges_only():
-    """Test has_results returns True when only edge distances are populated in batch mode."""
-    mock_vector_engine = vector_engine_mock()
-    vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
-    vector_search.query_list_length = 2
-    vector_search.edge_distances = [[MockScoredResult("edge1", 0.92)], []]
-    vector_search.node_distances = {}
-
-    assert vector_search.has_results() is True
-
-
-@pytest.mark.asyncio
-async def test_node_set_filter_skips_edge_type_collection():
-    """Node collections keep the node-set filter; edge types never get it, since they only
-    score edges the graph projection already scoped (gh #4822)."""
+async def test_node_set_filter_reaches_every_collection():
+    """Every searched collection is a node collection, and each gets the node-set filter."""
     mock_vector_engine = vector_engine_mock()
     mock_vector_engine.embedding_engine = AsyncMock()
     mock_vector_engine.embedding_engine.embed_text = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
@@ -483,7 +433,7 @@ async def test_node_set_filter_skips_edge_type_collection():
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
     await vector_search.embed_and_retrieve_distances(
         query="test query",
-        collections=["Entity_name", "EdgeType_relationship_name"],
+        collections=["Entity_name", "DocumentChunk_text"],
         node_name=["A"],
         node_name_filter_operator="AND",
     )
@@ -495,11 +445,7 @@ async def test_node_set_filter_skips_edge_type_collection():
         )
         for call in mock_vector_engine.search.await_args_list
     }
-    assert filters == {
-        "Entity_name": (["A"], "AND"),
-        "EdgeType_relationship_name": (None, "AND"),
-    }
-    assert vector_search.edge_distances
+    assert filters == {"Entity_name": (["A"], "AND"), "DocumentChunk_text": (["A"], "AND")}
 
 
 @pytest.mark.asyncio
@@ -515,19 +461,25 @@ async def test_missing_collections_are_not_searched(batch):
     mock_vector_engine.batch_search = AsyncMock(return_value=[[hit]])
 
     vector_search = NodeEdgeVectorSearch(vector_engine=mock_vector_engine)
-    collections = ["Missing_text", "Entity_name", "EdgeType_relationship_name"]
+    collections = ["Missing_text", "Entity_name", "Other_text"]
     if batch:
         await vector_search.embed_and_retrieve_distances(query_batch=["q"], collections=collections)
         searched = [
             c.kwargs["collection_name"] for c in mock_vector_engine.batch_search.await_args_list
         ]
-        assert vector_search.node_distances == {"Missing_text": [[]], "Entity_name": [[hit]]}
-        assert vector_search.edge_distances == [[]]
+        assert vector_search.node_distances == {
+            "Missing_text": [[]],
+            "Entity_name": [[hit]],
+            "Other_text": [[]],
+        }
     else:
         await vector_search.embed_and_retrieve_distances(query="q", collections=collections)
         searched = [c.kwargs["collection_name"] for c in mock_vector_engine.search.await_args_list]
-        assert vector_search.node_distances == {"Missing_text": [], "Entity_name": [hit]}
-        assert vector_search.edge_distances == []
+        assert vector_search.node_distances == {
+            "Missing_text": [],
+            "Entity_name": [hit],
+            "Other_text": [],
+        }
 
     mock_vector_engine.existing_collections.assert_awaited_once_with(collections)
     assert searched == ["Entity_name"]

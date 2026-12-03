@@ -21,6 +21,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
+from cognee.api.DTO import validate_retriever_specific_config
 from cognee.modules.operations import remote_caller_scope
 from cognee.modules.storage.utils import JSONEncoder
 
@@ -34,7 +35,6 @@ except ImportError:  # cognee-mcp pins a released cognee; older cores have no hi
 
 
 from cognee.shared.logging_utils import get_log_file_location, get_logger, setup_logging
-from cognee.shared.usage_logger import log_usage
 
 try:
     from .cognee_client import CogneeClient
@@ -567,10 +567,12 @@ async def recall(
     datasets: str | None = None,
     session_id: str | None = None,
     system_prompt: str | None = None,
-    top_k: int = 15,
+    top_k: int | None = None,
     scope: str | None = None,
     code_query: dict | None = None,
     include_references: bool = False,
+    only_context: bool = False,
+    retriever_specific_config: dict | None = None,
 ) -> list:
     """Search memory with auto-routing and session awareness.
 
@@ -588,23 +590,31 @@ async def recall(
     search_type : str, optional
         Override auto-routing with one SearchType name. Completion types
         (answer written by an LLM): HYBRID_COMPLETION (the default when
-        routing is off), GRAPH_COMPLETION, GRAPH_COMPLETION_COT,
+        routing is off), HYBRID_COMPLETION_DECOMPOSITION (hybrid search, then
+        sub-questions planned from the first results and searched again; for
+        questions that ask several things or need several pages),
+        GRAPH_COMPLETION, GRAPH_COMPLETION_COT,
         GRAPH_COMPLETION_CONTEXT_EXTENSION, GRAPH_COMPLETION_DECOMPOSITION,
         GRAPH_SUMMARY_COMPLETION, RAG_COMPLETION, TEMPORAL, BROAD,
         AGENTIC_COMPLETION. Retrieval-only types (no LLM):
         CHUNKS, CHUNKS_LEXICAL, SUMMARIES, SKILLS, CODE. Other: CYPHER,
         NATURAL_LANGUAGE, CODING_RULES, GRAPH_REPORT, FEELING_LUCKY.
-        An unknown name is rejected with a validation error.
+        An unknown name is rejected with a validation error. When omitted
+        and no session_id is sent, falls back to COGNEE_MCP_RECALL_SEARCH_TYPE
+        if configured on the server, else auto-routing.
     datasets : str, optional
         Comma-separated dataset names to search within.
     session_id : str, optional
-        Session ID for session-first search.
+        Session ID for session-first search. When omitted, the call runs in the
+        default session, or in a new session of its own when
+        COGNEE_MCP_RECALL_FRESH_SESSION is set on the server.
     system_prompt : str, optional
         Override the synthesis prompt for completion searches. When omitted,
         falls back to COGNEE_MCP_RECALL_SYSTEM_PROMPT / _FILE if configured
         on the server.
-    top_k : int
-        Maximum results to return (default: 15).
+    top_k : int, optional
+        Maximum results to return. When omitted, falls back to
+        COGNEE_MCP_RECALL_TOP_K if configured on the server, else 15.
     scope : str, optional
         Comma-separated memory sources to include: 'graph', 'session',
         'session_first', 'trace', 'session_context', 'tools', 'code', 'all',
@@ -634,6 +644,20 @@ async def recall(
         are not stored data and get no refs. With backend
         access control off, ids are only shown when recall is scoped to a
         single dataset.
+    only_context : bool
+        Return the context a completion search type retrieved instead of the
+        answer written from it. Set search_type with it, since auto-routing
+        may pick a type with a different context.
+    retriever_specific_config : dict, optional
+        Options for the retriever behind search_type, as a JSON object. For
+        HYBRID_COMPLETION and HYBRID_COMPLETION_DECOMPOSITION: chunks_top_k,
+        entities_top_k and facts_top_k (results per search lane); for
+        HYBRID_COMPLETION_DECOMPOSITION also max_subqueries and
+        decomposition_system_prompt (the prompt that plans the sub-questions).
+        Keys the chosen search type does not read are ignored; known keys get
+        the same checks as POST /api/v1/recall. Merged over
+        COGNEE_MCP_RECALL_RETRIEVER_CONFIG / _FILE if configured on the server;
+        keys sent here win.
 
     Returns a one-line memory-hit or empty-state summary followed by the original
     result text. Status markers do not count as hits. Empty-state checks are
@@ -641,11 +665,19 @@ async def recall(
     """
     with redirect_stdout(sys.stderr):
         try:
-            normalized_top_k = validate_top_k(top_k)
+            normalized_top_k = validate_top_k(top_k) if top_k is not None else None
             dataset_list = parse_csv_list(datasets)
             scope_list = parse_csv_list(scope)
             if code_query is not None and not isinstance(code_query, dict):
                 raise ValueError("code_query must be a JSON object (dict).")
+            if retriever_specific_config is not None:
+                if not isinstance(retriever_specific_config, dict):
+                    raise ValueError("retriever_specific_config must be a JSON object (dict).")
+                # The same checks and messages as POST /api/v1/recall, so direct mode
+                # (which calls cognee.recall() without them) gets them too, and API
+                # mode fails before the round trip. Server-side defaults from the
+                # environment are the operator's and are not checked here.
+                validate_retriever_specific_config(retriever_specific_config)
             results = await cognee_client.recall(
                 query_text=query,
                 search_type=search_type,
@@ -656,6 +688,8 @@ async def recall(
                 scope=scope_list or None,
                 code_query=code_query,
                 include_references=include_references,
+                only_context=only_context,
+                retriever_specific_config=retriever_specific_config,
             )
             empty_state = recall_marker_state(results)
             items = recall_items(results)
@@ -876,12 +910,14 @@ async def forget(
             return [types.TextContent(type="text", text=f"Error: {error_msg}")]
 
 
-@log_usage(function_name="MCP improve", log_type="mcp_tool")
+@registry.tool(tags={"improve"})
 async def improve(
     dataset_name: str | None = None,
     session_ids: str | None = None,
     build_global_context_index: bool = False,
     build_truth_subspace: bool = False,
+    dataset_id: str | None = None,
+    run_in_background: bool = False,
 ) -> list:
     """Run the self-improvement loop over a dataset and report what each stage did.
 
@@ -914,7 +950,23 @@ async def improve(
     build_truth_subspace : bool
         Also build the truth subspace from the sessions' distilled learnings
         (needs session_ids and a graph backend with truth state).
+    dataset_id : str, optional
+        UUID of the dataset to process; takes precedence over dataset_name.
+        A name resolves only among the datasets you own, so use the id for
+        a dataset shared with you.
+    run_in_background : bool
+        Return at once while the stages go on, for a dataset whose improve
+        outlasts a tool call. The reply then lists no stages, and their
+        outcome is only logged. No tool reports it. In direct mode the run
+        ends with the MCP server.
     """
+    from uuid import UUID
+
+    try:
+        parsed_dataset_id = UUID(dataset_id) if dataset_id else None
+    except ValueError as e:
+        return [types.TextContent(type="text", text=f"Error: invalid UUID ({e}).")]
+
     dataset_name = dataset_name or _agent_scoped_default_dataset()
     with redirect_stdout(sys.stderr):
         try:
@@ -924,9 +976,13 @@ async def improve(
                 session_ids=session_list,
                 build_global_context_index=build_global_context_index,
                 build_truth_subspace=build_truth_subspace,
+                dataset_id=parsed_dataset_id,
+                run_in_background=run_in_background,
             )
             return [
-                types.TextContent(type="text", text=format_improve_result(result, dataset_name))
+                types.TextContent(
+                    type="text", text=format_improve_result(result, dataset_id or dataset_name)
+                )
             ]
         except Exception as e:
             error_msg = f"Improve failed: {e!s}"
@@ -961,7 +1017,10 @@ def format_improve_result(result, dataset_name: str) -> str:
         suffix = f" ({'; '.join(detail)})" if detail else ""
         lines.append(f"- {stage.get('stage', '?')}: {stage.get('status', '?')}{suffix}")
     if not stages and status == "running":
-        lines.append("The chain is running in the background.")
+        lines.append(
+            "The chain is running in the background. Its outcome is only logged: by the "
+            f"Cognee server when one is connected, otherwise in {get_log_file_location()}"
+        )
     if result.get("error") and status == "errored":
         lines.append(f"error: {result['error']}")
     return "\n".join(lines)
@@ -976,8 +1035,8 @@ def format_improve_result(result, dataset_name: str) -> str:
     tags={"status"},
     description=(
         "Check the progress of background ingestion started by remember(background=True). "
-        "Reports active and completed pipeline jobs for a dataset, including failures that "
-        "a backgrounded call could not return inline."
+        "Reports active and completed pipeline jobs for a dataset, including jobs that fail, "
+        "which a backgrounded call could not return inline."
     ),
 )
 async def cognify_status(

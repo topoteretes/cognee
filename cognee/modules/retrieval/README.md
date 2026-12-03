@@ -9,9 +9,9 @@ together.
 
 | SearchType | Retriever | Module | LLM answer? | Notes |
 |---|---|---|---|---|
-| `HYBRID_COMPLETION` | `HybridRetriever` | `hybrid_retriever.py` | yes | Default. Chunk + entity (+ global-context) lanes. Defers to `GRAPH_COMPLETION` for a custom `node_type`, `neighborhood_depth`, `feedback_influence > 0`, or a missing chunk collection (`search/methods/hybrid_deferral.py`); `node_name` with `node_type=None` raises `QueryValidationError` like on every type (`search/methods/node_name_scope.py`) |
+| `HYBRID_COMPLETION` | `HybridRetriever` | `hybrid_retriever.py` | yes | Default. Chunk + entity (+ global-context) lanes. Entity bullets are each matched entity's own edges, read from the graph, type edges first; related facts are the other edges of that neighbourhood read (the entities' edges that no bullet shows, and the edges between their neighbours), so a matched entity whose edges all fit under it still has them, and no matched entity means no related facts. Both are ranked by one rule (`graph/utils/edge_distance.py`): the vectors already stored for the ends (a chunk's `contains` edge takes the chunk's distance, any other edge the mean of its endpoints') and the query's words in the relation's own text, each word weighted by how rare it is among the edges read, so a relation that carries the question's year, place or verb is not outranked by the many that share only the entity's name. Only the same word matches, not a paraphrase. A question about a time window is what `TEMPORAL` is for: plain hybrid search does not look for dated relations beyond the matched entities' own. An edge with no scored end comes after the scored ones, in graph order (an adapter without `score_by_ids` scores only the matched entities themselves). Defers to `GRAPH_COMPLETION` for a custom `node_type`, `neighborhood_depth`, `feedback_influence > 0`, or a missing chunk collection (`search/methods/hybrid_deferral.py`); `node_name` with `node_type=None` raises `QueryValidationError` like on every type (`search/methods/node_name_scope.py`) |
 | `HYBRID_COMPLETION_DECOMPOSITION` | `HybridDecompositionRetriever` | `hybrid_decomposition_retriever.py` | yes | Hybrid pass for the full question, then LLM decomposition of question + that context into up to `max_subqueries` subqueries (default 7, at most 20), each retrieved through the hybrid lanes and unioned by id. Single query only. A missing decomposition prompt or a failed planning call fails the search. **Cost:** the union is not capped, so each lane can hold `1 + max_subqueries` times its top-k (8 times by default) and an entity keeps the edges of every retrieval, beyond `max_edges_per_entity`; the pass-1 context is sent to the model twice (planner, then answer); one search makes two LLM calls and up to `1 + max_subqueries` embedding calls. In a session it always runs sequentially. Never defers: on the conditions that defer `HYBRID_COMPLETION` (a custom `node_type`, `neighborhood_depth`, `feedback_influence > 0`, or a missing chunk collection) it raises `QueryValidationError` naming the reason and pointing at `GRAPH_COMPLETION_DECOMPOSITION`; `node_name` is applied as node-set tags only. A plan with no usable subquery logs a warning and searches with the original question. `retriever_specific_config`: `max_subqueries`, `decomposition_system_prompt`, `decomposition_system_prompt_path`, plus every hybrid key |
-| `GRAPH_COMPLETION` | `GraphCompletionRetriever` | `graph_completion_retriever.py` | yes | Triplet search + neighbourhood expansion; base for the variants below |
+| `GRAPH_COMPLETION` | `GraphCompletionRetriever` | `graph_completion_retriever.py` | yes | Triplet search + neighbourhood expansion; base for the variants below. Edges have no vectors: each is scored with the hybrid rule (`graph/utils/edge_distance.py`), from its endpoints and the query's words in its text, weighted over every edge projected. Ranking needs stored vectors: relationship names are not embedded, so the data points of a graph need `index_fields` (`metadata = {"index_fields": ["name"]}`). An edge neither of whose ends has a vector keeps the missing-distance penalty and ranks after the scored ones, and a search with no vector result returns no triplets (outside a typed `node_type` scope) |
 | `GRAPH_COMPLETION_COT` | `GraphCompletionCotRetriever` | `graph_completion_cot_retriever.py` | yes | Chain-of-thought rounds |
 | `GRAPH_COMPLETION_CONTEXT_EXTENSION` | `GraphCompletionContextExtensionRetriever` | `graph_completion_context_extension_retriever.py` | yes | Iteratively widens context |
 | `GRAPH_COMPLETION_DECOMPOSITION` | `GraphCompletionDecompositionRetriever` | `graph_completion_decomposition_retriever.py` | yes | Splits the query into sub-queries first |
@@ -82,20 +82,55 @@ cited for that answer, so it is empty when no answer was generated.
 
 For `GRAPH_COMPLETION` with an explicit non-`NodeSet` `node_type` and `node_name`,
 triplet retrieval projects that graph scope before scoring vectors. On LanceDB
-(including subprocess mode), PGVector, Turso and Neptune Analytics, `score_by_ids`
-scores only its node and edge-type vectors, without an additional candidate cutoff;
+(including subprocess mode), PGVector and Turso, `score_by_ids`
+scores only its node vectors, without an additional candidate cutoff;
 a query batch is scored with one `score_by_ids_batch` call per collection: LanceDB
 fetches the scoped vectors once and takes every query's distances locally, PGVector and
 Turso run one statement with a distance column per query, so a batch costs about one
 query.
-Unembedded graph members keep the usual missing-distance penalty. Neptune uses
-exact `CosineDistance` through `neptune.algo.vectors.distance.byEmbedding`, rather
-than its ANN top-k search. NodeSet, unscoped, vector-seeded neighbourhood searches
+Unembedded graph members keep the usual missing-distance penalty. NodeSet,
+unscoped, vector-seeded neighbourhood searches
 and supplied memory fragments retain their existing paths. A vector adapter
 without `score_by_ids` scans its collections unfiltered for such a scope and maps
 the distances onto the projected scope, so it ranks the same triplets, only slower;
 the vector `node_name` filter means NodeSet membership and is never applied to a
 typed scope, because it would match nothing and penalise every scoped node.
+
+### Hub entities in hybrid search
+
+`HYBRID_COMPLETION` and its variants read each matched entity's one-hop neighbourhood
+(`hybrid/entities.py`). An entity with more than `HUB_RELATIONS` relations is a hub: its
+type edges are read, and only its relations to the nodes nearest the question. Which
+nodes those are depends on the stores:
+
+- **A Postgres graph and pgvector in one database** (the unified engine has
+  `EngineCapability.HYBRID_SEARCH`), unscoped search: the hub's own neighbours nearest the
+  question, read from the hub's edges by one statement that joins them to the stored
+  vectors (`PostgresDemoAdapter.nearest_neighbors`). Of each scored type (entities,
+  chunks, and the DLT ones), as many per hub as the relation candidates the search can
+  show (`facts_top_k + entities_top_k * max_edges_per_entity`). Each type has its own
+  places, so the chunks that mention a hub, all near a question about it, cannot take
+  those of the entities it is related to. The read grows with the hub's relations, not
+  with the dataset. Measured for relations to entities: 180 ms for 80,000 relations,
+  865 ms for 320,000 and 1.9 s for 1 million, which is about 2 ms for every 1,000
+  relations. Each further node type among the hub's neighbours adds to that, and each
+  matched hub is read on its own. Postgres stops the statement after 15 s
+  (`_BOUNDED_READ_TIMEOUT_MS`), and the search then shows its entities without
+  relations. If it fails, the entities of that search are shown without relations;
+  the read below does not take its place.
+- **Every other pair of stores, and every search scoped to a node set**: the nodes nearest
+  the question in each scored collection of the whole dataset, connected to the hub or
+  not: twice the relation candidates the search can show, and never fewer than
+  `HUB_NEAREST_NODES_FLOOR`. A search scoped to a node set takes the nearest nodes of that
+  node set, so nodes outside it take none of the places.
+
+Either way a search that asks for a larger answer reads more of a hub, and more slowly,
+and a hub's relation whose other end is not among those nearest nodes is not shown. A
+neighbour with no stored vector in a scored collection is not among them.
+
+The bound is for entities only. `TEMPORAL` adds the chunks attached to the timestamps in
+the question's window (`temporal_hybrid/expansion.py`) and reads every timestamp it needs
+whole, however many events the day has: the time of that read grows with the day.
 
 `CHUNKS` and `RAG_COMPLETION` take the same two steps for a typed scope
 (`cognee/modules/retrieval/utils/scoped_chunk_search.py`): the graph projects the

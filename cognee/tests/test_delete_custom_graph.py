@@ -104,7 +104,7 @@ async def main():
 
     nodes, edges = await graph_engine.get_graph_data()
 
-    # Initial check — filter out EdgeType nodes created by index_graph_edges
+    # Initial check — an EdgeType node, if any, is not a data node
     data_nodes = [n for n in nodes if n[1].get("type") != "EdgeType"]
     assert len(data_nodes) == 4 and len(edges) == 3, (
         f"Expected 4 data nodes and 3 edges, got {len(data_nodes)} and {len(edges)}"

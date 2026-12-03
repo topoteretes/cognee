@@ -105,8 +105,8 @@ async def search(
         user: The requesting user; drives permission filtering and history.
         system_prompt_path: Prompt template file for completion-style types.
         system_prompt: Inline system prompt; overrides ``system_prompt_path``.
-        top_k: Maximum retrieved objects per dataset (default 15). Hybrid caps
-            its per-lane ``top_k`` unless overridden via ``retriever_specific_config``.
+        top_k: Maximum retrieved objects per dataset (default 15). Hybrid gives it to
+            each lane that ``retriever_specific_config`` does not size.
         node_type: What ``node_name`` names (default ``NodeSet``): node-set tags, else
             the graph nodes of that type and their one-hop neighbours. See
             ``node_name_scope`` for which search types honour each.

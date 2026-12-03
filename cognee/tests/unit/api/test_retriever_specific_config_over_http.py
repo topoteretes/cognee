@@ -158,15 +158,14 @@ INVALID_CONFIGS = [
     ({"batch_mb": 1e9}, "batch_mb"),
     ({"context_tokens": 10**12}, "context_tokens"),
     ({"reading_tokens": 10**9}, "reading_tokens"),
-    ({"chunks_top_k": 100_000}, "chunks_top_k"),
-    ({"entities_top_k": 100_000}, "entities_top_k"),
-    ({"facts_top_k": 100_000}, "facts_top_k"),
     ({"max_iter": 500}, "max_iter"),
     # Values the retrievers reject or misread.
     ({"store_mb": 0}, "store_mb"),
     ({"max_iter": 0}, "max_iter"),
     ({"max_iter": None}, "max_iter"),
     ({"chunks_top_k": -1}, "chunks_top_k"),
+    ({"candidate_top_k": 0}, "candidate_top_k"),
+    ({"max_edges_per_entity": -1}, "max_edges_per_entity"),
     ({"chunks_top_k": "20"}, "chunks_top_k"),
     ({"chunks_top_k": 2.5}, "chunks_top_k"),
     ({"chunks_top_k": True}, "chunks_top_k"),
@@ -198,6 +197,42 @@ def test_recall_rejects_invalid_config_values(recall_client, config, key):
     assert response.status_code == 400, response.text
     assert key in response.text
     assert captured == {}
+
+
+RESULT_SIZES = {
+    "chunks_top_k": 100_000,
+    "entities_top_k": 100_000,
+    "facts_top_k": 100_000,
+    "text_summaries_top_k": 100_000,
+    "global_context_index_top_k": 100_000,
+    "candidate_top_k": 100_000,
+    "max_edges_per_entity": 100_000,
+}
+
+
+def test_search_takes_result_sizes_of_any_size(search_client):
+    """The keys that size the result have no upper bound over HTTP, as the search's own
+    top_k, which sizes the same lanes, has none."""
+    client, captured, _ = search_client
+
+    response = client.post(
+        "/api/v1/search",
+        json={"query": "q", "topK": 100_000, "retrieverSpecificConfig": RESULT_SIZES},
+    )
+
+    assert response.status_code == 200, response.text
+    assert captured["retriever_specific_config"] == RESULT_SIZES
+
+
+def test_recall_takes_result_sizes_of_any_size(recall_client):
+    client, captured = recall_client
+
+    response = client.post(
+        "/api/v1/recall", json={"query": "q", "retrieverSpecificConfig": RESULT_SIZES}
+    )
+
+    assert response.status_code == 200, response.text
+    assert captured["retriever_specific_config"] == RESULT_SIZES
 
 
 def test_values_at_the_bounds_and_unknown_keys_pass(search_client):

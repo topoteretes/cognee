@@ -1,17 +1,27 @@
 """A session's pinned ``node_set``, carried into the graph by ``improve()``.
 
+Pinning a node set on a session (the first write that carries one) tags
+everything ``improve()`` bridges from it afterwards (Q&A, traces, distilled
+lessons and the session summary), including writes that omitted ``node_set``.
+A ``node_name``-scoped search then finds it alongside documents added under
+those names. The pin expires with the session's context rows (see Lifetime
+below), so a long-running session should repeat its ``node_set`` on later
+writes to keep it.
+
 A typed QA or trace entry may carry ``node_set`` (``cognee/memory/entries.py``),
 the same node-set names ``add()`` takes and ``recall(node_name=...)`` filters
 on; the call-level ``remember(..., session_id=..., node_set=[...])`` is the same
 thing. The first write that carries one pins it on the session; later writes
 must repeat it or omit it, and a different set is rejected with
 ``SessionNodeSetConflictError`` (HTTP 409), so one session is never split
-across node sets. Identify the conflict by that error name, not the status: the
+across node sets while the pin lasts. Identify the conflict by that error name, not the status: the
 remember routes answer other failures with 409 too. The pinned set lives in an
 internal session-context row, like the improve watermarks, and the stages
-that bridge the session into the graph (Q&A, traces, distilled lessons)
-append it to their own node set (``bridge_node_set``), so a
-``node_name``-scoped recall sees what the session stored.
+that bridge the session into the graph (Q&A, traces, distilled lessons, the
+session summary) append it to their own node set (``bridge_node_set``), so a
+``node_name``-scoped recall sees what the session stored. Coding-unit
+extraction also reads the pin as the session's project, so its search for
+earlier lessons in the dataset keeps only those scoped to that same set.
 
 Every input path goes through ``normalize_node_set``, so the entry field, the
 call-level kwarg and the pin accept and refuse exactly the same values.

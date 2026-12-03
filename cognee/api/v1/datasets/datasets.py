@@ -202,8 +202,17 @@ class datasets:
     """
     Dataset management namespace for Cognee.
 
-    All methods are static and provide operations for listing, inspecting,
-    and deleting datasets and the data items within them.
+    Datasets are the unit that ``add()`` fills, ``cognify()`` processes and
+    search reads. These static methods inspect what is stored (datasets, data
+    rows, content lookups, SPARQL over the graph), report pipeline progress,
+    and delete data. Run locally, every method that takes ``user`` falls
+    back to the default user when it is omitted and checks that user's
+    dataset permission (read to inspect, delete to remove) before touching
+    anything. Deletes take the same per-dataset lock as pipeline runs, so
+    they wait for an in-flight ``cognify()`` in this process instead of racing
+    it (the lock does not reach other processes or workers), and they
+    also clean up what was derived from the data: graph elements and session
+    memory, plus search history when the whole dataset is removed.
 
     Example:
         ```python
@@ -222,6 +231,13 @@ class datasets:
 
     @staticmethod
     async def list_datasets(user: User | None = None):
+        """Return every dataset the user can read in their current tenant.
+
+        Includes datasets reached through direct grants, the agents the user
+        created, and their tenant and roles; empty when there are none. The
+        returned ``Dataset`` ids are what the other methods here, and
+        ``search()``'s ``dataset_ids``, take.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -229,10 +245,23 @@ class datasets:
 
     @staticmethod
     def discover_datasets(directory_path: str):
+        """Name the datasets a local directory tree maps to; nothing is stored.
+
+        Each subdirectory that holds files is one dataset, named by its path
+        with ``.`` between levels (``reports/2024`` -> ``"reports.2024"``).
+        Files directly under ``directory_path`` map to the name ``None``.
+        """
         return list(discover_directory_datasets(directory_path).keys())
 
     @staticmethod
     async def list_data(dataset_id: UUID, user: User | None = None):
+        """Return every data item in a dataset, newest first.
+
+        Each row carries the ``id`` that ``delete_data`` takes and the
+        ``content_hash`` that ``find_data`` matches on. Requires read access:
+        a dataset the user cannot read raises ``PermissionDeniedError``.
+        Routes to the remote instance when connected via ``serve()``.
+        """
         # Route to the remote instance when connected via serve(): the dataset
         # lives on the server, so the local store would report it missing.
         # Rows are parsed through the same DTO the server serializes them
@@ -379,6 +408,10 @@ class datasets:
 
     @staticmethod
     async def has_data(dataset_id: str, user: User | None = None) -> bool:
+        """Whether the dataset holds any data item, without listing them.
+
+        Requires read access, like ``list_data``; always runs locally.
+        """
         if not user:
             user = await get_default_user()
 
@@ -388,6 +421,16 @@ class datasets:
 
     @staticmethod
     async def get_status(dataset_ids: list[UUID], pipeline_names: list[str] | None = None) -> dict:
+        """Status of each dataset's latest pipeline run, keyed by dataset id string.
+
+        Use it to poll a background ``cognify()`` until the dataset is ready
+        to search. With no ``pipeline_names`` it reports
+        ``cognify_pipeline`` as ``{dataset_id: status}``; one name keeps that
+        flat shape, several give ``{dataset_id: {pipeline_name: status}}``.
+        A dataset with no run of a pipeline has no entry for it. Does not
+        check permissions. For a single readiness answer per dataset, see
+        ``get_memory_status``.
+        """
         return await _fan_out_by_pipeline(dataset_ids, pipeline_names, get_pipeline_status)
 
     @staticmethod
@@ -395,9 +438,12 @@ class datasets:
         dataset_ids: list[UUID], pipeline_names: list[str] | None = None
     ) -> dict:
         """Same flat-or-nested shape as get_status, but each value is
-        {status, progress} instead of a bare status. A separate method
-        rather than a flag on get_status, so get_status's response shape
-        never depends on how it was called.
+        {status, progress} instead of a bare status. ``progress`` is the
+        in-flight snapshot written as items and stages complete; it is present
+        only while a run is in progress, and ``None`` otherwise (not started
+        yet, or already finished).
+        A separate method rather than a flag on get_status, so get_status's
+        response shape never depends on how it was called.
         """
         return await _fan_out_by_pipeline(dataset_ids, pipeline_names, get_pipeline_progress)
 
@@ -417,6 +463,16 @@ class datasets:
 
     @staticmethod
     async def empty_dataset(dataset_id: UUID, user: User | None = None):
+        """Delete a dataset with everything derived from it.
+
+        Removes, in order: every user's search history on the dataset, its
+        graph elements, the session memory attributed to it, the dataset
+        record with its data rows, and (when ``PROVENANCE_TRACKING`` recorded
+        them) its items in the audit ledger. A failed search-history purge
+        stops the delete before anything else is removed, so it can be
+        retried; a failed session cleanup is logged and does not fail it.
+        Requires delete permission, else ``PermissionDeniedError``.
+        """
         from cognee.modules.data.methods import delete_data, delete_dataset
         from cognee.modules.search.operations import delete_dataset_search_history
 
@@ -645,6 +701,7 @@ class datasets:
 
     @staticmethod
     async def delete_all(user: User | None = None):
+        """Run ``empty_dataset`` on every dataset the user may delete, one at a time."""
         if not user:
             user = await get_default_user()
 
