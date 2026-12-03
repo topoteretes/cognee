@@ -514,6 +514,11 @@ async def _migrate_default_graph_store() -> dict | None:
     for good. ``convert_schema`` returns at once for a schema that is converted, so this
     runs on every migration run. Returns a failure summary, or None.
 
+    Without ``GRAPH_DATABASE_NAME`` Postgres opens the database named after the user. A
+    deployment whose datasets each have their own graph may have no such database: no
+    release created tables there, so there is nothing to convert. A database that is
+    named and missing is still a failure, since the name may be mistyped.
+
     An engine this run opens is taken out of the engine cache again: under access control
     nothing else may ask for the default graph, and the cache would keep its connection
     pool. An engine that was cached before stays.
@@ -523,8 +528,12 @@ async def _migrate_default_graph_store() -> dict | None:
         get_graph_context_config,
     )
 
-    if get_graph_config().graph_database_provider not in ("postgres", "postgres_demo"):
+    graph_config = get_graph_config()
+    if graph_config.graph_database_provider not in ("postgres", "postgres_demo"):
         return None
+    # asyncpg comes with the Postgres extra, which this provider needs.
+    from asyncpg.exceptions import InvalidCatalogNameError
+
     from cognee.infrastructure.databases.graph.get_graph_engine import graph_engine_cache
     from cognee.modules.migrations.versions import postgres_graph_kg_tables
 
@@ -536,7 +545,14 @@ async def _migrate_default_graph_store() -> dict | None:
         # An adapter another package registered for the provider keeps its tables.
         if _is_postgres_demo(graph_engine):
             await postgres_graph_kg_tables.convert_schema(graph_engine.engine)
-    except Exception:
+    except Exception as error:
+        if isinstance(error, InvalidCatalogNameError) and not graph_config.graph_database_name:
+            logger.info(
+                "No default graph database to convert: GRAPH_DATABASE_NAME is not set and "
+                "the database Postgres opens instead does not exist (%s).",
+                error,
+            )
+            return None
         logger.exception("Migrating the default graph store failed; retried on the next run.")
         return {"database": "default graph store", "result": "failed"}
     finally:
