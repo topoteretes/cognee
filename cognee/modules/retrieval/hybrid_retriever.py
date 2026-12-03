@@ -279,11 +279,16 @@ class HybridRetriever(BaseRetriever):
         from cognee.modules.retrieval.utils.resolved_context import (
             apply_entity_resolutions,
             apply_fact_hit_resolutions,
+            attach_fact_hit_explanations,
+            read_user_explanations,
             read_user_resolutions,
         )
 
         resolutions = await read_user_resolutions(self._unified_engine.graph)
         edge_hits = apply_fact_hit_resolutions(edge_hits, resolutions)
+        edge_hits = attach_fact_hit_explanations(
+            edge_hits, await read_user_explanations(self._unified_engine.graph)
+        )
         apply_entity_resolutions(entities, resolutions)
         return entities, FactCandidates(
             edge_hits=edge_hits,
