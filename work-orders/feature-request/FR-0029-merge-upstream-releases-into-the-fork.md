@@ -3,7 +3,7 @@ name: FR-0029-merge-upstream-releases-into-the-fork
 primary: docs/guides/cognee-fork-upstream-sync.md
 tests:
 skills: gh-cli, devops-rollout-plan
-status: draft
+status: in-progress 
 priority: High
 sprint: Sprint-2026-Dec
 assignee: John Castano
