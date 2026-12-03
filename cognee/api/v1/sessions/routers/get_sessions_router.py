@@ -30,6 +30,7 @@ from cognee.modules.users.methods import get_authenticated_user, get_visible_use
 from cognee.modules.users.models import User
 from cognee.modules.users.permissions.methods import get_permitted_dataset_ids
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import require_session_id
 
 logger = get_logger("sessions_api")
 
@@ -444,6 +445,7 @@ def get_sessions_router() -> APIRouter:
         """
         from cognee.modules.session_lifecycle.delete_session import delete_session
 
+        session_id = require_session_id(session_id)
         if not await delete_session(user.id, session_id):
             raise HTTPException(status_code=404, detail="session not found")
         return {"session_id": session_id, "deleted": True}
@@ -474,6 +476,7 @@ def get_sessions_router() -> APIRouter:
         - **session_id** (str): Client-supplied session identifier; the same value passed as
           session_id to POST /api/v1/remember.
         """
+        session_id = require_session_id(session_id)
         permitted = await get_permitted_dataset_ids(user.id)
         visible_ids = await get_visible_user_ids(user.id)
         row = await get_session_row(

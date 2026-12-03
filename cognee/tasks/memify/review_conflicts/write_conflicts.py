@@ -268,9 +268,9 @@ def _is_stored_text_replaced(change: ConflictChange) -> bool:
 async def _delete_replaced_text_embeddings(vector_engine, changes: list[ConflictChange]) -> None:
     """Drop the embedding of every conflict explanation this write replaced.
 
-    An explanation is stored as an EdgeType relationship name and indexed, so a
-    stale one keeps matching searches after the conflict it explained was
-    rewritten or dropped.
+    Earlier releases embedded each explanation as an EdgeType relationship name. Those
+    vectors are no longer written or read, but a dataset built then still holds them, so
+    a replaced explanation's vector is removed with it while that collection exists.
     """
     texts = {change.stored["text"] for change in changes if _is_stored_text_replaced(change)}
     if not texts:

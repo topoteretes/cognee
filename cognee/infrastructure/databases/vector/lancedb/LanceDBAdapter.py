@@ -33,6 +33,7 @@ from cognee.infrastructure.databases.vector.pgvector.serialize_data import seria
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.engine.utils import parse_id
 from cognee.infrastructure.files.storage import get_file_storage
+from cognee.infrastructure.files.storage.remote_storage import get_remote_scheme
 from cognee.infrastructure.locks.loop_agnostic_lock import LoopAgnosticLock
 from cognee.modules.observability import new_span
 from cognee.modules.observability.tracing import (
@@ -61,13 +62,56 @@ from cognee_db_workers.lancedb_schema_evolution import (
     evolve_payload_schema,
     relax_nullability,
 )
+from cognee_db_workers.lancedb_vector_shortening import (
+    needs_shortening,
+    shorten_vectors,
+)
 
+from ..collection_vector_length import (
+    collection_vector_length,
+    model_length_widths,
+    query_for_collection,
+    require_collection_length,
+    shorten_vector,
+)
 from ..embeddings.EmbeddingGateway import EmbeddingGateway
 from ..models.ScoredResult import ScoredResult
 from ..stored_vector_size import choose_stored_vector_size
 from ..vector_db_interface import VectorDBInterface, validate_raw_vector_points
 
 logger = get_logger("LanceDBAdapter")
+
+
+async def _in_thread_to_its_end(function, *args):
+    """``asyncio.to_thread``, with a cancellation of the caller held until the thread ends.
+
+    A thread cannot be stopped. A caller cancelled while it runs would leave its
+    ``async with`` and give up the lock it holds with the thread still writing; the
+    next writer would then write under a rewrite that replaces the table with the
+    rows it read before. So the caller waits for the thread and is cancelled then.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                continue
+        if work.exception() is not None:
+            logger.error(
+                "%s failed after its caller was cancelled: %s",
+                function.__name__,
+                work.exception(),
+                exc_info=work.exception(),
+            )
+        raise
+
+
+# Vectors are stored at half precision: half the size of single precision, and the
+# distances a search ranks by stay the same to about three decimal places.
+VECTOR_VALUE_TYPE = pa.float16()
 
 # Waits between attempts to open a table another task is still creating
 # (get_collection); about three seconds in all.
@@ -88,6 +132,26 @@ _ORIGIN_DEFAULT_FACTORIES = {
     set: set,
     tuple: tuple,
 }
+
+
+def _storage_options_for(url: str | None) -> dict[str, str] | None:
+    """LanceDB storage options for ``url``: the Azure settings for an ``az://`` store.
+
+    S3 and other stores keep reading their credentials from the environment, whose
+    names LanceDB shares with AWS. Azure's connection string has no such counterpart.
+    """
+    if not url or get_remote_scheme(url) != "az":
+        return None
+    from cognee.infrastructure.files.storage.azure_config import get_azure_config
+
+    config = get_azure_config()
+    if not (
+        config.azure_storage_connection_string
+        or config.azure_storage_account_key
+        or config.azure_storage_sas_token
+    ):
+        return None
+    return config.lance_storage_options()
 
 
 class IndexSchema(DataPoint):
@@ -119,6 +183,15 @@ class IndexSchema(DataPoint):
 
     metadata: dict = {"index_fields": ["text"]}
     belongs_to_set: list[str] = []
+
+
+def _nearest_per_id(scores: list[ScoredResult]):
+    """One result per id, its smallest distance, in the order the ids first appear."""
+    nearest: dict = {}
+    for scored in scores:
+        if scored.id not in nearest or scored.score < nearest[scored.id].score:
+            nearest[scored.id] = scored
+    return nearest.values()
 
 
 class LanceDBAdapter(VectorDBInterface):
@@ -170,7 +243,9 @@ class LanceDBAdapter(VectorDBInterface):
 
         session = LanceDBSubprocessSession.start()
         try:
-            remote_conn = RemoteLanceDBConnection(session, url=url, api_key=api_key)
+            remote_conn = RemoteLanceDBConnection(
+                session, url=url, api_key=api_key, storage_options=_storage_options_for(url)
+            )
         except Exception:
             session.shutdown(timeout=2.0)
             raise
@@ -338,7 +413,9 @@ class LanceDBAdapter(VectorDBInterface):
         # commit under the lock with a re-check. A concurrent ``close()``
         # that ran during our await must NOT be silently overwritten —
         # we discard the new connection and raise instead.
-        new_conn = await lancedb.connect_async(self.url, api_key=self.api_key)
+        new_conn = await lancedb.connect_async(
+            self.url, api_key=self.api_key, storage_options=_storage_options_for(self.url)
+        )
         stale = None
         # Capture the *winning* connection under the lock. Reading
         # ``self.connection`` after the lock release would race a
@@ -485,7 +562,8 @@ class LanceDBAdapter(VectorDBInterface):
         Reads every table rather than stopping at the first: a store built
         across an ``EMBEDDING_MODEL`` change holds two widths, and which one
         gets recorded must not depend on listing order (see
-        ``choose_stored_vector_size``).
+        ``choose_stored_vector_size``). A collection given a shorter length is left
+        out (``model_length_widths``).
         """
         connection = await self.get_connection()
         widths = []
@@ -495,8 +573,8 @@ class LanceDBAdapter(VectorDBInterface):
                 continue
             list_size = getattr(schema.field("vector").type, "list_size", None)
             if isinstance(list_size, int):
-                widths.append(list_size)
-        return choose_stored_vector_size(widths, self.name)
+                widths.append((table_name, list_size))
+        return choose_stored_vector_size(model_length_widths(widths), self.name)
 
     async def create_collection(
         self, collection_name: str, payload_schema: BaseModel | None = None
@@ -504,11 +582,14 @@ class LanceDBAdapter(VectorDBInterface):
         """Create the LanceDB table for `collection_name` if it does not already exist.
 
         With no ``payload_schema`` the table takes index rows (``IndexSchema``), the rows
-        ``upsert_raw_vectors`` writes without one.
+        ``upsert_raw_vectors`` writes without one. Its vectors have the collection's
+        length (``collection_vector_length``).
         """
         if payload_schema is None:
             payload_schema = IndexSchema
-        vector_size = self.embedding_engine.get_vector_size()
+        vector_size = collection_vector_length(
+            collection_name, self.embedding_engine.get_vector_size()
+        )
 
         payload_schema = self.get_data_point_schema(payload_schema)
         LanceDataPoint = self._make_lance_datapoint_cls(payload_schema, vector_size)
@@ -522,6 +603,27 @@ class LanceDBAdapter(VectorDBInterface):
                         schema=self._schema_for_create_table(LanceDataPoint),
                         exist_ok=True,
                     )
+
+    async def get_collection_vector_size(self, collection_name: str) -> int | None:
+        """Return the named collection's stored width, if it exists."""
+        try:
+            collection = await self.get_collection(collection_name)
+        except CollectionNotFoundError:
+            return None
+        return await self._stored_length(collection)
+
+    @staticmethod
+    async def _stored_length(collection) -> int | None:
+        """The length of a table's ``vector`` column."""
+        return getattr((await collection.schema()).field("vector").type, "list_size", None)
+
+    async def _require_length(self, collection_name: str, collection) -> int:
+        """The collection's length; raises when the setting gives it another one."""
+        return require_collection_length(
+            collection_name,
+            await self._stored_length(collection),
+            self.embedding_engine.get_vector_size(),
+        )
 
     async def get_collection(self, collection_name: str):
         """Return the LanceDB table for `collection_name` or raise CollectionNotFoundError."""
@@ -602,12 +704,14 @@ class LanceDBAdapter(VectorDBInterface):
             await self.create_collection(collection_name, payload_schema)
 
         collection = await self.get_collection(collection_name)
+        vector_size = await self._require_length(collection_name, collection)
 
-        data_vectors = await self.embed_data(
-            [DataPoint.get_embeddable_data(data_point) for data_point in data_points]
-        )
-
-        vector_size = self.embedding_engine.get_vector_size()
+        data_vectors = [
+            shorten_vector(vector, vector_size)
+            for vector in await self.embed_data(
+                [DataPoint.get_embeddable_data(data_point) for data_point in data_points]
+            )
+        ]
 
         # One LanceDataPoint class per (payload schema, vector size), cached
         # globally. Building a new class per call — let alone per record —
@@ -727,12 +831,13 @@ class LanceDBAdapter(VectorDBInterface):
         if payload_schema is None:
             payload_schema = IndexSchema
 
-        vector_size = self.embedding_engine.get_vector_size()
+        model_length = self.embedding_engine.get_vector_size()
+        vector_size = collection_vector_length(collection_name, model_length)
         payload_model = self._payload_model_for(payload_schema)
         LanceDataPoint = self._make_lance_datapoint_cls(payload_model, vector_size)
 
         # Every check runs before the table exists, so a rejected call creates nothing.
-        rows = validate_raw_vector_points(points, vector_size)
+        rows = validate_raw_vector_points(points, model_length, vector_size)
         properties_by_id = {
             row_id: payload_model.model_validate(serialize_data(row["payload"])).model_dump()
             for row_id, row in rows.items()
@@ -749,6 +854,7 @@ class LanceDBAdapter(VectorDBInterface):
                     )
 
         collection = await self.get_collection(collection_name)
+        await self._require_length(collection_name, collection)
 
         self._mark_written(collection_name)
         # Read the stored tags, build and write under one lock section, as
@@ -769,7 +875,11 @@ class LanceDBAdapter(VectorDBInterface):
                             dict.fromkeys(list(prior) + list(incoming))
                         )
                     raw_points.append(
-                        LanceDataPoint(id=row_id, vector=rows[row_id]["vector"], payload=properties)
+                        LanceDataPoint(
+                            id=row_id,
+                            vector=shorten_vector(rows[row_id]["vector"], vector_size),
+                            payload=properties,
+                        )
                     )
 
                 await (
@@ -990,6 +1100,24 @@ class LanceDBAdapter(VectorDBInterface):
         )
         return {**(stats or {}), **(pruned or {})}
 
+    async def shorten_collection_vectors(self, collection_name: str, dimensions: int) -> None:
+        """Shorten an existing collection while keeping its stored precision."""
+        try:
+            collection = await self.get_collection(collection_name)
+        except CollectionNotFoundError:
+            return
+        if not needs_shortening(await collection.schema(), dimensions):
+            return
+        self._require_lance_core()
+        async with self.VECTOR_DB_LOCK:
+            if self._subprocess_mode:
+                await collection.shorten_vectors(dimensions)
+                return
+            await collection.checkout_latest()
+            dataset = await open_as_lance(collection)
+            await _in_thread_to_its_end(shorten_vectors, dataset, dimensions)
+            await collection.checkout_latest()
+
     async def _prune_collection(self, collection, retention_seconds: int, max_versions: int):
         if self._subprocess_mode:
             return await collection.prune_versions(
@@ -1091,10 +1219,12 @@ class LanceDBAdapter(VectorDBInterface):
         required fields travel apart from the target struct, whose nullability is the
         storage's (relaxed in subprocess mode). ``new_lance_data_points``, the batch
         whose write found the drift, are merged in afterwards. A table whose vectors
-        are not the configured width is refused: that is a re-embedding, not a schema
-        migration.
+        are not the collection's length (``collection_vector_length``) is refused: that
+        is a re-embedding, not a schema migration.
         """
-        vector_size = self.embedding_engine.get_vector_size()
+        vector_size = collection_vector_length(
+            collection_name, self.embedding_engine.get_vector_size()
+        )
         target, required = self._target_payload_struct(payload_schema)
         if target is None:
             raise TypeError(
@@ -1515,24 +1645,33 @@ class LanceDBAdapter(VectorDBInterface):
         if not ids:
             return []
         collection = await self.get_collection(collection_name)
+        query_vector = query_for_collection(
+            collection_name, query_vector, await self._stored_length(collection)
+        )
         scores = []
         for start in range(0, len(ids), self.SCORE_ID_BATCH_SIZE):
             batch = ids[start : start + self.SCORE_ID_BATCH_SIZE]
             literals = ", ".join("'" + point_id.replace("'", "''") + "'" for point_id in batch)
+            where = f"id IN ({literals})"
             # where() prefilters by default. Bypass ANN so even an indexed table
             # scores every requested row, including neighbors far from the query.
+            # A table can hold more than one row for an id, so the limit is the number
+            # of matching rows, not of ids; the nearest row of each id is kept.
             rows = await (
                 collection.vector_search(query_vector)
                 .distance_type("cosine")
-                .where(f"id IN ({literals})")
+                .where(where)
                 .bypass_vector_index()
                 .select(["id", "_distance"])
-                .limit(len(batch))
+                .limit(max(1, await collection.count_rows(where)))
                 .to_list()
             )
+            nearest = {}
+            for row in rows:
+                nearest.setdefault(row["id"], float(row["_distance"]))
             scores.extend(
-                ScoredResult(id=parse_id(row["id"]), score=float(row["_distance"]), payload=None)
-                for row in rows
+                ScoredResult(id=parse_id(row_id), score=distance, payload=None)
+                for row_id, distance in nearest.items()
             )
         return scores
 
@@ -1549,19 +1688,30 @@ class LanceDBAdapter(VectorDBInterface):
         if not ids or not query_vectors:
             return [[] for _ in query_vectors]
         collection = await self.get_collection(collection_name)
+        stored_length = await self._stored_length(collection)
+        query_vectors = [
+            query_for_collection(collection_name, query_vector, stored_length)
+            for query_vector in query_vectors
+        ]
         rows = []
         for start in range(0, len(ids), self.SCORE_ID_BATCH_SIZE):
             batch = ids[start : start + self.SCORE_ID_BATCH_SIZE]
             literals = ", ".join("'" + point_id.replace("'", "''") + "'" for point_id in batch)
+            where = f"id IN ({literals})"
+            # A table can hold more than one row for an id: every matching row is fetched
+            # and scored, and each id answers with its nearest row, as in score_by_ids.
             fetched = await (
                 collection.query()
-                .where(f"id IN ({literals})")
+                .where(where)
                 .select(["id", "vector"])
-                .limit(len(batch))
+                .limit(max(1, await collection.count_rows(where)))
                 .to_list()
             )
             rows.extend((row["id"], row["vector"]) for row in fetched)
-        return score_rows_against_queries(rows, query_vectors)
+        return [
+            list(_nearest_per_id(query_scores))
+            for query_scores in score_rows_against_queries(rows, query_vectors)
+        ]
 
     async def search(
         self,
@@ -1585,6 +1735,9 @@ class LanceDBAdapter(VectorDBInterface):
                 query_vector = (await self.embedding_engine.embed_text([query_text]))[0]
 
             collection = await self.get_collection(collection_name)
+            query_vector = query_for_collection(
+                collection_name, query_vector, await self._stored_length(collection)
+            )
 
             if limit is None:
                 limit = await collection.count_rows()
@@ -2012,7 +2165,7 @@ class LanceDBAdapter(VectorDBInterface):
 
         class LanceDataPoint(LanceModel):
             id: str
-            vector: Vector(vector_size)
+            vector: Vector(vector_size, value_type=VECTOR_VALUE_TYPE)
             payload: payload_schema
 
         with cls._lance_cache_lock:

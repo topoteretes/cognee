@@ -111,9 +111,9 @@ Session and trace search is keyword overlap, not embeddings.
 
 ### Filters and knobs
 
-- `top_k=15`: per dataset, not in total. The default HYBRID caps each lane
-  at `min(top_k, 10)`; set `chunks_top_k` / `entities_top_k` /
-  `facts_top_k` in `retriever_specific_config` to go higher.
+- `top_k=15`: per dataset, not in total. The default HYBRID gives it to each
+  of its lanes; set `chunks_top_k` / `entities_top_k` / `facts_top_k` in
+  `retriever_specific_config` to size one lane on its own.
 - `node_name=["AI"]` (+ `node_name_filter_operator="OR"|"AND"`): restricts
   graph/chunk/completion types to data remembered with that `node_set`.
   SUMMARIES, CHUNKS_LEXICAL, GRAPH_REPORT, CYPHER, NATURAL_LANGUAGE, CODE and

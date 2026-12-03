@@ -538,9 +538,8 @@ async def cognify(
                  Orthogonal to metadata["transparent"], which is a property of the model.
                  SDK-only: not exposed over the REST API. Raises while connected to a
                  remote instance; permitted with dry_run=True.
-                 Cost of "all": index_graph_edges embeds one EdgeType per distinct edge text,
-                 and contains edge text is "<chunk label> contains <node label>." - so a model
-                 yielding N nodes per chunk means roughly N extra embedded rows per chunk.
+                 Cost of "all": one stored edge per reachable node, so a model yielding N
+                 nodes per chunk means roughly N extra edges per chunk (edges are not embedded).
         extractor: Which implementation fills the extract-and-summarize step of the
                  standard pipeline. Accepts "llm", "gliner_demo" ("gliner" is an
                  alias for it), or None; the

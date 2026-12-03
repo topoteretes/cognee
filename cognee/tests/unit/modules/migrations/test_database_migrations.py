@@ -9,6 +9,7 @@ revision changed meaning, which is forbidden).
 
 import asyncio
 import os
+import sys
 
 import pytest
 
@@ -152,6 +153,9 @@ def test_shipped_slugs_are_pinned():
         "pgvector_hnsw_indexes",
         "postgres_graph_source_ref_tables",
         "reembed_local_default_embedding_model",
+        "postgres_graph_kg_tables",
+        "remove_edge_text_vectors",
+        "pgvector_bit_indexes",
     ]
 
 
@@ -159,8 +163,19 @@ def test_registered_migrations_skipped_at_head():
     assert pending_migrations(MIGRATIONS, head_revision(MIGRATIONS)) == []
 
 
-def test_shipped_migrations_are_downgradable():
-    assert all(m.down is not None for m in MIGRATIONS)
+def test_shipped_migrations_are_downgradable_except_the_documented_ones():
+    # These two cannot be undone without embedding every edge text again (see their
+    # modules and the README); every other shipped migration has a down().
+    assert {m.slug for m in MIGRATIONS if m.down is None} == {
+        "postgres_graph_kg_tables",
+        "remove_edge_text_vectors",
+    }
+
+
+def test_downgrade_through_an_irreversible_migration_is_refused_before_anything_runs():
+    head = head_revision(MIGRATIONS)
+    with pytest.raises(ValueError, match="postgres_graph_kg_tables"):
+        migrations_to_downgrade(MIGRATIONS, head, "reembed_local_default_embedding_model")
 
 
 def test_frozen_id_derivations_are_pinned():
@@ -218,6 +233,7 @@ def test_apply_runs_pending_in_order_and_stamps_per_step(monkeypatch):
     m1 = Migration(slug="t1", cognee_version="1.0.0", up=make_up("t1"), down_revision=None)
     m2 = Migration(slug="t2", cognee_version="1.1.0", up=make_up("t2"), down_revision="t1")
     monkeypatch.setattr(runner, "MIGRATIONS", [m1, m2])
+    monkeypatch.setattr(runner, "_migration_context", _fake_contexts([]))
 
     applied = asyncio.run(runner._apply(object(), None, "head", stamp))
     assert applied == ["t1", "t2"]
@@ -228,6 +244,147 @@ def test_apply_runs_pending_in_order_and_stamps_per_step(monkeypatch):
     applied_order.clear()
     assert asyncio.run(runner._apply(object(), "t2", "head", stamp)) == []
     assert applied_order == []
+
+
+def _fake_contexts(opened: list):
+    """A stand-in for ``runner._migration_context`` that records each context it opens."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def migration_context(dataset_id):
+        context = object()
+        opened.append(context)
+        yield context
+
+    return migration_context
+
+
+def test_apply_opens_a_new_context_after_the_graph_conversion(monkeypatch):
+    """The entries before the graph conversion run on the previous layout's graph adapter,
+    the ones after it on PostgresDemoAdapter: the context is opened again right after it."""
+    from cognee.modules.migrations import runner
+
+    seen: list = []
+
+    async def up(context):
+        seen.append(context)
+
+    chain = [
+        Migration(slug="before", cognee_version="1.0.0", up=up, down_revision=None),
+        Migration(
+            slug=runner._GRAPH_CONVERSION, cognee_version="1.0.0", up=up, down_revision="before"
+        ),
+        Migration(
+            slug="after", cognee_version="1.0.0", up=up, down_revision=runner._GRAPH_CONVERSION
+        ),
+    ]
+    opened: list = []
+    monkeypatch.setattr(runner, "MIGRATIONS", chain)
+    monkeypatch.setattr(runner, "_migration_context", _fake_contexts(opened))
+
+    async def stamp(revision):
+        return None
+
+    assert asyncio.run(runner._apply(None, None, "head", stamp)) == [
+        "before",
+        runner._GRAPH_CONVERSION,
+        "after",
+    ]
+    assert len(opened) == 2
+    assert seen == [opened[0], opened[0], opened[1]]
+
+
+def test_the_graph_conversion_slug_is_in_the_chain():
+    from cognee.modules.migrations import runner
+
+    assert runner._GRAPH_CONVERSION in [m.slug for m in MIGRATIONS]
+
+
+class _Adapter:
+    """A fake engine whose class name the runner dispatches on."""
+
+    def __init__(self, name: str, **attributes):
+        self.__class__ = type(name, (_Adapter,), {})
+        self.__dict__.update(attributes)
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
+def _patch_engines(monkeypatch, graph, vector, previous_layout: bool):
+    from cognee.modules.migrations import runner
+
+    async def graph_engine():
+        return graph
+
+    async def vector_engine():
+        return vector
+
+    async def in_previous_layout(engine):
+        return previous_layout
+
+    monkeypatch.setattr(runner, "get_graph_engine", graph_engine)
+    monkeypatch.setattr(runner, "get_vector_engine_async", vector_engine)
+    monkeypatch.setattr(runner, "_in_previous_postgres_layout", in_previous_layout)
+
+
+def test_context_of_a_graph_in_the_previous_layout_has_that_layouts_graph_adapter(monkeypatch):
+    from cognee.infrastructure.databases.graph.postgres_demo.previous_layout import (
+        adapter as graph_module,
+    )
+    from cognee.modules.migrations import runner
+
+    built: list = []
+
+    def build(*args):
+        adapter = _Adapter("PostgresPreviousLayoutAdapter", args=args)
+        built.append(adapter)
+        return adapter
+
+    monkeypatch.setattr(graph_module, "PostgresPreviousLayoutAdapter", build)
+    graph = _Adapter("PostgresDemoAdapter", db_uri="postgresql+asyncpg://db", schema="s1")
+    vectors = _Adapter("PGVectorAdapter")
+    _patch_engines(monkeypatch, graph, vectors, previous_layout=True)
+
+    async def scenario():
+        async with runner._migration_context("dataset") as context:
+            assert context.graph_engine.__class__.__name__ == "PostgresPreviousLayoutAdapter"
+            assert context.graph_engine.args == ("postgresql+asyncpg://db", "s1")
+            assert context.vector_engine is vectors
+            assert context.graph_is_postgres_demo is True
+            assert context.dataset_id == "dataset"
+        assert [adapter.closed for adapter in built] == [True]
+        assert vectors.closed is False
+
+    asyncio.run(scenario())
+
+
+def test_context_of_a_converted_dataset_has_the_factory_engines(monkeypatch):
+    from cognee.modules.migrations import runner
+
+    graph, vectors = _Adapter("PostgresDemoAdapter"), _Adapter("PGVectorAdapter")
+    _patch_engines(monkeypatch, graph, vectors, previous_layout=False)
+
+    async def scenario():
+        async with runner._migration_context(None) as context:
+            assert context.graph_engine is graph and context.vector_engine is vectors
+            assert context.graph_is_postgres_demo is True
+
+    asyncio.run(scenario())
+
+
+def test_context_of_another_graph_adapter_is_not_marked_as_postgres_demo(monkeypatch):
+    from cognee.modules.migrations import runner
+
+    graph, vectors = _Adapter("Neo4jAdapter"), _Adapter("PGVectorAdapter")
+    _patch_engines(monkeypatch, graph, vectors, previous_layout=False)
+
+    async def scenario():
+        async with runner._migration_context(None) as context:
+            assert context.graph_is_postgres_demo is False
+
+    asyncio.run(scenario())
 
 
 def test_revert_span_runs_downs_newest_first_and_stamps_per_step():
@@ -477,3 +634,200 @@ def test_migration_lock_path_skips_in_memory_sqlite():
         "E", (), {"engine": type("X", (), {"url": type("U", (), {"database": ":memory:"})()})()}
     )()
     assert runner._file_lock_path(fake, 1) is None
+
+
+def _patch_default_store(monkeypatch, provider: str, engine):
+    from types import SimpleNamespace
+
+    from cognee.infrastructure.databases import vector as vector_package
+    from cognee.modules.search.dataset_routing import store as routing_store
+
+    monkeypatch.setattr(
+        vector_package, "get_vectordb_config", lambda: SimpleNamespace(vector_db_provider=provider)
+    )
+
+    async def route_engine():
+        return engine
+
+    monkeypatch.setattr(routing_store, "get_dataset_route_engine", route_engine)
+
+
+def test_default_pgvector_store_gets_the_bit_index(monkeypatch):
+    from cognee.modules.migrations import runner
+    from cognee.modules.migrations.versions import pgvector_bit_indexes
+
+    indexed = []
+
+    async def migrate(context):
+        indexed.append(context.vector_engine)
+
+    monkeypatch.setattr(pgvector_bit_indexes, "migrate", migrate)
+    engine = _Adapter("PGVectorAdapter")
+    _patch_default_store(monkeypatch, "pgvector", engine)
+    assert asyncio.run(runner._migrate_default_vector_store()) is None
+    assert indexed == [engine]
+
+
+def test_default_store_failure_is_reported_and_other_stores_are_left_alone(monkeypatch):
+    from cognee.modules.migrations import runner
+    from cognee.modules.migrations.versions import pgvector_bit_indexes
+
+    async def migrate(context):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(pgvector_bit_indexes, "migrate", migrate)
+    _patch_default_store(monkeypatch, "pgvector", _Adapter("PGVectorAdapter"))
+    assert asyncio.run(runner._migrate_default_vector_store()) == {
+        "database": "default vector store",
+        "result": "failed",
+    }
+    _patch_default_store(monkeypatch, "lancedb", None)
+    assert asyncio.run(runner._migrate_default_vector_store()) is None
+
+
+def _patch_graph_engine_cache(monkeypatch, cached_before: bool) -> list[dict]:
+    """Replace the graph engine cache; returns the configs evicted from it."""
+    from types import SimpleNamespace
+
+    from cognee.infrastructure.databases.graph import get_graph_engine
+
+    evicted: list[dict] = []
+    monkeypatch.setattr(
+        sys.modules[get_graph_engine.__module__],
+        "graph_engine_cache",
+        SimpleNamespace(
+            is_cached=lambda **config: cached_before,
+            evict=lambda **config: evicted.append(config),
+        ),
+    )
+    return evicted
+
+
+def _patch_default_graph(monkeypatch, provider: str, engine, database_name: str = "graphs"):
+    from types import SimpleNamespace
+
+    from cognee.infrastructure.databases.graph import config as graph_config
+    from cognee.modules.migrations import runner
+    from cognee.modules.migrations.versions import postgres_graph_kg_tables
+
+    monkeypatch.setattr(
+        graph_config,
+        "get_graph_config",
+        lambda: SimpleNamespace(
+            graph_database_provider=provider, graph_database_name=database_name
+        ),
+    )
+
+    monkeypatch.setattr(graph_config, "get_graph_context_config", lambda: {"graph": "default"})
+    _patch_graph_engine_cache(monkeypatch, cached_before=True)
+
+    async def graph_engine():
+        return engine
+
+    monkeypatch.setattr(runner, "get_graph_engine", graph_engine)
+    converted = []
+
+    async def convert_schema(sql_engine):
+        if sql_engine == "broken":
+            raise RuntimeError("no")
+        converted.append(sql_engine)
+
+    monkeypatch.setattr(postgres_graph_kg_tables, "convert_schema", convert_schema)
+    return converted
+
+
+def test_default_postgres_graph_is_converted(monkeypatch):
+    """Under access control no dataset's chain reaches the default graph, so the
+    runner converts it itself; an adapter of another package keeps its tables."""
+    from cognee.modules.migrations import runner
+
+    converted = _patch_default_graph(
+        monkeypatch, "postgres", _Adapter("PostgresDemoAdapter", engine="sql")
+    )
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
+    assert converted == ["sql"]
+
+    converted = _patch_default_graph(
+        monkeypatch, "postgres", _Adapter("AnotherAdapter", engine="sql")
+    )
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
+    assert converted == []
+
+
+@pytest.mark.parametrize("cached_before", [False, True])
+def test_default_graph_engine_opened_for_the_conversion_leaves_the_cache(
+    monkeypatch, cached_before
+):
+    """Under access control nothing else asks for the default graph, so an engine the
+    runner opens is not left in the engine cache. One that was cached before stays."""
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", _Adapter("PostgresDemoAdapter", engine="sql"))
+    evicted = _patch_graph_engine_cache(monkeypatch, cached_before)
+
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
+    assert evicted == ([] if cached_before else [{"graph": "default"}])
+
+
+def test_default_graph_failure_is_reported_and_other_graphs_are_not_opened(monkeypatch):
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", _Adapter("PostgresDemoAdapter", engine="broken"))
+    assert asyncio.run(runner._migrate_default_graph_store()) == {
+        "database": "default graph store",
+        "result": "failed",
+    }
+
+    async def opened():
+        raise AssertionError("the default graph of another provider is not opened")
+
+    _patch_default_graph(monkeypatch, "ladybug", None)
+    monkeypatch.setattr(runner, "get_graph_engine", opened)
+    assert asyncio.run(runner._migrate_default_graph_store()) is None
+
+
+@pytest.mark.parametrize(
+    "database_name, expected",
+    [
+        ("", None),
+        ("graphs", {"database": "default graph store", "result": "failed"}),
+    ],
+)
+def test_missing_default_graph_database_is_skipped_only_when_no_name_is_set(
+    monkeypatch, database_name, expected
+):
+    """Without GRAPH_DATABASE_NAME Postgres opens the database named after the user. When
+    that database does not exist no release created tables in it, so there is nothing to
+    convert. A database that is named and missing may be a mistyped name: that fails."""
+    InvalidCatalogNameError = pytest.importorskip("asyncpg.exceptions").InvalidCatalogNameError
+
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", None, database_name=database_name)
+    evicted = _patch_graph_engine_cache(monkeypatch, cached_before=False)
+
+    async def missing_database():
+        raise InvalidCatalogNameError('database "cognee" does not exist')
+
+    monkeypatch.setattr(runner, "get_graph_engine", missing_database)
+    assert asyncio.run(runner._migrate_default_graph_store()) == expected
+    assert evicted == [{"graph": "default"}]
+
+
+def test_another_error_fails_the_default_graph_when_no_name_is_set(monkeypatch):
+    """Only a missing database is skipped: a refused login is a failure with or without
+    GRAPH_DATABASE_NAME."""
+    InvalidPasswordError = pytest.importorskip("asyncpg.exceptions").InvalidPasswordError
+
+    from cognee.modules.migrations import runner
+
+    _patch_default_graph(monkeypatch, "postgres", None, database_name="")
+
+    async def refused():
+        raise InvalidPasswordError("password authentication failed")
+
+    monkeypatch.setattr(runner, "get_graph_engine", refused)
+    assert asyncio.run(runner._migrate_default_graph_store()) == {
+        "database": "default graph store",
+        "result": "failed",
+    }

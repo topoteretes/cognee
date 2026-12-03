@@ -91,11 +91,13 @@ async def setup_test_environment_simple():
     class Company(DataPoint):
         name: str
         description: str
+        metadata: dict = {"index_fields": ["name"]}
 
     class Person(DataPoint):
         name: str
         description: str
         works_for: Company
+        metadata: dict = {"index_fields": ["name"]}
 
     company1 = Company(name="Figma", description="Figma is a company")
     company2 = Company(name="Canva", description="Canvas is a company")
