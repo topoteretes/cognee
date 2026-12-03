@@ -164,6 +164,95 @@ async def test_softened_per_dataset_seed_misses_are_dropped(captured_search):
     assert all(not entry.raw.get("seed_not_found") for entry in results)
 
 
+CANDIDATES = [
+    {"seed": "remember", "name": "pkg/api.remember", "repo": "r"},
+    {"seed": "remember", "name": "pkg/cli.remember", "repo": "r"},
+]
+
+
+def ambiguous_error(operation="explore"):
+    """The error the retriever raises for "remember", as it leaves get_retrieved_objects."""
+    error = CodeSeedNotFoundError(
+        "CODE explore seed name 'remember' is ambiguous; use an exact id or repo.",
+        code="ambiguous",
+        param="name",
+        seeds=["remember"],
+        candidates=CANDIDATES,
+    )
+    error.operation = operation
+    return error
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_name_returns_its_candidates(captured_search):
+    """SDK-1894: an ambiguous name is not "no code facts": the nodes it may mean come back."""
+    dataset_id = uuid4()
+    captured_search["results"]["value"] = ambiguous_error()
+
+    # No code_query: the default explore on the query text.
+    results = await recall(
+        "remember",
+        scope=["code"],
+        dataset_ids=[dataset_id],
+        user=SimpleNamespace(id=uuid4()),
+    )
+
+    (entry,) = results
+    assert entry.source == "code"
+    assert entry.dataset_id == str(dataset_id)
+    assert "ambiguous" in entry.text
+    assert entry.raw == {
+        "seed_not_found": True,
+        "error": entry.text,
+        "code": "ambiguous",
+        "param": "name",
+        "operation": "explore",
+        "seeds": ["remember"],
+        "candidates": CANDIDATES,
+        "candidates_total": {"remember": 2},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_name_the_graph_does_not_have_still_returns_nothing(captured_search):
+    captured_search["results"]["value"] = CodeSeedNotFoundError(
+        "CODE could not resolve explore seed name 'nothing'.", param="name"
+    )
+
+    results = await recall(
+        "nothing", scope=["code"], dataset_ids=[uuid4()], user=SimpleNamespace(id=uuid4())
+    )
+
+    assert results == []
+
+
+@pytest.mark.asyncio
+async def test_a_dataset_where_the_name_is_ambiguous_keeps_its_candidates(captured_search):
+    ambiguous_dataset = uuid4()
+    captured_search["results"]["value"] = [
+        code_payload(ambiguous_error().marker(), dataset_id=ambiguous_dataset),
+        code_payload({"seed_not_found": True, "error": "seed 'remember' not found"}),
+        code_payload({"nodes": [{"name": "remember"}]}),
+    ]
+
+    results = await recall(
+        "remember",
+        scope=["code"],
+        code_query={"operation": "explore", "name": "remember"},
+        dataset_ids=[ambiguous_dataset, uuid4(), uuid4()],
+        user=SimpleNamespace(id=uuid4()),
+    )
+
+    ambiguous = [entry for entry in results if entry.raw.get("code") == "ambiguous"]
+    assert len(ambiguous) == 1
+    assert ambiguous[0].dataset_id == str(ambiguous_dataset)
+    assert ambiguous[0].raw["candidates"] == CANDIDATES
+    # The not-found marker is still dropped; the other dataset's facts stay.
+    facts = [entry for entry in results if not entry.raw.get("seed_not_found")]
+    assert facts
+    assert len(results) == len(facts) + 1
+
+
 @pytest.mark.asyncio
 async def test_graph_and_code_lanes_both_contribute(captured_search, graph_lane_stubs, monkeypatch):
     graph_result = [

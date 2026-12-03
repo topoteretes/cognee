@@ -47,6 +47,8 @@ async def test_per_dataset_code_misses_carry_their_code_and_param(monkeypatch):
             "CODE flow name 'checkout' is ambiguous; use an exact id or repo.",
             code="ambiguous",
             param="name",
+            seeds=["checkout"],
+            candidates=[{"seed": "checkout", "name": "checkout", "repo": "web"}],
         ),
         "jobs": CodeGraphUnavailableError(
             "CODE flows are not available: this dataset's code graph has no flows.",
@@ -103,8 +105,13 @@ async def test_per_dataset_code_misses_carry_their_code_and_param(monkeypatch):
         "error": web.error,
         "code": "ambiguous",
         "param": "name",
+        "operation": None,
+        "seeds": ["checkout"],
+        "candidates": [{"seed": "checkout", "name": "checkout", "repo": "web"}],
+        "candidates_total": {"checkout": 1},
     }
     jobs = by_name["jobs"]
     assert jobs.completion["code"] == "feature_unavailable"
+    assert "candidates" not in jobs.completion
     assert jobs.completion["param"] == "operation"
     assert "has no flows" in jobs.error

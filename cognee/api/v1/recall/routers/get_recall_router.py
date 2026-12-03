@@ -153,12 +153,16 @@ class RecallPayloadDTO(InDTO):
         description=(
             "'code' scope only: structured operation and arguments for the "
             "deterministic code-graph query (same format and operations as /v1/search "
-            'code_query, e.g. {"operation": "impact_analysis", "seeds": ["UserService"]} '
+            'code_query, e.g. {"operation": "impact_analysis", "targets": ["UserService"]} '
             'or {"operation": "ask", "question": "where are tokens validated?"}). '
             "Omit to run the default 'explore' operation with the query text as seed. "
-            "A seed the code graph cannot resolve, a dataset without a code graph, or "
+            "A name the code graph does not have, a dataset without a code graph, or "
             "flows on a graph without them contribute no results rather than failing "
-            "the recall; an unknown operation or invalid argument answers 422 with a "
+            "the recall. A name that matches several nodes returns one 'code' entry whose "
+            "raw has code='ambiguous', operation, seeds (the ambiguous names), candidates "
+            "(seed, name, repo; the 10 most referenced per name, or every one with "
+            '"all_candidates": true) and candidates_total (per name); ask again with a '
+            "candidate's name and repo in place of its seed. An unknown operation or invalid argument answers 422 with a "
             "stable 'code' and 'param'."
         ),
     )

@@ -41,7 +41,7 @@ from cognee.modules.recall.types.RecallResponse import (
     ResponseSkillEntry,
     ResponseToolEntry,
 )
-from cognee.modules.recall.types.SearchResultItem import SearchResultItem
+from cognee.modules.recall.types.SearchResultItem import SearchResultItem, SearchResultKind
 from cognee.modules.retrieval.broad_retriever import BroadLimitError, BroadNoTextError
 from cognee.modules.retrieval.broad_store import BroadQueryError
 from cognee.modules.retrieval.code_retriever import CodeSeedNotFoundError
@@ -82,6 +82,42 @@ def _code_hits(payloads: list[SearchResultPayload]) -> list[SearchResultPayload]
     return [
         p for p in payloads if isinstance(p.result_object, dict) and p.result_object.get("seeds")
     ]
+
+
+def _ambiguous_code_entry(
+    marker: dict,
+    *,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+) -> ResponseCodeEntry:
+    """The code entry for a name the graph has in several places (SDK-1894).
+
+    ``marker`` is ``CodeSeedNotFoundError.marker()`` of an ambiguous name:
+    ``code`` ``"ambiguous"``, ``operation``, ``seeds``, ``candidates``
+    (``seed``, ``name``, ``repo``) and ``candidates_total``. The entry carries
+    it as ``raw``, so a caller can tell an ambiguous name from one the graph
+    does not have and ask again by a candidate's name and repo.
+    """
+    return ResponseCodeEntry(
+        kind=SearchResultKind.CODE,
+        search_type=SearchType.CODE,
+        text=str(marker.get("error") or ""),
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        raw=dict(marker),
+        source="code",
+    )
+
+
+def _is_ambiguous_code_entry(entry: RecallResponse) -> bool:
+    """An ambiguous code name's entry: a request to pick a node, not data."""
+    raw = getattr(entry, "raw", None)
+    return (
+        isinstance(entry, ResponseCodeEntry)
+        and isinstance(raw, dict)
+        and bool(raw.get("seed_not_found"))
+        and raw.get("code") == "ambiguous"
+    )
 
 
 # The searches that answer from chunks alone, before the graph exists (SDK-397).
@@ -616,17 +652,25 @@ async def recall(
         tools_trigger: When to run the ``"tools"`` scope: ``"always"``
             (default) or ``"on_empty"`` — go back to the original data source
             only when every other requested source returned nothing, i.e. when
-            cognee lacks the context to answer.
+            cognee lacks the context to answer. An ambiguous code name's entry
+            counts as nothing.
         code_query: Structured operation and arguments for the ``"code"``
             scope (same dict format and operations as ``search(code_query=...)``,
-            e.g. ``{"operation": "impact_analysis", "seeds": ["UserService"]}`` or
+            e.g. ``{"operation": "impact_analysis", "targets": ["UserService"]}`` or
             ``{"operation": "ask", "question": "where are tokens validated?"}``).
             ``None`` runs the default ``explore`` operation with the query
             text as seed. Only valid when ``scope`` includes ``"code"``
             (which is never implied by ``"auto"`` or ``"all"``); results are
-            tagged ``source="code"``. A seed the code graph cannot resolve, a
+            tagged ``source="code"``. A name the code graph does not have, a
             dataset without a code graph, or flows on a graph without them
-            contribute nothing rather than failing the recall.
+            contribute nothing rather than failing the recall. A name that
+            matches several nodes returns one ``source="code"`` entry whose
+            ``raw`` has ``code="ambiguous"``, ``operation``, ``seeds`` (the
+            ambiguous names), ``candidates`` (``seed``, ``name``, ``repo``;
+            the 10 most referenced per name, every one with
+            ``"all_candidates": True`` in ``code_query``) and
+            ``candidates_total`` (per name); ask again with a candidate's
+            ``name`` and ``repo`` in place of its seed.
 
     Returns:
         One merged list, lane by lane in the resolved source order (``"session_first"``
@@ -1251,12 +1295,21 @@ async def recall(
                         top_k=top_k,
                         retriever_specific_config=code_query,
                     )
-                except CodeSeedNotFoundError:
+                except CodeSeedNotFoundError as error:
                     # A seed the code graph cannot resolve means "no code facts
                     # for this prompt", not an error — the lane contributes
-                    # nothing, like an empty session lane. Invalid operations or
+                    # nothing, like an empty session lane. An ambiguous name is
+                    # the exception: the nodes it may mean come back, so the
+                    # caller can ask again by id. Invalid operations or
                     # arguments still raise: those are caller bugs.
-                    return []
+                    if error.error_code != "ambiguous":
+                        return []
+                    single_id = (
+                        str(search_dataset_ids[0])
+                        if search_dataset_ids and len(search_dataset_ids) == 1
+                        else None
+                    )
+                    return [_ambiguous_code_entry(error.marker(), dataset_id=single_id)]
 
                 tagged: list[RecallResponse] = []
                 for payload in code_results:
@@ -1266,7 +1319,18 @@ async def recall(
                     ):
                         # Multi-dataset searches soften per-dataset seed misses
                         # into marker payloads; they carry no facts, so drop
-                        # them here for the same reason as the except above.
+                        # them here for the same reason as the except above,
+                        # except an ambiguous name's candidates.
+                        if isinstance(completion, dict) and completion.get("code") == "ambiguous":
+                            tagged.append(
+                                _ambiguous_code_entry(
+                                    completion,
+                                    dataset_id=(
+                                        str(payload.dataset_id) if payload.dataset_id else None
+                                    ),
+                                    dataset_name=payload.dataset_name,
+                                )
+                            )
                         continue
                     items: list[SearchResultItem] = normalize_search_payload(payload)
                     tagged.extend(
@@ -1367,7 +1431,12 @@ async def recall(
                         break
                     # on_empty: the other sources gave cognee enough context — don't
                     # go back to the external database.
-                    if src == "tools" and tools_trigger == "on_empty" and merged:
+                    # An ambiguous code name is no data: it still counts as empty.
+                    if (
+                        src == "tools"
+                        and tools_trigger == "on_empty"
+                        and not all(_is_ambiguous_code_entry(entry) for entry in merged)
+                    ):
                         continue
                     part = await runner()
                     if src == "session":
