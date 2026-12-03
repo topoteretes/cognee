@@ -160,7 +160,10 @@ EMBEDDING_PROVIDER="ollama"
 EMBEDDING_MODEL="nomic-embed-text:latest"
 EMBEDDING_ENDPOINT="http://localhost:11434/api/embed"
 HUGGINGFACE_TOKENIZER="nomic-ai/nomic-embed-text-v1.5"
+# Optional with STRUCTURED_OUTPUT_FRAMEWORK=instructor; applied through native /api/chat
+# LLM_OLLAMA_NUM_CTX=8192
 ```
+When the instructor framework is selected, explicitly setting `LLM_OLLAMA_NUM_CTX` uses Ollama's native `/api/chat` endpoint and passes `options.num_ctx`. Leaving it unset keeps the OpenAI-compatible request path.
 
 #### Custom / OpenRouter / vLLM
 ```bash
