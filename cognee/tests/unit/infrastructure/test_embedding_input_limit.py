@@ -101,22 +101,21 @@ async def test_fastembed_input_limit_reads_the_loaded_tokenizer_truncation_less_
     assert await _fastembed_engine_with(object()).input_limit() is None
 
 
-def _ollama_engine_with(endpoint, model) -> OllamaEmbeddingEngine:
+def _ollama_engine_with(endpoint, model, api_key=None) -> OllamaEmbeddingEngine:
     engine = OllamaEmbeddingEngine.__new__(OllamaEmbeddingEngine)
-    engine.endpoint, engine.model = endpoint, model
+    engine.endpoint, engine.model, engine.api_key = endpoint, model, api_key
     return engine
 
 
 @pytest.mark.asyncio
-async def test_ollama_input_limit_reads_context_length_from_api_show(monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", "key")
+async def test_ollama_input_limit_reads_context_length_from_api_show():
     response = MagicMock()
     response.json.return_value = {
         "model_info": {"general.architecture": "qwen3", "qwen3.context_length": 40960}
     }
     with patch.object(httpx.AsyncClient, "post", AsyncMock(return_value=response)) as post:
         limit = await _ollama_engine_with(
-            "http://localhost:11434/api/embed", "qwen3-embedding"
+            "http://localhost:11434/api/embed", "qwen3-embedding", api_key="key"
         ).input_limit()
 
     assert limit == 40960
@@ -126,8 +125,7 @@ async def test_ollama_input_limit_reads_context_length_from_api_show(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_ollama_input_limit_is_none_when_the_server_cannot_answer(monkeypatch):
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
+async def test_ollama_input_limit_is_none_when_the_server_cannot_answer():
     native = "http://localhost:11434/api/embed"
     refused = AsyncMock(side_effect=httpx.ConnectError("refused"))
     with patch.object(httpx.AsyncClient, "post", refused):
