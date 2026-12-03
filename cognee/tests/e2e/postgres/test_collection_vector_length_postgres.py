@@ -14,11 +14,13 @@ import hashlib
 import json
 import math
 import os
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from cognee.infrastructure.databases.vector.collection_vector_length import shorten_vector
 from cognee.infrastructure.databases.vector.config import get_vectordb_config
@@ -217,3 +219,43 @@ async def test_pgvector_keeps_shorter_vectors_for_the_collections_set(schema_of,
     await adapter.upsert_raw_vectors("DatasetRoute_text", [full])
     (scored,) = await adapter.score_by_ids("DatasetRoute_text", [full["id"]], full["vector"])
     assert scored.score == pytest.approx(0, abs=1e-3)
+
+
+async def test_shortening_shared_routes_preserves_rows_and_rebuilds_partition_indexes(
+    schema_of, lengths
+):
+    lengths({})
+    adapter = await schema_of()
+    name = "DatasetRoute_text"
+    route_ids = [str(uuid4()), str(uuid4())]
+    await adapter.upsert_raw_vectors(
+        name,
+        [
+            {"id": key, "vector": [3.0, 4.0] + [1.0] * 14, "payload": {"text": key}}
+            for key in route_ids
+        ],
+    )
+    lengths({name: 2, "GlobalContextSummary_text": 2})
+    with (
+        patch(f"{PGVectorAdapter.__module__}.hnsw_index_statement", return_value="SELECT 1 / 0"),
+        pytest.raises(DBAPIError, match="division by zero"),
+    ):
+        await adapter.shorten_collection_vectors(name, 2)
+    assert await adapter.get_collection_vector_size(name) == MODEL_LENGTH
+    assert len(await adapter.retrieve(name, route_ids)) == 2
+    await adapter.shorten_collection_vectors(name, 2)
+    assert await adapter.get_collection_vector_size(name) == 2
+    rows = await adapter.retrieve(name, route_ids, include_vector=True)
+    assert {str(row.id) for row in rows} == set(route_ids)
+    for row in rows:
+        assert row.payload["text"] == str(row.id)
+        assert row.payload["vector"] == pytest.approx([0.6, 0.8], abs=1e-3)
+    indexes = await _rows(
+        adapter,
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
+        "AND tablename = 'DatasetRoute_text' AND indexname LIKE '%bit_hnsw'",
+    )
+    assert len(indexes) == 1 and "::bit(2)" in indexes[0][0]
+    with pytest.raises(ValueError, match="Cannot shorten"):
+        await adapter.shorten_collection_vectors(name, 4)
+    assert await adapter.get_collection_vector_size(name) == 2

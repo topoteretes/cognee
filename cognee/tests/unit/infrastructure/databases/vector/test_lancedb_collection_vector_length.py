@@ -11,6 +11,7 @@ from cognee.infrastructure.databases.vector.collection_vector_length import shor
 from cognee.infrastructure.databases.vector.config import get_vectordb_config
 from cognee.infrastructure.databases.vector.exceptions import CollectionVectorLengthMismatchError
 from cognee.infrastructure.engine import DataPoint
+from cognee.modules.search.dataset_routing import index as routing_index
 from cognee.tasks.storage.reembed_collections import (
     get_reembeddable_collection_names,
     replace_collections,
@@ -140,3 +141,90 @@ async def test_a_collection_keeps_its_length_until_it_is_reembedded(tmp_path, le
     assert await _width(adapter, "_Person_name") == SHORT
     (hit,) = await adapter.search("_Person_name", query_text="Ada", limit=1)
     assert hit.id == people[0].id and hit.score == pytest.approx(0, abs=1e-3)
+
+
+async def test_shared_routing_width_is_rebuilt_before_routes_are_refreshed(
+    tmp_path, lengths, monkeypatch
+):
+    lengths({})
+    name = "DatasetRoute_text"
+    adapter = LanceDBAdapter(str(tmp_path / "db"), None, _Embeddings())
+    route_ids = [str(uuid4()), str(uuid4())]
+    await adapter.upsert_raw_vectors(
+        name,
+        [
+            {"id": key, "vector": [3.0, 4.0] + [1.0] * 14, "payload": {"id": key, "text": key}}
+            for key in route_ids
+        ],
+    )
+
+    async def route_engine():
+        return adapter
+
+    monkeypatch.setattr(routing_index, "get_dataset_route_engine", route_engine)
+    monkeypatch.setattr(routing_index, "backend_access_control_enabled", lambda: True)
+    lengths({name: 2, "GlobalContextSummary_text": 2})
+    assert not await routing_index.routing_width_matches(adapter)
+    await routing_index.prepare_dataset_route_width(adapter)
+    assert await routing_index.routing_width_matches(adapter)
+    rows = await adapter.retrieve(name, route_ids, include_vector=True)
+    assert {str(row.id) for row in rows} == set(route_ids)
+    for row in rows:
+        assert row.payload["text"] == str(row.id)
+        assert row.payload["vector"] == pytest.approx([0.6, 0.8], abs=1e-3)
+    await adapter.upsert_raw_vectors(
+        name,
+        [
+            {
+                "id": route_ids[0],
+                "vector": [0.0, 1.0],
+                "payload": {"id": route_ids[0], "text": "new"},
+            }
+        ],
+    )
+    assert len(await adapter.retrieve(name, route_ids)) == 2
+
+
+async def test_a_routing_width_raised_above_the_stored_one_leaves_routing_off(
+    tmp_path, lengths, monkeypatch
+):
+    name = "DatasetRoute_text"
+    lengths({name: 2, "GlobalContextSummary_text": 2})
+    adapter = LanceDBAdapter(str(tmp_path / "db"), None, _Embeddings())
+    key = str(uuid4())
+    await adapter.upsert_raw_vectors(
+        name, [{"id": key, "vector": [0.6, 0.8], "payload": {"id": key, "text": key}}]
+    )
+
+    async def route_engine():
+        return adapter
+
+    monkeypatch.setattr(routing_index, "get_dataset_route_engine", route_engine)
+    monkeypatch.setattr(routing_index, "backend_access_control_enabled", lambda: True)
+    lengths({name: 4, "GlobalContextSummary_text": 4})
+    await routing_index.prepare_dataset_route_width(adapter)
+    assert await adapter.get_collection_vector_size(name) == 2
+    assert len(await adapter.retrieve(name, [key])) == 1
+    assert not await routing_index.routing_width_matches(adapter)
+
+
+async def test_routes_of_another_model_are_not_shortened(tmp_path, lengths, monkeypatch):
+    name = "DatasetRoute_text"
+    lengths({})
+    other_model = _Embeddings()
+    other_model.get_vector_size = lambda: 12
+    key = str(uuid4())
+    await LanceDBAdapter(str(tmp_path / "db"), None, other_model).upsert_raw_vectors(
+        name, [{"id": key, "vector": [1.0] * 12, "payload": {"id": key, "text": key}}]
+    )
+    adapter = LanceDBAdapter(str(tmp_path / "db"), None, _Embeddings())
+
+    async def route_engine():
+        return adapter
+
+    monkeypatch.setattr(routing_index, "get_dataset_route_engine", route_engine)
+    monkeypatch.setattr(routing_index, "backend_access_control_enabled", lambda: True)
+    lengths({name: 2, "GlobalContextSummary_text": 2})
+    await routing_index.prepare_dataset_route_width(adapter)
+    assert await adapter.get_collection_vector_size(name) == 12
+    assert not await routing_index.routing_width_matches(adapter)

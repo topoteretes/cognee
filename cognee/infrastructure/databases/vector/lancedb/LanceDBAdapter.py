@@ -62,9 +62,9 @@ from cognee_db_workers.lancedb_schema_evolution import (
     evolve_payload_schema,
     relax_nullability,
 )
-from cognee_db_workers.lancedb_vector_precision import (
-    needs_rewrite,
-    rewrite_vector_precision,
+from cognee_db_workers.lancedb_vector_shortening import (
+    needs_shortening,
+    shorten_vectors,
 )
 
 from ..collection_vector_length import (
@@ -604,6 +604,14 @@ class LanceDBAdapter(VectorDBInterface):
                         exist_ok=True,
                     )
 
+    async def get_collection_vector_size(self, collection_name: str) -> int | None:
+        """Return the named collection's stored width, if it exists."""
+        try:
+            collection = await self.get_collection(collection_name)
+        except CollectionNotFoundError:
+            return None
+        return await self._stored_length(collection)
+
     @staticmethod
     async def _stored_length(collection) -> int | None:
         """The length of a table's ``vector`` column."""
@@ -1092,25 +1100,23 @@ class LanceDBAdapter(VectorDBInterface):
         )
         return {**(stats or {}), **(pruned or {})}
 
-    async def rewrite_vector_precision(self, collection_name: str, value_type: str) -> dict:
-        """Store one collection's vectors as ``value_type`` (``"float16"`` / ``"float32"``).
-
-        Rewrites the table as a new version and checks it holds the old one's ids, under
-        ``VECTOR_DB_LOCK`` (see ``cognee_db_workers.lancedb_vector_precision``). A table
-        already at that precision costs one schema read. Returns the stats dict.
-        """
-        collection = await self.get_collection(collection_name)
-        if not needs_rewrite(await collection.schema(), getattr(pa, value_type)()):
-            return {"rows": None, "rewritten": False}
+    async def shorten_collection_vectors(self, collection_name: str, dimensions: int) -> None:
+        """Shorten an existing collection while keeping its stored precision."""
+        try:
+            collection = await self.get_collection(collection_name)
+        except CollectionNotFoundError:
+            return
+        if not needs_shortening(await collection.schema(), dimensions):
+            return
         self._require_lance_core()
         async with self.VECTOR_DB_LOCK:
             if self._subprocess_mode:
-                return await collection.rewrite_vector_precision(value_type)
+                await collection.shorten_vectors(dimensions)
+                return
             await collection.checkout_latest()
             dataset = await open_as_lance(collection)
-            stats = await _in_thread_to_its_end(rewrite_vector_precision, dataset, value_type)
+            await _in_thread_to_its_end(shorten_vectors, dataset, dimensions)
             await collection.checkout_latest()
-            return stats
 
     async def _prune_collection(self, collection, retention_seconds: int, max_versions: int):
         if self._subprocess_mode:

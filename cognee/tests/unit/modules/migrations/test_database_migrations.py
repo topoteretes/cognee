@@ -153,7 +153,6 @@ def test_shipped_slugs_are_pinned():
         "pgvector_hnsw_indexes",
         "postgres_graph_source_ref_tables",
         "reembed_local_default_embedding_model",
-        "lancedb_half_precision_vectors",
         "postgres_graph_kg_tables",
         "remove_edge_text_vectors",
         "pgvector_bit_indexes",
@@ -176,7 +175,7 @@ def test_shipped_migrations_are_downgradable_except_the_documented_ones():
 def test_downgrade_through_an_irreversible_migration_is_refused_before_anything_runs():
     head = head_revision(MIGRATIONS)
     with pytest.raises(ValueError, match="postgres_graph_kg_tables"):
-        migrations_to_downgrade(MIGRATIONS, head, "lancedb_half_precision_vectors")
+        migrations_to_downgrade(MIGRATIONS, head, "reembed_local_default_embedding_model")
 
 
 def test_frozen_id_derivations_are_pinned():

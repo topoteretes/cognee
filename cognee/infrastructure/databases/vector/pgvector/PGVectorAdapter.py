@@ -11,6 +11,7 @@ import asyncpg
 from asyncpg import DeadlockDetectedError, DuplicateTableError, UniqueViolationError
 from pydantic import BaseModel
 from sqlalchemy import (
+    DDL,
     JSON,
     Column,
     MetaData,
@@ -1281,6 +1282,78 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         raise CollectionNotFoundError(
             f"Collection '{collection_name}' not found!",
         )
+
+    async def shorten_collection_vectors(self, collection_name: str, dimensions: int) -> None:
+        """Shorten a collection in one transaction with its indexes."""
+        if await self.get_collection_vector_size(collection_name) in (None, dimensions):
+            return
+        table = self._qualified_table(collection_name)
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+            width = await self._catalog_vector_size(connection, collection_name)
+            if width != dimensions:
+                await self._shorten_locked_collection(
+                    connection, collection_name, width, dimensions
+                )
+        self.reset_metadata_cache()
+
+    async def _shorten_locked_collection(self, connection, name: str, width, dimensions: int):
+        if width is None or not 0 < dimensions < width:
+            raise ValueError(f"Cannot shorten vectors from {width} to {dimensions}.")
+        table = self._qualified_table(name)
+        prefix = f"subvector(vector::vector, 1, {dimensions})"
+        zero_prefix = text(f"SELECT EXISTS (SELECT 1 FROM {table} WHERE vector_norm({prefix}) = 0)")
+        if (await connection.execute(zero_prefix)).scalar_one():
+            raise ValueError(
+                f"The first {dimensions} vector dimensions cannot be made unit length."
+            )
+        await self._alter_vector_width(connection, name, table, prefix, dimensions)
+        statement = hnsw_index_statement(name, dimensions, schema=self.schema or None)
+        await connection.execute(text(_SERIAL_BUILD_SQL))
+        await connection.execute(text(statement))
+
+    async def _alter_vector_width(self, connection, name, table, prefix, dimensions):
+        query = text(
+            "SELECT atttypid = 'halfvec'::regtype FROM pg_attribute "
+            "WHERE attrelid = to_regclass(:table) AND attname = 'vector'"
+        )
+        is_halfvec = (await connection.execute(query, {"table": table})).scalar_one()
+        vector_type = "halfvec" if is_halfvec else "vector"
+        await self._drop_width_dependent_indexes(connection, name)
+        await connection.execute(
+            DDL(
+                f"ALTER TABLE {table} ALTER COLUMN vector TYPE {vector_type}({dimensions}) "
+                f"USING l2_normalize({prefix})::{vector_type}({dimensions})"
+            )
+        )
+
+    async def _drop_width_dependent_indexes(self, connection, name: str) -> None:
+        for index_name in (hnsw_index_name(name), full_precision_index_name(name)):
+            index = self._qualified_table(index_name)
+            await connection.execute(text(f"DROP INDEX IF EXISTS {index}"))
+
+    async def get_collection_vector_size(self, collection_name: str) -> int | None:
+        """Read the named collection's width from PostgreSQL.
+
+        If another process resized or dropped the table, discard the stale
+        SQLAlchemy definition so the next operation reflects the current schema.
+        """
+        async with self.engine.connect() as connection:
+            width = await self._catalog_vector_size(connection, collection_name)
+        cached = self._metadata.tables.get(self._table_key(collection_name))
+        if cached is not None and cached.c.vector.type.dim != width:
+            self._metadata.remove(cached)
+        return width
+
+    async def _catalog_vector_size(self, connection, collection_name: str) -> int | None:
+        result = await connection.execute(
+            text(
+                "SELECT atttypmod FROM pg_attribute WHERE attrelid = to_regclass(:table) "
+                "AND attname = 'vector' AND NOT attisdropped"
+            ),
+            {"table": self._qualified_table(collection_name)},
+        )
+        return result.scalar_one_or_none()
 
     async def _stored_length(self, collection_name: str) -> int:
         """The declared length of a collection's vector column."""

@@ -1,5 +1,4 @@
-"""The LanceDB precision rewrite against another writer: a write committed while the table
-is rewritten is never lost; the rewrite fails instead, and runs again later."""
+"""LanceDB vector shortening preserves concurrent writes."""
 
 import asyncio
 import importlib
@@ -11,9 +10,9 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from cognee_db_workers.lancedb_vector_precision import (
-    VectorPrecisionRewriteError,
-    rewrite_vector_precision,
+from cognee_db_workers.lancedb_vector_shortening import (
+    VectorShorteningError,
+    shorten_vectors,
 )
 
 DIMENSIONS = 4
@@ -46,8 +45,8 @@ def test_a_row_another_writer_commits_during_the_rewrite_is_kept(tmp_path, monke
             yield batch
 
     monkeypatch.setattr(dataset, "to_batches", batches_with_a_concurrent_append)
-    with pytest.raises(VectorPrecisionRewriteError, match="run again"):
-        rewrite_vector_precision(dataset, "float16", batch_size=10)
+    with pytest.raises(VectorShorteningError, match="run again"):
+        shorten_vectors(dataset, 2, batch_size=10)
 
     latest = lance.dataset(uri)
     assert latest.count_rows() == 31
@@ -55,9 +54,10 @@ def test_a_row_another_writer_commits_during_the_rewrite_is_kept(tmp_path, monke
     assert latest.schema.field("vector").type.value_type == pa.float32()
 
     # Run again with nobody writing, the rewrite goes through and keeps that row.
-    assert rewrite_vector_precision(latest, "float16")["rewritten"]
-    assert lance.dataset(uri).count_rows() == 31
-    assert lance.dataset(uri).schema.field("vector").type.value_type == pa.float16()
+    shorten_vectors(latest, 2)
+    resized = lance.dataset(uri)
+    assert resized.count_rows() == 31
+    assert resized.schema.field("vector").type == pa.list_(pa.float32(), 2)
 
 
 def test_a_stale_handle_of_the_table_is_not_rewritten_over_newer_versions(tmp_path):
@@ -65,15 +65,13 @@ def test_a_stale_handle_of_the_table_is_not_rewritten_over_newer_versions(tmp_pa
     stale = lance.write_dataset(_float32_rows(5), uri)
     lance.write_dataset(_float32_rows(1), uri, mode="append")
 
-    with pytest.raises(VectorPrecisionRewriteError):
-        rewrite_vector_precision(stale, "float16")
+    with pytest.raises(VectorShorteningError):
+        shorten_vectors(stale, 2)
 
     assert lance.dataset(uri).count_rows() == 6
 
 
-def test_a_write_on_top_of_the_rewritten_version_is_not_undone(tmp_path, monkeypatch):
-    """The rewrite is found to have overwritten a concurrent write, but another writer has
-    already written on top of it: restoring would undo that too, so it is refused."""
+def test_a_conflicting_rewrite_never_publishes_a_version(tmp_path, monkeypatch):
     uri = str(tmp_path / "t.lance")
     dataset = lance.write_dataset(_float32_rows(10), uri)
     read_batches = dataset.to_batches
@@ -84,17 +82,15 @@ def test_a_write_on_top_of_the_rewritten_version_is_not_undone(tmp_path, monkeyp
             real_write(_float32_rows(1), uri, mode="append")
             yield batch
 
-    def write_then_another_append(*args, **kwargs):
-        written = real_write(*args, **kwargs)
-        real_write(_float32_rows(1).cast(written.schema), uri, mode="append")
-        return written
-
     monkeypatch.setattr(dataset, "to_batches", batches_with_a_concurrent_append)
-    monkeypatch.setattr(lance, "write_dataset", write_then_another_append)
-    with pytest.raises(VectorPrecisionRewriteError, match="was not undone"):
-        rewrite_vector_precision(dataset, "float16")
+    with pytest.raises(VectorShorteningError, match="run again"):
+        shorten_vectors(dataset, 2)
 
-    assert lance.dataset(uri).count_rows() == 11
+    latest = lance.dataset(uri)
+    assert latest.version == dataset.version + 1
+    assert latest.count_rows() == 11
+    real_write(_float32_rows(1), uri, mode="append")
+    assert lance.dataset(uri).count_rows() == 12
 
 
 class _Embeddings:
@@ -122,16 +118,16 @@ async def test_a_cancelled_rewrite_keeps_the_write_lock_until_its_thread_ends(
     deleted = rows.column("id")[0].as_py()
 
     started, proceed = threading.Event(), threading.Event()
-    rewrite = adapter_module.rewrite_vector_precision
+    rewrite = adapter_module.shorten_vectors
 
     def held_rewrite(*args, **kwargs):
         started.set()
         assert proceed.wait(10), "the test did not release the rewrite"
         return rewrite(*args, **kwargs)
 
-    monkeypatch.setattr(adapter_module, "rewrite_vector_precision", held_rewrite)
+    monkeypatch.setattr(adapter_module, "shorten_vectors", held_rewrite)
     try:
-        rewriting = asyncio.create_task(adapter.rewrite_vector_precision("Index_text", "float16"))
+        rewriting = asyncio.create_task(adapter.shorten_collection_vectors("Index_text", 2))
         assert await asyncio.to_thread(started.wait, 10)
         rewriting.cancel()
         await asyncio.sleep(0.05)
@@ -147,7 +143,7 @@ async def test_a_cancelled_rewrite_keeps_the_write_lock_until_its_thread_ends(
         collection = await adapter.get_collection("Index_text")
         remaining = (await collection.query().to_arrow()).column("id").to_pylist()
         assert remaining == [rows.column("id")[1].as_py()]
-        assert (await collection.schema()).field("vector").type.value_type == pa.float16()
+        assert (await collection.schema()).field("vector").type == pa.list_(pa.float32(), 2)
     finally:
         proceed.set()
         await adapter.close()
