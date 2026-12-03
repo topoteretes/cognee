@@ -36,6 +36,7 @@ from cognee.modules.users.exceptions.exceptions import UserNotFoundError
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 
 logger = get_logger()
 
@@ -229,7 +230,8 @@ async def search(
 
         session_id: Session whose conversation history is added to LLM answers and that
             receives the Q&A entry. ``None`` uses the default session. Searching the
-            session cache itself is ``recall()``-only.
+            session cache itself is ``recall()``-only. An empty or blank value means
+            the same as ``None``; surrounding spaces are removed.
 
         wide_search_top_k: Graph-completion tuning: how many initial vector hits per
             collection bound the projected graph (retriever default 100; not applied with a
@@ -314,8 +316,8 @@ async def search(
             ``skills``/``tools`` without AGENTIC_COMPLETION, AGENTIC_COMPLETION or SKILLS
             without exactly one explicit dataset, non-positive ``neighborhood_depth``,
             ``neighborhood_seed_top_k`` or ``max_iter``, an unknown filter operator,
-            ``wide_search_top_k``/``triplet_distance_penalty`` on HYBRID_COMPLETION, or
-            missing prerequisites.
+            ``wide_search_top_k``/``triplet_distance_penalty`` on HYBRID_COMPLETION,
+            missing prerequisites, or a ``session_id`` that is not a string.
         DatasetNotFoundError: A dataset name that does not resolve for this user.
         PermissionDeniedError: A requested dataset the user cannot read.
         NoDataError: No searched dataset has searchable memory.
@@ -331,6 +333,8 @@ async def search(
           `retriever_specific_config` (not capped).
         - **datasets**: Naming the datasets to search skips routing and searches only them.
     """
+    # Before anything reads it: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     query_type = resolve_deprecated_search_type(query_type)
     if neighborhood_depth is not None and (
         not isinstance(neighborhood_depth, int) or neighborhood_depth < 1

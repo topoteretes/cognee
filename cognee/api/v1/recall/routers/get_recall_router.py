@@ -104,7 +104,8 @@ class RecallPayloadDTO(InDTO):
             "Session whose cached QA and trace entries should be searched. With "
             "search_type omitted the session becomes a search source: alone it "
             "short-circuits the graph on a hit, alongside datasets both contribute. "
-            "Pinning search_type leaves the graph as the only source."
+            "Pinning search_type leaves the graph as the only source. An empty or "
+            "blank value means no session, the same as null; surrounding spaces are removed."
         ),
     )
     scope: str | list[str] | None = Field(
