@@ -597,7 +597,7 @@ the rerun skips the 383 completed documents, or re-processes them.
 
 Phase 0 (history link, PR #17) and Phase 1 (rehearsal on a copy; production restored and compared
 `IDENTICAL`) are done. Phase 2 (merge `v1.6.11` into `sync/upstream-v1.6.11`) and Phase 3
-(verification) are done in the working tree; the commit, deploy and benchmark are not.
+(verification) are done, merged and deployed; only the benchmark and team announcement remain.
 
 ### Resolution decisions
 
@@ -626,18 +626,26 @@ Phase 0 (history link, PR #17) and Phase 1 (rehearsal on a copy; production rest
 | `gitleaks` over 3,124 changed files | 32 findings, all in files identical to upstream; 0 in fork-authored files. Repeat `gitleaks git --log-opts="origin/main..HEAD"` after the commit |
 | `docker build` | `cognee-team:sync-v1.6.11` (`e614d9bfb486`); `cognee 1.6.11-local`, `ladybug 0.22.3`; extension digest matches the release |
 
+### Deploy and merge results (2026-12-02 to 2026-12-03)
+
+| Step | Result |
+| ---- | ------ |
+| Merge | PRs #19 and #20 merged with merge commits; `v1.6.11` is an ancestor of `main` (`1a60beca1`) |
+| Deploy | `cognee-team:sync-v1.6.11`; migrations (7 Alembic revisions, LanceDB payload evolution) ran in about 3 minutes, longer than the compose health wait, so `up` reported unhealthy while the API was starting |
+| Dataset compare | `sync_baseline.py --compare`: IDENTICAL to the pre-sync baseline (12 datasets) |
+| Search | `CHUNKS` on `cloudreach-IR-contracts`: 3 hits |
+| Canary | `sync_canary` from `kiro-ecosystem-graph`, `--documents-only --processing-mode sequential`: completed, 10 items, 490.7 s. Confirms the `ACCEPT_LOCAL_FILE_PATH` pin |
+| Fork size | 191 files against `v1.6.11` (+28,317 / -431) |
+
 ### Still to do
 
-1. Human: `git add`, commit the merge, repeat the gitleaks history scan, push `sync/upstream-v1.6.11`,
-   open the PR (body: rehearsal evidence, release-note findings, the new-fork-changes list above).
-2. Deploy `cognee-team:sync-v1.6.11` against the pre-sync backup state with `COGNEE_STEP_TIMING=true`
-   and the three `--source` flags; run `sync_baseline.py --compare`; run a `CHUNKS` search on
-   `cloudreach-IR-contracts`; ingest the `sync_canary` dataset.
-3. Run the `fr0026-clean-sample` N=16 benchmark (budget 1,057 s + 20%) and check `graph_edges` no
-   longer trends upward; record the result in the deployment guide.
-4. Merge the PR with a merge commit; update the register's size row; announce that squash and rebase
-   merging are off.
-5. Optional: delete the leftover `fr0026-sample` record (its graph file is invalid; pre-existing).
+1. Run the `fr0026-clean-sample` N=16 benchmark (budget 1,057 s + 20%; graph back to 3,894 nodes and
+   8,795 edges; `graph_edges` must not trend upward) and record the result in the deployment guide.
+2. Announce to the team that squash and rebase merging are off and that the next sync merges the next
+   release tag.
+3. Optional: delete the leftover `fr0026-sample` record (its graph file is invalid; pre-existing) and
+   decide whether `sync_canary` stays as a smoke-test fixture.
+4. Optional: decide whether `main` requires PRs (FR-0018 Open Question 4).
 
 ## References
 
