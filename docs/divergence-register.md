@@ -12,8 +12,8 @@ Those edited files are where conflicts appear when merging upstream; the merge w
 | Upstream base | Merged through release `v1.6.11` (`c78a56ff4`) on 2026-12-02 (FR-0029). The original base was `b32d8afc5` (2026-10-01, "fix(ci): Publish cognee-mcp with a token (SDK-898) (#5310)"). The sync merge commit is recorded in the sync guide's log |
 | Fork import commit | `12a91fb3c` "Import cognee (single linear commit)", 2026-10-08 |
 | Shared history with upstream | Linked on 2026-12-02 (FR-0018 Part A, run as Phase 0 of FR-0029): `git merge-base origin/main upstream/main` prints `b32d8afc5`. Link commit `6330fef85` (`-s ours`, no file changes); PR #17 merge commit `179f5bde6`; `origin/main` before the link was `94f44b5b5` |
-| Size of the fork's changes | 210 files against `b32d8afc5` at `179f5bde6` (+29,070 / -855): 125 added, 84 modified, 1 deleted (`git diff --shortstat b32d8afc5 origin/main`). Measured 2026-12-02; was 146 files on 2026-11-14 |
-| First upstream sync | Done 2026-12-02 on `sync/upstream-v1.6.11` (FR-0029): 38 conflicted files resolved, the "Upstream backports" section emptied, the FR-0026 LanceDB maintenance retired. Re-measure the size row after the sync PR merges |
+| Size of the fork's changes | 191 files against `v1.6.11` at `1a60beca1` (+28,317 / -431): 122 added, 68 modified, 1 deleted (`git diff --shortstat v1.6.11 origin/main`). Measured 2026-12-02. The base moved from `b32d8afc5` (210 files, 2026-12-02 before the sync; 146 files on 2026-11-14), so later measurements use the newest merged tag |
+| First upstream sync | Done 2026-12-02 (FR-0029, PRs #19 and #20, both merge commits): 38 conflicted files resolved, the "Upstream backports" section emptied, the FR-0026 LanceDB maintenance retired. `v1.6.11` is an ancestor of `main`. Upstream's `main` is 15 commits past the tag (MCP and Hermes plugin release chores); they are picked up by the next release tag |
 | Remotes | `origin` = `git@github-work:US-CHI-EVDN-MSP/sandbox-cognee.git`; `origin-fork` = `git@github-personal:gh-jcastano/cognee.git`; `upstream` = `https://github.com/topoteretes/cognee.git` (push disabled) |
 
 ### Upstream backports
