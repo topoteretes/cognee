@@ -53,7 +53,7 @@ class ErrorResponse(OutDTO):
 # size a request (rows fetched, tokens read, megabytes held, model round trips) carry an
 # upper bound here; the SDK, where the caller owns the machine, does not apply them.
 # Keys not listed are passed through unchanged and ignored by retrievers that do not read them.
-_CONFIG_INTEGER_RANGES: dict[str, tuple[int, int]] = {
+_CONFIG_INTEGER_RANGES: dict[str, tuple[int, int | None]] = {
     "chunks_top_k": (0, 1_000),
     "entities_top_k": (0, 1_000),
     "facts_top_k": (0, 1_000),
@@ -65,7 +65,9 @@ _CONFIG_INTEGER_RANGES: dict[str, tuple[int, int]] = {
     "context_extension_rounds": (1, 20),
     "max_attempts": (1, 10),
     "context_tokens": (1, 1_000_000),
-    "reading_tokens": (1, 200_000),
+    # No upper bound (None). BROAD exists to read as much as the model can; left unset,
+    # it is sized from the model's input limit, which no fixed bound here would follow.
+    "reading_tokens": (1, None),
 }
 _CONFIG_NUMBER_LIMITS: dict[str, float] = {"batch_mb": 1_024, "store_mb": 512}
 _CONFIG_BOOLEANS = (
@@ -121,7 +123,9 @@ def validate_retriever_specific_config(config: dict[str, Any] | None) -> dict[st
             # bool is an int subclass; True must not pass as 1.
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{key} must be an integer.")
-            if not low <= value <= high:
+            if high is None and value < low:
+                raise ValueError(f"{key} must be at least {low}.")
+            if high is not None and not low <= value <= high:
                 raise ValueError(f"{key} must be between {low} and {high}.")
         elif key in _CONFIG_NUMBER_LIMITS:
             high = _CONFIG_NUMBER_LIMITS[key]
@@ -153,7 +157,8 @@ RetrieverSpecificConfig = Annotated[
             "take, e.g. chunks_top_k, entities_top_k, facts_top_k, include_external_metadata "
             "and external_metadata_keys for HYBRID_COMPLETION. Known keys are checked for "
             "type, and the keys that size a request (top-k, token, megabyte and iteration "
-            "counts) have an upper bound; a rejected value answers 400. Keys the chosen "
+            "counts) have an upper bound, except reading_tokens; a rejected value answers "
+            "400. Keys the chosen "
             "search type does not read are ignored. response_model is a Python type and "
             "cannot be sent over HTTP; for structured output send response_schema to /recall."
         ),
