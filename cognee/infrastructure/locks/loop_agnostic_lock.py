@@ -133,6 +133,21 @@ class LoopAgnosticLock:
                 future = loop.create_future()
                 self._waiters.appendleft(future)
 
+    def try_acquire(self) -> bool:
+        """Take the lock if it is free and nobody is queued, else return False.
+
+        Unlike ``acquire()``, never waits: for fail-fast call sites that would
+        rather refuse than queue behind a holder (or behind waiters already
+        queued — a release's wake-up to the head is in flight, so barging
+        ahead of a queued waiter would break the FIFO fairness ``acquire()``
+        guarantees).
+        """
+        with self._mutex:
+            if self._locked or self._waiters:
+                return False
+            self._locked = True
+            return True
+
     def release(self) -> None:
         with self._mutex:
             if not self._locked:

@@ -280,3 +280,64 @@ async def test_lock_without_any_slot_is_unaffected(fresh_enabled_queue):
     """The guard is inert for tasks holding no slot."""
     lock = await get_dataset_lock(uuid4())
     assert isinstance(lock, DatasetLock)
+
+
+@pytest.mark.asyncio
+async def test_fail_if_busy_raises_while_lock_held_and_releases_nothing():
+    """fail_if_busy refuses to wait: busy lock raises, the holder keeps the lock."""
+    from cognee.modules.pipelines.exceptions import DatasetPipelineBusyError
+
+    dataset_id = uuid4()
+    holder_entered = asyncio.Event()
+    release_holder = asyncio.Event()
+
+    async def holder():
+        async with dataset_lock(dataset_id):
+            holder_entered.set()
+            await asyncio.wait_for(release_holder.wait(), timeout=5)
+
+    task = asyncio.create_task(holder())
+    await asyncio.wait_for(holder_entered.wait(), timeout=1)
+
+    with pytest.raises(DatasetPipelineBusyError) as exc_info:
+        async with dataset_lock(dataset_id, fail_if_busy=True):
+            pass  # pragma: no cover - must never run
+    assert exc_info.value.status_code == 503
+
+    # The refused acquisition must not have disturbed the holder.
+    assert (await get_dataset_lock(dataset_id)).locked() is True
+    release_holder.set()
+    await task
+
+    # Once free, fail_if_busy acquires normally.
+    async with dataset_lock(dataset_id, fail_if_busy=True):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_fail_if_busy_reentrant_path_does_not_raise():
+    """fail_if_busy stays silent on the re-entrant path: the ancestor holds the lock."""
+    dataset_id = uuid4()
+    # Same execution re-entering (as a nested pipeline run would) must not
+    # fail-fast against its own ancestor's lock.
+    async with (
+        dataset_lock(dataset_id, fail_if_busy=True),
+        dataset_lock(dataset_id, fail_if_busy=True),
+    ):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_acquired_dataset_lock_fail_if_busy_raises():
+    """The raw helper used by the pipeline entry points raises on a busy lock."""
+    from cognee.infrastructure.locks import acquired_dataset_lock
+    from cognee.modules.pipelines.exceptions import DatasetPipelineBusyError
+
+    dataset_id = uuid4()
+    await (await get_dataset_lock(dataset_id)).acquire()
+    try:
+        with pytest.raises(DatasetPipelineBusyError):
+            async with acquired_dataset_lock(dataset_id, fail_if_busy=True):
+                pass  # pragma: no cover - must never run
+    finally:
+        (await get_dataset_lock(dataset_id)).release()

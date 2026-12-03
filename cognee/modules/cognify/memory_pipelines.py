@@ -45,7 +45,7 @@ from contextlib import aclosing
 from typing import Any
 from uuid import UUID
 
-from cognee.infrastructure.locks import get_dataset_lock, held_datasets
+from cognee.infrastructure.locks import acquired_dataset_lock, held_datasets
 from cognee.modules.cognify.rollback import cognify_rollback_handler
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
@@ -387,7 +387,9 @@ async def run_memory_pipelines(
                         yield run_info
                 continue
             async with (
-                await get_dataset_lock(dataset.id),
+                acquired_dataset_lock(
+                    dataset.id, fail_if_busy=cognify_params.get("fail_if_busy", False)
+                ),
                 aclosing(drive_marking_held(dataset.id, chain)) as source,
             ):
                 async for run_info in source:
