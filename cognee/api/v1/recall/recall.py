@@ -93,8 +93,8 @@ def _ambiguous_code_entry(
     """The code entry for a name the graph has in several places (SDK-1894).
 
     ``marker`` is ``CodeSeedNotFoundError.marker()`` of an ambiguous explore
-    name: ``code`` ``"ambiguous"``, ``operation``, ``seeds``, ``candidates``
-    (``seed``, ``id``, ``name``, ``kind``, ``file``, ``repo``) and
+    name: ``code`` ``"ambiguous"``, ``operation``, ``seed``, ``candidates``
+    (``id``, ``name``, ``kind``, ``file``, ``repo``) and
     ``candidates_total``. The entry carries it as ``raw``, so a caller can tell
     an ambiguous name from one the graph does not have and ask again by a
     candidate's ``id``.
@@ -667,9 +667,9 @@ async def recall(
             contribute nothing rather than failing the recall. An ``explore``
             name (also the default without ``code_query``) that matches
             several nodes returns one ``source="code"`` entry whose ``raw``
-            has ``code="ambiguous"``, ``operation``, ``seeds`` (the ambiguous
-            name), ``candidates`` (``seed``, ``id``, ``name``, ``kind``,
-            ``file``, ``repo``; the 10 most referenced, every one with
+            has ``code="ambiguous"``, ``operation``, ``seed`` (the ambiguous
+            name), ``candidates`` (``id``, ``name``, ``kind``, ``file``,
+            ``repo``; the 10 most referenced, every one with
             ``"all_candidates": True`` in ``code_query``) and
             ``candidates_total``; ask again with
             ``{"operation": "explore", "id": <candidate id>}``. Other

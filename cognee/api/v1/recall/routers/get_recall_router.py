@@ -159,8 +159,8 @@ class RecallPayloadDTO(InDTO):
             "A name the code graph does not have, a dataset without a code graph, or "
             "flows on a graph without them contribute no results rather than failing "
             "the recall. An 'explore' name (also the default) that matches several nodes "
-            "returns one 'code' entry whose raw has code='ambiguous', operation, seeds (the "
-            "ambiguous name), candidates (seed, id, name, kind, file, repo; the 10 most "
+            "returns one 'code' entry whose raw has code='ambiguous', operation, seed (the "
+            "ambiguous name), candidates (id, name, kind, file, repo; the 10 most "
             'referenced, or every one with "all_candidates": true) and candidates_total; '
             'ask again with {"operation": "explore", "id": <candidate id>}. Other operations '
             "contribute no results for an ambiguous name. An unknown operation or invalid "

@@ -25,7 +25,7 @@ import math
 import os
 import re
 import time
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from threading import Lock, RLock
@@ -244,12 +244,12 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
     so the search layer reports it per dataset instead of failing the call.
 
     An ambiguous name carries ``error_code="ambiguous"``. When ``resolve``
-    raises it, it also carries ``seeds`` (the ambiguous name) and
+    raises it, it also carries ``seed`` (the ambiguous name) and
     ``candidates``: the nodes the name may mean, one per node, as
-    ``{seed, id, name, kind, file, repo}`` (the fields of subgraph's
-    ``seeds_missing`` plus ``seed`` and ``repo``), most referenced first.
-    ``candidates_total`` counts them per name; the retriever keeps each name's
-    first ``_LIMITS["candidates"]`` unless the query sets ``all_candidates``.
+    ``{id, name, kind, file, repo}`` (the fields of subgraph's
+    ``seeds_missing`` plus ``repo``), most referenced first.
+    ``candidates_total`` counts them; the retriever keeps the first
+    ``_LIMITS["candidates"]`` unless the query sets ``all_candidates``.
     Only an ``explore`` miss reports them (``lists_candidates``), since asking
     again there takes the candidate's ``id``; other operations report an
     ambiguous name as before. The message names at most 10 nodes, in the
@@ -262,27 +262,19 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
         *,
         code: str = "not_found",
         param: str | None = None,
-        seeds: list[str] | None = None,
+        seed: str | None = None,
         candidates: list[dict[str, Any]] | None = None,
     ):
         super().__init__(message, code=code, param=param)
-        self.seeds: list[str] = list(seeds or [])
+        self.seed = seed
         self.candidates: list[dict[str, Any]] = list(candidates or [])
-        self.candidates_total: dict[str, int] = dict(
-            Counter(candidate["seed"] for candidate in self.candidates)
-        )
+        self.candidates_total = len(self.candidates)
         # The operation that missed, set by the retriever that ran it.
         self.operation: str | None = None
 
     def keep_top_candidates(self, limit: int) -> None:
-        """Keep each name's first ``limit`` candidates; ``candidates_total`` still counts all."""
-        kept: Counter[str] = Counter()
-        top = []
-        for candidate in self.candidates:
-            if kept[candidate["seed"]] < limit:
-                kept[candidate["seed"]] += 1
-                top.append(candidate)
-        self.candidates = top
+        """Keep the first ``limit`` candidates; ``candidates_total`` still counts all."""
+        self.candidates = self.candidates[:limit]
 
     @property
     def lists_candidates(self) -> bool:
@@ -301,7 +293,7 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
         if self.lists_candidates:
             marker.update(
                 operation=self.operation,
-                seeds=self.seeds,
+                seed=self.seed,
                 candidates=self.candidates,
                 candidates_total=self.candidates_total,
             )
@@ -916,8 +908,8 @@ class _CodeGraphSnapshot:
                 f"Candidates: {choices}",
                 code="ambiguous",
                 param="name",
-                seeds=[term],
-                candidates=self.candidates(term, rivals),
+                seed=term,
+                candidates=self.candidates(rivals),
             )
         return best[0]
 
@@ -931,18 +923,14 @@ class _CodeGraphSnapshot:
             "file": self.file_of(node) or None,
         }
 
-    def candidates(self, term: str, node_ids: list[str]) -> list[dict[str, Any]]:
+    def candidates(self, node_ids: list[str]) -> list[dict[str, Any]]:
         """The nodes an ambiguous term may mean, one per node, most referenced first."""
         ranked = sorted(
             node_ids,
             key=lambda node_id: (-self.reference_count(node_id), self.node_sort_key(node_id)),
         )
         return [
-            {
-                "seed": term,
-                **self.candidate(node_id),
-                "repo": self.nodes[node_id].get("repo") or None,
-            }
+            {**self.candidate(node_id), "repo": self.nodes[node_id].get("repo") or None}
             for node_id in ranked
         ]
 

@@ -247,7 +247,6 @@ async def test_two_same_named_symbols_stay_ambiguous():
     # twin of each class is the same declaration, not another choice.
     expected = [
         {
-            "seed": MODEL,
             "id": _id("symbol", MODEL, repo),
             "name": MODEL,
             "kind": "symbol",
@@ -257,8 +256,8 @@ async def test_two_same_named_symbols_stay_ambiguous():
         for repo in ("admin", REPO)
     ]
     assert error.value.candidates == expected
-    assert (error.value.operation, error.value.seeds) == ("explore", [MODEL])
-    assert error.value.candidates_total == {MODEL: 2}
+    assert (error.value.operation, error.value.seed) == ("explore", MODEL)
+    assert error.value.candidates_total == 2
     assert error.value.marker()["candidates"] == expected
 
     # Only explore lists them: subgraph's ambiguous miss reports as before.
@@ -325,10 +324,10 @@ async def test_only_an_ambiguous_explore_name_lists_its_candidates():
         with pytest.raises(CodeSeedNotFoundError) as error:
             await _run(config, query=MODEL, facts=facts)
         marker = error.value.marker()
-        assert (marker["code"], marker["operation"], marker["seeds"]) == (
+        assert (marker["code"], marker["operation"], marker["seed"]) == (
             "ambiguous",
             "explore",
-            [MODEL],
+            MODEL,
         )
         assert {candidate["repo"] for candidate in marker["candidates"]} == {REPO, "admin"}
 
@@ -352,7 +351,7 @@ async def test_candidates_rank_by_references_and_keep_ten():
     with pytest.raises(CodeSeedNotFoundError) as error:
         await _run({"operation": "explore", "name": MODEL}, facts=facts)
     candidates = error.value.candidates
-    assert error.value.candidates_total == {MODEL: 12}
+    assert error.value.candidates_total == 12
     assert len(candidates) == 10
     assert candidates[0]["id"] == USER
     # The message keeps naming at most 10 nodes, as before.
@@ -373,7 +372,7 @@ async def test_a_candidate_id_picks_a_node_its_name_and_repo_cannot():
         await _run({"operation": "explore", "name": MODEL, "repo": REPO}, facts=facts)
     candidates = error.value.candidates
     assert {candidate["id"] for candidate in candidates} == {USER, USER_STORAGE}
-    assert error.value.candidates_total == {MODEL: 2}
+    assert error.value.candidates_total == 2
 
     for candidate in candidates:
         explored = await _run({"operation": "explore", "id": candidate["id"]}, facts=facts)

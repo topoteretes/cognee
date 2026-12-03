@@ -277,10 +277,9 @@ async def test_tools_trigger_on_empty_treats_an_ambiguous_code_name_as_empty(
             "CODE explore seed name 'remember' is ambiguous; use an exact id or repo.",
             code="ambiguous",
             param="name",
-            seeds=["remember"],
+            seed="remember",
             candidates=[
                 {
-                    "seed": "remember",
                     "id": "n1",
                     "name": "pkg/api.remember",
                     "kind": "symbol",

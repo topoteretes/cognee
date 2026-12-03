@@ -166,7 +166,6 @@ async def test_softened_per_dataset_seed_misses_are_dropped(captured_search):
 
 CANDIDATES = [
     {
-        "seed": "remember",
         "id": "n1",
         "name": "pkg/api.remember",
         "kind": "symbol",
@@ -174,7 +173,6 @@ CANDIDATES = [
         "repo": "r",
     },
     {
-        "seed": "remember",
         "id": "n2",
         "name": "pkg/cli.remember",
         "kind": "symbol",
@@ -190,7 +188,7 @@ def ambiguous_error(operation="explore"):
         "CODE explore seed name 'remember' is ambiguous; use an exact id or repo.",
         code="ambiguous",
         param="name",
-        seeds=["remember"],
+        seed="remember",
         candidates=CANDIDATES,
     )
     error.operation = operation
@@ -221,9 +219,9 @@ async def test_an_ambiguous_name_returns_its_candidates(captured_search):
         "code": "ambiguous",
         "param": "name",
         "operation": "explore",
-        "seeds": ["remember"],
+        "seed": "remember",
         "candidates": CANDIDATES,
-        "candidates_total": {"remember": 2},
+        "candidates_total": 2,
     }
 
 
