@@ -31,6 +31,8 @@ const loginCalls = () =>
   fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/v1/auth/login"));
 
 describe("server-side default-user login", () => {
+  // Upstream removed the server-side login from these routes (the fork had gated it on
+  // DEFAULT_USER_PASSWORD). They only forward what the browser sent.
   const saved = { ...process.env };
 
   beforeEach(() => {
@@ -55,20 +57,19 @@ describe("server-side default-user login", () => {
     expect(JSON.stringify(fetchMock.mock.calls)).not.toContain("default_password");
   });
 
-  it.each(ROUTES)("%s logs in with the configured password", async (_name, handler, path) => {
+  it.each(ROUTES)("%s does not log in even when DEFAULT_USER_PASSWORD is set", async (_name, handler, path) => {
     process.env.DEFAULT_USER_PASSWORD = "configured-secret";
     await handler(new NextRequest(`http://127.0.0.1:3000${path}`));
-    const calls = loginCalls();
-    expect(calls).toHaveLength(1);
-    expect(String(calls[0][1]?.body)).toContain("password=configured-secret");
+    expect(loginCalls()).toHaveLength(0);
+    expect(JSON.stringify(fetchMock.mock.calls)).not.toContain("configured-secret");
   });
 
-  it.each(ROUTES)("%s does not log in when the browser sent credentials", async (_name, handler, path) => {
-    process.env.DEFAULT_USER_PASSWORD = "configured-secret";
+  it.each(ROUTES)("%s forwards the credentials the browser sent", async (_name, handler, path) => {
     await handler(
       new NextRequest(`http://127.0.0.1:3000${path}`, { headers: { "x-api-key": "k" } }),
     );
     expect(loginCalls()).toHaveLength(0);
+    expect(JSON.stringify(fetchMock.mock.calls)).toContain('"k"');
   });
 });
 

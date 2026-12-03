@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+
 import { getServerBackendUrl } from "@/modules/config/serverRuntimeConfig";
 
 // Relative, so the browser resolves it against the address it used. Building an

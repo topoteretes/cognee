@@ -12,6 +12,7 @@ from cognee.infrastructure.files.utils.local_path_safety import (
 )
 from cognee.modules.ingestion.exceptions import IngestionError
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.exceptions import S3FileSystemNotFoundError
 from cognee.tasks.ingestion.ignore import (
     IGNORE_FILE_NAME,
@@ -19,6 +20,11 @@ from cognee.tasks.ingestion.ignore import (
     check_named_file_deny_rules,
     scoped_documents_only,
     scoped_ignore_options,
+)
+from cognee.tasks.ingestion.path_shape import is_path_only_string
+from cognee.tasks.ingestion.save_data_item_to_storage import (
+    local_file_paths_accepted,
+    require_server_path_access,
 )
 
 logger = get_logger(__name__)
@@ -218,6 +224,13 @@ def refuse_denied_named_file(local_path: Path) -> None:
 
 
 def _resolve_existing_local_path(item: str) -> Path | None:
+    if not local_file_paths_accepted():
+        # Gate closed: the disk is never asked, so no reply reveals whether a
+        # path exists. A string that is only a path is refused by its shape, as
+        # the entry screen refuses it, so an unscreened one fails loudly.
+        if is_path_only_string(item):
+            require_server_path_access()
+        return None
     strict_ingest = is_strict_ingest_paths_enabled()
     if strict_ingest and is_path_shaped_ingest_input(item):
         try:
@@ -229,7 +242,6 @@ def _resolve_existing_local_path(item: str) -> Path | None:
                 message="Local path is outside allowed ingest roots or targets a managed cognee root.",
                 status_code=400,
             ) from error
-
     try:
         return resolve_local_path(item, must_exist=True)
     except FileNotFoundError:
@@ -251,6 +263,7 @@ async def resolve_data_directories(
     exclude: list[str] | None = None,
     use_default_ignores: bool | None = None,
     documents_only: bool | None = None,
+    branch: str | None = None,
 ):
     """
     Resolves directories by replacing them with their contained files.
@@ -262,7 +275,8 @@ async def resolve_data_directories(
     are not given they come from the enclosing ``ingest_ignore_scope`` (set by add()).
 
     A GitHub/GitLab repository URL (``code_repo_clone_url``) is shallow-cloned
-    and then resolved exactly like a local code project directory, below.
+    (``branch``, when given, instead of the remote's default) and then resolved
+    exactly like a local code project directory, below.
     Other http(s) URLs pass through untouched and are fetched as web pages by
     ``save_data_item_to_storage``.
 
@@ -285,6 +299,7 @@ async def resolve_data_directories(
         documents_only: Keep only ``.md``/``.mdx``/``.html`` files from directories. When not
             given it comes from the enclosing ``ingest_ignore_scope``, so the pipeline's own
             up-front expansion filters the same way as the per-item task.
+        branch: Branch to clone for each repository URL in ``data`` (optional).
 
     Returns:
         A list of resolved files, DataItems, and binary streams.
@@ -319,6 +334,9 @@ async def resolve_data_directories(
         if isinstance(item, str):  # Check if the item is a path
             # S3
             if urlparse(item).scheme == "s3":
+                # Listed with cognee's own AWS credentials: the same gate as a
+                # local path, before anything is listed.
+                require_server_path_access()
                 if fs is not None:
                     if include_subdirectories:
                         base_path = item if item.endswith("/") else item + "/"
@@ -353,7 +371,7 @@ async def resolve_data_directories(
                 if documents_only:
                     from cognee.tasks.code_graph.resolve_repo import resolve_repo_source
 
-                    cloned = await resolve_repo_source(item)
+                    cloned = await resolve_repo_source(item, branch=branch)
                     resolved_data.extend(
                         list_repository_documents(
                             cloned,
@@ -366,12 +384,17 @@ async def resolve_data_directories(
                 from cognee.tasks.code_graph.code_repo import resolve_code_repository_url
 
                 manifest_item, document_paths, _skipped = await resolve_code_repository_url(
-                    item, user=user, dataset_id=dataset_id
+                    item, user=user, dataset_id=dataset_id, branch=branch
                 )
                 resolved_data.append(manifest_item)
-                resolved_data.extend(str(path) for path in document_paths)
+                resolved_data.extend(
+                    DataItem(data=str(path), cognee_path=True) for path in document_paths
+                )
                 continue
 
+            # Gated: with the gate closed nothing is looked up, so no directory is
+            # listed and no code project walked. A string that is not an existing
+            # path is text, not a path.
             local_path = _resolve_existing_local_path(item)
 
             if local_path and local_path.is_dir():  # If it's a directory
@@ -406,7 +429,9 @@ async def resolve_data_directories(
                             local_path, user=user, dataset_id=dataset_id
                         )
                         resolved_data.append(manifest_item)
-                        resolved_data.extend(str(path) for path in document_paths)
+                        resolved_data.extend(
+                            DataItem(data=str(path), cognee_path=True) for path in document_paths
+                        )
                         continue
 
                     # Recursively add all files in the directory and subdirectories

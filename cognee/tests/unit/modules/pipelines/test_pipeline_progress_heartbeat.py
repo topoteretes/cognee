@@ -320,7 +320,7 @@ async def test_drain_without_a_progress_state_still_works():
 async def test_snapshot_derives_queued_and_pending_and_stamps_last_progress_at():
     await create_db_and_tables()
     dataset_id, pipeline_id = uuid4(), uuid4()
-    run = await log_pipeline_run_start(pipeline_id, "cognify_pipeline", dataset_id, None)
+    run = await log_pipeline_run_start(pipeline_id, "cognify_pipeline", dataset_id, user=None)
 
     await log_pipeline_run_progress(
         pipeline_run_id=run.pipeline_run_id,
@@ -357,7 +357,7 @@ async def test_snapshot_derives_queued_and_pending_and_stamps_last_progress_at()
 async def test_legacy_three_key_snapshot_is_unchanged_without_the_new_arguments():
     await create_db_and_tables()
     dataset_id, pipeline_id = uuid4(), uuid4()
-    run = await log_pipeline_run_start(pipeline_id, "cognify_pipeline", dataset_id, None)
+    run = await log_pipeline_run_start(pipeline_id, "cognify_pipeline", dataset_id, user=None)
 
     await log_pipeline_run_progress(
         pipeline_run_id=run.pipeline_run_id,

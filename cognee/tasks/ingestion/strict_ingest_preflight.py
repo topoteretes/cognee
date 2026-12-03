@@ -77,6 +77,8 @@ def preflight_strict_ingest(data: Any) -> None:
         return
     for item in data if isinstance(data, list) else [data]:
         if isinstance(item, DataItem):
+            if item.literal_text:
+                continue  # stored verbatim as text, never read as a path (DataItem.literal_text)
             preflight_strict_ingest(item.data)
         elif hasattr(item, "file"):
             enforce_upload_filename_policy(getattr(item, "filename", None))

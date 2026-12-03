@@ -119,6 +119,7 @@ def _discover_commands() -> list[type[SupportsCliCommand]]:
         ("cognee.cli.commands.demo_command", "DemoCommand"),
         ("cognee.cli.commands.doctor_command", "DoctorCommand"),
         ("cognee.cli.commands.telemetry_command", "TelemetryCommand"),
+        ("cognee.cli.commands.provenance_command", "ProvenanceCommand"),
     ]
 
     for module_path, class_name in command_modules:

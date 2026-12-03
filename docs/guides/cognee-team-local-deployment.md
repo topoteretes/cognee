@@ -24,7 +24,7 @@ restricted to mounted source windows and keyring-backed credentials.
 | First-run API key bootstrap | Verified against the router code only. It has not been executed against a running stack. |
 | Web UI | On by default since 2026-11-30 (human decision); `up --no-ui` skips it. The default-on launcher path is covered by unit tests; a live start of the fork UI image has not been re-run since. |
 | Strict ingest of uploads and orphan datasets (FR-0019) | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope. |
-| Upstream changes in the deployed image (FR-0018, FR-0029) | The git history link to upstream landed on 2026-12-02 (PR #17), but **no upstream release has been merged yet**. The image carries none of upstream's changes since 2026-10-01 (`b32d8afc5`): no upstream security fixes, and no upstream fix for slow Ladybug edge writes on large graphs (COG-6773, v1.6.6). The first sync (FR-0029) brings them in; this row is updated after it lands and the stack runs the rebuilt image. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
+| Upstream changes in the deployed image (FR-0018, FR-0029) | Upstream release `v1.6.11` was merged on branch `sync/upstream-v1.6.11` on 2026-12-02 (38 conflicts resolved; verification passed; image `cognee-team:sync-v1.6.11` built). **The running stack is still the pre-sync image** until the deploy step of FR-0029 completes, so it still lacks upstream's security fixes and the COG-6773 edge-write fix. This row changes to "deployed" only after the stack runs the sync image and the dataset counts match the baseline. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
 
 ## Prerequisites
 
@@ -608,6 +608,13 @@ to an empty file so a repository `.env` is not loaded.
 
 ## Ingest Data Safely
 
+Upstream 1.6.7 added `ACCEPT_LOCAL_FILE_PATH`: unset, the API refuses any server-side path from a
+network caller (HTTP 403). `scripts/cognee_ingest.py` posts container paths such as `/sources/3/...`
+to `/api/v1/remember`, so the team compose file pins `ACCEPT_LOCAL_FILE_PATH=true`, and
+`cognee_team.py` checks it like the other pins. This does not widen access: the roots allowlist
+(`COGNEE_ALLOWED_LOCAL_FILE_ROOTS=/sources`) and strict ingest below remain the enforcing controls.
+If you set it to `false`, every path ingest fails with 403 and only uploads and text still work.
+
 The team deployment enables `COGNEE_STRICT_INGEST_PATHS=true`, so the API server enforces
 caller-ingest boundaries (not just `scripts/cognee_ingest.py`): path-shaped `raw_data`/local
 file inputs outside configured external roots are refused with HTTP 400, cognee-managed roots
@@ -816,39 +823,27 @@ overrides it and never causes that error. The `remember` HTTP
 default of 36 chunks per batch applies in parallel mode only. The mode is rejected for
 `session_id` and `content_type` calls, which never reach cognify.
 
-**Vector-store maintenance (FR-0026).** Every write to a LanceDB table makes a new table version
-and data file, and without maintenance the cost of each write grows with them. In a benchmark of
-one table, a write took about 0.5 s at 3,000 rows and kept growing; a long real run saw 10 to 25
-seconds per chunk. The API now compacts a table every 20 writes and deletes table versions older
-than five minutes while doing so; the same benchmark then held at 13 to 15 ms per write up to 30,000
-rows. Both are on by default, in parallel and sequential mode alike:
+**Vector-store maintenance.** From the `v1.6.11` sync the stack uses upstream's own LanceDB
+compaction: it tracks which tables were written, compacts fragments and prunes old table versions
+on its own, with no settings. The fork's earlier FR-0026 setting pair (`LANCEDB_OPTIMIZE_EVERY_N_WRITES`
+and `LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS`) is gone: the compose file no longer passes them
+and the API does not read them, so remove them from any shell that runs `up`. The effect on long
+runs is checked by the FR-0029 benchmark (`fr0026-clean-sample`, 16 documents); until that result is
+recorded here, treat per-chunk slowdown on a long run as unverified. One setting is still ours:
 
 | Setting | Default | Meaning |
 | ------- | ------- | ------- |
-| `LANCEDB_OPTIMIZE_EVERY_N_WRITES` | 20 | Compact a table after this many writes to it; 0 turns it off |
-| `LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS` | 300 | Delete table versions older than this when compacting; 0 keeps LanceDB's own 7 days |
 | `KUZU_BUFFER_POOL_SIZE` | 34359738368 (32 GiB) | Graph buffer pool in bytes; an integer, never empty. Set it in the shell that runs `up`, for example 2147483648 on a 16 GB Mac |
 
-Compaction raised peak memory by about 200 to 300 MiB in the benchmark process. On the stack
+The memory figures below were measured on the pre-sync image with the old compaction. On the stack
 (FR-0026 run A, 50 documents, 1,259 chunks, 81 minutes) container memory rose from 3.4 to about
 7.3 GiB, mostly in the graph and LanceDB worker processes, then stayed bounded. A 2 GiB graph
-buffer pool (run B) saved only about 0.7 GiB and did not change speed, so the default stays. The
-same runs missed their speed target (the per-chunk cycle grew 50 to 64% over the 981 chunks of
-the largest document); `COGNEE_STEP_TIMING=true` logs where each store call spends its time. If
-memory climbs on your host, set `LANCEDB_OPTIMIZE_EVERY_N_WRITES=0` and a smaller
-`KUZU_BUFFER_POOL_SIZE`, and tell the maintainers. Set all three in the shell that runs
-`cognee_team.py up` (the compose file passes them through; `up` rewrites `.env` from a fixed key
-list, so a value written there does not last). A smaller `KUZU_BUFFER_POOL_SIZE` is untested as a
-team default.
-
-**Turning maintenance off.** Set `LANCEDB_OPTIMIZE_EVERY_N_WRITES=0` in the shell that runs
-`cognee_team.py up`, then run `up` again; a value edited into `.env` is ignored because `up`
-rewrites that file and the compose `environment:` entry wins over it. Check with
-`docker exec cognee-team env | grep LANCEDB`. The cost: without compaction the table versions and
-data files pile up and every chunk gets slower as the run goes on (10 to 25 seconds per chunk at
-about 2,000 versions in the original incident), so turn it off only to rule maintenance out, not
-as a permanent setting. Outside the team stack (SDK, CLI or API from a checkout) put it in the
-project `.env` or the process environment.
+buffer pool (run B) saved only about 0.7 GiB and did not change speed, so the default stays.
+`COGNEE_STEP_TIMING=true` logs where each store call spends its time (upstream now overlaps node
+vectors with edge writes, so those step times can add up to more than the wall time). Set
+`KUZU_BUFFER_POOL_SIZE` in the shell that runs `cognee_team.py up` (the compose file passes it
+through; `up` rewrites `.env` from a fixed key list, so a value written there does not last). A
+smaller value is untested as a team default.
 
 **Memory and time.** Docker Desktop's VM memory, not the Mac's, is the container's ceiling (about
 11.7 GiB on a 16 GB Mac in one measurement); the API worker already holds about 3.8 GiB after
