@@ -10,11 +10,14 @@ from .models.PayloadSchema import PayloadSchema
 from .models.ScoredResult import ScoredResult
 
 
-def validate_raw_vector_points(points: list[dict], vector_size: int) -> dict[str, dict]:
+def validate_raw_vector_points(
+    points: list[dict], vector_size: int, collection_length: int | None = None
+) -> dict[str, dict]:
     """Check ``upsert_raw_vectors`` points before anything is written; collapse them by id.
 
-    Every point needs an ``id``, a ``vector`` list of ``vector_size`` floats and a dict
-    ``payload``; the first bad point raises ``ValueError``, so an adapter that calls this
+    Every point needs an ``id``, a ``vector`` list of ``vector_size`` floats (or of
+    ``collection_length``, the destination collection's shorter length, for a vector
+    copied from a collection cut the same way) and a dict ``payload``; the first bad point raises ``ValueError``, so an adapter that calls this
     before creating the collection leaves nothing behind on a rejected call. The same id
     twice is written once: the last point wins and the two ``belongs_to_set`` lists are
     unioned, as ``create_data_points`` does with duplicate ids in one batch.
@@ -28,9 +31,12 @@ def validate_raw_vector_points(points: list[dict], vector_size: int) -> dict[str
             raise ValueError("Raw vector point is missing id")
         if not isinstance(vector, list):
             raise ValueError("Raw vector point vector must be a list")
-        if len(vector) != vector_size:
+        if len(vector) not in (vector_size, collection_length):
+            expected = f"{vector_size}" + (
+                f" or {collection_length}" if collection_length not in (None, vector_size) else ""
+            )
             raise ValueError(
-                f"Raw vector size {len(vector)} does not match expected size {vector_size}"
+                f"Raw vector size {len(vector)} does not match expected size {expected}"
             )
         if not isinstance(payload, dict):
             raise ValueError("Raw vector point payload must be a dict")
@@ -50,7 +56,7 @@ def validate_raw_vector_points(points: list[dict], vector_size: int) -> dict[str
 
 class VectorDBInterface(Protocol):
     """
-    Interface every vector backend implements (LanceDB, PGVector, Neptune Analytics, Turso).
+    Interface every vector backend implements (LanceDB, PGVector, Turso).
 
     Get an instance with ``get_vector_engine_async()``; never construct adapters directly.
 
@@ -235,8 +241,7 @@ class VectorDBInterface(Protocol):
         cost is reaching the rows rather than the distances override it to visit the rows
         once: LanceDB fetches the scoped vectors with one filtered scan and scores every
         query locally, PGVector and Turso run one statement with a distance column per
-        query. Neptune Analytics keeps the default: its distances are computed server-side
-        by a one-embedding procedure, and no live deployment was available to measure.
+        query.
         """
         return list(
             await asyncio.gather(

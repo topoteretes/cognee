@@ -19,7 +19,6 @@ from cognee.modules.retrieval.hybrid.chunks import (
     chunk_collections,
     dlt_rows_indexed,
     retrieve_hybrid_chunks,
-    search_collection,
 )
 from cognee.modules.retrieval.hybrid.context import (
     extract_context_object_ids as extract_hybrid_object_ids,
@@ -35,10 +34,7 @@ from cognee.modules.retrieval.hybrid.entities import (
     search_entities,
 )
 from cognee.modules.retrieval.hybrid.external_metadata import project_external_metadata
-from cognee.modules.retrieval.hybrid.facts import (
-    FactCandidates,
-    edge_rank_by_id,
-)
+from cognee.modules.retrieval.hybrid.facts import FactCandidates, fact_candidates
 from cognee.modules.retrieval.hybrid.merge import merge_hybrid_results
 from cognee.modules.retrieval.hybrid.references import cite_hybrid_completions
 from cognee.modules.retrieval.hybrid.truth import build_truth_context
@@ -61,8 +57,6 @@ from cognee.modules.user_preferences import load_preference_text, load_preferenc
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("HybridRetriever")
-
-DEFAULT_HYBRID_LANE_TOP_K = 10
 
 
 class HybridRetriever(BaseRetriever):
@@ -186,7 +180,7 @@ class HybridRetriever(BaseRetriever):
         # One check decides for both lanes whether the DLT collections are read.
         include_dlt = await dlt_rows_indexed(self._unified_engine.vector)
 
-        chunk_objects, (entities, fact_candidates) = await asyncio.gather(
+        chunk_objects, (entities, facts) = await asyncio.gather(
             retrieve_hybrid_chunks(
                 vector_engine=self._unified_engine.vector,
                 query=query,
@@ -220,7 +214,7 @@ class HybridRetriever(BaseRetriever):
             chunks=chunk_objects["chunks"],
             chunk_summaries=chunk_objects["chunk_summaries"],
             entities=entities,
-            fact_candidates=fact_candidates,
+            fact_candidates=facts,
         )
 
     async def _retrieve_entities_and_facts(
@@ -234,39 +228,33 @@ class HybridRetriever(BaseRetriever):
         """Entity lane, run concurrently with the chunk lane so the graph round trip for
         edge bullets overlaps the chunk pipeline's ranking and summary loading.
 
-        Returns the entities and the fact candidates; the facts themselves are
-        selected by the caller once it knows which entities it shows."""
-        max_ranked_bullets = self.entities_top_k * max(0, self.max_edges_per_entity)
-        entity_hits, edge_hits = await asyncio.gather(
-            search_entities(
-                self._unified_engine.vector,
-                query,
-                self.entities_top_k,
-                self.node_name,
-                self.node_name_filter_operator,
-                query_vector,
-                collections=entity_collections(include_dlt),
-            ),
-            search_collection(
-                self._unified_engine.vector,
-                "EdgeType_relationship_name",
-                query,
-                max_ranked_bullets + self.facts_top_k,
-                self.node_name,
-                self.node_name_filter_operator,
-                apply_node_filter=False,
-                query_vector=query_vector,
-            ),
+        Returns the entities and the fact candidates: the edges read from the graph around
+        the matched entities, ranked by the vectors already stored for their endpoints and
+        by the query's words in their own text (``build_entities``). The facts themselves
+        are selected by the caller once it knows which entities it shows."""
+        entity_hits = await search_entities(
+            self._unified_engine.vector,
+            query,
+            self.entities_top_k,
+            self.node_name,
+            self.node_name_filter_operator,
+            query_vector,
+            collections=entity_collections(include_dlt),
         )
         # Ontology concepts the query names lead the entity lane: the tables that
         # realize a class, and the relations of an individual, are what "customer"
         # or "Acme" means in the business model.
         entity_hits = pin_grounded_entities(entity_hits, concepts)
-        entities, reachable_ids = await build_entities(
+        from cognee.modules.retrieval.utils.resolved_context import (
+            apply_entity_resolutions,
+            read_user_resolutions,
+        )
+
+        resolutions = await read_user_resolutions(self._unified_engine.graph)
+        entities, fact_bullets = await build_entities(
             self._unified_engine.graph,
             entity_hits,
             self.max_edges_per_entity,
-            edge_rank_by_id(edge_hits),
             self.node_name,
             self.node_name_filter_operator,
             pinned_ids={concept.node_id for concept in concepts},
@@ -275,22 +263,19 @@ class HybridRetriever(BaseRetriever):
                 for concept in concepts
                 if concept.category == ONTOLOGY_CLASS_CATEGORY
             },
+            vector_engine=self._unified_engine.vector,
+            query=query,
+            query_vector=query_vector,
+            # The fact budget plus every edge the shown entities can list: fact selection
+            # never goes further down the candidates (``leading_fact_bullets``).
+            facts_reach=self.facts_top_k + self.entities_top_k * max(0, self.max_edges_per_entity),
+            resolutions=resolutions,
+            unified_engine=self._unified_engine,
         )
-        from cognee.modules.retrieval.utils.resolved_context import (
-            apply_entity_resolutions,
-            apply_fact_hit_resolutions,
-            read_user_resolutions,
-        )
-
-        resolutions = await read_user_resolutions(self._unified_engine.graph)
-        edge_hits = apply_fact_hit_resolutions(edge_hits, resolutions)
         apply_entity_resolutions(entities, resolutions)
         return entities, FactCandidates(
-            edge_hits=edge_hits,
-            reachable_edge_type_ids=reachable_ids,
-            node_scoped=bool(self.node_name),
+            facts=fact_candidates(fact_bullets),
             facts_top_k=self.facts_top_k,
-            entity_edge_budget=max_ranked_bullets,
         )
 
     @user_resolution_scope()

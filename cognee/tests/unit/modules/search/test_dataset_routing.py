@@ -74,7 +74,8 @@ class FakeEngine:
         assert collection_name == DATASET_ROUTE_COLLECTION
         return self.collection_exists
 
-    async def get_stored_vector_size(self):
+    async def get_collection_vector_size(self, collection_name):
+        assert collection_name == DATASET_ROUTE_COLLECTION
         return self.stored_width
 
     async def score_by_ids(self, collection_name, data_point_ids, query_vector):
@@ -335,13 +336,13 @@ async def test_a_routing_collection_of_another_width_turns_routing_off(monkeypat
     assert decision.unindexed == (a, b)
     assert decision.narrowed is False
     assert engine.embedded == [] and engine.scored_ids == []
-    assert "3-dimensional" in caplog.text and "produces 2" in caplog.text
+    assert "3-dimensional" in caplog.text and "configured width is 2" in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_an_adapter_without_a_width_probe_is_not_checked(monkeypatch):
     class EngineWithoutProbe(FakeEngine):
-        get_stored_vector_size = None  # Turso and community adapters have no probe
+        get_collection_vector_size = None  # Turso and community adapters have no probe
 
     a, b = uuid4(), uuid4()
     engine = EngineWithoutProbe(scores={})
@@ -849,7 +850,8 @@ async def test_routing_width_check_awaits_the_engines_vector_size():
         def __init__(self, stored):
             self.stored = stored
 
-        async def get_stored_vector_size(self):
+        async def get_collection_vector_size(self, collection_name):
+            assert collection_name == DATASET_ROUTE_COLLECTION
             return self.stored
 
     assert await routing_width_matches(Store(4)) is True

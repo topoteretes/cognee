@@ -38,7 +38,7 @@ from cognee.modules.retrieval.hybrid_decomposition_retriever import (
     DEFAULT_MAX_SUBQUERIES,
     HybridDecompositionRetriever,
 )
-from cognee.modules.retrieval.hybrid_retriever import DEFAULT_HYBRID_LANE_TOP_K, HybridRetriever
+from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.natural_language_retriever import NaturalLanguageRetriever
 from cognee.modules.retrieval.skills_retriever import SkillsRetriever
 from cognee.modules.retrieval.summaries_retriever import SummariesRetriever
@@ -70,19 +70,6 @@ CYPHER_DISABLED_LOG_MESSAGE = (
     "database, up to remote code execution on the server. Set ALLOW_CYPHER_QUERY=true only "
     "when every user of this deployment is trusted."
 )
-
-
-def _hybrid_lane_top_k(config: dict, key: str, search_top_k: int | None) -> int | None:
-    """Search top_k feeds hybrid's chunk/entity/fact lanes, capped so default context stays small.
-
-    An explicit retriever_specific_config value is not capped.
-    None is left unset so the retriever can apply its own default.
-    """
-    if key in config:
-        return config[key]
-    if search_top_k is None:
-        return None
-    return min(search_top_k, DEFAULT_HYBRID_LANE_TOP_K)
 
 
 async def get_search_type_retriever_instance(
@@ -130,9 +117,11 @@ async def get_search_type_retriever_instance(
     include_references = kwargs.get("include_references", False)
     dataset = kwargs.get("dataset")
 
+    # The search's top_k feeds each hybrid lane that is not sized in
+    # retriever_specific_config; None leaves the retriever's own default.
     hybrid_kwargs = {
-        "chunks_top_k": _hybrid_lane_top_k(retriever_specific_config, "chunks_top_k", top_k),
-        "entities_top_k": _hybrid_lane_top_k(retriever_specific_config, "entities_top_k", top_k),
+        "chunks_top_k": retriever_specific_config.get("chunks_top_k", top_k),
+        "entities_top_k": retriever_specific_config.get("entities_top_k", top_k),
         "max_edges_per_entity": retriever_specific_config.get("max_edges_per_entity", 10),
         "node_name": node_name,
         "node_name_filter_operator": node_name_filter_operator,
@@ -149,7 +138,7 @@ async def get_search_type_retriever_instance(
         "text_summaries_top_k": retriever_specific_config.get("text_summaries_top_k"),
         "use_importance_weight": retriever_specific_config.get("use_importance_weight", True),
         "use_truth_weight": retriever_specific_config.get("use_truth_weight", False),
-        "facts_top_k": _hybrid_lane_top_k(retriever_specific_config, "facts_top_k", top_k),
+        "facts_top_k": retriever_specific_config.get("facts_top_k", top_k),
         "include_references": include_references,
         "include_external_metadata": retriever_specific_config.get(
             "include_external_metadata", False
