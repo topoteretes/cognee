@@ -5,10 +5,11 @@ description: Use when someone is trying cognee for the first time or evaluating 
 
 # First impression: test cognee and show its value
 
-Goal: in about 15 minutes, the user sees cognee answer their questions, sees *why*
-it can (the graph, the sources), and leaves knowing whether it fits their case and
-what to try next. You are the guide, not a salesperson: show real output, never
-retouch it, and say plainly when a demo did not show an advantage.
+Goal: in about 15 minutes, the user sees cognee answer their questions and sees why
+cognee can answer them. The graph and the sources show the reason. At the end, the
+user knows whether cognee fits their case and what to try next. You are the guide,
+not a salesperson: show real output, never edit it, and say plainly when a demo did
+not show an advantage.
 
 ## 0. Ground rules
 
@@ -16,42 +17,66 @@ retouch it, and say plainly when a demo did not show an advantage.
   `cognee_first_look`, pass `datasets=["cognee_first_look"]` to every `recall()`,
   and clean up with `cognee.forget(dataset="cognee_first_look")`. Never run
   `forget(everything=True)` unless the user asks for it.
-- **Show, don't summarize.** Paste each answer as returned. If an answer is wrong,
-  vague, or identical to the baseline, say so.
-- **Name the cost.** `remember()` makes several LLM calls per document, plus a
-  self-improvement pass, and each
-  answered `recall()` makes one or two. Tell the user before ingesting more than a
-  handful of files.
-- One script, run step by step. Write it outside the repo (a temp or scratch
-  folder) and run it with the user's cognee environment.
+- **Show, don't summarize.** Paste each answer as `recall()` returned it. If an
+  answer is wrong, vague, or identical to the baseline, say so.
+- **Name the cost.** `remember()` makes several LLM calls for each document, plus
+  the calls of a self-improvement pass. Each answered `recall()` makes one or two
+  calls. Tell the user about the cost before you ingest more than a handful of files.
+- **Use one script and run it step by step.** Write the script outside the repo, in
+  a temp or scratch folder, and run it with the user's cognee environment.
+
+## Prose rules
+
+Apply these rules to every sentence you write for the user, during the tour and in
+the report.
+
+- Use established word combinations for the topic. Do not invent compressed labels by
+  joining words together.
+- When three or more nouns form a compound phrase, identify the main noun and express
+  the relationships with "of", "for", "in" or a clause. Keep established technical
+  terms intact.
+- Put the subject and the main verb close together. Place long qualifications and
+  parenthetical explanations after the main clause or in a separate sentence.
+- Put objects close to their verbs, and descriptions close to the words they describe.
+- Use "that", "which" or "whom" to introduce object relative clauses. Do not nest one
+  relative clause inside another; express the inner clause as a separate statement.
+- Use established verbs. When tempted to turn a noun into a new verb, write the action
+  with an existing verb and its object.
+- Describe what systems, objects and abstract concepts actually do. Replace references
+  to their intentions, feelings or bodily actions with the specific behavior or effect.
+- Do not remove connecting words or merge phrases only to reduce the word count. Keep
+  the words that make grammatical relationships explicit.
 
 ## 1. Ask two questions (one message)
 
-1. **What would you use cognee for?** Pick the closest path; it decides the data
-   and the closing recommendation:
-   - *Company brain*: docs, tickets, databases, connected across sources.
-   - *Personal brain*: notes, email, meetings.
+1. **What would you use cognee for?** Pick the closest path. The path determines
+   which data you use and which next step you recommend at the end:
+   - *Company brain*: docs, tickets and databases, connected across sources.
+   - *Personal brain*: notes, email and meetings.
    - *Agent memory*: an LLM agent or coding agent that remembers across sessions.
-2. **Your data or a sample?** Their own is far more convincing: a folder of
-   5–30 related files (docs, notes, exports) where facts are spread across files.
-   If they have none handy, use the sample in step 3.
+2. **Your data or a sample?** The user's own data is far more convincing. A good
+   choice is a folder of 5–30 related files (docs, notes or exports) in which facts
+   are spread across files. If the user has no such folder at hand, use the sample
+   in step 3.
 
-Also ask for **3–5 real questions** they would want answered from that data,
-ideally ones that need facts from more than one file. If they can't think of any,
-read the data and propose some.
+Also ask for **3–5 real questions** that the user wants answered from that data.
+Questions that need facts from more than one file work best. If the user can't
+think of any, read the data and propose some.
 
 ## 2. Preflight
 
-Follow the `cognee-install` skill if cognee is not installed. Then check:
+Follow the `cognee-install` skill if cognee is not installed. Then check the
+installed version:
 
 ```bash
 python -c "import cognee; print(cognee.__version__)"
 ```
 
-and that `LLM_API_KEY` is set (`.env` in the working directory or exported).
-Defaults need no services (SQLite, LanceDB, Ladybug, all local). Other providers:
-`cognee-integrations` skill. If the key is missing, stop and ask; don't fall back
-to a no-LLM run, because it can't show answers.
+Also check that `LLM_API_KEY` is set, either in `.env` in the working directory or
+as an exported variable. The default databases (SQLite, LanceDB and Ladybug) run
+locally, so the tour needs no other services. To use other providers, see the
+`cognee-integrations` skill. If the key is missing, stop and ask for it. Do not run
+cognee without an LLM, because a run without one cannot produce answers.
 
 ## 3. Ingest
 
@@ -64,25 +89,25 @@ from cognee import SearchType
 DATASET = "cognee_first_look"
 
 def fresh():
-    """A new session ID, so a recall sees no earlier turns."""
+    """Return a new session ID, so that recall() uses no earlier turns."""
     return f"eval_{uuid.uuid4().hex[:8]}"
 
 async def ingest(paths_or_texts):
     await cognee.remember(paths_or_texts, dataset_name=DATASET)
 ```
 
-`remember()` accepts file paths, a directory, URLs, or raw strings, and runs the
-whole pipeline: parse, chunk, extract entities and relationships into a graph,
-embed, index, then a self-improvement pass (`improve()`). Time it and report the
-time.
+`remember()` accepts file paths, a directory, URLs or raw strings. It runs the
+whole pipeline: it parses and chunks the data, extracts entities and relationships
+into a graph, embeds and indexes the text, and then runs a self-improvement pass
+(`improve()`). Measure how long `remember()` takes and report the time.
 
-Pass `session_id=fresh()` to every `recall()` outside the session demo (step d).
-Without a `session_id`, recalls on a dataset share one default session, and its
-last turns go into the answer prompt: the RAG baseline would see cognee's answer
-to the same question.
+Pass `session_id=fresh()` to every `recall()` outside the session demo in step d.
+Without a `session_id`, all calls to `recall()` on a dataset share one default
+session, and cognee adds the last turns of that session to the answer prompt. The
+RAG baseline would then see cognee's answer to the same question.
 
-**Sample data** (use only when the user has none). Three short documents whose
-facts only connect across documents:
+**Sample data.** Use the sample only when the user has no data. It contains three
+short documents, and their facts connect only across documents:
 
 ```python
 SAMPLE = [
@@ -105,17 +130,17 @@ SAMPLE_QUESTIONS = [
 
 ## 4. The tour
 
-Run these in order. For each one, show the output, then say in one or two
-sentences what it demonstrates for *their* use case.
+Run these steps in order. For each step, show the output. Then say in one or two
+sentences what the step demonstrates for the user's use case.
 
-### a. Answers that join facts across documents
+### a. Answers that combine facts from several documents
 
-Ask each of the user's questions twice, as a graph-backed answer and as plain
-vector RAG:
+Ask each of the user's questions twice: once with cognee's graph-based answer and
+once with plain vector RAG.
 
 ```python
 for q in questions:
-    # auto-routed, usually HYBRID_COMPLETION
+    # recall() chooses the search type, usually HYBRID_COMPLETION
     hybrid = await cognee.recall(q, datasets=[DATASET], session_id=fresh())
     rag = await cognee.recall(
         q, datasets=[DATASET], session_id=fresh(),
@@ -124,24 +149,25 @@ for q in questions:
     print("Q:", q, "\n  cognee:", hybrid[0].text, "\n  plain RAG:", rag[0].text)
 ```
 
-Give a per-question verdict: better, same, or worse. Be honest about why: on a
-tiny corpus, RAG retrieves every chunk anyway, so it often ties. The graph pulls
-ahead when the answer is spread over many files, or when the question names an
-entity that the relevant text never mentions directly. If every question ties,
-say so, and suggest a larger or more interconnected dataset instead of claiming a
-win.
+Give a verdict for each question: better, same or worse. Explain the reason
+honestly. On a tiny corpus, RAG retrieves every chunk anyway, so the two answers
+are often equally good. The graph gives better answers when the facts for an
+answer are spread over many files. It also helps when the question names an
+entity that the relevant text never mentions directly. If every question ends in
+a tie, say so. Then suggest a larger dataset, or one with more connections between
+files, instead of claiming a win.
 
-### b. Where each answer came from
+### b. The source of each answer
 
 ```python
 r = await cognee.recall(
     questions[0], datasets=[DATASET], session_id=fresh(), include_references=True,
 )
-print(r[0].text)  # the answer plus an "Evidence" block: document, chunk, snippet
+print(r[0].text)  # the answer, followed by an "Evidence" block with document, chunk and snippet
 ```
 
-The value: answers are checkable, which matters for any team that has to trust
-them.
+This step shows that the user can check each answer against its sources. That
+matters for any team that has to rely on the answers.
 
 ### c. The graph behind the answer
 
@@ -153,10 +179,10 @@ await cognee.visualize_graph(path, dataset=DATASET, query=questions[0])  # retur
 print(path)
 ```
 
-This writes the entities and relationships around the question to a
-self-contained HTML file. Open it for the user (`open <path>` on macOS) and point
-out the chain the answer followed, for example *billing-api → incident →
-CertNova → Lena Fischer* in the sample.
+This code writes the entities and relationships around the question to a
+self-contained HTML file. Open the file for the user (`open <path>` on macOS).
+Point out the chain of relationships that connects the question to the answer.
+In the sample, the chain is *billing-api → incident → CertNova → Lena Fischer*.
 
 ### d. Conversation memory (sessions)
 
@@ -175,18 +201,22 @@ print(await ask("What service does her team own?", chat))     # search-indexer
 print(await ask("What service does her team own?", fresh()))  # no history: a guess
 ```
 
-In the same session, the earlier turns go into the answer prompt, so "her"
-resolves to Aisha and the answer is search-indexer. The fresh session has two
-team leads to choose from and no history, so its answer is a guess. Say
-so even when the guess happens to be right. Use new session IDs on every run,
-because session history persists. Pin `query_type` as shown: with `datasets` and
-a `session_id` but no `query_type`, `recall()` also returns matching earlier
-session Q&A first, as entries without `.text`. This is the headline demo for the agent-memory path. On the user's own
-data, write a follow-up that only makes sense after the first question.
+In the same session, cognee adds the earlier turns to the answer prompt. As a
+result, "her" refers to Aisha, and the answer is search-indexer. The fresh session
+has no history, and the data names two team leads, so its answer is a guess. Say
+that the answer is a guess even when it happens to be right.
+
+Use new session IDs on every run, because session history persists. Set
+`query_type` as shown. Without `query_type`, a call to `recall()` with `datasets`
+and a `session_id` also returns matching questions and answers from earlier in
+the session. It returns them first, as entries without `.text`.
+
+This demo matters most for the agent memory path. On the user's own data, write a
+follow-up question that makes sense only after the first question.
 
 ### e. Memory that updates
 
-Add one new fact that touches existing entities, then ask about it:
+Add one new fact that involves existing entities, then ask about it:
 
 ```python
 await cognee.remember(
@@ -199,10 +229,11 @@ r = await cognee.recall(
 print(r[0].text)
 ```
 
-The new text joins the existing graph without re-ingesting anything. Report the
-answer as it came back. If it still names the old owner, say so and mention
-`examples/guides/review_conflicts.py`, which reviews dated facts that replace
-earlier ones (it needs `EDGE_EVIDENCE_ENABLED=true`).
+cognee adds the new fact to the existing graph without ingesting the earlier
+documents again. Report the answer exactly as `recall()` returned it. If the answer
+still names the old owner, say so. Then mention `examples/guides/review_conflicts.py`,
+which reviews dated facts that replace earlier facts. That example needs
+`EDGE_EVIDENCE_ENABLED=true`.
 
 ### f. Forgetting
 
@@ -210,36 +241,37 @@ earlier ones (it needs `EDGE_EVIDENCE_ENABLED=true`).
 await cognee.forget(dataset=DATASET)
 ```
 
-Do this at the end, after asking whether the user wants to keep the dataset for
-more questions. It shows that data can be removed cleanly, which matters for
-privacy reviews.
+Run this step at the end. First ask whether the user wants to keep the dataset for
+more questions. The step shows that cognee can remove data completely, which
+matters for privacy reviews.
 
 ## 5. Report
 
-Close with a short report, in this shape:
+Close with a short report in this shape:
 
-- **What we ran:** data (files, size), ingest time, number of questions.
-- **Scorecard:** one line per question — cognee answer quality, RAG baseline,
-  verdict (better, same, worse).
-- **What stood out:** the two or three demos that mattered most for their path.
-- **Where it fell short:** wrong answers, ties, slow steps, setup friction. Leave
-  nothing out.
-- **Next step for their path:**
-  - *Company brain*: `company-brain-company-qa` skill; connectors in
-    `cognee-ingestion` and `cognee-community`.
-  - *Personal brain*: `self-hosted-companion`, `personalized-email`,
+- **What we ran:** the data (number of files and their size), the time that
+  `remember()` took, and the number of questions.
+- **Scorecard:** one line for each question, with the quality of cognee's answer,
+  the quality of the RAG answer, and the verdict (better, same or worse).
+- **What stood out:** the two or three demos that mattered most for the user's path.
+- **Where it fell short:** wrong answers, ties, slow steps and problems during
+  setup. Leave nothing out.
+- **Next step for the user's path:**
+  - *Company brain*: the `company-brain-company-qa` skill, and the connectors in
+    the `cognee-ingestion` and `cognee-community` skills.
+  - *Personal brain*: the `self-hosted-companion`, `personalized-email` and
     `google-workspace-memory` skills.
-  - *Agent memory*: `examples/guides/agent_memory_quickstart.py`,
+  - *Agent memory*: `examples/guides/agent_memory_quickstart.py`, and the
     `cognee-improve-sessions` and `multiagent-memory-setup` skills.
-  - Shaping the graph for their domain: `cognee-custom-graph-models` skill.
-  - Running it as a service: `cognee-server` / `cognee-docker` skills.
+  - To shape the graph for the user's domain: the `cognee-custom-graph-models` skill.
+  - To run cognee as a service: the `cognee-server` and `cognee-docker` skills.
 
 ## Troubleshooting
 
 - `recall()` returns one item with `status="memory_warming_up"`: the dataset is
-  empty or `remember()` failed. Check the remember output before going on.
-- Structured-output errors from the LLM: see the `cognee-integrations` skill for
-  your provider's settings.
-- Slow `recall()` calls: `AUTO_FEEDBACK=false` drops the extra analysis call per
-  answer (see `cognee-performance`).
-- Anything about search types or scopes: `cognee-recall` skill.
+  empty, or `remember()` failed. Check the output of `remember()` before you go on.
+- The LLM returns errors about structured output: see the `cognee-integrations`
+  skill for the settings of your provider.
+- Calls to `recall()` are slow: set `AUTO_FEEDBACK=false` to remove the extra
+  analysis call that cognee makes for each answer (see `cognee-performance`).
+- For questions about search types or scopes, see the `cognee-recall` skill.
