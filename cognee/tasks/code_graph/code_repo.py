@@ -489,7 +489,7 @@ async def extract_code_repo_graph(
     down so every code node -- CodeRepository included -- carries it too.
     """
     from cognee.infrastructure.files.utils.open_data_file import open_data_file
-    from cognee.tasks.code_graph.cluster import load_dataset_cluster
+    from cognee.tasks.code_graph.cluster import load_dataset_cluster, mark_deferred_code_repos
     from cognee.tasks.code_graph.extract_code_graph import load_code_graph
 
     for data_item in data_documents:
@@ -519,6 +519,9 @@ async def extract_code_repo_graph(
             node_set=code_repo_node_set(data_item),
             batch_size=code_graph_batch_size,
         )
+        # Only now that this repository is built: a failed load leaves the
+        # repositories a bounded run left out as they were.
+        await mark_deferred_code_repos(ctx)
 
         logger.info("Code repo graph extracted for %s (%s).", repo_path, data_item.id)
 

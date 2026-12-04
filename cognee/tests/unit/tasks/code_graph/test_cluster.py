@@ -10,6 +10,7 @@ import pytest
 
 from cognee.modules.engine.models.node_set import NodeSet
 from cognee.modules.pipelines.models import PipelineContext
+from cognee.modules.pipelines.models.DataItemStatus import DataItemStatus
 from cognee.tasks.code_graph.cluster import (
     ClusterMember,
     DatasetCodeSnapshot,
@@ -18,6 +19,7 @@ from cognee.tasks.code_graph.cluster import (
     code_repo_path,
     load_dataset_cluster,
     mark_dataset_code_repos_for_rebuild,
+    mark_deferred_code_repos,
     refresh_dataset_code_graph,
     resolve_member_labels,
     snapshot_dataset_code_repos,
@@ -785,6 +787,177 @@ async def test_route_leaves_a_single_repository_to_the_caller(route_env):
     assert await load_dataset_cluster(ctx) is False
     env.snapshot_mock.assert_awaited_once()
     assert await load_dataset_cluster(None) is False
+
+
+def _stamped_row(repo_path, dataset_id):
+    row = _row(repo_path)
+    row.pipeline_status = {
+        "cognify_pipeline": {str(dataset_id): DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED}
+    }
+    return row
+
+
+@pytest.fixture
+def large_dataset(route_env, monkeypatch):
+    """A dataset of more other repositories than a scoped run rebuilds inline."""
+    env = route_env
+    env.others = [
+        _stamped_row(env.golf.parent / f"svc{i}", env.dataset.id)
+        for i in range(cluster_module.CLUSTER_INLINE_REBUILD_LIMIT + 1)
+    ]
+    monkeypatch.setattr(
+        cluster_module, "dataset_code_repo_rows", AsyncMock(return_value=env.others + [env.ui_row])
+    )
+    env.reset = AsyncMock()
+    publish_module = importlib.import_module("cognee.modules.data.methods.publish_updated_data")
+    monkeypatch.setattr(publish_module, "reset_data_pipeline_status", env.reset)
+    return env
+
+
+def _scoped_ctx(env, rows):
+    return PipelineContext(
+        user=env.user,
+        data_item=rows[0],
+        dataset=env.dataset,
+        pipeline_run_id=uuid4(),
+        extras={cluster_module.SCOPED_DATA_IDS: [str(row.id) for row in rows]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_run_in_a_large_dataset_extracts_only_its_own_rows(large_dataset):
+    """Past CLUSTER_INLINE_REBUILD_LIMIT other repositories, cognify(data_ids=...)
+    builds its rows now and leaves the rest to the next cognify() of the dataset."""
+    env = large_dataset
+    env.snapshot_mock.return_value = None  # one selected repository: no cluster to snapshot
+    ctx = _scoped_ctx(env, [env.ui_row])
+
+    assert await load_dataset_cluster(ctx) is False
+
+    assert env.snapshot_mock.await_args.args[1] == [(env.ui_row, env.ui)]
+    env.load.assert_not_awaited()
+    # Nothing is marked yet: the caller still has to build the repository.
+    env.reset.assert_not_awaited()
+
+    await mark_deferred_code_repos(ctx)
+
+    assert sorted(call.args[0] for call in env.reset.await_args_list) == sorted(
+        row.id for row in env.others
+    )
+    assert all(call.args[1] == env.dataset.id for call in env.reset.await_args_list)
+    # Once per run: the run's later rows mark nothing again.
+    await mark_deferred_code_repos(ctx)
+    assert env.reset.await_count == len(env.others)
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_cluster_marks_the_rest_once_its_members_are_loaded(large_dataset):
+    env = large_dataset  # the snapshot holds two selected repositories: a cluster
+
+    assert await load_dataset_cluster(_scoped_ctx(env, [env.golf_row, env.ui_row])) is True
+
+    assert env.load.await_count == 2
+    assert env.reset.await_count == len(env.others)
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_run_that_fails_leaves_the_other_repositories_stamped(large_dataset):
+    """A run that built nothing gives the others nothing to catch up with, and its
+    rollback would not restore their stamps."""
+    env = large_dataset
+    env.snapshot_mock.side_effect = RuntimeError("enola failed")
+    ctx = _scoped_ctx(env, [env.golf_row, env.ui_row])
+
+    with pytest.raises(RuntimeError, match="enola failed"):
+        await load_dataset_cluster(ctx)
+
+    env.reset.assert_not_awaited()
+
+    # A member whose load fails after the snapshot leaves them stamped too.
+    env.snapshot_mock.side_effect = None
+    env.load.side_effect = RuntimeError("graph write failed")
+    with pytest.raises(RuntimeError, match="graph write failed"):
+        await load_dataset_cluster(_scoped_ctx(env, [env.golf_row, env.ui_row]))
+
+    env.reset.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build_fails", [False, True])
+async def test_the_route_marks_the_rest_only_after_its_repository_is_built(
+    large_dataset, monkeypatch, build_fails
+):
+    """The usual scoped run builds one repository on its own, after the cluster
+    check: the others are marked when that build succeeded, and left alone when
+    it failed."""
+    from contextlib import asynccontextmanager
+    from io import StringIO
+
+    code_repo_module = importlib.import_module("cognee.tasks.code_graph.code_repo")
+    open_data_file_module = importlib.import_module(
+        "cognee.infrastructure.files.utils.open_data_file"
+    )
+    env = large_dataset
+    env.snapshot_mock.return_value = None
+    env.ui_row.raw_data_location = "manifest.json"
+
+    @asynccontextmanager
+    async def open_manifest(*_args, **_kwargs):
+        yield StringIO(json.dumps({"repo_path": str(env.ui)}))
+
+    monkeypatch.setattr(open_data_file_module, "open_data_file", open_manifest)
+    if build_fails:
+        env.load.side_effect = RuntimeError("enola failed")
+    ctx = _scoped_ctx(env, [env.ui_row])
+
+    if build_fails:
+        with pytest.raises(RuntimeError, match="enola failed"):
+            await code_repo_module.extract_code_repo_graph([env.ui_row], ctx=ctx)
+        env.reset.assert_not_awaited()
+    else:
+        await code_repo_module.extract_code_repo_graph([env.ui_row], ctx=ctx)
+        assert env.reset.await_count == len(env.others)
+    env.load.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_run_does_not_mark_rows_that_are_marked_already(large_dataset):
+    env = large_dataset
+    env.snapshot_mock.return_value = None
+    for row in env.others[1:]:
+        row.pipeline_status = {}
+    ctx = _scoped_ctx(env, [env.ui_row])
+
+    await load_dataset_cluster(ctx)
+    await mark_deferred_code_repos(ctx)
+
+    assert [call.args[0] for call in env.reset.await_args_list] == [env.others[0].id]
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_run_within_the_limit_rebuilds_every_repository(route_env):
+    env = route_env
+
+    assert await load_dataset_cluster(_scoped_ctx(env, [env.ui_row])) is True
+
+    assert {row.id for row, _path in env.snapshot_mock.await_args.args[1]} == {
+        env.golf_row.id,
+        env.ui_row.id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_cognify_of_the_whole_dataset_rebuilds_every_repository(large_dataset):
+    env = large_dataset
+    env.snapshot_mock.return_value = None
+    ctx = PipelineContext(
+        user=env.user, data_item=env.ui_row, dataset=env.dataset, pipeline_run_id=uuid4()
+    )
+
+    await load_dataset_cluster(ctx)
+
+    assert len(env.snapshot_mock.await_args.args[1]) == len(env.others) + 1
+    env.reset.assert_not_awaited()
 
 
 @pytest.mark.asyncio
