@@ -1,9 +1,9 @@
 """Resolve repository specs (local paths or remote git URLs) to local clones.
 
-Used by ``remember(..., content_type="code")`` so callers can pass a GitHub
-URL (or a list of them) and get the enola code-graph pipeline run on a local
-shallow clone, and by ``add()`` to recognise a GitHub/GitLab repository URL
-(:func:`code_repo_clone_url`) and clone it the same way. Clones live under
+Used by ``add()`` to recognise a GitHub/GitLab repository URL
+(:func:`code_repo_clone_url`) and shallow-clone it for the enola code-graph
+route, and to clone every spec of a call that declares its repositories
+(``codegraph_config={"treat_as_repository": True}``). Clones live under
 ``BaseConfig.repos_root_directory`` (``~/.cognee/repos`` by default) and are
 reused across calls; an existing clone is refreshed with a best-effort
 ``git pull``. A ``branch`` can be chosen for a remote repository; each branch is
@@ -112,7 +112,8 @@ def code_repo_clone_url(spec) -> str | None:
     GitLab's ``/-/`` pages) and forge site pages (``/topics/x``, ``/explore``)
     name pages, not repositories, and are left to the web-page path. ``git@``
     and ``ssh://`` specs are not detected: they have no web-page reading to
-    disambiguate from and stay explicit via ``remember(content_type="code")``.
+    disambiguate from and stay explicit via
+    ``codegraph_config={"treat_as_repository": True}``.
 
     The returned URL is normalised for ``git clone``: query and fragment
     dropped, trailing slash removed, userinfo (a token) kept -- redact it with

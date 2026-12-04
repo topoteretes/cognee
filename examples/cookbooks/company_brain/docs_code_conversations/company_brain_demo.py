@@ -98,7 +98,17 @@ async def index_code(cognee, root):
     print("\nIndexing the sample code:", flush=True)
     # index_vectors writes CodeSymbol embeddings too, so the final
     # GRAPH_COMPLETION answer can reach the code alongside text and lessons.
-    await cognee.remember(str(repo), dataset_name=DATASET, content_type="code", index_vectors=True)
+    await cognee.remember(
+        str(repo),
+        dataset_name=DATASET,
+        # The sample is one file with no build manifest, so it is declared a
+        # repository; it has no documents to ingest.
+        codegraph_config={
+            "treat_as_repository": True,
+            "include_documents": False,
+            "index_vectors": True,
+        },
+    )
     facts = await cognee.search(
         query_type=cognee.SearchType.CODE,
         query_text="",
