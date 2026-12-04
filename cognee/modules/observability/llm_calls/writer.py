@@ -10,6 +10,7 @@ import atexit
 import os
 import queue
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from cognee.shared.logging_utils import get_logger
@@ -20,7 +21,7 @@ _STOP = object()
 
 
 class JsonlWriter:
-    """A background thread that appends one JSON line per ``put()`` to its file."""
+    """Append each line to disk, rendering deferred records on the writer thread."""
 
     def __init__(self, directory: str):
         started = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -28,6 +29,7 @@ class JsonlWriter:
         self.path = os.path.join(directory, f"llm_calls-{started}-{self.pid}.jsonl")
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._failed = False
+        self._render_failed = False
         self._discarded = 0
         self._thread = threading.Thread(
             target=self._run, name="cognee-llm-call-capture", daemon=True
@@ -35,23 +37,23 @@ class JsonlWriter:
         self._thread.start()
         atexit.register(self.close)
 
-    def put(self, line: str) -> None:
+    def put(self, item: str | Callable[[], str]) -> None:
         if self._failed:
             self._discarded += 1
             return
-        self._queue.put(line)
+        self._queue.put(item)
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait until every line put so far is on disk.
 
-        Returns False on timeout, and once a write has failed: records were lost,
-        so the file is not complete.
+        Returns False on timeout or after a serialization or write error:
+        the file is incomplete.
         """
         if self._failed:
             return False
         done = threading.Event()
         self._queue.put(done)
-        return done.wait(timeout) and not self._failed
+        return done.wait(timeout) and not (self._failed or self._render_failed)
 
     def close(self, timeout: float = 5.0) -> None:
         """Write what is queued and stop the thread (also run at interpreter exit)."""
@@ -75,6 +77,17 @@ class JsonlWriter:
                         file.flush()
                         item.set()
                         continue
+                    if callable(item):
+                        try:
+                            item = item()
+                        except Exception as error:
+                            self._render_failed = True
+                            logger.warning(
+                                "LLM call capture discarded a record that failed to serialize",
+                                exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
+                            )
+                            del item
+                            continue
                     file.write(item + "\n")
                     if self._queue.empty():
                         file.flush()

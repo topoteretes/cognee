@@ -20,7 +20,8 @@ class LLMCallRecord(BaseModel):
     ``system_prompt``, ``text_input`` and ``output`` are the only fields that can
     hold user content. They are set only when the record was built with content
     included (``content_included``); the lengths and the system prompt hash are
-    always set, so scrubbed records can still be grouped by prompt and size.
+    always based on original content. ``content_scrubbed`` marks records whose
+    included text was processed by the local PII scrubber.
 
     ``stage`` is the model stage that chose the call's model settings
     (extraction, summarization or query), or None outside one. ``caller`` names
@@ -55,6 +56,7 @@ class LLMCallRecord(BaseModel):
     output_chars: int | None
 
     content_included: bool
+    content_scrubbed: bool = False
     system_prompt: str | None = None
     text_input: str | None = None
     output: str | None = None
