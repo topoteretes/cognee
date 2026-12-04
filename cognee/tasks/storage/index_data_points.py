@@ -88,6 +88,8 @@ async def index_data_points(
     data_points: list[DataPoint],
     vector_engine=None,
     budget: IndexingBudget | None = None,
+    *,
+    text_in_graph: bool = False,
 ):
     """Index data points in the vector engine by creating embeddings for specified fields.
 
@@ -107,6 +109,10 @@ async def index_data_points(
         vector_engine: Optional pre-created vector engine. Falls back to
                        ``get_vector_engine_async()`` when not supplied.
         budget: Optional shared bounds on embedding requests and admitted batches.
+        text_in_graph: The caller has written these data points to the graph. With
+                       ``VECTOR_PAYLOAD_SOURCE=graph``, on a vector store that supports it,
+                       their rows then keep no copy of the text, which a read takes from
+                       the node (``payload_text_from_graph``).
 
     Returns:
         The original data_points list.
@@ -146,12 +152,19 @@ async def index_data_points(
 
     if budget is None:
         budget = indexing_budget(vector_engine)
+    text_kwargs = (
+        {"text_in_graph": True}
+        if text_in_graph
+        and get_vectordb_config().vector_payload_source == "graph"
+        and getattr(vector_engine, "supports_text_in_graph", False)
+        else {}
+    )
     rows_per_write = write_batch_size()
 
     async def _index_batch(type_name, field_name, batch):
         async with budget.batches:
             with embedding_request_scope(budget.requests):
-                await vector_engine.index_data_points(type_name, field_name, batch)
+                await vector_engine.index_data_points(type_name, field_name, batch, **text_kwargs)
 
     tasks = []
     for (type_name, field_name), points_by_id in points_by_collection.items():
