@@ -35,12 +35,12 @@ def _make_engine(batch_size: int) -> AsyncMock:
 
 @contextmanager
 def _config_patch(batch_bound: int):
-    """Set the bound on admitted batches, with no request cap and fresh process-wide slots."""
-    config = SimpleNamespace(embedding_max_concurrent_requests=0)
+    """Set the request cap, which the bound on admitted batches follows, with fresh
+    process-wide slots."""
+    config = SimpleNamespace(embedding_max_concurrent_requests=batch_bound, embedding_dimensions=4)
     with (
         patch.object(embedding_config_module, "get_embedding_config", lambda: config),
         patch.object(rate_limiting, "_concurrency_state", {}),
-        patch.object(rate_limiting, "EMBEDDING_MAX_CONCURRENT_BATCHES", batch_bound),
     ):
         yield
 
@@ -89,7 +89,7 @@ async def test_first_batch_settles_before_others_start():
 
 @pytest.mark.asyncio
 async def test_concurrent_batches_bounded_by_the_batch_bound():
-    """Concurrent batches = EMBEDDING_MAX_CONCURRENT_BATCHES."""
+    """Concurrent batches = the request cap, EMBEDDING_MAX_CONCURRENT_REQUESTS."""
     in_flight = 0
     peak = 0
 

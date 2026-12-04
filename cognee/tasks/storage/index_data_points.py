@@ -51,8 +51,8 @@ async def index_data_points(
     last input and merge their tags before embedding. Its points are written in
     batches of ``write_batch_size()`` rows; the engine embeds a batch (in concurrent
     requests of its own size) and upserts it. Batches admitted at once, embedding or
-    being written, are bounded for the whole process by ``EMBEDDING_MAX_CONCURRENT_BATCHES``
-    and provider requests in flight by ``EMBEDDING_MAX_CONCURRENT_REQUESTS``, both shared
+    being written, and provider requests in flight are both bounded for the whole process
+    by ``EMBEDDING_MAX_CONCURRENT_REQUESTS`` (batches by free memory when it is 0), shared
     with every other concurrent indexing call.
 
     Args:

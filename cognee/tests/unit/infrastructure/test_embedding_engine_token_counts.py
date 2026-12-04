@@ -184,6 +184,44 @@ async def test_ollama_refuses_a_reply_with_fewer_vectors_than_texts(monkeypatch)
     assert "/api/embed" in raised.value.message
 
 
+@pytest.mark.asyncio
+async def test_ollama_errors_from_other_libraries_do_not_reach_the_message(monkeypatch):
+    """aiohttp's errors carry the request URL, query-string credentials included, and the
+    EmbeddingException message is returned to API callers."""
+    import aiohttp
+    from tenacity import stop_after_attempt
+
+    from cognee.infrastructure.databases.exceptions import EmbeddingException
+    from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
+        OllamaEmbeddingEngine,
+    )
+
+    class _UnreadableResponse(_FakeAiohttpResponse):
+        status = 200
+
+        async def json(self):
+            request_info = SimpleNamespace(real_url="http://ollama/api/embed?key=SECRET-KEY")
+            raise aiohttp.ContentTypeError(
+                request_info, (), status=200, message="unexpected mimetype: text/html"
+            )
+
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=_WordTokenizer()):
+        engine = OllamaEmbeddingEngine(model="nomic-embed-text", dimensions=1)
+    monkeypatch.setattr(
+        OllamaEmbeddingEngine,
+        "_get_embeddings",
+        OllamaEmbeddingEngine._get_embeddings.retry_with(stop=stop_after_attempt(1)),
+    )
+    monkeypatch.setattr(
+        aiohttp.ClientSession, "post", lambda self, url, **kwargs: _UnreadableResponse({})
+    )
+
+    with pytest.raises(EmbeddingException) as raised:
+        await engine.embed_text(["hello"])
+    assert "SECRET-KEY" not in raised.value.message
+
+
 FASTEMBED = "cognee.infrastructure.databases.vector.embeddings.FastembedEmbeddingEngine"
 
 

@@ -16,7 +16,7 @@ logger = get_logger("embedding_config")
 # "Vector(3072)" mismatch on every non-OpenAI-text-embedding-3-large embedder.
 # Keep it for back-compat (the OpenAI default model still resolves to this via
 # litellm), but log a warning when we hit it without a real lookup.
-_FALLBACK_DIMENSIONS = 3072
+FALLBACK_EMBEDDING_DIMENSIONS = 3072
 
 DEFAULT_EMBEDDING_PROVIDER = "openai"
 DEFAULT_EMBEDDING_MODEL = "openai/text-embedding-3-large"
@@ -244,9 +244,9 @@ class EmbeddingConfig(BaseSettings):
                     "will fail with a shape mismatch.",
                     self.embedding_provider,
                     self.embedding_model,
-                    _FALLBACK_DIMENSIONS,
+                    FALLBACK_EMBEDDING_DIMENSIONS,
                 )
-                self.embedding_dimensions = _FALLBACK_DIMENSIONS
+                self.embedding_dimensions = FALLBACK_EMBEDDING_DIMENSIONS
 
         if not self.embedding_batch_size:
             self.embedding_batch_size = DEFAULT_EMBEDDING_BATCH_SIZE

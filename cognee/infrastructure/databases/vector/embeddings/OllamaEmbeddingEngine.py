@@ -55,6 +55,10 @@ class OllamaEmbeddingAPIError(RuntimeError):
         self.status_code = status_code
 
 
+class OllamaEmbeddingCountError(ValueError):
+    """A reply with a different number of vectors than texts; final, not retried."""
+
+
 class OllamaEmbeddingEngine(EmbeddingEngine):
     """
     Implements an embedding engine using the Ollama embedding model.
@@ -204,8 +208,15 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
                 )
 
             logger.error(f"Embedding error in OllamaEmbeddingEngine: {error!s}")
+            # Only cognee's own messages reach callers: another library's error text can
+            # hold the endpoint URL, credentials in its query string included.
+            cause = (
+                f": {error}"
+                if isinstance(error, (OllamaEmbeddingAPIError, OllamaEmbeddingCountError))
+                else ""
+            )
             raise EmbeddingException(
-                f"Failed to index data points using model {self.model}: {error}"
+                f"Failed to index data points using model {self.model}{cause}"
             ) from error
 
     @retry(
@@ -308,7 +319,7 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
             if len(vectors) != len(prompts):
                 # A short reply cannot be matched to its texts; refuse it rather than
                 # store vectors against the wrong ones.
-                raise ValueError(
+                raise OllamaEmbeddingCountError(
                     f"The embedding endpoint returned {len(vectors)} vectors for "
                     f"{len(prompts)} texts. Point EMBEDDING_ENDPOINT at Ollama's /api/embed, "
                     "which embeds a list of texts."

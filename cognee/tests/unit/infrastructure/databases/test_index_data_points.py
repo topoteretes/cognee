@@ -19,14 +19,17 @@ class TestDataPoint(DataPoint):
 
 @pytest.fixture(autouse=True)
 def batch_bound(monkeypatch):
-    """Fresh process-wide slots per test, with no request cap (the hosted default);
-    returns a setter for the bound on admitted batches."""
+    """Fresh process-wide slots per test, with no request cap; returns a setter for the
+    request cap, which the bound on admitted batches follows."""
     monkeypatch.setattr(rate_limiting, "_concurrency_state", {})
-    config = SimpleNamespace(embedding_max_concurrent_requests=0)
+    config = SimpleNamespace(
+        embedding_max_concurrent_requests=0, embedding_dimensions=4, embedding_batch_size=32
+    )
     monkeypatch.setattr(embedding_config_module, "get_embedding_config", lambda: config)
+    monkeypatch.setattr(rate_limiting, "available_memory", lambda: 2**40)
 
     def set_bound(bound: int) -> None:
-        monkeypatch.setattr(rate_limiting, "EMBEDDING_MAX_CONCURRENT_BATCHES", bound)
+        config.embedding_max_concurrent_requests = bound
 
     return set_bound
 
@@ -136,7 +139,7 @@ async def _run_and_measure_peak_concurrency(data_points, batch_size):
 
 @pytest.mark.asyncio
 async def test_concurrent_batches_bounded_by_the_batch_bound(batch_bound):
-    """Batches admitted at once = EMBEDDING_MAX_CONCURRENT_BATCHES, with no request cap."""
+    """Batches admitted at once = the request cap, EMBEDDING_MAX_CONCURRENT_REQUESTS."""
     batch_bound(3)
     data_points = [TestDataPoint(name=f"point{i}") for i in range(20)]
     for data_point in data_points:
@@ -145,6 +148,40 @@ async def test_concurrent_batches_bounded_by_the_batch_bound(batch_bound):
     peak = await _run_and_measure_peak_concurrency(data_points, batch_size=2)
 
     assert peak == 3
+
+
+@pytest.mark.asyncio
+async def test_without_a_request_cap_batches_share_one_pool_bounded_by_free_memory(
+    monkeypatch,
+):
+    """Cap 0: one pool per event loop, whatever the run's vector width, holding at most
+    half of the free memory in batches of the largest size any run sends: the larger of
+    the write size and the request size, at the wider of 3,072 and the configured width."""
+    from cognee.context_global_variables import embedding_config as run_embedding_config
+    from cognee.infrastructure.databases.vector import get_vectordb_config
+
+    rows = max(get_vectordb_config().vector_write_batch_size, 32)
+    batch_bytes = rows * 3072 * rate_limiting.BYTES_PER_VECTOR_VALUE
+    monkeypatch.setattr(rate_limiting, "available_memory", lambda: 6 * batch_bytes)
+
+    data_points = [TestDataPoint(name=f"point{i}") for i in range(20)]
+    for data_point in data_points:
+        data_point.metadata["index_fields"] = ["name"]
+    peak = await _run_and_measure_peak_concurrency(data_points, batch_size=2)
+    assert peak == 3  # a 4-wide run is budgeted as 3,072 wide
+
+    narrow = SimpleNamespace(
+        embedding_max_concurrent_requests=0, embedding_dimensions=384, embedding_batch_size=32
+    )
+    token = run_embedding_config.set(narrow)
+    try:
+        async with rate_limiting.embedding_batch_slot():
+            pass
+    finally:
+        run_embedding_config.reset(token)
+
+    batch_pools = [key for key in rate_limiting._concurrency_state if key[0] == "embedding_batches"]
+    assert len(batch_pools) == 1  # the 384-wide run used the same pool
 
 
 @pytest.mark.asyncio

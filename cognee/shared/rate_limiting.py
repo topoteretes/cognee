@@ -14,6 +14,8 @@ from contextlib import asynccontextmanager
 
 from aiolimiter import AsyncLimiter
 
+from cognee.shared.container_limits import available_memory
+
 # Limiters are built lazily on first use so their budgets bind the resolved
 # configuration (LLMConfig gives local inference servers a smaller default
 # LLM_RATE_LIMIT_REQUESTS) and so importing this module stays dependency-light.
@@ -205,22 +207,74 @@ def _embedding_slot_semaphore(cap: int) -> asyncio.Semaphore | None:
     return _get_semaphore(key, cap)
 
 
-# Indexing write batches admitted at once per process and event loop. 128 batches of
-# 4 requests fill LiteLLM's default of 500 connections per host; more batches cannot
-# embed faster, only hold more vectors waiting for the store.
-EMBEDDING_MAX_CONCURRENT_BATCHES = 128
+# Bytes one vector value takes held as a Python float in a list: the float object and
+# the list's pointer to it.
+BYTES_PER_VECTOR_VALUE = 32
+
+
+def _uncapped_batch_semaphore(key, embedding_config) -> asyncio.Semaphore:
+    """The batch pool of the runs whose request cap is 0 on this event loop.
+
+    One pool for all of them, whatever their vector width or batch size, sized once
+    when the loop first needs it, so the pool keeps one size.
+    """
+    entry = _concurrency_state.get(key)
+    if entry is None:
+        entry = (0, asyncio.Semaphore(_uncapped_batch_bound(embedding_config)))
+        _concurrency_state[key] = entry
+    return entry[1]
+
+
+def _uncapped_batch_bound(embedding_config) -> int:
+    """Indexing write batches admitted at once when the request cap is 0 (no cap).
+
+    A deployment sets 0 only with ample resources, but embedded vectors still must not
+    pile up without limit: the batches may hold half of the memory free to the process
+    (``available_memory``: the machine's, or a container's when that is smaller). A
+    batch holds its vectors from their arrival until they are stored; the bound assumes
+    the largest batch any run sends: the larger of an index write and a request (the
+    rekey migration's batch), at the wider of the common 3,072 and the configured width.
+    """
+    # NOTE: Imports inside function to avoid circular imports at module load.
+    from cognee.infrastructure.databases.vector import get_vectordb_config
+    from cognee.infrastructure.databases.vector.embeddings.config import (
+        FALLBACK_EMBEDDING_DIMENSIONS,
+    )
+
+    rows = max(
+        get_vectordb_config().vector_write_batch_size, embedding_config.embedding_batch_size or 0
+    )
+    dimensions = max(FALLBACK_EMBEDDING_DIMENSIONS, embedding_config.embedding_dimensions or 0)
+    batch_bytes = rows * dimensions * BYTES_PER_VECTOR_VALUE
+    return max(1, available_memory() // 2 // batch_bytes)
 
 
 @asynccontextmanager
 async def embedding_batch_slot():
     """Hold one of the process-wide slots for an indexing write batch.
 
-    Independent of EMBEDDING_MAX_CONCURRENT_REQUESTS, so batches stay bounded when
-    requests are not. A batch takes this slot before any request slot, and requests
-    never take batch slots, so the two cannot deadlock.
+    As many slots as the request cap in force (the run's own embedding config), so
+    raising the cap raises both, and batches still writing to the store leave request
+    slots for the others; when the cap is 0, as many as half of the free memory can
+    hold (``_uncapped_batch_bound``). A batch takes this slot before any request slot,
+    and requests never take batch slots, so the two cannot deadlock.
     """
-    key = ("embedding_batches", _running_loop_id())
-    async with _get_semaphore(key, EMBEDDING_MAX_CONCURRENT_BATCHES):
+    # NOTE: Imports inside function to avoid circular imports at module load.
+    from cognee.infrastructure.databases.vector.embeddings.config import (
+        effective_max_concurrent_requests,
+        get_embedding_context_config,
+    )
+    from cognee.infrastructure.llm.config import get_llm_config
+
+    embedding_config = get_embedding_context_config()
+    cap = effective_max_concurrent_requests(embedding_config, get_llm_config())
+    # One pool per cap value, 0 included, whatever the run's vector width.
+    key = ("embedding_batches", _running_loop_id(), cap)
+    if cap > 0:
+        semaphore = _get_semaphore(key, cap)
+    else:
+        semaphore = _uncapped_batch_semaphore(key, embedding_config)
+    async with semaphore:
         yield
 
 
