@@ -88,13 +88,44 @@ async def delete_from_graph_and_vector(
                 seen_edge_slugs.add(edge.slug)
                 unique_edges.append(edge)
 
-        edge_type_ids = []
-        for edge in unique_edges:
-            edge_text = _get_deleted_edge_retrieval_text(edge)
-            if edge_text:
-                edge_type_ids.append(str(EdgeType.id_for(edge_text)))
+        deleted_edge_texts = {
+            edge_text
+            for edge in unique_edges
+            if (edge_text := _get_deleted_edge_retrieval_text(edge))
+        }
 
-        await vector_engine.delete_data_points("EdgeType_relationship_name", edge_type_ids)
+        # EdgeType vector points are shared per retrieval text: one point
+        # serves every edge whose text normalises to the same id. Deleting
+        # the point of a text that surviving edges still use would orphan
+        # them from EdgeType_relationship_name, so fetch the remaining edges
+        # here and delete only the orphaned points; the orphaned EdgeType
+        # graph nodes below reuse the same fetch.
+        remaining_edge_texts: set[str] | None = None
+        try:
+            if not graph_engine:
+                graph_engine = await get_graph_engine()
+            _, remaining_edges = await graph_engine.get_graph_data()
+            remaining_edge_texts = {
+                edge_text
+                for edge in remaining_edges
+                if (edge_text := _get_remaining_edge_retrieval_text(edge))
+            }
+        except Exception as e:
+            # Without the surviving texts, deleting could drop points that
+            # shared-text edges still need; skipping leaves only harmless
+            # orphans instead of losing live ones.
+            logger.warning(
+                "EdgeType vector cleanup skipped, remaining edges unknown (non-fatal): %s",
+                e,
+                exc_info=True,
+            )
+
+        orphaned_edge_texts = (
+            deleted_edge_texts - remaining_edge_texts if remaining_edge_texts is not None else set()
+        )
+        edge_type_ids = [str(EdgeType.id_for(text)) for text in orphaned_edge_texts]
+        if edge_type_ids:
+            await vector_engine.delete_data_points("EdgeType_relationship_name", edge_type_ids)
 
         # Legacy: cognee no longer writes Triplet_text (SDK-1115), but databases
         # built before then may still hold it, so deleted edges drop their rows.
@@ -116,40 +147,26 @@ async def delete_from_graph_and_vector(
                 logger.debug("Ignoring exception in delete_from_graph_and_vector", exc_info=True)
 
     # Clean up orphaned EdgeType nodes from the graph.
-    # Earlier releases created EdgeType nodes for each unique edge
-    # retrieval text. When edges are deleted, check if any edges with that
-    # retrieval text remain in the graph. If not, remove the EdgeType node.
+    # Earlier releases created EdgeType nodes for each unique edge retrieval
+    # text. The vector pass above already fetched the remaining edges; delete
+    # the graph nodes whose text no surviving edge uses. When that fetch failed,
+    # orphaned_edge_texts is empty and nothing is deleted.
     if non_legacy_edges:
-        deleted_edge_texts = set()
-        for edge in unique_edges:
-            edge_text = _get_deleted_edge_retrieval_text(edge)
-            if edge_text:
-                deleted_edge_texts.add(edge_text)
+        orphaned_edge_type_ids = [
+            str(EdgeType.id_for(edge_text)) for edge_text in orphaned_edge_texts
+        ]
 
-        try:
-            if not graph_engine:
-                graph_engine = await get_graph_engine()
-            _, remaining_edges = await graph_engine.get_graph_data()
-            remaining_edge_texts = set()
-            for edge in remaining_edges:
-                edge_text = _get_remaining_edge_retrieval_text(edge)
-                if edge_text:
-                    remaining_edge_texts.add(edge_text)
-
-            orphaned_edge_type_ids = [
-                str(EdgeType.id_for(edge_text))
-                for edge_text in deleted_edge_texts
-                if edge_text not in remaining_edge_texts
-            ]
-
-            if orphaned_edge_type_ids:
+        if orphaned_edge_type_ids:
+            try:
+                if not graph_engine:
+                    graph_engine = await get_graph_engine()
                 await graph_engine.delete_nodes(orphaned_edge_type_ids)
                 logger.info(
                     "Deleted %d orphaned EdgeType node(s)",
                     len(orphaned_edge_type_ids),
                 )
-        except Exception as e:
-            logger.warning("EdgeType cleanup failed (non-fatal): %s", e, exc_info=True)
+            except Exception as e:
+                logger.warning("EdgeType cleanup failed (non-fatal): %s", e, exc_info=True)
 
     # Strip now-orphaned NodeSet tags from surviving rows/nodes so shared
     # entities stop advertising membership in a dataset that no longer
