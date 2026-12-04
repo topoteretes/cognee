@@ -1570,7 +1570,11 @@ async def remember(
     # Fail before add() stores anything: an invalid or conflicting processing_mode /
     # data_per_batch / chunks_per_batch would otherwise surface only inside cognify(),
     # after the files were ingested.
-    from cognee.modules.cognify.processing_mode import check_processing_request
+    from cognee.modules.cognify.processing_mode import (
+        DEFAULT_REMEMBER_CHUNKS_PER_BATCH,
+        check_processing_request,
+        resolve_processing_mode,
+    )
 
     check_processing_request(
         kwargs.get("processing_mode"), kwargs.get("data_per_batch"), kwargs.get("chunks_per_batch")
@@ -1582,6 +1586,15 @@ async def remember(
             "processing_mode only applies to the cognify stage of normal ingestion; it is not "
             "supported with session_id or content_type."
         )
+    if (
+        not session_id
+        and kwargs.get("chunks_per_batch") is None
+        and resolve_processing_mode(kwargs.get("processing_mode")) == "parallel"
+    ):
+        # The low-level remember route has always used 36 chunks in parallel mode.
+        # Keep SDK/CLI remember aligned with /remember and with direct cognify
+        # defaults instead of letting an omitted value fall through to 2000.
+        kwargs["chunks_per_batch"] = DEFAULT_REMEMBER_CHUNKS_PER_BATCH
 
     data_size = _estimate_data_size(data)
     item_count = len(data) if isinstance(data, list) else 1

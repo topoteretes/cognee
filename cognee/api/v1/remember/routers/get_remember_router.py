@@ -12,6 +12,7 @@ from cognee.api.upload_fields import OptionalUploadFile, drop_blank_uploads
 from cognee.exceptions import CogneeApiError
 from cognee.memory import FeedbackEntry, QAEntry, SkillRunEntry, TraceEntry
 from cognee.modules.cognify.processing_mode import (
+    DEFAULT_REMEMBER_CHUNKS_PER_BATCH,
     ProcessingMode,
     ProcessingModeError,
     check_processing_request,
@@ -521,7 +522,7 @@ def get_remember_router() -> APIRouter:
         # The 36 default belongs to parallel mode: it must not mask sequential mode (or a
         # COGNIFY_PROCESSING_MODE=sequential deployment) by being passed as an explicit value.
         if chunks_per_batch is None and resolve_processing_mode(processing_mode) == "parallel":
-            chunks_per_batch = 36
+            chunks_per_batch = DEFAULT_REMEMBER_CHUNKS_PER_BATCH
 
         # Labels and metadata ride on DataItems, which ingestion unwraps to
         # store them on each file's Data record. A count mismatch raises a

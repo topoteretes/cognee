@@ -33,6 +33,7 @@ PROCESSING_MODES: tuple[str, ...] = ("parallel", "sequential")
 
 # Existing default for data items processed concurrently within a dataset.
 DEFAULT_DATA_PER_BATCH = 20
+DEFAULT_REMEMBER_CHUNKS_PER_BATCH = 36
 
 
 class ProcessingModeError(ValueError):

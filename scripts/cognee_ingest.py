@@ -307,6 +307,20 @@ def check_processing_options(
     server applies again (HTTP 400). This script stays stdlib-only, so it cannot import it.
     Sequential means one data item at a time; a chunk batch above 1 is allowed (FR-0026).
     """
+    if processing_mode not in (None, "parallel", "sequential"):
+        raise IngestError(
+            f"Invalid --processing-mode {processing_mode!r}; expected parallel, sequential, or none."
+        )
+
+    for name, value in (
+        ("--data-per-batch", data_per_batch),
+        ("--chunks-per-batch", chunks_per_batch),
+    ):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 1
+        ):
+            raise IngestError(f"{name} must be a positive integer, got {value!r}")
+
     if processing_mode != "sequential":
         return
     if data_per_batch is not None and data_per_batch > 1:

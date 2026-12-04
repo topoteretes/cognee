@@ -72,7 +72,7 @@ on top of upstream.
 | FR-0021 | Cognee fork status-masking fix | superseded by FR-0012 | n/a |
 | FR-0022 | Reconcile fork installation docs and deployment contracts | draft (in progress) | proprietary |
 | FR-0023 | Team helper `mint-key` subcommand | draft (follow-up from FR-0022; not started) | proprietary |
-| FR-0025 | Sequential cognify mode, GLiNER schema-probe memory cap, progress heartbeat and stalled hint | implemented (completed 2026-11-25 with bounded evidence: crash fix proven over a 113-minute real run; the full 6455-row pass was not completed) | sketch cap and `processing_mode` upstream-candidate; compose pass-through and team helper flags proprietary |
+| FR-0025 | Sequential cognify mode, GLiNER schema-probe memory cap, progress heartbeat and stalled hint | implemented (completed 2026-12-03; 50/50 documents and 1,259/1,259 chunks passed bounded 16 GB verification with no OOM; full-corpus throughput moved to FR-0026) | sketch cap and `processing_mode` upstream-candidate; compose pass-through and team helper flags proprietary |
 | FR-0026 | Cognify storage throughput experiments (LanceDB table maintenance) | in progress (benchmark, adapter change, per-step timing and stack runs A to E done; default window set to 300 s) | upstream-candidate (adapter maintenance), proprietary (compose pass-through) |
 | FR-0027 | Cognify run lifecycle: background recovery, orphaned-run sweep, cancel | draft (not started; follow-up from FR-0025's real run) | unresolved |
 | FR-0028 | Cognify extraction offload to a network LLM host | draft (to be re-scoped after the first sync against upstream's remote GLiNER worker, SDK-980) | unresolved |

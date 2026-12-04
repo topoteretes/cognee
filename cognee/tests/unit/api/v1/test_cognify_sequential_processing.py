@@ -554,6 +554,7 @@ async def test_remember_without_a_mode_does_not_invent_one(remember_pipeline):
     )
 
     assert "processing_mode" not in remember_pipeline["cognify"][0]
+    assert remember_pipeline["cognify"][0]["chunks_per_batch"] == 36
 
 
 # --- CLI ----------------------------------------------------------------------------------------

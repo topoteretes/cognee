@@ -4,9 +4,9 @@ primary: docs/guides/cognee-team-local-deployment.md
 tests:
 skills: cognee-server
 status: draft
-priority:
-sprint:
-assignee:
+priority: Medium
+sprint: Q4-2026
+assignee: John Castano
 completed_on:
 completion_evidence:
 workstream_action_item_ref:
@@ -19,9 +19,9 @@ workstream_action_item_ref:
 **Priority:**
 **Raised by:** John Castano
 **Date:** 2026-10-07
-**Target milestone:**
-**Sprint:**
-**Assignee:**
+**Target milestone:** Q4-2026
+**Sprint:** Q4-December-2026
+**Assignee:** John Castano
 
 ---
 
