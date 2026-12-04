@@ -622,10 +622,13 @@ async def cognify(
                  cognify() reads ``batch_size``: nodes per snapshot batch and per
                  graph write (default 2000). A larger value holds more of the
                  snapshot in memory at once and makes fewer writes. It also reads
-                 ``index_vectors`` (default False): True embeds the code facts of
-                 every code file and repository the run builds, so completion
-                 search types can reach the code; SearchType.CODE reads the graph
-                 and needs none. The keys ``add()`` reads are accepted and ignored,
+                 ``index_vectors`` (default False): True embeds the code facts the
+                 run writes, so completion search types can reach the code;
+                 SearchType.CODE reads the graph and needs none. Only facts that
+                 are new or changed in the run are written: a repository or code
+                 file that is already built and unchanged gets no vectors by
+                 turning this on later, and a changed one gets them for its
+                 changed facts only. Set it on the run that first builds the code. The keys ``add()`` reads are accepted and ignored,
                  so one dict serves both calls. A batch_size other than the default
                  or ``index_vectors=True`` is not supported while connected to a
                  remote instance.

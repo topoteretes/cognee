@@ -429,6 +429,24 @@ def _names_no_directory(spec) -> bool:
         return False
 
 
+def require_access_for_declared_repositories(data) -> None:
+    """Refuse declared local repository specs when server paths are not accepted.
+
+    The one gate for a call that declares its repositories
+    (``codegraph_config={"treat_as_repository": True}``), which skips the text
+    screening every other input takes, since an ssh remote is not a server
+    path. ``add()`` applies it before it resolves the dataset, so a refused
+    call creates nothing, and ``resolve_declared_repositories`` before it asks
+    the disk anything. A git remote is never refused here: nothing is read from
+    this machine. Raises as ``require_server_path_access`` does.
+    """
+    from cognee.tasks.ingestion.save_data_item_to_storage import require_server_path_access
+
+    specs = data if isinstance(data, list) else [data]
+    if any(isinstance(spec, (str, Path)) and not is_remote_repo(spec) for spec in specs):
+        require_server_path_access()
+
+
 async def resolve_declared_repositories(
     data,
     credentials: str | None = None,
@@ -456,7 +474,6 @@ async def resolve_declared_repositories(
     input order.
     """
     from cognee.tasks.ingestion.data_item import DataItem
-    from cognee.tasks.ingestion.save_data_item_to_storage import require_server_path_access
 
     items = data if isinstance(data, list) else [data]
     non_specs = [item for item in items if not isinstance(item, (str, Path))]
@@ -467,10 +484,9 @@ async def resolve_declared_repositories(
             f"{', '.join(sorted({type(item).__name__ for item in non_specs})) or 'nothing'}. "
             "Drop treat_as_repository to ingest file uploads or text normally."
         )
-    if any(not is_remote_repo(item) for item in items):
-        # A declaration that something is a repository is no licence to read a
-        # closed gate's paths: refused before the disk is asked anything.
-        require_server_path_access()
+    # A declaration that something is a repository is no licence to read a
+    # closed gate's paths: refused before the disk is asked anything.
+    require_access_for_declared_repositories(items)
     # A string that is neither a git remote nor a directory (a note, a file
     # path) is a caller mistake, not a repository that failed to resolve.
     not_a_repository = next(
