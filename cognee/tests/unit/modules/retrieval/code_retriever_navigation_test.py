@@ -1330,3 +1330,65 @@ async def test_navigation_is_deterministic_and_never_calls_llm_or_vectors():
     assert forward == backward
     llm_call.assert_not_awaited()
     vector_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_seed_name_resolves_the_symbol_a_finding_shares_its_name_with():
+    """A unique symbol plus the insights Enola names after it is not ambiguous (issue #7001)."""
+    nodes, edges = _shop_graph()
+    nodes.append(
+        (
+            "dead-parse",
+            {
+                "name": "parse_header",
+                "type": "CodeInsight",
+                "repo": REPO,
+                "fact_properties": {"source": "dead_code", "confidence": 1.0},
+            },
+        )
+    )
+    nodes.append(
+        (
+            "perf-parse",
+            {
+                "name": "parse_header",
+                "type": "CodeInsight",
+                "repo": REPO,
+                "fact_properties": {"source": "hotspots", "confidence": 0.9},
+            },
+        )
+    )
+    edges.extend(
+        [("dead-parse", "parse", "evidences", {}), ("perf-parse", "parse", "evidences", {})]
+    )
+
+    with _patch_graph(nodes, edges):
+        result = await CodeRetriever(
+            config={"operation": "neighbors", "name": "parse_header"}
+        ).get_retrieved_objects("")
+
+    assert result["anchor"]["id"] == "parse"
+
+
+@pytest.mark.asyncio
+async def test_seed_name_stays_ambiguous_between_two_real_candidates():
+    """Findings may annotate a seed, but two non-finding matches stay ambiguous."""
+    nodes, edges = _shop_graph()
+    nodes.append(
+        (
+            "dead-parse",
+            {
+                "name": "parse_header",
+                "type": "CodeInsight",
+                "repo": REPO,
+                "fact_properties": {"source": "dead_code", "confidence": 1.0},
+            },
+        )
+    )
+
+    with _patch_graph(nodes, edges), pytest.raises(CodeSeedNotFoundError) as ambiguous:
+        await CodeRetriever(
+            config={"operation": "neighbors", "name": "tokens"}
+        ).get_retrieved_objects("")
+
+    assert (ambiguous.value.error_code, ambiguous.value.error_param) == ("ambiguous", "name")
