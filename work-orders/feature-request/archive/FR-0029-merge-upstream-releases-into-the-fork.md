@@ -172,7 +172,11 @@ Status as of 2026-12-03. Every criterion is `[x]`, two with the deviation noted 
 - [x] COG-6773 is in effect. `graph_edges` in the `add_data_points timing` lines (milliseconds): mean
   1,450 for the first ten calls and 599 for the last ten (124 lines in `docker logs cognee-team`, same
   run), with the thirds at 1,039, 1,167 and 953. It falls, where it grew from 0.7 s to more than 140 s
-  per call before the sync. LanceDB versions peaked at 186 and fell back to 142.
+  per call before the sync. LanceDB versions peaked at 186 and fell back to 142 on this completed
+  50-document run. **Scope (2026-12-03):** this does not generalise to an interrupted corpus run;
+  FR-0026 run J, on the same sync image, saw `DocumentChunk_text` at 5,522 versions and
+  `TextDocument_name` at 5,389 during a 5,756-document indexing pass, because compaction runs only
+  after a completed cognify and indexing has no periodic trigger. See FR-0026 for the open fix.
 - [x] `docs/divergence-register.md` is updated (PR #21, #22): "Upstream backports" reads "None"; the table
   "Fork changes retired by the v1.6.11 sync" lists each retired change with its FR; the "Fork Base" row
   names `v1.6.11`; the file lists were regenerated from `git diff --name-status upstream/main...origin/main`.
@@ -666,7 +670,7 @@ Phase 0 (history link, PR #17) and Phase 1 (rehearsal on a copy; production rest
 | Dataset compare | `sync_baseline.py --compare`: IDENTICAL to the pre-sync baseline (12 datasets) |
 | Search | `CHUNKS` on `cloudreach-IR-contracts`: 3 hits |
 | Canary | `sync_canary` from `kiro-ecosystem-graph`, `--documents-only --processing-mode sequential`: completed, 10 items, 490.7 s. Confirms the `ACCEPT_LOCAL_FILE_PATH` pin |
-| Benchmark | `fr0026-clean-sample` N=16 (2026-12-03): about 880 s (log timestamps; limit 1,268 s, earlier run 1,057 s); graph 3,818 nodes / 8,558 edges (was 3,894 / 8,795, extraction variance); peak memory 4.55 GiB; LanceDB versions peaked at 186 and fell to 142; `graph_edges` about 1.0 s per call early and 0.95 s late, no upward trend. Pass |
+| Benchmark | `fr0026-clean-sample` N=16 (2026-12-03): about 880 s (log timestamps; limit 1,268 s, earlier run 1,057 s); graph 3,818 nodes / 8,558 edges (was 3,894 / 8,795, extraction variance); peak memory 4.55 GiB; LanceDB versions peaked at 186 and fell to 142 (50-document run only; an interrupted 5,756-document indexing pass reached 5,522/5,389 versions, FR-0026 run J); `graph_edges` about 1.0 s per call early and 0.95 s late, no upward trend. Pass, scoped to the completed small run |
 | Fork size | 191 files against `v1.6.11` (+28,317 / -431) |
 
 ### Still to do

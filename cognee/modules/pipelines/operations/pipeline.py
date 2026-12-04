@@ -92,6 +92,7 @@ async def run_pipeline(
     extras: dict | None = None,
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
+    after_item_completed: Callable[[int], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
 ):
     """Run ``tasks`` over each authorized dataset and yield its ``PipelineRunInfo`` events.
@@ -126,7 +127,8 @@ async def run_pipeline(
     ``after_items_ran`` also when items in the run failed, both inside that dataset's
     database context (see ``run_tasks``). When either fails on a completed run, the
     remaining datasets still run and one ``AfterRunHookError`` naming every failed
-    dataset is raised after them.
+    dataset is raised after them. ``after_item_completed`` is called during each
+    dataset's run, once per item completion (see ``run_tasks``).
 
     ``data_item_executor`` may run this call's data items in other processes
     (see ``cognee.modules.pipelines.execution``). It applies to this call only
@@ -166,6 +168,7 @@ async def run_pipeline(
             extras=extras,
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
+            after_item_completed=after_item_completed,
             data_item_executor=data_item_executor,
         )
         run_completed = False
@@ -203,6 +206,7 @@ async def run_pipeline_per_dataset(
     extras: dict | None = None,
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
+    after_item_completed: Callable[[int], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
 ):
     """Run one dataset's pipeline under its dataset lock and yield its run events.
@@ -248,6 +252,7 @@ async def run_pipeline_per_dataset(
             extras=extras,
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
+            after_item_completed=after_item_completed,
             data_item_executor=data_item_executor,
         )
 

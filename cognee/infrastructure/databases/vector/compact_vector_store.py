@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Callable
 
 from cognee.shared.logging_utils import get_logger
 
@@ -64,8 +66,8 @@ async def compact_vector_store() -> dict | None:
     close the adapter (and its worker) under a rewrite that is still
     committing. So the pass is shielded and, on cancel, waited out -- through
     any further cancels -- before the cancellation propagates. That wait is
-    short because a pass is bounded (``DEFAULT_MAX_TASKS_PER_RUN``,
-    ``DEFAULT_MAX_VERSIONS_PER_RUN`` in ``cognee_db_workers.lancedb_compaction``).
+    short because a pass is bounded (``lancedb_compaction_max_tasks_per_run``
+    and ``lancedb_compaction_max_versions_per_run`` in ``VectorConfig``).
     """
     vector_engine = await get_vector_engine_async()
     pass_task = asyncio.ensure_future(vector_engine.compact())
@@ -83,3 +85,75 @@ async def compact_vector_store() -> dict | None:
             "Vector store compaction: %s", _summarize(stats)
         )
     return stats
+
+
+class PeriodicCompaction:
+    """Bound a long run's LanceDB version growth by compacting while it works.
+
+    ``maybe_compact`` is awaited after every completed pipeline item (FR-0026);
+    it evaluates the cadence at item-completion boundaries and runs the same
+    bounded pass as :func:`compact_vector_store` once ``every_n_items`` items
+    have completed or ``interval_seconds`` have passed since the previous
+    pass, whichever comes first. Both 0 disables the trigger. A periodic-pass
+    failure is logged and never fails the item or the run. The explicit
+    end-of-run flush propagates its failure.
+
+    Concurrent calls (parallel mode, or an executor reporting a batch) are
+    serialized, so only one pass runs at a time and the cadence counters are
+    exact.
+    """
+
+    def __init__(
+        self,
+        interval_seconds: int,
+        every_n_items: int,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self._interval = interval_seconds
+        self._every_n = every_n_items
+        self._clock = clock
+        self._items = 0
+        self._last_pass = clock()
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    def from_config(cls) -> PeriodicCompaction:
+        """The cadence configured by ``VectorConfig`` (env-backed, FR-0026)."""
+        from cognee.infrastructure.databases.vector.config import get_vectordb_config
+
+        config = get_vectordb_config()
+        return cls(
+            interval_seconds=config.pipeline_compaction_interval_seconds,
+            every_n_items=config.pipeline_compaction_every_n_items,
+        )
+
+    async def maybe_compact(self, items: int = 1) -> None:
+        """Count ``items`` completed and compact when the cadence says it is due."""
+        if self._every_n <= 0 and self._interval <= 0:
+            return
+        async with self._lock:
+            self._items += max(0, int(items))
+            due_by_items = self._every_n > 0 and self._items >= self._every_n
+            due_by_time = self._interval > 0 and self._clock() - self._last_pass >= self._interval
+            if not (due_by_items or due_by_time):
+                return
+            await self._pass(suppress_errors=True)
+
+    async def flush(self) -> None:
+        """Compact now, regardless of the cadence; report a final-pass failure."""
+        async with self._lock:
+            await self._pass(suppress_errors=False)
+
+    async def _pass(self, *, suppress_errors: bool) -> None:
+        self._items = 0
+        self._last_pass = self._clock()
+        try:
+            await compact_vector_store()
+        except Exception:
+            if not suppress_errors:
+                raise
+            logger.exception(
+                "Periodic vector store compaction failed; the run continues "
+                "(the end-of-run pass reports a failure)."
+            )

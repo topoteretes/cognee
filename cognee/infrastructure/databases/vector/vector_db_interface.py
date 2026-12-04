@@ -432,9 +432,11 @@ class VectorDBInterface(Protocol):
     async def compact(self, collection_name: str | None = None):
         """
         Reclaim storage the adapter's own writes left behind (merge small
-        fragments, prune superseded versions). Called once at the end of every
-        cognify run; must be cheap when there is nothing to do, bounded in
-        work, and must never raise. Default implementation is a no-op.
+        fragments, prune superseded versions). Called at the end of every
+        cognify run and periodically while a pipeline is in flight (see
+        ``PeriodicCompaction``); must be cheap when there is nothing to do,
+        bounded in work, and must never raise. Default implementation is a
+        no-op.
         """
         return
 

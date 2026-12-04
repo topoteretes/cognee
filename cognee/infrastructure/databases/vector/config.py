@@ -46,6 +46,20 @@ class VectorConfig(BaseSettings):
     # batches stopped paying off and cost memory.
     # Not part of ``to_dict()``, which only carries the engine-construction settings.
     vector_write_batch_size: int = pydantic.Field(default=128, gt=0)
+    # LanceDB compaction budgets (FR-0026), shared across the store's tables in one
+    # pass: at most this many fragment-rewrite tasks and old-version deletions, and
+    # a version is deleted only once its successor is this old. 0 means unlimited
+    # for the two budgets; the defaults are the bounded upstream values. Not part of
+    # ``to_dict()``.
+    lancedb_compaction_max_tasks_per_run: int = pydantic.Field(default=4, ge=0)
+    lancedb_compaction_max_versions_per_run: int = pydantic.Field(default=1000, ge=0)
+    lancedb_compaction_retention_seconds: int = pydantic.Field(default=300, ge=0)
+    # Run a bounded compaction pass while a pipeline is in flight (FR-0026), not
+    # only at the end of a completed cognify: after this many completed items
+    # and/or once this many seconds have passed since the last pass. 0 disables
+    # that trigger. Not part of ``to_dict()``.
+    pipeline_compaction_every_n_items: int = pydantic.Field(default=50, ge=0)
+    pipeline_compaction_interval_seconds: int = pydantic.Field(default=300, ge=0)
 
     model_config = SettingsConfigDict(extra="allow")
 

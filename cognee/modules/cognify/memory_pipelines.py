@@ -45,6 +45,7 @@ from contextlib import aclosing
 from typing import Any
 from uuid import UUID
 
+from cognee.infrastructure.databases.vector.compact_vector_store import PeriodicCompaction
 from cognee.infrastructure.locks import get_dataset_lock, held_datasets
 from cognee.modules.cognify.rollback import cognify_rollback_handler
 from cognee.modules.pipelines.exceptions import AfterRunHookError
@@ -74,7 +75,8 @@ logger = get_logger("cognify")
 
 # run_pipeline parameters the indexing run shares with the cognify run. The
 # task list, the pipeline name, the LLM need, the rollback policy, the extras
-# and the after-run hooks are the cognify run's own.
+# and the after-run hooks are the cognify run's own; the indexing run gets its
+# own compaction hooks (FR-0026).
 _SHARED_RUN_PARAMS = (
     "vector_db_config",
     "graph_db_config",
@@ -250,7 +252,19 @@ async def _dataset_chain(
     run_params.update(dataset_params)
     incremental = bool(cognify_params.get("incremental_loading", False))
 
-    cognify_run = run_pipeline(**{**cognify_params, **dataset_params})
+    # One helper for both runs of this dataset: an indexing run compacts when
+    # its cadence says so and again when it ends; extraction keeps compacting
+    # while it works. The end-of-run hook (``compact_vector_store``, set by the
+    # caller) still runs last and reports a failure (FR-0026).
+    compaction = PeriodicCompaction.from_config()
+
+    cognify_run = run_pipeline(
+        **{
+            **cognify_params,
+            **dataset_params,
+            "after_item_completed": compaction.maybe_compact,
+        }
+    )
     async with aclosing(cognify_run):
         try:
             started = await anext(cognify_run)
@@ -291,6 +305,8 @@ async def _dataset_chain(
                         **run_params,
                         "data": selected,
                         "extras": {LEDGER_RUN_ID: str(started.pipeline_run_id)},
+                        "after_item_completed": compaction.maybe_compact,
+                        "after_run_completed": compaction.flush,
                     },
                 )
             except Exception as error:
@@ -350,7 +366,12 @@ async def run_memory_pipelines(
     are processed one after the other.
     """
     if indexing_tasks is None:
-        cognify_run = run_pipeline(**cognify_params)
+        # No indexing run to attach the hooks to, but extraction still benefits
+        # from compacting while it works (FR-0026).
+        compaction = PeriodicCompaction.from_config()
+        cognify_run = run_pipeline(
+            **{**cognify_params, "after_item_completed": compaction.maybe_compact}
+        )
         async with aclosing(cognify_run):
             async for run_info in cognify_run:
                 _log_cognify_event(run_info, False)

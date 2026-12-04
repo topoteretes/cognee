@@ -119,6 +119,34 @@ async def test_failing_hook_raises_without_failing_or_rolling_back_the_run(
 
 
 @pytest.mark.asyncio
+async def test_after_item_completed_runs_for_a_completed_item(monkeypatch, runner_plumbing):
+    dataset, _logs = _setup(monkeypatch, runner_plumbing, _ok_item)
+    hook = AsyncMock()
+
+    await _drive(dataset, after_item_completed=hook)
+
+    hook.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
+async def test_after_item_completed_also_runs_when_the_item_raises(monkeypatch, runner_plumbing):
+    """The hook sits in the completion path, so a raising item (the default
+    RAISE_INCREMENTAL_LOADING_ERRORS policy) still reports it."""
+
+    async def raising_item(*args, **kwargs):
+        raise RuntimeError("extraction failed")
+
+    dataset, logs = _setup(monkeypatch, runner_plumbing, raising_item)
+    hook = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="extraction failed"):
+        await _drive(dataset, after_item_completed=hook)
+
+    hook.assert_awaited_once_with(1)
+    assert logs.error.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_cognify_reconciles_structure_and_compacts_after_its_run():
     calls = []
 
@@ -551,4 +579,8 @@ def test_only_cognify_runs_the_after_hooks(name):
                 referencing.add(relative.as_posix())
                 break
 
-    assert referencing == {"api/v1/cognify/cognify.py"}
+    expected = {"api/v1/cognify/cognify.py"}
+    if name == "compact_vector_store":
+        # The module defining the hook also calls it from PeriodicCompaction (FR-0026).
+        expected.add("infrastructure/databases/vector/compact_vector_store.py")
+    assert referencing == expected

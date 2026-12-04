@@ -21,7 +21,7 @@ import os
 import random
 import subprocess
 import sys
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, urlopen
 
 DEFAULT_SEED = 20261127
@@ -125,7 +125,7 @@ def select(
 
 
 def container_path(uri: str) -> str:
-    return uri.removeprefix("file://")
+    return unquote(uri.removeprefix("file://"))
 
 
 def add_to_dataset(base: str, key: str, target: str, paths: list[str]) -> dict:
