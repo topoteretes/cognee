@@ -134,6 +134,17 @@ _FOR_DATE = (
     rf"|the\s+{_YEAR_AS_OBJECT})"
 )
 
+# Chinese (CJK) dates are year-first (`2024年3月`, `1990年代`), so they never
+# match the English preposition + month/day shape above. They route only with
+# a relation word (`之前`, `以来`, `从…到…`, `截至…`), so a year that names a
+# thing (`2019年的报告`) stays on the default, like `the 2019 report`.
+_ZH_DATE = r"(?:\d{4}年(?:\d{1,2}月(?:\d{1,2}[日号])?)?|\d{4}年代)"
+_ZH_TIME = (
+    rf"(?:{_ZH_DATE}(?:之前|之后|以来|至今|以前|以后|期间|之间)"
+    rf"|(?:从|自)?{_ZH_DATE}(?:到|至|–|—){_ZH_DATE}"
+    rf"|(?:截至|截止)(?:到)?{_ZH_DATE})"
+)
+
 _CODE_VERB = (
     r"(?i:calls?|imports?|references?|overrides?|implements?"
     r"|inherits?\s+from|subclass(?:es)?|depends?\s+on)"
@@ -144,12 +155,17 @@ _THE = r"(?:(?i:the)\s+)?"
 # linear time.
 _AT_MOST_5_WORDS = r"(?:\s+\S+){0,5}?\s+"
 
+# The leading `\b` can never match inside Chinese: with no spaces a sentence
+# is one continuous `\w` run, so `哪些函数调用了parse_config` (no space
+# before the identifier) cannot match at all — the same gap #5428 fixed in
+# `skill_gate`. `(?<![A-Za-z0-9_])` is equivalent for ASCII and allows CJK
+# adjacency.
 _IDENTIFIER = (
     r"(?:"
-    r"\b_*[A-Za-z][A-Za-z0-9]*_\w+"  # snake_case: parse_config, MAX_SIZE
-    r"|\b[A-Z][a-z0-9]+[A-Z]\w*"  # UpperCamelCase: CodeRetriever
-    r"|\b[a-z][a-z0-9]*[A-Z]\w*"  # lowerCamelCase: getUser
-    r"|\b\w+\(\)"  # call: foo()
+    r"(?<![A-Za-z0-9_])_*[A-Za-z][A-Za-z0-9]*_\w+"  # snake_case: parse_config, MAX_SIZE
+    r"|(?<![A-Za-z0-9_])[A-Z][a-z0-9]+[A-Z]\w*"  # UpperCamelCase: CodeRetriever
+    r"|(?<![A-Za-z0-9_])[a-z][a-z0-9]*[A-Z]\w*"  # lowerCamelCase: getUser
+    r"|(?<![A-Za-z0-9_])\w+\(\)"  # call: foo()
     r")"
 )
 
@@ -179,7 +195,36 @@ _CODE_USAGE = (
 # parse_config?` has no code phrasing, and `who calls the shots at YouTube?` has
 # the identifier too far from the verb. Case-sensitive, because CamelCase is
 # detected by its capital letters.
-_CODE_QUESTION = re.compile(rf"{_CODE_VERB_QUESTION}|{_CODE_DEFINITION}|{_CODE_USAGE}")
+# The Chinese code signal, same bar: a code verb next to an identifier
+# (`哪些函数调用了 parse_config`, `谁引用了 CodeRetriever`), an identifier
+# asked about (`parse_config 被谁调用`, `parse_config 的调用者有哪些`,
+# `getUser 在哪里定义`). A verb without an identifier stays on the default
+# (`谁调用了会议室`, `调用中心的培训材料`), like the English analogs — and
+# the identifier requirement is what keeps `引用率最高的论文` out.
+_ZH_CODE_VERB = r"(?:调用|引用|导入|继承|实现|重写|依赖)"
+_ZH_CODE_QUESTION = (
+    rf"(?:{_ZH_CODE_VERB}(?:了|过)?\s*{_IDENTIFIER}"
+    rf"|{_IDENTIFIER}\s*被\s*(?:谁|什么)?\s*调用"
+    rf"|{_IDENTIFIER}\s*的(?:调用者|引用者|使用者)"
+    rf"|{_IDENTIFIER}\s*(?:在)?哪(?:里|儿)?(?:定义|声明|实现))"
+)
+_CODE_QUESTION = re.compile(
+    rf"{_CODE_VERB_QUESTION}|{_CODE_DEFINITION}|{_CODE_USAGE}|{_ZH_CODE_QUESTION}"
+)
+
+# A Chinese count needs a measure word after 多少 (`多少条`, `多少个`), an
+# aggregate marker (`一共有多少`, `总共有多少`), or `总数是多少` — so bare
+# 多少 stays on the default, like `how much` does for the English rule:
+# `多少钱` asks a price, `多少时间` asks a duration.
+_ZH_MEASURE_WORD = r"(?:条|个|份|位|名|项|笔|次|件|只|本|篇|台|辆|张|座|颗|户|家)"
+_ZH_COUNT = rf"(?:多少{_ZH_MEASURE_WORD}|一共有多少|总共有多少|总数是多少)"
+
+# The Chinese coding-rules signal is the compound noun (`编码规范`, `代码规范`,
+# `代码风格指南`, `代码审查清单`). A bare 编码 stays on the default: it also
+# means character encoding, so `UTF-8 是什么编码标准` is not a coding-rules
+# question. The issue's prototype kept bare 编码 and accepted that one miss;
+# requiring the compound keeps all 20 positives and avoids the miss.
+_ZH_CODING_RULES = r"(?:编码规范|代码规范|代码风格指南|代码审查(?:清单|指南))"
 
 # Routed types that never call an LLM: with no LLM they run as they are. Any other
 # routed type that is not in COMPLETION_ONLY_TYPES resolves to the fallback, so a new
@@ -223,8 +268,9 @@ _RULES: tuple[tuple[str, re.Pattern, SearchType], ...] = (
     (
         "coding_rules_intent",
         re.compile(
-            r"\b(?:coding (?:rules?|standards?|conventions?|guidelines?)"
-            r"|code review (?:guidelines?|rules?|standards?|checklist|conventions?))\b",
+            r"(?:\b(?:coding (?:rules?|standards?|conventions?|guidelines?)"
+            r"|code review (?:guidelines?|rules?|standards?|checklist|conventions?))\b"
+            rf"|{_ZH_CODING_RULES})",
             re.IGNORECASE,
         ),
         SearchType.CODING_RULES,
@@ -237,8 +283,9 @@ _RULES: tuple[tuple[str, re.Pattern, SearchType], ...] = (
     (
         "count_question",
         re.compile(
-            r"^\s*(?:how\s+many"
-            r"|(?:what(?:'s|\s+is|\s+was|\s+are)\s+the\s+)?total\s+number\s+of)\b",
+            r"(?:^\s*(?:how\s+many"
+            r"|(?:what(?:'s|\s+is|\s+was|\s+are)\s+the\s+)?total\s+number\s+of)\b"
+            rf"|{_ZH_COUNT})",
             re.IGNORECASE,
         ),
         SearchType.BROAD,
@@ -246,7 +293,8 @@ _RULES: tuple[tuple[str, re.Pattern, SearchType], ...] = (
     (
         "time_scoped_question",
         re.compile(
-            rf"(?:\b{_TIME_PREPOSITION}\s+(?:{_ABSOLUTE_DATE}|the\s+{_YEAR}s)\b|{_FOR_DATE}\b)",
+            rf"(?:\b{_TIME_PREPOSITION}\s+(?:{_ABSOLUTE_DATE}|the\s+{_YEAR}s)\b|{_FOR_DATE}\b"
+            rf"|{_ZH_TIME})",
             re.IGNORECASE,
         ),
         SearchType.TEMPORAL,
