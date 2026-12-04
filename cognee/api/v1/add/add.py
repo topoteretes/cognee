@@ -61,6 +61,7 @@ async def add(
     data_cache: bool = True,
     skip_connection_test: bool = False,
     branch: str | None = None,
+    fail_if_busy: bool = False,
     **kwargs,
 ):
     """
@@ -91,7 +92,10 @@ async def add(
         - **Run tracking**: ingestion is a pipeline run on the dataset (``add_pipeline``),
           recorded and reported like cognify's runs, and it takes the same per-dataset
           lock, so within one process add, cognify and forget on one dataset run one
-          after another.
+          after another. With ``fail_if_busy=True`` the call does not wait for a
+          run already holding that lock: it raises ``DatasetPipelineBusyError``
+          (HTTP 503) so the caller can back off and retry, instead of blocking
+          for the whole pass.
 
     What you must provide:
         - An LLM key only for images, audio and video: their loaders need an LLM to
@@ -486,6 +490,7 @@ async def add(
         embedding_config=embedding_config,
         data_cache=data_cache,
         skip_connection_test=skip_connection_test,
+        fail_if_busy=fail_if_busy,
         # run_tasks resolves repository URLs itself, before this task list runs.
         extras={"repo_branch": branch},
     )

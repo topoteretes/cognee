@@ -22,7 +22,7 @@ from uuid import UUID
 
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
-from cognee.infrastructure.locks import get_dataset_lock, held_datasets
+from cognee.infrastructure.locks import acquired_dataset_lock, held_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.data.methods.get_selected_dataset_data import get_selected_dataset_data
 from cognee.modules.data.models import Data, Dataset
@@ -93,6 +93,7 @@ async def run_pipeline(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    fail_if_busy: bool = False,
 ):
     """Run ``tasks`` over each authorized dataset and yield its ``PipelineRunInfo`` events.
 
@@ -130,7 +131,14 @@ async def run_pipeline(
 
     ``data_item_executor`` may run this call's data items in other processes
     (see ``cognee.modules.pipelines.execution``). It applies to this call only
-    and comes before an executor registered for the process."""
+    and comes before an executor registered for the process.
+
+    With ``fail_if_busy=True``, a dataset whose pipeline lock is held or
+    queued for does not start and ``run_pipeline_per_dataset`` raises
+    ``DatasetPipelineBusyError`` (503) instead of waiting — so synchronous
+    callers can fail fast and retry instead of blocking behind a
+    long-running pass. Nothing is written or recorded for the refused run.
+    """
     if tasks is None:
         raise ValueError(
             "run_pipeline requires tasks: a task list or a per-item task resolver callable"
@@ -167,6 +175,7 @@ async def run_pipeline(
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
             data_item_executor=data_item_executor,
+            fail_if_busy=fail_if_busy,
         )
         run_completed = False
         try:
@@ -204,6 +213,7 @@ async def run_pipeline_per_dataset(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    fail_if_busy: bool = False,
 ):
     """Run one dataset's pipeline under its dataset lock and yield its run events.
 
@@ -212,7 +222,9 @@ async def run_pipeline_per_dataset(
     process-local and does not serialize separate worker processes. Nested runs are
     supported: a task that starts another pipeline on the same dataset (e.g.
     ``cognify_session`` calling ``add()`` / ``cognify()``) reuses the lock its ancestor
-    holds instead of deadlocking on it.
+    holds instead of deadlocking on it. With ``fail_if_busy=True`` the run refuses to
+    wait: raise ``DatasetPipelineBusyError`` when the lock is held or queued for,
+    before any work starts.
 
     ``Data`` rows in ``data`` are read again once the lock is held, so tasks see each row
     as it is now and rows deleted meanwhile are dropped; without ``data`` the run covers
@@ -263,7 +275,7 @@ async def run_pipeline_per_dataset(
             return
 
         async with (
-            await get_dataset_lock(dataset.id),
+            acquired_dataset_lock(dataset.id, fail_if_busy=fail_if_busy),
             aclosing(drive_marking_held(dataset.id, body)) as source,
         ):
             async for run_info in source:

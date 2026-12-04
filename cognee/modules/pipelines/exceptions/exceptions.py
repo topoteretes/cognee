@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fastapi import status
 
-from cognee.exceptions import CogneeSystemError
+from cognee.exceptions import CogneeSystemError, CogneeTransientError
 
 
 class PipelineRunFailedError(CogneeSystemError):
@@ -74,6 +74,34 @@ class AbandonedPipelineRunError(CogneeSystemError):
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
     ):
         super().__init__(message, name, status_code)
+
+
+class DatasetPipelineBusyError(CogneeTransientError):
+    """Another run (add/cognify/improve/...) already holds the dataset's lock.
+
+    Raised only when the caller asked to fail fast instead of queueing
+    (``fail_if_busy=True``): the dataset's pipeline lock was held or queued,
+    so this run does not start. Retrying once the current run finishes
+    succeeds; nothing is written or recorded for the refused run.
+    """
+
+    def __init__(
+        self,
+        dataset_id: UUID,
+        message: str | None = None,
+        status_code: int = status.HTTP_503_SERVICE_UNAVAILABLE,
+    ):
+        super().__init__(
+            message
+            or (
+                f"Dataset {dataset_id} has a pipeline run in progress. "
+                "Retry once it finishes, or pass fail_if_busy=False to wait for it."
+            ),
+            "DatasetPipelineBusyError",
+            status_code,
+            # Load shedding, not a fault: a warning, not an error, in the logs.
+            log_level="WARNING",
+        )
 
 
 class AfterRunHookError(CogneeSystemError):
