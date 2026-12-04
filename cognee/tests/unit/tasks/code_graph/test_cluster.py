@@ -788,6 +788,22 @@ async def test_route_leaves_a_single_repository_to_the_caller(route_env):
     assert await load_dataset_cluster(None) is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index_vectors", [False, True])
+async def test_route_embeds_every_member_only_with_index_vectors(route_env, index_vectors):
+    env = route_env
+    ctx = PipelineContext(
+        user=env.user, data_item=env.ui_row, dataset=env.dataset, pipeline_run_id=uuid4()
+    )
+
+    assert await load_dataset_cluster(ctx, index_vectors=index_vectors) is True
+
+    assert [call.kwargs["graph_only"] for call in env.load.await_args_list] == [
+        not index_vectors,
+        not index_vectors,
+    ]
+
+
 def _stamped_row(repo_path, dataset_id):
     row = _row(repo_path)
     row.pipeline_status = {

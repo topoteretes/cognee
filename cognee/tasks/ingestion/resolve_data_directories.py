@@ -41,6 +41,7 @@ async def resolve_data_directories(
     dataset_id=None,
     credentials: str | None = None,
     include_documents: bool = True,
+    treat_as_repository: bool = False,
     branch: str | None = None,
 ):
     """
@@ -68,11 +69,28 @@ async def resolve_data_directories(
         dataset_id: Dataset used to pin repo-manifest data ids (optional).
         credentials: Token for cloning private repository URLs (optional).
         include_documents: Also emit a repository's document files (default True).
+        treat_as_repository: Resolve every item as a declared repository spec
+            (``resolve_declared_repositories``) instead of detecting repositories.
         branch: Branch to clone for each repository URL in ``data`` (optional).
 
     Returns:
         A list of resolved files, DataItems, and binary streams.
     """
+    if treat_as_repository:
+        # The caller has declared what these are: nothing is detected, every item
+        # is cloned or used in place. Deferred import: code_repo reaches back into
+        # this package (dlt_utils).
+        from cognee.tasks.code_graph.code_repo import resolve_declared_repositories
+
+        return await resolve_declared_repositories(
+            data,
+            credentials=credentials,
+            include_documents=include_documents,
+            branch=branch,
+            user=user,
+            dataset_id=dataset_id,
+        )
+
     # Ensure `data` is a list
     if not isinstance(data, list):
         data = [data]

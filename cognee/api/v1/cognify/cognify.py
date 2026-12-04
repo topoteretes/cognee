@@ -621,8 +621,13 @@ async def cognify(
                  run builds (CODE and CODE_REPO routes), as a ``CodeGraphConfig``.
                  cognify() reads ``batch_size``: nodes per snapshot batch and per
                  graph write (default 2000). A larger value holds more of the
-                 snapshot in memory at once and makes fewer writes. A batch_size
-                 other than the default is not supported while connected to a
+                 snapshot in memory at once and makes fewer writes. It also reads
+                 ``index_vectors`` (default False): True embeds the code facts of
+                 every code file and repository the run builds, so completion
+                 search types can reach the code; SearchType.CODE reads the graph
+                 and needs none. The keys ``add()`` reads are accepted and ignored,
+                 so one dict serves both calls. A batch_size other than the default
+                 or ``index_vectors=True`` is not supported while connected to a
                  remote instance.
         summary_method: How the standard pipeline writes each chunk's summary. "llm"
                  makes one LLM call per chunk; "from_extraction" joins the chunk's
@@ -755,6 +760,7 @@ async def cognify(
 
     codegraph = validate_codegraph_config(codegraph_config)
     code_graph_batch_size = codegraph.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE)
+    index_vectors = codegraph.get("index_vectors", False)
 
     # Imported here: graph_model_utils -> llm_graph_model -> cognee.tasks.graph, which
     # imports back into this package at module load.
@@ -822,7 +828,8 @@ async def cognify(
             )
         if requests_codegraph_options(codegraph):
             # client.cognify() has no codegraph_config field; the remote would
-            # silently use its own batch size, so a non-default one has to raise.
+            # silently use its own batch size and embed nothing, so a non-default
+            # batch size or index_vectors has to raise.
             raise ValueError(
                 "codegraph_config is not supported by cognify() while connected to a "
                 "remote Cognee instance. Call cognee.disconnect() to cognify locally."
@@ -971,8 +978,12 @@ async def cognify(
             CognifyRoute.DLT_SOURCE: await get_dlt_tasks(
                 chunk_size=chunk_size, chunks_per_batch=chunks_per_batch, config=config
             ),
-            CognifyRoute.CODE: get_code_file_tasks(batch_size=code_graph_batch_size),
-            CognifyRoute.CODE_REPO: get_code_repo_tasks(batch_size=code_graph_batch_size),
+            CognifyRoute.CODE: get_code_file_tasks(
+                batch_size=code_graph_batch_size, index_vectors=index_vectors
+            ),
+            CognifyRoute.CODE_REPO: get_code_repo_tasks(
+                batch_size=code_graph_batch_size, index_vectors=index_vectors
+            ),
         }
 
         # By calling get pipeline executor we get a function that will have the run_pipeline run in the background or a function that we will need to wait for
@@ -1096,13 +1107,15 @@ async def cognify(
             await setup_and_check_environment(
                 vector_db_config,
                 graph_db_config,
-                skip_connection_test=code_only,
+                # index_vectors embeds the code facts, so its embedding probe stays.
+                skip_connection_test=code_only and not index_vectors,
                 needs_llm=needs_llm,
             )
 
         if resolved_extractor == GLINER_DEMO_EXTRACTOR or scoped_data is not None:
             # A run whose pending items all take the code routes runs enola only: it never
-            # calls the graph extractor, the LLM or the embeddings, so a keyless code-only
+            # calls the graph extractor or the LLM, and the embeddings only with
+            # codegraph_config index_vectors, so a keyless code-only
             # run must not pull in torch (SDK-795), and a code-only run scoped by data_ids
             # (GitHub sync) must not probe providers whichever extractor is configured.
             # That is only known from the rows, so it is decided under the dataset lock.

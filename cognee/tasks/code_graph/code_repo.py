@@ -48,6 +48,7 @@ from cognee.tasks.code_graph.resolve_repo import (
     CodeRepositoryError,
     clone_dir,
     code_repo_clone_url,
+    is_remote_repo,
     redact_repo_spec,
     resolve_repo_source,
 )
@@ -409,6 +410,107 @@ async def resolve_code_repository_url(
     )
 
 
+def _names_no_directory(spec) -> bool:
+    """Whether a local repository spec names nothing a repository could be: no such
+    path, or a file.
+
+    Read through the containment check every local path takes
+    (``resolve_local_path``), so a declared spec is never looked up outside the
+    allowed roots. A path outside them is not judged here:
+    ``resolve_repo_source`` refuses it with the containment error.
+    """
+    from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+
+    try:
+        return not resolve_local_path(spec, must_exist=True).is_dir()
+    except FileNotFoundError:
+        return True
+    except ValueError:
+        return False
+
+
+async def resolve_declared_repositories(
+    data,
+    credentials: str | None = None,
+    include_documents: bool = True,
+    branch: str | None = None,
+    user=None,
+    dataset_id=None,
+):
+    """Resolve every item of ``data`` as a repository spec, detecting nothing.
+
+    What ``codegraph_config={"treat_as_repository": True}`` means: the caller
+    has said these are repositories, so the narrow detection
+    (``code_repo_clone_url``, ``detect_code_project``) is bypassed and every
+    spec goes through ``resolve_repo_source``: a local directory is used in
+    place, any git remote (ssh, Bitbucket, a self-hosted forge with no ``.git``
+    suffix) is shallow-cloned. An item that is neither raises instead of being
+    stored as its own text. Reached through
+    ``resolve_data_directories(treat_as_repository=True)``.
+
+    ``branch`` clones that branch of every remote spec; a local spec rejects
+    it. A remote's row is keyed on its default-branch clone, as on the detected
+    URL path, so a dataset holds one row per URL whatever branch is cloned.
+
+    Returns the manifest items, each followed by its repository's documents, in
+    input order.
+    """
+    from cognee.tasks.ingestion.data_item import DataItem
+    from cognee.tasks.ingestion.save_data_item_to_storage import require_server_path_access
+
+    items = data if isinstance(data, list) else [data]
+    non_specs = [item for item in items if not isinstance(item, (str, Path))]
+    if non_specs or not items:
+        raise ValueError(
+            "codegraph_config treat_as_repository expects repository paths or git URLs as "
+            "data (one spec or a list of them); got "
+            f"{', '.join(sorted({type(item).__name__ for item in non_specs})) or 'nothing'}. "
+            "Drop treat_as_repository to ingest file uploads or text normally."
+        )
+    if any(not is_remote_repo(item) for item in items):
+        # A declaration that something is a repository is no licence to read a
+        # closed gate's paths: refused before the disk is asked anything.
+        require_server_path_access()
+    # A string that is neither a git remote nor a directory (a note, a file
+    # path) is a caller mistake, not a repository that failed to resolve.
+    not_a_repository = next(
+        (item for item in items if not is_remote_repo(item) and _names_no_directory(item)),
+        None,
+    )
+    if not_a_repository is not None:
+        raise ValueError(
+            f"codegraph_config treat_as_repository: '{redact_repo_spec(not_a_repository)}' is "
+            "not a repository path or git URL. Drop treat_as_repository to ingest it normally."
+        )
+    # Before anything is cloned: resolve_repo_source rejects a branch for a
+    # local path too, but only once the loop reaches it.
+    if branch is not None:
+        local_spec = next((item for item in items if not is_remote_repo(item)), None)
+        if local_spec is not None:
+            raise CodeRepositoryError(
+                message=f"branch is only supported for remote repositories, but '{local_spec}' "
+                "is a local path. Check the branch out in that directory instead."
+            )
+
+    resolved = []
+    for item in items:
+        repo_path = await resolve_repo_source(item, credentials=credentials, branch=branch)
+        # Redacted: a spec may carry a token in its userinfo, and this is stored
+        # on the row as repo_url.
+        source_url = redact_repo_spec(item) if is_remote_repo(item) else None
+        manifest_item, document_paths, _skipped = await resolve_code_repository(
+            repo_path,
+            user=user,
+            dataset_id=dataset_id,
+            source_url=source_url,
+            include_documents=include_documents,
+            identity=clone_dir(source_url) if source_url is not None else None,
+        )
+        resolved.append(manifest_item)
+        resolved.extend(DataItem(data=str(path), cognee_path=True) for path in document_paths)
+    return resolved
+
+
 async def add_code_repository(
     repo_path: Path,
     user,
@@ -464,6 +566,7 @@ async def extract_code_repo_graph(
     data_documents: list,
     ctx: Optional["PipelineContext"] = None,
     code_graph_batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    index_vectors: bool = False,
 ) -> list:
     """Cognify CODE_REPO-route adapter: one enola run over the whole project.
 
@@ -474,7 +577,9 @@ async def extract_code_repo_graph(
     Reads the stored manifest for the repo path and runs the standard code
     graph tasks on the ORIGINAL directory (enola writes its .enola snapshot
     there, exactly like remember(content_type="code")). One repository node,
-    cross-file edges, one graph read per repo. No LLM, no embeddings.
+    cross-file edges, one graph read per repo. No LLM; embeddings only with
+    ``index_vectors`` (``cognify(codegraph_config={"index_vectors": True})``),
+    for every repository the run loads.
 
     A dataset holding several repositories is one enola cluster: the first of
     its rows to get here loads all of them from one snapshot, with the edges
@@ -510,13 +615,16 @@ async def extract_code_repo_graph(
                 "its current location."
             )
 
-        if await load_dataset_cluster(ctx, batch_size=code_graph_batch_size):
+        if await load_dataset_cluster(
+            ctx, batch_size=code_graph_batch_size, index_vectors=index_vectors
+        ):
             continue
 
         await load_code_graph(
             repo_path=repo_path,
             ctx=ctx,
             node_set=code_repo_node_set(data_item),
+            graph_only=not index_vectors,
             batch_size=code_graph_batch_size,
         )
 
@@ -525,11 +633,21 @@ async def extract_code_repo_graph(
     return data_documents
 
 
-def get_code_repo_tasks(batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE) -> list:
+def get_code_repo_tasks(
+    batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE, index_vectors: bool = False
+) -> list:
     """The cognify CODE_REPO-route task list: one adapter task, no LLM stages.
 
-    ``batch_size`` is the code graph's (see ``load_code_graph``).
+    ``batch_size`` is the code graph's (see ``load_code_graph``);
+    ``index_vectors`` also embeds the code facts.
     """
     from cognee.modules.pipelines.tasks.task import Task
 
-    return [Task(extract_code_repo_graph, needs_llm=False, code_graph_batch_size=batch_size)]
+    return [
+        Task(
+            extract_code_repo_graph,
+            needs_llm=False,
+            code_graph_batch_size=batch_size,
+            index_vectors=index_vectors,
+        )
+    ]

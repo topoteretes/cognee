@@ -544,6 +544,7 @@ async def _rows_to_rebuild(dataset_id: UUID, rows: list, scoped_data_ids: list |
 async def load_dataset_cluster(
     ctx: Optional["PipelineContext"],
     batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    index_vectors: bool = False,
 ) -> bool:
     """Load the whole cluster of the dataset a CODE_REPO item belongs to.
 
@@ -553,6 +554,7 @@ async def load_dataset_cluster(
     the row that did the loading and for the dataset's other rows reaching
     this route in the same pipeline run, which have nothing left to do.
     Without a pipeline run id nothing is remembered between calls.
+    ``index_vectors`` also embeds every member's code facts.
 
     A run scoped by ``cognify(data_ids=...)`` in a dataset with more than
     CLUSTER_INLINE_REBUILD_LIMIT other repositories extracts only its own rows
@@ -585,6 +587,7 @@ async def load_dataset_cluster(
                     snapshot,
                     ctx,
                     batch_size=batch_size,
+                    index_vectors=index_vectors,
                 )
         except Exception as error:
             # An enola or member-load failure: the run's later rows re-raise
@@ -601,6 +604,7 @@ async def _load_cluster_members(
     snapshot: DatasetCodeSnapshot,
     ctx: "PipelineContext",
     batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    index_vectors: bool = False,
 ) -> None:
     """Load every member of a cluster snapshot, one at a time, each under its own Data row.
 
@@ -622,6 +626,7 @@ async def _load_cluster_members(
             repo_scope=member.label,
             node_set=code_repo_node_set(member.data),
             snapshot=snapshot.parsed,
+            graph_only=not index_vectors,
             batch_size=batch_size,
         )
         logger.info("Code repo graph extracted for %s (%s).", member.repo_path, member.label)

@@ -183,6 +183,18 @@ async def test_a_data_ids_run_probes_providers_only_when_its_rows_need_them(ids,
 
 
 @pytest.mark.asyncio
+async def test_a_code_only_run_that_embeds_keeps_its_embedding_probe():
+    """index_vectors embeds the code facts, so only the LLM probe is left out."""
+    _result, pipeline, _runtime, _rows = await _cognify(
+        data_ids=[REPO_A.id], extractor="llm", codegraph_config={"index_vectors": True}
+    )
+
+    kwargs = pipeline.environment.await_args.kwargs
+    assert kwargs["skip_connection_test"] is False
+    assert kwargs["needs_llm"] is False
+
+
+@pytest.mark.asyncio
 async def test_a_run_without_data_ids_keeps_its_probes_before_the_lock():
     _result, pipeline, _runtime, _rows = await _cognify(extractor="llm")
 

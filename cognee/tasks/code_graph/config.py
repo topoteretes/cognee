@@ -10,14 +10,18 @@ DEFAULT_CODE_GRAPH_BATCH_SIZE = 2000
 class CodeGraphConfig(TypedDict, total=False):
     """Options for code files and code repositories, passed as ``codegraph_config``.
 
-    ``cognify()`` reads ``batch_size``; ``add()`` reads ``include_documents`` and
-    ``repo_credentials``.
+    ``cognify()`` reads ``batch_size`` and ``index_vectors``; ``add()`` reads
+    ``include_documents``, ``repo_credentials`` and ``treat_as_repository``. Each
+    accepts the whole dict and takes what it reads, so one dict serves both.
     """
 
     # Nodes per snapshot batch and per graph write (node and edge writes alike).
     # Larger trades RAM for speed: the load holds that many DataPoints at once
     # and makes fewer writes. 2000 when absent.
     batch_size: int
+    # Also embed the code facts the run builds, so completion search types can
+    # reach the code. Off by default: SearchType.CODE reads the graph only.
+    index_vectors: bool
     # Also ingest the repository's document files (README, docs, ...) as
     # ordinary documents, alongside its code graph. On by default. False
     # indexes the code graph only: no LLM extraction or embeddings for a
@@ -27,10 +31,21 @@ class CodeGraphConfig(TypedDict, total=False):
     # installation token). It reaches git only through environment config,
     # never the URL, so nothing stored or logged carries it.
     repo_credentials: str
+    # Every item in the call's data IS a repository spec (a local directory or a
+    # git remote), not something to detect. Off by default: add() recognises a
+    # GitHub/GitLab URL and a directory with a project marker on its own, which
+    # is deliberately narrow because most http(s) URLs are web pages and most
+    # directories are document trees. Turn it on for what detection cannot see:
+    # a Bitbucket or self-hosted forge URL without ``.git``, an ssh remote
+    # (``git@host:owner/repo``), or a source tree with no build manifest and no
+    # ``.git``. An item that is neither a directory nor a git remote raises
+    # instead of being stored as text.
+    treat_as_repository: bool
 
 
 CODEGRAPH_CONFIG_KEYS = frozenset(CodeGraphConfig.__annotations__)
 _POSITIVE_INT_KEYS = ("batch_size",)
+_BOOL_KEYS = ("index_vectors", "include_documents", "treat_as_repository")
 
 
 def validate_codegraph_config(codegraph_config: CodeGraphConfig | None) -> CodeGraphConfig:
@@ -61,11 +76,11 @@ def validate_codegraph_config(codegraph_config: CodeGraphConfig | None) -> CodeG
             )
         if value < 1:
             raise ValueError(f"codegraph_config[{key!r}] must be >= 1, got {value}.")
-    if "include_documents" in config and not isinstance(config["include_documents"], bool):
-        raise TypeError(
-            "codegraph_config['include_documents'] must be a bool, "
-            f"got {type(config['include_documents']).__name__}."
-        )
+    for key in _BOOL_KEYS:
+        if key in config and not isinstance(config[key], bool):
+            raise TypeError(
+                f"codegraph_config[{key!r}] must be a bool, got {type(config[key]).__name__}."
+            )
     credentials = config.get("repo_credentials")
     if credentials is not None:
         if not isinstance(credentials, str):
@@ -84,11 +99,12 @@ def validate_codegraph_config(codegraph_config: CodeGraphConfig | None) -> CodeG
 def requests_codegraph_options(codegraph_config: Mapping[str, object] | None) -> bool:
     """Whether the config asks ``cognify()`` for anything beyond the defaults.
 
-    The default is ``batch_size=2000`` (``DEFAULT_CODE_GRAPH_BATCH_SIZE``),
-    so a config that only restates it changes nothing and must not trip the
-    checks that reject codegraph options on other paths.
+    The defaults are ``batch_size=2000`` (``DEFAULT_CODE_GRAPH_BATCH_SIZE``) and
+    ``index_vectors=False``, so a config that only restates them, or sets only
+    keys ``add()`` reads, changes nothing in a cognify and must not trip the
+    checks that reject its options on other paths.
     """
     config = codegraph_config or {}
-    return config.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE) != (
-        DEFAULT_CODE_GRAPH_BATCH_SIZE
+    return bool(config.get("index_vectors", False)) or (
+        config.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE) != DEFAULT_CODE_GRAPH_BATCH_SIZE
     )
