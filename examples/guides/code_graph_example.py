@@ -15,10 +15,14 @@ Requirements:
 
 SearchType.CODE does not require an LLM API key or embedding model.
 
-Prefer a one-liner? cognee.remember(repo_path_or_git_url, content_type="code")
-runs this same pipeline in a single call (it also accepts a list of
-repositories, and index_vectors=True to enable embeddings). This example
-assembles the pipeline explicitly so each step stays visible.
+Prefer a one-liner? cognee.remember(repo_path_or_git_url) builds the same graph
+through add() and cognify(): a code-project directory or a GitHub/GitLab URL is
+recognised as a repository. Pass codegraph_config to change how:
+{"include_documents": False} leaves the README and docs out (no LLM key
+needed), {"treat_as_repository": True} takes a list of specs as repositories
+where none is detected (an ssh remote, a tree with no build manifest), and
+{"index_vectors": True} enables embeddings. This example assembles the pipeline
+explicitly so each step stays visible.
 
 For cross-repository paths, generate one Enola append/multi-repository snapshot
 and ingest it into one dataset. Repositories indexed in separate datasets are
@@ -54,7 +58,7 @@ async def main():
         tasks=get_code_graph_tasks(repo_path),
         data=repo_path,
         dataset="code_graph_demo",
-        pipeline_name="code_graph_pipeline",
+        pipeline_name="code_graph_example_pipeline",
         # This pipeline is deterministic (no LLM/embedding calls), so skip the
         # first-run LLM/embedding connection checks and stay truly keyless.
         skip_connection_test=True,
