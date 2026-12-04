@@ -190,9 +190,11 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                 create_kwargs["extra_body"] = {"input_type": self.input_type}
 
             async with embedding_rate_limiter_context_manager():
+                # TOTAL per attempt, client-side queueing included (matches the
+                # LiteLLM engine's deadline).
                 response = await asyncio.wait_for(
                     self._client.embeddings.create(**create_kwargs),
-                    timeout=300.0,
+                    timeout=600.0,
                 )
             embeddings = [
                 decode_embedding(item.embedding, self.encoding_format) for item in response.data
