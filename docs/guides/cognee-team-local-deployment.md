@@ -1019,5 +1019,16 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
 - Ingest reports the server closed the connection: the container restarted or ran out of memory.
   Check `docker logs cognee-team` and `docker inspect cognee-team` (`OOMKilled`), then rerun with
   `--background`. Files stored before the drop stay in the dataset.
+- A dataset delete reports that a Ladybug/Lbug graph file is invalid or unreadable:
+  use the normal UI delete action, `DELETE /api/v1/datasets/{dataset_id}`, or
+  `cognee-cli --api-url ... datasets delete <id>`. Dataset deletion recognizes known
+  invalid/corrupt Ladybug open failures and removes the dataset row, data rows and files,
+  vector data, graph-store files, search history and tombstone/audit state even though the
+  corrupt graph cannot be traversed. Unrelated open failures and filesystem or relational
+  errors remain deletion failures and can be retried after repair.
+- Do not remove a corrupt dataset by editing relational tables or deleting partial `.lbug`,
+  `.lock`, `.wal`, `.lance.db` or routing files by hand. Those actions can leave inconsistent
+  ownership, history and routing state. Manual filesystem surgery is a last resort only after
+  the normal deletion path has been retried and is documented for recovery.
 - Windows: a `cognee-mcp` process remains after the client closes. See step 7 of the Windows
   section for the check and the cleanup command.

@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useBrainsData } from "../useBrainsData";
 import deleteDatasetData from "@/modules/datasets/deleteDatasetData";
+import deleteDataset from "@/modules/datasets/deleteDataset";
 
 const mockFetch = jest.fn();
 const mockInstance = { name: "test", instanceId: "test", fetch: mockFetch };
@@ -15,6 +16,7 @@ jest.mock("@/ui/layout/FilterContext", () => ({
 }));
 jest.mock("@/modules/datasets/getDatasets", () => ({ __esModule: true, default: async () => mockDatasets }));
 jest.mock("@/modules/datasets/deleteDatasetData", () => ({ __esModule: true, default: jest.fn() }));
+jest.mock("@/modules/datasets/deleteDataset", () => ({ __esModule: true, default: jest.fn() }));
 jest.mock("@/modules/datasets/useDatasetStatuses", () => ({ useDatasetStatuses: () => ({ statusDetails: mockStatuses }) }));
 let mockProcessing: { data: unknown; isError: boolean; refetch: jest.Mock } = { data: undefined, isError: false, refetch: jest.fn() };
 jest.mock("@/modules/datasets/useDatasetProcessing", () => ({ useDatasetProcessing: () => mockProcessing }));
@@ -23,6 +25,7 @@ jest.mock("@/modules/ingestion/useBrainUpload", () => ({ useBrainUpload: () => (
 jest.mock("@/modules/billing/useLowBalanceUploadWarning", () => ({ useLowBalanceUploadWarning: () => ({}) }));
 jest.mock("@/modules/analytics", () => ({ trackEvent: jest.fn() }));
 jest.mock("@/utils/monitoring", () => ({ captureException: jest.fn() }));
+jest.mock("@mantine/notifications", () => ({ notifications: { show: jest.fn() } }));
 const response = (body: unknown) => ({ ok: true, json: async () => body }) as Response;
 
 test("finishing a deletion in A does not abort the selected dataset B request", async () => {
@@ -72,4 +75,33 @@ test("marks each loaded document with its stored completion and attaches the cou
   expect(result.current.datasets.find(d => d.id === "a")?.processingCounts?.pending).toBe(1);
   expect(result.current.datasets.find(d => d.id === "b")?.processingCounts).toBeUndefined();
   mockProcessing = { data: undefined, isError: false, refetch: jest.fn() };
+});
+
+test("failed dataset deletion keeps the dataset visible", async () => {
+  jest.mocked(deleteDataset).mockRejectedValueOnce(new Error("delete failed"));
+  mockFetch.mockImplementation(() => Promise.resolve(response({})));
+
+  const { result } = renderHook(useBrainsData);
+  await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+  act(() => {
+    result.current.handleDelete(mockDatasets[0] as never);
+  });
+
+  await waitFor(() => expect(jest.mocked(deleteDataset)).toHaveBeenCalledWith("a", mockInstance));
+  await waitFor(() => expect(result.current.datasets.some((dataset) => dataset.id === "a")).toBe(true));
+});
+
+test("successful dataset deletion removes the dataset", async () => {
+  jest.mocked(deleteDataset).mockResolvedValueOnce({} as Response);
+  mockFetch.mockImplementation(() => Promise.resolve(response({})));
+
+  const { result } = renderHook(useBrainsData);
+  await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+  act(() => {
+    result.current.handleDelete(mockDatasets[0] as never);
+  });
+
+  await waitFor(() => expect(result.current.datasets.some((dataset) => dataset.id === "a")).toBe(false));
 });
