@@ -29,9 +29,56 @@ from datetime import datetime
 from typing import Any, ClassVar, Optional
 
 from fastapi import Request
+from pydantic import BaseModel, ValidationError
 from pydantic_settings import BaseSettings
 
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
+from cognee.modules.users.models import User
+
+# Where a connection's sync options are stored, in ``provider_metadata`` next to its
+# resource selection. The selection route writes it; a provider's sync reads it back.
+SYNC_OPTIONS_KEY = "sync_options"
+
+
+def validated_sync_options(
+    integration: "OAuthIntegration", options: dict[str, Any]
+) -> dict[str, Any]:
+    """The options the provider's ``sync_options_model`` accepts, as the dict that is stored.
+
+    Raises :class:`ValueError` with a message safe to show the owner: a provider without a
+    model takes none, an unknown key is named together with the supported ones, so a typo is
+    refused and not an option that is never applied, and a value the model refuses is
+    reported by field. Only what the owner set to a value is returned (a ``None`` is no choice,
+    like an omitted field), so a default the provider changes later does not stay frozen in
+    connections that never chose it, keyed as the model reads it (by alias) so the provider
+    validates what is stored with the same model.
+    """
+    provider = integration.provider
+    model = integration.sync_options_model
+    if model is None:
+        raise ValueError(f"{provider} takes no sync options")
+    # The key the model reads is the alias when it has one. A field with only a
+    # validation_alias has none, so its name passes here and is caught after the validation.
+    supported = sorted(field.alias or name for name, field in model.model_fields.items())
+    unknown = sorted(set(options) - set(supported))
+    if unknown:
+        raise ValueError(
+            f"Not a {provider} sync option: {', '.join(unknown)}. Supported: {', '.join(supported)}"
+        )
+    try:
+        validated = model.model_validate(options)
+    except ValidationError as error:
+        raise ValueError(
+            "; ".join(
+                f"{'.'.join(str(part) for part in problem['loc'])}: {problem['msg']}"
+                for problem in error.errors()
+            )
+        ) from None
+    if len(validated.model_fields_set) < len(options):
+        raise ValueError(
+            f"The {provider} sync options model ignores part of: {', '.join(sorted(options))}"
+        )
+    return validated.model_dump(mode="json", exclude_unset=True, exclude_none=True, by_alias=True)
 
 
 class IntegrationSettings(BaseSettings):
@@ -73,6 +120,26 @@ class OAuthInstallation:
     auth_type: str = "oauth2"
 
 
+class ResourceParentError(ValueError):
+    """A ``parent`` the resource picker cannot list under; the route answers 422."""
+
+
+class ResourceParentNotSupportedError(ResourceParentError):
+    """The provider lists all its resources at once and takes no ``parent``."""
+
+
+class ResourceParentNotFoundError(ResourceParentError):
+    """The ``parent`` names no listable resource at the provider; the route answers 404."""
+
+
+def refuse_parent(provider: str, parent: str | None) -> None:
+    """For a provider that lists everything at once: a ``parent`` is a client error."""
+    if parent is not None:
+        raise ResourceParentNotSupportedError(
+            f"{provider} lists all its resources at once and takes no parent"
+        )
+
+
 class OAuthIntegration(ABC):
     """One third-party OAuth2 connector, registered under ``provider``.
 
@@ -89,6 +156,12 @@ class OAuthIntegration(ABC):
     resource_selection_key: ClassVar[str | None] = None
     # Whether a stored ``null`` selection may mean "all resources" for this provider.
     resource_selection_allows_all: ClassVar[bool] = True
+    # Optional model of the options one connection sets besides its resource selection, such
+    # as how far back a channel is read. Its fields (their aliases, when they have one) are the
+    # supported keys; a nested model must refuse unknown keys itself, and a float field should
+    # set ``allow_inf_nan=False``. ``None`` means the provider takes none, and the selection
+    # route refuses ``options`` for it.
+    sync_options_model: ClassVar[type[BaseModel] | None] = None
 
     @abstractmethod
     def authorize_url(self, state: str) -> str:
@@ -114,15 +187,6 @@ class OAuthIntegration(ABC):
         for an adapter: build the dict unconditionally, writing a key with a
         null value rather than leaving it out, since an omitted key keeps its
         stored value; and do not expect to clear the metadata from here.
-        """
-
-    @abstractmethod
-    def state_signing_secret(self) -> str:
-        """The secret this provider's OAuth CSRF state is signed/verified with.
-
-        Often the same secret used to verify inbound webhooks (as with
-        Slack) — but doesn't have to be; a provider with no inbound webhooks
-        still needs a secret here.
         """
 
     @abstractmethod
@@ -181,14 +245,67 @@ class OAuthIntegration(ABC):
         return
 
     async def list_resources(
-        self, credential: IntegrationCredential
+        self, credential: IntegrationCredential, *, parent: str | None = None
     ) -> list[dict[str, Any]] | None:
-        """Return provider resources for a generic picker, or ``None``."""
+        """Return provider resources for a generic picker, or ``None``.
+
+        ``parent`` asks for one level of a tree: the resources directly inside it (``None``,
+        the top level). A provider that lists everything at once refuses a parent with
+        :class:`ResourceParentNotSupportedError` (:func:`refuse_parent`), before any request.
+        """
+        refuse_parent(self.provider, parent)
         return None
+
+    def invalid_resource_ids(self, resource_ids: list[str]) -> list[str]:
+        """The ids of a saved selection this provider can never sync, refused with a 422.
+
+        A shape check, made before the selection is stored: an id that can never be valid
+        would fail every later sync. Whether the resource exists is the sync's to find out.
+        """
+        return []
+
+    async def validate_resource_selection(
+        self, credential: IntegrationCredential, resource_ids: list[str]
+    ) -> None:
+        """Refuse a selection the provider cannot sync, before it is stored.
+
+        Default: accept. Raise :class:`ValueError` with a message safe to show the user
+        (the resource picker answers 422 with it); the sync must still check, since a
+        stored selection can predate a change at the provider. A provider may also prepare
+        the selection here before it is stored; that work must be safe to repeat, since a
+        refused save is sent again.
+        """
+        return
 
     def dataset_name(self, credential: IntegrationCredential) -> str | None:
         """Return the provider dataset to delete on an opted-in disconnect."""
         return None
+
+    def data_deleted_after(self, credential: IntegrationCredential) -> datetime | None:
+        """When the data of a connection the provider ended is deleted, if that is scheduled.
+
+        Default ``None``: an ended connection keeps its data. Slack schedules a deletion 14
+        days after an uninstall; the connection status shows it so the page can warn the
+        owner before it happens.
+        """
+        return None
+
+    def data_deleted_at(self, credential: IntegrationCredential) -> datetime | None:
+        """When the scheduled deletion of an ended connection's data ran, if it did.
+
+        Default ``None``. With :meth:`data_deleted_after` it tells the owner whether the
+        data is about to go or is gone.
+        """
+        return None
+
+    async def forget_related_data(self, credential: IntegrationCredential, user: User) -> None:
+        """Delete what the provider's app stored for ``user`` outside ``dataset_name``.
+
+        Called on an opted-in disconnect, after the dataset is deleted. Default
+        no-op. Override where the app writes memory of its own (Slack's remembered
+        messages); delete only what ``user`` owns.
+        """
+        return
 
     async def revoke_remote(self, credential: IntegrationCredential) -> None:
         """Best-effort remote token revoke, called on disconnect.

@@ -7,6 +7,7 @@ from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.modules.chunking.models.DltRow import DltRow
+from cognee.modules.engine.models.node_set import NodeSet
 from cognee.modules.graph.cognee_graph.CogneeGraph import CogneeGraph
 from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge
 from cognee.modules.graph.exceptions.exceptions import EntityNotFoundError
@@ -127,6 +128,7 @@ async def get_memory_fragment(
 async def _get_top_triplet_importances(
     memory_fragment: CogneeGraph | None,
     vector_search: NodeEdgeVectorSearch,
+    queries: list[str],
     properties_to_project: list[str] | None,
     node_type: type | None,
     node_name: list[str] | None,
@@ -144,8 +146,9 @@ async def _get_top_triplet_importances(
     """Creates memory fragment (if needed), maps distances, and calculates top triplet importances.
 
     Args:
+        queries: The query, or the batch in its order; edges are scored against their words.
         query_list_length: Number of queries in batch mode (None for single-query mode).
-            When None, node_distances/edge_distances are flat lists; when set, they are list-of-lists.
+            When None, node_distances are flat lists; when set, they are list-of-lists.
         graph_engine: Optional pre-created graph engine to pass through to
             ``get_memory_fragment()``.
         neighborhood_depth: If set, extract a k-hop neighborhood around seed nodes
@@ -212,9 +215,7 @@ async def _get_top_triplet_importances(
     await memory_fragment.map_vector_distances_to_graph_nodes(
         node_distances=vector_search.node_distances, query_list_length=query_list_length
     )
-    await memory_fragment.map_vector_distances_to_graph_edges(
-        edge_distances=vector_search.edge_distances, query_list_length=query_list_length
-    )
+    memory_fragment.map_node_distances_to_graph_edges(queries)
 
     # After projection and distance mapping so the weights land on the nodes
     # that actually made it into the fragment.
@@ -245,6 +246,7 @@ async def brute_force_triplet_search(
     neighborhood_depth: int | None = None,
     neighborhood_seed_top_k: int | None = 10,
     personal_weights: dict[str, float] | None = None,
+    pinned_node_ids: dict[str, list[str]] | None = None,
 ) -> list[Edge] | list[list[Edge]]:
     """
     Performs a brute force search to retrieve the top triplets from the graph.
@@ -264,13 +266,17 @@ async def brute_force_triplet_search(
         feedback_influence (float): Weight of feedback influence in range [0, 1]
         personal_weights (Optional[Dict[str, float]]): Per-node prefers weights
             (node id -> weight in [0, 1]) that nudge triplet ranking for the active user.
+        pinned_node_ids (Optional[Dict[str, List[str]]]): Node ids to treat as exact
+            vector hits, keyed by collection name (e.g. ontology concepts the query
+            resolved to). They join the projection seeds and rank ahead of embedding
+            hits. Single-query mode only; ignored in batch mode.
 
     Returns:
         List[Edge]: The top triplet results for single query mode (flat list).
         List[List[Edge]]: List of top triplet results (one per query) for batch mode (list-of-lists).
 
     Note:
-        In single-query mode, node_distances and edge_distances are stored as flat lists.
+        In single-query mode, node_distances are stored as flat lists.
         In batch mode, they are stored as list-of-lists (one list per query).
     """
     is_query_valid, msg = validate_queries(query, query_batch)
@@ -309,12 +315,8 @@ async def brute_force_triplet_search(
         else:
             # Copy so the caller's list is never mutated. Callers such as
             # TripletSearchContextProvider pass a persistent ``self.collections``
-            # that is shared across concurrent per-entity searches; appending the
-            # edge collection in place would leak into that shared list.
+            # that is shared across concurrent per-entity searches.
             collections = list(collections)
-
-        if "EdgeType_relationship_name" not in collections:
-            collections.append("EdgeType_relationship_name")
 
         otel_span.set_attribute("cognee.retrieval.collection_count", len(collections))
         otel_span.set_attribute(COGNEE_VECTOR_COLLECTION, ", ".join(collections))
@@ -325,19 +327,63 @@ async def brute_force_triplet_search(
 
             vector_search = NodeEdgeVectorSearch(vector_engine=vector_engine)
 
+            ids_by_collection = None
+            vector_node_name = node_name
+            # A typed scope is fixed by the graph, so its triplets stay eligible (with
+            # missing-distance penalties) even when no vector matches.
+            typed_scope = bool(
+                node_type is not None
+                and not issubclass(node_type, NodeSet)
+                and node_name
+                and memory_fragment is None
+                and neighborhood_depth is None
+            )
+            if typed_scope:
+                if await vector_search.supports_id_scoring():
+                    # This scope is fixed by the graph, not by vector seeds. Resolve it
+                    # first so unrelated vectors never enter scoring.
+                    memory_fragment = await get_memory_fragment(
+                        properties_to_project=properties_to_project,
+                        node_type=node_type,
+                        node_name=node_name,
+                        node_name_filter_operator=node_name_filter_operator,
+                        triplet_distance_penalty=triplet_distance_penalty,
+                        feedback_influence=feedback_influence,
+                        graph_engine=graph_engine,
+                    )
+                    if not memory_fragment.nodes:
+                        return [[] for _ in range(query_list_length)] if query_list_length else []
+                    node_ids = [str(node_id) for node_id in memory_fragment.nodes]
+                    ids_by_collection = {collection: node_ids for collection in collections}
+                else:
+                    # Fallback for engines without ``score_by_ids``: the vector
+                    # ``node_name`` filter selects NodeSet membership, which a typed
+                    # scope never has, so forwarding it matches nothing and every
+                    # scoped node takes the distance penalty. Scan the collections
+                    # unfiltered (``wide_search_limit`` is already None here); the
+                    # distances are mapped onto the projected scope only.
+                    vector_node_name = None
+
             await vector_search.embed_and_retrieve_distances(
                 query=None if query_list_length else query,
                 query_batch=query_batch if query_list_length else None,
                 collections=collections,
                 wide_search_limit=wide_search_limit,
-                node_name=node_name,
+                node_name=vector_node_name,
                 node_name_filter_operator=node_name_filter_operator,
+                ids_by_collection=ids_by_collection,
             )
 
             if query_batch is not None:
                 otel_span.set_attribute("cognee.retrieval.batch_size", len(query_batch))
+            elif pinned_node_ids:
+                vector_search.pin_node_ids(pinned_node_ids)
+                otel_span.set_attribute(
+                    "cognee.retrieval.pinned_node_count",
+                    sum(len(ids) for ids in pinned_node_ids.values()),
+                )
 
-            if not vector_search.has_results():
+            if not vector_search.has_results() and not typed_scope:
                 otel_span.set_attribute(COGNEE_VECTOR_RESULT_COUNT, 0)
                 otel_span.set_attribute(COGNEE_RESULT_SUMMARY, "No vector results found")
                 return [[] for _ in range(query_list_length)] if query_list_length else []
@@ -345,6 +391,7 @@ async def brute_force_triplet_search(
             results = await _get_top_triplet_importances(
                 memory_fragment,
                 vector_search,
+                query_batch if query_list_length else [query],
                 properties_to_project,
                 node_type,
                 node_name,

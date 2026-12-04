@@ -21,6 +21,12 @@ except ModuleNotFoundError:
     HAS_PGVECTOR = False
 
 
+def _vector_type():
+    from pgvector.sqlalchemy import Vector
+
+    return Vector(3)
+
+
 class _DummyEmbeddingEngine:
     def get_vector_size(self):
         return 3
@@ -74,10 +80,25 @@ class _FakeLanceCollection:
     async def count_rows(self):
         return len(self.results)
 
+    async def schema(self):
+        # The tests' vectors have three numbers, the dummy embedding engine's length.
+        import pyarrow as pa
+
+        return pa.schema([pa.field("vector", pa.list_(pa.float16(), 3))])
+
     def vector_search(self, _query_vector):
         query = _FakeLanceQuery(self.results)
         self.queries.append(query)
         return query
+
+
+class _FakeColumns:
+    def __init__(self, columns):
+        self._columns = list(columns)
+        self.vector = self._columns[-1]
+
+    def __getitem__(self, index):
+        return self._columns[index]
 
 
 class _FakeSession:
@@ -89,8 +110,17 @@ class _FakeSession:
 
 
 class _FakeQuery:
+    """A select: every call returns it; ``subquery`` gives the candidate rows of the
+    index path, whose columns are the selected ones."""
+
+    def __init__(self, columns=()):
+        self.columns = columns
+
     def where(self, *_args, **_kwargs):
         return self
+
+    def subquery(self, *_args, **_kwargs):
+        return SimpleNamespace(c=_FakeColumns(self.columns))
 
     def order_by(self, *_args, **_kwargs):
         return self
@@ -184,19 +214,19 @@ async def test_lancedb_search_never_selects_vector_column(include_payload, node_
 async def test_pgvector_search_returns_raw_distance(monkeypatch):
     import cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter as pg_module
 
-    monkeypatch.setattr(pg_module, "select", lambda *args, **kwargs: _FakeQuery())
+    monkeypatch.setattr(pg_module, "select", lambda *args, **kwargs: _FakeQuery(args))
 
     adapter = PGVectorAdapter.__new__(PGVectorAdapter)
     adapter.embedding_engine = _DummyEmbeddingEngine()
-    # No pgvector version: the exact-scan path (the index path is covered in
-    # test_pgvector_hnsw_index.py and the pgvector integration test).
     adapter._pgvector_version = AsyncMock(return_value=None)
     adapter.get_table = AsyncMock(
         return_value=SimpleNamespace(
             c=SimpleNamespace(
                 id="id_col",
                 vector=SimpleNamespace(
-                    cosine_distance=lambda _v: SimpleNamespace(label=lambda _l: "x")
+                    cosine_distance=lambda _v: SimpleNamespace(label=lambda _l: "x"),
+                    # Search reads the column's type: a ``vector`` collection here.
+                    type=_vector_type(),
                 ),
             )
         )
@@ -235,20 +265,18 @@ async def test_pgvector_search_never_selects_vector_column(monkeypatch, include_
 
     def _select(*columns, **_kwargs):
         selected.append(columns)
-        return _FakeQuery()
+        return _FakeQuery(columns)
 
     monkeypatch.setattr(pg_module, "select", _select)
 
     distance = SimpleNamespace(label=lambda _l: "distance_col")
-    vector_col = SimpleNamespace(cosine_distance=lambda _v: distance)
+    vector_col = SimpleNamespace(cosine_distance=lambda _v: distance, type=_vector_type())
     table = SimpleNamespace(
         c=SimpleNamespace(id="id_col", payload="payload_col", vector=vector_col)
     )
 
     adapter = PGVectorAdapter.__new__(PGVectorAdapter)
     adapter.embedding_engine = _DummyEmbeddingEngine()
-    # No pgvector version: the exact-scan path (the index path is covered in
-    # test_pgvector_hnsw_index.py and the pgvector integration test).
     adapter._pgvector_version = AsyncMock(return_value=None)
     adapter.get_table = AsyncMock(return_value=table)
     adapter.get_async_session = lambda: _AsyncContextManager(
@@ -265,7 +293,11 @@ async def test_pgvector_search_never_selects_vector_column(monkeypatch, include_
     )
 
     assert len(results) == 1
-    assert all(table not in columns and vector_col not in columns for columns in selected)
+    # Without a node-set filter the candidates of the 1-bit index are re-ranked on their
+    # stored vectors inside the statement: the vector is selected in the candidate
+    # subquery only, never in what the rows bring back.
+    assert all(table not in columns for columns in selected)
+    assert vector_col not in selected[-1]
     expected = ("id_col", "payload_col") if include_payload else ("id_col",)
     assert selected[-1] == (*expected, "distance_col")
     assert results[0].payload == ({"text": "x"} if include_payload else None)

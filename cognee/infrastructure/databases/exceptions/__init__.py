@@ -21,5 +21,8 @@ from .exceptions import (
     SessionParameterValidationError,
     DatabaseCredentialsError,
     Neo4jMultiDatabaseSupportError,
+    PostgresGraphLayoutError,
+    PostgresGraphPreviousLayoutError,
     TursoDatabaseInUseError,
+    DatabaseOnObjectStoreError,
 )

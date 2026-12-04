@@ -45,6 +45,7 @@ def _unified(vector):
         vector=vector,
         graph=SimpleNamespace(
             is_empty=AsyncMock(return_value=False),
+            get_filtered_graph_data=AsyncMock(return_value=([], [])),
             get_neighborhood=AsyncMock(return_value=([], [])),
         ),
     )
@@ -153,7 +154,6 @@ async def test_a_dataset_without_dlt_rows_searches_only_the_document_collections
         "DocumentChunk_text",
         "TextSummary_text",
         "Entity_name",
-        "EdgeType_relationship_name",
     }
 
 

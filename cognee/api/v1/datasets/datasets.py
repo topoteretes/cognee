@@ -6,6 +6,7 @@ from cognee.api.v1.exceptions import DataDeletionIncompleteError
 from cognee.context_global_variables import set_database_global_context_variables
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.locks import dataset_lock
+from cognee.modules.conflicts.methods import retire_forgotten_decisions
 from cognee.modules.data.content_hash import compute_content_hash, normalize_content_hash
 from cognee.modules.data.exceptions.exceptions import UnauthorizedDataAccessError
 from cognee.modules.data.methods import (
@@ -30,6 +31,7 @@ from cognee.modules.pipelines.operations.get_pipeline_status import (
     get_pipeline_progress,
     get_pipeline_status,
 )
+from cognee.modules.provenance.tombstones import tombstone_data_item, tombstone_dataset
 from cognee.modules.users.exceptions import PermissionDeniedError
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
@@ -106,12 +108,30 @@ async def _invalidate_sessions_for_deleted_data_nonfatal(
         )
 
 
-async def _delete_dataset_if_empty(dataset, requested: bool) -> bool:
+async def _retire_forgotten_decisions(
+    dataset, user, deleted_elements: DeletedGraphElements
+) -> DeletedGraphElements:
+    """Delete conflict decisions whose chosen fact went with the deleted data.
+
+    Returns ``deleted_elements`` plus the retired decision nodes, for session
+    invalidation; the receipt keeps counting only the data's own elements. Not
+    best-effort: a kept decision would go on presenting the deleted fact as the
+    accepted one, so a failure fails the delete before the Data row is removed.
+    """
+    retired = await retire_forgotten_decisions(dataset, user)
+    return DeletedGraphElements(
+        node_ids=deleted_elements.node_ids | retired,
+        edge_ids=deleted_elements.edge_ids,
+        owned=deleted_elements.owned,
+    )
+
+
+async def _delete_dataset_if_empty(dataset, requested: bool, user: User) -> bool:
     """Drop ``dataset`` when the caller asked for it and no Data row is left.
 
     One count query, never a listing: the receipt only needs to know whether
     the dataset went away. As in ``empty_dataset``, the dataset's search
-    history goes first, then the dataset.
+    history goes first, then the dataset, then its audit-ledger tombstones.
     """
     if not requested or await has_dataset_data(dataset.id):
         return False
@@ -120,6 +140,7 @@ async def _delete_dataset_if_empty(dataset, requested: bool) -> bool:
 
     await delete_dataset_search_history(dataset.id)
     await delete_dataset(dataset)
+    await tombstone_dataset(dataset.id, user=user)
     return True
 
 
@@ -181,8 +202,17 @@ class datasets:
     """
     Dataset management namespace for Cognee.
 
-    All methods are static and provide operations for listing, inspecting,
-    and deleting datasets and the data items within them.
+    Datasets are the unit that ``add()`` fills, ``cognify()`` processes and
+    search reads. These static methods inspect what is stored (datasets, data
+    rows, content lookups, SPARQL over the graph), report pipeline progress,
+    and delete data. Run locally, every method that takes ``user`` falls
+    back to the default user when it is omitted and checks that user's
+    dataset permission (read to inspect, delete to remove) before touching
+    anything. Deletes take the same per-dataset lock as pipeline runs, so
+    they wait for an in-flight ``cognify()`` in this process instead of racing
+    it (the lock does not reach other processes or workers), and they
+    also clean up what was derived from the data: graph elements and session
+    memory, plus search history when the whole dataset is removed.
 
     Example:
         ```python
@@ -201,6 +231,13 @@ class datasets:
 
     @staticmethod
     async def list_datasets(user: User | None = None):
+        """Return every dataset the user can read in their current tenant.
+
+        Includes datasets reached through direct grants, the agents the user
+        created, and their tenant and roles; empty when there are none. The
+        returned ``Dataset`` ids are what the other methods here, and
+        ``search()``'s ``dataset_ids``, take.
+        """
         if user is None:
             user = await get_default_user()
 
@@ -208,10 +245,23 @@ class datasets:
 
     @staticmethod
     def discover_datasets(directory_path: str):
+        """Name the datasets a local directory tree maps to; nothing is stored.
+
+        Each subdirectory that holds files is one dataset, named by its path
+        with ``.`` between levels (``reports/2024`` -> ``"reports.2024"``).
+        Files directly under ``directory_path`` map to the name ``None``.
+        """
         return list(discover_directory_datasets(directory_path).keys())
 
     @staticmethod
     async def list_data(dataset_id: UUID, user: User | None = None):
+        """Return every data item in a dataset, newest first.
+
+        Each row carries the ``id`` that ``delete_data`` takes and the
+        ``content_hash`` that ``find_data`` matches on. Requires read access:
+        a dataset the user cannot read raises ``PermissionDeniedError``.
+        Routes to the remote instance when connected via ``serve()``.
+        """
         # Route to the remote instance when connected via serve(): the dataset
         # lives on the server, so the local store would report it missing.
         # Rows are parsed through the same DTO the server serializes them
@@ -254,6 +304,8 @@ class datasets:
         ``SPARQL_MAX_GRAPH_NODES`` raise ``SparqlGraphTooLargeError`` and a
         query over ``SPARQL_QUERY_TIMEOUT_SECONDS`` raises
         ``SparqlQueryTimeoutError`` (all in ``cognee.modules.graph.rdf``).
+        ``SERVICE``, ``FROM`` and ``FROM NAMED`` raise
+        ``SparqlExternalAccessNotAllowedError``.
 
         Routes to the remote instance when connected via ``serve()``, like
         ``list_data``; there the server's limits apply and a refused query
@@ -356,6 +408,10 @@ class datasets:
 
     @staticmethod
     async def has_data(dataset_id: str, user: User | None = None) -> bool:
+        """Whether the dataset holds any data item, without listing them.
+
+        Requires read access, like ``list_data``; always runs locally.
+        """
         if not user:
             user = await get_default_user()
 
@@ -365,6 +421,16 @@ class datasets:
 
     @staticmethod
     async def get_status(dataset_ids: list[UUID], pipeline_names: list[str] | None = None) -> dict:
+        """Status of each dataset's latest pipeline run, keyed by dataset id string.
+
+        Use it to poll a background ``cognify()`` until the dataset is ready
+        to search. With no ``pipeline_names`` it reports
+        ``cognify_pipeline`` as ``{dataset_id: status}``; one name keeps that
+        flat shape, several give ``{dataset_id: {pipeline_name: status}}``.
+        A dataset with no run of a pipeline has no entry for it. Does not
+        check permissions. For a single readiness answer per dataset, see
+        ``get_memory_status``.
+        """
         return await _fan_out_by_pipeline(dataset_ids, pipeline_names, get_pipeline_status)
 
     @staticmethod
@@ -372,14 +438,41 @@ class datasets:
         dataset_ids: list[UUID], pipeline_names: list[str] | None = None
     ) -> dict:
         """Same flat-or-nested shape as get_status, but each value is
-        {status, progress} instead of a bare status. A separate method
-        rather than a flag on get_status, so get_status's response shape
-        never depends on how it was called.
+        {status, progress} instead of a bare status. ``progress`` is the
+        in-flight snapshot written as items and stages complete; it is present
+        only while a run is in progress, and ``None`` otherwise (not started
+        yet, or already finished).
+        A separate method rather than a flag on get_status, so get_status's
+        response shape never depends on how it was called.
         """
         return await _fan_out_by_pipeline(dataset_ids, pipeline_names, get_pipeline_progress)
 
     @staticmethod
+    async def get_memory_status(dataset_ids: list[UUID]) -> dict:
+        """The memory state of each dataset: ``{dataset_id: MemoryStatus}``.
+
+        Folds the latest indexing and cognify runs into one answer (``state``,
+        ``search_level``, ``searchable``, ``graph_ready``, ``message``, the
+        per-pipeline statuses and the failure cause); see
+        ``cognee.modules.cognify.memory_status``. Every requested dataset gets
+        an entry, ``empty`` when nothing ran on it.
+        """
+        from cognee.modules.cognify.memory_status import get_memory_status
+
+        return await get_memory_status(dataset_ids)
+
+    @staticmethod
     async def empty_dataset(dataset_id: UUID, user: User | None = None):
+        """Delete a dataset with everything derived from it.
+
+        Removes, in order: every user's search history on the dataset, its
+        graph elements, the session memory attributed to it, the dataset
+        record with its data rows, and (when ``PROVENANCE_TRACKING`` recorded
+        them) its items in the audit ledger. A failed search-history purge
+        stops the delete before anything else is removed, so it can be
+        retried; a failed session cleanup is logged and does not fail it.
+        Requires delete permission, else ``PermissionDeniedError``.
+        """
         from cognee.modules.data.methods import delete_data, delete_dataset
         from cognee.modules.search.operations import delete_dataset_search_history
 
@@ -415,6 +508,11 @@ class datasets:
             # delete_dataset removes the dataset's scoped Data rows
             # (files refcounted by raw_data_location) with the record.
             result = await delete_dataset(dataset)
+
+            # Last, once the rows are gone: the audit ledger retracts every
+            # data item of the dataset (a no-op unless PROVENANCE_TRACKING
+            # recorded them). It raises when the tombstones cannot be written.
+            await tombstone_dataset(dataset.id, user=user)
 
         return result
 
@@ -501,12 +599,20 @@ class datasets:
                         deleted_elements = await delete_data_nodes_and_edges(
                             dataset_id, data_id, user.id
                         )
-                        if deleted_elements.node_ids or deleted_elements.edge_ids:
+                        invalidated = await _retire_forgotten_decisions(
+                            dataset, user, deleted_elements
+                        )
+                        if invalidated.node_ids or invalidated.edge_ids:
                             await _invalidate_sessions_for_deleted_data_nonfatal(
-                                dataset.id, deleted_elements, user.id
+                                dataset.id, invalidated, user.id
                             )
+                        # No Data row, so the document is gone. A ledger row
+                        # still live for the id (a delete whose tombstone
+                        # could not be written, or an id that only ever owned
+                        # graph elements) is retracted here.
+                        await tombstone_data_item(dataset_id, data_id, user=user)
                         dataset_deleted = await _delete_dataset_if_empty(
-                            dataset, delete_dataset_if_empty
+                            dataset, delete_dataset_if_empty, user
                         )
 
                     return _delete_data_receipt(
@@ -521,6 +627,10 @@ class datasets:
 
                 if str(data.dataset_id) != str(dataset_id):
                     raise UnauthorizedDataAccessError(f"Data {data_id} not accessible.")
+
+                from cognee.tasks.code_graph.code_repo import is_code_repo_sourced
+
+                was_code_repo = is_code_repo_sourced(data)
 
                 async with set_database_global_context_variables(dataset_id, dataset.owner_id):
                     # Delete mode is exclusive: ledger rows imply the relational-ledger
@@ -548,19 +658,37 @@ class datasets:
                             deleted_elements = DeletedGraphElements()
 
                     await _invalidate_sessions_for_deleted_data_nonfatal(
-                        dataset.id, deleted_elements, user.id
+                        dataset.id,
+                        await _retire_forgotten_decisions(dataset, user, deleted_elements),
+                        user.id,
                     )
 
-                    await delete_data(data, dataset_id)
+                    await delete_data([data], dataset_id, user)
 
                     # Observe the outcome, don't assume it: a row that survived
                     # the delete must never come back as a success receipt.
                     if await has_data(dataset.id, data_id):
                         raise DataDeletionIncompleteError(data_id, dataset.id)
+                    # The row is checked to be gone, so the audit ledger can
+                    # say so (a no-op unless PROVENANCE_TRACKING recorded the
+                    # item). Written last: a delete that failed above leaves
+                    # the ledger row live. It raises when it cannot be written,
+                    # and deleting the same id again writes it.
+                    await tombstone_data_item(dataset_id, data_id, user=user)
                     # Search history first, then the dataset (see the helper).
                     dataset_deleted = await _delete_dataset_if_empty(
-                        dataset, delete_dataset_if_empty
+                        dataset, delete_dataset_if_empty, user
                     )
+
+                # A dataset's code repositories are extracted together, so the
+                # ones that remain still describe the deleted one: mark them
+                # for re-extraction by the next cognify() of the dataset.
+                if not dataset_deleted and was_code_repo:
+                    from cognee.tasks.code_graph.cluster import (
+                        mark_dataset_code_repos_for_rebuild,
+                    )
+
+                    await mark_dataset_code_repos_for_rebuild(dataset)
 
             return _delete_data_receipt(
                 dataset_id=dataset.id,
@@ -573,6 +701,7 @@ class datasets:
 
     @staticmethod
     async def delete_all(user: User | None = None):
+        """Run ``empty_dataset`` on every dataset the user may delete, one at a time."""
         if not user:
             user = await get_default_user()
 

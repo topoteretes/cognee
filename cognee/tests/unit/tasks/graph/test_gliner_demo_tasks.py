@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from cognee.modules.chunking.models import DocumentChunk
+from cognee.modules.chunking.TextChunker import TextChunker
 from cognee.modules.data.processing.document_types import AudioDocument, ImageDocument, TextDocument
 from cognee.modules.search.types import SearchType
 from cognee.shared.data_models import KnowledgeGraph
@@ -398,7 +399,9 @@ async def test_gliner_demo_tasks_reuse_configured_ontology_resolver():
             chunk_size=512,
         )
     schema = tasks[1].default_params["kwargs"]["schema"]
-    extraction_config = tasks[3].default_params["kwargs"]["config"]
+    extraction_config = next(
+        t for t in tasks if t.executable.__name__ == "extract_graph_and_summarize_with_gliner"
+    ).default_params["kwargs"]["config"]
 
     assert set(schema.entity_types) == {"person", "software_company"}
     assert extraction_config["ontology_config"]["ontology_resolver"] is resolver
@@ -645,6 +648,7 @@ async def test_schema_is_prepared_once_per_document():
             documents,
             schema=GlinerSchema(),
             max_chunk_size=512,
+            chunker=TextChunker,
         )
 
     assert result is documents
@@ -674,7 +678,7 @@ async def test_schema_sketch_is_bounded_while_reading_document():
         ) as make_sketch,
     ):
         await tasks_module.prepare_gliner_schema(
-            [document], schema=GlinerSchema(), max_chunk_size=512
+            [document], schema=GlinerSchema(), max_chunk_size=512, chunker=TextChunker
         )
 
     assert make_sketch.call_count == len(parts)
@@ -692,7 +696,9 @@ async def test_explicit_schema_is_attached_without_reading_or_probing():
         name="people.txt", raw_data_location="people.txt", external_metadata=None
     )
     with patch.object(tasks_module, "get_extractor", side_effect=AssertionError):
-        await tasks_module.prepare_gliner_schema([document], schema=schema, max_chunk_size=512)
+        await tasks_module.prepare_gliner_schema(
+            [document], schema=schema, max_chunk_size=512, chunker=TextChunker
+        )
     assert document._gliner_schema is schema
     assert "_gliner_schema" not in document.model_dump()
 
@@ -709,7 +715,7 @@ async def test_schema_preparation_rejects_raw_media(document_class, mime_type):
 
     with pytest.raises(ValueError, match="requires stored text"):
         await tasks_module.prepare_gliner_schema(
-            [document], schema=GlinerSchema({"person": ""}), max_chunk_size=512
+            [document], schema=GlinerSchema({"person": ""}), max_chunk_size=512, chunker=TextChunker
         )
 
 
@@ -750,13 +756,14 @@ async def test_get_gliner_demo_tasks_shape():
         patch.object(tasks_module, "resolve_chunk_size", AsyncMock(return_value=512)),
     ):
         tasks = await get_gliner_demo_tasks(
-            ["person"], ["works_for"], chunks_per_batch=7, stats=stats
+            ["person"], ["works_for"], chunks_per_batch=7, stats=stats, early_chunk_indexing=True
         )
 
     assert [t.executable.__name__ for t in tasks] == [
         "classify_documents",
         "prepare_gliner_schema",
         "extract_chunks_from_documents",
+        "find_indexed_chunks",
         "extract_graph_and_summarize_with_gliner",
         "add_data_points",
     ]
@@ -764,16 +771,17 @@ async def test_get_gliner_demo_tasks_shape():
     assert schema_task.default_params["kwargs"]["max_chunk_size"] == 512
     assert schema_task.default_params["kwargs"]["schema"].entity_types == {"person": ""}
     assert tasks[2].default_params["kwargs"]["max_chunk_size"] == 512
-    extraction = tasks[3]
+    assert tasks[3].task_config["batch_size"] == 7
+    extraction = tasks[4]
     assert extraction.task_config["batch_size"] == 7
     assert extraction.default_params["kwargs"]["stats"] is stats
-    assert tasks[4].task_config["batch_size"] == 7
+    assert tasks[5].task_config["batch_size"] == 7
     # No task in this list calls an LLM, so run_pipeline derives needs_llm=False.
     assert all(t.needs_llm is False for t in tasks)
 
 
 @pytest.mark.asyncio
-async def test_get_gliner_demo_tasks_appends_provenance_after_storage():
+async def test_get_gliner_demo_tasks_ledger_is_never_a_task():
     with patch.object(tasks_module, "require_gliner2"):
         tasks = await get_gliner_demo_tasks(
             ["person"],
@@ -781,10 +789,10 @@ async def test_get_gliner_demo_tasks_appends_provenance_after_storage():
             chunk_size=512,
         )
 
-    assert [task.executable.__name__ for task in tasks][-2:] == [
-        "add_data_points",
-        "record_provenance",
-    ]
+    names = [task.executable.__name__ for task in tasks]
+    assert names[-1] == "add_data_points"
+    # The ledger is written by add_data_points itself, never as a task.
+    assert "record_provenance" not in names
 
 
 @pytest.mark.asyncio
@@ -874,10 +882,11 @@ async def test_cognify_extractor_argument_selects_the_gliner_task_list():
     with patch.object(tasks_module, "require_gliner2"):
         tasks = await _cognify_standard_tasks(extractor="gliner_demo")
     names = _task_names(tasks)
-    assert names[:5] == [
+    assert names[:6] == [
         "classify_documents",
         "prepare_gliner_schema",
         "extract_chunks_from_documents",
+        "find_indexed_chunks",
         "extract_graph_and_summarize_with_gliner",
         "add_data_points",
     ]

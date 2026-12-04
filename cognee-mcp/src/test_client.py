@@ -4,12 +4,13 @@
 import asyncio
 import logging
 import os
-import re
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+from cognee.modules.preflight import llm_available
 
 logger = logging.getLogger(__name__)
 
@@ -178,20 +179,11 @@ class CogneeTestClient:
 
     @staticmethod
     def _forget_ids(recall_text: str, needle: str) -> dict[str, str]:
-        """The data_id and dataset_id recall printed for the hit that contains needle.
-
-        A chunk hit carries both on a `refs:` line under it. The default answer
-        cites the data_id in its `Evidence:` line and the dataset_id on the
-        `dataset:` line that ends the hit.
-        """
+        """The data_id and dataset_id on the first `refs:` line of the hit containing needle."""
         lines = recall_text.splitlines()
         for index, line in enumerate(lines):
             if needle not in line:
                 continue
-            ids = {}
-            cited = re.search(r"data_id: ([0-9a-f-]{36})", line)
-            if cited:
-                ids["data_id"] = cited.group(1)
             for following in lines[index + 1 :]:
                 following = following.strip()
                 if following.startswith("["):
@@ -200,9 +192,6 @@ class CogneeTestClient:
                     return dict(
                         part.split("=", 1) for part in following[len("refs: ") :].split(", ")
                     )
-                dataset = re.search(r"^dataset: .*dataset_id=([0-9a-f-]{36})\)?$", following)
-                if dataset and "data_id" in ids:
-                    return {**ids, "dataset_id": dataset.group(1)}
         raise AssertionError(f"No forget ids for the hit containing {needle!r}: {recall_text}")
 
     async def test_forget_one_memory(self, search_type: str | None):
@@ -290,7 +279,17 @@ class CogneeTestClient:
         await self.test_tool_discovery()
         await self.test_hidden_tool_is_still_callable()
         await self.test_memory_tools()
-        await self.test_forget_one_memory(search_type=None)
+        # Default recall cites the forget ids in an LLM-written answer; without
+        # an LLM it returns the prompt instead, which cites nothing.
+        if llm_available():
+            await self.test_forget_one_memory(search_type=None)
+        elif os.getenv("CI_HAS_SECRETS") == "true":
+            self.test_results["forget_one_memory_default"] = {
+                "status": "FAIL",
+                "error": "no LLM available although CI has secrets",
+            }
+        else:
+            print("\nSkipping forget of a single recalled memory (default recall): no LLM")
         await self.test_forget_one_memory(search_type="CHUNKS")
         self.print_test_summary()
 

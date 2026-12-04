@@ -13,10 +13,15 @@ from cognee.modules.retrieval.hybrid.merge import merge_hybrid_results
 from cognee.modules.retrieval.utils import conflict_context
 from cognee.modules.retrieval.utils.conflict_context import ChunkConflicts
 
+# A vector store without ``score_by_ids``: edges keep the entity hits' distances only.
+NO_ID_SCORING = SimpleNamespace()
+
 
 @pytest.fixture
 def graph():
     graph = AsyncMock()
+    graph.get_filtered_graph_data.return_value = ([], [])
+    graph.count_relations.return_value = {}
     graph.get_neighborhood.return_value = (
         [
             (
@@ -24,13 +29,12 @@ def graph():
                 {
                     "name": "Acme",
                     "description": "Bob leads\n Acme now.",
-                    "conflicts_reviewed_at": "2026-01-10",
                     "belongs_to_set": ["team"],
                 },
             ),
             ("company", {"name": "company", "type": "EntityType"}),
-            ("alice", {"name": "Alice", "belongs_to_set": ["team"]}),
-            ("bob", {"name": "Bob", "belongs_to_set": ["team"]}),
+            ("alice", {"name": "Alice", "type": "Entity", "belongs_to_set": ["team"]}),
+            ("bob", {"name": "Bob", "type": "Entity", "belongs_to_set": ["team"]}),
             (
                 "f1",
                 {
@@ -69,13 +73,18 @@ def graph():
 
 
 @pytest.mark.asyncio
-async def test_hybrid_hydrates_reviewed_description_and_types_before_rendering(graph):
+async def test_hybrid_hydrates_type_and_conflicts_and_hides_a_disputed_entity_description(graph):
     entities, _ = await build_entities(
-        graph, [{"id": "acme", "text": "Acme", "type": "IndexSchema"}], 3
+        graph,
+        [{"id": "acme", "text": "Acme", "type": "IndexSchema"}],
+        3,
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
     )
     entity = entities[0]
     assert entity["type"] == "company"
-    assert entity["description"] == "Bob leads Acme now."
+    assert "description" not in entity
     assert entity["conflicts"] == ["Bob succeeded Alice."]
     assert [edge["text"] for edge in entity["edges"]] == [
         "Acme -- is_a -- company",
@@ -83,17 +92,23 @@ async def test_hybrid_hydrates_reviewed_description_and_types_before_rendering(g
         "Alice leads Acme. [superseded; as of 2020-05-01]",
     ]
     context = format_hybrid_context("", {"entities": entities})
-    assert "### Acme (company)\nBob leads Acme now." in context
+    assert "### Acme (company)\n- Acme -- is_a -- company" in context
     assert context.endswith("## Fact conflicts\n- Bob succeeded Alice.")
 
 
 @pytest.mark.asyncio
 async def test_rank_cut_retains_a_relevant_superseded_fact(graph):
+    async def score_by_ids(collection_name, data_point_ids, query_vector):
+        distances = {"alice": 0.1, "bob": 0.9}
+        return [SimpleNamespace(id=i, score=distances[i]) for i in data_point_ids]
+
     entities, _ = await build_entities(
         graph,
         [{"id": "acme", "name": "Acme"}],
         2,
-        edge_ranks={str(EdgeType.id_for("Alice leads Acme.")): 0},
+        vector_engine=SimpleNamespace(score_by_ids=AsyncMock(side_effect=score_by_ids)),
+        query="",
+        query_vector=[1.0],
     )
     bullets = [edge["text"] for edge in entities[0]["edges"]]
     assert len(bullets) == 2
@@ -104,20 +119,36 @@ async def test_rank_cut_retains_a_relevant_superseded_fact(graph):
 @pytest.mark.asyncio
 async def test_nodeset_scope_hides_entity_description_and_entity_reached_conflicts(graph):
     entities, _ = await build_entities(
-        graph, [{"id": "acme", "name": "Acme"}], 5, node_name=["team"]
+        graph,
+        [{"id": "acme", "name": "Acme"}],
+        5,
+        node_name=["team"],
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
     )
-    assert entities[0]["description"] is None
+    assert "description" not in entities[0]
     assert not entities[0].get("conflicts")
     assert entities[0]["type"] == "company"
 
 
 @pytest.mark.asyncio
-async def test_unreviewed_description_is_not_presented(graph):
-    graph.get_neighborhood.return_value[0][0][1]["conflicts_reviewed_at"] = None
+async def test_description_is_not_shown_with_or_without_a_stored_conflict(graph):
+    hits = [{"id": "acme", "name": "Acme", "description": "old vector value"}]
     entities, _ = await build_entities(
-        graph, [{"id": "acme", "name": "Acme", "description": "old vector value"}], 0
+        graph, hits, 0, vector_engine=NO_ID_SCORING, query="", query_vector=[1.0]
     )
-    assert entities[0]["description"] is None
+    assert "description" not in entities[0]
+    nodes, edges = graph.get_neighborhood.return_value
+    graph.get_neighborhood.return_value = (
+        nodes,
+        [edge for edge in edges if edge[2] != "conflict_about"],
+    )
+    entities, _ = await build_entities(
+        graph, hits, 0, vector_engine=NO_ID_SCORING, query="", query_vector=[1.0]
+    )
+    context = format_hybrid_context("", {"entities": entities})
+    assert context == "## Relevant entities\n### Acme (company)"
 
 
 @pytest.mark.asyncio
@@ -128,12 +159,17 @@ async def test_scoped_fallback_cannot_expose_a_description_from_the_vector_paylo
         [{"id": "acme", "name": "Acme", "description": "unscoped description"}],
         0,
         node_name=["team"],
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
     )
-    assert entities[0]["description"] is None
+    assert "description" not in entities[0]
 
 
 @pytest.mark.asyncio
-async def test_chunk_attachment_supports_results_dicts_tuples_and_summary_sources(monkeypatch):
+async def test_chunk_attachment_supports_results_dicts_tuples_and_summary_sources(
+    monkeypatch, graph
+):
     lookup = AsyncMock(
         return_value={
             "c1": ChunkConflicts("Report", "2026-01-10T09:00:00Z", {"f2": "Second", "f1": "First"})

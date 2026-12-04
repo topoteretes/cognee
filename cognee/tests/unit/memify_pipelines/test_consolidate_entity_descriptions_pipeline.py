@@ -148,7 +148,7 @@ def test_format_edges_with_endpoints_ignores_incoming_is_a_edge():
 
 
 def test_format_edges_with_endpoints_keeps_outgoing_is_a_reported_target_first():
-    # The direction-preserving backends (neo4j, neptune, turso, postgres) put
+    # The direction-preserving backends (neo4j, turso, postgres) put
     # this node in the source slot for an outgoing edge; source_node_id agrees.
     node_id = "entity-1"
 
@@ -1295,7 +1295,7 @@ async def test_pipeline_wires_memify_tasks_dataset_and_user():
         patch(
             f"{module}.run_memify_tasks", new=AsyncMock(return_value={"status": "ok"})
         ) as memify_mock,
-        pytest.warns(DeprecationWarning, match="review_conflicts"),
+        pytest.warns(DeprecationWarning, match="reviews conflicts by default"),
     ):
         result = await consolidate_entity_descriptions_pipeline(user=user, dataset="ds-1")
 

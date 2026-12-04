@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import tempfile
 import threading
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -36,9 +35,12 @@ from cognee.infrastructure.databases.provenance.source_ref_state import (
     provenance_attach_inputs,
 )
 from cognee.infrastructure.databases.provenance.source_refs import (
+    data_source_ref_key_selector,
     get_dataset_id_from_source_ref_key,
     get_pipeline_run_id_from_source_run_ref,
     get_source_ref_key_from_source_run_ref,
+    make_chunk_source_ref_key_prefix,
+    make_source_ref_key,
 )
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.files.storage import get_file_storage
@@ -183,7 +185,9 @@ SET r.updated_at = TIMESTAMP(edge.updated_at),
 
 
 DEFAULT_KUZU_BUFFER_POOL_SIZE = 1 << 35  # 32 GB (must be a power of 2 for Kuzu)
-DEFAULT_KUZU_MAX_DB_SIZE = 1 << 35  # 32 GB (must be a power of 2 for Kuzu)
+# 128 GiB, the power of 2 nearest 100 GB (Ladybug rejects any other value). It is
+# address-space accounting, not an allocation, so a large cap costs nothing.
+DEFAULT_KUZU_MAX_DB_SIZE = 1 << 37
 
 # Graph provenance (COG-5522 Part 1). These four fields live in declared scalar
 # STRING columns on both Node and EDGE — never inside the JSON `properties` blob
@@ -331,6 +335,20 @@ def _json_string(value: Any) -> str:
     return text[1:-1] if len(text) >= 2 and text[0] == text[-1] == '"' else text
 
 
+def _decoded_json_text(value: Any) -> str | None:
+    """A json_extract result as text: a string unescaped, a number or boolean as
+    its JSON text, None for a JSON null or a missing property."""
+    if value is None or value == "":
+        return None
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if decoded is None:
+        return None
+    return decoded if isinstance(decoded, str) else str(value)
+
+
 class LadybugAdapter(GraphDBInterface):
     """
     Adapter for Ladybug graph database operations with improved consistency and async support.
@@ -435,8 +453,8 @@ class LadybugAdapter(GraphDBInterface):
             Maximum size of the Kuzu buffer pool in bytes.
         kuzu_max_db_size:
             Maximum on-disk database size in bytes. Configurable via the
-            ``KUZU_MAX_DB_SIZE`` env var (see ``GraphConfig``); some users
-            need this above the default 4 GB for large graphs.
+            ``KUZU_MAX_DB_SIZE`` env var (see ``GraphConfig``); must be a
+            power of 2. Defaults to 128 GiB.
         subprocess_mode:
             When True, the adapter runs in subprocess-proxy mode: the
             native ladybug.Database/Connection live in a dedicated worker
@@ -601,76 +619,61 @@ class LadybugAdapter(GraphDBInterface):
         )
 
         try:
-            if "s3://" in self.db_path:
-                with tempfile.NamedTemporaryFile(mode="w", delete=False) as temp_file:
-                    self.temp_graph_file = temp_file.name
+            # Ensure the parent directory exists before creating the database
+            db_dir = os.path.dirname(self.db_path)
 
-                run_sync(self.pull_from_s3())
+            # If db_path is just a filename, db_dir will be empty string
+            # In this case, use the directory containing the db_path or current directory
+            if not db_dir:
+                # If no directory in path, use the absolute path's directory
+                abs_path = os.path.abspath(self.db_path)
+                db_dir = os.path.dirname(abs_path)
 
+            file_storage = get_file_storage(db_dir)
+
+            run_sync(file_storage.ensure_directory_exists())
+
+            try:
                 self.db = Database(
-                    self.temp_graph_file,
+                    self.db_path,
                     buffer_pool_size=self.kuzu_buffer_pool_size,
                     max_num_threads=self.kuzu_num_threads,
                     max_db_size=self.kuzu_max_db_size,
                 )
-            else:
-                # Ensure the parent directory exists before creating the database
-                db_dir = os.path.dirname(self.db_path)
-
-                # If db_path is just a filename, db_dir will be empty string
-                # In this case, use the directory containing the db_path or current directory
-                if not db_dir:
-                    # If no directory in path, use the absolute path's directory
-                    abs_path = os.path.abspath(self.db_path)
-                    db_dir = os.path.dirname(abs_path)
-
-                file_storage = get_file_storage(db_dir)
-
-                run_sync(file_storage.ensure_directory_exists())
-
-                try:
-                    self.db = Database(
-                        self.db_path,
-                        buffer_pool_size=self.kuzu_buffer_pool_size,
-                        max_num_threads=self.kuzu_num_threads,
-                        max_db_size=self.kuzu_max_db_size,
+            except RuntimeError as e:
+                if "wal" in str(e).lower():
+                    wal_path = self.db_path + ".wal"
+                    logger.warning(
+                        "Corrupted WAL detected at %s — removing to recover. "
+                        "Uncommitted transactions from the previous session will be lost.",
+                        wal_path,
                     )
-                except RuntimeError as e:
-                    if "wal" in str(e).lower():
-                        wal_path = self.db_path + ".wal"
-                        logger.warning(
-                            "Corrupted WAL detected at %s — removing to recover. "
-                            "Uncommitted transactions from the previous session will be lost.",
-                            wal_path,
+                    try:
+                        os.remove(wal_path)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    import ladybug
+
+                    from .ladybug_migrate import ladybug_migration, needs_migration
+
+                    should_migrate, old_version = needs_migration(self.db_path, ladybug.__version__)
+                    if should_migrate:
+                        ladybug_migration(
+                            new_db=self.db_path + "_new",
+                            old_db=self.db_path,
+                            new_version=ladybug.__version__,
+                            old_version=old_version,
+                            overwrite=True,
                         )
-                        try:
-                            os.remove(wal_path)
-                        except FileNotFoundError:
-                            pass
-                    else:
-                        import ladybug
 
-                        from .ladybug_migrate import ladybug_migration, needs_migration
-
-                        should_migrate, old_version = needs_migration(
-                            self.db_path, ladybug.__version__
-                        )
-                        if should_migrate:
-                            ladybug_migration(
-                                new_db=self.db_path + "_new",
-                                old_db=self.db_path,
-                                new_version=ladybug.__version__,
-                                old_version=old_version,
-                                overwrite=True,
-                            )
-
-                    # After WAL or migration mitigation try initialization again
-                    self.db = Database(
-                        self.db_path,
-                        buffer_pool_size=self.kuzu_buffer_pool_size,
-                        max_num_threads=self.kuzu_num_threads,
-                        max_db_size=self.kuzu_max_db_size,
-                    )
+                # After WAL or migration mitigation try initialization again
+                self.db = Database(
+                    self.db_path,
+                    buffer_pool_size=self.kuzu_buffer_pool_size,
+                    max_num_threads=self.kuzu_num_threads,
+                    max_db_size=self.kuzu_max_db_size,
+                )
 
             self.db.init_database()
             self.connection = Connection(self.db)
@@ -707,27 +710,6 @@ class LadybugAdapter(GraphDBInterface):
         except Exception as e:
             logger.error(f"Failed to initialize Ladybug database: {e}")
             raise
-
-    async def push_to_s3(self) -> None:
-        if os.getenv("STORAGE_BACKEND", "").lower() == "s3" and hasattr(self, "temp_graph_file"):
-            from cognee.infrastructure.files.storage.S3FileStorage import S3FileStorage
-
-            s3_file_storage = S3FileStorage("")
-
-            if self.connection:
-                async with self.LADYBUG_ASYNC_LOCK:
-                    self.connection.execute("CHECKPOINT;")
-
-            s3_file_storage.s3.put(self.temp_graph_file, self.db_path, recursive=True)
-
-    async def pull_from_s3(self) -> None:
-        from cognee.infrastructure.files.storage.S3FileStorage import S3FileStorage
-
-        s3_file_storage = S3FileStorage("")
-        try:
-            s3_file_storage.s3.get(self.db_path, self.temp_graph_file, recursive=True)
-        except FileNotFoundError:
-            logger.warning(f"Ladybug S3 storage file not found: {self.db_path}")
 
     async def is_empty(self) -> bool:
         # Scoped to :Node so the GraphMetadata marker table (and any future
@@ -1201,6 +1183,8 @@ class LadybugAdapter(GraphDBInterface):
         nodes: list[DataPoint],
         source_ref_key: str | dict[str, str] | None = None,
         pipeline_run_id: str | None = None,
+        *,
+        replace: bool = False,
     ) -> None:
         """
         Add multiple nodes to the graph in a batch operation.
@@ -1222,6 +1206,7 @@ class LadybugAdapter(GraphDBInterface):
               non-graph-provenance writes.
             - pipeline_run_id (Optional[str]): Run id recorded alongside the provenance
               stamp, so the write is rollbackable by run. Ignored when source_ref_key is None.
+            - replace (bool): Ignored: every write stores the incoming properties.
         """
         if not nodes:
             return
@@ -1763,6 +1748,61 @@ class LadybugAdapter(GraphDBInterface):
                 for key in _decode_refs(row[3])
                 if str(get_dataset_id_from_source_ref_key(key)) == dataset_id
             ]
+            if owned:
+                edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
+                result[edge] = owned
+        return result
+
+    @staticmethod
+    def _data_source_ref_tokens(dataset_id: str, data_id: str) -> dict[str, str]:
+        """What one dataset document's keys look like inside a stored ref list: its
+        whole v1 key, and the start of any of its v2 chunk keys (a key always
+        follows a ``|``)."""
+        dataset, data = UUID(str(dataset_id)), UUID(str(data_id))
+        return {
+            "document_token": _provenance_token(make_source_ref_key(dataset, data)),
+            "chunk_token": f"|{make_chunk_source_ref_key_prefix(dataset, data)}",
+        }
+
+    async def find_node_source_refs_by_data(
+        self, dataset_id: str, data_id: str
+    ) -> dict[str, list[str]]:
+        """The source refs one dataset document owns on nodes. The engine picks the
+        nodes that carry one, so only those reach Python."""
+        rows = await self.query(
+            """
+            MATCH (n:Node)
+            WHERE coalesce(n.source_ref_keys, '|') CONTAINS $document_token
+               OR coalesce(n.source_ref_keys, '|') CONTAINS $chunk_token
+            RETURN n.id, n.source_ref_keys
+            """,
+            self._data_source_ref_tokens(dataset_id, data_id),
+        )
+        select = data_source_ref_key_selector(UUID(str(dataset_id)), UUID(str(data_id)))
+        result: dict[str, list[str]] = {}
+        for row in rows:
+            owned = select(_decode_refs(row[1]))
+            if owned:
+                result[row[0]] = owned
+        return result
+
+    async def find_edge_source_refs_by_data(
+        self, dataset_id: str, data_id: str
+    ) -> dict[EdgeIdentity, list[str]]:
+        """The source refs one dataset document owns on edges; see the node lookup."""
+        rows = await self.query(
+            """
+            MATCH (a:Node)-[r:EDGE]->(b:Node)
+            WHERE coalesce(r.source_ref_keys, '|') CONTAINS $document_token
+               OR coalesce(r.source_ref_keys, '|') CONTAINS $chunk_token
+            RETURN a.id, b.id, r.relationship_name, r.source_ref_keys
+            """,
+            self._data_source_ref_tokens(dataset_id, data_id),
+        )
+        select = data_source_ref_key_selector(UUID(str(dataset_id)), UUID(str(data_id)))
+        result: dict[EdgeIdentity, list[str]] = {}
+        for row in rows:
+            owned = select(_decode_refs(row[3]))
             if owned:
                 edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
                 result[edge] = owned
@@ -2352,8 +2392,8 @@ class LadybugAdapter(GraphDBInterface):
         Get multiple nodes by their IDs.
 
         This method retrieves properties for multiple nodes identified by their IDs and returns
-        them as a list of dictionaries. An empty list is returned if no nodes are found or an
-        error occurs.
+        them as a list of dictionaries. An empty list is returned if no nodes are found; a
+        failed query raises.
 
         Parameters:
         -----------
@@ -2366,9 +2406,11 @@ class LadybugAdapter(GraphDBInterface):
             - List[Dict[str, Any]]: A list of dictionaries containing properties of each
               retrieved node.
         """
+        # Each id through the primary key: a filter over the table (WHERE n.id IN
+        # $node_ids) reads every node per call, whatever the list's size.
         query_str = """
-        MATCH (n:Node)
-        WHERE n.id IN $node_ids
+        UNWIND $node_ids AS node_id
+        MATCH (n:Node {id: node_id})
         RETURN {
             id: n.id,
             name: n.name,
@@ -2376,12 +2418,55 @@ class LadybugAdapter(GraphDBInterface):
             properties: n.properties
         }
         """
-        try:
-            results = await self.query(query_str, {"node_ids": node_ids})
-            return [self._parse_node(row[0]) for row in results if row[0]]
-        except Exception:
-            logger.exception("Failed to get nodes")
+        # Each node once, as the IN filter returned it. A failed query raises:
+        # an empty list must mean the nodes are absent, not that the read failed.
+        unique_ids = list(dict.fromkeys(node_ids))
+        results = await self.query(query_str, {"node_ids": unique_ids})
+        return [self._parse_node(row[0]) for row in results if row[0]]
+
+    async def get_node_ids_by_property(
+        self, node_types: list[str], property_name: str, values: list[Any]
+    ) -> list[str]:
+        """Ids of typed nodes whose property is one of ``values``.
+
+        Only the id and that property cross the worker pipe; the values are
+        matched here, since a string parameter would be read as JSON.
+        """
+        if not node_types or not values:
             return []
+        if not property_name.isidentifier():
+            raise ValueError(f"Invalid property name: {property_name!r}")
+        column = property_name in ("name", "type")
+        field = (
+            f"n.{property_name}"
+            if column
+            else f"CAST(json_extract(n.properties, '$.{property_name}') AS STRING)"
+        )
+        rows = await self.query(
+            f"MATCH (n:Node) WHERE n.type IN $types RETURN n.id, {field}",
+            {"types": list(node_types)},
+        )
+        wanted = {str(value) for value in values}
+        return [
+            str(row[0])
+            for row in rows
+            if (row[1] if column else _decoded_json_text(row[1])) in wanted
+        ]
+
+    async def get_outgoing_edge_keys(self, source_ids: list[str]) -> list[tuple[str, str, str]]:
+        """Keys of the edges leaving ``source_ids``, in statements of
+        _EDGE_LOOKUP_IDS_PER_STATEMENT sources (see ``_existing_edges``)."""
+        ids = [str(source_id) for source_id in source_ids]
+        keys: list[tuple[str, str, str]] = []
+        for start in range(0, len(ids), _EDGE_LOOKUP_IDS_PER_STATEMENT):
+            rows = await self.query(
+                "UNWIND $source_ids AS node_id "
+                "MATCH (from:Node {id: node_id})-[r:EDGE]->(to:Node) "
+                "RETURN from.id, to.id, r.relationship_name",
+                {"source_ids": ids[start : start + _EDGE_LOOKUP_IDS_PER_STATEMENT]},
+            )
+            keys.extend((str(row[0]), str(row[1]), str(row[2])) for row in rows)
+        return keys
 
     def _rows_to_dicts(self, rows: list, column_names: list[str]) -> list[dict[str, Any]]:
         """Convert query result rows to a list of dicts keyed by column names."""
@@ -3092,13 +3177,14 @@ class LadybugAdapter(GraphDBInterface):
         `edge_types` (matching the Neo4j/Postgres backends); `edge_types=None` or
         `[]` disables the filter.
 
-        Performance note: the `edge_types` branch enumerates every path up to
-        `depth` (Kuzu cannot filter a variable-length relationship binding in
-        Cypher — see #3585) and post-filters in Python, so its cost grows
-        combinatorially with node degree × depth on dense graphs. It is intended
-        for shallow, targeted neighborhoods; a future refactor could push per-hop
-        type filtering into Cypher via a fixed-length UNION to return distinct
-        neighbors instead of walks.
+        Performance note: at `depth=1` the edge types are filtered in Cypher, so
+        edges of other types never reach Python. Deeper, the `edge_types` branch
+        enumerates every path up to `depth` (Kuzu cannot filter a variable-length
+        relationship binding in Cypher — see #3585) and post-filters in Python, so
+        its cost grows combinatorially with node degree × depth on dense graphs. It
+        is intended for shallow, targeted neighborhoods; a future refactor could
+        push per-hop type filtering into Cypher via a fixed-length UNION to return
+        distinct neighbors instead of walks.
         """
         import time
 
@@ -3113,9 +3199,22 @@ class LadybugAdapter(GraphDBInterface):
             # Kuzu's `r` from `-[r*1..N]-` is a RECURSIVE_REL, not a LIST, so the
             # engine rejects `ALL(rel IN r WHERE ...)` with a binder error (and an
             # internal assertion when combined with a parameter reference). When
-            # edge_types is set, fetch paths unfiltered and discard neighbors whose
-            # every path crosses a disallowed edge type (#3585).
-            if edge_types:
+            # edge_types is set and depth > 1, fetch paths unfiltered and discard
+            # neighbors whose every path crosses a disallowed edge type (#3585).
+            if edge_types and depth == 1:
+                # One hop binds a single relationship, which Cypher can filter: a
+                # node with many edges of other types (an ontology class and its
+                # members' is_a edges) is not walked in Python.
+                neighbor_query = """
+                MATCH (seed:Node)-[r]-(neighbor:Node)
+                WHERE seed.id IN $node_ids AND r.relationship_name IN $edge_types
+                RETURN DISTINCT neighbor.id
+                """
+                neighbor_rows = await self.query(
+                    neighbor_query, {"node_ids": node_ids, "edge_types": list(edge_types)}
+                )
+                neighbor_ids = [row[0] for row in neighbor_rows if row[0]]
+            elif edge_types:
                 path_query = f"""
                 MATCH (seed:Node)-[r*1..{depth}]-(neighbor:Node)
                 WHERE seed.id IN $node_ids
@@ -3143,31 +3242,7 @@ class LadybugAdapter(GraphDBInterface):
             # Combine seed nodes and neighbor nodes
             all_ids = list(set(node_ids) | set(neighbor_ids))
 
-            # Fetch all nodes
-            nodes_query = """
-            UNWIND $ids AS wanted
-            MATCH (n:Node)
-            WHERE n.id = wanted
-            RETURN n.id, {
-                name: n.name,
-                type: n.type,
-                properties: n.properties
-            }
-            """
-            node_rows = await self.query(nodes_query, {"ids": all_ids})
-            formatted_nodes = []
-            for n in node_rows:
-                if n[0]:
-                    node_id = str(n[0])
-                    props = n[1]
-                    if props.get("properties"):
-                        try:
-                            additional_props = json.loads(props["properties"])
-                            props.update(additional_props)
-                            del props["properties"]
-                        except json.JSONDecodeError:
-                            logger.warning(f"Failed to parse properties JSON for node {node_id}")
-                    formatted_nodes.append((node_id, props))
+            formatted_nodes = await self._neighborhood_nodes(all_ids)
 
             if not formatted_nodes:
                 logger.warning("No nodes found in neighborhood.")
@@ -3186,23 +3261,11 @@ class LadybugAdapter(GraphDBInterface):
             # key index and costs a table scan per id, which is the whole reason
             # this query drives off UNWIND in the first place.
             kept_ids = set(all_ids)
-            formatted_edges = []
-            for e in edge_rows:
-                if e and len(e) >= 3:
-                    source_id = str(e[0])
-                    target_id = str(e[1])
-                    if target_id not in kept_ids:
-                        continue
-                    rel_type = str(e[2])
-                    props = {}
-                    if len(e) > 3 and e[3]:
-                        try:
-                            props = json.loads(e[3])
-                        except (json.JSONDecodeError, TypeError):
-                            logger.warning(
-                                f"Failed to parse edge properties for {source_id}->{target_id}"
-                            )
-                    formatted_edges.append((source_id, target_id, rel_type, props))
+            formatted_edges = [
+                edge
+                for edge in map(self._neighborhood_edge, edge_rows)
+                if edge is not None and edge[1] in kept_ids
+            ]
 
             retrieval_time = time.time() - start_time
             logger.info(
@@ -3214,6 +3277,106 @@ class LadybugAdapter(GraphDBInterface):
         except Exception as e:
             logger.error(f"Failed to get neighborhood: {e}")
             raise
+
+    async def _neighborhood_nodes(self, ids: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        """The nodes of ``ids`` as ``get_neighborhood`` returns them, by primary key."""
+        nodes_query = """
+        UNWIND $ids AS wanted
+        MATCH (n:Node)
+        WHERE n.id = wanted
+        RETURN n.id, {
+            name: n.name,
+            type: n.type,
+            properties: n.properties
+        }
+        """
+        node_rows = await self.query(nodes_query, {"ids": ids})
+        formatted_nodes = []
+        for n in node_rows:
+            if n[0]:
+                node_id = str(n[0])
+                props = n[1]
+                if props.get("properties"):
+                    try:
+                        additional_props = json.loads(props["properties"])
+                        props.update(additional_props)
+                        del props["properties"]
+                    except json.JSONDecodeError:
+                        logger.warning(f"Failed to parse properties JSON for node {node_id}")
+                formatted_nodes.append((node_id, props))
+        return formatted_nodes
+
+    @staticmethod
+    def _neighborhood_edge(row: Any) -> tuple[str, str, str, dict[str, Any]] | None:
+        """A ``(source, target, relationship_name, properties)`` row as an edge tuple."""
+        if not row or len(row) < 3:
+            return None
+        source_id = str(row[0])
+        target_id = str(row[1])
+        props = {}
+        if len(row) > 3 and row[3]:
+            try:
+                props = json.loads(row[3])
+            except (json.JSONDecodeError, TypeError):
+                logger.warning(f"Failed to parse edge properties for {source_id}->{target_id}")
+        return source_id, target_id, str(row[2]), props
+
+    async def count_relations(self, node_ids: list[str], at_most: int) -> dict[str, int]:
+        """Edges touching each node, read from its primary key and stopped at ``at_most``.
+        See the interface."""
+        if at_most < 0:
+            raise ValueError("at_most must be >= 0")
+        counts = {}
+        for node_id in dict.fromkeys(str(node_id) for node_id in node_ids):
+            rows = await self.query(
+                f"""
+                MATCH (n:Node)-[r]-(:Node)
+                WHERE n.id = $node_id
+                RETURN DISTINCT ID(r)
+                LIMIT {int(at_most)}
+                """,
+                {"node_id": node_id},
+            )
+            counts[node_id] = len(rows)
+        return counts
+
+    async def get_edges_between(
+        self, node_ids: list[str], other_ids: list[str]
+    ) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, str, str, dict[str, Any]]]]:
+        """Edges between the two sets, read from the nodes of ``other_ids`` (out and in),
+        so a node of ``node_ids`` with many other edges costs nothing. See the interface."""
+        first = {str(node_id) for node_id in node_ids}
+        second = list(dict.fromkeys(str(node_id) for node_id in other_ids))
+        others = set(second)
+        if not first or not second:
+            return [], []
+        outgoing = await self.query(
+            """
+            UNWIND $ids AS wanted
+            MATCH (n:Node)-[r]->(m:Node)
+            WHERE n.id = wanted
+            RETURN n.id, m.id, r.relationship_name, r.properties
+            """,
+            {"ids": second},
+        )
+        incoming = await self.query(
+            """
+            UNWIND $ids AS wanted
+            MATCH (n:Node)-[r]->(m:Node)
+            WHERE m.id = wanted
+            RETURN n.id, m.id, r.relationship_name, r.properties
+            """,
+            {"ids": second},
+        )
+        found = {}
+        for edge in map(self._neighborhood_edge, [*outgoing, *incoming]):
+            if edge is not None and (
+                (edge[0] in first and edge[1] in others) or (edge[1] in first and edge[0] in others)
+            ):
+                found[edge[:3]] = edge
+        edges = list(found.values())
+        ends = list(dict.fromkeys(end for edge in edges for end in edge[:2]))
+        return (await self._neighborhood_nodes(ends) if ends else []), edges
 
     async def get_nodeset_subgraph(
         self, node_type: type[Any], node_name: list[str], node_name_filter_operator: str = "OR"
@@ -3313,7 +3476,9 @@ class LadybugAdapter(GraphDBInterface):
 
         return nodes, edges
 
-    async def get_filtered_graph_data(self, attribute_filters: list[dict[str, list[str | int]]]):
+    async def get_filtered_graph_data(
+        self, attribute_filters: list[dict[str, list[str | int]]], *, include_edges: bool = True
+    ):
         """
         Get filtered nodes and relationships based on attributes.
 
@@ -3371,9 +3536,12 @@ class LadybugAdapter(GraphDBInterface):
         WHERE {where_clause.replace("n.", "n1.")} AND {where_clause.replace("n.", "n2.")}
         RETURN n1.id, n2.id, r.relationship_name, r.properties
         """
-        nodes, edges = await asyncio.gather(
-            self.query(nodes_query, params), self.query(edges_query, params)
-        )
+        if include_edges:
+            nodes, edges = await asyncio.gather(
+                self.query(nodes_query, params), self.query(edges_query, params)
+            )
+        else:
+            nodes, edges = await self.query(nodes_query, params), []
         formatted_nodes = []
         for n in nodes:
             if n[0]:

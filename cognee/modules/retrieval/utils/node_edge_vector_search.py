@@ -1,27 +1,44 @@
 import asyncio
 import time
 from typing import Any
+from uuid import UUID
 
 from cognee.infrastructure.databases.vector import get_vector_engine_async
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
+from cognee.infrastructure.databases.vector.vector_db_interface import VectorDBInterface
 from cognee.modules.observability import COGNEE_VECTOR_COLLECTION, new_span
 from cognee.shared.logging_utils import ERROR, get_logger
 
 logger = get_logger(level=ERROR)
 
 
-class NodeEdgeVectorSearch:
-    """Manages vector search and distance retrieval for graph nodes and edges."""
+def engine_supports_id_scoring(engine) -> bool:
+    """Whether ``engine`` implements ``score_by_ids`` rather than inheriting the stub."""
+    # Engine leases wrap bound methods, but preserve the adapter's __class__.
+    if getattr(engine.__class__, "score_by_ids", None) is VectorDBInterface.score_by_ids:
+        return False
+    score_by_ids = getattr(engine, "score_by_ids", None)
+    return (
+        callable(score_by_ids)
+        and getattr(score_by_ids, "__func__", None) is not VectorDBInterface.score_by_ids
+    )
 
-    def __init__(self, edge_collection: str = "EdgeType_relationship_name", vector_engine=None):
-        self.edge_collection = edge_collection
+
+class NodeEdgeVectorSearch:
+    """Manages vector search and distance retrieval for graph nodes.
+
+    Edges have no vectors: graph completion scores them from their endpoints' distances
+    (``CogneeGraph.map_node_distances_to_graph_edges``).
+    """
+
+    def __init__(self, vector_engine=None):
         # ``get_vector_engine_async()`` is async, so this sync ``__init__`` can't
         # eagerly resolve it. Keep the (possibly-None) injected engine and
         # resolve lazily in the first async method via ``_get_vector_engine()``.
         self.vector_engine = vector_engine
         self.query_vector: Any | None = None
         self.node_distances: dict[str, list[Any]] = {}
-        self.edge_distances: list[Any] = []
         self.query_list_length: int | None = None
 
     async def _get_vector_engine(self):
@@ -33,6 +50,9 @@ class NodeEdgeVectorSearch:
                 raise RuntimeError("Initialization error") from e
         return self.vector_engine
 
+    async def supports_id_scoring(self) -> bool:
+        return engine_supports_id_scoring(await self._get_vector_engine())
+
     async def embed_and_retrieve_distances(
         self,
         query: str | None = None,
@@ -41,8 +61,9 @@ class NodeEdgeVectorSearch:
         wide_search_limit: int | None = None,
         node_name: list[str] | None = None,
         node_name_filter_operator: str = "OR",
+        ids_by_collection: dict[str, list[str]] | None = None,
     ):
-        """Embeds query/queries and retrieves vector distances from all collections."""
+        """Embed queries and retrieve distances, optionally restricted to exact graph IDs."""
         if query is not None and query_batch is not None:
             raise ValueError("Cannot provide both 'query' and 'query_batch'; use exactly one.")
         if query is None and query_batch is None:
@@ -61,7 +82,12 @@ class NodeEdgeVectorSearch:
 
             start_time = time.time()
 
-            if query_batch is not None:
+            if ids_by_collection is not None:
+                self.query_list_length = len(query_batch) if query_batch is not None else None
+                search_results = await self._run_id_search(
+                    collections, query, query_batch, ids_by_collection
+                )
+            elif query_batch is not None:
                 self.query_list_length = len(query_batch)
                 span.set_attribute("cognee.vector.batch_size", len(query_batch))
                 search_results = await self._run_batch_search(collections, query_batch)
@@ -83,21 +109,68 @@ class NodeEdgeVectorSearch:
 
             self.set_distances_from_results(collections, search_results, self.query_list_length)
 
+    async def _run_id_search(
+        self,
+        collections: list[str],
+        query: str | None,
+        query_batch: list[str] | None,
+        ids_by_collection: dict[str, list[str]],
+    ) -> list[list[Any]]:
+        engine = await self._get_vector_engine()
+        if query_batch is None:
+            await self._embed_query(query)
+            query_vectors = [self.query_vector]
+        else:
+            self.query_vector = None
+            query_vectors = await engine.embedding_engine.embed_text(query_batch)
+
+        async def score_collection(collection):
+            ids = ids_by_collection.get(collection, [])
+            if not ids:
+                return [[] for _ in query_vectors] if query_batch is not None else []
+            try:
+                if query_batch is None:
+                    return await engine.score_by_ids(
+                        collection_name=collection,
+                        data_point_ids=ids,
+                        query_vector=query_vectors[0],
+                    )
+                # One adapter call scores the whole batch: the adapter decides whether
+                # that is concurrent per-vector scoring or a single filtered scan.
+                return await engine.score_by_ids_batch(
+                    collection_name=collection, data_point_ids=ids, query_vectors=query_vectors
+                )
+            except CollectionNotFoundError:
+                return [[] for _ in query_vectors] if query_batch is not None else []
+
+        return await asyncio.gather(*(score_collection(collection) for collection in collections))
+
     def has_results(self) -> bool:
         """Checks if any collections returned results."""
         if self.query_list_length is None:
-            if self.edge_distances and any(self.edge_distances):
-                return True
             return any(
                 bool(collection_results) for collection_results in self.node_distances.values()
             )
 
-        if self.edge_distances and any(inner_list for inner_list in self.edge_distances):
-            return True
         return any(
             any(results_per_query for results_per_query in collection_results)
             for collection_results in self.node_distances.values()
         )
+
+    def pin_node_ids(self, pinned_node_ids: dict[str, list[str]]) -> None:
+        """Treat the given node ids as exact vector hits in their collections.
+
+        ``pinned_node_ids`` maps a node collection name to graph node ids. Each id is
+        appended to that collection's results with score 0.0 (a perfect cosine match),
+        so it is projected with the vector seeds and outranks them in the triplet
+        scorer; an id the search already returned is re-scored, since the later entry
+        wins when distances are mapped. Single-query mode only: batch results are
+        per-query lists.
+        """
+        for collection_name, node_ids in pinned_node_ids.items():
+            self.node_distances.setdefault(collection_name, []).extend(
+                ScoredResult(id=UUID(node_id), score=0.0, payload={}) for node_id in node_ids
+            )
 
     def extract_relevant_node_ids(self) -> list[str]:
         """Extracts unique node IDs from search results, nearest first.
@@ -127,39 +200,34 @@ class NodeEdgeVectorSearch:
         search_results: list[list[Any]],
         query_list_length: int | None = None,
     ):
-        """Separates search results into node and edge distances with stable shapes.
+        """Stores search results as node distances per collection, with stable shapes.
 
         Ensures all collections are present in the output, even if empty:
         - Batch mode: missing/empty collections become [[]] * query_list_length
         - Single mode: missing/empty collections become []
         """
         self.node_distances = {}
-        self.edge_distances = (
-            [] if query_list_length is None else [[] for _ in range(query_list_length)]
-        )
         for collection, result in zip(collections, search_results):
             if not result:
-                empty_result = (
-                    [] if query_list_length is None else [[] for _ in range(query_list_length)]
-                )
-                if collection == self.edge_collection:
-                    self.edge_distances = empty_result
-                else:
-                    self.node_distances[collection] = empty_result
-            else:
-                if collection == self.edge_collection:
-                    self.edge_distances = result
-                else:
-                    self.node_distances[collection] = result
+                result = [] if query_list_length is None else [[] for _ in range(query_list_length)]
+            self.node_distances[collection] = result
 
     async def _run_batch_search(
         self, collections: list[str], query_batch: list[str]
     ) -> list[list[Any]]:
         """Runs batch search across all collections and returns list-of-lists per collection."""
+        vector_engine = await self._get_vector_engine()
+        existing = set(await vector_engine.existing_collections(collections))
         search_tasks = [
-            self._search_batch_collection(collection, query_batch) for collection in collections
+            self._search_batch_collection(collection, query_batch)
+            for collection in collections
+            if collection in existing
         ]
-        return await asyncio.gather(*search_tasks)
+        found = iter(await asyncio.gather(*search_tasks))
+        return [
+            next(found) if collection in existing else [[]] * len(query_batch)
+            for collection in collections
+        ]
 
     async def _search_batch_collection(
         self, collection_name: str, query_batch: list[str]
@@ -184,10 +252,13 @@ class NodeEdgeVectorSearch:
         """Runs single query search and returns flat lists per collection.
 
         Returns a list where each element is a collection's results (flat list).
-        These are stored as flat lists in node_distances/edge_distances for single-query mode.
+        These are stored as flat lists in node_distances for single-query mode.
         """
         await self._embed_query(query)
         vector_engine = await self._get_vector_engine()
+        # Missing collections answer empty without a search: on pgvector each
+        # one would otherwise cost a connection to find out it does not exist.
+        existing = set(await vector_engine.existing_collections(collections))
         search_tasks = [
             self._search_single_collection(
                 vector_engine,
@@ -197,9 +268,10 @@ class NodeEdgeVectorSearch:
                 node_name_filter_operator,
             )
             for collection in collections
+            if collection in existing
         ]
-        search_results = await asyncio.gather(*search_tasks)
-        return search_results
+        found = iter(await asyncio.gather(*search_tasks))
+        return [next(found) if collection in existing else [] for collection in collections]
 
     async def _embed_query(self, query: str):
         """Embeds the query and stores the resulting vector."""
@@ -219,11 +291,6 @@ class NodeEdgeVectorSearch:
         node_name_filter_operator: str,
     ):
         """Searches one collection and returns results or empty list if not found."""
-        if collection_name == self.edge_collection:
-            # Edge types are shared vocabulary, not node-set members: they only score
-            # edges the graph projection already scoped, so the node filter never
-            # applies to them (the hybrid retriever does the same).
-            node_name = None
         try:
             return await vector_engine.search(
                 collection_name=collection_name,

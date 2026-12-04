@@ -69,6 +69,20 @@ class MigrationError(Exception):
     """Raised when migrations fail."""
 
 
+def _set_alembic_database_uri(config, db_uri: str) -> None:
+    """Set the live database URI without ConfigParser interpreting URL escapes.
+
+    Alembic's INI interpolation treats raw percent signs as interpolation syntax.
+    Escaping them here preserves SQLAlchemy's percent-encoded URL when the
+    ``sqlalchemy.url`` option is read back.
+    """
+    config.set_section_option(
+        config.config_ini_section,
+        "SQLALCHEMY_DATABASE_URI",
+        db_uri.replace("%", "%%"),
+    )
+
+
 async def abort_write_if_migration_blocked(failed: list[str], datasets, user) -> None:
     """Raise if a database this write targets failed migration — writing into a
     store still on the old scheme is the corruption the migration prevents.
@@ -242,14 +256,11 @@ async def _relational_schema_exists() -> bool:
 
     engine = get_relational_engine()
 
-    # Brand-new local SQLite database: the file is not there yet
-    # (create_database() creates the directory and file). S3-backed SQLite is
-    # excluded — its engine connects to a local temp file that always exists,
-    # and a fresh S3 database reports empty through the inspection below.
+    # Brand-new SQLite database: the file is not there yet
+    # (create_database() creates the directory and file).
     if (
         engine.engine.dialect.name == "sqlite"
         and engine.db_path
-        and "s3://" not in engine.db_path
         and not os.path.exists(engine.db_path)
     ):
         return False
@@ -406,7 +417,10 @@ async def run_migrations() -> list[str]:
     if _startup_migrations_done:
         return []
 
-    async with _get_startup_lock():
+    startup_lock = _get_startup_lock()
+    if startup_lock.locked():
+        logger.info("Waiting for the database migrations another call in this process started.")
+    async with startup_lock:
         if _startup_migrations_done:
             return []
 

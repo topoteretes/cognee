@@ -14,15 +14,13 @@ import email
 import email.utils
 import io
 import json
-import os
 import re
-import shutil
 import sqlite3
-import tempfile
 import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import regex
 
@@ -136,12 +134,50 @@ def norm(value: object) -> str | None:
     return " ".join("".join(c for c in decomposed if not unicodedata.combining(c)).split())
 
 
+# What joins two words into one term: "long-term", "long term", "and/or", "snake_case".
+_SEPARATORS = r"\s\-‐-―−/_"
+_BETWEEN_WORDS = re.compile(rf"(?<=[^\W_])[{_SEPARATORS}]+(?=[^\W_])")
+
+
+def _separators_interchangeable(text: str) -> str:
+    """``text`` as a regular expression in which a space, hyphen, dash, slash or underscore
+    between two letters or digits matches any run of them, so that "long term" finds
+    "long-term" and the other way round. A separator anywhere else stays itself: the
+    hyphen of "A-" or "-5" carries meaning."""
+    pieces, end = [], 0
+    for found in _BETWEEN_WORDS.finditer(text):
+        pieces += [re.escape(text[end : found.start()]), f"[{_SEPARATORS}]+"]
+        end = found.end()
+    return "".join([*pieces, re.escape(text[end:])])
+
+
 def _words(text: str | None, term: str | None) -> int:
-    """How many times ``term`` appears in ``text`` as whole words, compared by norm()."""
+    """How many times ``term`` appears in ``text`` as whole words, compared by norm() and
+    with interchangeable separators."""
     if not text or not term:
         return 0
-    words = [re.escape(w) for w in (norm(term) or "").split()]
-    return len(re.findall(r"(?<!\w)" + r"\s+".join(words) + r"(?!\w)", norm(text) or ""))
+    pattern = _separators_interchangeable(norm(term) or "")
+    return len(re.findall(r"(?<!\w)" + pattern + r"(?!\w)", norm(text) or ""))
+
+
+@lru_cache(maxsize=256)
+def _like_match(pattern: str):
+    """A LIKE pattern as a match over a whole value: ``%`` is any text, ``_`` any one
+    character, and the rest is compared without case and with interchangeable separators."""
+    pieces = [
+        ".*" if piece == "%" else "." if piece == "_" else _separators_interchangeable(piece)
+        for piece in re.split(r"([%_])", pattern)
+    ]
+    return re.compile("".join(pieces), re.IGNORECASE | re.DOTALL).fullmatch
+
+
+def _like(pattern: object, value: object) -> bool | None:
+    """SQL ``value LIKE pattern`` for the store. SQLite's own LIKE compares character by
+    character, so a query for '%long term%' misses a text that writes "long-term". A LIKE
+    with an ESCAPE clause is a different SQL function and keeps SQLite's comparison."""
+    if pattern is None or value is None:
+        return None
+    return _like_match(str(pattern))(str(value)) is not None
 
 
 # --- recognising records -----------------------------------------------------------------
@@ -262,22 +298,13 @@ def _delimited(name: str, text: str) -> Table | None:
     return Table(name, header, [r[:width] + [""] * (width - len(r)) for r in body])
 
 
-def parse_dlt_row(text: str) -> tuple[str, dict[str, str], list[str]] | None:
-    """A DLT row node's text as its table name, its fields and its foreign keys. The text
-    is "Table: x", optional "Columns:" and "Foreign Keys:" sections, then "Row Data:" with
-    one "key: value" line per field."""
+def parse_dlt_row(text: str) -> tuple[str, dict[str, str]] | None:
+    """A DLT row node's text as its table name and its fields. The text is "Table: x",
+    then "Row Data:" with one "key: value" line per field."""
     head = re.match(r"\s*Table:\s*(.+)", text)
     marker = text.find("Row Data:")
     if not head or marker < 0:
         return None
-    keys_at = text.find("Foreign Keys:")
-    foreign_keys = []
-    if 0 <= keys_at < marker:
-        foreign_keys = [
-            line.strip()[2:].strip()
-            for line in text[keys_at:marker].splitlines()[1:]
-            if line.strip().startswith("- ")
-        ]
     fields: dict[str, str] = {}
     for line in text[marker + len("Row Data:") :].splitlines():
         key, sep, value = line.strip().partition(": ")
@@ -285,7 +312,7 @@ def parse_dlt_row(text: str) -> tuple[str, dict[str, str], list[str]] | None:
             fields[key] = value
         elif line.strip().endswith(":"):
             fields[line.strip()[:-1]] = ""
-    return head.group(1).strip(), fields, foreign_keys
+    return head.group(1).strip(), fields
 
 
 def _is_heading(line: str) -> bool:
@@ -316,17 +343,19 @@ _READ_ONLY = {
 
 
 class RecordStore:
-    """A temporary SQLite database of one dataset's records, built document by document."""
+    """A private in-memory SQLite database for one retrieval, independent of DB_PROVIDER."""
 
     def __init__(self) -> None:
-        self.directory = tempfile.mkdtemp(prefix="broad_")
-        self.connection = sqlite3.connect(os.path.join(self.directory, "records.db"))
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.execute("PRAGMA temp_store = MEMORY")
         self.connection.create_function("words", 2, _words, deterministic=True)
         self.connection.create_function("norm", 1, norm, deterministic=True)
+        self.connection.create_function("like", 2, _like, deterministic=True)
         self.tables: dict[str, _Built] = {}
         self.by_columns: dict[tuple[str, ...], str] = {}
         self.names: set[str] = {"lines"}
         self.line_rows = 0
+        self.dlt_foreign_keys: dict[str, list[str]] = {}
         self.connection.execute(
             "CREATE TABLE lines (document TEXT, title TEXT, block TEXT, line_no INTEGER, "
             "text TEXT, shape TEXT, "
@@ -336,7 +365,6 @@ class RecordStore:
 
     def close(self) -> None:
         self.connection.close()
-        shutil.rmtree(self.directory, ignore_errors=True)
 
     # --- building --------------------------------------------------------------------
 
@@ -347,20 +375,23 @@ class RecordStore:
         else:
             self._add_table(table)
 
+    def add_dlt_tables(self, foreign_keys: dict[str, list[str]]) -> None:
+        """Each DLT table's foreign keys, from its SchemaTable node, as
+        "column references table.column" lines shown with the table."""
+        self.dlt_foreign_keys = foreign_keys
+
     def add_dlt_rows(self, texts: list[str]) -> None:
-        by_table: dict[str, tuple[list[dict[str, str]], set[str]]] = {}
+        by_table: dict[str, list[dict[str, str]]] = {}
         for text in texts:
             parsed = parse_dlt_row(text)
             if parsed:
-                rows, keys = by_table.setdefault(parsed[0], ([], set()))
-                rows.append(parsed[1])
-                keys.update(parsed[2])
-        for name, (records, keys) in by_table.items():
+                by_table.setdefault(parsed[0], []).append(parsed[1])
+        for name, records in by_table.items():
             columns = [
                 c for c in dict.fromkeys(k for r in records for k in r) if not c.startswith("_dlt")
             ]
             rows = [[r.get(c, "") for c in columns] for r in records]
-            self._add_table(Table(name, columns, rows, sorted(keys)))
+            self._add_table(Table(name, columns, rows, self.dlt_foreign_keys.get(name, [])))
 
     def _add_table(self, table: Table) -> None:
         key = tuple(table.columns)

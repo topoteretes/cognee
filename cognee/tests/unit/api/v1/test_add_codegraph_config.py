@@ -65,20 +65,18 @@ def test_the_config_accepts_only_its_keys_and_real_values():
     assert validate_codegraph_config({"repo_credentials": "tok", "include_documents": None}) == {
         "repo_credentials": "tok"
     }
-    with pytest.raises(
-        CogneeValidationError, match="Unknown codegraph_config keys: treat_as_repository"
-    ):
+    with pytest.raises(ValueError, match="Unknown codegraph_config keys: treat_as_repository"):
         validate_codegraph_config({"treat_as_repository": True})
-    with pytest.raises(CogneeValidationError, match="must be a bool"):  # "false" is truthy
+    with pytest.raises(TypeError, match="must be a bool"):  # "false" is truthy
         validate_codegraph_config({"include_documents": "false"})
-    with pytest.raises(CogneeValidationError, match="must be a str, got bytes"):
+    with pytest.raises(TypeError, match="must be a str, got bytes"):
         validate_codegraph_config({"repo_credentials": b"tok"})
     for token in ("", "  ", " tok ", "tok\n"):  # one error for a blank or padded token
-        with pytest.raises(CogneeValidationError, match="non-blank token"):
+        with pytest.raises(ValueError, match="non-blank token"):
             validate_codegraph_config({"repo_credentials": token})
-    with pytest.raises(CogneeValidationError, match="Unknown codegraph_config keys: 1"):
+    with pytest.raises(ValueError, match="Unknown codegraph_config keys: 1"):
         validate_codegraph_config({1: "x"})
-    with pytest.raises(CogneeValidationError, match="must be a dict"):
+    with pytest.raises(TypeError, match="must be a dict"):
         validate_codegraph_config(["include_documents"])
 
 

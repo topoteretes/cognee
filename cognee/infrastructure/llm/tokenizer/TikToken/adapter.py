@@ -27,7 +27,7 @@ class TikTokenTokenizer(TokenizerInterface):
 
     def extract_tokens(self, text: str) -> list[Any]:
         """
-        Extract tokens from the given text.
+        Extract tokens, treating special-token spellings as ordinary text.
 
         Parameters:
         -----------
@@ -40,7 +40,7 @@ class TikTokenTokenizer(TokenizerInterface):
             - List[Any]: A list of token IDs representing the encoded text.
         """
         # Using TikToken's method to tokenize text
-        token_ids = self.tokenizer.encode(text)
+        token_ids = self.tokenizer.encode(text, disallowed_special=())
         return token_ids
 
     def decode_token_list(self, tokens: list[Any]) -> list[Any]:
@@ -81,7 +81,16 @@ class TikTokenTokenizer(TokenizerInterface):
 
     def count_tokens(self, text: str) -> int:
         """
-        Count the number of tokens in the given text.
+        Count tokens, treating special-token spellings as ordinary text.
+
+        A space that ends the text is counted in front of it instead. The chunker
+        sizes a chunk by adding up the counts of its words, and it hands each word
+        over with the space that follows it. Behind the word that space is always a
+        token of its own ("was " is "was" and " "), so every word counted double and
+        chunks came out half as long as their limit. In running text the space goes
+        with what follows it, and in front of the word the encoding decides as it
+        does there: " was" is one token, " 5" is two. Dropping the space would count
+        too few tokens wherever numbers follow each other.
 
         Parameters:
         -----------
@@ -93,12 +102,15 @@ class TikTokenTokenizer(TokenizerInterface):
 
             - int: The number of tokens in the given text.
         """
-        num_tokens = len(self.tokenizer.encode(text))
+        if text.endswith(" ") and not text.isspace():
+            text = " " + text[:-1]
+        num_tokens = len(self.tokenizer.encode(text, disallowed_special=()))
         return num_tokens
 
     def trim_text_to_max_completion_tokens(self, text: str) -> str:
         """
-        Trim the text so that the number of tokens does not exceed max_completion_tokens.
+        Trim the text so that the number of tokens does not exceed max_completion_tokens,
+        treating special-token spellings as ordinary text.
 
         Parameters:
         -----------
@@ -119,7 +131,7 @@ class TikTokenTokenizer(TokenizerInterface):
 
         # If the number exceeds the limit, trim the text
         # This is a simple trim, it may cut words in half; consider using word boundaries for a cleaner cut
-        encoded_text = self.tokenizer.encode(text)
+        encoded_text = self.tokenizer.encode(text, disallowed_special=())
         trimmed_encoded_text = encoded_text[: self.max_completion_tokens]
         # Decoding the trimmed text
         trimmed_text = self.tokenizer.decode(trimmed_encoded_text)

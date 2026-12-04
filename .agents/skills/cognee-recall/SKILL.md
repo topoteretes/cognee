@@ -17,9 +17,19 @@ for r in results:
     print(r.source, r.text)  # e.g. "graph", "Einstein was born in Ulm."
 ```
 
-Without `datasets` it searches every dataset the user can read. Pass
+Without `datasets` it covers every dataset the user can read, but dataset
+routing (always on, no off switch) scores those datasets
+against the query on their global context index and searches only the best
+`DATASET_ROUTING_TOP_K` (default 1), plus any dataset that has no index yet.
+A dataset farther than `DATASET_ROUTING_DISTANCE_CUTOFF` (cosine distance,
+default 0.8) is skipped, and when none is within it all are searched; datasets
+within `DATASET_ROUTING_TIE_MARGIN` (default 0.001) of the last routed one are
+searched too. A routed search that finds nothing is widened to the rest. The
+search log prints every dataset's distance. Routing assumes
+one embedding model across datasets; after an `EMBEDDING_MODEL` change it
+logs a warning and every readable dataset is searched. Pass
 `datasets=["research"]` (names) or `dataset_ids=[...]` (UUIDs, which win) to
-narrow it; that is also faster.
+pin the scope yourself; an explicit scope is never routed.
 
 ## Use it
 
@@ -29,19 +39,29 @@ narrow it; that is also faster.
 2. With no usable LLM key nothing can write an answer, so on both paths
    `HYBRID_COMPLETION`, `GRAPH_COMPLETION` and `RAG_COMPLETION` run with
    `only_context=True` (the assembled prompt instead of an answer), and a routed
-   `TEMPORAL` becomes `HYBRID_COMPLETION` with `only_context=True`.
-3. Without an explicit type, the router (`auto_route=True`, the default). It is three regex
+   `TEMPORAL` or `BROAD` becomes `HYBRID_COMPLETION` with `only_context=True`;
+   a routed `CODE` needs no LLM and runs as it is.
+3. Without an explicit type, the router (`auto_route=True`, the default). It is six regex
    rules, first match wins, no LLM call:
    - the whole query is one `"quoted phrase"` → `CHUNKS_LEXICAL`
    - mentions coding rules/standards/conventions or code-review guidelines
      → `CODING_RULES`
+   - code phrasing right next to an identifier (`what calls parse_config`,
+     `where is CodeRetriever defined`, `callers of foo()`) → `CODE`, running
+     its `ask` operation over the identifiers
+   - opens with `how many` / `total number of` → `BROAD`
+   - opens by asking for everything (`list all`, `enumerate every`, `name each`,
+     `give me a complete list of`, `show the full list of`) → `BROAD`
    - an absolute date behind a time preposition (`in 2019`, `before 1900`,
      `on 7 November 1867`) → `TEMPORAL`
 4. Everything else → `HYBRID_COMPLETION`.
 
 A routed type (never a pinned one) that the backend rejects, or a routed
-`CHUNKS_LEXICAL` / `CODING_RULES` that returns nothing, is retried once as
-`HYBRID_COMPLETION`. The router never picks `CYPHER`.
+`CHUNKS_LEXICAL` / `CODING_RULES` / `CODE` / `BROAD` that returns nothing, is
+retried once as `HYBRID_COMPLETION`. So is a routed `CODE` with no matching
+symbol or no code graph, and a routed `BROAD` that cannot write a working
+query, hits a limit or finds no document text; any other "no data" is not
+retried. The router never picks `CYPHER`.
 
 ```python
 from cognee import SearchType
@@ -93,9 +113,9 @@ Session and trace search is keyword overlap, not embeddings.
 
 ### Filters and knobs
 
-- `top_k=15`: per dataset, not in total. The default HYBRID caps each lane
-  at `min(top_k, 10)`; set `chunks_top_k` / `entities_top_k` /
-  `facts_top_k` in `retriever_specific_config` to go higher.
+- `top_k=15`: per dataset, not in total. The default HYBRID gives it to each
+  of its lanes; set `chunks_top_k` / `entities_top_k` / `facts_top_k` in
+  `retriever_specific_config` to size one lane on its own.
 - `node_name=["AI"]` (+ `node_name_filter_operator="OR"|"AND"`): restricts
   graph/chunk/completion types to data remembered with that `node_set`.
   SUMMARIES, CHUNKS_LEXICAL, GRAPH_REPORT, CYPHER, NATURAL_LANGUAGE, CODE and

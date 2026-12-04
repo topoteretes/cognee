@@ -11,7 +11,7 @@ Two complementary checks keep the whole bug class from returning:
 * ``test_no_cognee_error_subclass_bypasses_base_init`` — a **static** AST sweep
   of every ``.py`` file in the package. It needs no imports, so it also covers
   subclasses that live outside ``*/exceptions/`` packages or inside modules that
-  require optional extras (e.g. ``code_graph``, ``web_scraper``, ``neptune``).
+  require optional extras (e.g. ``code_graph``, ``web_scraper``).
 * ``test_cognee_error_subclasses_preserve_args_and_chaining`` — a **runtime**
   check that instantiates every importable subclass and verifies the observable
   contract (``args`` populated, ``str`` non-empty, ``__cause__`` preserved).
@@ -54,6 +54,13 @@ SAMPLE_ARGUMENTS = {
     # SessionNodeSetConflictError: the node_set pinned on the session vs the one requested.
     "pinned": ("project-a",),
     "requested": ["project-b"],
+    # SyncPausedError names the row that holds the connection paused.
+    "level": "default",
+    # DatabaseOnObjectStoreError names the database location it refused.
+    "location": "s3://sample-bucket/system/databases/cognee_db",
+    # StoredFileNotRemovedError: the files that stayed, each with its error, and the document's state.
+    "not_removed": {"s3://sample-bucket/data/text_sample.txt": "OSError: sample reason"},
+    "outcome": "The update was applied: the document holds its new content.",
     # DatasetNoDataError (search fan-out) wraps a retriever error for one dataset.
     "dataset": SimpleNamespace(
         name="sample_dataset", id="sample-dataset-id", tenant_id="sample-tenant-id"
@@ -70,6 +77,8 @@ SAMPLE_ARGUMENTS = {
     "dataset_id": "sample-dataset-id",
     "detail": "sample detail",
     "dimension": 1,
+    # AfterRunHookError: (dataset_id, dataset_name, error) per dataset whose step failed.
+    "failures": [("sample-dataset-id", "sample_dataset", RuntimeError("sample reason"))],
     "field": "sample_field",
     "got": "sample",
     "max_index": 2,
@@ -87,6 +96,18 @@ SAMPLE_ARGUMENTS = {
     "stored_dimensions": 384,
     "configured_model": "sample-provider/new-model",
     "configured_dimensions": 1536,
+    # StoredVectorWidthMismatchError: the LanceDB table whose vectors are not that width.
+    "collection_name": "DocumentChunk_text",
+    # CollectionNotReembeddableError: the row of that collection with no text to embed.
+    "data_point_id": "sample-data-point-id",
+    # DatasetReembedIncompleteError: the model an unfinished re-embed is moving the dataset to.
+    "target_model": "sample-provider/new-model",
+    # GlinerWorkerModelMismatchError: the model required vs the one the worker serves.
+    "expected": "sample-org/required-model",
+    "served": "sample-org/served-model",
+    # PgvectorVersionError: the server's pgvector version vs the minimum the adapter needs.
+    "installed": "0.7.4",
+    "required": "0.8.0",
     "value": 1,
 }
 
@@ -219,7 +240,7 @@ def _import_family_modules():
         try:
             importlib.import_module(_module_name(path))
         except Exception:
-            # Modules behind optional extras (scraping, neptune, ...)
+            # Modules behind optional extras (scraping, ...)
             # may not import in a minimal environment. The static test above
             # already covers them; here we simply skip what we cannot load.
             logger.debug("Skipping item after error in _import_family_modules", exc_info=True)

@@ -31,7 +31,7 @@ from cognee.modules.retrieval.hybrid.chunks import chunk_collections, dlt_rows_i
 from cognee.modules.retrieval.hybrid.results import empty_hybrid_result
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.temporal_hybrid.expansion import (
-    attached_node_ids,
+    attached_in_window,
     retrieve_in_collections,
 )
 from cognee.modules.retrieval.temporal_hybrid.matching import (
@@ -42,6 +42,7 @@ from cognee.modules.retrieval.temporal_hybrid.matching import (
     to_epoch_ms,
     window_span_ms,
 )
+from cognee.modules.retrieval.utils.document_sources import name_chunk_documents
 from cognee.modules.retrieval.utils.results import result_id
 from cognee.modules.retrieval.utils.validate_queries import validate_retriever_input
 from cognee.shared.logging_utils import get_logger
@@ -88,13 +89,7 @@ class TemporalHybridRetriever(HybridRetriever):
         self.last_baseline = empty_hybrid_result()
 
     def _finalize(self, candidates: HybridCandidates) -> dict:
-        # The fetch sized the no-entity fact budget for candidate_top_k entities;
-        # this view shows top_k, so the budget follows top_k too.
-        return candidates.finalize(
-            chunks_limit=self.top_k,
-            entities_limit=self.top_k,
-            entity_edge_budget=self.top_k * max(0, self.max_edges_per_entity),
-        )
+        return candidates.finalize(chunks_limit=self.top_k, entities_limit=self.top_k)
 
     async def _anchors(self, start, end, candidates: HybridCandidates) -> dict:
         """Which candidate chunks and entities are attached to a time in the window."""
@@ -136,12 +131,7 @@ class TemporalHybridRetriever(HybridRetriever):
         # Tightest timestamps first: a bare year that also overlaps the window
         # must not spend the budget before the day the question names.
         timestamps = tightest_first(timestamps)
-        neighborhood = await graph.get_neighborhood([str(ts["id"]) for ts in timestamps], depth=1)
-        attached = [
-            node_id
-            for node_id in attached_node_ids(timestamps, neighborhood)
-            if node_id not in known
-        ][: self.chunks_top_k]
+        attached = await attached_in_window(graph, timestamps, known, self.chunks_top_k)
         if not attached:
             return candidates
         vector = self._unified_engine.vector
@@ -153,6 +143,8 @@ class TemporalHybridRetriever(HybridRetriever):
             self.node_name_filter_operator,
         )
         self.last_expansion = {result_id(chunk) for chunk in chunks}
+        if self.include_references:
+            await name_chunk_documents(chunks)
         return candidates.extend(chunks)
 
     async def get_retrieved_objects(self, query=None, query_batch=None) -> dict:

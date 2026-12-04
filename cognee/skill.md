@@ -183,9 +183,9 @@ results = await cognee.recall(
 ### Enrich an existing graph
 
 Use `improve()` when the user wants to improve or extend an already-built graph without
-re-ingesting. Without `session_ids` it runs only the graph-wide stages (opt-in conflict review
-and global context indexing); with them it also applies feedback weights, persists session Q&A,
-and distills session lessons into the graph.
+re-ingesting. Without `session_ids` it runs only the graph-wide stages (conflict review, on by
+default and skipped without an LLM, and global context indexing, on by default); with them it also
+applies feedback weights, persists session Q&A, and distills session lessons into the graph.
 
 ```python
 await cognee.improve(dataset="research")
@@ -492,7 +492,7 @@ cognee.config.set_llm_api_key("sk-...")
 ```
 
 Environment variables (`.env`): `LLM_API_KEY`, `LLM_MODEL`, `LLM_PROVIDER`, `EMBEDDING_*`,
-`GRAPH_DATABASE_PROVIDER` (ladybug default, neo4j, neptune, postgres_demo), `VECTOR_DB_PROVIDER`
+`GRAPH_DATABASE_PROVIDER` (ladybug default, neo4j, postgres_demo), `VECTOR_DB_PROVIDER`
 (lancedb default, pgvector, turso), `DB_PROVIDER` (sqlite default, postgres), `CACHE_BACKEND`.
 If only the LLM or only embeddings are configured, the other defaults to OpenAI.
 

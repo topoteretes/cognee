@@ -42,6 +42,55 @@ one file. Source `scanned` counts measure extraction, not successfully indexed
 documents. Skips and failures remain visible even when every selected scope has
 been attempted. Partial completion is not success.
 
+## Failure reasons
+
+`reason` in the response is a `SyncReason`: it describes the run. A separate closed
+set, `FailureReason`, says what the owner of a connection can do about a failed or
+partial sync. It is not `SyncReason`, and no route returns it yet (SDK-1594 asks for the outcome reason).
+
+A host gets it from `failure_reason(counts)`, imported from
+`cognee.modules.integrations.ingestion`. It reads a sync's counts and returns one of
+nine values, or `None` when neither a `failed_*` count nor the plain `failed` count is above zero:
+
+- `reconnect`: the owner must connect again (token refused, scope missing, wrong account).
+- `access_blocked`: the provider refuses the access and the owner must unblock it.
+- `selection_gone`: something the owner selected no longer exists at the provider, or the
+  connection can no longer see it (some providers answer the same for both).
+- `limit_reached`: a hard limit stopped the work and the selection must be narrowed.
+- `item_unreadable`: one item could not be read this time and stays unread until the
+  item or the environment changes.
+- `provider_unavailable`: the provider failed or answered something unusable; nothing is
+  asked of the owner, and it may not clear on its own.
+- `rate_limited`: the provider's rate limit stopped the run; the next run continues.
+- `catching_up`: the run's own budget ended it; the next run continues.
+- `internal`: not classified, or a defect on our side.
+
+The order above is the priority: when the counts hold several failures, the first listed
+wins, so a broken item is reported before a wait. A `failed_*` key with no row in
+`cognee/modules/integrations/failure_reasons.py` gives `internal`, and so does a plain
+`failed` count with no keyed failure. `internal` is last, so a key with no row next to a
+keyed failure of another reason does not change the reason; the function logs a warning
+that names it. The function reads count keys only, never an exception message.
+
+A few keys name where a connector failed, not why: `failed_message_fetch` (Gmail counts
+every provider error under it, a 401 and a 429 included), `failed_calendar_sync`,
+`failed_channel_access` (Slack counts every error of the channel check that is not an
+authentication or a rate limit error) and `failed_content_extraction`. One row cannot be
+right for every cause of such a key, so each reads as one reason for all of its causes until
+the connector counts the causes apart. Two of them sit where they cannot hide a better
+answer: `failed_message_fetch` and `failed_calendar_sync` are `internal`, the last reason, so
+a specific key beside them wins (the host adds `failed_rate_limit` for a Gmail 429), and
+`failed_channel_access` is `provider_unavailable`, which asks nothing of the owner.
+
+Seven rows were read from connector documentation, not confirmed by the connector's owner:
+`failed_conflict`, `failed_loader_unavailable`, `failed_retry`, `failed_deletion_check`,
+`failed_response`, `failed_error` and `failed_state`. They stand until the owner says
+otherwise.
+
+`failed_unavailable` is `provider_unavailable` here, although Slack retries it on the next
+run (`RESUMABLE_COUNT_KEYS`): the reason says what the owner can do, which is nothing, and
+the Slack list says what the next run does. The two answer different questions.
+
 ## Percentages and estimates
 
 A percentage belongs to one phase with a known total. It must not be displayed
@@ -62,9 +111,9 @@ at `updatedAt`; it is not a live countdown while no new progress arrives.
 
 ## Coverage and hosting
 
-Google Drive, Gmail, Google Calendar, Notion and Linear report through the shared
-SDK ingestion helpers. GitHub code ingestion and Slack history imports report
-through the same progress contract from their own execution paths.
+Google Drive, Gmail, Google Calendar, Notion, Linear and Slack report through the
+shared SDK ingestion helpers. GitHub code ingestion reports through the same progress
+contract from its own execution path.
 
 The SDK stores progress in the existing operation ledger. Telemetry failures do
 not fail an otherwise valid sync or replace its original error. Progress contains
@@ -87,6 +136,3 @@ decision; the SDK does not infer them from silence.
 This feature does not set a GitHub repository-size limit, allocate larger workers,
 or resolve a pod eviction loop. Those need an explicit execution budget and host
 policy. It makes the resulting progress and decisions observable consistently.
-
-For a read-only client, see
-[`integration_sync_progress.py`](../examples/guides/integration_sync_progress.py).
