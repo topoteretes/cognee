@@ -817,11 +817,17 @@ class LanceDBAdapter(VectorDBInterface):
         self._compaction_dirty.add(collection_name)
 
     def _compaction_options(self) -> dict:
+        # Imported here, not at module import, so tests and callers that replace
+        # ``get_vectordb_config`` are honored and a compaction pass sees the
+        # current settings.
+        from cognee.infrastructure.databases.vector.config import get_vectordb_config
+
+        config = get_vectordb_config()
         return {
             "target_rows_per_fragment": DEFAULT_TARGET_ROWS_PER_FRAGMENT,
-            "retention_seconds": DEFAULT_RETENTION_SECONDS,
-            "max_tasks": DEFAULT_MAX_TASKS_PER_RUN,
-            "max_versions": DEFAULT_MAX_VERSIONS_PER_RUN,
+            "retention_seconds": config.lancedb_compaction_retention_seconds,
+            "max_tasks": config.lancedb_compaction_max_tasks_per_run,
+            "max_versions": config.lancedb_compaction_max_versions_per_run,
         }
 
     def _compaction_order(self, names: list[str]) -> list[str]:
@@ -866,12 +872,14 @@ class LanceDBAdapter(VectorDBInterface):
         Every ``merge_insert`` appends a new fragment and leaves the superseded
         rows on disk; LanceDB never reclaims either on its own, so a store in
         daily use grows without bound (issue #4684: 136 GB on disk for ~6 GB of
-        live vectors). Called once at the end of every cognify run (see
-        ``compact_vector_store``); a no-op on a compact table.
+        live vectors). Called at the end of every cognify run and, during
+        indexing and extraction, every ``pipeline_compaction_every_n_items`` or
+        ``pipeline_compaction_interval_seconds`` (see ``PeriodicCompaction``);
+        a no-op on a compact table.
 
         Bounded, not whole-store: a pass executes at most
-        ``DEFAULT_MAX_TASKS_PER_RUN`` compaction tasks and deletes
-        at most ``DEFAULT_MAX_VERSIONS_PER_RUN`` old versions IN
+        ``lancedb_compaction_max_tasks_per_run`` compaction tasks and deletes
+        at most ``lancedb_compaction_max_versions_per_run`` old versions IN
         TOTAL across the store's tables (``0`` = no limit). A task rewrites one
         group of small fragments into one of at most
         ``target_rows_per_fragment`` rows; a version is deleted only once its

@@ -441,7 +441,7 @@ Rerun only after a terminal failure or a demonstrated stall of at least 30–60 
 
 - [X] `/grill-me` outcome is completed before implementation begins. (2026-11-24; see Grill-me outcome.)
 - [X] `processing_mode="sequential"` limits Cognify to one active data item. (Unit: `cognify()` hands `data_per_batch=1` to the executor; `run_tasks` runs at most 1 item at once for 25 items.)
-- [X] Sequential mode sends no more than one chunk to each extraction/storage task batch. (Unit: `chunks_per_batch=1` reaches both task builders, which set each task's `batch_size`. Verified at the argument level, not by counting a live batch.)
+- [superseded] Sequential mode sends no more than one chunk to each extraction/storage task batch. (Original: `chunks_per_batch=1` reached both task builders at the argument level. **2026-12-03:** FR-0026 G5 changed the sequential default to 16 chunks per batch; explicit `chunks_per_batch` still lets a caller request 1, and `data_per_batch>1` with explicit `sequential` is still rejected. The literal "no more than one" no longer holds by default; the small-batch memory intent is kept by the configurable N.)
 - [ ] Sequential mode sends no more than one text to GLiNER's `batch_extract_long` runtime
   batch.
 - [X] Parallel mode remains the default and existing behavior remains unchanged when
@@ -451,10 +451,13 @@ Rerun only after a terminal failure or a demonstrated stall of at least 30–60 
 - [X] HTTP Cognify and HTTP Remember expose sequential mode consistently. (422 on conflict; `/remember` rejects it with `session_id` or `content_type` with 400.)
 - [X] CLI Cognify and CLI Remember expose `--processing-mode sequential`. (Also `--data-per-batch`; remote `--api-url` dispatch forwards both.)
 - [X] `scripts/cognee_ingest.py` exposes `--processing-mode sequential`. (Also `--data-per-batch`, `--chunks-per-batch`; a conflict fails before gitleaks or any request.)
-- [ ] The existing 6455-row dataset can be retried by direct Cognify without re-running
-  `/remember` or `/add`. (OPEN: needs the rebuilt image; the running image still has the 3000-word sketch cap.)
-- [ ] Incremental reruns complete already-finished items and skip or preserve existing
-  pipeline status. (OPEN: existing behavior, not re-verified by this change; startup recovery kept the one completed item in the 2026-11-24 restart.)
+- [X] The existing 6455-row dataset can be retried by direct Cognify without re-running
+  `/remember` or `/add`. (2026-12-03, run J on the sync image: direct indexing + cognify on the
+  existing 5,756-document dataset completed 5,370 indexed items and opened cognify at 386, with no
+  re-ingest. The 3000-word sketch cap is gone.)
+- [X] Incremental reruns complete already-finished items and skip or preserve existing
+  pipeline status. (2026-12-03, run J: 5,370 indexed + 386 previously completed = 5,756; both
+  phases skipped the previous run's finished items instead of redoing them.)
 - [X] Progress shows queued, active, completed, pending, current stage, and last progress
   timestamp where in-flight progress is available. (Unit level: snapshot fields and HTTP pass-through. Not yet observed on a live run.)
 - [X] A stalled run has a terminal or stale indicator; a stale `started` status cannot be

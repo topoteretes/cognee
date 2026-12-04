@@ -158,8 +158,15 @@ async def test_the_cognify_run_opens_first_and_the_indexing_run_works_in_between
     assert indexing["data"] == ITEMS, "the items the cognify run selected"
     assert indexing["incremental_loading"] is True
     assert indexing["data_per_batch"] == 7
-    for own in ("after_run_completed", "after_items_ran"):
-        assert own not in indexing
+    # The cognify run's own hooks do not leak to the indexing run; it gets its
+    # own compaction hooks instead (FR-0026).
+    assert "after_items_ran" not in indexing
+    assert indexing["after_run_completed"] != "COMPACT"
+    assert callable(indexing["after_run_completed"])
+    assert callable(indexing["after_item_completed"])
+    assert indexing["after_item_completed"].__self__ is cognify["after_item_completed"].__self__, (
+        "both runs share this dataset's cadence"
+    )
 
     # Callers see one run: the cognify run's events only, as before.
     assert [type(event).__name__ for event in events] == [

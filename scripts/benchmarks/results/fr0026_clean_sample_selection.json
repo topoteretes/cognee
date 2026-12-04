@@ -1,0 +1,424 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-03T22:21:25Z",
+  "selection": {
+    "seed": 20261201,
+    "count": 50,
+    "prose_only": true,
+    "size_stratified": true
+  },
+  "source_dataset": {
+    "name": "git-repository-prose",
+    "id": "01a2cec4-d5f0-55ca-8959-fac5b5eab6cf"
+  },
+  "dataset": {
+    "name": "fr0026-clean-sample",
+    "id": "01194af4-a931-5914-86d5-446a2a7616db"
+  },
+  "summary": {
+    "documents": 50,
+    "bytes": 603296
+  },
+  "documents": [
+    {
+      "id": "59145b77-365e-42b0-b0a3-27bb0ad80785",
+      "name": "functional_tests",
+      "bytes": 11779,
+      "content_hash": "33926c6745cc38aa2639d69b44ccfbc9",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/quality-playbook/references/functional_tests.md"
+    },
+    {
+      "id": "c6c7ce81-b2bb-4d05-afd2-2c812a34b3cf",
+      "name": "skill",
+      "bytes": 21316,
+      "content_hash": "d594a73e6443ecbf74ae73b17153b22b",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/cognee/cognee/skill.md"
+    },
+    {
+      "id": "a819b7a7-4cc8-4096-ba90-24bdf250873d",
+      "name": "FR-0153-repo-profile-catalog",
+      "bytes": 22245,
+      "content_hash": "2ac0f21f690282ba8be32ee6b99dd51c",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/work-orders/feature-request/mvp10/FR-0153-repo-profile-catalog.md"
+    },
+    {
+      "id": "4f31421d-dccf-4bba-b9a1-d0f3f222fe24",
+      "name": "Azure CINC Migration Technical Guide",
+      "bytes": 13262,
+      "content_hash": "f182247b3eb7e8b18c142fcefd252ddb",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/platform-engineering/docs/Platform%20Engineering%20Services/Cloudreach%20Chef%20and%20CINC%20Environment%20Overview/Azure%20CINC%20Migration%20Technical%20Guide.md"
+    },
+    {
+      "id": "fafb64c0-e89e-4ad9-822b-2852bad84922",
+      "name": "MC-0000-template",
+      "bytes": 10132,
+      "content_hash": "f0df8158690f2348d0430a25c87e6a94",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/work-orders/maintenance-crew/MC-0000-template.md"
+    },
+    {
+      "id": "b2282b31-9d97-4b9c-af73-6b70b03015cd",
+      "name": "README.instructions",
+      "bytes": 187629,
+      "content_hash": "c6514b80f45a789c3e465a21818aa5e2",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/docs/README.instructions.md"
+    },
+    {
+      "id": "6e064c4c-d475-43d7-b6a2-80f78778df59",
+      "name": "4-custom-instructions",
+      "bytes": 11023,
+      "content_hash": "d3c2ae313868a6c108bf0ef201bef780",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/website/src/content/docs/ja-jp/learning-hub/copilot-workshops/app/4-custom-instructions.md"
+    },
+    {
+      "id": "bddc9e89-df07-408f-911e-fd22b892478b",
+      "name": "dart-n-flutter.instructions",
+      "bytes": 20778,
+      "content_hash": "5a8e283760a8ccb05041b0e32d089aa7",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/instructions/dart-n-flutter.instructions.md"
+    },
+    {
+      "id": "35eaf8e7-274a-443c-b7f0-f4875b120cd8",
+      "name": "2-build-and-deploy",
+      "bytes": 10328,
+      "content_hash": "add83c0e3933cf21ddb62da2682f55c0",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/website/src/content/docs/es-es/learning-hub/copilot-workshops/app/8-foundry-canvas/2-build-and-deploy.md"
+    },
+    {
+      "id": "5cadc68f-7cda-410b-ac72-d5d6baa74291",
+      "name": "signing-runbook",
+      "bytes": 15670,
+      "content_hash": "c541aa9c94e05f83f32b674b756c6ddd",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/KiroCrew/docs/build/signing-runbook.md"
+    },
+    {
+      "id": "b3bea534-6114-4a95-b599-33fbe7165cbb",
+      "name": "action-patterns-data",
+      "bytes": 19019,
+      "content_hash": "f02ccc8ff688febffa0e1a3d6eef6bf4",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/flowstudio-power-automate-build/references/action-patterns-data.md"
+    },
+    {
+      "id": "4049048b-7ef4-4af3-b78d-7ca72cf3a4d8",
+      "name": "CLAUDE",
+      "bytes": 75269,
+      "content_hash": "1646629cbcdb10c85eaf6f84e9bee2ed",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/cognee/CLAUDE.md"
+    },
+    {
+      "id": "d85b8459-6136-4b20-acb9-7acc07113604",
+      "name": "react18-commander.agent",
+      "bytes": 9150,
+      "content_hash": "d7dc06a834e73fe3693eb6b540596fba",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/agents/react18-commander.agent.md"
+    },
+    {
+      "id": "624cab14-24ab-4eb4-9af5-5a46ab79f212",
+      "name": "README",
+      "bytes": 9835,
+      "content_hash": "a024a5a9457fca151aa7f91f973a65c4",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/zsh-navigation-tools/README.md"
+    },
+    {
+      "id": "844e6d72-22fa-4c83-8d3b-e549504b1d2f",
+      "name": "phase1-advisor",
+      "bytes": 47989,
+      "content_hash": "768208afd4b218c1bd6f346bf0a44972",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/azure-architecture-autopilot/references/phase1-advisor.md"
+    },
+    {
+      "id": "a5d58800-5f7d-4cb1-a705-a0a49b5b1ae3",
+      "name": "SKILL",
+      "bytes": 14674,
+      "content_hash": "4b7160ed4cb4e08b5a8ab75f734ae957",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/roundup-setup/SKILL.md"
+    },
+    {
+      "id": "accf9939-dd08-4fb5-a22c-d8f714a1babd",
+      "name": "copilot-instructions",
+      "bytes": 4028,
+      "content_hash": "ccab139de5e65f80c13657066604f41b",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/chef-sync/.github/copilot-instructions.md"
+    },
+    {
+      "id": "9fce4db8-90f9-408f-a859-456c7ddb729f",
+      "name": "copilot-instructions",
+      "bytes": 5373,
+      "content_hash": "3eea2bd9cc5dd4c1a98f1a9b43c82b3b",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/chef-cookbook-cr_otel_collector/.github/copilot-instructions.md"
+    },
+    {
+      "id": "4ee80c26-ec2f-43ec-8bf4-f736af377f24",
+      "name": "SKILL",
+      "bytes": 5979,
+      "content_hash": "074a3526d7ba5a00daaa4e9ca2a84707",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/powerbi-modeling/SKILL.md"
+    },
+    {
+      "id": "b7e46eb3-8f09-402a-8caa-ab9071a8d785",
+      "name": "capability-design",
+      "bytes": 6241,
+      "content_hash": "8e52e917ee0845558e2892c22885e7d4",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/agent-architecture/references/capability-design.md"
+    },
+    {
+      "id": "204ca05c-1d36-4835-8762-4926027943fa",
+      "name": "semver-rules",
+      "bytes": 2999,
+      "content_hash": "9e45dca0e59333a2d4ef2f8968a58f73",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/github-release/references/semver-rules.md"
+    },
+    {
+      "id": "748c9199-f893-4d4a-ab90-6fda926c51c4",
+      "name": "Summary of Chef to CINC Project",
+      "bytes": 4051,
+      "content_hash": "a22877655b9ee25063a17d0bfe4ecf87",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/platform-engineering/docs/Platform%20Engineering%20Services/Cloudreach%20Chef%20and%20CINC%20Environment%20Overview/Summary%20of%20Chef%20to%20CINC%20Project.md"
+    },
+    {
+      "id": "288d53d4-0f6a-4d23-bf81-bd3533e5b368",
+      "name": "7-qa-agent",
+      "bytes": 5096,
+      "content_hash": "ddc2be15f8f5a00b701d5ae107c587c6",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/website/src/content/docs/learning-hub/copilot-workshops/app/7-qa-agent.md"
+    },
+    {
+      "id": "c51e7d28-1b58-4a54-9266-cdbd79b09aeb",
+      "name": "CHANGELOG",
+      "bytes": 2941,
+      "content_hash": "15a23cd176b6098eb62bc510281b099a",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/mcp/src/healthlake-mcp-server/CHANGELOG.md"
+    },
+    {
+      "id": "42ed954c-95db-4d11-9323-ee181b4f9500",
+      "name": "DATAGRID",
+      "bytes": 4692,
+      "content_hash": "1566bad596b9426c67423cd70fd00414",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/fluentui-blazor/references/DATAGRID.md"
+    },
+    {
+      "id": "cb38c7f8-7eda-45ac-8883-0e8cc00019f0",
+      "name": "r.instructions",
+      "bytes": 6400,
+      "content_hash": "9d5b76ef7963ac32630d165b155de0c1",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/instructions/r.instructions.md"
+    },
+    {
+      "id": "61c52a7b-c1ed-439c-8b4e-9a61b4dc98ca",
+      "name": "README",
+      "bytes": 7280,
+      "content_hash": "168b400be42e55bd836aa715356254af",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/common-aliases/README.md"
+    },
+    {
+      "id": "66a62cdc-a872-4621-a971-98bfd11fef3c",
+      "name": "README",
+      "bytes": 5582,
+      "content_hash": "57c760e0478d3f80e96761956f67a167",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/work-orders/feature-request/archive/mvp3/README.md"
+    },
+    {
+      "id": "da5e4970-84d0-4acf-b38c-8e8a5059b77e",
+      "name": "index",
+      "bytes": 3509,
+      "content_hash": "ae39ea0545f32d8754cef248945e36cd",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/website/src/content/docs/zh-cn/learning-hub/copilot-workshops/first-steps/vscode/index.md"
+    },
+    {
+      "id": "74251cdb-4a3f-4f3c-860e-5c826d05edc7",
+      "name": "performance",
+      "bytes": 6735,
+      "content_hash": "11da47d1c7533ad8aadd871ab3a88f33",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/cloud-design-patterns/references/performance.md"
+    },
+    {
+      "id": "13d505f8-280b-4324-8566-0882cb080e33",
+      "name": "bug_report",
+      "bytes": 1593,
+      "content_hash": "e60911f4ee29360ed021ebaf37a6a08a",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/superpowers/.github/ISSUE_TEMPLATE/bug_report.md"
+    },
+    {
+      "id": "9d1f4bd0-9586-47ca-bfb5-32a47ef689ba",
+      "name": "SKILL",
+      "bytes": 5240,
+      "content_hash": "0a3d8753ac8e37a0468c6d0c4ac0072b",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/commit-message-storyteller/SKILL.md"
+    },
+    {
+      "id": "cfe7cc14-a1fc-4402-b667-4adcf6beae1d",
+      "name": "README",
+      "bytes": 1240,
+      "content_hash": "13b14cd94587176e958d5b8b0b6f340d",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/Cloudreach-Platform/cr-ops-scripts/Azure/AzureRunCommand-KMS/README.md"
+    },
+    {
+      "id": "9ec98fa4-3446-45c0-be7b-ff1db59a51fe",
+      "name": "authentication",
+      "bytes": 690,
+      "content_hash": "0e7059c53fddc97172e519a329278a91",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/KiroCrew/docs/reference/kiro-cli/authentication.md"
+    },
+    {
+      "id": "a6360e5c-722e-426c-ba4d-d2721065c12b",
+      "name": "README",
+      "bytes": 328,
+      "content_hash": "30f1c37c44106405c963fa8a4b536c01",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/plugins/jupyter-notebooks/README.md"
+    },
+    {
+      "id": "cf8dbd57-8806-4354-8470-9dfe23372237",
+      "name": "README",
+      "bytes": 887,
+      "content_hash": "ae1facb38a17fe7b495777f823367be7",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/git-extras/README.md"
+    },
+    {
+      "id": "d09bdf97-6535-4abb-bbd3-ea9f0eba0918",
+      "name": "pull_request_template",
+      "bytes": 440,
+      "content_hash": "652b6f1385c53bb5ed54a7396fabd3f6",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/codebase-memory-mcp/.github/pull_request_template.md"
+    },
+    {
+      "id": "dc1b04ce-b872-4967-8e5e-8f4f9c61eb00",
+      "name": "0001-adr-template",
+      "bytes": 1206,
+      "content_hash": "05bc551e6749267c99e83c59e4fb934c",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/docs/adr/0001-adr-template.md"
+    },
+    {
+      "id": "14ec7ee0-52d7-4b00-bcca-77172f58c04a",
+      "name": "README",
+      "bytes": 384,
+      "content_hash": "f479eb4714784dce56d028f815f8def1",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/redis-cli/README.md"
+    },
+    {
+      "id": "edd5a74a-71e3-4d2c-85fe-3a6ab6ecfc3c",
+      "name": "aspnet-rest-apis.instructions",
+      "bytes": 5925,
+      "content_hash": "9638d97356f251dd4603668859c63126",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/instructions/aspnet-rest-apis.instructions.md"
+    },
+    {
+      "id": "208c839d-ec89-4ecf-af2b-69b7cba01ca0",
+      "name": "contract-review-scenario",
+      "bytes": 840,
+      "content_hash": "4bf6f16743bda3a3e6fb4cfd5d7317db",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/atos-polaris-ai/my-agents/.copilot-skills/docs/plugins/spectrumai-advisor/commands/contract-review-scenario.md"
+    },
+    {
+      "id": "45a275b4-45c2-4b50-8ea2-534952ec58e8",
+      "name": "vibe_coding",
+      "bytes": 268,
+      "content_hash": "ea9793db1012ab1953e7cd446e17eeb5",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/mcp/docusaurus/docs/vibe_coding.md"
+    },
+    {
+      "id": "e58459e0-a15d-42dd-a2eb-08ac76417286",
+      "name": "README",
+      "bytes": 2429,
+      "content_hash": "1a440ad3c6088d9c173931367340f4cf",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/plugins/awesome-copilot/README.md"
+    },
+    {
+      "id": "5569f673-8368-4b67-b3e1-e81e3ab12eca",
+      "name": "document-approval",
+      "bytes": 4588,
+      "content_hash": "212ac986429ee3d7040eadee4461cabc",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/atos-polaris-ai/my-agents/.copilot-skills/docs/plugins/spectrumai-advisor/skills/agent-creation-orchestration/examples/document-approval.md"
+    },
+    {
+      "id": "d206c9b4-6e3d-47d6-bd19-c4adf69ed38d",
+      "name": "README",
+      "bytes": 680,
+      "content_hash": "a4269d6d329672232f34cac2dcf0b21a",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/ProjectMeta/repos/my-repos/llama.cpp/examples/parallel/README.md"
+    },
+    {
+      "id": "76c0855c-4d32-4f73-abda-d7dd6024132f",
+      "name": "10-remote",
+      "bytes": 1330,
+      "content_hash": "9214ac495da05601c44b72e680b46c86",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/website/src/content/docs/zh-cn/learning-hub/copilot-workshops/first-steps/copilot-app/10-remote.md"
+    },
+    {
+      "id": "09440f06-499a-4d89-a20d-01ce1c4617ae",
+      "name": "creating",
+      "bytes": 831,
+      "content_hash": "ab302776dc2d9f81034f7e0ac0c73be8",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/KiroCrew/docs/reference/kiro-cli/custom-agents/creating.md"
+    },
+    {
+      "id": "5efe2ab6-5ab7-47cd-80fa-5a7dea522e3e",
+      "name": "README",
+      "bytes": 973,
+      "content_hash": "2e71aa87ee5d4868d6ea9c2d9a8ee620",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/plugins/openapi-to-application-nodejs-nestjs/README.md"
+    },
+    {
+      "id": "77a42fab-cba3-4cb1-a171-fcdefcb21e43",
+      "name": "containers",
+      "bytes": 1695,
+      "content_hash": "e51ffaaf221b728ecc86d1e1d58a358a",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/awesome-copilot/skills/java-diagnostics/references/containers.md"
+    },
+    {
+      "id": "c6f9a376-44ab-4324-9d08-370b084a120b",
+      "name": "README",
+      "bytes": 725,
+      "content_hash": "ed63284b0341ae49466cf9214d0b442a",
+      "extension": "txt",
+      "source_uri": "file:///sources/3/OPENSRC/Laptop-Setup/ohmyzsh/plugins/profiles/README.md"
+    }
+  ]
+}

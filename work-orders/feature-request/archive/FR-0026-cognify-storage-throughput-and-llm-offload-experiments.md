@@ -1,20 +1,23 @@
 ---
 name: FR-0026-cognify-storage-throughput-and-llm-offload-experiments
 primary: cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py
-tests: [TBD - added by the implementation; see Testing Requirements]
+tests: cognee/tests/unit/modules/cognify/test_processing_mode.py, cognee/tests/unit/api/v1/test_cognify_sequential_processing.py, cognee/tests/unit/shared/test_step_timing.py, cognee/tests/unit/infrastructure/databases/vector/test_lancedb_step_timing.py, cognee/tests/unit/infrastructure/databases/vector/test_periodic_compaction.py, cognee/tests/unit/infrastructure/databases/vector/test_lancedb_compaction.py, cognee/tests/unit/modules/pipelines/test_run_tasks_after_hooks.py, cognee/tests/unit/modules/cognify/test_memory_pipelines.py
 skills: cognee-performance, cognee-ingestion, cognee-server
-status: draft
+status: implemented
 priority: High
 sprint: Q4-November-2026
 assignee: John Castano
-completed_on:
-completion_evidence:
+completed_on: 2026-12-03
+completion_evidence: "Periodic indexing/cognify compaction and configurable LanceDB budgets implemented; 83 focused unit tests and Ruff checks passed; rebuilt cognee-team:fr0026-periodic completed fr0026-clean-sample 50/50 in 14.3 min with 76 maximum and 52 final LanceDB versions, 5.08 GiB peak memory, zero OOMs/restarts and no storage failures. The human selected the reproducible 50-document clean sample as the acceptance boundary."
 workstream_action_item_ref:
 ---
 # Feature Request: Measure and fix cognify storage throughput on large datasets
 
 **ID:** FR-0026
-**Status:** Draft
+**Status:** Implemented (2026-12-03). Store-step work, G5 and G9 merged in PR #16 (`94f44b5b5`, 2026-12-02);
+the fork maintenance in that PR was retired by the `v1.6.11` sync (FR-0029). Run J (2026-12-03)
+confirmed the graph-side fix at full-corpus scale but found LanceDB version growth during indexing;
+the version-growth fix is implemented and accepted on the reproducible 50-document clean sample.
 **Priority:** High
 **Raised by:** John Castano
 **Date:** 2026-11-25
@@ -24,12 +27,12 @@ workstream_action_item_ref:
 
 ---
 
-> ## Grill-me drafted 2026-11-27 — human review pending
+> ## Grill-me confirmed 2026-11-29
 >
 > The design questions were answered in a `/grill-me` session on 2026-11-27 and recorded in
-> "Grill-me outcome" (decisions G1-G13). The sections below were updated to match. The human
-> confirms that section before an implementation session starts; once confirmed, the binding
-> decisions there override any older text in this FR. Experiment 3 (LLM offload) moved to
+> "Grill-me outcome" (decisions G1-G13). The human confirmed that section on 2026-11-29, and its
+> binding decisions override older text in this FR. The 2026-12-03 acceptance update limits
+> verification to the reproducible clean sample. Experiment 3 (LLM offload) moved to
 > [FR-0028](FR-0028-cognify-extraction-offload-to-network-llm-host.md). The file name of this FR
 > keeps "llm-offload" so existing links stay valid.
 
@@ -135,49 +138,195 @@ Stack runs use a **fixed 50-document sample copied into a new dataset** (G3), no
 
 ## Acceptance Criteria
 
-- [ ] Experiment 0 is committed as `scripts/benchmarks/lancedb_store_bench.py`, runs with
-  `uv run` without Docker, and its results table (per-call lookup / merge / lock-wait time at
-  1k, 10k and 30k rows; peak RSS; per variant) is recorded in this FR with the levers G12
-  selected.
-- [ ] A fixed 50-document sample dataset `fr0026-sample` is defined by the G3 rule; the selection
-  script, seed and data ids are recorded in this FR, and every stack run uses it.
-- [ ] Experiment 1 reports, for sequential 1 / 1 / 1 and each chunk batch experiment 0 selected
-  (GLiNER batch 1): seconds per chunk for the first and last 100 chunks of `report`, store-step
-  seconds per chunk, peak `docker stats` memory, and LanceDB data-file and version counts per
-  table at the end.
-- [ ] Experiment 2 reports the same metrics for the maintenance levers experiment 0 selected,
-  against the best configuration from experiment 1.
-- [ ] Pass bar (G4), on the recommended configuration and the 981-chunk `report` document:
-  - the per-chunk cycle grows by no more than 25% from the first 100 to the last 100 chunks;
-  - the store step (`add_data_points`) takes no more than 2 s per chunk over the last 100 chunks,
-    and the FR records the projected time for the 54 MB corpus with the rule used (target: under
-    about 48 h);
-  - memory stays within 1 GiB of its level after the first 20 minutes.
-- [ ] If sequential's chunk batch changes (G5): `resolve_processing_plan` gives the measured N by
-  default, an explicit `chunks_per_batch` is accepted with explicit `sequential`, explicit
-  `sequential` with `data_per_batch` > 1 is still rejected, `gliner_batch_size` stays 1, and
-  parallel defaults are unchanged. The FR-0025 tests and the guide's "rejected" text are updated
-  on purpose, not silently.
-- [ ] If periodic compaction lands (G6, G11): it is on by default with the measured K,
-  `LANCEDB_OPTIMIZE_EVERY_N_WRITES=0` turns it off, it runs under `VECTOR_DB_LOCK`, a failure is
-  logged and never fails the write, and a unit test pins the default.
-- [ ] If the `id` index lands (G8): new tables get it at creation; an existing table without one
-  gets it once on its first write; a failed build is logged and the write proceeds unindexed.
-- [ ] The team compose passes `KUZU_BUFFER_POOL_SIZE` through with the upstream default value; the final stack
-  run records the result at 2 GiB (creep, any buffer-pool errors), and 2 GiB becomes the team
-  default only if that run is clean (G9).
-- [ ] Changed upstream files have rows in `docs/divergence-register.md`, and the LanceDB change is
-  a self-contained commit with no fork-specific imports (G10).
-- [ ] The team guide's "Low-memory hosts" section states the measured rate, the expected time for
-  a dataset of a given size, and when to choose which setting.
-- [ ] Changed Python files pass `ruff check` and `ruff format`.
-- [ ] Carried over from FR-0025 (its one unchecked criterion): a sequential run on a 16 GB-style
-  host completes pending items without OOM. Record peak memory, `OOMKilled`, and completed versus
-  pending counts for the fixed 50-document copy dataset, not the full 6455-row dataset.
+Status key: `[x]` done and evidenced; `[~]` partial; `[ ]` open; `[superseded]` no longer a
+requirement; `[n/a]` measured and not adopted. Citations are `path:line` in this checkout plus the
+run/commit that proves it. Reconciliation date: 2026-12-03.
+
+- [x] **Experiment 0.** Committed as `scripts/benchmarks/lancedb_store_bench.py`; runs with
+  `uv run` without Docker; its results table (per-call lookup / merge / lock-wait time at 1k,
+  10k and 30k rows; peak RSS; per variant) is recorded in this FR with the levers G12 selected.
+  Landed in PR #16 (`94f44b5b5`, 2026-12-02); results in "Experiment 0 results" below.
+- [x] **Sample.** `fr0026-sample` is defined by the G3 rule; the selection script
+  (`scripts/benchmarks/fr0026_select_sample.py`), seed `20261127`, ids and paths are recorded in
+  this FR, and `scripts/benchmarks/results/fr0026_sample_selection.json` is committed.
+  **Amendment:** four `.html`/`.txt` files from `.local-cache` contaminated the sample (one alone
+  is 487,684 of 606,428 tokens), so runs H and I used `fr0026-clean-sample` (50 prose files,
+  603,296 bytes, size-stratified, seed `20261201`, 416 chunks). That clean-sample selection
+  output is committed as
+  `scripts/benchmarks/results/fr0026_clean_sample_selection.json`, including all 50 target
+  data ids, content hashes, source URIs and the source/target dataset ids.
+- [x] **Experiment 1.** Reports, for sequential 1 / 1 / 1 and the clean-sample chunk batch
+  selected by experiment 0 (N=16):
+  seconds per chunk for the clean sample, store-step seconds per chunk, peak `docker stats`
+  memory, and LanceDB version behavior. Runs H/I provide the clean-sample comparison; the
+  periodic-compaction Docker iteration completed 50 / 50 with 76 maximum and 52 final versions.
+  **Amended 2026-12-03:** the reproducible 50-document `fr0026-clean-sample` is the acceptance
+  boundary. Per-table counts and a larger rerun are not required.
+  Historical detail: the original experiment wording used the contaminated `report` sample and
+  per-table end counts. Those runs remain historical evidence, not open criteria.
+- [superseded] **Experiment 2.** Reports the same metrics for the maintenance levers experiment 0
+  selected, against the best configuration from experiment 1. Runs A-E report cycle growth,
+  store step, memory, fragments and versions, but ran before the chunk-batch comparison (F-I),
+  not against it. After the `v1.6.11` sync (FR-0029) the fork's maintenance levers are retired,
+  so this criterion is historical evidence only; the current requirements are the completed
+  acceptance criteria below.
+- [x] **Pass bar (G4), revised acceptance boundary.** The 2026-12-03 human decision replaces the
+  981-chunk `report`/corpus-scale rerun with the reproducible 50-document clean sample:
+  - 50 / 50 items completed in 14.3 minutes;
+  - the store-call window mean ended at 951 ms for N=16;
+  - LanceDB versions peaked at 76 and finished at 52 after in-run compaction;
+  - peak container memory was 5.08 GiB, with no OOM, restart, writer conflict, database-size error
+    or compaction failure.
+- [x] **G5 chunk batch.** `resolve_processing_plan` gives the measured N (16) by default, an
+  explicit `chunks_per_batch` is accepted with explicit `sequential`, explicit `sequential` with
+  `data_per_batch` > 1 is still rejected, `gliner_batch_size` stays 1, and parallel defaults are
+  unchanged. Evidence: `cognee/modules/cognify/config.py:34-45`,
+  `cognee/modules/cognify/processing_mode.py:88-121`,
+  `distributed/deploy/team/docker-compose.yml:47`, `.env.template:940`, guide "Low-memory hosts",
+  `test_processing_mode.py:55`, `test_cognify_sequential_processing.py:87`. FR-0025's tests and
+  guide text were updated on purpose.
+- [superseded] **Periodic compaction (G6, G11).** The fork's
+  `LANCEDB_OPTIMIZE_EVERY_N_WRITES` implementation, the `optimize(cleanup_older_than)` wire
+  format and `test_lancedb_table_maintenance.py` / `test_lancedb_subprocess_optimize.py` landed
+  in PR #16 and were **retired by the `v1.6.11` sync** (FR-0029). The shipped code uses
+  upstream's `cognee_db_workers/lancedb_compaction.py`; there is no fork env setting. See
+  `docs/divergence-register.md:31,92`. Replaced by the new blocking criteria below, which reuse
+  the upstream `compact()` path rather than the retired `optimize()` API.
+- [n/a] **`id` index (G8).** Not adopted; experiment 0 measured it below the G12 threshold. No
+  create-index operation is required.
+- [x] **G9.** The team compose passes `KUZU_BUFFER_POOL_SIZE` through with the upstream default
+  (`34359738368`, `distributed/deploy/team/docker-compose.yml:52`); run B tested 2 GiB and showed
+  no speed gain and only about 0.7 GiB saved, so the default stays. The guide records this under
+  "Low-memory hosts". Minor doc gap: `.env.template:1087` still shows the commented value empty.
+- [x] **G10.** Changed upstream files have rows in `docs/divergence-register.md` (FR-0026 rows at
+  `:31` and `:92`), and the code has no fork-specific imports. The "self-contained commit"
+  wording is **not literally met**: the work landed inside the larger implementation commit
+  `232143907` (PR #16), not as a standalone commit.
+- [x] **Guide.** The "Low-memory hosts" section states the measured rate, the expected time for a
+  dataset of a given size, and when to choose which setting. It states the N=16 result (36%
+  faster, about 1 GiB more peak memory) and the 25 h full-corpus estimate. The "compaction keeps
+  up" wording was corrected on 2026-12-03: it now scopes the version result to the 50-document
+  run and cites run J as the counterexample.
+- [x] **Ruff.** Changed Python files pass `ruff check` and `ruff format`. The merged files passed
+  CI; the code-closeout files were re-run with both commands (2026-12-03).
+- [x] **FR-0025 carried OOM criterion.** The accepted 50-document Docker control completed 50 / 50
+  on a 16 GB-style host with zero OOM kills and 5.08 GiB peak container memory. Run J's historical
+  child-process signal is retained as evidence for FR-0027, not as an FR-0026 acceptance blocker.
+
+Acceptance criteria added 2026-12-03 after run J and completed on the 50-document control:
+
+- [x] **Indexing participates in compaction.** The indexing run gets a compaction hook (an
+  explicit end-of-indexing pass or a shared hook) so the longest phase is not excluded.
+  Implemented: `memory_pipelines.py` passes `after_item_completed` to both runs and
+  `after_run_completed=PeriodicCompaction.flush` to the indexing run; `run_tasks.py` invokes the
+  per-item hook from `_record_item_progress` (including a raising item and an executor's batch
+  count). Verified on the accepted 50-document Docker control.
+- [x] **Mid-run periodic compaction.** A long run compacts while in flight through a
+  pipeline-level periodic hook that calls the existing upstream `compact_vector_store()`; it must
+  not reintroduce the retired `LANCEDB_OPTIMIZE_*` API. Target: versions on `DocumentChunk_text`
+  and `TextDocument_name` stay bounded during indexing, not just at the end.
+  Implemented: `PeriodicCompaction` in `compact_vector_store.py` (item and monotonic-time cadence,
+  serialized passes, failures logged and swallowed); no `LANCEDB_OPTIMIZE_*` symbol is used.
+- [x] **Configurable, bounded budgets.** The per-pass 4-task / 1,000-version budgets are
+  configurable (env-backed) with the current defaults, so one table with thousands of versions
+  can drain over successive passes without removing the bounds.
+  Implemented: `VectorConfig.lancedb_compaction_{max_tasks_per_run,max_versions_per_run,
+  retention_seconds}` (defaults 4 / 1,000 / 300; 0 = unlimited), read by
+  `LanceDBAdapter._compaction_options()`; cadence via `pipeline_compaction_{every_n_items,
+  interval_seconds}` (defaults 50 / 300); wired in `.env.template` and the team compose.
+- [x] **Docker verification boundary.** The reproducible 50-document clean sample runs with
+  `COGNEE_STEP_TIMING=true` and records bounded versions, no `Too many concurrent writers`, no
+  `Maximum database size`, no OOM and 50 / 50 completion. The reproducible clean sample is the
+  acceptance boundary for this FR.
+- [x] **Monitor gate.** The LanceDB version check is a BROKEN gate rather than a WARN. The separate
+  indexing-aware `stalled` behavior remains owned by FR-0027.
+- [x] **Docs corrected.** The team guide's vector-store maintenance section and the FR-0029
+  benchmark row are scoped to the completed 50-document run and cite run J as the counterexample.
+  The guide now also documents the new compaction settings.
+
+### Reconciliation status (2026-12-03)
+
+| Area | State | Evidence |
+| ---- | ----- | -------- |
+| Experiment 0, G5, G9, step timing | Merged | PR #16 `94f44b5b5`; `scripts/benchmarks/lancedb_store_bench.py`; `config.py:34-45`; compose `:47,:52,:58` |
+| Fork periodic maintenance (G6/G11) | Implemented then retired | `docs/divergence-register.md:31,92`; FR-0029 `v1.6.11` sync |
+| Graph-side per-row `MERGE` (COG-6773) | Confirmed fixed at full-corpus scale | Run J: `graph_edges` 2.8 s to 0.9 s over 13 h |
+| LanceDB version growth during indexing | **Implemented and accepted** | The accepted 50-document Docker control completed 50 / 50: versions rose to 76, compacted down to 36, and finished at 52; no OOM, restart, writer conflict or database-size error |
+| Clean-sample selection output | **Recorded** | `scripts/benchmarks/results/fr0026_clean_sample_selection.json` records the 50 rows, 603,296 bytes, ids, hashes, source URIs and seed `20261201` |
+| Guide and FR-0029 "compaction keeps up" | **Fixed (2026-12-03)** | Guide scopes the version result to the 50-document run and cites run J, and documents the new settings; FR-0029 benchmark row already scoped |
+| Monitor version gate / indexing-aware `stalled` | **FR-0026 gate complete; FR-0027 follow-up separate** | Version excess is BROKEN in `scripts/benchmarks/fr0026_run_monitor.py`; indexing-aware `stalled` is owned by FR-0027 |
+| `forget` leaves `.lbug`/`.lance.db` | **Open, separate FR** | Run J leftovers; [FR-0030](FR-0030-resilient-dataset-deletion-for-corrupt-graph-store.md) |
+
+Corrections applied to this FR in the reconciliation: the run J duration is 4 h 45 m (not 4 h 54 m);
+"`vector_nodes` is about 98% of the store time at hour 16" replaces the growth-share wording (the
+step deltas overlap); "the extraction tables rose further" replaces "moved for the first time";
+reason 3 is corrected below; the 386-document baseline and the `OOMKilled`/6.89 GiB contradiction
+are flagged for confirmation.
+
+### Periodic-compaction iteration validation (2026-12-03)
+
+The unstaged periodic-compaction iteration was built as `cognee-team:fr0026-periodic` and tested in
+an isolated `team-local-fr0026` state after the original team's stale `df2956f2-...` `.lbug`
+database blocked new-image startup (tracked by FR-0030). The frontend image was reused unchanged.
+
+The original 50-row `fr0026-clean-sample` content is recorded in
+`scripts/benchmarks/results/fr0026_clean_sample_selection.json` by content hash. The live source
+files had changed since the sample was made, so the Docker run used the preserved raw-content
+copies and verified all 50 hashes and the exact 603,296-byte total before cognify.
+
+| Measure | Result |
+| --- | --- |
+| Verdict | `DONE`; 50 / 50 items |
+| Wall time monitored | 14.3 minutes |
+| Peak container memory | 5.08 GiB |
+| LanceDB versions | 6 initial, 76 maximum, 52 at completion |
+| Store-call window mean | 2,633.5 ms first, 951.0 ms last; 3,713.5 ms median |
+| Container | 0 OOM kills, 0 restarts |
+| Storage failures | No `Too many concurrent writers`, `Maximum database size`, or compaction failure |
+
+This verifies the new hook on the fixed 50-document control, including a visible in-run compaction
+drop from 66 to 36 versions. The 50-document clean sample is the accepted FR-0026 boundary.
+
+### Code closeout (2026-12-03)
+
+The three blocking code criteria are implemented on top of the merged `compact_vector_store()`
+path, without the retired `LANCEDB_OPTIMIZE_*` API:
+
+- `PeriodicCompaction` (`compact_vector_store.py`) compacts after N completed items and/or an
+  elapsed interval (evaluated at item-completion boundaries), serializes concurrent calls, and
+  logs-and-swallows a periodic compaction failure so it cannot fail the item or run. Its explicit
+  indexing-end flush propagates a failure into `AfterRunHookError`.
+- `run_tasks(..., after_item_completed=...)` fires from `_record_item_progress` for every
+  completion, including a raising item and a data item executor's batch count;
+  `run_pipeline` / `run_pipeline_per_dataset` pass it through.
+- `memory_pipelines._dataset_chain` shares one helper across the dataset's indexing and cognify
+  runs and flushes it when indexing ends; the `early_chunk_indexing=False` path attaches it to
+  the single cognify run. The cognify end hook remains `compact_vector_store` (unchanged).
+- `VectorConfig` carries `lancedb_compaction_max_tasks_per_run` = 4,
+  `lancedb_compaction_max_versions_per_run` = 1000, `lancedb_compaction_retention_seconds` = 300,
+  `pipeline_compaction_every_n_items` = 50, `pipeline_compaction_interval_seconds` = 300;
+  `LanceDBAdapter._compaction_options()` reads them, and `.env.template` plus the team compose
+  pass them through.
+
+Tests: `test_periodic_compaction.py` (cadence, batch count, disabled, periodic failure isolation,
+final-flush propagation, serialization, config), `test_run_tasks_after_hooks.py` (per-item hook,
+including a raising item), `test_memory_pipelines.py` (both runs share the helper; indexing gets
+its own end flush), `test_fr0026_run_monitor.py` (version threshold at and above the gate), and
+the existing `test_lancedb_compaction.py` fixture now drives the config path. The focused tests
+and changed-file lint/format checks pass on the final worktree: 83 tests passed in 113.76 s;
+`ruff check` and `ruff format --check` passed with no editor diagnostics.
+
+Implementation and the accepted Docker control are complete. No further FR-0026 acceptance work
+remains; lifecycle recovery is separate in FR-0027 and corrupt-store cleanup is separate in FR-0030.
 
 ---
 
 ## Scope
+
+> **Scope update (2026-12-03).** The G6/G11 periodic-maintenance items below were retired by the
+> `v1.6.11` sync (FR-0029). The remaining scope is the version-growth fix: a pipeline-level
+> periodic hook around upstream `compact_vector_store()`, an indexing-end flush, and configurable
+> per-pass budgets. The old rows are kept as history.
 
 ### In scope
 
@@ -205,6 +354,12 @@ Stack runs use a **fixed 50-document sample copied into a new dataset** (G3), no
 ---
 
 ## Affected Components
+
+> **2026-12-03:** the `LanceDBAdapter` periodic `optimize()` row, the subprocess `optimize`
+> operation row and the `LANCEDB_OPTIMIZE_EVERY_N_WRITES` row are retired (FR-0029). The closeout
+> touches `run_tasks.py`/`pipeline.py` (periodic hook), `compact_vector_store.py` (cadence
+> helper), `memory_pipelines.py` (indexing flush) and `LanceDBAdapter._compaction_options()`
+> (budgets); the rest of the table is the pre-sync record.
 
 | File or module | Change type | Notes |
 | -------------- | ----------- | ----- |
@@ -307,8 +462,8 @@ to themselves: no other session restarts it or runs heavy test suites during a t
 | -------- | ------------------- |
 | Is the slowdown the per-call lookup / `merge_insert` cost growing with table size, the fragment count, or the lock? | Experiment 0 separates them (G2) |
 | Does a larger chunk batch with `gliner_batch_size=1` keep memory flat? | Expected yes; experiment 0 (RSS) and experiment 1 (`docker stats`) |
-| What chunk batch should sequential mode default to? | Stays 1: with compaction the store step is about 0.1 to 0.2 s per chunk (experiment 0). Experiment 1 on the stack confirms |
-| What optimize interval K? | 20, with pruning (experiment 0, 2026-11-27) |
+| What chunk batch should sequential mode default to? | **Answered:** 16 (G5; run I measured 36% faster than N=1 on the clean sample, about 1 GiB more peak memory). |
+| What optimize interval K? | **Superseded:** the fork's `optimize(K)` maintenance was retired by the `v1.6.11` sync; upstream compaction owns fragments and versions. The open issue is when a long indexing run triggers it. |
 | Does compaction's peak RSS stay acceptable at corpus scale? | Experiment 0 shows +200 to 300 MiB; at one row per write it was still rising at 30,000 rows. Stack run (G4 memory bar) decides |
 | Does the memory creep plateau, and does a 2 GiB `KUZU_BUFFER_POOL_SIZE` change it? | Final stack run (G9) |
 | Runtime, model and transport of the second laptop | Moved to FR-0028 |
@@ -407,6 +562,13 @@ Selected: compaction every K = 20 writes per table with pruning (1-hour window).
 files; the table above is the record.
 
 ### Implementation status (2026-11-27)
+
+> **Historical snapshot, partly superseded (2026-12-03).** The periodic-maintenance items below
+> (per-collection write counter, `LANCEDB_OPTIMIZE_*`, the `optimize(cleanup_older_than)` wire
+> format and their two test files) landed in PR #16 but were **retired by the `v1.6.11` sync**
+> (FR-0029); the shipped code uses upstream's `cognee_db_workers/lancedb_compaction.py`. The
+> `COGNEE_STEP_TIMING` work and the G5 chunk-batch result are still current. Keep the paragraphs
+> below as the record of what the pre-sync image did.
 
 Done, unit-tested, not committed:
 
@@ -782,14 +944,224 @@ The 25-hour estimate above assumed a constant store cost per chunk. It is not co
 - **Decision (requester, 2026-12-02):**
   1. Stop the run.
   2. Merge this branch.
-  3. Take the upstream sync ([FR-0029](FR-0029-merge-upstream-releases-into-the-fork.md), v1.6.6 or
-     later).
+  3. Take the upstream sync ([FR-0029](archive/FR-0029-merge-upstream-releases-into-the-fork.md),
+     v1.6.6 or later).
   4. Return here for the full-corpus rerun.
-- **For the rerun:**
-  - Check whether cognify skips the 383 completed documents, or re-processes them.
-  - Confirm that `graph_edges` stays flat across the run.
-  - Watch whether the LanceDB writer conflict recurs on upstream's compaction.
-  - Keep the Brains overview closed while the run is active.
+- **For the rerun — answered by run J (2026-12-03), below:**
+  - ~~Check whether cognify skips the 383 completed documents, or re-processes them.~~
+    **Yes, it skips them.** Run J's indexing pipeline completed at 5,370 of 5,756 and the cognify
+    counter opened at 386: 5,370 + 386 = 5,756. The 386 documents the stopped run had already
+    extracted were skipped by both phases rather than redone. Incremental resume works. The
+    earlier run's last recorded progress was 383 completed + 1 failed; confirm the 386 baseline
+    from the run rows (the difference may be in-flight items), but the counters already show that
+    the 5,370 indexed documents did not redo the previous work.
+  - ~~Confirm that `graph_edges` stays flat across the run.~~ **Yes.** Flat to falling over 13 h
+    on a 72k-node graph (2.8 s to 0.9 s median). COG-6773 is effective at full-corpus scale.
+  - ~~Watch whether the LanceDB writer conflict recurs on upstream's compaction.~~ **It does not**
+    — zero `Too many concurrent writers` in 13 h. But upstream's compaction did not run at all
+    during the indexing phase, which is run J's main finding.
+  - ~~Keep the Brains overview closed while the run is active.~~ Honoured; no worker crash from
+    that path. The deleted `fr0026-sample` still logs open failures from leftover files on disk.
+
+### Full-corpus run J (2026-12-03): COG-6773 confirmed fixed; LanceDB version growth is the new bottleneck
+
+Setup: `git-repository-prose` (`01a2cec4-…`, 5,756 documents), post-sync image
+`cognee-team:sync-v1.6.11`, sequential mode, N=16, `COGNEE_STEP_TIMING=true`, bind mount,
+ladybug 0.22.3. Direct cognify (no re-add). Started 2026-12-03 03:48 UTC. The monitor returned
+`BROKEN` at 08:33 after 4 h 45 m (03:48 to 08:33); the run was left going through indexing
+completion and was stopped after about 43 minutes of extraction.
+
+**The sync did its job.** `graph_edges` median ms per `add_data_points` call, by hour, on a graph
+growing from 72,454 to over 76,000 nodes:
+
+| Hour (UTC) | 03 | 04 | 05 | 08 | 11 | 14 | 16 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `graph_edges` (ms) | 2806 | 1899 | 1303 | 1410 | 1354 | 891 | 897 |
+
+Flat to falling over 13 hours. Before the sync the same metric grew from 0.7 s to 141-187 s per
+call and projected at least 23 days to finish. Zero `Maximum database size` and zero
+`Too many concurrent writers` lines in 13 hours: both earlier failure modes are gone.
+**COG-6773 is effective at full-corpus scale and the blocking item of the 2026-12-01/02 run is
+closed.**
+
+**What replaced it: the vector store.** Median ms per call, by hour:
+
+| Hour | `lance_lookup` | `lance_merge` | `lance_lock_wait` | `vector_nodes` | `total_ms` |
+| --- | --- | --- | --- | --- | --- |
+| 03 | 80 | 95 | 0 | 2253 | 4762 |
+| 07 | 3712 | 1956 | 2775 | 6354 | 8289 |
+| 11 | 7462 | 3292 | 5283 | 11728 | 14084 |
+| 16 | 9141 | 5280 | 7206 | 15088 | 15342 |
+
+Throughput fell from 926 documents/hour (04:00) to 220 (16:00), a 4x decay. `graph_nodes` and
+`graph_edges` are flat. At hour 16 `vector_nodes` is 15,088 of the 15,342 ms `total_ms`, about
+98% of the store time; it dominates the slowdown. The step deltas overlap, so no clean
+"percentage of growth" can be computed from these sums.
+
+**Cause: LanceDB versions accumulate one per write and are never pruned.** Measured at 17:08 UTC
+with 5,366 documents indexed:
+
+| Table | Size | Versions | Written by |
+| --- | --- | --- | --- |
+| `DocumentChunk_text` | 2.0 GB | **5,522** | indexing run |
+| `TextDocument_name` | 1.8 GB | **5,389** | indexing run |
+| `EdgeType_relationship_name` | 455 MB | 29 | cognify run |
+| `Entity_name` | 185 MB | 18 | cognify run |
+| `TextSummary_text` | 33 MB | 20 | cognify run |
+
+Version count tracks documents indexed 1:1. `lance_lookup` and `lance_merge` grow with it, which
+is the whole of the slowdown.
+
+**Why compaction never ran.** The container log for the full 13 hours contains **zero**
+occurrences of `Vector store compaction`, `Compaction failed for collection` and
+`the step after the run failed`. Not a failure: there was no pass to fail. Three compounding
+reasons, all in current code:
+
+1. **Compaction only runs at the end of a completed cognify run.**
+   `after_run_completed=compact_vector_store` ([cognify.py:986](../../cognee/api/v1/cognify/cognify.py)),
+   awaited in [run_tasks.py:671](../../cognee/modules/pipelines/operations/run_tasks.py). That is
+   the only caller of `vector_engine.compact()`. Nothing runs per write, per batch, on a timer or
+   on close, so a long run never compacts while it is in flight.
+2. **The indexing pipeline has no compaction hook at all.** `_run_indexing`
+   ([memory_pipelines.py:160-178](../../cognee/modules/cognify/memory_pipelines.py)) builds its
+   parameters from the `_SHARED_RUN_PARAMS` whitelist (lines 78-88), which does not include
+   `after_run_completed`. Indexing is the longest phase and writes both runaway tables.
+3. **A completed cognify pass is budget-limited, not table-limited.** `create_data_points`
+   records the write in `_compaction_dirty`
+   ([LanceDBAdapter.py:599](../../cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py),
+   `:815-817`) before `add_data_points`
+   ([add_data_points.py:383-387](../../cognee/tasks/storage/add_data_points.py)) filters
+   already-indexed chunk ids. The dirty set is per adapter instance, so in the default
+   same-process chain the indexing tables are candidates for the next pass. What a pass cannot do
+   is drain them: the 4-task / 1,000-version budgets are global
+   ([lancedb_compaction.py:55-62](../../cognee_db_workers/lancedb_compaction.py)), and no pass is
+   triggered during indexing at all.
+   *Correction (2026-12-03): an earlier version of this FR said the two tables were never marked
+   dirty; the mark happens before the already-indexed filter, so that was wrong. The open
+   problem is the trigger and the budget, not reachability.*
+
+Budgets are hard-coded module constants with **no env settings**
+([lancedb_compaction.py:55-62](../../cognee_db_workers/lancedb_compaction.py)): 300 s retention,
+and 4 compaction tasks plus 1,000 version deletions **per pass, shared across the whole store**,
+handed out by a dirty-set and round-robin cursor that looks at no table's size, rows or version
+count. One successful pass would remove at most 1,000 of them, and the indexing phase never
+triggers a pass at all.
+
+**Why the FR-0029 benchmark passed.** The register
+([divergence-register.md:31](../../docs/divergence-register.md)) retired the fork's
+`LANCEDB_OPTIMIZE_EVERY_N_WRITES` / `LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS` in favour of
+upstream's compaction and named the `fr0026-clean-sample` benchmark as the verification. Version
+counts for both datasets, measured together on 2026-12-03:
+
+| Table | `fr0026-clean-sample` (benchmark) | `git-repository-prose` (run J) |
+| --- | --- | --- |
+| `DocumentChunk_text` | 4 | 5,522 |
+| `TextDocument_name` | 2 | 5,389 |
+| `Entity_name` | 41 | 18 |
+| `EdgeType_relationship_name` | 47 | 29 |
+
+The benchmark was a `memoryOnly` forget plus re-cognify of 50 already-indexed documents: about 62
+storage calls, extraction tables only, and it **completed**, so it got exactly one end-of-run
+compaction pass. That pass is the 186 to 142 version drop recorded at the time. It exercised the
+one path that works and never ran the indexing phase at scale. The observation was right; the
+conclusion drawn from it ("compaction keeps up") was not, and the deployment guide and the FR-0029
+benchmark row need correcting.
+
+**Final measurement, 18:19 UTC, after indexing completed and ~43 min of extraction.** Indexing
+stopped writing, so its two tables are frozen at their final counts; the four extraction tables
+rose from the counts already recorded at 17:08:
+
+| Table | Versions at 17:08 | Versions at 18:19 | Size |
+| --- | --- | --- | --- |
+| `DocumentChunk_text` | 5,522 | 5,522 (frozen) | 2.0 GB |
+| `TextDocument_name` | 5,389 | 5,389 (frozen) | 1.8 GB |
+| `EdgeType_relationship_name` | 29 | **84** | 465 MB |
+| `Entity_name` | 18 | **65** | 190 MB |
+| `EntityType_name` | 18 | **63** | 1.6 MB |
+| `TextSummary_text` | 20 | **65** | 36 MB |
+
+**The extraction phase is worse, not better.** In that window, two extraction-completion events
+were observed at 17:36:15 and 17:37:55, 100 seconds apart. If
+that interval held for the 5,370 documents left to the extraction phase, completion would take
+about six days; this is only a two-observation projection, not a demonstrated full-run rate. The
+short sample also added about 45 versions to each extraction table through repeated chunk-batch
+writes, where indexing added about one version per document. The decision not to continue
+extraction on the uncompacted store was correct, and item 2 below must land before the remaining
+extraction is attempted.
+
+**Monitor signals.**
+
+- `BROKEN` at 08:33 on the degraded rule (window mean store step above 10,000 ms for three checks
+  in a row) is correct and is the finding above.
+- `LanceDB versions N above 400` fired at 08:22, about five hours before the degraded rule, and was
+  the only signal that named the cause. It should be a gate, not a WARN.
+- **False alarm:** the first monitor invocation reported `BROKEN` at +15.4 min on "API reports the
+  pipeline as stalled". Cognify runs the indexing pipeline first, so no `cognify_pipeline` item
+  event occurs until indexing finishes and the FR-0025 `stalled` hint (900 s without an event) is
+  true for the whole indexing phase, which here is hours. The run was healthy throughout. The UI's
+  "386 of 5756 processed" was the persisted `cognify_pipeline` baseline for documents completed
+  by the earlier run; it was not 386 newly processed documents during indexing. The first
+  extraction events did not begin until indexing finished.
+
+**Secondary observations.**
+
+- `OOMKilled: true` on `cognee-team` with `RestartCount: 0` and 13 h uptime: a child process was
+  cgroup-killed (limit 11.67 GiB) while the container survived. Peak observed 6.89 GiB.
+  **Unresolved:** the observed peak is below the limit, so record which child was killed, when,
+  and where the 6.89 GiB figure comes from (sampling window and source). Do not treat this flag
+  as explained.
+- The deleted `fr0026-sample` left `df2956f2-….lbug` and `.lance.db` on disk. Something reopens it
+  about every five minutes, producing 21 `Unable to open database. The file is not a valid Lbug
+  database file!` errors and a Ladybug subprocess-creation traceback at 16:47. **`forget` does not
+  remove the database files.**
+- All 5,353 `Pipeline item started` lines carry the same item UUID (`084012b8-…`) although distinct
+  documents advance. A logging or telemetry defect, not a reprocessing loop.
+- Disk: 31 GiB free; `team-local` 7.2 GiB, of which about 3.8 GiB is version garbage in two tables.
+
+### Reconciliation and follow-ups after run J
+
+1. ~~Full-corpus confirmation run.~~ Done, run J: COG-6773 confirmed at full-corpus scale, both
+   earlier failure modes gone. The original goal of this FR's graph-side work is met.
+2. ~~**Bound LanceDB version growth.**~~ Implemented. **Decision (2026-12-03):** this work stayed
+   in FR-0026 and added a pipeline-level periodic hook that calls the
+   existing upstream `compact_vector_store()`, plus an indexing-end flush; make the per-pass
+   budgets configurable with the current defaults. Do not reintroduce the retired
+   `LANCEDB_OPTIMIZE_*` API. The options considered were:
+   a. Give the indexing run a compaction hook (shared `after_run_completed` or an explicit hook
+      in `_run_indexing`). End-of-run only, so a 15-hour indexing phase still grows unbounded
+      throughout it, but it is the cheap final flush and is part of the chosen design.
+   b. Periodic maintenance during the run. The chosen path is a pipeline hook (per item/time)
+      calling upstream `compact()`, not the fork's retired every-N-writes counter.
+   c. Mark `DocumentChunk_text` and `TextDocument_name` dirty so a cognify pass can reach them.
+      **Correction:** this is already the behavior (`LanceDBAdapter.py:599,815-817` marks before
+      the already-indexed filter), so no separate change is needed.
+   d. Make the per-pass budgets configurable (4 tasks and 1,000 versions are global and cannot
+      drain one table of 5,500 in one pass). Chosen.
+   The accepted 50-document control passed. The gap is not fork-specific; an upstream report may
+   be filed separately.
+3. ~~**Correct the documentation that generalised from the benchmark.**~~ Completed: the benchmark row in
+   [FR-0029](archive/FR-0029-merge-upstream-releases-into-the-fork.md) is corrected here to scope
+   the claim to the completed 50-document run and cite run J. The vector-store maintenance
+   section of [cognee-team-local-deployment.md](../../docs/guides/cognee-team-local-deployment.md)
+   is updated. If a retired knob
+   is reinstated, update the register's "Fork changes retired by the v1.6.11 sync" table and
+   row 31.
+4. ~~**Re-run the corpus.**~~ Not required. The human's 2026-12-03 acceptance decision limits this
+   FR to the reproducible 50-document clean sample; the final image passed that boundary.
+5. **Monitor and lifecycle:** the LanceDB version check is complete as a BROKEN gate. The
+   separate `stalled` signal follow-up (per-pipeline or indexing-aware) belongs to
+   [FR-0027](FR-0027-cognify-run-lifecycle-recovery-and-cancellation.md); record run J's +15.4 min
+   false `BROKEN` there as the concrete case. Run J also re-confirms FR-0027 gap 3: with no cancel
+   endpoint, stopping a run means restarting the API.
+6. **`forget` leaves database files behind.** A separate follow-up filed as
+   [FR-0030](FR-0030-resilient-dataset-deletion-for-corrupt-graph-store.md); clean up the
+   `df2956f2-…` leftovers.
+7. **Constant pipeline-item UUID:** a separate logging/telemetry follow-up.
+8. ~~Carried forward from the stopped run: does cognify skip already-completed documents on a
+   rerun?~~ **Answered by run J: yes.** Indexing completed 5,370 and cognify opened at 386
+   (5,370 + 386 = 5,756); the previously extracted documents were skipped by both phases. This
+   also satisfies the open FR-0025 acceptance criterion on incremental reruns; it is ticked there
+   with run J as its evidence (2026-12-03).
 
 ---
 

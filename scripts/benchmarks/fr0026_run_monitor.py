@@ -28,9 +28,9 @@ the source folders synchronously, health checks fail for many minutes, and the w
 keeps advancing. That is reported as WARN ("API busy"); an API that does not answer and whose
 worker CPU stands still is BROKEN.
 
+LanceDB versions above ``--versions-gate`` are BROKEN: compaction is not keeping up.
 WARN signals: memory above ``--mem-warn-gib``, window mean store step above ``--store-warn-ms``
-(the G4 bar is 2 s), a worker kill in the logs, or LanceDB versions above ``--versions-warn``
-(compaction is not keeping up).
+(the G4 bar is 2 s), or a worker kill in the logs.
 
 The store step needs ``COGNEE_STEP_TIMING=true`` on the API container; without it the
 ``add_data_points`` activity and store-step figures are absent and staleness falls back to the
@@ -62,6 +62,13 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 TIMING_LINE = re.compile(r"add_data_points timing .*?total_ms=([0-9.]+)")
 WORKER_KILL = re.compile(r"sigkill|killed worker", re.IGNORECASE)
 TERMINAL = ("COMPLETED", "ERRORED")
+
+
+def lance_version_gate_reason(versions: int, maximum: int) -> str | None:
+    """Return a BROKEN reason when a store exceeds the version budget."""
+    if versions > maximum:
+        return f"LanceDB versions {versions} above {maximum}"
+    return None
 
 
 def api_key() -> str:
@@ -201,7 +208,12 @@ def main() -> int:
             "is 1 s per chunk, not slow."
         ),
     )
-    parser.add_argument("--versions-warn", type=int, default=400)
+    parser.add_argument(
+        "--versions-gate",
+        type=int,
+        default=400,
+        help="Maximum LanceDB versions allowed before the run is BROKEN.",
+    )
     parser.add_argument(
         "--db-root", default=os.path.expanduser("~/.cognee/team-local/system/databases")
     )
@@ -358,8 +370,9 @@ def main() -> int:
 
         versions = lance_versions(args.db_root, ds)
         record["lance_versions_max"] = versions
-        if versions > args.versions_warn:
-            reasons_warn.append(f"LanceDB versions {versions} above {args.versions_warn}")
+        version_reason = lance_version_gate_reason(versions, args.versions_gate)
+        if version_reason:
+            reasons_broken.append(version_reason)
 
         # --- staleness ---------------------------------------------------------------------
         running = "STARTED" in status or "INITIATED" in status

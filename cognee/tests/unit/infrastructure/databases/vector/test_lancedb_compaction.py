@@ -1,4 +1,4 @@
-"""LanceDB compaction: bounded, once per cognify run, failures raise.
+"""LanceDB compaction: bounded per pass, failures raise.
 
 Every ``merge_insert`` appends a fragment and leaves the superseded rows on
 disk; LanceDB reclaims neither on its own (issue #4684). ``LanceDBAdapter.compact``
@@ -87,11 +87,30 @@ async def _write_n_points(adapter: LanceDBAdapter, collection: str, n: int, star
 
 @pytest.fixture
 def compaction_settings(monkeypatch):
-    """Override the adapter's compaction constants (``DEFAULT_*``) for one test."""
+    """Override the adapter's compaction settings for one test.
+
+    ``target_rows_per_fragment`` stays a module constant; the budgets and the
+    retention window come from ``VectorConfig`` (FR-0026), so the fixture
+    replaces ``get_vectordb_config`` with a namespace carrying the test values.
+    """
+    import types
+
+    import cognee.infrastructure.databases.vector.config as vector_config_module
+    from cognee_db_workers import lancedb_compaction as worker_module
+
+    values = types.SimpleNamespace(
+        lancedb_compaction_retention_seconds=worker_module.DEFAULT_RETENTION_SECONDS,
+        lancedb_compaction_max_tasks_per_run=worker_module.DEFAULT_MAX_TASKS_PER_RUN,
+        lancedb_compaction_max_versions_per_run=worker_module.DEFAULT_MAX_VERSIONS_PER_RUN,
+    )
+    monkeypatch.setattr(vector_config_module, "get_vectordb_config", lambda: values)
 
     def configure(**settings):
         for key, value in settings.items():
-            monkeypatch.setattr(adapter_module, f"DEFAULT_{key.upper()}", value)
+            if key == "target_rows_per_fragment":
+                monkeypatch.setattr(adapter_module, "DEFAULT_TARGET_ROWS_PER_FRAGMENT", value)
+            else:
+                setattr(values, f"lancedb_compaction_{key}", value)
 
     return configure
 

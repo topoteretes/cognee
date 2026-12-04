@@ -56,6 +56,16 @@ services:
       KUZU_MAX_DB_SIZE: ${KUZU_MAX_DB_SIZE:-137438953472}
       # Opt-in: log the wall time of each store-step stage per chunk (FR-0026).
       COGNEE_STEP_TIMING: ${COGNEE_STEP_TIMING:-false}
+      # LanceDB compaction budgets, shared per pass (FR-0026). 0 = unlimited; the
+      # defaults are bounded so a pass never stalls the run.
+      LANCEDB_COMPACTION_MAX_TASKS_PER_RUN: ${LANCEDB_COMPACTION_MAX_TASKS_PER_RUN:-4}
+      LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN: ${LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN:-1000}
+      LANCEDB_COMPACTION_RETENTION_SECONDS: ${LANCEDB_COMPACTION_RETENTION_SECONDS:-300}
+      # Compact while a pipeline is in flight. The cadence is checked after each
+      # completed item: every N items and/or after this many seconds. 0 disables
+      # that trigger; the end-of-run pass still runs.
+      PIPELINE_COMPACTION_EVERY_N_ITEMS: ${PIPELINE_COMPACTION_EVERY_N_ITEMS:-50}
+      PIPELINE_COMPACTION_INTERVAL_SECONDS: ${PIPELINE_COMPACTION_INTERVAL_SECONDS:-300}
       FALLBACK_LLM_PROVIDER: ""
       FALLBACK_LLM_MODEL: ""
       ALLOW_CYPHER_QUERY: "false"

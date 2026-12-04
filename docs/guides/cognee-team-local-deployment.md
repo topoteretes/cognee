@@ -824,16 +824,28 @@ default of 36 chunks per batch applies in parallel mode only. The mode is reject
 `session_id` and `content_type` calls, which never reach cognify.
 
 **Vector-store maintenance.** From the `v1.6.11` sync the stack uses upstream's own LanceDB
-compaction: it tracks which tables were written, compacts fragments and prunes old table versions
-on its own, with no settings. The fork's earlier FR-0026 setting pair (`LANCEDB_OPTIMIZE_EVERY_N_WRITES`
-and `LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS`) is gone: the compose file no longer passes them
-and the API does not read them, so remove them from any shell that runs `up`. The FR-0029 benchmark (`fr0026-clean-sample`, 50 documents, N=16, 2026-12-03) ran on the sync image: about 880 s
-from the extraction start to the last store call (log timestamps), against 1,057 s on the pre-sync image (run I)
-and a 1,268 s limit; graph rebuilt to 3,818 nodes and 8,558 edges (run I: 3,894 and 8,795; the 2% to 3% gap
-is LLM extraction variance); peak container memory 4.55 GiB (run I: 5.21); no restart or BROKEN verdict; the LanceDB
-version count rose to 186 and fell back to 142, so compaction keeps up; the `graph_edges` step averaged about
-1.0 s in the first third of the store calls and 0.95 s in the last, so it no longer climbs. This covers a 50-document
-run only. A long full-corpus run has not been repeated since the sync. One setting is still ours:
+compaction: it tracks which tables were written, compacts fragments and prunes old table versions.
+The fork's earlier `LANCEDB_OPTIMIZE_EVERY_N_WRITES` and `LANCEDB_OPTIMIZE_CLEANUP_OLDER_THAN_SECONDS`
+are gone: the compose file no longer passes them and the API does not read them, so remove them from
+any shell that runs `up`. FR-0026 adds per-pass limits and an in-run trigger:
+`LANCEDB_COMPACTION_MAX_TASKS_PER_RUN` (4) and `LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN` (1000) are
+shared across the store's tables in one pass (0 = unlimited), and
+`PIPELINE_COMPACTION_EVERY_N_ITEMS` (50) / `PIPELINE_COMPACTION_INTERVAL_SECONDS` (300) compact while
+a pipeline is in flight instead of only at the end of a completed cognify. The interval and item
+cadence are checked after item completion, not by interrupting one still-running item (0 disables
+that trigger).
+`LANCEDB_COMPACTION_RETENTION_SECONDS` (300) is how old a version's successor must be before it is
+deleted. The FR-0029 benchmark (`fr0026-clean-sample`, 50 documents, N=16, 2026-12-03) ran on the
+sync image: about 880 s from the extraction start to the last store call (log timestamps), against
+1,057 s on the pre-sync image (run I) and a 1,268 s limit; graph rebuilt to 3,818 nodes and 8,558
+edges (run I: 3,894 and 8,795; the 2% to 3% gap is LLM extraction variance); peak container memory
+4.55 GiB (run I: 5.21); no restart or BROKEN verdict; the `graph_edges` step averaged about 1.0 s in
+the first third of the store calls and 0.95 s in the last, so it no longer climbs. The LanceDB
+version count rose to 186 and fell back to 142 **on this 50-document run**; FR-0026 run J, a
+5,756-document indexing pass on the same image, reached 5,522 versions on `DocumentChunk_text` and
+5,389 on `TextDocument_name` because compaction ran only after a completed cognify and indexing had
+no trigger. The periodic hook above targets that gap; a long full-corpus run has not confirmed it yet.
+This benchmark covers a 50-document run only. The Kuzu buffer pool is the remaining fork setting:
 
 | Setting | Default | Meaning |
 | ------- | ------- | ------- |

@@ -190,6 +190,7 @@ async def run_tasks(
     data_cache: bool = False,
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
+    after_item_completed: Callable[[int], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
 ):
     """Run a pipeline over a dataset as ONE logical run.
@@ -208,12 +209,20 @@ async def run_tasks(
     run that already completed. An exception it raises propagates to the
     caller as ``AfterRunHookError``; the run stays recorded as completed.
 
-    ``after_items_ran`` is awaited before it, and also when items of the run failed,
-    whether they reported or raised it. Cognify reconciles the document structure
-    with it, which one failing item must not freeze. On a completed run its error
-    propagates as ``AfterRunHookError`` too. On a failed run the run's own error wins:
-    a raised one goes on with the hook's error as its cause, a reported one is returned
-    and the hook's is logged.
+    ``after_item_completed`` is awaited after every completed item, however it
+    ended, with the number of items the step reported (one in this process, a
+    batch when a data item executor reports for a shard). It runs inside the
+    item's completion path, so it also fires when an item raised. Cognify uses
+    it to compact the vector store while the run is in flight (FR-0026); a hook
+    that must not fail the run, like that one, catches its own errors.
+
+    ``after_items_ran`` is awaited before ``after_run_completed``, and also when
+    items of the run failed, whether they reported or raised it. Cognify
+    reconciles the document structure with it, which one failing item must not
+    freeze. On a completed run its error propagates as ``AfterRunHookError``
+    too. On a failed run the run's own error wins: a raised one goes on with the
+    hook's error as its cause, a reported one is returned and the hook's is
+    logged.
 
     ``data_item_executor`` may run the run's data items in other processes when the
     run can leave this one (``execution.portable_spec`` says when); it comes before
@@ -398,6 +407,10 @@ async def run_tasks(
                         progress_count = completed_items
 
                     progress_state["last_progress_at"] = datetime.now(timezone.utc)
+                    if after_item_completed is not None:
+                        # Every completion, not just the ones the progress
+                        # throttle writes, and before the early return below.
+                        await after_item_completed(count)
                     # A data item executor reports several items at once, so the
                     # throttle asks whether this step crossed a logging tick.
                     is_first_or_last = previous_count == 0 or progress_count == total_items
