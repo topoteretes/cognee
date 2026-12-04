@@ -1,11 +1,15 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import WithJsonSchema
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import (
+    CODEGRAPH_CONFIG_DESCRIPTION,
+    parse_codegraph_config,
+)
 from cognee.api.DTO import ErrorResponse
 from cognee.api.upload_fields import OptionalUploadFile, drop_blank_uploads
 from cognee.api.v1.exceptions import DocumentUpdateRequiredError
@@ -121,6 +125,15 @@ def get_add_router() -> APIRouter:
         ),
         node_set: list[str] | None = Form(default=[""], example=[""]),
         run_in_background: bool | None = Form(default=False),
+        codegraph_config: str | None = Form(
+            default=None,
+            examples=[""],
+            description=(
+                CODEGRAPH_CONFIG_DESCRIPTION + " add() reads the first three. With "
+                "'treat_as_repository' the call takes repository specs in 'raw_data' and "
+                "no file uploads, labels or external_metadata."
+            ),
+        ),
         user: User = Depends(get_authenticated_user),
     ):
         """
@@ -157,6 +170,11 @@ def get_add_router() -> APIRouter:
                  e.g. [{"source": "crm"}, null], paired positionally with the data items
                  (one entry per item; null or {} skips that item). Merged into each
                  item's stored external_metadata.
+        - **codegraph_config** (Optional[str]): JSON object of options for code repositories:
+                 `include_documents` (false leaves a repository's README and docs out),
+                 `repo_credentials` (a token for private repository URLs) and
+                 `treat_as_repository` (every raw_data entry is a repository path or git
+                 URL, also where none is detected: an ssh remote, a forge URL without .git).
         - **dlt_config** (Optional[str]): JSON object of options for table sources (CSV
                  files and database connection strings), e.g. {"primary_key": "id"}.
                  An unknown key is rejected with 400.
@@ -216,6 +234,17 @@ def get_add_router() -> APIRouter:
         # String inputs join the uploads as one item list, uploads first. Drop
         # empty entries — Swagger UI submits untouched array items as "".
         raw_items = [item.strip() for item in (raw_data or []) if item and item.strip()]
+        code_options = parse_codegraph_config(codegraph_config)
+        if code_options.get("treat_as_repository") and (data or labels or external_metadata):
+            # Declared repositories are specs, not uploads, and each becomes one
+            # manifest record the positional labels could not be paired with.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "codegraph_config 'treat_as_repository' takes repository paths or git "
+                    "URLs via 'raw_data': no file uploads, labels or external_metadata."
+                ),
+            )
         data = [*(data or []), *raw_items]
 
         # Labels and metadata ride on DataItems, which ingestion unwraps to
@@ -245,6 +274,7 @@ def get_add_router() -> APIRouter:
                 if node_set != [""]
                 else None,  # Transform default node_set endpoint value to None
                 dlt_config=dlt_options,
+                **({"codegraph_config": code_options} if code_options else {}),
             )
 
             if isinstance(add_run, PipelineRunErrored):

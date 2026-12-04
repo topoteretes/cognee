@@ -117,7 +117,7 @@ def test_only_what_cognify_would_do_differently_requests_options():
 
 
 @pytest.mark.asyncio
-async def test_a_remote_instance_rejects_only_a_non_default_batch_size(monkeypatch):
+async def test_a_remote_instance_is_sent_only_what_cognify_would_do_differently(monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
 
     serve_state = importlib.import_module("cognee.api.v1.serve.state")
@@ -126,11 +126,12 @@ async def test_a_remote_instance_rejects_only_a_non_default_batch_size(monkeypat
     client.cognify = AsyncMock(return_value={"remote": True})
     monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
 
-    # Restating the default asks for nothing the remote would not do anyway.
+    # Restating the default asks for nothing the remote would not do anyway, so
+    # nothing is sent and a server that predates the field is not refused.
     result = await cognify_module.cognify(codegraph_config={"batch_size": 2000})
     assert result == {"remote": True}
+    assert client.cognify.await_args.kwargs["codegraph_config"] is None
 
     for options in ({"batch_size": 1}, {"index_vectors": True}):
-        with pytest.raises(ValueError, match="codegraph_config is not supported"):
-            await cognify_module.cognify(codegraph_config=options)
-    client.cognify.assert_awaited_once()
+        await cognify_module.cognify(codegraph_config=options)
+        assert client.cognify.await_args.kwargs["codegraph_config"] == options

@@ -11,6 +11,7 @@ from starlette.status import (
 )
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import checked_codegraph_config
 from cognee.api.DTO import ErrorResponse, InDTO
 from cognee.exceptions import CogneeApiError
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
@@ -60,6 +61,16 @@ class CognifyPayloadDTO(InDTO):
     data_ids: list[UUID] | None = Field(
         default=None,
         description="Build only these data items in exactly one dataset. An empty selection, or an id that is not a data item of that dataset, is rejected with HTTP 422.",
+    )
+    codegraph_config: dict | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Options for the code files and repositories this run builds: 'index_vectors' "
+            "(also embed the code facts; default false, since code search reads the graph) "
+            "and 'batch_size' (nodes per graph write, default 2000). The keys the add route "
+            "reads are accepted and ignored. An unknown key or a mistyped value is a 400."
+        ),
     )
     run_in_background: bool | None = Field(
         default=False,
@@ -207,6 +218,9 @@ def get_cognify_router() -> APIRouter:
                 ).model_dump(),
             )
 
+        # Outside the try below: an invalid config is the caller's 400.
+        code_options = checked_codegraph_config(payload.codegraph_config)
+
         from cognee.api.v1.cognify import cognify as cognee_cognify
         from cognee.api.v1.ontologies.ontologies import OntologyService
 
@@ -249,6 +263,7 @@ def get_cognify_router() -> APIRouter:
                 chunks_per_batch=payload.chunks_per_batch,
                 data_per_batch=payload.data_per_batch,
                 data_ids=payload.data_ids,
+                **({"codegraph_config": code_options} if code_options else {}),
                 # HTTP contract: clients poll run status from the returned run
                 # info (and /datasets/status); an errored run is a valid
                 # response body here, not an exception.
