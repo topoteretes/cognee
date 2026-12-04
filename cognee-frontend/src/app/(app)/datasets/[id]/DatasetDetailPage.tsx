@@ -772,6 +772,12 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
       if (isMounted()) router.push("/datasets");
     } catch (err) {
       console.error("Delete dataset failed:", err);
+      captureException(err, { stage: "delete_dataset_detail" });
+      notifications.show({
+        title: "Couldn't delete dataset",
+        message: "The dataset is still available because deletion failed. Check the connection and try again.",
+        color: "red",
+      });
       setDeleting(false);
       setShowDeleteConfirm(false);
     }

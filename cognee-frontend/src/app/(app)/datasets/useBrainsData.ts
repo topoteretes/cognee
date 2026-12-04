@@ -442,16 +442,24 @@ export function useBrainsData(): UseBrainsDataResult {
 
   function handleDelete(ds: Dataset): void {
     if (!cogniInstance) return;
-    // Optimistic delete: drop the dataset from the UI right away and let the
-    // backend request complete in the background.
-    setDatasets((prev) => prev.filter((d) => d.id !== ds.id));
-    if (selectedId === ds.id) { setSelectedId(null); resetDocs(); }
-    setDeleteTarget(null);
-    refreshFilterDatasets();
-    trackEvent({ pageName: "Brains", eventName: "dataset_deleted", additionalProperties: { dataset_id: ds.id, dataset_name: ds.name } });
-    deleteDataset(ds.id, cogniInstance).catch((err) => {
-      console.error("Failed to delete dataset:", err);
-    });
+    void (async () => {
+      try {
+        await deleteDataset(ds.id, cogniInstance);
+        setDatasets((prev) => prev.filter((d) => d.id !== ds.id));
+        if (selectedId === ds.id) { setSelectedId(null); resetDocs(); }
+        setDeleteTarget(null);
+        refreshFilterDatasets();
+        trackEvent({ pageName: "Brains", eventName: "dataset_deleted", additionalProperties: { dataset_id: ds.id, dataset_name: ds.name } });
+      } catch (err) {
+        captureException(err, { stage: "delete_dataset" });
+        console.error("Failed to delete dataset:", err);
+        notifications.show({
+          title: "Couldn't delete dataset",
+          message: `The dataset "${ds.name}" is still listed because deletion failed. Check the connection and try again.`,
+          color: "red",
+        });
+      }
+    })();
   }
 
   async function handleCreate(templateKey: CreateBrainTemplateKey | null): Promise<boolean> {

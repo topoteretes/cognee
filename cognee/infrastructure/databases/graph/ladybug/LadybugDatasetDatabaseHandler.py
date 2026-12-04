@@ -74,13 +74,15 @@ class LadybugDatasetDatabaseHandler(DatasetDatabaseHandlerInterface):
         await graph_engine_cache.aevict_for_database(graph_db_name)
 
         file_storage = get_file_storage(databases_directory_path)
-        if await file_storage.is_file(graph_db_name):
-            await file_storage.remove(graph_db_name)
-            # A clean close checkpoints and removes the WAL; the lock file and
-            # a leftover WAL from a crashed worker must not survive the drop,
-            # or a same-name recreate would replay stale data.
-            for companion_file in (f"{graph_db_name}.lock", f"{graph_db_name}.wal"):
-                if await file_storage.is_file(companion_file):
-                    await file_storage.remove(companion_file)
-        else:
+        if not await file_storage.is_file(graph_db_name) and await file_storage.file_exists(
+            graph_db_name
+        ):
             await file_storage.remove_all(graph_db_name)
+
+        # Workers can leave more than the primary lock/WAL behind while
+        # checkpointing. Match only this dataset's exact database name so a
+        # failed checkpoint, corrupt primary, or already-removed primary cannot
+        # strand intent/apply locks or checkpoint WAL files.
+        for file_name in await file_storage.list_files("", recursive=False):
+            if file_name == graph_db_name or file_name.startswith(f"{graph_db_name}."):
+                await file_storage.remove(file_name)

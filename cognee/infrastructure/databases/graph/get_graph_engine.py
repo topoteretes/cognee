@@ -18,6 +18,40 @@ from .supported_databases import supported_databases
 logger = get_logger("GraphEngine")
 
 
+def is_corrupt_graph_store_open_error(error: Exception) -> bool:
+    """Return whether an exception proves that a graph database file cannot be opened because it is corrupt.
+
+    This deliberately requires a corruption/invalid-file signature. Filesystem
+    permission failures, network failures, and generic "unable to open"
+    exceptions remain retryable errors and must not trigger deletion fallback.
+    """
+    message = str(error).lower()
+    unable_to_open = "unable to open database" in message
+    invalid_file_markers = (
+        "not a valid lbug database file",
+        "not a valid kuzu database",
+        "invalid database file",
+        "corrupt database file",
+        "database file is corrupt",
+        "database is corrupted",
+    )
+    if unable_to_open:
+        return any(marker in message for marker in invalid_file_markers)
+    return any(
+        marker in message
+        for marker in (
+            "not a valid lbug database file",
+            "not a valid kuzu database",
+            "invalid lbug database",
+            "invalid kuzu database",
+            "corrupt lbug database",
+            "corrupt kuzu database",
+            "database file is corrupt",
+            "database is corrupted",
+        )
+    )
+
+
 def _normalize_graph_database_provider(provider: str) -> str:
     return provider.lower() if isinstance(provider, str) else provider
 
