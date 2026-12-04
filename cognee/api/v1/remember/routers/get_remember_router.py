@@ -8,6 +8,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, WithJsonSchema
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import (
+    CODEGRAPH_CONFIG_DESCRIPTION,
+    parse_codegraph_config,
+)
 from cognee.api.upload_fields import OptionalUploadFile, drop_blank_uploads
 from cognee.exceptions import CogneeApiError
 from cognee.memory import FeedbackEntry, QAEntry, SkillRunEntry, TraceEntry
@@ -305,6 +309,16 @@ def get_remember_router() -> APIRouter:
                 "indexes only."
             ),
         ),
+        codegraph_config: str | None = Form(
+            default=None,
+            examples=[""],
+            description=(
+                CODEGRAPH_CONFIG_DESCRIPTION + " With 'treat_as_repository' the call takes "
+                "repository specs in 'raw_data' and no file uploads, and each repository is "
+                "one data item, its id on the result item. Normal ingestion only: rejected "
+                "with session_id, and with any content_type but 'code'."
+            ),
+        ),
         user: User = Depends(get_authenticated_user),
     ):
         """
@@ -359,6 +373,11 @@ def get_remember_router() -> APIRouter:
           entry (poll progress via GET /v1/datasets/status?pipeline=cognify_pipeline);
           each repository is one data item, its id on the result item;
           omit for normal ingestion.
+        - **codegraph_config** (Optional[str]): JSON object of options for code repositories:
+          `include_documents`, `treat_as_repository`, `repo_credentials`, `index_vectors`,
+          `batch_size`. With `treat_as_repository` each raw_data entry is a git URL or
+          server-local repo path. `content_type="code"` is a deprecated spelling of
+          `{"treat_as_repository": true, "include_documents": false}`.
         - **index_vectors** (Optional[bool]): content_type="code" only — also embed the
           extracted code facts for semantic retrievers (default false, no LLM/embedding
           calls otherwise).
@@ -413,6 +432,25 @@ def get_remember_router() -> APIRouter:
         # paths never run string inputs through add(), so they would be
         # silently dropped there — reject instead.
         raw_items = [item.strip() for item in (raw_data or []) if item and item.strip()]
+        code_options = parse_codegraph_config(codegraph_config)
+        if code_options and (session_id or (content_type and content_type != "code")):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "codegraph_config is only supported for normal ingestion — remove "
+                    "session_id and content_type to use it."
+                ),
+            )
+        # A call that declares its repositories, by either spelling: raw_data holds
+        # the repository specs, and nothing is uploaded.
+        declares_repositories = content_type == "code" or bool(
+            code_options.get("treat_as_repository")
+        )
+        declared_by = (
+            "content_type='code'"
+            if content_type == "code"
+            else "codegraph_config 'treat_as_repository'"
+        )
         if raw_items and content_type and content_type != "code":
             raise HTTPException(
                 status_code=400,
@@ -425,7 +463,7 @@ def get_remember_router() -> APIRouter:
         # None (not []) when nothing was sent: the skills and archive paths
         # below distinguish "no uploads" by falsiness either way, and
         # remember() sees the same value it always did.
-        if content_type != "code":
+        if not declares_repositories:
             data = [*(data or []), *raw_items] or None
 
         # Invalid JSON raises a CogneeApiError (400) via the global handler.
@@ -497,7 +535,7 @@ def get_remember_router() -> APIRouter:
                 detail="index_vectors is only supported with content_type='code'.",
             )
 
-        if content_type == "code":
+        if declares_repositories:
             if session_id:
                 raise HTTPException(
                     status_code=400,
@@ -510,18 +548,18 @@ def get_remember_router() -> APIRouter:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        "content_type='code' does not accept file uploads — pass repository "
+                        f"{declared_by} does not accept file uploads — pass repository "
                         "paths or git URLs via 'raw_data'. To ingest individual code "
-                        "files, upload them under their real filename without content_type."
+                        "files, upload them under their real filename without it."
                     ),
                 )
-            # For code, the raw_data entries are the repository specs.
+            # The raw_data entries are the repository specs.
             repo_specs = raw_items
             if not repo_specs:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        "content_type='code' requires at least one repository path or "
+                        f"{declared_by} requires at least one repository path or "
                         "git URL in 'raw_data'."
                     ),
                 )
@@ -548,7 +586,7 @@ def get_remember_router() -> APIRouter:
 
         # After the field-specific checks above, so a misused code-only field
         # is reported as such rather than as "nothing to ingest".
-        if not content_type and not data:
+        if not content_type and not declares_repositories and not data:
             raise HTTPException(
                 status_code=400,
                 detail="Provide at least one file in 'data' or one entry in 'raw_data'.",
@@ -598,8 +636,8 @@ def get_remember_router() -> APIRouter:
                 }
 
             result = await cognee_remember(
-                # For code, the payload is the repo specs — there are no uploads.
-                repo_specs if content_type == "code" else data,
+                # Declared repositories are the payload: there are no uploads.
+                repo_specs if declares_repositories else data,
                 dataset_name=datasetName,
                 session_id=session_id or None,
                 user=user,
@@ -618,6 +656,7 @@ def get_remember_router() -> APIRouter:
                 # index_vectors may only reach remember() for code — it raises
                 # for any other content_type, including None.
                 **({"index_vectors": bool(index_vectors)} if content_type == "code" else {}),
+                **({"codegraph_config": code_options} if code_options else {}),
                 **({"config": config_to_use} if config_to_use else {}),
                 **({"graph_model": graph_model_schema} if graph_model else {}),
                 # HTTP contract: an errored blocking run is reported as the 409

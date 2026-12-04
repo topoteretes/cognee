@@ -1435,8 +1435,9 @@ async def remember(
             background result's ``items`` fill in as its repositories run.
             Without their documents the run needs no LLM key and no automatic
             ``improve()`` follows. Not supported with ``session_id``,
-            ``content_type``, ``dry_run``, typed entries or while connected to
-            a remote instance.
+            ``content_type``, ``dry_run`` or typed entries. While connected to a
+            remote instance the options are sent to it, and declared
+            repositories travel as specs the server clones or reads itself.
         skill_improvement: Internal skill-improvement control dict used with
             ``SkillRunEntry`` or ``content_type="skills"``. ``apply=True``
             requires an existing ``proposal_id``.
@@ -1881,13 +1882,6 @@ async def _remember_inner(
 
     client = get_remote_client()
     if client is not None:
-        if codegraph_config:
-            # client.remember() whitelists its form fields and would silently drop
-            # the options, so the remote would ingest the data its own way.
-            raise ValueError(
-                "codegraph_config is not supported while connected to a remote Cognee "
-                "instance. Call cognee.disconnect() to use it locally."
-            )
         if kwargs.get("extractor") is not None:
             # client.remember() whitelists its form fields and would silently
             # drop the extractor choice, so an explicit one has to raise.
@@ -1939,6 +1933,9 @@ async def _remember_inner(
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
             self_improvement=self_improvement,
+            # The client refuses a server that predates the field; content_type
+            # "code" goes as itself and is read as its config there.
+            codegraph_config=codegraph_config,
             **kwargs,
         )
 
