@@ -130,6 +130,7 @@ class TestDispatchRouting:
             "recall",
             "improve",
             "forget",
+            "cancel",
         }
 
 
@@ -466,3 +467,61 @@ class TestImproveDispatch:
         mock_fmt.success.assert_called_once_with("Knowledge graph improved successfully!")
         dumped = [call.args[0] for call in mock_fmt.echo.call_args_list]
         assert any('"some-uuid"' in line for line in dumped)
+
+
+class TestCancelDispatch:
+    def _client(self, MockClient):
+        mock_instance = MagicMock()
+        mock_instance.cancel_cognify.return_value = {
+            "status": "cancelling",
+            "dataset_id": "ds-id",
+            "pipeline_run_id": "run-id",
+        }
+        MockClient.return_value.__enter__ = MagicMock(return_value=mock_instance)
+        MockClient.return_value.__exit__ = MagicMock(return_value=False)
+        return mock_instance
+
+    def _args(self, **overrides):
+        base = {
+            "api_url": "http://localhost:8000",
+            "command": "cancel",
+            "user_id": None,
+            "dataset": None,
+            "dataset_id": None,
+        }
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def test_cancel_is_supported_in_api_url_mode(self):
+        assert "cancel" in SUPPORTED_COMMANDS
+
+    @patch("cognee.cli.api_dispatch.CogneeApiClient")
+    def test_cancel_by_dataset_id(self, MockClient):
+        client = self._client(MockClient)
+        dispatch(self._args(dataset_id="ds-id"))
+        client.cancel_cognify.assert_called_once_with("ds-id")
+
+    @patch("cognee.cli.api_dispatch.CogneeApiClient")
+    def test_cancel_by_dataset_name_resolves_its_id(self, MockClient):
+        client = self._client(MockClient)
+        client.datasets_list.return_value = [
+            {"id": "other-id", "name": "other"},
+            {"id": "ds-id", "name": "mine"},
+        ]
+        dispatch(self._args(dataset="mine"))
+        client.cancel_cognify.assert_called_once_with("ds-id")
+
+    @patch("cognee.cli.api_dispatch.CogneeApiClient")
+    @pytest.mark.parametrize("given", [{}, {"dataset": "mine", "dataset_id": "ds-id"}])
+    def test_cancel_needs_exactly_one_dataset_selector(self, MockClient, given):
+        client = self._client(MockClient)
+        with pytest.raises(RuntimeError, match="exactly one of --dataset or --dataset-id"):
+            dispatch(self._args(**given))
+        client.cancel_cognify.assert_not_called()
+
+    def test_cancel_without_api_url_fails_fast(self):
+        from cognee.cli.commands.cancel_command import CancelCommand
+        from cognee.cli.exceptions import CliCommandException
+
+        with pytest.raises(CliCommandException, match="cancel needs --api-url"):
+            CancelCommand().execute(self._args(api_url=None, dataset_id="ds-id"))

@@ -998,6 +998,11 @@ Use the three `COGNEE_SOURCE_*` paths from Step 0 if yours differ; every `up` re
 slots. Leave `COGNIFY_PROCESSING_MODE` unset here: the stack ships `parallel` and Step 10 asks for
 `sequential` per call. Drop `--with-ui` if you do not want the UI.
 
+**Historical pre-FR-0027 behavior:** the following startup warning describes the old
+blocking recovery path. FR-0027 runs recovery in the background and exposes
+`/health/ready`; use the [current team runbook](../../../docs/guides/cognee-team-local-deployment.md)
+instead of this archived procedure.
+
 **If `up` ends with `container cognee-team is unhealthy`, do not run `up` again.** Startup
 recovery rolls back abandoned runs before the API answers `/health` (about 3.5 minutes last
 time), so `up` can give up while the stack is still coming up. Wait, then check:

@@ -1,6 +1,7 @@
 """Recover old runs only after proving their writer no longer owns them.
 
-The API checks at startup and periodically. The age threshold is an eligibility
+The API checks in the background at startup and then periodically, so it
+serves requests while a rollback runs. The age threshold is an eligibility
 floor; a local dataset lock and the run's OS ownership marker establish whether
 recovery may proceed. Unverifiable legacy/remote rows are left untouched.
 
@@ -14,6 +15,7 @@ import os
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 
+from cognee.api.health.readiness_state import get_readiness_state
 from cognee.context_global_variables import set_database_global_context_variables
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.locks import get_dataset_lock
@@ -80,13 +82,14 @@ def _is_older_than_threshold(created_at) -> bool:
     return _as_utc(created_at) <= cutoff
 
 
-async def recover_stale_pipeline_runs_on_startup() -> None:
+async def recover_stale_pipeline_runs_on_startup() -> bool:
     """Roll back and close eligible abandoned runs.
 
     Age is only an eligibility floor. Recovery must claim the run's existing
     OS ownership lock and re-read its status before rollback. Legacy rows and
     workers whose marker is not on this filesystem cannot be proven abandoned
     and are left alone. The API lifespan revisits deferred runs periodically.
+    Return False if loading candidates or recovering any eligible run failed.
     """
     try:
         recovery_candidates = await get_unterminated_pipeline_runs()
@@ -94,8 +97,9 @@ async def recover_stale_pipeline_runs_on_startup() -> None:
         sessions_by_row = await get_run_session_ids(run.id for run in recovery_candidates)
     except Exception:
         logger.exception("Failed to load pipeline runs for startup recovery.")
-        return
+        return False
 
+    succeeded = True
     for pipeline_run in recovery_candidates:
         if not _is_older_than_threshold(getattr(pipeline_run, "created_at", None)):
             logger.info(
@@ -131,6 +135,7 @@ async def recover_stale_pipeline_runs_on_startup() -> None:
                         dataset = await session.get(Dataset, current.dataset_id)
                     if dataset is None:
                         logger.warning("Recovery dataset %s no longer exists", current.dataset_id)
+                        succeeded = False
                         continue
                     rollback_handler = ROLLBACK_HANDLERS.get(current.pipeline_name)
                     async with set_database_global_context_variables(dataset.id, dataset.owner_id):
@@ -153,20 +158,46 @@ async def recover_stale_pipeline_runs_on_startup() -> None:
                     logger.info("Recovery closed run %s as abandoned", current.pipeline_run_id)
                     _send_abandoned_run_telemetry(current, await _run_principal(current))
         except Exception:
+            succeeded = False
             logger.exception("Recovery failed for run %s; will retry", pipeline_run.pipeline_run_id)
+    return succeeded
 
 
 async def _recheck_stale_runs() -> None:
     while True:
         await asyncio.sleep(RECOVERY_POLL_SECONDS)
-        await recover_stale_pipeline_runs_on_startup()
+        await _recover_and_update_readiness()
+
+
+async def _recover_and_update_readiness() -> None:
+    readiness = get_readiness_state()
+    try:
+        succeeded = await recover_stale_pipeline_runs_on_startup()
+    except Exception:
+        logger.exception("Pipeline recovery failed")
+        await readiness.mark_failed("Pipeline recovery failed; see server logs.")
+    else:
+        if succeeded:
+            await readiness.mark_ready()
+        else:
+            await readiness.mark_failed("Pipeline recovery failed; see server logs.")
+
+
+async def _recover_then_recheck() -> None:
+    await _recover_and_update_readiness()
+    await _recheck_stale_runs()
 
 
 @asynccontextmanager
 async def pipeline_recovery_service():
-    """Run recovery now and revisit candidates until API shutdown."""
-    await recover_stale_pipeline_runs_on_startup()
-    task = asyncio.create_task(_recheck_stale_runs())
+    """Recover abandoned runs in the background and revisit deferred ones until API shutdown.
+
+    The first pass runs off the lifespan's critical path, so ``/health`` answers
+    while it rolls runs back; the readiness state (``/health`` ``readiness``,
+    ``/health/ready``) reports when it has finished.
+    """
+    await get_readiness_state().mark_recovering()
+    task = asyncio.create_task(_recover_then_recheck())
     try:
         yield
     finally:

@@ -76,6 +76,28 @@ class AbandonedPipelineRunError(CogneeSystemError):
         super().__init__(message, name, status_code)
 
 
+class CancelledPipelineRunError(CogneeSystemError):
+    """A user cancelled the pipeline run (``POST /api/v1/cognify/{dataset_id}/cancel``).
+
+    Recorded by the run itself as the error of its ERRORED row once its driving
+    task is cancelled: ``run_tasks`` rolls back the items the run had not finished
+    and keeps the ones it completed. ``error_class`` on that row is how readers
+    tell a cancelled run from an abandoned or failed one.
+    """
+
+    def __init__(
+        self,
+        message: str = (
+            "Pipeline run was cancelled by the user. Unfinished items were rolled back; "
+            "re-run the pipeline to continue."
+        ),
+        name: str = "CancelledPipelineRunError",
+        status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+    ):
+        # A requested cancel is not a failure; log it as information.
+        super().__init__(message, name, status_code, log_level="INFO")
+
+
 class AfterRunHookError(CogneeSystemError):
     """The step after a completed pipeline run failed (cognify: the document
     structure pass or the vector store compaction).

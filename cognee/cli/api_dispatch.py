@@ -27,6 +27,7 @@ SUPPORTED_COMMANDS = {
     "recall",
     "improve",
     "forget",
+    "cancel",
 }
 
 
@@ -80,6 +81,7 @@ def dispatch(args: argparse.Namespace) -> None:
             "recall": _dispatch_recall,
             "improve": _dispatch_improve,
             "forget": _dispatch_forget,
+            "cancel": _dispatch_cancel,
         }
 
         handler = dispatchers.get(command)
@@ -400,3 +402,23 @@ def _dispatch_forget(client: CogneeApiClient, args: argparse.Namespace) -> None:
         memory_only=memory_only,
     )
     fmt.success(f"Done: {result}")
+
+
+def _dispatch_cancel(client: CogneeApiClient, args: argparse.Namespace) -> None:
+    dataset = getattr(args, "dataset", None)
+    dataset_id = getattr(args, "dataset_id", None)
+    if bool(dataset) == bool(dataset_id):
+        raise RuntimeError("Specify exactly one of --dataset or --dataset-id.")
+    if dataset:
+        matches = [ds["id"] for ds in client.datasets_list() if ds.get("name") == dataset]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"Dataset '{dataset}' matched {len(matches)} datasets; use --dataset-id."
+            )
+        dataset_id = matches[0]
+    result = client.cancel_cognify(dataset_id)
+    fmt.success(
+        f"Cancel requested for cognify run {result['pipeline_run_id']} on dataset "
+        f"{result['dataset_id']}. The run closes once it has rolled back its unfinished items; "
+        "follow it with `cognee-cli datasets status`."
+    )

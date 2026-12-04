@@ -11,6 +11,7 @@ COMMAND_DESCRIPTIONS = {
     "add": "Add data to Cognee for knowledge graph processing",
     "search": "Search and query the knowledge graph for insights, information, and connections",
     "cognify": "Transform ingested data into a structured knowledge graph",
+    "cancel": "Request cancellation of a background cognify run on a connected API",
     "delete": "Delete data from cognee knowledge base",
     "config": "Manage cognee configuration settings",
     "datasets": "Manage datasets (list, create, inspect, status, delete)",

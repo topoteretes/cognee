@@ -809,6 +809,18 @@ class CloudClient:
                 raise RuntimeError(f"Remote cognify failed ({resp.status}): {body}")
             return await resp.json()
 
+    async def cancel_cognify(self, dataset_id: UUID) -> dict:
+        """POST /api/v1/cognify/{dataset_id}/cancel — stop the dataset's background cognify run."""
+        session = await self._get_session()
+
+        async with session.post(
+            f"{self.service_url}/api/v1/cognify/{dataset_id}/cancel",
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote cognify cancel failed ({resp.status}): {body}")
+            return await resp.json()
+
     async def search(self, query: str, **kwargs) -> list:
         """POST /api/v1/search — query the knowledge graph."""
         session = await self._get_session()

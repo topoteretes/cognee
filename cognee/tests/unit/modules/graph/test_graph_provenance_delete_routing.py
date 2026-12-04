@@ -226,6 +226,11 @@ async def test_api_delete_data_uses_legacy_when_no_ledger_nodes_and_unmarked_gra
     data = SimpleNamespace(id=data_id, dataset_id=dataset_id)
 
     with (
+        patch.object(
+            datasets_module,
+            "get_graph_engine",
+            AsyncMock(return_value=SimpleNamespace(get_document_subgraph=AsyncMock())),
+        ),
         patch.object(datasets_module, "get_authorized_dataset", AsyncMock(return_value=dataset)),
         patch.object(data_methods_module, "get_data", AsyncMock(return_value=data)),
         patch.object(datasets_module, "has_data", AsyncMock(return_value=False)),

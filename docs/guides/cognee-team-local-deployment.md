@@ -16,14 +16,14 @@ restricted to mounted source windows and keyring-backed credentials.
 
 ## Status and Limitations
 
-| Area | State |
-| ---- | ----- |
-| macOS service, ingest and MCP flow | Documented below. Compose and live-stack checks were not run in the work order that rewrote this guide (no Docker available); the unit tests cover the helper. |
-| Windows service | Documented, unverified. No Windows host has run these steps. |
-| Windows MCP launcher | Implemented, unverified. The launcher runs `cognee-mcp` as a child process on Windows; whether the child exits with the client, or leaves an orphan, is not tested. |
-| First-run API key bootstrap | Verified against the router code only. It has not been executed against a running stack. |
-| Web UI | On by default since 2026-11-30 (human decision); `up --no-ui` skips it. The default-on launcher path is covered by unit tests; a live start of the fork UI image has not been re-run since. |
-| Strict ingest of uploads and orphan datasets (FR-0019) | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope. |
+| Area                                                      | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS service, ingest and MCP flow                        | Documented below. Compose and live-stack checks were not run in the work order that rewrote this guide (no Docker available); the unit tests cover the helper.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Windows service                                           | Documented, unverified. No Windows host has run these steps.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Windows MCP launcher                                      | Implemented, unverified. The launcher runs `cognee-mcp` as a child process on Windows; whether the child exits with the client, or leaves an orphan, is not tested.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| First-run API key bootstrap                               | Verified against the router code only. It has not been executed against a running stack.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Web UI                                                    | On by default since 2026-11-30 (human decision); `up --no-ui` skips it. The default-on launcher path is covered by unit tests; a live start of the fork UI image has not been re-run since.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Strict ingest of uploads and orphan datasets (FR-0019)    | Implemented (FR-0019). Upload filename denial and pre-dataset preflight are covered by unit and integration tests. The manual check against a rebuilt Docker image was run on 2026-11-14 and passed; the procedure and evidence are in the work order. Cleanup of datasets left empty by earlier refused requests is out of scope.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Upstream changes in the deployed image (FR-0018, FR-0029) | **Deployed.** Upstream release `v1.6.11` was merged into `main` on 2026-12-02 (PRs #19 and #20, merge commits; 38 conflicts resolved). The stack runs `cognee-team:sync-v1.6.11` (built from the sync branch, `e614d9bfb486`): the migrations ran, `sync_baseline.py --compare` was `IDENTICAL` to the pre-sync baseline, a `CHUNKS` search on `cloudreach-IR-contracts` returned hits, and the `sync_canary` ingest (10 items, sequential mode) completed. It carries upstream's security fixes and the COG-6773 edge-write fix. The `fr0026-clean-sample` N=16 benchmark passed on 2026-12-03 (about 880 s against the 1,057 s earlier run; see the vector-store maintenance section). Rollback needs the `pre-sync` backup plus image `cognee-team:pre-sync`. See [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md). |
 
 ## Prerequisites
@@ -76,13 +76,13 @@ All credentials live in the OS keyring (macOS Keychain, Windows Credential Manag
 service name `cognee-team`. They are injected into Compose at runtime and are never written to
 `.env`.
 
-| Item | Purpose | Created by |
-| ---- | ------- | ---------- |
-| `COGNEE_DEFAULT_USER_PASSWORD` | Password of the default (owner) user | `up` generates it if absent, or you seed it |
-| `COGNEE_API_KEY_HASH_SALT` | Salt for hashed API keys | `up` generates it if absent, or you seed it |
-| `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET`, `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` | Stable session-signing secrets | `up` generates each if absent |
-| `COGNEE_WRITE_API_KEY` | Owner API key. `scripts/cognee_ingest.py` reads it. | First-run bootstrap |
-| `COGNEE_API_KEY` | API key for the MCP launcher, and the key `cognee_team.py check` sends. | First-run bootstrap (an owner key at first; replace it with a reader key, see below) |
+| Item                                                                                                                     | Purpose                                                                   | Created by                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `COGNEE_DEFAULT_USER_PASSWORD`                                                                                         | Password of the default (owner) user                                      | `up` generates it if absent, or you seed it                                        |
+| `COGNEE_API_KEY_HASH_SALT`                                                                                             | Salt for hashed API keys                                                  | `up` generates it if absent, or you seed it                                        |
+| `FASTAPI_USERS_JWT_SECRET`, `FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET`, `FASTAPI_USERS_VERIFICATION_TOKEN_SECRET` | Stable session-signing secrets                                            | `up` generates each if absent                                                      |
+| `COGNEE_WRITE_API_KEY`                                                                                                 | Owner API key. `scripts/cognee_ingest.py` reads it.                     | First-run bootstrap                                                                  |
+| `COGNEE_API_KEY`                                                                                                       | API key for the MCP launcher, and the key `cognee_team.py check` sends. | First-run bootstrap (an owner key at first; replace it with a reader key, see below) |
 
 You cannot seed the two API keys before the service exists: the service stores only hashed keys
 and mints them itself, so the first key has to come from the running API (the bootstrap below).
@@ -91,11 +91,11 @@ and mints them itself, so the first key has to come from the running API (the bo
 
 Each `--source` mounts one host directory read-only. The order of the flags sets the slot:
 
-| Flag position | Container path |
-| ------------- | -------------- |
-| first `--source` | `/sources/1` |
+| Flag position       | Container path |
+| ------------------- | -------------- |
+| first `--source`  | `/sources/1` |
 | second `--source` | `/sources/2` |
-| third `--source` | `/sources/3` |
+| third `--source`  | `/sources/3` |
 
 - Every `up` replaces all three slots. A slot you omit becomes empty, so pass every source you
   still need, not only the new one.
@@ -112,10 +112,10 @@ Each `--source` mounts one host directory read-only. The order of the flags sets
 `up` rewrites `.env` from a fixed key list every time. The image is on that list. These settings
 are not, so set them in the shell for each `up`:
 
-| Variable | Purpose |
-| -------- | ------- |
-| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode. |
-| `COGNEE_UI_TAG` | UI image tag. Default `fork`, built from `cognee-frontend` by `up` when missing. Any other tag must already exist locally. |
+| Variable                                         | Purpose                                                                                                                          |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` | LLM extraction. Unset means keyless mode.                                                                                        |
+| `COGNEE_UI_TAG`                                | UI image tag. Default `fork`, built from `cognee-frontend` by `up` when missing. Any other tag must already exist locally. |
 
 ### LLM credentials
 
@@ -224,7 +224,7 @@ Verify afterwards: `curl http://127.0.0.1:8000/health`, `docker ps` (both `cogne
 
 For the repeatable low-memory macOS sequence—stop, rebuild the API and UI, restart with
 bounded settings, resume an existing dataset, and stop processing safely—use
-["Low-memory hosts: repeatable rebuild, restart and resume"](#low-memory-hosts-repeatable-rebuild-restart-and-resume).
+[&#34;Low-memory hosts: repeatable rebuild, restart and resume&#34;](#low-memory-hosts-repeatable-rebuild-restart-and-resume).
 
 To pass LLM credentials, set them in the same shell command:
 
@@ -315,8 +315,7 @@ Follow [Configure MCP Clients](#configure-mcp-clients) and the per-client guides
 Later `up` runs reuse the saved image, so `--image` is optional:
 
 ```bash
-uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
-uv run --with keyring distributed/deploy/team/cognee_team.py check
+uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docscurl -X POST \uv run --with keyring distributed/deploy/team/cognee_team.py check
 uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
 
@@ -531,8 +530,7 @@ The launcher enforces:
 - `TELEMETRY_DISABLED=1`
 - proxy vars cleared (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`)
 
-Replace any older `cognee` entry that runs `cognee-mcp` directly (for example `uv run ...
-cognee-mcp` with `SYSTEM_ROOT_DIRECTORY` or `DATA_ROOT_DIRECTORY`). That form runs in direct
+Replace any older `cognee` entry that runs `cognee-mcp` directly (for example `uv run ... cognee-mcp` with `SYSTEM_ROOT_DIRECTORY` or `DATA_ROOT_DIRECTORY`). That form runs in direct
 mode against a local database, so it bypasses the service, the API key and the tool-mode
 setting, and it shows different data from the service.
 
@@ -656,13 +654,13 @@ uv run --with keyring scripts/cognee_ingest.py /sources/1/project-docs --dataset
 
 Arguments:
 
-| Argument | Required | Default | Purpose |
-| -------- | -------- | ------- | ------- |
-| `path` | yes | | Directory under `/sources/<1\|2\|3>/`, as seen inside the container |
-| `--dataset` | yes | | Dataset to create or extend |
-| `--http-port` | no | `HTTP_PORT` from `.env`, else 8000 | API port |
-| `--timeout` | no | 1800 | Seconds to wait for the API |
-| `--background` | no | off | Return once files are stored; cognify continues on the server |
+| Argument         | Required | Default                                | Purpose                                                             |
+| ---------------- | -------- | -------------------------------------- | ------------------------------------------------------------------- |
+| `path`         | yes      |                                        | Directory under `/sources/<1\|2\|3>/`, as seen inside the container |
+| `--dataset`    | yes      |                                        | Dataset to create or extend                                         |
+| `--http-port`  | no       | `HTTP_PORT` from `.env`, else 8000 | API port                                                            |
+| `--timeout`    | no       | 1800                                   | Seconds to wait for the API                                         |
+| `--background` | no       | off                                    | Return once files are stored; cognify continues on the server       |
 
 The script exits 0 on success and 1 on any refusal or failed request.
 
@@ -785,9 +783,10 @@ grep -E '^COGNEE_SOURCE_[0-9]+=' distributed/deploy/team/.env
 docker ps --format 'table {{.Names}}\t{{.Status}}'
 ```
 
-If an active run is healthy and making progress, let it finish before rebuilding. There is no
-run-cancellation endpoint. For an emergency stop, continue to step 2; completed items are kept,
-while the unfinished item is marked for abandoned-run recovery.
+If an active run is healthy and making progress, let it finish before rebuilding. To stop it
+first, cancel it (step 9) and wait until its status leaves `DATASET_PROCESSING_STARTED`. For an
+emergency stop, continue to step 2 instead; completed items are kept, while the unfinished item
+is left for abandoned-run recovery.
 
 ##### 2. Safely stop the stack
 
@@ -839,12 +838,12 @@ uv run --with keyring distributed/deploy/team/cognee_team.py up \
 
 These settings are recommended for a memory-starved 16 GB macOS host:
 
-| Setting | Value | Effect |
-| ------- | ----- | ------ |
-| `COGNIFY_PROCESSING_MODE` | `sequential` | One data item and one GLiNER runtime batch at a time. |
-| `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` | `16` | Preferred throughput/memory balance from FR-0026. Use `1` if OOM pressure remains. |
-| `KUZU_BUFFER_POOL_SIZE` | `2147483648` | Host-specific memory guard for this laptop; limits the graph worker's buffer pool to 2 GiB instead of the 32 GiB deployment-wide default. |
-| `COGNEE_UI_TAG` | `fork` | Runs the repository's UI image, not an upstream UI image. |
+| Setting                                 | Value          | Effect                                                                                                                                    |
+| --------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `COGNIFY_PROCESSING_MODE`             | `sequential` | One data item and one GLiNER runtime batch at a time.                                                                                     |
+| `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` | `16`         | Preferred throughput/memory balance from FR-0026. Use `1` if OOM pressure remains.                                                      |
+| `KUZU_BUFFER_POOL_SIZE`               | `2147483648` | Host-specific memory guard for this laptop; limits the graph worker's buffer pool to 2 GiB instead of the 32 GiB deployment-wide default. |
+| `COGNEE_UI_TAG`                       | `fork`       | Runs the repository's UI image, not an upstream UI image.                                                                                 |
 
 The five compaction controls cleared above then use these Compose defaults:
 
@@ -854,12 +853,17 @@ The five compaction controls cleared above then use these Compose defaults:
 - `LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN`
 - `LANCEDB_COMPACTION_RETENTION_SECONDS`
 
-Startup recovery can take several minutes on a large graph. If `up` reports that the container
-is unhealthy, wait for `/health` instead of running `up` again:
+Startup recovery (rolling back runs that a stopped process left unfinished) runs in the
+background, so `/health` answers within seconds and `up` succeeds while it is still working. Its
+progress is the `readiness` field of `/health`: `recovering`, then `ready` (or `failed`, with
+`readiness_error`). While recovering, `/health` answers 200 with `health: degraded` without
+probing databases that the rollback may be holding; `/health/detailed` retains the full
+dependency checks. `GET /health/ready` answers 503 until it is `ready`. A large rollback can
+take several minutes; wait for it before starting work on the affected dataset:
 
 ```bash
-until curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; do
-  echo "waiting for /health..."
+until curl -fsS http://127.0.0.1:8000/health/ready >/dev/null 2>&1; do
+  curl -fsS http://127.0.0.1:8000/health | jq -c '{health, readiness, readiness_error}'
   sleep 15
 done
 
@@ -867,106 +871,168 @@ uv run --with keyring distributed/deploy/team/cognee_team.py check
 docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
 ```
 
-##### 5. Select the existing dataset
+##### 5. Find the dataset
+
+Every snippet in steps 5 to 9 starts from a fresh terminal: it reads the API key from the macOS
+keychain and looks the dataset up by name, so nothing has to be exported beforehand. Set
+`COGNEE_DATASET_NAME` to your dataset in each one.
+
+List the datasets you can see:
 
 ```bash
-export COGNEE_DATASET_NAME="git-repository-prose"
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)"
 
-export COGNEE_API_KEY="$(
-  uv run --with keyring python -c \
-    'import keyring; print(keyring.get_password("cognee-team", "COGNEE_API_KEY") or "")'
-)"
-
-export COGNEE_DATASET_ID="$(
-  curl -fsS \
-    -H "X-Api-Key: $COGNEE_API_KEY" \
-    http://127.0.0.1:8000/api/v1/datasets |
-  jq -r --arg name "$COGNEE_DATASET_NAME" \
-    '.[] | select(.name == $name) | .id'
-)"
-
-test -n "$COGNEE_DATASET_ID" || {
-  echo "Dataset not found: $COGNEE_DATASET_NAME"
-  exit 1
-}
+curl -fsS -H "X-Api-Key: $COGNEE_API_KEY" http://127.0.0.1:8000/api/v1/datasets |
+  jq -r '.[] | "\(.id)  \(.name)"'
 ```
 
-Before starting another run, inspect the current run and item state:
+An empty result or a 401 means the key is missing or wrong: mint one with "Mint the first API
+key" above.
+
+##### 6. Inspect the current run and item state
+
+Before starting another run, check whether a cognify run is already in progress:
 
 ```bash
-curl -fsS -G \
-  -H "X-Api-Key: $COGNEE_API_KEY" \
+COGNEE_DATASET_NAME="git-repository-prose"
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)"
+COGNEE_DATASET_ID="$(
+  curl -fsS -H "X-Api-Key: $COGNEE_API_KEY" http://127.0.0.1:8000/api/v1/datasets |
+    jq -r --arg name "$COGNEE_DATASET_NAME" '.[] | select(.name == $name) | .id'
+)"
+echo "dataset: ${COGNEE_DATASET_ID:-NOT FOUND} ($COGNEE_DATASET_NAME)"
+
+curl -fsS -G -H "X-Api-Key: $COGNEE_API_KEY" \
   --data-urlencode "dataset=$COGNEE_DATASET_ID" \
   --data-urlencode "pipeline=cognify_pipeline" \
   http://127.0.0.1:8000/api/v1/datasets/status/progress | jq .
 
-curl -fsS -G \
-  -H "X-Api-Key: $COGNEE_API_KEY" \
+curl -fsS -G -H "X-Api-Key: $COGNEE_API_KEY" \
   --data-urlencode "pipeline=cognify_pipeline" \
   "http://127.0.0.1:8000/api/v1/datasets/$COGNEE_DATASET_ID/processing-status" |
-  jq '{total,completed,pending}'
+  jq '{total, completed, pending}'
 ```
 
-Do not start another Cognify run when a healthy run still reports
-`DATASET_PROCESSING_STARTED` and progress continues to advance. If the stack was just stopped,
-abandoned-run recovery may defer a run younger than
-`COGNEE_STALE_RUN_RECOVERY_MIN_AGE_SECONDS` (default 3600). The periodic recovery check will
-close it once eligible; do not repeatedly POST Cognify while it remains active.
+Do not start another cognify run while one reports `DATASET_PROCESSING_STARTED` and its progress
+still advances: let it finish, or cancel it (step 9). A run left `STARTED` by a process that is
+gone is closed by abandoned-run recovery, at startup and then every 5 minutes, once it is older
+than `COGNEE_STALE_RUN_RECOVERY_MIN_AGE_SECONDS` (default 3600); do not repeatedly POST cognify
+while it waits.
 
-##### 6. Resume processing the stored rows
+##### 7. Resume processing the stored rows
 
-This is a Cognify-only resume. It does not reread the source tree, rerun `/remember`, or rerun
-completed items.
+This is a cognify-only resume. It does not reread the source tree, rerun `/remember`, or rerun
+completed items:
 
 ```bash
-curl -fsS -X POST \
-  -H "X-Api-Key: $COGNEE_API_KEY" \
-  -H "Content-Type: application/json" \
+COGNEE_DATASET_NAME="git-repository-prose"
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)"
+COGNEE_DATASET_ID="$(
+  curl -fsS -H "X-Api-Key: $COGNEE_API_KEY" http://127.0.0.1:8000/api/v1/datasets |
+    jq -r --arg name "$COGNEE_DATASET_NAME" '.[] | select(.name == $name) | .id'
+)"
+echo "dataset: ${COGNEE_DATASET_ID:-NOT FOUND} ($COGNEE_DATASET_NAME)"
+
+curl -fsS -X POST -H "X-Api-Key: $COGNEE_API_KEY" -H "Content-Type: application/json" \
   -d "{\"dataset_ids\":[\"$COGNEE_DATASET_ID\"],\"run_in_background\":true,\"processing_mode\":\"sequential\"}" \
   http://127.0.0.1:8000/api/v1/cognify | jq .
 ```
 
-##### 7. Monitor processing
+The response names the new run (`pipeline_run_id`) with status `PipelineRunStarted`. Keep
+`run_in_background` set: only background runs can be cancelled (step 9).
+
+##### 8. Monitor processing
 
 ```bash
+COGNEE_DATASET_NAME="git-repository-prose"
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)"
+COGNEE_DATASET_ID="$(
+  curl -fsS -H "X-Api-Key: $COGNEE_API_KEY" http://127.0.0.1:8000/api/v1/datasets |
+    jq -r --arg name "$COGNEE_DATASET_NAME" '.[] | select(.name == $name) | .id'
+)"
+echo "dataset: ${COGNEE_DATASET_ID:-NOT FOUND} ($COGNEE_DATASET_NAME)"
+
 while true; do
   date
-  curl -fsS -G \
-    -H "X-Api-Key: $COGNEE_API_KEY" \
+  curl -fsS -G -H "X-Api-Key: $COGNEE_API_KEY" \
     --data-urlencode "dataset=$COGNEE_DATASET_ID" \
     --data-urlencode "pipeline=cognify_pipeline" \
-    http://127.0.0.1:8000/api/v1/datasets/status/progress | jq .
+    http://127.0.0.1:8000/api/v1/datasets/status/progress | jq -c '.[]'
 
-  curl -fsS -G \
-    -H "X-Api-Key: $COGNEE_API_KEY" \
+  curl -fsS -G -H "X-Api-Key: $COGNEE_API_KEY" \
     --data-urlencode "pipeline=cognify_pipeline" \
     "http://127.0.0.1:8000/api/v1/datasets/$COGNEE_DATASET_ID/processing-status" |
-    jq '{total,completed,pending}'
+    jq -c '{total, completed, pending}'
 
-  docker stats cognee-team --no-stream \
-    --format 'memory={{.MemUsage}} cpu={{.CPUPerc}}'
+  docker stats cognee-team --no-stream --format 'memory={{.MemUsage}} cpu={{.CPUPerc}}'
   sleep 300
 done
 ```
 
-Press `Ctrl-C` to stop this monitor only; it does not stop Cognify. Rerun only after a terminal
-failure or when `stalled: true` is accompanied by no CPU movement and no new API log lines.
+Press `Ctrl-C` to stop this monitor only; it does not stop cognify. `"stalled": true` means no
+progress for `PIPELINE_STALLED_AFTER_SECONDS` (default 900); check the logs before acting:
 
 ```bash
 docker logs --since 10m cognee-team --tail 200
 ```
 
-##### 8. Stop processing safely
+##### 9. Cancel or stop processing
 
-There is currently no endpoint for canceling one background run. To stop all processing:
+**Cancel one dataset's run.** This stops the dataset's running background cognify run without
+restarting the server; other datasets and requests are not affected:
+
+```bash
+COGNEE_DATASET_NAME="git-repository-prose"
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)"
+COGNEE_DATASET_ID="$(
+  curl -fsS -H "X-Api-Key: $COGNEE_API_KEY" http://127.0.0.1:8000/api/v1/datasets |
+    jq -r --arg name "$COGNEE_DATASET_NAME" '.[] | select(.name == $name) | .id'
+)"
+echo "dataset: ${COGNEE_DATASET_ID:-NOT FOUND} ($COGNEE_DATASET_NAME)"
+
+curl -sS -X POST -H "X-Api-Key: $COGNEE_API_KEY" \
+  -w '\nHTTP %{http_code}\n' \
+  "http://127.0.0.1:8000/api/v1/cognify/$COGNEE_DATASET_ID/cancel"
+```
+
+| Answer | Meaning |
+| ------ | ------- |
+| `202` `{"status":"cancelling", ...}` | Cancel requested. The run rolls back its unfinished item, keeps the completed ones and closes. |
+| `409` "no cognify run in progress" | Nothing to cancel. |
+| `409` "not a background run of this API process" | The run was started without `run_in_background`, or its process is gone; abandoned-run recovery closes the latter. |
+| `403` | The key's user cannot write to the dataset. |
+
+The answer comes back at once; rolling back a large document can take minutes. Confirm the run
+has closed as cancelled (`cognify_status` `DATASET_PROCESSING_ERRORED`, `error_class`
+`CancelledPipelineRunError`):
+
+```bash
+COGNEE_DATASET_NAME="git-repository-prose"
+COGNEE_API_KEY="$(security find-generic-password -s cognee-team -a COGNEE_API_KEY -w)"
+COGNEE_DATASET_ID="$(
+  curl -fsS -H "X-Api-Key: $COGNEE_API_KEY" http://127.0.0.1:8000/api/v1/datasets |
+    jq -r --arg name "$COGNEE_DATASET_NAME" '.[] | select(.name == $name) | .id'
+)"
+
+curl -fsS -G -H "X-Api-Key: $COGNEE_API_KEY" \
+  --data-urlencode "dataset=$COGNEE_DATASET_ID" \
+  http://127.0.0.1:8000/api/v1/datasets/status/memory |
+  jq '.[] | {state, cognify_status, error_class}'
+```
+
+Resume later with step 7; completed items are skipped. The same cancel is available as
+`await cognee.cancel_cognify(dataset_id)` in the SDK and as
+`cognee-cli --api-url http://127.0.0.1:8000 --api-key "$COGNEE_API_KEY" cancel --dataset <name>`.
+
+**Stop everything.** To stop the whole stack instead:
 
 ```bash
 uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
 
-The API closes abandoned work when eligible and preserves completed documents. Bring the stack
-up with step 4 before sending the resume request in step 6. Never run `forget` or delete the
-dataset as a substitute for stopping a run.
+Completed documents are kept; the unfinished item is rolled back by abandoned-run recovery once
+the run is older than `COGNEE_STALE_RUN_RECOVERY_MIN_AGE_SECONDS`. Bring the stack back with
+step 4 and resume with step 7. Never run `forget` or delete the dataset to stop a run.
 
 **What `processing_mode` does.** `sequential` makes the cognify stage process one data item and,
 on the GLiNER extractor, one runtime batch at a time. It reuses the existing controls: it sets
@@ -977,13 +1043,13 @@ bounded by the single item and runtime batch (FR-0026: 36% faster than 1 on a 50
 about 1 GiB more peak memory). Set it to 1 for one write per chunk. `parallel` (the default) changes nothing. On `remember`, it applies to the cognify
 stage only; the add stage keeps its own `data_per_batch`.
 
-| Where | How |
-| ----- | --- |
-| Team ingest helper | `scripts/cognee_ingest.py <path> --dataset <name> --processing-mode sequential` |
-| CLI | `cognee-cli cognify --processing-mode sequential`, `cognee-cli remember ... --processing-mode sequential` |
-| HTTP | `processing_mode` on `POST /api/v1/cognify` (JSON) and `POST /api/v1/remember` (form) |
-| SDK | `cognee.cognify(processing_mode="sequential")`, `cognee.remember(..., processing_mode="sequential")` |
-| Whole stack | `COGNIFY_PROCESSING_MODE=sequential uv run ... cognee_team.py up ...` in the shell that runs `up` |
+| Where              | How                                                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------- |
+| Team ingest helper | `scripts/cognee_ingest.py <path> --dataset <name> --processing-mode sequential`                             |
+| CLI                | `cognee-cli cognify --processing-mode sequential`, `cognee-cli remember ... --processing-mode sequential` |
+| HTTP               | `processing_mode` on `POST /api/v1/cognify` (JSON) and `POST /api/v1/remember` (form)                   |
+| SDK                | `cognee.cognify(processing_mode="sequential")`, `cognee.remember(..., processing_mode="sequential")`      |
+| Whole stack        | `COGNIFY_PROCESSING_MODE=sequential uv run ... cognee_team.py up ...` in the shell that runs `up`         |
 
 An explicit `sequential` combined with `data_per_batch` above 1 is rejected before any work starts
 (HTTP 400, this API's answer to invalid input); `1` is allowed. `chunks_per_batch` may be raised
@@ -1016,8 +1082,8 @@ version count rose to 186 and fell back to 142 **on this 50-document run**; FR-0
 no trigger. The periodic hook above targets that gap; a long full-corpus run has not confirmed it yet.
 This benchmark covers a 50-document run only. The Kuzu buffer pool is the remaining fork setting:
 
-| Setting | Default | Meaning |
-| ------- | ------- | ------- |
+| Setting                   | Default              | Meaning                                                                                                                          |
+| ------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `KUZU_BUFFER_POOL_SIZE` | 34359738368 (32 GiB) | Graph buffer pool in bytes; an integer, never empty. Set it in the shell that runs `up`, for example 2147483648 on a 16 GB Mac |
 
 The memory figures below were measured on the pre-sync image with the old compaction. On the stack
@@ -1182,9 +1248,12 @@ docker compose -f distributed/deploy/team/docker-compose.yml logs --tail=200
 - Cognify stays `DATASET_PROCESSING_STARTED` with no progress, or `/datasets/status/progress`
   shows `"stalled": true`: see "Low-memory hosts: recover a stuck cognify and run it sequentially".
   Do not rerun `/remember`; the rows are already stored.
-- `up` reports "container cognee-team is unhealthy" right after a restart: startup recovery was
-  rolling back an abandoned run before the API answered. Wait for `/health` (a few minutes on a
-  large graph), then run `check`.
+- `/health` reports `"readiness": "recovering"` right after a restart: startup recovery is
+  rolling back an abandoned run in the background. The API already serves requests; wait for
+  `GET /health/ready` to answer 200 (a few minutes on a large graph) before working on the
+  affected dataset. `"readiness": "failed"` carries the cause in `readiness_error`.
+- A cognify run must stop now: cancel it (step 9 of "Low-memory hosts: repeatable rebuild,
+  restart and resume") instead of restarting the stack.
 - Ingest reports the server closed the connection: the container restarted or ran out of memory.
   Check `docker logs cognee-team` and `docker inspect cognee-team` (`OOMKilled`), then rerun with
   `--background`. Files stored before the drop stay in the dataset.
