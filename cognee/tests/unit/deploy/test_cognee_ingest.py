@@ -336,6 +336,22 @@ def test_helper_positive_int_rejects_bad_values(bad: str) -> None:
     assert ingest.positive_int("3") == 3
 
 
+@pytest.mark.parametrize(
+    "mode,data,chunks",
+    [
+        ("serial", None, None),
+        ("sequential", 0, None),
+        ("parallel", True, None),
+        ("parallel", None, -1),
+    ],
+)
+def test_helper_rejects_bad_modes_and_numeric_values(
+    mode: str, data: int | None, chunks: int | None
+) -> None:
+    with pytest.raises(ingest.IngestError):
+        ingest.check_processing_options(mode, data, chunks)
+
+
 def test_unrelated_400_detail_is_not_echoed(monkeypatch: pytest.MonkeyPatch) -> None:
     # Other 400s (strict ingest, uploads) can name host paths; only processing-option messages
     # are shown.

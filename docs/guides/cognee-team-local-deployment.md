@@ -222,6 +222,10 @@ COGNEE_STEP_TIMING=true uv run --with keyring distributed/deploy/team/cognee_tea
 Verify afterwards: `curl http://127.0.0.1:8000/health`, `docker ps` (both `cognee-team` and
 `cognee-team-frontend` healthy) and `uv run --with keyring distributed/deploy/team/cognee_team.py check`.
 
+For the repeatable low-memory macOS sequence—stop, rebuild the API and UI, restart with
+bounded settings, resume an existing dataset, and stop processing safely—use
+["Low-memory hosts: repeatable rebuild, restart and resume"](#low-memory-hosts-repeatable-rebuild-restart-and-resume).
+
 To pass LLM credentials, set them in the same shell command:
 
 ```bash
@@ -765,39 +769,204 @@ any concurrency. The probe is now capped at 384 words. This needs a rebuilt imag
 (`docker build -t cognee-team:dev .`); sequential mode alone would not have helped.
 
 **Retry without re-running `/remember`.** The rows are already stored, and cognify skips items
-that finished. Restart so the dead run is closed and the process is clean:
+that finished. Use the following runbook after a code change, an OOM, or an intentionally
+stopped low-memory run.
+
+#### Low-memory hosts: repeatable rebuild, restart and resume
+
+Run these commands from the repository root. Replace the dataset and source placeholders, but
+pass every source slot on every `up`; `up` replaces the mounted source configuration rather
+than merging it with the prior one.
+
+##### 1. Record the current source mounts and processing state
+
+```bash
+grep -E '^COGNEE_SOURCE_[0-9]+=' distributed/deploy/team/.env
+docker ps --format 'table {{.Names}}\t{{.Status}}'
+```
+
+If an active run is healthy and making progress, let it finish before rebuilding. There is no
+run-cancellation endpoint. For an emergency stop, continue to step 2; completed items are kept,
+while the unfinished item is marked for abandoned-run recovery.
+
+##### 2. Safely stop the stack
 
 ```bash
 uv run --with keyring distributed/deploy/team/cognee_team.py down
-uv run --with keyring distributed/deploy/team/cognee_team.py up --env-name team-local \
-  --image cognee-team:dev --source <slot 1> --source <slot 2> --source <slot 3>
 ```
 
-Every `up` replaces all source slots, so pass each one again. On start, the API closes runs left
-`STARTED` by a stopped process as `ERRORED` (`AbandonedPipelineRunError`) and rolls back their
-unfinished work; documents the run had already completed are kept. A run younger than
-`COGNEE_STALE_RUN_RECOVERY_MIN_AGE_SECONDS` (default 3600) is left alone, so a run killed within
-the last hour is only closed by a restart after that hour. That rollback runs before the API
-answers `/health`; on a large graph it took about 3.5 minutes, and `up` can report "container is
-unhealthy" for a stack that comes up fine a minute later. Run `check` once `/health` answers.
+This stops `cognee-team` and `cognee-team-frontend` without deleting
+`~/.cognee/team-local/`. Do not use `docker kill`: `down` gives Docker and the Python processes
+a normal shutdown first.
 
-Then start cognify directly, one data item and one chunk batch at a time, in the background:
+##### 3. Rebuild the API and fork UI images
+
+The API image contains the Python package, GLiNER runtime and the FR-0025 processing changes.
+The frontend is a separate image; rebuild it even if the frontend code has not changed when you
+want a fully reproducible rebuild.
 
 ```bash
-API_KEY="$(uv run --with keyring python -c 'import keyring; print(keyring.get_password("cognee-team", "COGNEE_API_KEY") or "")')"
-DS_ID="$(curl -fsS -H "X-Api-Key: $API_KEY" http://127.0.0.1:8000/api/v1/datasets |
-  jq -r '.[] | select(.name=="<dataset name>") | .id')"
-test -n "$DS_ID" || echo "dataset not found: stop"
-
-curl -fsS -X POST -H "X-Api-Key: $API_KEY" -H "Content-Type: application/json" \
-  -d "{\"dataset_ids\": [\"$DS_ID\"], \"run_in_background\": true, \"processing_mode\": \"sequential\"}" \
-  http://127.0.0.1:8000/api/v1/cognify
+docker build -t cognee-team:dev .
+docker build -t cognee/cognee-ui:fork cognee-frontend
 ```
 
-Poll `GET /api/v1/datasets/$DS_ID/processing-status?pipeline=cognify_pipeline` (`completed`
-should rise) and `GET /api/v1/datasets/status/progress?dataset=$DS_ID&pipeline=cognify_pipeline`.
-Rerun only after a terminal failure or a `stalled: true` that also shows no CPU and no new log
-lines. Never run `forget` or delete the dataset to recover.
+No `--no-cache` or `--build-arg` is required.
+
+##### 4. Bring the stack back online with low-memory settings
+
+Clear any per-run compaction overrides so this sequence uses the tested Compose defaults:
+
+```bash
+unset \
+  PIPELINE_COMPACTION_EVERY_N_ITEMS \
+  PIPELINE_COMPACTION_INTERVAL_SECONDS \
+  LANCEDB_COMPACTION_MAX_TASKS_PER_RUN \
+  LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN \
+  LANCEDB_COMPACTION_RETENTION_SECONDS
+
+COGNIFY_PROCESSING_MODE=sequential \
+COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
+KUZU_BUFFER_POOL_SIZE=2147483648 \
+COGNEE_UI_TAG=fork \
+uv run --with keyring distributed/deploy/team/cognee_team.py up \
+  --env-name team-local \
+  --image cognee-team:dev \
+  --timeout-seconds 600 \
+  --source <slot-1> \
+  --source <slot-2> \
+  --source <slot-3>
+```
+
+These settings are recommended for a memory-starved 16 GB macOS host:
+
+| Setting | Value | Effect |
+| ------- | ----- | ------ |
+| `COGNIFY_PROCESSING_MODE` | `sequential` | One data item and one GLiNER runtime batch at a time. |
+| `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` | `16` | Preferred throughput/memory balance from FR-0026. Use `1` if OOM pressure remains. |
+| `KUZU_BUFFER_POOL_SIZE` | `2147483648` | Host-specific memory guard for this laptop; limits the graph worker's buffer pool to 2 GiB instead of the 32 GiB deployment-wide default. |
+| `COGNEE_UI_TAG` | `fork` | Runs the repository's UI image, not an upstream UI image. |
+
+The five compaction controls cleared above then use these Compose defaults:
+
+- `PIPELINE_COMPACTION_EVERY_N_ITEMS`
+- `PIPELINE_COMPACTION_INTERVAL_SECONDS`
+- `LANCEDB_COMPACTION_MAX_TASKS_PER_RUN`
+- `LANCEDB_COMPACTION_MAX_VERSIONS_PER_RUN`
+- `LANCEDB_COMPACTION_RETENTION_SECONDS`
+
+Startup recovery can take several minutes on a large graph. If `up` reports that the container
+is unhealthy, wait for `/health` instead of running `up` again:
+
+```bash
+until curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; do
+  echo "waiting for /health..."
+  sleep 15
+done
+
+uv run --with keyring distributed/deploy/team/cognee_team.py check
+docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+```
+
+##### 5. Select the existing dataset
+
+```bash
+export COGNEE_DATASET_NAME="git-repository-prose"
+
+export COGNEE_API_KEY="$(
+  uv run --with keyring python -c \
+    'import keyring; print(keyring.get_password("cognee-team", "COGNEE_API_KEY") or "")'
+)"
+
+export COGNEE_DATASET_ID="$(
+  curl -fsS \
+    -H "X-Api-Key: $COGNEE_API_KEY" \
+    http://127.0.0.1:8000/api/v1/datasets |
+  jq -r --arg name "$COGNEE_DATASET_NAME" \
+    '.[] | select(.name == $name) | .id'
+)"
+
+test -n "$COGNEE_DATASET_ID" || {
+  echo "Dataset not found: $COGNEE_DATASET_NAME"
+  exit 1
+}
+```
+
+Before starting another run, inspect the current run and item state:
+
+```bash
+curl -fsS -G \
+  -H "X-Api-Key: $COGNEE_API_KEY" \
+  --data-urlencode "dataset=$COGNEE_DATASET_ID" \
+  --data-urlencode "pipeline=cognify_pipeline" \
+  http://127.0.0.1:8000/api/v1/datasets/status/progress | jq .
+
+curl -fsS -G \
+  -H "X-Api-Key: $COGNEE_API_KEY" \
+  --data-urlencode "pipeline=cognify_pipeline" \
+  "http://127.0.0.1:8000/api/v1/datasets/$COGNEE_DATASET_ID/processing-status" |
+  jq '{total,completed,pending}'
+```
+
+Do not start another Cognify run when a healthy run still reports
+`DATASET_PROCESSING_STARTED` and progress continues to advance. If the stack was just stopped,
+abandoned-run recovery may defer a run younger than
+`COGNEE_STALE_RUN_RECOVERY_MIN_AGE_SECONDS` (default 3600). The periodic recovery check will
+close it once eligible; do not repeatedly POST Cognify while it remains active.
+
+##### 6. Resume processing the stored rows
+
+This is a Cognify-only resume. It does not reread the source tree, rerun `/remember`, or rerun
+completed items.
+
+```bash
+curl -fsS -X POST \
+  -H "X-Api-Key: $COGNEE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"dataset_ids\":[\"$COGNEE_DATASET_ID\"],\"run_in_background\":true,\"processing_mode\":\"sequential\"}" \
+  http://127.0.0.1:8000/api/v1/cognify | jq .
+```
+
+##### 7. Monitor processing
+
+```bash
+while true; do
+  date
+  curl -fsS -G \
+    -H "X-Api-Key: $COGNEE_API_KEY" \
+    --data-urlencode "dataset=$COGNEE_DATASET_ID" \
+    --data-urlencode "pipeline=cognify_pipeline" \
+    http://127.0.0.1:8000/api/v1/datasets/status/progress | jq .
+
+  curl -fsS -G \
+    -H "X-Api-Key: $COGNEE_API_KEY" \
+    --data-urlencode "pipeline=cognify_pipeline" \
+    "http://127.0.0.1:8000/api/v1/datasets/$COGNEE_DATASET_ID/processing-status" |
+    jq '{total,completed,pending}'
+
+  docker stats cognee-team --no-stream \
+    --format 'memory={{.MemUsage}} cpu={{.CPUPerc}}'
+  sleep 300
+done
+```
+
+Press `Ctrl-C` to stop this monitor only; it does not stop Cognify. Rerun only after a terminal
+failure or when `stalled: true` is accompanied by no CPU movement and no new API log lines.
+
+```bash
+docker logs --since 10m cognee-team --tail 200
+```
+
+##### 8. Stop processing safely
+
+There is currently no endpoint for canceling one background run. To stop all processing:
+
+```bash
+uv run --with keyring distributed/deploy/team/cognee_team.py down
+```
+
+The API closes abandoned work when eligible and preserves completed documents. Bring the stack
+up with step 4 before sending the resume request in step 6. Never run `forget` or delete the
+dataset as a substitute for stopping a run.
 
 **What `processing_mode` does.** `sequential` makes the cognify stage process one data item and,
 on the GLiNER extractor, one runtime batch at a time. It reuses the existing controls: it sets

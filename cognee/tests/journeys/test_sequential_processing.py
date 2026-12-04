@@ -107,6 +107,9 @@ class _ItemSpy:
         original = module.run_tasks_data_item
 
         async def wrapped(*args, **kwargs):
+            pipeline_name = args[3] if len(args) > 3 else kwargs.get("pipeline_name")
+            if pipeline_name != PIPELINE:
+                return await original(*args, **kwargs)
             self.started += 1
             self.running += 1
             self.max_running = max(self.max_running, self.running)
@@ -286,7 +289,7 @@ async def test_stalled_follows_a_real_started_run_row(
     monkeypatch.setenv("PIPELINE_STALLED_AFTER_SECONDS", "1")
     pipeline_id = generate_pipeline_id(default_user.id, dataset_id, PIPELINE)
 
-    run = await log_pipeline_run_start(pipeline_id, PIPELINE, dataset_id, [], user=default_user)
+    run = await log_pipeline_run_start(pipeline_id, PIPELINE, dataset_id, user=default_user)
     assert (await _progress(dataset_id))["stalled"] is False  # just started
 
     await asyncio.sleep(1.4)  # no progress event for longer than the threshold
@@ -313,7 +316,7 @@ async def test_stalled_follows_a_real_started_run_row(
     assert (await _progress(dataset_id))["stalled"] is True  # silent again
 
     await log_pipeline_run_complete(
-        run.pipeline_run_id, pipeline_id, PIPELINE, dataset_id, [], user=default_user
+        run.pipeline_run_id, pipeline_id, PIPELINE, dataset_id, user=default_user
     )
     entry = await _progress(dataset_id)
     assert _status_text(entry) == PipelineRunStatus.DATASET_PROCESSING_COMPLETED.value
