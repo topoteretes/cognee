@@ -102,8 +102,8 @@ on first use (`GLINER_AUTO_INSTALL=false` to disable; then `pip install
   several; `NATURAL_LANGUAGE` makes one and retries (up to 3 attempts) only
   on an empty or failed query; `FEELING_LUCKY` adds one to pick the type.
 - **Narrow the search**: pass `datasets=[...]` (one search runs per dataset)
-  and a smaller `top_k` (per dataset, default 15; HYBRID caps each lane at
-  10, so only values below 10 shrink its context).
+  and a smaller `top_k` (per dataset, default 15; HYBRID gives it to each
+  of its lanes, so its context grows and shrinks with it).
 - `SESSION_SEARCH_MODE=concurrent` (default) overlaps the feedback analysis
   with the answer; `sequential` runs them back to back.
 

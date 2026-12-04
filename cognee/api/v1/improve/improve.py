@@ -72,6 +72,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import send_telemetry
 
 logger = get_logger("improve")
@@ -324,7 +325,8 @@ async def improve(
             await release_improve_lock_many(lock_keys)
 
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
-    session_ids = [session_id for session_id in (session_ids or []) if session_id]
+    session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
+
     # The remote path forwards the raw values: a server applies its own env.
     resolved_global_context_index = _resolve_global_context_index(build_global_context_index)
     resolved_review_conflicts = _resolve_review_conflicts(review_conflicts)

@@ -16,6 +16,7 @@ from cognee.modules.engine.operations.setup import setup
 from cognee.modules.users.methods import create_user, get_default_user
 from cognee.shared.data_models import Edge, KnowledgeGraph, Node, SummarizedContent
 from cognee.shared.logging_utils import get_logger
+from cognee.tests.utils.assert_no_edge_text_vectors import assert_no_edge_text_vectors
 
 logger = get_logger()
 
@@ -220,10 +221,8 @@ async def test_delete_dataset_ladybug(mock_create_structured_output: AsyncMock):
             vector_items = await vector_engine.retrieve(collection_name, query_node_ids)
             assert len(vector_items) == 0, "Vector items are not deleted."
 
-    query_edge_ids = [edge[0] for edge in maries_initial_edges]
-
-    vector_items = await vector_engine.retrieve("EdgeType_relationship_name", query_edge_ids)
-    assert len(vector_items) == 0, "Vector items are not deleted."
+    # Edges are not embedded: no edge-text collection was ever created.
+    await assert_no_edge_text_vectors()
 
 
 if __name__ == "__main__":

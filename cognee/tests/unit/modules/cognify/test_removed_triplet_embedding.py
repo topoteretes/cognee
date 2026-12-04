@@ -59,13 +59,12 @@ def test_unset_triplet_embedding_does_not_warn(monkeypatch):
 
 
 @pytest.mark.asyncio
-@patch.object(adp_module, "index_graph_edges")
 @patch.object(adp_module, "index_data_points")
 @patch.object(adp_module, "get_unified_engine")
 @patch.object(adp_module, "deduplicate_nodes_and_edges")
 @patch.object(adp_module, "get_graph_from_model")
 async def test_deprecated_embed_triplets_warns_and_indexes_no_triplets(
-    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes, mock_index_edges
+    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes
 ):
     """embed_triplets=True still runs, but writes the nodes and edges only."""
     source, target = _Point(text="source"), _Point(text="target")
@@ -86,7 +85,6 @@ async def test_deprecated_embed_triplets_warns_and_indexes_no_triplets(
     indexed = mock_index_nodes.await_args.args[0]
     assert indexed == [source, target]
     assert not any(isinstance(point, Triplet) for point in indexed)
-    mock_index_edges.assert_awaited_once()
 
 
 def test_no_triplet_writer_is_left():

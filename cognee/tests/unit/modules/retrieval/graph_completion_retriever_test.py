@@ -592,3 +592,13 @@ async def test_empty_graph_raises_no_data_error():
         pytest.raises(NoDataError, match="knowledge graph is empty"),
     ):
         await retriever.get_retrieved_objects(query="test query")
+
+
+def test_vector_index_collections_leave_out_the_edge_text_collection():
+    """Edge texts are not embedded; a collection left from an earlier release is not searched."""
+    from cognee.modules.engine.models import Entity
+
+    collections = GraphCompletionRetriever._get_vector_index_collections()
+
+    assert "EdgeType_relationship_name" not in collections
+    assert Entity.vector_collection() in collections

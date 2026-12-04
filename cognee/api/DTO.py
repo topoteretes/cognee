@@ -48,19 +48,23 @@ class ErrorResponse(OutDTO):
     detail: str | None = None
 
 
-# retriever_specific_config keys a request may set, by the type and range they must have.
+# retriever_specific_config keys a request may set, by the type and range they must have;
+# an upper bound of None is no upper bound.
 # Over HTTP the caller is any authenticated user of a shared deployment, so the keys that
-# size a request (rows fetched, tokens read, megabytes held, model round trips) carry an
-# upper bound here; the SDK, where the caller owns the machine, does not apply them.
+# say how many model round trips a request makes, how many tokens it reads and how many
+# megabytes it holds carry an upper bound here; the SDK, where the caller owns the machine,
+# does not apply them. The keys that size the result (how many chunks, entities, facts and
+# edges a search returns) have none: the search's own ``top_k`` has none either, and it
+# sizes the same lanes when they are not set here.
 # Keys not listed are passed through unchanged and ignored by retrievers that do not read them.
 _CONFIG_INTEGER_RANGES: dict[str, tuple[int, int | None]] = {
-    "chunks_top_k": (0, 1_000),
-    "entities_top_k": (0, 1_000),
-    "facts_top_k": (0, 1_000),
-    "text_summaries_top_k": (0, 1_000),
-    "global_context_index_top_k": (0, 1_000),
-    "candidate_top_k": (1, 1_000),
-    "max_edges_per_entity": (0, 1_000),
+    "chunks_top_k": (0, None),
+    "entities_top_k": (0, None),
+    "facts_top_k": (0, None),
+    "text_summaries_top_k": (0, None),
+    "global_context_index_top_k": (0, None),
+    "candidate_top_k": (1, None),
+    "max_edges_per_entity": (0, None),
     "max_iter": (1, 20),
     "context_extension_rounds": (1, 20),
     "max_attempts": (1, 10),
@@ -156,9 +160,9 @@ RetrieverSpecificConfig = Annotated[
             "search(retriever_specific_config=...) and recall(retriever_specific_config=...) "
             "take, e.g. chunks_top_k, entities_top_k, facts_top_k, include_external_metadata "
             "and external_metadata_keys for HYBRID_COMPLETION. Known keys are checked for "
-            "type, and the keys that size a request (top-k, token, megabyte and iteration "
-            "counts) have an upper bound, except reading_tokens; a rejected value answers "
-            "400. Keys the chosen "
+            "type, and the token, megabyte and iteration counts have an upper bound (the "
+            "top-k keys, max_edges_per_entity and reading_tokens have none); a rejected value "
+            "answers 400. Keys the chosen "
             "search type does not read are ignored. response_model is a Python type and "
             "cannot be sent over HTTP; for structured output send response_schema to /recall."
         ),

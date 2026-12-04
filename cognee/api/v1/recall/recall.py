@@ -56,6 +56,7 @@ from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.exceptions.exceptions import UserNotFoundError
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import telemetry_on_error
 
 logger = get_logger("recall")
@@ -574,7 +575,8 @@ async def recall(
         session_id: Session whose short-term memory the session lanes read. You can
             read another user's session when you have read access to its dataset.
             When set, model and embedding usage for the whole recall is attributed
-            to this session.
+            to this session. An empty or blank value means no session, the same as
+            ``None``; surrounding spaces are removed.
         node_type: What the names in ``node_name`` are, as in ``search()``:
             ``NodeSet`` (the default) means node-set tags; any other graph node
             type (``SchemaColumn``, ``TextDocument``, ``Entity``, ...) means the
@@ -638,13 +640,15 @@ async def recall(
         CogneeValidationError: Cognee has no database or default user yet when the
             graph or code lane runs; the two
             ``response_model`` values conflict; ``tools_trigger`` is invalid;
-            ``code_query`` was given without the ``"code"`` scope; or the ``"tools"`` lane
-            runs while tool calls are disabled.
+            ``code_query`` was given without the ``"code"`` scope; the ``"tools"`` lane
+            runs while tool calls are disabled; or ``session_id`` is not a string.
         DatasetNotFoundError: When the graph or code lane runs, a name in
             ``datasets`` did not resolve to a dataset the user owns.
         PermissionDeniedError: When the graph or code lane runs, the user cannot
             read one of the ``dataset_ids``.
     """
+    # Before any lane or the remote branch: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
     from cognee import __version__ as cognee_version

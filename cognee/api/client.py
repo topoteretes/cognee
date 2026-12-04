@@ -107,8 +107,11 @@ async def lifespan(app: FastAPI):
     # await prune_data()
     # await prune_system(metadata = True)
     # if app_environment == "local" or app_environment == "dev":
+    from cognee.api.startup_checks import validate_azure_storage_roots
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.run_migrations import run_migrations
+
+    await validate_azure_storage_roots()
 
     try:
         await run_migrations()

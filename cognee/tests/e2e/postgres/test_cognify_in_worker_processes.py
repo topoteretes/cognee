@@ -28,7 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 DRIVER = Path(__file__).resolve().parent / "worker_processes" / "driver.py"
-NOTHING_WITHOUT_A_SOURCE = {"graph_edge": 0, "graph_node": 0}
+NOTHING_WITHOUT_A_SOURCE = {"kg_edge": 0, "kg_node": 0}
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +52,7 @@ def test_one_process_stores_a_graph_with_sources(runs):
     assert one_process["run_status"] == "PipelineRunCompleted"
     assert one_process["stamped"] == 25
     assert one_process["shards"] == []
-    assert one_process["stored"]["rows"]["graph_node"] > 25
+    assert one_process["stored"]["rows"]["kg_node"] > 25
     assert one_process["stored"]["without_sources"] == NOTHING_WITHOUT_A_SOURCE
 
 
