@@ -36,8 +36,35 @@ from cognee.modules.users.exceptions import PermissionDeniedError
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import CODE_GRAPH_PIPELINE_NAME, COGNIFY_PIPELINE_NAME
 
 logger = get_logger()
+
+
+# Code repositories are built under cognify_pipeline; before SDK-793
+# remember(content_type="code") ran them under code_graph_pipeline. A status
+# query for the old name is a query for cognify_pipeline, answered under the
+# name that was asked for.
+_legacy_alias_warned = False
+
+
+def status_pipeline_name(pipeline_name: str) -> str:
+    """The pipeline a status query reads: ``code_graph_pipeline`` is a deprecated
+    alias of ``cognify_pipeline``. Warns once per process, since pollers ask every
+    few seconds."""
+    global _legacy_alias_warned
+    if pipeline_name != CODE_GRAPH_PIPELINE_NAME:
+        return pipeline_name
+    if not _legacy_alias_warned:
+        _legacy_alias_warned = True
+        logger.warning(
+            "Pipeline status for '%s' is deprecated: code repositories are built under "
+            "'%s', whose status it now reports. Query '%s' instead. Logged once per process.",
+            CODE_GRAPH_PIPELINE_NAME,
+            COGNIFY_PIPELINE_NAME,
+            COGNIFY_PIPELINE_NAME,
+        )
+    return COGNIFY_PIPELINE_NAME
 
 
 async def _fan_out_by_pipeline(dataset_ids: list[UUID], pipeline_names: list[str] | None, fetch):
@@ -46,23 +73,26 @@ async def _fan_out_by_pipeline(dataset_ids: list[UUID], pipeline_names: list[str
     ``fetch`` is get_pipeline_status or get_pipeline_progress — only the
     per-dataset value type differs (a bare status vs. {status, progress});
     the flat-vs-nested decision based on how many pipeline names were
-    requested is identical either way, so it lives here once.
+    requested is identical either way, so it lives here once. Each name is
+    read through ``status_pipeline_name`` and reported under the name asked for.
     """
     # Backward-compatible default: cognify-only flat map.
     if not pipeline_names:
-        return await fetch(dataset_ids, pipeline_name="cognify_pipeline")
+        return await fetch(dataset_ids, pipeline_name=COGNIFY_PIPELINE_NAME)
 
     # Preserve order while removing duplicates.
     requested_pipelines = list(dict.fromkeys(pipeline_names))
 
     # For one pipeline, keep flat shape.
     if len(requested_pipelines) == 1:
-        return await fetch(dataset_ids, pipeline_name=requested_pipelines[0])
+        return await fetch(dataset_ids, pipeline_name=status_pipeline_name(requested_pipelines[0]))
 
     # For multiple pipelines, return nested shape.
     statuses_by_dataset = {str(dataset_id): {} for dataset_id in dataset_ids}
     for pipeline_name in requested_pipelines:
-        pipeline_status = await fetch(dataset_ids, pipeline_name=pipeline_name)
+        pipeline_status = await fetch(
+            dataset_ids, pipeline_name=status_pipeline_name(pipeline_name)
+        )
         for dataset_id, status in pipeline_status.items():
             statuses_by_dataset.setdefault(dataset_id, {})[pipeline_name] = status
 
