@@ -16,7 +16,11 @@ from cognee.infrastructure.llm.config import LLMConfig
 from cognee.modules.data.models import Data
 from cognee.modules.operations import scrub_error_message
 from cognee.modules.operations.usage_accumulator import operation_usage_scope, parent_run_scope
-from cognee.modules.pipelines.exceptions import AfterRunHookError, PipelineRunFailedError
+from cognee.modules.pipelines.exceptions import (
+    AfterRunHookError,
+    CancelledPipelineRunError,
+    PipelineRunFailedError,
+)
 from cognee.modules.pipelines.execution import (
     DataItemExecutor,
     ItemRun,
@@ -40,6 +44,7 @@ from cognee.modules.pipelines.operations import (
     log_pipeline_run_start,
 )
 from cognee.modules.pipelines.operations.progress_settings import get_progress_interval_seconds
+from cognee.modules.pipelines.run_cancellation import is_cancel_requested
 from cognee.modules.pipelines.run_ownership import pipeline_run_ownership
 from cognee.modules.pipelines.utils import generate_pipeline_id
 from cognee.modules.users.methods import get_default_user
@@ -624,6 +629,13 @@ async def run_tasks(
                 root_error = getattr(error, "first_error", None) or error
                 if isinstance(error, GeneratorExit):
                     root_error = _close_cause.get() or root_error
+                if (
+                    isinstance(error, (asyncio.CancelledError, GeneratorExit))
+                    and _close_cause.get() is None
+                    and is_cancel_requested(dataset.id)
+                ):
+                    # Stopped by a user's cancel (run_cancellation), not by a shutdown.
+                    root_error = CancelledPipelineRunError()
                 with telemetry_guard():
                     send_telemetry(
                         PIPELINE_RUN_ERRORED,

@@ -259,7 +259,7 @@ If the run was aborted by an out-of-memory kill (the log shows `Worker (pid:N) w
 Perhaps out of memory?`, or `/datasets/status/progress` shows `"stalled": true`), do not rerun
 `/remember`: the files are already stored. Restart the stack and retry cognify directly with
 `processing_mode: "sequential"`. The commands and the cause found for this dataset are in
-[FR-0025](FR-0025-sequential-cognify-processing-low-memory.md) and under "Low-memory hosts" in
+[FR-0025](archive/FR-0025-sequential-cognify-processing-low-memory.md) and under "Low-memory hosts" in
 `docs/guides/cognee-team-local-deployment.md`.
 
 #### 1. Get the dataset ID and item counts

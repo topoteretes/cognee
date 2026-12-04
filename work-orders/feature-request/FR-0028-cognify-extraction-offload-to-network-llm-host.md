@@ -226,7 +226,7 @@ Skip: `workstream_action_item_ref` is empty and this work order is not part of a
 
 - [FR-0026](FR-0026-cognify-storage-throughput-and-llm-offload-experiments.md) - origin (old
   experiment 3, grill-me decision G1), the sample dataset and the metrics this FR reuses.
-- [FR-0025](FR-0025-sequential-cognify-processing-low-memory.md) - GLiNER memory and rate
+- [FR-0025](archive/FR-0025-sequential-cognify-processing-low-memory.md) - GLiNER memory and rate
   measurements on the 16 GB Mac.
 - `cognee/modules/cognify/config.py` - `resolve_extractor()`.
 - `distributed/deploy/team/cognee_team.py` - approved-provider check.

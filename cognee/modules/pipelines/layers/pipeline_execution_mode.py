@@ -8,6 +8,7 @@ from cognee.modules.data.methods.get_authorized_existing_datasets import (
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted, PipelineRunErrored
 from cognee.modules.pipelines.queues.pipeline_run_info_queues import push_to_queue
+from cognee.modules.pipelines.run_cancellation import registered_run
 from cognee.modules.users.methods.get_default_user import get_default_user
 from cognee.shared.logging_utils import get_logger
 
@@ -115,21 +116,51 @@ async def run_pipeline_as_background_process(
                 except Exception:
                     logger.exception("Failed to close a background pipeline")
 
+    async def drain(pipeline_run):
+        try:
+            async for pipeline_run_info in pipeline_run:
+                push_to_queue(pipeline_run_info.pipeline_run_id, pipeline_run_info)
+        except AfterRunHookError:
+            # The run completed, so the next datasets still run. Nothing
+            # awaits this task, so the log is where the failure surfaces.
+            logger.exception("The step after a completed background pipeline run failed")
+
     async def handle_rest_of_the_run(pipeline_list):
         try:
-            for pipeline_run in pipeline_list:
-                try:
-                    async for pipeline_run_info in pipeline_run:
-                        push_to_queue(pipeline_run_info.pipeline_run_id, pipeline_run_info)
-                except AfterRunHookError:
-                    # The run completed, so the next datasets still run. Nothing
-                    # awaits this task, so the log is where the failure surfaces.
-                    logger.exception("The step after a completed background pipeline run failed")
+            for pipeline_run, started in zip(pipeline_list, started_runs):
+                # Each dataset's run is driven by its own registered task, so a cancel
+                # (run_cancellation.request_cancel) stops that run alone; the next
+                # datasets still run.
+                drain_task = asyncio.create_task(drain(pipeline_run))
+                with registered_run(
+                    started.dataset_id, started.pipeline_run_id, drain_task
+                ) as active:
+                    try:
+                        await asyncio.wait({drain_task})
+                    except asyncio.CancelledError:
+                        # Shutdown: stop the run being driven, then stop altogether.
+                        if not active.cancel_requested:
+                            drain_task.cancel()
+                        await asyncio.gather(drain_task, return_exceptions=True)
+                        raise
+                    finally:
+                        # A task cancelled before its first step never enters the
+                        # primed generator. Close it while the cancel reason is registered.
+                        await close_runs([pipeline_run])
+                if drain_task.cancelled():
+                    logger.info(
+                        "Background pipeline run %s on dataset %s was cancelled",
+                        started.pipeline_run_id,
+                        started.dataset_id,
+                    )
+                    continue
+                drain_task.result()
         finally:
             await close_runs(pipeline_list)
 
     # Every primed generator owns a run and must be closed if a later setup fails.
     pipeline_list = []
+    started_runs = []
     try:
         for dataset in datasets:
             call_params = dict(params)
@@ -138,6 +169,7 @@ async def run_pipeline_as_background_process(
             pipeline_run = pipeline(**call_params) if callable(pipeline) else pipeline
             pipeline_list.append(pipeline_run)
             run_info = await anext(pipeline_run)
+            started_runs.append(run_info)
             pipeline_run_started_info[run_info.dataset_id] = run_info
             if run_info.payload:
                 run_info.payload = []
@@ -149,6 +181,8 @@ async def run_pipeline_as_background_process(
     task = asyncio.create_task(handle_rest_of_the_run(pipeline_list=pipeline_list))
     _BACKGROUND_PIPELINE_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_PIPELINE_TASKS.discard)
+    # Publish the active driver's registration before the caller can cancel it.
+    await asyncio.sleep(0)
 
     return pipeline_run_started_info
 

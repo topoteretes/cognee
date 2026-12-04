@@ -893,3 +893,144 @@ async def test_a_run_whose_shards_cannot_be_recorded_stays_open(monkeypatch):
     # No ERRORED row, and the ownership marker is kept for the next pass.
     assert [name for name, _ in calls] == ["rollback"]
     assert [ownership.closed for ownership in ownerships] == [False]
+
+
+@pytest.mark.asyncio
+async def test_readiness_state():
+    """Test the readiness state tracking."""
+    from cognee.api.health.readiness_state import (
+        ReadinessStatus,
+        get_readiness_state,
+        reset_readiness_state,
+    )
+
+    # Reset to get a fresh state
+    reset_readiness_state()
+    state = get_readiness_state()
+
+    # Initially recovering
+    status = await state.get_status()
+    assert status == ReadinessStatus.RECOVERING
+
+    # Mark as ready
+    await state.mark_ready()
+    status = await state.get_status()
+    assert status == ReadinessStatus.READY
+    assert await state.is_ready()
+
+    # Reset and mark as failed
+    reset_readiness_state()
+    state = get_readiness_state()
+    await state.mark_failed("Test error")
+    status = await state.get_status()
+    assert status == ReadinessStatus.FAILED
+    assert not await state.is_ready()
+    error = await state.get_error()
+    assert "Test error" in error
+
+
+@pytest.mark.asyncio
+async def test_recovery_service_does_not_block_startup_and_reports_readiness(monkeypatch):
+    """The first recovery pass runs behind the lifespan: the service yields while a
+    rollback is still in progress (readiness "recovering"), then reports "ready"."""
+    from cognee.api.health.readiness_state import (
+        ReadinessStatus,
+        get_readiness_state,
+        reset_readiness_state,
+    )
+
+    reset_readiness_state()
+    release = asyncio.Event()
+
+    async def slow_recovery():
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(recovery_module, "recover_stale_pipeline_runs_on_startup", slow_recovery)
+    state = get_readiness_state()
+    try:
+        async with recovery_module.pipeline_recovery_service():
+            assert await state.get_status() == ReadinessStatus.RECOVERING
+            release.set()
+            for _ in range(100):
+                if await state.is_ready():
+                    break
+                await asyncio.sleep(0.01)
+            assert await state.get_status() == ReadinessStatus.READY
+    finally:
+        reset_readiness_state()
+
+
+@pytest.mark.asyncio
+async def test_failed_rollback_is_not_reported_ready_and_a_later_pass_can_recover(monkeypatch):
+    from cognee.api.health.readiness_state import ReadinessState
+
+    state = ReadinessState()
+    monkeypatch.setattr(recovery_module, "get_readiness_state", lambda: state)
+    run = _run("cognify_pipeline")
+    _wire(monkeypatch, [run], {run.dataset_id: _dataset_for(run)}, rollback_fails=True)
+
+    await recovery_module._recover_and_update_readiness()
+    assert not await state.is_ready()
+    assert await state.get_error() == "Pipeline recovery failed; see server logs."
+
+    _wire(monkeypatch, [run], {run.dataset_id: _dataset_for(run)})
+    await recovery_module._recover_and_update_readiness()
+    assert await state.is_ready()
+
+
+@pytest.mark.asyncio
+async def test_candidate_loading_failure_is_not_reported_ready(monkeypatch):
+    from cognee.api.health.readiness_state import ReadinessState
+
+    state = ReadinessState()
+    monkeypatch.setattr(recovery_module, "get_readiness_state", lambda: state)
+    monkeypatch.setattr(
+        recovery_module,
+        "get_unterminated_pipeline_runs",
+        AsyncMock(side_effect=RuntimeError("private connection details")),
+    )
+    await recovery_module._recover_and_update_readiness()
+    assert not await state.is_ready()
+    assert "private" not in await state.get_error()
+
+
+@pytest.mark.asyncio
+async def test_health_remains_live_while_recovery_is_blocked(monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from cognee.api.health.readiness_state import ReadinessState
+    from cognee.api.v1.health import HealthStatus, health_checker
+    from cognee.api.v1.health.routers.get_health_router import get_health_router
+
+    router_module = importlib.import_module("cognee.api.v1.health.routers.get_health_router")
+    state = ReadinessState()
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def blocked_recovery():
+        entered.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(recovery_module, "get_readiness_state", lambda: state)
+    monkeypatch.setattr(router_module, "get_readiness_state", lambda: state)
+    monkeypatch.setattr(recovery_module, "recover_stale_pipeline_runs_on_startup", blocked_recovery)
+    monkeypatch.setattr(
+        health_checker,
+        "get_health_status",
+        AsyncMock(side_effect=AssertionError("Liveness must not wait on recovery's database")),
+    )
+    app = FastAPI()
+    app.include_router(get_health_router(), prefix="/health")
+    async with recovery_module.pipeline_recovery_service():
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            health = await asyncio.wait_for(client.get("/health"), timeout=1)
+            assert health.status_code == 200
+            assert health.json()["health"] == HealthStatus.DEGRADED
+            assert health.json()["readiness"] == "recovering"
+            health_checker.get_health_status.assert_not_awaited()
+            assert (await client.get("/health/ready")).status_code == 503
+            assert not release.is_set()

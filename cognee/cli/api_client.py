@@ -415,3 +415,8 @@ class CogneeApiClient:
         r = self._get_client().post(self._url("/api/v1/forget"), json=payload)
         self._raise_for_status(r)
         return r.json()
+
+    def cancel_cognify(self, dataset_id: str) -> dict:
+        r = self._get_client().post(self._url(f"/api/v1/cognify/{dataset_id}/cancel"))
+        self._raise_for_status(r)
+        return r.json()

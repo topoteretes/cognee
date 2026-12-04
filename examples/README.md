@@ -82,6 +82,7 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 ### Ingestion
 | Script | Demonstrates |
 |---|---|
+| [`cancel_cognify.py`](guides/cancel_cognify.py) | Request cancellation of an existing background cognify run through the SDK; monitor terminal status before retrying |
 | [`web_url_content_ingestion_example.py`](guides/web_url_content_ingestion_example.py) | Ingesting a URL with `preferred_loaders` (needs network) |
 | [`multimedia_audio_image_processing_example.py`](guides/multimedia_audio_image_processing_example.py) | Audio + image ingestion (bundled assets) |
 | [`image_ocr_extraction.py`](guides/image_ocr_extraction.py) | Vision transcription + OCR text for an image |

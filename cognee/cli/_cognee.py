@@ -107,6 +107,7 @@ def _discover_commands() -> list[type[SupportsCliCommand]]:
         ("cognee.cli.commands.recall_command", "RecallCommand"),
         ("cognee.cli.commands.improve_command", "ImproveCommand"),
         ("cognee.cli.commands.forget_command", "ForgetCommand"),
+        ("cognee.cli.commands.cancel_command", "CancelCommand"),
         ("cognee.cli.commands.serve_command", "ServeCommand"),
         ("cognee.cli.commands.eval_command", "EvalCommand"),
         ("cognee.cli.commands.migrate_command", "UpgradeCommand"),

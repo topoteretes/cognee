@@ -74,7 +74,7 @@ on top of upstream.
 | FR-0023 | Team helper `mint-key` subcommand | draft (follow-up from FR-0022; not started) | proprietary |
 | FR-0025 | Sequential cognify mode, GLiNER schema-probe memory cap, progress heartbeat and stalled hint | implemented (completed 2026-12-03; 50/50 documents and 1,259/1,259 chunks passed bounded 16 GB verification with no OOM; full-corpus throughput moved to FR-0026) | sketch cap and `processing_mode` upstream-candidate; compose pass-through and team helper flags proprietary |
 | FR-0026 | Cognify storage throughput experiments (LanceDB table maintenance) | in progress (benchmark, adapter change, per-step timing and stack runs A to E done; default window set to 300 s) | upstream-candidate (adapter maintenance), proprietary (compose pass-through) |
-| FR-0027 | Cognify run lifecycle: background recovery, orphaned-run sweep, cancel | draft (not started; follow-up from FR-0025's real run) | unresolved |
+| FR-0027 | Cognify run lifecycle: background recovery with a readiness signal, cancel of a background cognify run (API, SDK, CLI) | implemented (413 unit and 4 journey/snapshot tests pass; live Docker cancel/resume passed; operator accepted combined controlled 180-second and real deployment evidence) | upstream-candidate |
 | FR-0028 | Cognify extraction offload to a network LLM host | draft (to be re-scoped after the first sync against upstream's remote GLiNER worker, SDK-980) | unresolved |
 | FR-0029 | Merge upstream releases into the fork, starting with the first sync | draft (Phase 0, the history link, done 2026-12-02; first sync not started) | proprietary |
 
@@ -93,19 +93,25 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `.gitignore` | chore | OS metadata files, local scratch dirs (`.tmp/`, `.local-cache/`, `.venv-runtime`) |
 | `pyproject.toml` | chore | sdist excludes for local scratch dirs |
 | `cognee/shared/utils.py` | FR-0001 | HMAC-SHA256 pseudonyms, `TELEMETRY_CLEARTEXT_KEYS` allow-list, fail-closed send, applied in upstream's order (after the cloud-origin branch). Kept: upstream's telemetry helpers. Differences from upstream: empty strings are pseudonymized, and `TELEMETRY_ORIGIN=cloud` bypasses the pseudonymizer (the fork never sets it). Upstream's new `exception_chain` / `exception_cause` keys are pseudonymized until added to the allow-list |
-| `cognee/__init__.py` | FR-0001 | Exports `telemetry_pseudonym` |
-| `cognee/cli/_cognee.py` | FR-0001 | Registers the `telemetry` command |
+| `cognee/__init__.py`, `cognee/api/v1/cognify/__init__.py` | FR-0001, FR-0027 | Exports `telemetry_pseudonym`; `cancel_cognify` |
+| `cognee/cli/_cognee.py` | FR-0001, FR-0027 | Registers the `telemetry` and `cancel` commands |
 | `cognee/cli/config.py` | FR-0001, FR-0025 | `telemetry` command description; `PROCESSING_MODE_CHOICES`, `positive_int` |
 | `cognee/api/v1/improve/improve.py` | FR-0001 | Comment only |
 | `cognee/api/v1/remember/remember.py` | FR-0001, FR-0003 | `exclude` option; comment |
 | `cognee/api/v1/add/add.py` | FR-0003 | `exclude` and `use_default_ignores` options |
-| `cognee/cli/api_dispatch.py` | FR-0003, FR-0025 | Refuses `--exclude` in `--api-url` mode; forwards `--processing-mode`, `--data-per-batch` |
+| `cognee/cli/api_dispatch.py` | FR-0003, FR-0025, FR-0027 | Refuses `--exclude` in `--api-url` mode; forwards `--processing-mode`, `--data-per-batch`; `cancel` dispatcher |
 | `cognee/cli/commands/add_command.py` | FR-0003 | `--exclude`, `--no-default-ignores` |
 | `cognee/cli/commands/remember_command.py` | FR-0003, FR-0025 | `--exclude`, `--no-default-ignores`; `--processing-mode`, `--data-per-batch` |
-| `cognee/cli/commands/cognify_command.py`, `cognee/cli/api_client.py` | FR-0025 | `--processing-mode`, `--data-per-batch`; remote request fields |
+| `cognee/cli/commands/cognify_command.py`, `cognee/cli/api_client.py` | FR-0025, FR-0027 | `--processing-mode`, `--data-per-batch`; remote request fields; `cancel_cognify` request |
 | `cognee/api/v1/cognify/cognify.py`, `cognee/api/v1/cognify/routers/get_cognify_router.py` | FR-0025 | `processing_mode`; `data_per_batch` resolves from None (default 20); DTO validation (HTTP 400 via the global handler); `plan_gliner_batch_size` threaded into `build_standard_cognify_tasks` (a different name from `gliner_batch_size`, which stays a refused public argument). The task-resolver path used by other processes keeps the extractor default |
+| `cognee/api/v1/cognify/routers/get_cognify_router.py` | FR-0027 | `POST /{dataset_id}/cancel` (202; 403/404/409 through the global `CogneeApiError` handler) |
+| `cognee/modules/pipelines/layers/pipeline_execution_mode.py` | FR-0027 | The background executor drives each dataset's run in its own task, registered in `run_cancellation`; a cancelled dataset ends alone and the next datasets run; shutdown still cancels the driven run |
+| `cognee/modules/pipelines/operations/run_tasks.py` | FR-0027 | A `CancelledError`/`GeneratorExit` with a requested cancel is recorded as `CancelledPipelineRunError` (a `close_run_with_cause` cause keeps precedence); rollback is upstream's path |
+| `cognee/modules/pipelines/exceptions/exceptions.py`, `__init__.py` | FR-0027 | `CancelledPipelineRunError` |
+| `cognee/modules/cognify/recovery.py` | FR-0027 | `pipeline_recovery_service` runs the first recovery pass in a background task (upstream awaits it in the lifespan, before `/health` answers) and sets the readiness state |
+| `cognee/api/v1/health/routers/get_health_router.py` | FR-0027 | `readiness` (and `readiness_error`) on `/health` and `/health/detailed`; `GET /health/ready` (503 until ready) |
 | `cognee/api/v1/remember/routers/get_remember_router.py` | FR-0025 | `processing_mode`, `data_per_batch` form fields; `chunks_per_batch` default 36 resolved in parallel mode only |
-| `cognee/api/v1/serve/cloud_client.py` | FR-0025 | Forwards explicit `processing_mode`, `data_per_batch` |
+| `cognee/api/v1/serve/cloud_client.py` | FR-0025, FR-0027 | Forwards explicit `processing_mode`, `data_per_batch`; `cancel_cognify` |
 | `cognee/modules/cognify/config.py` | FR-0025, FR-0026 | `COGNIFY_PROCESSING_MODE` setting; `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` (default 16) |
 | `cognee/modules/pipelines/operations/run_tasks.py`, `run_tasks_data_item.py`, `log_pipeline_run_progress.py`, `get_pipeline_status.py` | FR-0025 | Time-based progress writes, `active_items`/`last_progress_at`, read-time `stalled`. In `run_tasks.py` the item counter lives in an `item_scope` hook on upstream's `DataItemRunner` (one optional field); items run in other processes are not counted |
 | `cognee/api/v1/datasets/routers/get_datasets_router.py` | FR-0025 | Optional `stalled` in `/status/progress` (unset fields excluded) |
@@ -179,6 +185,9 @@ These paths do not exist upstream.
 | `cognee-frontend/src/app/api/local-signout/__tests__/route.test.ts` | FR-0008 | Logout cookie and redirect tests |
 | `cognee/tasks/ingestion/ignore.py` | FR-0003, FR-0026 | `CogneeIgnore` matcher; `should_prune`, directory-skip summary, `documents_only` in `ingest_ignore_scope` |
 | `cognee/cli/commands/telemetry_command.py` | FR-0001 | `cognee-cli telemetry pseudonym` |
+| `cognee/modules/pipelines/run_cancellation.py`, `cognee/modules/cognify/cancel.py`, `cognee/api/v1/cognify/cancel.py`, `cognee/cli/commands/cancel_command.py` | FR-0027 | Cancel a background cognify run: the process-local registry of driving tasks, the 409 checks, the SDK `cancel_cognify` and `cognee-cli cancel` (`--api-url` only) |
+| `cognee/api/health/` (`readiness_state.py`) | FR-0027 | Startup-recovery readiness state read by the health router |
+| `cognee/tests/unit/modules/pipelines/test_run_cancellation.py`, `cognee/tests/unit/api/test_cognify_cancel.py` | FR-0027 | Tests |
 | `cognee-mcp/src/_deps.py`, `cognee-mcp/src/_mode.py` | FR-0016 | Light imports in API mode |
 | `cognee-mcp/tests/test_cognee_client_dataset_ids.py` | FR-0005 | Tests |
 | `cognee-mcp/tests/test_api_mode_import_light.py` | FR-0016 | Tests |
@@ -191,7 +200,7 @@ These paths do not exist upstream.
 | `__init__.py` files under `cognee/tests/unit/` and `cognee/tests/integration/` | FR-0002 | Package markers that prevent basename collisions |
 | `examples/guides/telemetry_pseudonym.py` | FR-0001 | Example |
 | `docs/divergence-register.md` | none | This register |
-| `docs/guides/cognee-team-local-deployment.md` | FR-0004, FR-0008 | Team runbook |
+| `docs/guides/cognee-team-local-deployment.md` | FR-0004, FR-0008, FR-0025, FR-0027 | Team runbook |
 | `docs/guides/cognee-fork-upstream-sync.md` | none | Upstream merge workflow |
 | `docs/guides/cognee-anthropic-enterprise-api-setup.md` | none | Anthropic key setup |
 | `docs/guides/local-macos-securityreview-setup.md` | none | Optional macOS developer setup (not the team setup) |
@@ -208,6 +217,9 @@ These paths do not exist upstream.
   password in the UI. The default list is loopback plus `cognee`, so a deployment reached by
   another host name must set `ALLOWED_HOSTS` or `*`.
 - FR-0009: refuse dataset creation for read-only users.
+- FR-0027: startup recovery off the lifespan's critical path with a readiness signal, and
+  `POST /api/v1/cognify/{dataset_id}/cancel` that cancels the task driving a background run
+  instead of taking its dataset lock.
 - FR-0008: forward the API's logout `Set-Cookie` to the browser and return a relative
   `/local-login` redirect, so Logout ends the session and keeps the browser on the address it
   used. The 900-second lifetime and keyring-backed auth secrets are team-compose policy, not

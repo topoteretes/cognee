@@ -337,6 +337,63 @@ def get_cognify_router() -> APIRouter:
                 ).model_dump(),
             )
 
+    @router.post(
+        "/{dataset_id}/cancel",
+        summary="Cancel a running background cognify run",
+        status_code=status.HTTP_202_ACCEPTED,
+        responses={
+            202: {"description": "Cancel requested; the run closes once its rollback ends"},
+            403: {"description": "No write permission on the dataset, or it does not exist"},
+            404: {"description": "Dataset not found"},
+            409: {"description": "No cognify run in progress, or not cancellable here"},
+        },
+    )
+    @log_usage(function_name="POST /v1/cognify/{dataset_id}/cancel", log_type="api_endpoint")
+    async def cancel_cognify(dataset_id: UUID, user: User = Depends(get_authenticated_user)):
+        """
+        Stop the dataset's running background cognify run.
+
+        Returns as soon as the cancel is requested. The run then rolls back the items
+        it had not finished, keeps the ones it completed, and closes as
+        `DATASET_PROCESSING_ERRORED` with error class `CancelledPipelineRunError`;
+        follow it on `GET /api/v1/datasets/status`. Rolling back a large document can
+        take minutes. A new cognify run on the dataset skips the completed items.
+
+        ## Path Parameters
+        - **dataset_id** (UUID): The dataset whose cognify run to stop.
+
+        ## Authentication
+        - Requires write permission on the dataset.
+
+        ## Response (202)
+        - **status**: `"cancelling"`
+        - **dataset_id**: The dataset
+        - **pipeline_run_id**: The run being cancelled
+
+        ## Error Codes
+        - **403 Forbidden**: No write permission on the dataset, or it does not exist
+        - **404 Not Found**: The dataset does not exist
+        - **409 Conflict**: The dataset has no cognify run in progress, or the run is not
+          a background run (`run_in_background=true`) of this API process
+        """
+        from cognee.modules.cognify.cancel import request_cognify_cancel
+
+        send_telemetry(
+            "Cancel Cognify API Endpoint Invoked",
+            user,
+            additional_properties={"endpoint": "POST /v1/cognify/{dataset_id}/cancel"},
+        )
+
+        # Raises PermissionDeniedError (403) when the user may not write to the dataset.
+        if await get_authorized_dataset(user, dataset_id, permission_type="write") is None:
+            raise DatasetNotFoundError(f"Dataset {dataset_id} not found.")
+        pipeline_run_id = await request_cognify_cancel(dataset_id)
+        return {
+            "status": "cancelling",
+            "dataset_id": str(dataset_id),
+            "pipeline_run_id": str(pipeline_run_id),
+        }
+
     @router.websocket("/subscribe/{pipeline_run_id}")
     async def subscribe_to_cognify_info(
         websocket: WebSocket,
