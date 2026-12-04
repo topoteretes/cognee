@@ -2,7 +2,7 @@ import json
 from functools import lru_cache
 from typing import Any
 
-from pydantic import model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 try:
@@ -186,7 +186,10 @@ class LLMConfig(BaseSettings):
     llama_cpp_n_ctx: int = 2048
     llama_cpp_n_gpu_layers: int = 0
     llama_cpp_chat_format: str = "chatml"
-    ollama_num_ctx: int = 2048
+    ollama_num_ctx: int = Field(
+        default=2048,
+        validation_alias=AliasChoices("LLM_OLLAMA_NUM_CTX", "OLLAMA_NUM_CTX", "ollama_num_ctx"),
+    )
 
     fallback_api_key: str = ""
     fallback_endpoint: str = ""

@@ -1,4 +1,6 @@
+import os
 from dataclasses import asdict
+from unittest.mock import patch
 
 import pytest
 from pydantic import BaseModel
@@ -75,6 +77,23 @@ def test_llm_client_cache_key_covers_adapter_configuration_fields():
     ]
 
     assert all(cache_key != base for cache_key in changed_keys)
+
+
+def test_ollama_num_ctx_cache_key_only_includes_explicit_setting():
+    default_config = _llm_config(llm_provider="ollama")
+    explicit_config = _llm_config(llm_provider="ollama", ollama_num_ctx=4096)
+
+    default_key = _build_llm_client_cache_key(default_config, 1024)
+    explicit_key = _build_llm_client_cache_key(explicit_config, 1024)
+
+    assert default_config.ollama_num_ctx == 2048
+    assert default_key.ollama_num_ctx is None
+    assert explicit_key.ollama_num_ctx == 4096
+
+    with patch.dict(os.environ, {"LLM_OLLAMA_NUM_CTX": "8192"}):
+        env_config = _llm_config(llm_provider="ollama")
+    env_key = _build_llm_client_cache_key(env_config, 1024)
+    assert env_key.ollama_num_ctx == 8192
 
 
 def test_llm_client_cache_key_does_not_expose_raw_secrets():
