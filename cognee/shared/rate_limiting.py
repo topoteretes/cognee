@@ -17,8 +17,11 @@ from aiolimiter import AsyncLimiter
 # Limiters are built lazily on first use so their budgets bind the resolved
 # configuration (LLMConfig gives local inference servers a smaller default
 # LLM_RATE_LIMIT_REQUESTS) and so importing this module stays dependency-light.
-_llm_rate_limiter: "AsyncLimiter | None" = None
-_embedding_rate_limiter: "AsyncLimiter | None" = None
+# One per event loop, keyed by loop id like the caps below: aiolimiter binds a
+# limiter to the first loop that waits on it, and a waiter on another loop would
+# get a future of that loop. So the throttled rate, like the caps, is per loop.
+_llm_rate_limiters: "dict[int, AsyncLimiter]" = {}
+_embedding_rate_limiters: "dict[int, AsyncLimiter]" = {}
 
 # In-flight caps are asyncio.Semaphores, which are loop-bound and cognee runs
 # several event loops (and worker subprocesses) per process, so each cap is
@@ -27,40 +30,72 @@ _embedding_rate_limiter: "AsyncLimiter | None" = None
 # because the cap protects a serving backend: two stages routed to the same
 # model share that model's slots. The governing cap comes from the *context*
 # config, the one pipeline-stage routing selects. Caps are
-# per-process, the same scope as DATASET_QUEUE_MAX_CONCURRENT. Entries are
-# never pruned: the dict keeps one (cap, semaphore) per (loop, model) for the
-# life of the process, and a semaphore that ever had a waiter keeps its closed
-# loop alive.
+# per-process, the same scope as DATASET_QUEUE_MAX_CONCURRENT. The dict keeps
+# one (cap, semaphore) per key; the entries of a loop are dropped once it closes.
 _concurrency_state: "dict[tuple, tuple]" = {}
+
+# The loops the caches above hold entries for, so the entries of a closed loop can
+# be dropped: limiters and semaphores keep their loop alive.
+_loops: "dict[int, asyncio.AbstractEventLoop]" = {}
+
+
+def _running_loop_id() -> int:
+    """The running loop's id for the per-loop caches, after dropping closed loops."""
+    loop = asyncio.get_running_loop()
+    _drop_closed_loops()
+    _loops[id(loop)] = loop
+    return id(loop)
+
+
+def _drop_closed_loops() -> None:
+    """Remove every cache entry of a loop that has closed, so the loop can be freed.
+
+    Loops run in their own threads, so another thread may add or drop entries while
+    this runs: it scans copies and deletes what may already be gone.
+    """
+    for loop_id, loop in list(_loops.items()):
+        if not loop.is_closed():
+            continue
+        _loops.pop(loop_id, None)
+        _llm_rate_limiters.pop(loop_id, None)
+        _embedding_rate_limiters.pop(loop_id, None)
+        for key in [key for key in list(_concurrency_state) if loop_id in key]:
+            _concurrency_state.pop(key, None)
 
 
 def _get_llm_rate_limiter() -> AsyncLimiter:
-    global _llm_rate_limiter
-    if _llm_rate_limiter is None:
+    def build() -> AsyncLimiter:
         # NOTE: Import inside function to avoid a circular import at module load.
         from cognee.infrastructure.llm.config import get_llm_config
 
         llm_config = get_llm_config()
-        _llm_rate_limiter = AsyncLimiter(
-            llm_config.llm_rate_limit_requests, llm_config.llm_rate_limit_interval
-        )
-    return _llm_rate_limiter
+        return AsyncLimiter(llm_config.llm_rate_limit_requests, llm_config.llm_rate_limit_interval)
+
+    return _loop_limiter(_llm_rate_limiters, build)
 
 
 def _get_embedding_rate_limiter() -> AsyncLimiter:
-    global _embedding_rate_limiter
-    if _embedding_rate_limiter is None:
+    def build() -> AsyncLimiter:
         # NOTE: Import inside function to avoid a circular import at module load.
         from cognee.infrastructure.databases.vector.embeddings.config import (
             get_embedding_config,
         )
 
         embedding_config = get_embedding_config()
-        _embedding_rate_limiter = AsyncLimiter(
+        return AsyncLimiter(
             embedding_config.embedding_rate_limit_requests,
             embedding_config.embedding_rate_limit_interval,
         )
-    return _embedding_rate_limiter
+
+    return _loop_limiter(_embedding_rate_limiters, build)
+
+
+def _loop_limiter(limiters: "dict[int, AsyncLimiter]", build) -> AsyncLimiter:
+    """The running event loop's limiter in ``limiters``, built on first use."""
+    key = _running_loop_id()
+    if key not in limiters:
+        limiters[key] = build()
+    return limiters[key]
 
 
 def _llm_concurrency_limit():
@@ -95,15 +130,14 @@ async def _paced_slot(should_pace, get_limiter, semaphore):
     while holding a scarce slot. Pacing is decided again once the slot is held:
     throttling can begin while a request waits for its slot, and such a
     request gives the slot back, takes a token, and queues again instead of
-    reaching the provider unpaced. An attempt takes at most one token.
+    reaching the provider unpaced. An attempt takes at most one token, and
+    stops waiting for it once pacing ends.
     ``semaphore`` is None when no in-flight cap applies.
     """
     paced = False
     while True:
         if not paced and should_pace():
-            async with get_limiter():
-                pass
-            paced = True
+            paced = await _take_token_while_paced(should_pace, get_limiter())
         if semaphore is None:
             break
         await semaphore.acquire()
@@ -117,42 +151,76 @@ async def _paced_slot(should_pace, get_limiter, semaphore):
             semaphore.release()
 
 
+# How often a request waiting for a rate token checks whether pacing has ended.
+TOKEN_WAIT_STEP_SECONDS = 1.0
+
+
+async def _take_token_while_paced(should_pace, limiter) -> bool:
+    """Take one token from ``limiter`` while pacing holds.
+
+    True once a token is taken; False when pacing ended first, so a request queued
+    while throttled goes on as soon as throttling lapses instead of keeping the
+    throttled rate. The wait is one task, checked every step and cancelled only when
+    pacing ends (which AsyncLimiter allows), so the request keeps its place in line.
+    """
+
+    async def take() -> None:
+        async with limiter:
+            pass
+
+    waiting = asyncio.ensure_future(take())
+    try:
+        while True:
+            done, _ = await asyncio.wait({waiting}, timeout=TOKEN_WAIT_STEP_SECONDS)
+            if done:
+                waiting.result()
+                return True
+            if not should_pace():
+                return False
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+
+
 def _llm_slot_semaphore() -> asyncio.Semaphore | None:
     """The in-flight slots of the model this call hits, or None when the cap is off."""
     cap, model = _llm_concurrency_limit()
     if cap <= 0:
         return None
-    key = (id(asyncio.get_running_loop()), model)
+    key = (_running_loop_id(), model)
     return _get_semaphore(key, cap)
 
 
-def _embedding_slot_semaphore(cap: int) -> asyncio.Semaphore:
-    """The process-wide embedding request slots of this event loop.
+def _embedding_slot_semaphore(cap: int) -> asyncio.Semaphore | None:
+    """The embedding request slots of this event loop for ``cap``, or None when the
+    cap is off (0).
 
-    One cap for every embedding caller on this event loop, not per model or per
-    context (UNR-069).
+    Runs share one pool per cap value: a run whose own embedding config sets another
+    cap holds a separate pool, rather than rebuilding a shared one. Runs with the same
+    cap share a pool even when they reach different servers.
     """
-    key = ("embedding_requests", id(asyncio.get_running_loop()))
+    if cap <= 0:
+        return None
+    key = ("embedding_requests", _running_loop_id(), cap)
     return _get_semaphore(key, cap)
+
+
+# Indexing write batches admitted at once per process and event loop. 128 batches of
+# 4 requests fill LiteLLM's default of 500 connections per host; more batches cannot
+# embed faster, only hold more vectors waiting for the store.
+EMBEDDING_MAX_CONCURRENT_BATCHES = 128
 
 
 @asynccontextmanager
 async def embedding_batch_slot():
     """Hold one of the process-wide slots for an indexing write batch.
 
-    Sized by EMBEDDING_MAX_CONCURRENT_REQUESTS like the request slots, so every
-    request slot can be busy while other batches are being written. A batch takes
-    this slot before any request slot, and requests never take batch slots, so the
-    two cannot deadlock.
+    Independent of EMBEDDING_MAX_CONCURRENT_REQUESTS, so batches stay bounded when
+    requests are not. A batch takes this slot before any request slot, and requests
+    never take batch slots, so the two cannot deadlock.
     """
-    # NOTE: Import inside function to avoid a circular import at module load.
-    from cognee.infrastructure.databases.vector.embeddings.config import (
-        get_embedding_config,
-    )
-
-    cap = get_embedding_config().embedding_max_concurrent_requests
-    key = ("embedding_batches", id(asyncio.get_running_loop()))
-    async with _get_semaphore(key, cap):
+    key = ("embedding_batches", _running_loop_id())
+    async with _get_semaphore(key, EMBEDDING_MAX_CONCURRENT_BATCHES):
         yield
 
 
@@ -197,27 +265,29 @@ async def _governed_embedding_dispatch():
     The RPM limiter paces when EMBEDDING_RATE_LIMIT_ENABLED is set, or while the
     embedding overload policy reports a throttling period (its own, never the LLM one).
     Then the attempt holds one slot of the process-wide cap
-    EMBEDDING_MAX_CONCURRENT_REQUESTS while in flight. Engines enter this INSIDE
+    EMBEDDING_MAX_CONCURRENT_REQUESTS while in flight (none when the cap is 0). Engines enter this INSIDE
     their retry, so retried attempts are paced and slotted as well.
     """
     # NOTE: Imports inside function to avoid a circular import at module load
     # (embedding engines, which EmbeddingConfig is reached through, import
     # this module).
     from cognee.infrastructure.databases.vector.embeddings.config import (
+        effective_max_concurrent_requests,
         embedding_overload_policy,
-        get_embedding_config,
+        get_embedding_context_config,
     )
     from cognee.infrastructure.llm.config import get_llm_config
 
-    embedding_config = get_embedding_config()
+    # The run's own embedding config (a per-call embedding_config included), the one
+    # its engine was built from.
+    embedding_config = get_embedding_context_config()
 
     def should_pace() -> bool:
         return embedding_config.embedding_rate_limit_enabled or embedding_overload_policy.is_paced()
 
+    cap = effective_max_concurrent_requests(embedding_config, get_llm_config())
     async with _paced_slot(
-        should_pace,
-        _get_embedding_rate_limiter,
-        _embedding_slot_semaphore(embedding_config.embedding_max_concurrent_requests),
+        should_pace, _get_embedding_rate_limiter, _embedding_slot_semaphore(cap)
     ):
         try:
             yield

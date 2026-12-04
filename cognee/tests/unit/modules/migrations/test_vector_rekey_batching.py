@@ -34,12 +34,13 @@ def _make_engine(batch_size: int) -> AsyncMock:
 
 
 @contextmanager
-def _config_patch(max_concurrent_requests: int):
-    """Set EMBEDDING_MAX_CONCURRENT_REQUESTS, with fresh process-wide slots."""
-    config = SimpleNamespace(embedding_max_concurrent_requests=max_concurrent_requests)
+def _config_patch(batch_bound: int):
+    """Set the bound on admitted batches, with no request cap and fresh process-wide slots."""
+    config = SimpleNamespace(embedding_max_concurrent_requests=0)
     with (
         patch.object(embedding_config_module, "get_embedding_config", lambda: config),
         patch.object(rate_limiting, "_concurrency_state", {}),
+        patch.object(rate_limiting, "EMBEDDING_MAX_CONCURRENT_BATCHES", batch_bound),
     ):
         yield
 
@@ -87,8 +88,8 @@ async def test_first_batch_settles_before_others_start():
 
 
 @pytest.mark.asyncio
-async def test_concurrent_batches_bounded_by_max_concurrent_requests():
-    """Concurrent batches = EMBEDDING_MAX_CONCURRENT_REQUESTS."""
+async def test_concurrent_batches_bounded_by_the_batch_bound():
+    """Concurrent batches = EMBEDDING_MAX_CONCURRENT_BATCHES."""
     in_flight = 0
     peak = 0
 
@@ -110,7 +111,7 @@ async def test_concurrent_batches_bounded_by_max_concurrent_requests():
 
 @pytest.mark.asyncio
 async def test_batch_size_above_the_cap_still_runs():
-    """A batch larger than EMBEDDING_MAX_CONCURRENT_REQUESTS still runs, not deadlocks."""
+    """A batch larger than the batch bound still runs, not deadlocks."""
     engine = _make_engine(batch_size=100)
 
     with _config_patch(10):

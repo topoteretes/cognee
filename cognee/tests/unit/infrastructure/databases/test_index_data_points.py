@@ -18,16 +18,17 @@ class TestDataPoint(DataPoint):
 
 
 @pytest.fixture(autouse=True)
-def embedding_cap(monkeypatch):
-    """Fresh process-wide slots per test; returns a setter for EMBEDDING_MAX_CONCURRENT_REQUESTS."""
+def batch_bound(monkeypatch):
+    """Fresh process-wide slots per test, with no request cap (the hosted default);
+    returns a setter for the bound on admitted batches."""
     monkeypatch.setattr(rate_limiting, "_concurrency_state", {})
+    config = SimpleNamespace(embedding_max_concurrent_requests=0)
+    monkeypatch.setattr(embedding_config_module, "get_embedding_config", lambda: config)
 
-    def set_cap(cap: int) -> None:
-        config = SimpleNamespace(embedding_max_concurrent_requests=cap)
-        monkeypatch.setattr(embedding_config_module, "get_embedding_config", lambda: config)
+    def set_bound(bound: int) -> None:
+        monkeypatch.setattr(rate_limiting, "EMBEDDING_MAX_CONCURRENT_BATCHES", bound)
 
-    set_cap(128)
-    return set_cap
+    return set_bound
 
 
 @pytest.mark.asyncio
@@ -134,9 +135,9 @@ async def _run_and_measure_peak_concurrency(data_points, batch_size):
 
 
 @pytest.mark.asyncio
-async def test_concurrent_batches_bounded_by_max_concurrent_requests(embedding_cap):
-    """Batches admitted at once = EMBEDDING_MAX_CONCURRENT_REQUESTS."""
-    embedding_cap(3)
+async def test_concurrent_batches_bounded_by_the_batch_bound(batch_bound):
+    """Batches admitted at once = EMBEDDING_MAX_CONCURRENT_BATCHES, with no request cap."""
+    batch_bound(3)
     data_points = [TestDataPoint(name=f"point{i}") for i in range(20)]
     for data_point in data_points:
         data_point.metadata["index_fields"] = ["name"]
@@ -147,9 +148,9 @@ async def test_concurrent_batches_bounded_by_max_concurrent_requests(embedding_c
 
 
 @pytest.mark.asyncio
-async def test_batch_size_above_the_cap_still_runs(embedding_cap):
-    """A batch larger than EMBEDDING_MAX_CONCURRENT_REQUESTS still runs, not deadlocks."""
-    embedding_cap(6)
+async def test_batch_size_above_the_cap_still_runs(batch_bound):
+    """A batch larger than the batch bound still runs, not deadlocks."""
+    batch_bound(6)
     data_points = [TestDataPoint(name=f"point{i}") for i in range(10)]
     for data_point in data_points:
         data_point.metadata["index_fields"] = ["name"]
@@ -213,9 +214,9 @@ async def test_a_point_with_one_index_field_is_handed_over_without_a_copy():
 
 
 @pytest.mark.asyncio
-async def test_concurrent_calls_share_the_process_wide_bound(embedding_cap):
-    """Two concurrent index calls never exceed EMBEDDING_MAX_CONCURRENT_REQUESTS between them."""
-    embedding_cap(2)
+async def test_concurrent_calls_share_the_process_wide_bound(batch_bound):
+    """Two concurrent index calls never exceed the batch bound between them."""
+    batch_bound(2)
     in_flight = 0
     peak = 0
 
@@ -302,7 +303,7 @@ async def test_failed_batch_waits_for_sibling_writes():
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_store_holds_back_embedding(embedding_cap):
+async def test_a_blocked_store_holds_back_embedding(batch_bound):
     """Batches waiting on the store keep their slots, so embedding cannot run ahead of it."""
     total = 4096
     embedded = 0
@@ -332,7 +333,7 @@ async def test_a_blocked_store_holds_back_embedding(embedding_cap):
     for point in points:
         point.metadata = {"index_fields": ["name"]}
 
-    embedding_cap(4)
+    batch_bound(4)
     with patch.dict(
         index_data_points.__globals__,
         {"get_vectordb_config": lambda: SimpleNamespace(vector_write_batch_size=128)},
@@ -352,9 +353,9 @@ async def test_a_blocked_store_holds_back_embedding(embedding_cap):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count,request_size,cap,expected", [(128, 32, 1, 4), (1024, 256, 8, 8)])
 async def test_provider_requests_overlap_independently_of_write_batches(
-    count, request_size, cap, expected, embedding_cap
+    count, request_size, cap, expected, batch_bound
 ):
-    embedding_cap(cap)
+    batch_bound(cap)
     active = peak = 0
     reached = asyncio.Event()
 

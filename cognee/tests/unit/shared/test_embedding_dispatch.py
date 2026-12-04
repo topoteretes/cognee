@@ -23,9 +23,11 @@ class PacerSpy:
 
     async def __aenter__(self):
         self.entered += 1
-        key = ("embedding_requests", id(asyncio.get_running_loop()))
-        entry = rate_limiting._concurrency_state.get(key)
-        self.free_slots_on_entry.append(None if entry is None else entry[1]._value)
+        prefix = ("embedding_requests", id(asyncio.get_running_loop()))
+        entries = [
+            entry for key, entry in rate_limiting._concurrency_state.items() if key[:2] == prefix
+        ]
+        self.free_slots_on_entry.append(entries[0][1]._value if entries else None)
         return self
 
     async def __aexit__(self, *args):
@@ -49,7 +51,7 @@ def seam(monkeypatch):
     policy = OverloadPolicy(embedding_config_module.embedding_pacing_budget)
     monkeypatch.setattr(embedding_config_module, "embedding_overload_policy", policy)
     spy = PacerSpy()
-    monkeypatch.setattr(rate_limiting, "_embedding_rate_limiter", spy)
+    monkeypatch.setattr(rate_limiting, "_get_embedding_rate_limiter", lambda: spy)
     monkeypatch.setattr(rate_limiting, "_concurrency_state", {})
     state = SimpleNamespace(policy=policy, spy=spy, config=_embedding_config(), auto=True)
     monkeypatch.setattr(embedding_config_module, "get_embedding_config", lambda: state.config)
@@ -59,11 +61,8 @@ def seam(monkeypatch):
     return state
 
 
-def _rate_limit_error(retry_after: str | None = None) -> openai.RateLimitError:
-    headers = {} if retry_after is None else {"Retry-After": retry_after}
-    response = httpx.Response(
-        429, headers=headers, request=httpx.Request("POST", "http://api.test")
-    )
+def _rate_limit_error() -> openai.RateLimitError:
+    response = httpx.Response(429, request=httpx.Request("POST", "http://api.test"))
     return openai.RateLimitError("rate limited", response=response, body=None)
 
 
@@ -145,6 +144,55 @@ async def test_cap_lets_two_of_three_requests_in(seam):
 
 
 @pytest.mark.asyncio
+async def test_zero_cap_leaves_requests_uncapped(seam):
+    seam.config = _embedding_config(embedding_max_concurrent_requests=0)
+    inside = 0
+    release = asyncio.Event()
+
+    async def request():
+        nonlocal inside
+        async with embedding_rate_limiter_context_manager():
+            inside += 1
+            await release.wait()
+
+    tasks = [asyncio.create_task(request()) for _ in range(50)]
+    await asyncio.sleep(0.05)
+    assert inside == 50
+
+    release.set()
+    await asyncio.gather(*tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_its_own_embedding_config_gets_its_own_cap(seam, monkeypatch):
+    from cognee.context_global_variables import embedding_config as run_embedding_config
+    from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
+
+    for var in ("EMBEDDING_MAX_CONCURRENT_REQUESTS", "EMBEDDING_MAX_CONCURRENT_DATA_POINTS"):
+        monkeypatch.delenv(var, raising=False)
+    # The installation is on OpenAI (seam config, cap 128); this run uses Ollama.
+    ollama = EmbeddingConfig(_env_file=None, embedding_provider="ollama", embedding_dimensions=4)
+    token = run_embedding_config.set(ollama)
+    inside = 0
+    release = asyncio.Event()
+
+    async def request():
+        nonlocal inside
+        async with embedding_rate_limiter_context_manager():
+            inside += 1
+            await release.wait()
+
+    try:
+        tasks = [asyncio.create_task(request()) for _ in range(6)]
+        await asyncio.sleep(0.05)
+        assert inside == 4  # Ollama's default, not the installation's 128
+        release.set()
+        await asyncio.gather(*tasks)
+    finally:
+        run_embedding_config.reset(token)
+
+
+@pytest.mark.asyncio
 async def test_pacing_happens_before_a_slot_is_taken(seam):
     seam.config = _embedding_config(
         embedding_rate_limit_enabled=True, embedding_max_concurrent_requests=1
@@ -193,7 +241,7 @@ async def test_overload_on_one_side_never_paces_the_other(seam, monkeypatch, fai
         OverloadPolicy(llm_config_module.llm_pacing_budget),
     )
     llm_spy = PacerSpy()
-    monkeypatch.setattr(rate_limiting, "_llm_rate_limiter", llm_spy)
+    monkeypatch.setattr(rate_limiting, "_get_llm_rate_limiter", lambda: llm_spy)
     llm_config = SimpleNamespace(
         auto_rate_limit=True,
         llm_rate_limit_enabled=False,
@@ -232,8 +280,7 @@ async def test_simulated_overload_through_an_engine_warns_once_paces_and_lapses(
         "logger",
         SimpleNamespace(warning=lambda message, *args: warnings.append(message % args)),
     )
-    # Retry-After: 0 lets the engine's real retry run without sleeping.
-    replies = [_rate_limit_error(retry_after="0"), _rate_limit_error(retry_after="0"), _SUCCESS]
+    replies = [_rate_limit_error(), _rate_limit_error(), _SUCCESS]
 
     async def create(**kwargs):
         reply = replies.pop(0)
@@ -243,7 +290,12 @@ async def test_simulated_overload_through_an_engine_warns_once_paces_and_lapses(
 
     engine = _compatible_engine(create)
 
-    await engine.embed_text(["hello"])
+    async def no_sleep(_seconds):
+        pass
+
+    # The engine's real retry, without its backoff sleeps.
+    embed_text = type(engine).embed_text.retry_with(sleep=no_sleep)
+    await embed_text(engine, ["hello"])
     assert len(warnings) == 1  # one throttling period, one warning
     assert seam.spy.entered == 2  # both retried attempts were paced
     assert policy.is_paced() is True
@@ -256,26 +308,20 @@ async def test_simulated_overload_through_an_engine_warns_once_paces_and_lapses(
     assert seam.spy.entered == 2  # back to unpaced
 
 
-@pytest.mark.asyncio
-async def test_engine_retries_after_the_providers_retry_after(seam, monkeypatch):
-    monkeypatch.delenv("MOCK_EMBEDDING", raising=False)
-    replies = [_rate_limit_error(retry_after="5"), _SUCCESS]
+def test_a_request_that_waited_long_still_gets_three_attempts():
+    """The wait for a slot or a rate token counts toward the 128 s floor, so the
+    attempt floor keeps retrying a request that queued past it."""
+    from tenacity import RetryCallState
 
-    async def create(**kwargs):
-        reply = replies.pop(0)
-        if isinstance(reply, Exception):
-            raise reply
-        return reply
+    from cognee.infrastructure.databases.vector.embeddings.retry_config import (
+        embedding_retry_stop_condition,
+    )
 
-    engine = _compatible_engine(create)
-    sleeps = []
-
-    async def record_sleep(seconds):
-        sleeps.append(seconds)
-
-    embed_text = type(engine).embed_text.retry_with(sleep=record_sleep)
-    await embed_text(engine, ["hello"])
-    assert sleeps == [5.0]
+    state = RetryCallState(retry_object=None, fn=None, args=(), kwargs={})
+    state.start_time, state.outcome_timestamp = 0.0, 200.0
+    for attempt, stops in ((1, False), (2, False), (3, True)):
+        state.attempt_number = attempt
+        assert embedding_retry_stop_condition(state) is stops
 
 
 @pytest.mark.asyncio
@@ -299,3 +345,56 @@ async def test_engine_requests_beyond_the_cap_wait(seam, monkeypatch):
     release.set()
     await asyncio.gather(*calls)
     assert reached == 2
+
+
+class EmptyLimiter:
+    """A limiter with no tokens left: entering it waits until cancelled."""
+
+    async def __aenter__(self):
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *args):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_a_request_waiting_for_a_token_goes_on_when_throttling_lapses(seam, monkeypatch):
+    monkeypatch.setattr(rate_limiting, "_get_embedding_rate_limiter", EmptyLimiter)
+    monkeypatch.setattr(rate_limiting, "TOKEN_WAIT_STEP_SECONDS", 0.01)
+    await _fail_once(_rate_limit_error())  # throttling starts
+    reached = asyncio.Event()
+
+    async def request():
+        async with embedding_rate_limiter_context_manager():
+            reached.set()
+
+    task = asyncio.create_task(request())
+    await asyncio.sleep(0.05)
+    assert not reached.is_set()  # waiting for a token
+
+    seam.policy._paced_until = 0.0  # throttling lapses
+    await asyncio.wait_for(task, timeout=1)
+    assert reached.is_set()
+
+
+@pytest.mark.asyncio
+async def test_an_older_waiter_takes_its_token_before_a_newer_one(seam, monkeypatch):
+    from aiolimiter import AsyncLimiter
+
+    limiter = AsyncLimiter(1, 0.3)  # one token every 0.3 s
+    monkeypatch.setattr(rate_limiting, "_get_embedding_rate_limiter", lambda: limiter)
+    monkeypatch.setattr(rate_limiting, "TOKEN_WAIT_STEP_SECONDS", 0.01)
+    seam.config = _embedding_config(embedding_rate_limit_enabled=True)
+    order = []
+
+    async def request(name):
+        async with embedding_rate_limiter_context_manager():
+            order.append(name)
+
+    await request("first")  # drains the bucket
+    older = asyncio.create_task(request("older"))
+    await asyncio.sleep(0.05)  # several wait steps pass before the newer one arrives
+    newer = asyncio.create_task(request("newer"))
+    await asyncio.wait_for(asyncio.gather(older, newer), timeout=3)
+
+    assert order == ["first", "older", "newer"]

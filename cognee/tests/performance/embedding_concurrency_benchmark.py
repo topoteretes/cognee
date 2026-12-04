@@ -103,7 +103,7 @@ def configure_run(args, cap: int) -> None:
     get_embedding_config.cache_clear()
     # Each run starts unthrottled, with fresh slots: no run inherits another's throttling.
     rate_limiting._concurrency_state.clear()
-    rate_limiting._embedding_rate_limiter = None
+    rate_limiting._embedding_rate_limiters.clear()
     embedding_config_module.embedding_overload_policy._paced_until = 0.0
 
 

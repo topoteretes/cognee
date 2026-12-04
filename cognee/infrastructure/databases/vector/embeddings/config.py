@@ -1,8 +1,7 @@
-import os
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cognee.exceptions import CogneeConfigurationError
@@ -38,28 +37,38 @@ DEFAULT_LOCAL_EMBEDDING_MODEL = "perplexity-ai/pplx-embed-v1-0.6b"
 # memory each (512 tokens: about 1 s). 512 is the budget the previous default had.
 DEFAULT_LOCAL_EMBEDDING_INPUT_CAP = 512
 
-# Local embedding servers serve requests (near-)serially, so their RPM default is
-# lower when EMBEDDING_RATE_LIMIT_REQUESTS is not set: by provider, or by litellm
-# model routing prefix. fastembed runs in-process, not on a server, so it is not
-# one of them.
+# Local embedding servers, by provider or by litellm model routing prefix.
 LOCAL_EMBEDDING_PROVIDERS = frozenset({"ollama"})
 LOCAL_EMBEDDING_MODEL_PREFIXES = ("ollama/", "lm_studio/")
-LOCAL_DEFAULT_EMBEDDING_RATE_LIMIT_REQUESTS = 1000
+
+# 32 is the most inputs one request may carry on common self-hosted
+# servers (Text Embeddings Inference answers 422 above it), and the
+# difference from the old 36 is not measurable on hosted providers.
+DEFAULT_EMBEDDING_BATCH_SIZE = 32
+
 # A local server works through its queue one or a few requests at a time: Ollama
 # reached full throughput at any cap from 1 to 64 in the same benchmark. A short
 # queue keeps every request far from the 60 s timeout, even if the server slows down.
 LOCAL_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS = 4
-# With an explicit endpoint, typically a self-hosted server such as TEI, whose default
-# queue holds 512 texts: 16 requests of 32. A provider's public API serves more at once.
-DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS = 16
-HOSTED_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS = 32
+# Typically a self-hosted server such as TEI, whose default queue holds 512 texts:
+# 16 requests of 32.
+OPENAI_COMPATIBLE_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS = 16
+# As fast as no cap against OpenAI, with calls three times shorter and the event loop
+# far less blocked.
+HOSTED_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS = 128
 
-# How long embedding throttling lasts after the last overload error. An embedding
-# server catches up within seconds (Ollama drained a queue of 128 in about 8 s in the
-# embedding concurrency benchmark), and the Ollama engine's request timeout is 60 s, so requests
-# already queued when throttling starts have finished or failed by the time it ends.
-# The LLM side keeps its own, longer cooldown.
-EMBEDDING_THROTTLE_COOLDOWN_SECONDS = 60.0
+# EMBEDDING_MAX_CONCURRENT_DATA_POINTS's default.
+LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS = 150
+
+DEFAULT_EMBEDDING_RATE_LIMIT_ENABLED = False
+DEFAULT_EMBEDDING_RATE_LIMIT_REQUESTS = 60
+DEFAULT_EMBEDDING_RATE_LIMIT_INTERVAL = 60
+DEFAULT_EMBEDDING_RATE_LIMIT_TOKENS = 0
+
+# How long embedding throttling lasts after the last overload error: longer than the
+# longest wait between two retry attempts, so a request rejected in a burst is retried
+# while throttling still holds. The LLM side keeps its own, longer cooldown.
+EMBEDDING_THROTTLE_COOLDOWN_SECONDS = 300.0
 
 
 def is_local_embedding_server(provider: str | None, model: str | None) -> bool:
@@ -69,44 +78,28 @@ def is_local_embedding_server(provider: str | None, model: str | None) -> bool:
     return (model or "").lower().startswith(LOCAL_EMBEDDING_MODEL_PREFIXES)
 
 
-def default_max_concurrent_requests(
-    provider: str | None, model: str | None, endpoint: str | None
-) -> int:
-    """The embedding request cap for where requests go, when none is set.
+def default_max_concurrent_requests(provider: str | None, model: str | None) -> int:
+    """The embedding request cap for a provider and model when none is set.
 
-    Without an endpoint, requests go to the provider's public API; with one, to a
-    server someone chose, most likely their own.
+    Decided by provider, not by endpoint: a hosted API such as Azure needs an endpoint too.
+    fastembed runs on cognee's own CPU, so it gets the local cap.
     """
-    if is_local_embedding_server(provider, model):
+    provider = (provider or "").lower()
+    if is_local_embedding_server(provider, model) or provider == "fastembed":
         return LOCAL_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS
-    if not endpoint:
-        return HOSTED_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS
-    return DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS
+    if provider == "openai_compatible":
+        return OPENAI_COMPATIBLE_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS
+    return HOSTED_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS
 
 
-# Embedding settings that no longer exist, each with the setting that replaced it.
-REMOVED_EMBEDDING_SETTINGS = {
-    "EMBEDDING_MAX_CONCURRENT_DATA_POINTS": "EMBEDDING_MAX_CONCURRENT_REQUESTS",
-}
+def cap_from_max_concurrent_data_points(default_cap: int, data_points: int) -> int:
+    """The request cap an EMBEDDING_MAX_CONCURRENT_DATA_POINTS value stands for.
 
-
-def refuse_removed_embedding_settings(values) -> None:
-    """Raise when a removed embedding setting is supplied, naming its replacement.
-
-    Checks the given keys (constructor input, .env extras, the config API) and the
-    process environment, where pydantic-settings never routes undeclared names.
+    The default cap scaled by how far the value is from its old default, so a
+    deployment that doubled it gets twice the default cap.
     """
-    given = {str(key).upper() for key in values} if isinstance(values, dict) else set()
-    for removed, replacement in REMOVED_EMBEDDING_SETTINGS.items():
-        if removed in given or removed in os.environ:
-            raise CogneeConfigurationError(
-                f"{removed} was removed; use {replacement} instead.",
-                remediation=(
-                    f"Remove {removed}. {replacement} counts embedding requests in "
-                    "flight for the whole process, not data points, so do not copy the "
-                    "old value; the default (64) suits most deployments."
-                ),
-            )
+    scaled = default_cap * data_points / LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS
+    return max(1, round(scaled))
 
 
 class KeylessEmbedderNotInstalledError(CogneeConfigurationError):
@@ -205,11 +198,13 @@ class EmbeddingConfig(BaseSettings):
     embedding_max_completion_tokens: int | None = Field(default=None, gt=0)
     embedding_batch_size: int | None = None
     # Embedding provider requests in flight at once, per process and event loop,
-    # shared by every caller; also the number of indexing write batches admitted
-    # at once. At least 1: it bounds memory too, so there is no "unlimited".
-    # Unless set, default_max_concurrent_requests picks it by where requests go.
-    embedding_max_concurrent_requests: int = Field(
-        default=DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS, ge=1
+    # shared by every caller; 0 means no cap. Holds only an explicit value: unset,
+    # effective_max_concurrent_requests works the default out per request.
+    embedding_max_concurrent_requests: int | None = Field(default=None, ge=0)
+    # The old per-storage-step bound, still set by existing deployments; a value other
+    # than its default scales the request cap (cap_from_max_concurrent_data_points).
+    embedding_max_concurrent_data_points: int = Field(
+        default=LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS, ge=1
     )
     huggingface_tokenizer: str | None = None
     # Some providers (e.g. NVIDIA NIM's nv-embed family) require an
@@ -225,22 +220,12 @@ class EmbeddingConfig(BaseSettings):
     embedding_encoding_format: Literal["base64", "float"] | None = None
     # Rate-limiting for embedding requests. Lives here (not in LLMConfig) so the
     # knobs sit with the embedding settings they govern.
-    embedding_rate_limit_enabled: bool = False
-    # Throttling rate: the lowest paid tiers of OpenAI, Azure OpenAI and Gemini allow
-    # 1M embedding tokens a minute, about 100 requests of 32 chunks of ~300 tokens.
-    # Throttling lapses 60 s after the last overload, so a low rate costs little.
-    # A local server gets LOCAL_DEFAULT_EMBEDDING_RATE_LIMIT_REQUESTS.
-    embedding_rate_limit_requests: int = 100
-    embedding_rate_limit_interval: int = 60  # in seconds
-    embedding_rate_limit_tokens: int = 0  # max tokens per interval (0 = disabled)
+    embedding_rate_limit_enabled: bool = DEFAULT_EMBEDDING_RATE_LIMIT_ENABLED
+    embedding_rate_limit_requests: int = DEFAULT_EMBEDDING_RATE_LIMIT_REQUESTS
+    embedding_rate_limit_interval: int = DEFAULT_EMBEDDING_RATE_LIMIT_INTERVAL  # in seconds
+    # Max tokens per interval (0 = disabled); not read yet.
+    embedding_rate_limit_tokens: int = DEFAULT_EMBEDDING_RATE_LIMIT_TOKENS
     model_config = SettingsConfigDict(extra="allow", populate_by_name=True)
-
-    @model_validator(mode="before")
-    @classmethod
-    def refuse_removed_settings(cls, values):
-        # extra="allow" would otherwise keep a removed setting silently.
-        refuse_removed_embedding_settings(values)
-        return values
 
     def model_post_init(self, context, /) -> None:
         # The embedding worker reports its own vector size; left unset, the engine
@@ -263,21 +248,8 @@ class EmbeddingConfig(BaseSettings):
                 )
                 self.embedding_dimensions = _FALLBACK_DIMENSIONS
 
-        # 32 is the most inputs one request may carry on common self-hosted
-        # servers (Text Embeddings Inference answers 422 above it), and the
-        # difference from the old 36 is not measurable on hosted providers.
         if not self.embedding_batch_size:
-            self.embedding_batch_size = 32
-
-        # The rate and cap defaults depend on where requests go; an explicit value always wins.
-        if "embedding_rate_limit_requests" not in self.model_fields_set and (
-            is_local_embedding_server(self.embedding_provider, self.embedding_model)
-        ):
-            self.embedding_rate_limit_requests = LOCAL_DEFAULT_EMBEDDING_RATE_LIMIT_REQUESTS
-        if "embedding_max_concurrent_requests" not in self.model_fields_set:
-            self.embedding_max_concurrent_requests = default_max_concurrent_requests(
-                self.embedding_provider, self.embedding_model, self.embedding_endpoint
-            )
+            self.embedding_batch_size = DEFAULT_EMBEDDING_BATCH_SIZE
 
     def to_dict(self) -> dict:
         """
@@ -366,6 +338,25 @@ def resolve_embedding_defaults(config, llm_config) -> tuple[str | None, str | No
             raise KeylessEmbedderNotInstalledError()
         return provider, model, dimensions
     return provider, model, config.embedding_dimensions
+
+
+def effective_max_concurrent_requests(config, llm_config) -> int:
+    """The embedding request cap in force now; 0 means no cap.
+
+    An explicit EMBEDDING_MAX_CONCURRENT_REQUESTS wins. Otherwise the default comes
+    from the provider and model the engine runs with (the keyless fastembed default
+    included), scaled by EMBEDDING_MAX_CONCURRENT_DATA_POINTS when a deployment
+    changed it. Worked out per request, so a provider switched through the
+    configuration API gets its own default.
+    """
+    if config.embedding_max_concurrent_requests is not None:
+        return config.embedding_max_concurrent_requests
+    provider, model = resolve_embedding_names(config, llm_config)
+    cap = default_max_concurrent_requests(provider, model)
+    data_points = config.embedding_max_concurrent_data_points
+    if data_points != LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS:
+        cap = cap_from_max_concurrent_data_points(cap, data_points)
+    return cap
 
 
 @lru_cache

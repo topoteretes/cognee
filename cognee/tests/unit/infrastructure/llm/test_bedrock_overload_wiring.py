@@ -39,7 +39,7 @@ def seam(monkeypatch):
     policy = OverloadPolicy(llm_config_module.llm_pacing_budget)
     monkeypatch.setattr(llm_config_module, "llm_overload_policy", policy)
     spy = PacerSpy()
-    monkeypatch.setattr(rate_limiting, "_llm_rate_limiter", spy)
+    monkeypatch.setattr(rate_limiting, "_get_llm_rate_limiter", lambda: spy)
     monkeypatch.setattr(
         llm_config_module,
         "get_llm_config",

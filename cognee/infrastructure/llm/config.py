@@ -183,7 +183,7 @@ class LLMConfig(BaseSettings):
     # When a provider shows overload (rate limit, timeout, HTTP 429/503/529), warn
     # and throttle that side through its RPM limiter for a throttling period that each
     # new overload restarts and that lapses after a quiet cooldown (900 s for LLM
-    # calls, 60 s for embedding calls). Covers LLM calls (llm_rate_limit_* budget) and
+    # calls, 300 s for embedding calls). Covers LLM calls (llm_rate_limit_* budget) and
     # embedding calls (embedding_rate_limit_* budget), each throttled on its own.
     auto_rate_limit: bool = True
 

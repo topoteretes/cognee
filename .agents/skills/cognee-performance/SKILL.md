@@ -70,15 +70,15 @@ a local model does not get the local default of 10 requests; set
 | Env var | Default |
 |---|---|
 | `EMBEDDING_BATCH_SIZE` | 32 texts per request |
-| `EMBEDDING_MAX_CONCURRENT_REQUESTS` | Requests in flight at once for the whole process: 32 without `EMBEDDING_ENDPOINT`, 16 with it, 4 for Ollama and LM Studio, unless set; also caps indexing write batches admitted at once (replaces the removed `EMBEDDING_MAX_CONCURRENT_DATA_POINTS`) |
+| `EMBEDDING_MAX_CONCURRENT_REQUESTS` | Requests in flight at once for the whole process; 0 = no cap. Unless set: 128 for hosted APIs, 16 for `openai_compatible` (use it for self-hosted servers such as TEI), 4 for Ollama, LM Studio and fastembed. Indexing write batches are bounded separately, 128 per process |
 | `VECTOR_WRITE_BATCH_SIZE` | 128 rows per vector write, embedded in 32-text requests under the shared request concurrency limit |
-| `EMBEDDING_RATE_LIMIT_ENABLED` / `_REQUESTS` / `_INTERVAL` | off / 100 / 60 s (1000 requests for Ollama and LM Studio unless set) |
+| `EMBEDDING_RATE_LIMIT_ENABLED` / `_REQUESTS` / `_INTERVAL` | off / 60 / 60 s |
 
 Embedding calls retry transient errors, rate-limit 429s included, with
-exponential jitter for up to 128 s (budget-exhaustion errors are terminal,
-not retried), waiting for the provider's `Retry-After` when it sends one.
+exponential jitter until at least 3 attempts and 128 s have passed
+(budget-exhaustion errors are terminal, not retried).
 With `AUTO_RATE_LIMIT` on, an overload also throttles embedding calls by
-itself until 60 s pass without one; set `EMBEDDING_RATE_LIMIT_ENABLED` to throttle them all
+itself until 300 s pass without one; set `EMBEDDING_RATE_LIMIT_ENABLED` to throttle them all
 the time. Without any
 credentials cognee embeds locally with fastembed (`perplexity-ai/pplx-embed-v1-0.6b`,
 a 0.6B-parameter model), which runs on the CPU and blocks while it works: a few

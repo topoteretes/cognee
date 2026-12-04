@@ -150,13 +150,13 @@ def test_evidence_on_one_side_leaves_the_other_unpaced(paced_side, warnings, mon
     assert policies[other_side].is_paced() is False
 
 
-def test_embedding_throttling_lasts_60_seconds_and_llm_throttling_900():
+def test_embedding_throttling_lasts_300_seconds_and_llm_throttling_900():
     from cognee.infrastructure.databases.vector.embeddings.config import (
         embedding_overload_policy,
     )
     from cognee.infrastructure.llm.config import llm_overload_policy
 
-    assert embedding_overload_policy.cooldown_seconds == 60.0
+    assert embedding_overload_policy.cooldown_seconds == 300.0
     assert llm_overload_policy.cooldown_seconds == 900.0
 
 

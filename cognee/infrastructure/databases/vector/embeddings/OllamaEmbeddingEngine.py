@@ -10,7 +10,6 @@ import numpy as np
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
@@ -25,8 +24,7 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
-    stop_when_retry_after_exceeds,
-    wait_for_retry_after,
+    embedding_retry_stop_condition,
 )
 from cognee.infrastructure.databases.vector.embeddings.utils import (
     count_input_tokens,
@@ -49,13 +47,12 @@ class OllamaEmbeddingAPIError(RuntimeError):
     """An error body from the Ollama embedding endpoint, with its HTTP status kept.
 
     ``status_code`` lets overload detection see a 429 or 503 (Ollama's queue-full
-    reply); ``retry_after`` is the response's raw Retry-After header, if any.
+    reply).
     """
 
-    def __init__(self, message: str, status_code: int, retry_after: str | None = None):
+    def __init__(self, message: str, status_code: int):
         super().__init__(message)
         self.status_code = status_code
-        self.retry_after = retry_after
 
 
 class OllamaEmbeddingEngine(EmbeddingEngine):
@@ -141,9 +138,9 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
 
         try:
             results = await asyncio.gather(
-                *[self._get_embedding(prompt) for prompt in sanitized_text]
+                *[self._get_embeddings(batch) for batch in self._batches(sanitized_text)]
             )
-            embeddings = [result[0] for result in results]
+            embeddings = [vector for result in results for vector in result]
             return EmbeddingResult(
                 vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
                 tokens=sum(result.tokens for result in results),
@@ -208,12 +205,12 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
 
             logger.error(f"Embedding error in OllamaEmbeddingEngine: {error!s}")
             raise EmbeddingException(
-                f"Failed to index data points using model {self.model}"
+                f"Failed to index data points using model {self.model}: {error}"
             ) from error
 
     @retry(
-        stop=stop_after_delay(128) | stop_when_retry_after_exceeds(128),
-        wait=wait_for_retry_after(wait_exponential_jitter(8, 128)),
+        stop=embedding_retry_stop_condition,
+        wait=wait_exponential_jitter(8, 128),
         # Budget exhaustion is terminal here too: EMBEDDING_ENDPOINT is not
         # validated for provider shape, and a proxy's OpenAI-shaped response
         # body is handled by the "data" branch below, so this engine can be
@@ -232,15 +229,15 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
-    async def _get_embedding(self, prompt: str) -> EmbeddingResult:
+    async def _get_embeddings(self, prompts: list[str]) -> EmbeddingResult:
         """
-        Internal method to call the Ollama embeddings endpoint for a single prompt;
-        returns its one vector and the input-token count.
+        Call the Ollama embeddings endpoint once for ``prompts``; returns a vector per
+        prompt and the input-token count.
         """
 
         payload = {
             "model": self.model,
-            "input": prompt,
+            "input": prompts,
             "dimensions": self.dimensions,
         }
         if "/api/" in self.endpoint:
@@ -263,7 +260,18 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
             embedding_rate_limiter_context_manager(),
             session.post(self.endpoint, json=payload, headers=headers, timeout=60.0) as response,
         ):
-            data = await response.json()
+            try:
+                data = await response.json()
+            except (aiohttp.ContentTypeError, ValueError) as error:
+                # An error reply that is not JSON, such as a proxy's plain-text or HTML
+                # 429/503: keep its HTTP status, which overload detection reads. A broken
+                # success reply stays as it was, so it is not retried.
+                if response.status < 400:
+                    raise
+                raise OllamaEmbeddingAPIError(
+                    f"Ollama embedding API error: HTTP {response.status} with a non-JSON body",
+                    status_code=response.status,
+                ) from error
 
             if "error" in data:
                 # The body shape varies by server: Ollama sends a string,
@@ -286,20 +294,32 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
                 raise OllamaEmbeddingAPIError(
                     f"Ollama embedding API error: {error_msg}",
                     status_code=response.status,
-                    retry_after=response.headers.get("Retry-After"),
                 )
 
             if "embeddings" in data:
-                vector = data["embeddings"][0]
+                vectors = data["embeddings"]
             elif "embedding" in data:
-                vector = data["embedding"]
+                vectors = [data["embedding"]]
             elif "data" in data and len(data["data"]) > 0:
-                vector = data["data"][0]["embedding"]
+                items = sorted(data["data"], key=lambda item: item.get("index", 0))
+                vectors = [item["embedding"] for item in items]
             else:
                 raise ValueError(f"Unexpected response format from Ollama: {data}")
+            if len(vectors) != len(prompts):
+                # A short reply cannot be matched to its texts; refuse it rather than
+                # store vectors against the wrong ones.
+                raise ValueError(
+                    f"The embedding endpoint returned {len(vectors)} vectors for "
+                    f"{len(prompts)} texts. Point EMBEDDING_ENDPOINT at Ollama's /api/embed, "
+                    "which embeds a list of texts."
+                )
             return EmbeddingResult(
-                vectors=[vector], tokens=count_input_tokens(data, [prompt], self.tokenizer)
+                vectors=vectors, tokens=count_input_tokens(data, prompts, self.tokenizer)
             )
+
+    def _batches(self, texts: list[str]) -> list[list[str]]:
+        """``texts`` in requests of at most ``batch_size`` texts each."""
+        return [texts[i : i + self.batch_size] for i in range(0, len(texts), self.batch_size)]
 
     def get_vector_size(self) -> int:
         """

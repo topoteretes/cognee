@@ -30,7 +30,7 @@ async def index_data_points_batched(
     Mirrors cognify's own write path (``cognee/tasks/storage/index_data_points.py``):
     batches of ``embedding_engine.get_batch_size()`` so no single embedding request
     exceeds the provider's per-request token cap, each batch holding one of the
-    process-wide batch slots (``EMBEDDING_MAX_CONCURRENT_REQUESTS``) shared with
+    process-wide batch slots (``EMBEDDING_MAX_CONCURRENT_BATCHES``) shared with
     cognify's indexing. Migrations must call
     this instead of ``vector_engine.index_data_points`` directly — one unbatched
     call over a whole collection is exactly what providers reject (OpenAI caps an

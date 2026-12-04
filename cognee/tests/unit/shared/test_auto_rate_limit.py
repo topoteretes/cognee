@@ -44,7 +44,7 @@ def seam(monkeypatch):
     policy = OverloadPolicy(llm_config_module.llm_pacing_budget)
     monkeypatch.setattr(llm_config_module, "llm_overload_policy", policy)
     spy = PacerSpy()
-    monkeypatch.setattr(rate_limiting, "_llm_rate_limiter", spy)
+    monkeypatch.setattr(rate_limiting, "_get_llm_rate_limiter", lambda: spy)
     monkeypatch.setattr(llm_config_module, "get_llm_config", lambda: _config())
     return SimpleNamespace(policy=policy, spy=spy)
 
@@ -122,3 +122,33 @@ async def test_a_request_queued_when_throttling_starts_is_paced(seam, monkeypatc
 
     assert reached == ["first", "second"]
     assert seam.spy.entered == 1  # the queued request was paced
+
+
+class EmptyLimiter:
+    """A limiter with no tokens left: entering it waits until cancelled."""
+
+    async def __aenter__(self):
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *args):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_a_dispatch_waiting_for_a_token_goes_on_when_throttling_lapses(seam, monkeypatch):
+    monkeypatch.setattr(rate_limiting, "_get_llm_rate_limiter", EmptyLimiter)
+    monkeypatch.setattr(rate_limiting, "TOKEN_WAIT_STEP_SECONDS", 0.01)
+    seam.policy.on_error(_rate_limit_error())  # throttling starts
+    reached = asyncio.Event()
+
+    async def dispatch():
+        async with llm_rate_limiter_context_manager():
+            reached.set()
+
+    task = asyncio.create_task(dispatch())
+    await asyncio.sleep(0.05)
+    assert not reached.is_set()  # waiting for a token
+
+    seam.policy._paced_until = 0.0  # throttling lapses
+    await asyncio.wait_for(task, timeout=1)
+    assert reached.is_set()

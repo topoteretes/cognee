@@ -17,10 +17,7 @@ from cognee.infrastructure.data.chunking.config import get_chunk_config
 from cognee.infrastructure.databases.graph.config import get_graph_config
 from cognee.infrastructure.databases.relational import get_migration_config, get_relational_config
 from cognee.infrastructure.databases.vector import get_vectordb_config
-from cognee.infrastructure.databases.vector.embeddings.config import (
-    get_embedding_config,
-    refuse_removed_embedding_settings,
-)
+from cognee.infrastructure.databases.vector.embeddings.config import get_embedding_config
 from cognee.infrastructure.llm.config import (
     get_llm_config,
 )
@@ -564,8 +561,10 @@ class config:
             embedding_batch_size, embedding_max_concurrent_requests,
             embedding_rate_limit_enabled, embedding_rate_limit_requests,
             embedding_rate_limit_interval, embedding_encoding_format,
-            huggingface_tokenizer. The removed embedding_max_concurrent_data_points
-            raises a CogneeConfigurationError naming its replacement.
+            huggingface_tokenizer. embedding_max_concurrent_requests of 0 means no
+            cap; a negative value raises ValueError. The older
+            embedding_max_concurrent_data_points is translated into a request cap
+            unless embedding_max_concurrent_requests is set, now or earlier.
 
         Example
         -------
@@ -577,7 +576,13 @@ class config:
             })
             ```
         """
-        refuse_removed_embedding_settings(config_dict)
+        # _update_config skips field validation, so check the cap here: 0 means no cap.
+        if "embedding_max_concurrent_requests" in config_dict:
+            _coerce_int(
+                config_dict["embedding_max_concurrent_requests"],
+                "embedding_max_concurrent_requests",
+                min_value=0,
+            )
         normalized_config = dict(config_dict)
         if "embedding_dimensions" in normalized_config:
             config.set_embedding_dimensions(normalized_config.pop("embedding_dimensions"))
