@@ -634,7 +634,13 @@ async def cognify(
                  in their own pipeline run,
                  still recorded as ``cognify_pipeline`` under the dataset lock. A
                  failure then rolls back that run only, and other pending items of
-                 the dataset are left for a later cognify. An id that is not a data
+                 the dataset are left for a later cognify. Code repositories of one
+                 dataset are extracted together: a run scoped to some of them
+                 rebuilds up to five others with them, so the links between them
+                 stay current. With more than five others it builds only its own
+                 and, once they are built, marks the rest as pending; the links
+                 between repositories are then refreshed by the next cognify() of
+                 the whole dataset. An id that is not a data
                  item of the dataset, or an empty list, raises CogneeValidationError.
                  Not supported with ``dry_run`` or while connected to a remote
                  instance.
