@@ -49,6 +49,7 @@ from cognee.modules.users.models import User
 from cognee.shared.data_models import KnowledgeGraph
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+from cognee.tasks.code_graph.cluster import SCOPED_DATA_IDS
 from cognee.tasks.code_graph.code_files import get_code_file_tasks
 from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
 from cognee.tasks.code_graph.config import (
@@ -1118,6 +1119,13 @@ async def cognify(
                 )
             }
 
+        run_extras = {"graph_extractor": resolved_extractor}
+        if scoped_data is not None:
+            # The CODE_REPO route bounds what a scoped run rebuilds of the dataset's
+            # other repositories (see cluster.load_dataset_cluster). As text: a run's
+            # extras go to its workers as JSON.
+            run_extras[SCOPED_DATA_IDS] = [str(row.id) for row in scoped_data]
+
         try:
             # One executor call drives both runs (see
             # cognee.modules.cognify.memory_pipelines): blocking mode still
@@ -1141,7 +1149,7 @@ async def cognify(
                 embedding_config=embedding_config,
                 data_cache=data_cache,
                 data_item_executor=data_item_executor,
-                extras={"graph_extractor": resolved_extractor},
+                extras=run_extras,
                 # Reconcile the structure document sources describe, also when an
                 # item failed: one bad page must not freeze the tree of the rest.
                 after_items_ran=reconcile_document_structure,

@@ -89,6 +89,16 @@ async def test_data_ids_scope_the_run_to_those_rows():
 
 
 @pytest.mark.asyncio
+async def test_only_a_scoped_run_names_its_rows_to_the_code_repo_route():
+    """The route bounds what a scoped run rebuilds of the dataset's other repositories."""
+    _result, scoped, _runtime, _data = await _cognify(data_ids=[REPO_B.id])
+    _result, whole, _runtime, _data = await _cognify()
+
+    assert scoped.await_args.kwargs["extras"]["scoped_data_ids"] == [str(REPO_B.id)]
+    assert "scoped_data_ids" not in whole.await_args.kwargs["extras"]
+
+
+@pytest.mark.asyncio
 async def test_ids_outside_the_dataset_run_nothing():
     # A selection is never narrowed silently, and an empty one never widens to the dataset.
     foreign = uuid4()

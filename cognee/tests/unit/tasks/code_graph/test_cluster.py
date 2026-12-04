@@ -10,6 +10,7 @@ import pytest
 
 from cognee.modules.engine.models.node_set import NodeSet
 from cognee.modules.pipelines.models import PipelineContext
+from cognee.modules.pipelines.models.DataItemStatus import DataItemStatus
 from cognee.tasks.code_graph.cluster import (
     ClusterMember,
     DatasetCodeSnapshot,
@@ -785,6 +786,96 @@ async def test_route_leaves_a_single_repository_to_the_caller(route_env):
     assert await load_dataset_cluster(ctx) is False
     env.snapshot_mock.assert_awaited_once()
     assert await load_dataset_cluster(None) is False
+
+
+def _stamped_row(repo_path, dataset_id):
+    row = _row(repo_path)
+    row.pipeline_status = {
+        "cognify_pipeline": {str(dataset_id): DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED}
+    }
+    return row
+
+
+@pytest.fixture
+def large_dataset(route_env, monkeypatch):
+    """A dataset of more other repositories than a scoped run rebuilds inline."""
+    env = route_env
+    env.others = [
+        _stamped_row(env.golf.parent / f"svc{i}", env.dataset.id)
+        for i in range(cluster_module.CLUSTER_INLINE_REBUILD_LIMIT + 1)
+    ]
+    monkeypatch.setattr(
+        cluster_module, "dataset_code_repo_rows", AsyncMock(return_value=env.others + [env.ui_row])
+    )
+    env.reset = AsyncMock()
+    publish_module = importlib.import_module("cognee.modules.data.methods.publish_updated_data")
+    monkeypatch.setattr(publish_module, "reset_data_pipeline_status", env.reset)
+    return env
+
+
+def _scoped_ctx(env, rows):
+    return PipelineContext(
+        user=env.user,
+        data_item=rows[0],
+        dataset=env.dataset,
+        pipeline_run_id=uuid4(),
+        extras={cluster_module.SCOPED_DATA_IDS: [str(row.id) for row in rows]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_run_in_a_large_dataset_extracts_only_its_own_rows(large_dataset):
+    """Past CLUSTER_INLINE_REBUILD_LIMIT other repositories, cognify(data_ids=...)
+    builds its rows now and marks the rest for the next cognify() of the dataset."""
+    env = large_dataset
+    env.snapshot_mock.return_value = None  # one selected repository: no cluster to snapshot
+
+    assert await load_dataset_cluster(_scoped_ctx(env, [env.ui_row])) is False
+
+    assert env.snapshot_mock.await_args.args[1] == [(env.ui_row, env.ui)]
+    assert sorted(call.args[0] for call in env.reset.await_args_list) == sorted(
+        row.id for row in env.others
+    )
+    assert all(call.args[1] == env.dataset.id for call in env.reset.await_args_list)
+    env.load.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_run_does_not_mark_rows_that_are_marked_already(large_dataset):
+    env = large_dataset
+    env.snapshot_mock.return_value = None
+    for row in env.others[1:]:
+        row.pipeline_status = {}
+
+    await load_dataset_cluster(_scoped_ctx(env, [env.ui_row]))
+
+    assert [call.args[0] for call in env.reset.await_args_list] == [env.others[0].id]
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_run_within_the_limit_rebuilds_every_repository(route_env):
+    env = route_env
+
+    assert await load_dataset_cluster(_scoped_ctx(env, [env.ui_row])) is True
+
+    assert {row.id for row, _path in env.snapshot_mock.await_args.args[1]} == {
+        env.golf_row.id,
+        env.ui_row.id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_cognify_of_the_whole_dataset_rebuilds_every_repository(large_dataset):
+    env = large_dataset
+    env.snapshot_mock.return_value = None
+    ctx = PipelineContext(
+        user=env.user, data_item=env.ui_row, dataset=env.dataset, pipeline_run_id=uuid4()
+    )
+
+    await load_dataset_cluster(ctx)
+
+    assert len(env.snapshot_mock.await_args.args[1]) == len(env.others) + 1
+    env.reset.assert_not_awaited()
 
 
 @pytest.mark.asyncio

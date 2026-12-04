@@ -48,12 +48,17 @@ logger = get_logger("code_graph")
 # dataset of many repositories must not hold its lock for hours on one run.
 CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS = 3600.0
 
-# remember(content_type="code") rebuilds the repositories already in the
-# dataset together with the new ones, so the new ones get their edges to the
-# rest. Beyond this many existing repositories the call builds only the new
-# ones inline and marks the rest for the next cognify() of the dataset, as a
-# delete does, so one remember() stays bounded however large the dataset is.
+# A run that builds some repositories of a dataset (remember(content_type="code"),
+# cognify(data_ids=...)) rebuilds the ones already in the dataset together with
+# them, so the new ones get their edges to the rest. Beyond this many other
+# repositories the run builds only its own and marks the rest for the next
+# cognify() of the whole dataset, as a delete does, so one such run stays bounded
+# however large the dataset is.
 CLUSTER_INLINE_REBUILD_LIMIT = 5
+
+# PipelineContext.extras key: the ids (as text) of the rows a cognify(data_ids=...)
+# run was scoped to. Absent for a cognify() of the whole dataset.
+SCOPED_DATA_IDS = "scoped_data_ids"
 
 
 @dataclass(frozen=True)
@@ -499,6 +504,43 @@ def _cluster_run(dataset_id: UUID, run_id: Any) -> _ClusterRun:
     return current
 
 
+async def _rows_to_rebuild(dataset_id: UUID, rows: list, scoped_data_ids: list | None) -> list:
+    """The ``code_repo`` rows one cognify run extracts together.
+
+    A cognify() of the whole dataset rebuilds every repository in it. A run
+    scoped to some rows (``scoped_data_ids``) rebuilds the dataset's other
+    repositories with them, up to CLUSTER_INLINE_REBUILD_LIMIT; with more than
+    that it extracts only its own rows and drops the others' completion stamps,
+    so the next cognify() of the whole dataset rebuilds the cluster and the
+    edges between the repositories arrive with that run.
+    """
+    if scoped_data_ids is None:
+        return rows
+    scoped = {str(data_id) for data_id in scoped_data_ids}
+    others = [row for row in rows if str(row.id) not in scoped]
+    if len(others) <= CLUSTER_INLINE_REBUILD_LIMIT:
+        return rows
+
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+
+    logger.info(
+        "Dataset %s holds %d other code repositories (limit %d for an inline rebuild): "
+        "building the %d selected now and marking the rest for the next cognify() of the "
+        "dataset.",
+        dataset_id,
+        len(others),
+        CLUSTER_INLINE_REBUILD_LIMIT,
+        len(rows) - len(others),
+    )
+    # Only the rows still stamped: the others are marked already.
+    await _mark_rows_for_rebuild(
+        dataset_id,
+        [row for row in others if is_item_stamped(row, COGNIFY_PIPELINE_NAME, dataset_id)],
+    )
+    return [row for row in rows if str(row.id) in scoped]
+
+
 async def load_dataset_cluster(
     ctx: Optional["PipelineContext"],
     batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
@@ -511,6 +553,10 @@ async def load_dataset_cluster(
     the row that did the loading and for the dataset's other rows reaching
     this route in the same pipeline run, which have nothing left to do.
     Without a pipeline run id nothing is remembered between calls.
+
+    A run scoped by ``cognify(data_ids=...)`` in a dataset with more than
+    CLUSTER_INLINE_REBUILD_LIMIT other repositories extracts only its own rows
+    (see ``_rows_to_rebuild``).
     """
     dataset_id = getattr(getattr(ctx, "dataset", None), "id", None)
     if ctx is None or dataset_id is None:
@@ -526,11 +572,12 @@ async def load_dataset_cluster(
                 raise run.error
             return run.is_cluster
 
-        repos = [
-            (row, repo_path)
-            for row in await dataset_code_repo_rows(dataset_id)
-            if (repo_path := code_repo_path(row)) is not None
-        ]
+        rows = await _rows_to_rebuild(
+            dataset_id,
+            await dataset_code_repo_rows(dataset_id),
+            (getattr(ctx, "extras", None) or {}).get(SCOPED_DATA_IDS),
+        )
+        repos = [(row, repo_path) for row in rows if (repo_path := code_repo_path(row)) is not None]
         try:
             snapshot = await snapshot_dataset_code_repos(dataset_id, repos)
             if snapshot is not None:
