@@ -225,7 +225,14 @@ async def add(
                  or ``include_documents=False`` requires ``data`` to hold a
                  repository, and the repository is then
                  cloned before add() returns, also with ``run_in_background=True``.
-                 Neither is supported while connected to a remote instance.
+                 ``treat_as_repository`` (default False): every item in ``data`` is a
+                 repository spec, cloned or used in place without detection. Use it
+                 for what detection cannot see: a Bitbucket or self-hosted forge URL
+                 without ``.git``, an ssh remote (``git@host:owner/repo``), or a
+                 source tree with no build manifest and no ``.git``. An item that is
+                 neither a directory nor a git remote raises. None of the three is
+                 supported while connected to a remote instance. The keys
+                 ``cognify()`` reads are accepted and ignored.
         importance_weight: The documents' importance, 0 to 1 (default 0.5). It is stored
                            on each document and carried to its chunks, and the hybrid
                            retriever (the default search type) scales a chunk's ranking
@@ -355,6 +362,13 @@ async def add(
                 "include_documents=False is not supported while connected to a remote "
                 "Cognee instance. Call cognee.disconnect() to ingest locally."
             )
+        if codegraph_config.get("treat_as_repository"):
+            # client.add() sends only the data and the dataset name, so the remote
+            # would detect repositories on its own and store the rest as text.
+            raise CogneeValidationError(
+                "treat_as_repository is not supported while connected to a remote "
+                "Cognee instance. Call cognee.disconnect() to ingest locally."
+            )
         if branch is not None:
             # client.add() sends only the data and the dataset name, so the remote would
             # clone the default branch instead.
@@ -384,7 +398,16 @@ async def add(
     # string is: before anything is written (a refused call leaves no dataset
     # behind) and before anything below (CSV detection, the changed-document
     # check, the pipeline) could look it up on disk.
-    data = screen_server_paths(data)
+    # Declared repository specs are not screened as text or paths: an ssh remote
+    # is not a server path. Their own gate refuses the local ones here, like the
+    # screen does: before anything is written, so a refused call leaves no
+    # dataset behind.
+    if codegraph_config.get("treat_as_repository"):
+        from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
+
+        require_access_for_declared_repositories(data)
+    else:
+        data = screen_server_paths(data)
 
     if preferred_loaders is not None:
         # A dict is one entry mapping loader names to their options; iterating it
@@ -468,7 +491,8 @@ async def add(
     # codegraph_config option runs the same resolver here first, with the options; the
     # runner and the task above then see already-resolved items and pass them through.
     include_documents = codegraph_config.get("include_documents", True)
-    if codegraph_config.get("repo_credentials") or not include_documents:
+    treat_as_repository = codegraph_config.get("treat_as_repository", False)
+    if codegraph_config.get("repo_credentials") or not include_documents or treat_as_repository:
         data = await resolve_data_directories(
             data,
             include_subdirectories=True,
@@ -476,6 +500,7 @@ async def add(
             dataset_id=authorized_dataset.id,
             credentials=codegraph_config.get("repo_credentials"),
             include_documents=include_documents,
+            treat_as_repository=treat_as_repository,
             branch=branch,
         )
         repositories = [

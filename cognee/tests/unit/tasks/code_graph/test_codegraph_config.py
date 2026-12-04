@@ -44,6 +44,23 @@ def test_a_batch_size_below_one_is_rejected(value):
         validate_codegraph_config({"batch_size": value})
 
 
+@pytest.mark.parametrize("key", ["index_vectors", "include_documents", "treat_as_repository"])
+def test_a_flag_that_is_not_a_bool_is_rejected(key):
+    # "false" is truthy: accepting a string would invert the flag.
+    with pytest.raises(TypeError, match=rf"codegraph_config\['{key}'\] must be a bool"):
+        validate_codegraph_config({key: "false"})
+    assert validate_codegraph_config({key: False}) == {key: False}
+
+
+@pytest.mark.parametrize("get_tasks", [get_code_file_tasks, get_code_repo_tasks])
+def test_routes_build_the_graph_only_unless_index_vectors(get_tasks):
+    (task,) = get_tasks()
+    assert task.default_params["kwargs"]["index_vectors"] is False
+    (task,) = get_tasks(index_vectors=True)
+    assert task.default_params["kwargs"]["index_vectors"] is True
+    assert task.needs_llm is False
+
+
 @pytest.mark.parametrize("get_tasks", [get_code_file_tasks, get_code_repo_tasks])
 def test_routes_default_to_the_default_batch_size(get_tasks):
     (task,) = get_tasks()
@@ -81,13 +98,22 @@ async def test_cognify_rejects_a_bad_batch_size_before_touching_anything(monkeyp
         await cognify_module.cognify(codegraph_config={"batch_size": 0})
 
 
-def test_only_a_non_default_batch_size_requests_options():
+def test_only_what_cognify_would_do_differently_requests_options():
     from cognee.tasks.code_graph.config import requests_codegraph_options
 
     assert requests_codegraph_options(None) is False
     assert requests_codegraph_options({}) is False
     assert requests_codegraph_options({"batch_size": DEFAULT_CODE_GRAPH_BATCH_SIZE}) is False
     assert requests_codegraph_options({"batch_size": 1}) is True
+    assert requests_codegraph_options({"index_vectors": False}) is False
+    assert requests_codegraph_options({"index_vectors": True}) is True
+    # add() reads these; a cognify handed the same dict does nothing with them.
+    assert (
+        requests_codegraph_options(
+            {"include_documents": False, "treat_as_repository": True, "repo_credentials": "t"}
+        )
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -104,6 +130,7 @@ async def test_a_remote_instance_rejects_only_a_non_default_batch_size(monkeypat
     result = await cognify_module.cognify(codegraph_config={"batch_size": 2000})
     assert result == {"remote": True}
 
-    with pytest.raises(ValueError, match="codegraph_config is not supported"):
-        await cognify_module.cognify(codegraph_config={"batch_size": 1})
+    for options in ({"batch_size": 1}, {"index_vectors": True}):
+        with pytest.raises(ValueError, match="codegraph_config is not supported"):
+            await cognify_module.cognify(codegraph_config=options)
     client.cognify.assert_awaited_once()

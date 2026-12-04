@@ -1,8 +1,8 @@
 """add() clones a repository with codegraph_config: credentials and documents.
 
-add() reads ``repo_credentials`` and ``include_documents``. A call that sets either runs
-the repository resolver ahead of the pipeline, with the options, because the runner
-resolves with the defaults. The options need a repository to apply to and are refused
+add() reads ``repo_credentials``, ``include_documents`` and ``treat_as_repository``. A
+call that sets one runs the repository resolver ahead of the pipeline, with the options,
+because the runner resolves with the defaults. The options need a repository to apply to and are refused
 while connected to a remote instance, where they would be dropped.
 """
 
@@ -65,8 +65,8 @@ def test_the_config_accepts_only_its_keys_and_real_values():
     assert validate_codegraph_config({"repo_credentials": "tok", "include_documents": None}) == {
         "repo_credentials": "tok"
     }
-    with pytest.raises(ValueError, match="Unknown codegraph_config keys: treat_as_repository"):
-        validate_codegraph_config({"treat_as_repository": True})
+    with pytest.raises(ValueError, match="Unknown codegraph_config keys: depth"):
+        validate_codegraph_config({"depth": 1})
     with pytest.raises(TypeError, match="must be a bool"):  # "false" is truthy
         validate_codegraph_config({"include_documents": "false"})
     with pytest.raises(TypeError, match="must be a str, got bytes"):
@@ -96,6 +96,7 @@ async def test_options_resolve_the_repository_ahead_of_the_run(executor):
         "dataset_id": executor.dataset.id,
         "credentials": "tok",
         "include_documents": False,
+        "treat_as_repository": False,
         "branch": "dev",
     }
     # The pipeline then runs on the resolved items, not on the original spec.
@@ -103,9 +104,45 @@ async def test_options_resolve_the_repository_ahead_of_the_run(executor):
 
 
 @pytest.mark.asyncio
+async def test_declared_repositories_are_resolved_ahead_of_the_run_unscreened(
+    executor, monkeypatch
+):
+    """An ssh remote is not text: with the server-path gate closed the text screen
+    would wrap it, so declared specs go to the resolver as given."""
+    from cognee.tasks.ingestion.save_data_item_to_storage import settings as save_data_settings
+
+    monkeypatch.setattr(save_data_settings, "accept_local_file_path", False)
+    spec = "git@github.com:org/repo.git"
+
+    await add_module.add(spec, codegraph_config={"treat_as_repository": True})
+
+    assert executor.resolver.await_args.args == (spec,)
+    assert executor.resolver.await_args.kwargs["treat_as_repository"] is True
+    assert [item.label for item in executor.run.await_args.kwargs["data"]] == ["code_repo:repo"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_declared_local_path_creates_no_dataset(executor, monkeypatch):
+    """The gate is closed before the dataset is resolved, which would create it."""
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.tasks.ingestion.save_data_item_to_storage import settings as save_data_settings
+
+    monkeypatch.setattr(save_data_settings, "accept_local_file_path", False)
+
+    with pytest.raises(IngestionError, match="ACCEPT_LOCAL_FILE_PATH=false"):
+        await add_module.add("/srv/repo", codegraph_config={"treat_as_repository": True})
+
+    add_module.resolve_authorized_user_dataset.assert_not_awaited()
+    executor.resolver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_call_without_options_leaves_resolving_to_the_runner(executor):
     await add_module.add(_REPO)
-    await add_module.add(_REPO, codegraph_config={"include_documents": True})
+    await add_module.add(
+        _REPO,
+        codegraph_config={"include_documents": True, "index_vectors": True, "batch_size": 5},
+    )
 
     executor.resolver.assert_not_awaited()
 
@@ -160,7 +197,9 @@ async def test_a_token_for_a_local_directory_is_refused(executor):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "config", [{"repo_credentials": "tok"}, {"include_documents": False}], ids=["token", "docs"]
+    "config",
+    [{"repo_credentials": "tok"}, {"include_documents": False}, {"treat_as_repository": True}],
+    ids=["token", "docs", "declared"],
 )
 async def test_a_remote_instance_refuses_options_it_would_drop(monkeypatch, config):
     client = SimpleNamespace(add=AsyncMock())
