@@ -488,6 +488,10 @@ async def main():
         # Stamped as cognified: a later cognify() of the dataset has nothing to redo.
         processing = await get_dataset_processing_status(remember_dataset.id)
         assert processing["pending"] == 0, f"Repositories left pending: {processing}"
+        # The name these runs carried before SDK-793 is a deprecated alias of
+        # cognify_pipeline, so a client still polling it sees the build.
+        statuses = await datasets.get_status([remember_dataset.id], ["code_graph_pipeline"])
+        assert statuses and statuses == await datasets.get_status([remember_dataset.id]), statuses
 
         # Two repositories in one dataset are one enola cluster: both come from
         # the same snapshot, and each keeps the path it was remembered from.
