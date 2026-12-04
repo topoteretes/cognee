@@ -56,8 +56,9 @@ BROAD_CONTEXT_TOKENS = 30_000
 BROAD_READING_TOKENS = 12_000
 # The share of the model's input limit the reading route fills when litellm lists one. The
 # rest holds the instructions and the question, and absorbs the difference between this
-# tokenizer's count and the model's own, which can run a third higher.
-BROAD_READING_SHARE = 0.75
+# tokenizer's count and the model's own, which for some providers runs more than half as
+# high again.
+BROAD_READING_SHARE = 0.5
 # Megabytes of text held in memory at once while the store is built.
 BROAD_BATCH_MB = 256
 # A dataset holding up to this many megabytes (million characters) of text is loaded into
@@ -387,7 +388,7 @@ class BroadRetriever(CompletionRetriever):
     - ``context_tokens``: a dataset up to this size is shown to the model whole; above it,
       the question is answered through the record store.
     - ``reading_tokens``: the size of the prompt the reading route fills with the parts of
-      the text most similar to the question. Unset, it is three quarters of the input limit
+      the text most similar to the question. Unset, it is half of the input limit
       litellm lists for the configured model, so a model that can read more is given more;
       12,000 when litellm lists none. Set it when the model's server runs with a smaller
       context than the model's own (Ollama's ``num_ctx``), which litellm does not see.

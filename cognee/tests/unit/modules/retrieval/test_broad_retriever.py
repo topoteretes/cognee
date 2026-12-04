@@ -283,10 +283,10 @@ def _model(monkeypatch, listed):
     return lookups
 
 
-def test_the_reading_size_is_three_quarters_of_the_models_input_limit(monkeypatch):
+def test_the_reading_size_is_half_of_the_models_input_limit(monkeypatch):
     lookups = _model(monkeypatch, {"max_input_tokens": 200_000})
 
-    assert broad_retriever.model_reading_tokens() == 150_000
+    assert broad_retriever.model_reading_tokens() == 100_000
     assert lookups == [("some-model", "custom", None)]
 
 
@@ -311,7 +311,7 @@ async def test_reading_left_unset_fills_what_the_model_can_read(monkeypatch):
     vector = _Vector()
     _use(monkeypatch, {"story": "word " * 5_000}, vector=vector)
     _llm(monkeypatch, [DecisionLarge(needs_reading=True, search_queries=["a storm"])])
-    _model(monkeypatch, {"max_input_tokens": 1_024})  # three quarters: 768 tokens
+    _model(monkeypatch, {"max_input_tokens": 1_536})  # half: 768 tokens
 
     found = await BroadRetriever(context_tokens=100).get_retrieved_objects("What happens?")
 
