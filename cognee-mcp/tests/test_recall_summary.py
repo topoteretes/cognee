@@ -30,6 +30,17 @@ from src.server_utils import (
         (None, 0),
         ({"results": []}, 0),
         ([{"source": "system", "status": "memory_warming_up", "text": "warming"}], 0),
+        # An ambiguous code name's candidates are a request to pick, not a memory.
+        (
+            [
+                {
+                    "source": "code",
+                    "text": "CODE explore seed name 'remember' is ambiguous",
+                    "raw": {"seed_not_found": True, "code": "ambiguous", "candidates": []},
+                }
+            ],
+            0,
+        ),
     ],
 )
 def test_count_matches_entries_and_preserves_body(payload, count):

@@ -153,13 +153,18 @@ class RecallPayloadDTO(InDTO):
         description=(
             "'code' scope only: structured operation and arguments for the "
             "deterministic code-graph query (same format and operations as /v1/search "
-            'code_query, e.g. {"operation": "impact_analysis", "seeds": ["UserService"]} '
+            'code_query, e.g. {"operation": "impact_analysis", "targets": ["UserService"]} '
             'or {"operation": "ask", "question": "where are tokens validated?"}). '
             "Omit to run the default 'explore' operation with the query text as seed. "
-            "A seed the code graph cannot resolve, a dataset without a code graph, or "
+            "A name the code graph does not have, a dataset without a code graph, or "
             "flows on a graph without them contribute no results rather than failing "
-            "the recall; an unknown operation or invalid argument answers 422 with a "
-            "stable 'code' and 'param'."
+            "the recall. An 'explore' name (also the default) that matches several nodes "
+            "returns one 'code' entry whose raw has code='ambiguous', operation, seed (the "
+            "ambiguous name), candidates (id, name, kind, file, repo; the 10 most "
+            'referenced, or every one with "all_candidates": true) and candidates_total; '
+            'ask again with {"operation": "explore", "id": <candidate id>}. Other operations '
+            "contribute no results for an ambiguous name. An unknown operation or invalid "
+            "argument answers 422 with a stable 'code' and 'param'."
         ),
     )
     record_context_usage: bool = Field(

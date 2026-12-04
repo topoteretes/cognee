@@ -144,6 +144,8 @@ _LIMITS: dict[str, dict[str, Any]] = {
         "max_nodes": {"default": 60, "max": 200},
         "max_citations": {"default": 25, "max": 60},
     },
+    # The candidates an ambiguous name lists per name; all_candidates lists every one.
+    "candidates": {"default": 10},
 }
 _NO_CODE_GRAPH_MESSAGE = (
     "CODE found no code graph in this dataset. Index a repository into it first (add or "
@@ -240,11 +242,62 @@ class CodeSeedNotFoundError(CodeSearchValidationError):
     Distinct from argument-validation errors: in a multi-dataset search, a seed
     that one dataset cannot resolve is a per-dataset miss, not a bad request,
     so the search layer reports it per dataset instead of failing the call.
-    An ambiguous name carries ``error_code="ambiguous"``.
+
+    An ambiguous name carries ``error_code="ambiguous"``. When ``resolve``
+    raises it, it also carries ``seed`` (the ambiguous name) and
+    ``candidates``: the nodes the name may mean, one per node, as
+    ``{id, name, kind, file, repo}`` (the fields of subgraph's
+    ``seeds_missing`` plus ``repo``), most referenced first.
+    ``candidates_total`` counts them; the retriever keeps the first
+    ``_LIMITS["candidates"]`` unless the query sets ``all_candidates``.
+    Only an ``explore`` miss reports them (``lists_candidates``), since asking
+    again there takes the candidate's ``id``; other operations report an
+    ambiguous name as before. The message names at most 10 nodes, in the
+    graph's stable order, as it always has.
     """
 
-    def __init__(self, message: str, *, code: str = "not_found", param: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "not_found",
+        param: str | None = None,
+        seed: str | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+    ):
         super().__init__(message, code=code, param=param)
+        self.seed = seed
+        self.candidates: list[dict[str, Any]] = list(candidates or [])
+        self.candidates_total = len(self.candidates)
+        # The operation that missed, set by the retriever that ran it.
+        self.operation: str | None = None
+
+    def keep_top_candidates(self, limit: int) -> None:
+        """Keep the first ``limit`` candidates; ``candidates_total`` still counts all."""
+        self.candidates = self.candidates[:limit]
+
+    @property
+    def lists_candidates(self) -> bool:
+        """An ambiguous explore name: the miss that reports its candidates."""
+        return self.error_code == "ambiguous" and self.operation == "explore"
+
+    def marker(self) -> dict[str, Any]:
+        """This miss as a per-dataset result: search's fan-out and recall's code lane."""
+        marker: dict[str, Any] = {
+            "seed_not_found": True,
+            "error": str(self),
+            "code": self.error_code,
+        }
+        if self.error_param:
+            marker["param"] = self.error_param
+        if self.lists_candidates:
+            marker.update(
+                operation=self.operation,
+                seed=self.seed,
+                candidates=self.candidates,
+                candidates_total=self.candidates_total,
+            )
+        return marker
 
 
 class CodeGraphUnavailableError(CodeSeedNotFoundError):
@@ -855,8 +908,55 @@ class _CodeGraphSnapshot:
                 f"Candidates: {choices}",
                 code="ambiguous",
                 param="name",
+                seed=term,
+                candidates=self.candidates(rivals),
             )
         return best[0]
+
+    def candidate(self, node_id: str) -> dict[str, Any]:
+        """A node a name may mean, as subgraph's seeds_missing and an ambiguous name list it."""
+        node = self.nodes[node_id]
+        return {
+            "id": node_id,
+            "name": node.get("name"),
+            "kind": _KIND_BY_TYPE[str(node["type"])],
+            "file": self.file_of(node) or None,
+        }
+
+    def candidates(self, node_ids: list[str]) -> list[dict[str, Any]]:
+        """The nodes an ambiguous term may mean, one per node, most referenced first."""
+        ranked = sorted(
+            node_ids,
+            key=lambda node_id: (-self.reference_count(node_id), self.node_sort_key(node_id)),
+        )
+        return [
+            {**self.candidate(node_id), "repo": self.nodes[node_id].get("repo") or None}
+            for node_id in ranked
+        ]
+
+    def count_edges(
+        self,
+        edges: Iterable[Mapping[str, Any]],
+        end: str,
+        *,
+        relation_types: set[str] | None = None,
+        include_tests: bool = False,
+    ) -> int:
+        """Edges that count toward a degree: not containment (unless named), not from tests."""
+        return sum(
+            1
+            for edge in edges
+            if (
+                edge["type"] in relation_types
+                if relation_types is not None
+                else edge["type"] not in _CONTAINMENT_EDGE_TYPES
+            )
+            and (include_tests or edge[end] not in self.test_nodes)
+        )
+
+    def reference_count(self, node_id: str) -> int:
+        """How many non-test nodes point to node_id: its in-degree as hubs counts it."""
+        return self.count_edges(self.reverse.get(node_id, ()), "source_id")
 
     def name_matches(self, term: str, *, repo: str | None = None) -> list[str]:
         """The nodes whose name matches term best: exact, else short name, else substring."""
@@ -1394,7 +1494,13 @@ class CodeRetriever(BaseRetriever):
             )
         snapshot = await self._snapshot()
         handler = getattr(self, f"_{self.operation}")
-        result = handler(snapshot, query or "")
+        try:
+            result = handler(snapshot, query or "")
+        except CodeSeedNotFoundError as error:
+            error.operation = self.operation
+            if not _optional_bool(self.config.get("all_candidates"), field="all_candidates"):
+                error.keep_top_candidates(_LIMITS["candidates"]["default"])
+            raise
         if self.diagram_format is not None:
             result["diagram"] = render_result_diagram(result, self.diagram_format)
         return result
@@ -2657,15 +2763,7 @@ class CodeRetriever(BaseRetriever):
         return {
             "seed": value,
             "reason": error.error_code,
-            "candidates": [
-                {
-                    "id": node_id,
-                    "name": graph.nodes[node_id].get("name"),
-                    "kind": _KIND_BY_TYPE[str(graph.nodes[node_id]["type"])],
-                    "file": graph.file_of(graph.nodes[node_id]) or None,
-                }
-                for node_id in candidates[:5]
-            ],
+            "candidates": [graph.candidate(node_id) for node_id in candidates[:5]],
         }
 
     def _flows(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
@@ -2842,15 +2940,8 @@ class CodeRetriever(BaseRetriever):
         limit = self._limit("hubs", "limit")
 
         def counted(edges: Iterable[Mapping[str, Any]], end: str) -> int:
-            return sum(
-                1
-                for edge in edges
-                if (
-                    edge["type"] in relation_types
-                    if relation_types is not None
-                    else edge["type"] not in _CONTAINMENT_EDGE_TYPES
-                )
-                and (include_tests or edge[end] not in graph.test_nodes)
+            return graph.count_edges(
+                edges, end, relation_types=relation_types, include_tests=include_tests
             )
 
         ranked = []
