@@ -274,7 +274,7 @@ async def test_api_ingests_the_documents_of_a_repository_it_cloned(fresh_setting
     readme.write_text("# repo")
     manifest = DataItem(data="manifest", label="code_repo:clone")
 
-    async def fake_clone(spec, user=None, dataset_id=None, branch=None):
+    async def fake_clone(spec, **_options):
         return manifest, [readme], 0
 
     with (

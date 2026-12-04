@@ -92,6 +92,7 @@ async def run_pipeline(
     extras: dict | None = None,
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
+    before_run: Callable[[list, Dataset], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
 ):
     """Run ``tasks`` over each authorized dataset and yield its ``PipelineRunInfo`` events.
@@ -113,6 +114,10 @@ async def run_pipeline(
     mapping one item to its task list (a task resolver — see ``run_tasks``);
     items resolved to different lists still share one run per dataset.
     ``extras`` carries caller-resolved context into each item's PipelineContext.
+    ``data=None`` runs the whole dataset; ``data=[]`` selects nothing: no task runs, but
+    the run is still recorded and its hooks fire.
+    ``before_run`` is awaited with each dataset's selected rows and the dataset, under
+    that dataset's lock, before its tasks run.
 
     Whether the run needs the LLM drives the first-use LLM connection probe
     (skipped-but-never-marked-done when not needed; embeddings are always
@@ -166,6 +171,7 @@ async def run_pipeline(
             extras=extras,
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
+            before_run=before_run,
             data_item_executor=data_item_executor,
         )
         run_completed = False
@@ -203,6 +209,7 @@ async def run_pipeline_per_dataset(
     extras: dict | None = None,
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
+    before_run: Callable[[list, Dataset], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
 ):
     """Run one dataset's pipeline under its dataset lock and yield its run events.
@@ -226,9 +233,12 @@ async def run_pipeline_per_dataset(
         # Read under the dataset lock, so the run sees each selected row as it is now.
         body_data = (
             await get_selected_dataset_data(dataset.id, data)
-            if data
+            if data is not None
             else await get_dataset_data(dataset_id=dataset.id)
         )
+
+        if before_run is not None:
+            await before_run(body_data, dataset)
 
         # The run always proceeds. Concurrent runs on one dataset are serialized
         # by the per-dataset lock, and already-processed documents are skipped
