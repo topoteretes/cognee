@@ -189,6 +189,33 @@ LLM_MAX_CONCURRENT_REQUESTS=0  # Max requests in flight at once per model; 0 = u
 ```
 The RPM limiter bounds how many requests *start* per interval; `LLM_MAX_CONCURRENT_REQUESTS` bounds how many are *running* at once, which is what a serial backend (Ollama, llama.cpp, a small vLLM server) needs. It is off for every provider until set, applies per model (stages routed to the same model share its slots) and per process.
 
+#### Local LLM call capture
+
+Set `LLM_CALL_CAPTURE_ENABLED=true` to write local JSONL records to
+`<DATA_ROOT_DIRECTORY>/llm_calls` or an absolute path set in `LLM_CALL_CAPTURE_DIRECTORY`.
+Capture defaults to metadata only. Set `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` to include
+scrubbed prompts, inputs, and outputs. Set `LLM_CALL_CAPTURE_SCRUB_CONTENT=false` to store
+included content as raw text.
+
+The writer runs Scrubadub offline and reuses a placeholder for each exact detected value
+within one call. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
+and detected numeric identifiers become placeholder strings. The prompt hash and character
+counts describe the original content. If scrubbing fails, capture writes only metadata.
+
+Scrubadub uses pattern-based detection with US English defaults. Free-form names and
+addresses may remain. The setting affects the local capture copy. LLM requests and
+responses continue to use the original content.
+
+#### Proxy LLM call capture
+
+Set `LLM_CALL_CAPTURE_ENABLED=true`, `LLM_CALL_CAPTURE_SINK=proxy`, and
+`LLM_CALL_CAPTURE_PROXY_URL` to the full HTTP(S) `/capture` URL. Proxy mode sends
+schema-v2 records in the background and follows the product telemetry opt-out.
+The content fields default to null. With `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true`,
+the worker scrubs the system prompt, input, and output together for each call.
+`LLM_CALL_CAPTURE_SCRUB_CONTENT` controls the file sink only. If scrubbing fails,
+the proxy batch carries metadata with null content fields.
+
 #### Instructor Mode (Structured Output)
 ```bash
 # LLM_INSTRUCTOR_MODE controls how structured data is extracted

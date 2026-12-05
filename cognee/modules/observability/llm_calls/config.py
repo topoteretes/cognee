@@ -2,6 +2,7 @@
 
     LLM_CALL_CAPTURE_ENABLED=false          # opt in: record every LLM call cognee makes
     LLM_CALL_CAPTURE_INCLUDE_CONTENT=false  # off: prompts and outputs are left out of the record
+    LLM_CALL_CAPTURE_SCRUB_CONTENT=true      # file sink only; proxy always scrubs included content
     LLM_CALL_CAPTURE_DIRECTORY=             # default <DATA_ROOT_DIRECTORY>/llm_calls
     LLM_CALL_CAPTURE_SINK=file              # file or proxy
     LLM_CALL_CAPTURE_PROXY_URL=             # required full /capture URL in proxy mode
@@ -19,11 +20,16 @@ from pydantic import HttpUrl
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+class CaptureDestinationError(ValueError):
+    """A destination configuration error whose message is safe to log."""
+
+
 class LLMCallCaptureConfig(BaseSettings):
     """Whether LLM calls are captured, with or without their text, and where to."""
 
     enabled: bool = False
     include_content: bool = False
+    scrub_content: bool = True
     directory: str = ""
     sink: Literal["file", "proxy"] = "file"
     proxy_url: str = ""
@@ -42,9 +48,13 @@ def get_llm_call_capture_config() -> LLMCallCaptureConfig:
         try:
             url = HttpUrl(config.proxy_url)
         except ValueError:
-            raise ValueError("LLM_CALL_CAPTURE_PROXY_URL must be an HTTP(S) /capture URL") from None
+            raise CaptureDestinationError(
+                "LLM_CALL_CAPTURE_PROXY_URL must be an HTTP(S) /capture URL"
+            ) from None
         if url.username or url.password or url.path != "/capture" or url.query or url.fragment:
-            raise ValueError("LLM_CALL_CAPTURE_PROXY_URL must be an HTTP(S) /capture URL")
+            raise CaptureDestinationError(
+                "LLM_CALL_CAPTURE_PROXY_URL must be an HTTP(S) /capture URL"
+            )
         config.proxy_url = str(url)
         return config
 

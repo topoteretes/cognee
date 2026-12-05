@@ -1,10 +1,11 @@
-"""Send batches of LLM call metadata to the capture proxy from a worker thread."""
+"""Render and send batches of LLM call records from a worker thread."""
 
 import atexit
 import os
 import queue
 import threading
-from typing import TypedDict
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 from tenacity import Retrying, retry_if_result, stop_when_event_set, wait_exponential_jitter
@@ -13,23 +14,53 @@ from cognee.shared.logging_utils import get_logger
 from cognee.shared.telemetry_sender import BATCH_SIZE
 
 from .config import proxy_capture_disabled
+from .record import SCHEMA_VERSION, LLMCallRecord
 
 logger = get_logger("llm_call_capture")
 _STOP = object()
 
 
-class CaptureMetadata(TypedDict):
-    schema_version: int
-    event_id: str
-    started_at: str
-    duration_ms: float
-    status: str
-    tokens_in: int | None
-    tokens_out: int | None
+_CAPTURE_FIELDS = {
+    "schema_version",
+    "event_id",
+    "started_at",
+    "duration_ms",
+    "stage",
+    "caller",
+    "run_id",
+    "chunk_id",
+    "model",
+    "framework",
+    "response_type",
+    "status",
+    "error_class",
+    "tokens_in",
+    "tokens_out",
+    "system_prompt_sha256",
+    "system_prompt_chars",
+    "text_input_chars",
+    "output_chars",
+    "content_included",
+    "content_scrubbed",
+    "system_prompt",
+    "text_input",
+    "output",
+}
+
+
+def _proxy_record(record: LLMCallRecord) -> dict[str, Any]:
+    if record.schema_version != SCHEMA_VERSION:
+        raise ValueError("Unsupported LLM call capture schema version")
+    if not (record.content_included and record.content_scrubbed) and any(
+        value is not None for value in (record.system_prompt, record.text_input, record.output)
+    ):
+        raise ValueError("LLM call capture proxy requires scrubbed content")
+    omitted = {name for name in ("chunk_id", "caller") if getattr(record, name) is None}
+    return record.model_dump(mode="json", include=_CAPTURE_FIELDS, exclude=omitted)
 
 
 class ProxyWriter:
-    """Queue metadata in memory and retry transient failures with the same event IDs."""
+    """Queue rendering work in memory and retry with the same serialized records."""
 
     def __init__(self, url: str, request_timeout: float) -> None:
         self.pid = os.getpid()
@@ -42,8 +73,8 @@ class ProxyWriter:
         self._thread.start()
         atexit.register(self.close)
 
-    def put(self, record: CaptureMetadata) -> None:
-        self._queue.put(record)
+    def put(self, render: Callable[[], LLMCallRecord]) -> None:
+        self._queue.put(render)
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait for queued batches. Return False on timeout or a terminal delivery failure."""
@@ -69,22 +100,29 @@ class ProxyWriter:
                     item.set()
                     item = self._queue.get()
                     continue
-                batch = [item]
-                item = None
-                for _ in range(BATCH_SIZE - 1):
+                batch: list[dict[str, Any]] = []
+                for _ in range(BATCH_SIZE):
+                    if not callable(item):
+                        break
+                    try:
+                        batch.append(_proxy_record(item()))
+                    except Exception as error:  # noqa: BLE001
+                        self._failed = True
+                        logger.warning(
+                            "LLM call capture proxy could not render a record (%s)",
+                            type(error).__name__,
+                        )
                     try:
                         item = self._queue.get_nowait()
                     except queue.Empty:
+                        item = None
                         break
-                    if not isinstance(item, dict):
-                        break
-                    batch.append(item)
-                    item = None
-                self._deliver(client, batch)
+                if batch:
+                    self._deliver(client, batch)
                 if item is None:
                     item = self._queue.get()
 
-    def _deliver(self, client: httpx.Client, batch: list[CaptureMetadata]) -> None:
+    def _deliver(self, client: httpx.Client, batch: list[dict[str, Any]]) -> None:
         retry = Retrying(
             retry=retry_if_result(lambda status: status is None or status >= 500),
             wait=wait_exponential_jitter(initial=1, max=4),
@@ -106,7 +144,7 @@ class ProxyWriter:
             self._failed = True
             logger.warning("LLM call capture proxy discarded %d undelivered records", len(batch))
 
-    def _post(self, client: httpx.Client, batch: list[CaptureMetadata]) -> int | None:
+    def _post(self, client: httpx.Client, batch: list[dict[str, Any]]) -> int | None:
         if proxy_capture_disabled():
             logger.warning("LLM call capture proxy delivery cancelled by telemetry opt-out")
             return 0

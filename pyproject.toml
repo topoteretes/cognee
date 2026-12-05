@@ -146,6 +146,7 @@ dependencies = [
     "dlt[sqlalchemy]>=1.9.0,<1.31",
     # dlt's filesystem read_csv reader requires pandas but does not declare it
     "pandas>=2.2.2,<4.0.0",
+    "scrubadub>=2.0.1,<3",
 ]
 
 [project.optional-dependencies]

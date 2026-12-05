@@ -113,28 +113,31 @@ async def _capture_llm_call_after(
         tokens_in: int | None = None,
         tokens_out: int | None = None,
     ) -> None:
-        capture_llm_call(
-            started_at=started_at,
-            duration_ms=(time.perf_counter() - started) * 1000,
-            model=model,
-            framework=framework,
-            response_type=getattr(response_model, "__name__", str(response_model)),
-            system_prompt=system_prompt,
-            text_input=text_input,
-            output=output,
-            status=status,
-            error_class=error_class,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-        )
+        try:
+            capture_llm_call(
+                started_at=started_at,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                model=model,
+                framework=framework,
+                response_type=getattr(response_model, "__name__", None) or str(response_model),
+                system_prompt=system_prompt,
+                text_input=text_input,
+                output=output,
+                status=status,
+                error_class=error_class,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+            )
+        except Exception as error:
+            logger.warning(
+                "LLM call capture failed",
+                exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
+            )
 
     try:
         result = await coro
     except asyncio.CancelledError:
-        try:
-            record(None, "error", error_class="CancelledError")
-        except Exception:
-            logger.warning("LLM call capture failed", exc_info=True)
+        record(None, "error", error_class="CancelledError")
         raise
     except Exception as error:
         record(None, "error", error_class=type(error).__name__)
@@ -143,8 +146,11 @@ async def _capture_llm_call_after(
     try:
         tokens_in, tokens_out = _exact_usage_from_result(result)
         record(result, "ok", tokens_in=tokens_in, tokens_out=tokens_out)
-    except Exception:
-        logger.warning("LLM call capture failed", exc_info=True)
+    except Exception as error:
+        logger.warning(
+            "LLM call capture failed",
+            exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
+        )
 
     return result
 
@@ -222,7 +228,8 @@ class LLMGateway:
           a transient failure; ``improve()`` stops its run on the former.
         - With ``LLM_CALL_CAPTURE_ENABLED=true`` the call is recorded, failures
           included, with its model, duration, tokens and pipeline stage, run and
-          chunk; prompts and outputs only with ``LLM_CALL_CAPTURE_INCLUDE_CONTENT``.
+          chunk. ``LLM_CALL_CAPTURE_INCLUDE_CONTENT`` includes prompts and outputs,
+          which are scrubbed unless ``LLM_CALL_CAPTURE_SCRUB_CONTENT=false``.
 
         Usage accounting and capture never change the result or the error.
 
