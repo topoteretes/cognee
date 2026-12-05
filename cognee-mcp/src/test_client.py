@@ -105,7 +105,7 @@ class CogneeTestClient:
                     raise AssertionError(f"{HIDDEN_TOOL} should not be advertised")
 
                 direct = await session.call_tool(HIDDEN_TOOL, arguments={})
-                if direct.isError:
+                if direct.is_error:
                     raise AssertionError(f"Direct call failed: {self._content_text(direct)}")
 
                 found = await session.call_tool(
