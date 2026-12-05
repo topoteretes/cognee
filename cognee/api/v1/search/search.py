@@ -121,6 +121,14 @@ async def search(
             spend extra LLM calls during retrieval to reason iteratively, widen context,
             split the question or summarize the graph context.
 
+        **TRIPLET_COMPLETION**:
+            LLM answers grounded in embedded graph triplets.
+            Requires the dataset's Triplet_text vector collection. After cognify,
+            await create_triplet_embeddings(user=user, dataset=dataset_name) from
+            cognee.memify_pipelines.create_triplet_embeddings before searching.
+            Use the same user and dataset for preparation and search; preparation
+            requires write access. See docs/recall-vs-search.md for an example.
+
         **RAG_COMPLETION**:
             Traditional RAG: vector search over document chunks, then LLM completion; no
             graph needed.
