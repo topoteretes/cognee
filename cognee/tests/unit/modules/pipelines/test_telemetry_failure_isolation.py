@@ -259,3 +259,82 @@ async def test_sibling_items_stop_before_rollback(monkeypatch):
         async for _ in gen:
             pass
     assert rollback == [True]
+
+
+def _wire_runner_with_real_telemetry(monkeypatch, pipeline_name):
+    """wire_runner, but with the real properties builder so the emitted
+    events carry what a live run sends; settings are stubbed."""
+    dataset = SimpleNamespace(id=uuid4(), name="dataset", owner_id=uuid4())
+    user = SimpleNamespace(id=uuid4(), tenant_id=None)
+    run_id = uuid4()
+    monkeypatch.setattr(runner, "get_relational_engine", lambda: _FakeEngine(dataset))
+    monkeypatch.setattr(runner, "set_database_global_context_variables", _no_op_context)
+    monkeypatch.setattr(
+        runner,
+        "log_pipeline_run_start",
+        AsyncMock(return_value=SimpleNamespace(pipeline_run_id=run_id)),
+    )
+    monkeypatch.setattr(runner, "log_pipeline_run_error", AsyncMock())
+    monkeypatch.setattr(runner, "log_pipeline_run_progress", AsyncMock())
+    monkeypatch.setattr(runner, "log_pipeline_run_complete", AsyncMock())
+    monkeypatch.setattr(items, "get_current_settings", lambda **kwargs: {})
+
+    async def item(*args):
+        from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
+
+        return {
+            "run_info": PipelineRunCompleted(
+                pipeline_run_id=run_id, dataset_id=dataset.id, dataset_name=dataset.name
+            )
+        }
+
+    monkeypatch.setattr(runner, "run_tasks_data_item", item)
+    events = []
+    monkeypatch.setattr(
+        runner,
+        "send_telemetry",
+        lambda name, *a, **k: events.append((name, k["additional_properties"])),
+    )
+    gen = runner.run_tasks([Task(lambda x: x)], dataset.id, [1], user, pipeline_name=pipeline_name)
+    return gen, events
+
+
+@pytest.mark.asyncio
+async def test_run_events_carry_the_pipeline_kind(monkeypatch):
+    gen, events = _wire_runner_with_real_telemetry(monkeypatch, "cognify_pipeline")
+    async for _ in gen:
+        pass
+
+    run_events = [props for name, props in events if name.startswith("Pipeline Run")]
+    assert [name for name, _ in events if name.startswith("Pipeline Run")] == [
+        "Pipeline Run Started",
+        "Pipeline Run Completed",
+    ]
+    for props in run_events:
+        assert props["pipeline_kind"] == "cognify_pipeline"
+        # pipeline_name stays the pipeline id, not the readable name.
+        assert props["pipeline_name"] != "cognify_pipeline"
+
+
+@pytest.mark.asyncio
+async def test_item_events_carry_the_pipeline_kind(monkeypatch):
+    monkeypatch.setattr(items, "get_current_settings", lambda **kwargs: {})
+    events = []
+    monkeypatch.setattr(
+        items,
+        "send_telemetry",
+        lambda name, *a, **k: events.append((name, k["additional_properties"])),
+    )
+    user = SimpleNamespace(id=uuid4(), tenant_id=None)
+    ctx = PipelineContext(pipeline_run_id=uuid4())
+    async for _ in items.run_tasks_with_telemetry(
+        [Task(lambda x: x)], [1], user, "add_pipeline", ctx
+    ):
+        pass
+
+    assert [name for name, _ in events] == [
+        "Pipeline Item Started",
+        "Pipeline Item Completed",
+    ]
+    for _, props in events:
+        assert props["pipeline_kind"] == "add_pipeline"

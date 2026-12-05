@@ -245,7 +245,9 @@ def _send_abandoned_run_telemetry(pipeline_run, user) -> None:
     The run's ``Pipeline Run Started`` went out when it began; without this the
     warehouse counts an abandoned run as a silent gap forever while the local
     ``pipeline_runs`` table shows it closed. ``pipeline_name`` is the pipeline
-    id, as the live emitter sends it; ``exception_type`` is the class the ERRORED
+    id, as the live emitter sends it; ``pipeline_kind`` is the closed kind of
+    the run row's readable ``pipeline_name``, so the warehouse can attribute
+    the abandoned run to a pipeline. ``exception_type`` is the class the ERRORED
     row carries. ``user`` is the run's loaded ``User`` (or its stored id, see
     :func:`_run_principal`); the stored ``tenant_id`` is passed explicitly and
     wins over the model's. Diagnostic failures warn without turning a successful recovery
@@ -254,7 +256,11 @@ def _send_abandoned_run_telemetry(pipeline_run, user) -> None:
     try:
         tenant_id = pipeline_run.tenant_id
         properties = pipeline_run_telemetry_properties(
-            pipeline_run.pipeline_id, pipeline_run.pipeline_run_id, tenant_id, recovered=True
+            pipeline_run.pipeline_id,
+            pipeline_run.pipeline_run_id,
+            tenant_id,
+            actual_pipeline_name=pipeline_run.pipeline_name,
+            recovered=True,
         ) | {
             "exception_type": AbandonedPipelineRunError.__name__,
             "recovered_at_startup": True,
