@@ -25,7 +25,10 @@ from fastapi_users.authentication import JWTStrategy
 from fastapi_users.jwt import decode_jwt, generate_jwt
 from fastapi_users.manager import BaseUserManager
 from pydantic import SecretStr
+from sqlalchemy import select
 
+from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
@@ -41,6 +44,15 @@ def password_fingerprint(secret: str, hashed_password: str | None) -> str:
     """
     message = (hashed_password or "").encode()
     return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+
+async def _load_user(user_id) -> User | None:
+    # Not user_manager.get: that reads on the request's session, which keeps its
+    # connection for the rest of the request, while get_authenticated_user reads the
+    # user again on a second connection, so enough concurrent requests deadlock the
+    # pool (#4197 class). This session closes before returning.
+    async with get_relational_engine().get_async_session() as session:
+        return (await session.execute(select(User).where(User.id == user_id))).scalar()
 
 
 class PasswordBoundJWTStrategy(JWTStrategy[models.UP, models.ID]):
@@ -84,8 +96,10 @@ class PasswordBoundJWTStrategy(JWTStrategy[models.UP, models.ID]):
             return None
 
         try:
-            user = await user_manager.get(user_manager.parse_id(user_id))
-        except (exceptions.UserNotExists, exceptions.InvalidID):
+            user = await _load_user(user_manager.parse_id(user_id))
+        except exceptions.InvalidID:
+            return None
+        if user is None:
             return None
 
         expected = self._password_fingerprint(user.hashed_password)
