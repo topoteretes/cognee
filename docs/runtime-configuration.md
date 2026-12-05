@@ -163,7 +163,7 @@ HUGGINGFACE_TOKENIZER="nomic-ai/nomic-embed-text-v1.5"
 # Optional with STRUCTURED_OUTPUT_FRAMEWORK=instructor; applied through native /api/chat
 # LLM_OLLAMA_NUM_CTX=8192
 ```
-When the instructor framework is selected, explicitly setting `LLM_OLLAMA_NUM_CTX` uses Ollama's native `/api/chat` endpoint and passes `options.num_ctx`. Leaving it unset keeps the OpenAI-compatible request path.
+When the instructor framework is selected, explicitly setting `LLM_OLLAMA_NUM_CTX` routes requests through Ollama's native `/api/chat` endpoint (`options.num_ctx`) and uses Ollama's native JSON schema `format` field for structured outputs instead of Instructor's OpenAI-compatible wrapper. Leaving it unset keeps the OpenAI-compatible request path.
 
 #### Custom / OpenRouter / vLLM
 ```bash

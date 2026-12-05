@@ -107,10 +107,11 @@ async def test_acreate_structured_output_uses_native_ollama_num_ctx():
 
     with (
         patch(f"{_MODULE}.llm_rate_limiter_context_manager", _null_rate_limiter),
-        patch(f"{_MODULE}.AsyncClient", return_value=native_client),
+        patch(f"{_MODULE}.AsyncClient", return_value=native_client) as async_client_cls,
     ):
         result = await adapter.acreate_structured_output("hello", "system prompt", _Resp)
 
+    async_client_cls.assert_called_once_with(timeout=adapter.client.timeout)
     native_client.post.assert_awaited_once()
     args, kwargs = native_client.post.call_args
     assert args[0] == "http://localhost:11434/api/chat"
@@ -121,6 +122,42 @@ async def test_acreate_structured_output_uses_native_ollama_num_ctx():
     }
     assert kwargs["json"]["format"] == _Resp.model_json_schema()
     assert kwargs["json"]["stream"] is False
+    assert result == _Resp(value="ok")
+
+
+@pytest.mark.asyncio
+async def test_acreate_structured_output_native_forwards_extra_llm_args_and_timeout():
+    adapter = OllamaAPIAdapter(
+        endpoint="http://localhost:11434/v1",
+        api_key="ollama",
+        model="llama3",
+        name="ollama",
+        max_completion_tokens=128,
+        ollama_num_ctx=4096,
+        llm_args={
+            "frequency_penalty": 0.5,
+            "presence_penalty": 0.25,
+            "timeout": 30.0,
+            "keep_alive": "5m",
+        },
+    )
+    native_client = _native_client('{"value": "ok"}')
+
+    with (
+        patch(f"{_MODULE}.llm_rate_limiter_context_manager", _null_rate_limiter),
+        patch(f"{_MODULE}.AsyncClient", return_value=native_client) as async_client_cls,
+    ):
+        result = await adapter.acreate_structured_output("hello", "system prompt", _Resp)
+
+    async_client_cls.assert_called_once_with(timeout=30.0)
+    native_client.post.assert_awaited_once()
+    _, kwargs = native_client.post.call_args
+    assert kwargs["json"]["keep_alive"] == "5m"
+    assert kwargs["json"]["options"] == {
+        "num_ctx": 4096,
+        "frequency_penalty": 0.5,
+        "presence_penalty": 0.25,
+    }
     assert result == _Resp(value="ok")
 
 
