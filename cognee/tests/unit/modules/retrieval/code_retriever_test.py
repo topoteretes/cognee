@@ -197,11 +197,13 @@ async def test_query_facts_uses_exact_graph_filters_and_raw_fact_properties():
         }
     ]
     engine.get_filtered_graph_data.assert_awaited_once_with(
-        [{"type": [*CODE_NODE_TYPES, "CodeRepository"]}]
+        [{"type": [*CODE_NODE_TYPES, "CodeRepository", "CodeReview"]}]
     )
-    # Repository nodes are fetched for the delta operation but stay out of the
-    # fact indexes and every fact-facing operation.
+    # Repository nodes are fetched for the delta operation, review nodes for the
+    # review operation, but both stay out of the fact indexes and every
+    # fact-facing operation.
     assert "CodeRepository" not in CODE_NODE_TYPES
+    assert "CodeReview" not in CODE_NODE_TYPES
 
 
 def test_query_facts_builds_an_exact_property_index():
@@ -827,6 +829,157 @@ async def test_repository_nodes_stay_out_of_fact_operations():
         result = await retriever.get_retrieved_objects("")
 
     assert all(fact["type"] != "CodeRepository" for fact in result["facts"])
+
+
+# --- review: the stored `enola check` verdict ----------------------------------
+
+VERDICT = {
+    "status": "clean",
+    "edges_added": 1,
+    "diff": {
+        "comparability": {"comparable": True},
+        "edges_added": [{"source": "pkg -> other", "kind": "imports", "target": "other"}],
+    },
+}
+
+
+def _review_node(repo, *, verdict=VERDICT, rule_files_changed=(), graph_snapshot_id="sha256:old"):
+    return (
+        f"review-{repo}",
+        {
+            "name": repo,
+            "type": "CodeReview",
+            "repo": repo,
+            "base": "main",
+            "base_commit": "c2fcac5ec926891bca35440a2bbe72c2e98e1d07",
+            "reviewed_at": "2026-11-26T16:19:34+00:00",
+            "enola_version": "0.5.4",
+            "exit_code": 0,
+            "graph_snapshot_id": graph_snapshot_id,
+            "rule_files_changed": list(rule_files_changed),
+            # Adapters hand a dict property back as JSON text.
+            "verdict": json.dumps(verdict),
+        },
+    )
+
+
+def _review_graph_patch(extra_nodes):
+    nodes, edges = _code_graph()
+    nodes = list(nodes) + list(extra_nodes)
+    edges = list(edges) + [
+        (node_id, "repo-a", "reviews", {}) for node_id, _properties in extra_nodes
+    ]
+    engine = AsyncMock()
+    engine.get_filtered_graph_data = AsyncMock(return_value=(nodes, edges))
+    return engine, patch(
+        "cognee.modules.retrieval.code_retriever.get_graph_engine",
+        AsyncMock(return_value=engine),
+    )
+
+
+@pytest.mark.asyncio
+async def test_review_operation_returns_the_stored_verdict():
+    repository_b = (
+        "repo-b",
+        {"name": "repo-b", "type": "CodeRepository", "last_snapshot_id": "sha256:new"},
+    )
+    _engine, graph_patch = _review_graph_patch(
+        [
+            repository_b,
+            _review_node("repo-b", rule_files_changed=["enola-intent.yaml"]),
+            _review_node("repo-a"),
+        ]
+    )
+    retriever = CodeRetriever(config={"operation": "review"})
+
+    with graph_patch:
+        result = await retriever.get_retrieved_objects("")
+
+    assert result["operation"] == "review"
+    assert [review["repo"] for review in result["reviews"]] == ["repo-a", "repo-b"]
+    review = result["reviews"][1]
+    assert review == {
+        "id": "review-repo-b",
+        "repo": "repo-b",
+        "base": "main",
+        "base_commit": "c2fcac5ec926891bca35440a2bbe72c2e98e1d07",
+        "reviewed_at": "2026-11-26T16:19:34+00:00",
+        "enola_version": "0.5.4",
+        "exit_code": 0,
+        "graph_snapshot_id": "sha256:old",
+        # The graph was reloaded since the review.
+        "current_graph_snapshot_id": "sha256:new",
+        "rule_files_changed": ["enola-intent.yaml"],
+        "verdict": VERDICT,
+    }
+    # repo-a's node predates snapshot stamping in this fixture.
+    assert result["reviews"][0]["current_graph_snapshot_id"] is None
+    assert result["reviews"][0]["rule_files_changed"] == []
+
+
+@pytest.mark.asyncio
+async def test_review_operation_filters_by_repo_and_reports_none_for_an_unreviewed_dataset():
+    _engine, graph_patch = _review_graph_patch([_review_node("repo-a")])
+
+    with graph_patch:
+        by_repo = await CodeRetriever(
+            config={"operation": "review", "repo": "REPO-A"}
+        ).get_retrieved_objects("")
+        other = await CodeRetriever(
+            config={"operation": "review", "repo": "repo-z"}
+        ).get_retrieved_objects("")
+    assert [review["repo"] for review in by_repo["reviews"]] == ["repo-a"]
+    assert other == {"operation": "review", "reviews": []}
+
+    invalidate_code_graph_snapshot_cache(all_entries=True)
+    _engine, graph_patch = _graph_patch()
+    with graph_patch:
+        unreviewed = await CodeRetriever(config={"operation": "review"}).get_retrieved_objects("")
+    assert unreviewed == {"operation": "review", "reviews": []}
+
+
+@pytest.mark.asyncio
+async def test_review_operation_reads_the_graph_and_never_runs_enola(monkeypatch):
+    import cognee.tasks.code_graph.enola as enola_module
+
+    async def no_subprocess(*args, **kwargs):
+        raise AssertionError("the CODE review operation must not start a process")
+
+    monkeypatch.setattr(enola_module.asyncio, "create_subprocess_exec", no_subprocess)
+    engine, graph_patch = _review_graph_patch([_review_node("repo-a")])
+
+    with graph_patch:
+        result = await CodeRetriever(config={"operation": "review"}).get_retrieved_objects("")
+
+    assert len(result["reviews"]) == 1
+    engine.get_filtered_graph_data.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_review_nodes_stay_out_of_fact_operations_and_counts():
+    _engine, graph_patch = _review_graph_patch([_review_node("repo-a")])
+
+    with graph_patch:
+        facts = await CodeRetriever(
+            config={"operation": "query_facts", "limit": 100}
+        ).get_retrieved_objects("")
+        plain = _CodeGraphSnapshot(*_code_graph())
+        capabilities = await CodeRetriever(
+            config={"operation": "capabilities"}
+        ).get_retrieved_objects("")
+
+    assert all(fact["type"] != "CodeReview" for fact in facts["facts"])
+    assert capabilities["counts"]["nodes"] == len(plain.nodes)
+    assert capabilities["counts"]["edges"] == len(plain.edges)
+    assert "review" in capabilities["operations"]
+
+
+def test_review_operation_rejects_a_diagram():
+    with pytest.raises(CodeSearchValidationError) as exc_info:
+        CodeRetriever(config={"operation": "review", "diagram": "mermaid"})
+
+    assert exc_info.value.error_code == "invalid_argument"
+    assert exc_info.value.error_param == "diagram"
 
 
 # --- enola 0.4.x: insights, writer ids, receipt, new kinds ---------------------

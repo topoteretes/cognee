@@ -252,7 +252,8 @@ _LFS_OFF_ARGS = (
 _LFS_OFF_ENV = {"GIT_LFS_SKIP_SMUDGE": "1"}
 
 
-async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tuple:
+async def _git_process(args, cwd: Path | None = None, env: dict | None = None) -> tuple:
+    """Run one git command to completion: (exit code, stdout, stderr)."""
     git_binary = shutil.which("git")
     if git_binary is None:
         raise CodeRepositoryError(
@@ -268,14 +269,28 @@ async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tu
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _stdout, stderr = await asyncio.wait_for(
-            process.communicate(), timeout=_GIT_TIMEOUT_SECONDS
-        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=_GIT_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         process.kill()
         await process.wait()
         raise CodeRepositoryError(message=f"git {args[0]} timed out after {_GIT_TIMEOUT_SECONDS}s.")
-    return process.returncode, stderr.decode(errors="replace")
+    return process.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+
+
+async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tuple:
+    returncode, _stdout, stderr = await _git_process(args, cwd=cwd, env=env)
+    return returncode, stderr
+
+
+async def git_output(args, cwd: Path) -> str:
+    """What a git command printed, run in the repository ``cwd``; raises when it fails."""
+    returncode, stdout, stderr = await _git_process(args, cwd=cwd)
+    if returncode != 0:
+        raise CodeRepositoryError(
+            message=f"git {args[0]} failed in '{cwd}': {stderr.strip()[-500:]}",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+    return stdout
 
 
 async def _remote_ref_missing(remote: str, branch: str, env: dict | None) -> bool:

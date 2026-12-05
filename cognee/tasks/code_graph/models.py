@@ -29,6 +29,34 @@ class CodeRepository(DataPoint):
     metadata: dict = {"index_fields": ["name"]}
 
 
+class CodeReview(DataPoint):
+    """The latest ``enola check`` verdict of a repository (see ``review.py``).
+
+    One node per repository, replaced by each check, linked to its
+    CodeRepository node by a ``reviews`` edge and owned by the repository's
+    Data row, so ``forget()`` removes it with the repository. It is no enola
+    fact: a reload of the code graph neither rewrites nor sweeps it.
+
+    ``graph_snapshot_id`` is the snapshot the code graph held when the check
+    ran; the working tree the verdict grades may be newer than that graph.
+    ``rule_files_changed`` lists the files that decide the grade
+    (``enola-intent.yaml``, ``mcp-arch.yaml``, ``enola/constraints/``) that
+    the graded change itself touches.
+    """
+
+    name: str
+    repo: str
+    base: str
+    base_commit: str
+    reviewed_at: str
+    enola_version: str
+    exit_code: int
+    graph_snapshot_id: str
+    rule_files_changed: list[str]
+    verdict: dict
+    metadata: dict = {"index_fields": []}
+
+
 class CodeGraphEntity(DataPoint):
     """Common shape of every enola fact mapped into the graph.
 

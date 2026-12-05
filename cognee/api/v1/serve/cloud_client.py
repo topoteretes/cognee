@@ -888,6 +888,26 @@ class CloudClient:
                 raise RuntimeError(f"Remote forget failed ({resp.status}): {body}")
             return await resp.json()
 
+    async def analyze_code_repo(
+        self, analysis: str, params: dict, dataset: Any, data_id: UUID | None = None
+    ) -> dict:
+        """POST /api/v1/code/analyze — run an enola analysis on an indexed repository."""
+        session = await self._get_session()
+
+        payload: dict = {"analysis": analysis, "params": params}
+        payload["dataset_id" if isinstance(dataset, UUID) else "dataset"] = str(dataset)
+        if data_id is not None:
+            payload["data_id"] = str(data_id)
+
+        async with session.post(
+            f"{self.service_url}/api/v1/code/analyze",
+            json=payload,
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote analyze_code_repo failed ({resp.status}): {body}")
+            return await resp.json()
+
     async def list_conflicts(
         self, dataset_id: UUID, *, status: str | None = None
     ) -> list[ConflictDetail]:

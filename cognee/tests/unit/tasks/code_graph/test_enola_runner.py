@@ -81,17 +81,19 @@ def test_find_enola_binary_invalid_enola_path_raises(monkeypatch, tmp_path):
 
 
 class _FakeProcess:
-    def __init__(self, returncode, stderr=b""):
+    def __init__(self, returncode, stderr=b"", stdout=b""):
         self.returncode = returncode
         self._stderr = stderr
+        self._stdout = stdout
         self.stdin_received = None
+        self.killed = False
 
     async def communicate(self, input=None):
         self.stdin_received = input
-        return b"", self._stderr
+        return self._stdout, self._stderr
 
     def kill(self):
-        pass
+        self.killed = True
 
     async def wait(self):
         pass
@@ -277,3 +279,132 @@ async def test_run_enola_cluster_rejects_a_missing_repository_before_running(mon
         )
 
     assert calls == []
+
+
+def _fake_command(monkeypatch, tmp_path, process):
+    """Run enola commands against ``process``; returns the recorded exec calls."""
+    monkeypatch.setenv("ENOLA_PATH", str(_make_fake_binary(tmp_path)))
+    calls = []
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return process
+
+    monkeypatch.setattr(enola_module.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_run_enola_command_returns_exit_code_and_stdout(monkeypatch, tmp_path):
+    process = _FakeProcess(returncode=0, stdout=b'{"status": "clean"}', stderr=b"[engine] noise")
+    calls = _fake_command(monkeypatch, tmp_path, process)
+
+    result = await enola_module.run_enola_command(
+        ["check", "-format=json", "-base=main", str(tmp_path)], tmp_path, 30.0, "the repo"
+    )
+
+    assert result == enola_module.EnolaCommandResult(returncode=0, stdout='{"status": "clean"}')
+    (args, kwargs) = calls[0]
+    assert args == (
+        str(tmp_path / "enola"),
+        "check",
+        "-format=json",
+        "-base=main",
+        str(tmp_path),
+    )
+    assert kwargs["cwd"] == str(tmp_path)
+    assert kwargs["stdin"] is None
+    assert kwargs["env"]["ENOLA_NO_UPDATE_CHECK"] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returncode", [1, 3])
+async def test_run_enola_command_returns_an_answering_exit_code(monkeypatch, tmp_path, returncode):
+    """check exits 1 for a regression and 3 for a declined baseline: verdicts, not crashes."""
+    process = _FakeProcess(returncode=returncode, stdout=b'{"status": "regression"}')
+    _fake_command(monkeypatch, tmp_path, process)
+
+    result = await enola_module.run_enola_command(
+        ["check"], tmp_path, 30.0, "the repo", answer_exit_codes=frozenset({1, 3})
+    )
+
+    assert result.returncode == returncode
+    assert result.stdout == '{"status": "regression"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("returncode", "answer_exit_codes"),
+    [
+        (2, frozenset({1, 3})),  # enola's own "could not run"
+        (1, frozenset()),  # a command that gives exit 1 no meaning
+        (3, frozenset({1})),
+        (-9, frozenset({1, 3})),  # killed
+    ],
+)
+async def test_run_enola_command_raises_when_the_command_could_not_run(
+    monkeypatch, tmp_path, returncode, answer_exit_codes
+):
+    process = _FakeProcess(
+        returncode=returncode,
+        stdout=b"No baseline pinned",
+        stderr=b"enola check: --base nosuchref: no such commit or ref",
+    )
+    _fake_command(monkeypatch, tmp_path, process)
+
+    with pytest.raises(enola_module.EnolaCommandError) as exc_info:
+        await enola_module.run_enola_command(
+            ["check"], tmp_path, 30.0, "the repo", answer_exit_codes=answer_exit_codes
+        )
+
+    assert exc_info.value.status_code == 422
+    assert f"exited with code {returncode}" in exc_info.value.message
+    assert "no such commit or ref" in exc_info.value.message
+    assert "No baseline pinned" in exc_info.value.message
+    assert not isinstance(exc_info.value, enola_module.EnolaSnapshotError)
+
+
+@pytest.mark.asyncio
+async def test_run_enola_command_feeds_stdin(monkeypatch, tmp_path):
+    process = _FakeProcess(returncode=0, stdout=b"[]")
+    calls = _fake_command(monkeypatch, tmp_path, process)
+
+    await enola_module.run_enola_command(
+        ["coverage", "-json", "/dev/stdin"], tmp_path, 30.0, "the cluster", stdin_data=b"repos:"
+    )
+
+    assert process.stdin_received == b"repos:"
+    assert calls[0][1]["stdin"] == asyncio.subprocess.PIPE
+
+
+@pytest.mark.asyncio
+async def test_run_enola_command_kills_a_run_past_its_timeout(monkeypatch, tmp_path):
+    class _HangingProcess(_FakeProcess):
+        async def communicate(self, input=None):
+            await asyncio.sleep(30)
+
+    process = _HangingProcess(returncode=None)
+    _fake_command(monkeypatch, tmp_path, process)
+
+    with pytest.raises(enola_module.EnolaSnapshotError) as exc_info:
+        await enola_module.run_enola_command(["flows"], tmp_path, 0.01, "the repo")
+
+    assert "timed out" in exc_info.value.message
+    assert process.killed
+
+
+@pytest.mark.asyncio
+async def test_run_enola_command_without_a_binary_raises_not_installed(monkeypatch, tmp_path):
+    monkeypatch.setenv("ENOLA_PATH", str(tmp_path / "missing"))
+
+    with pytest.raises(enola_module.EnolaNotInstalledError):
+        await enola_module.run_enola_command(["flows"], tmp_path, 30.0, "the repo")
+
+
+@pytest.mark.asyncio
+async def test_enola_version_reads_the_release_manifest(monkeypatch, tmp_path):
+    process = _FakeProcess(returncode=0, stdout=b'{"version":"0.5.4","extractor_version":"v724"}')
+    calls = _fake_command(monkeypatch, tmp_path, process)
+
+    assert await enola_module.enola_version() == "0.5.4"
+    assert calls[0][0][1:] == ("--version", "--json")
