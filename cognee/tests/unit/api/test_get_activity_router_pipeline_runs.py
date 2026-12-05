@@ -479,3 +479,91 @@ def test_no_session_id_leaves_the_filter_out(monkeypatch):
     _client(user_id).get("/activity/pipeline-runs")
 
     assert "session_id" not in _where_terms(statements[0])
+
+
+# --------------------------------------------------------------------------- #
+# Improve stage results
+# --------------------------------------------------------------------------- #
+
+
+def test_improve_rows_carry_their_stage_results_and_other_rows_are_unchanged(monkeypatch):
+    """The stage results stored on an improve operation row come back as
+    ``stages``; no other row gains the key, whatever its run_info holds."""
+    user_id = uuid4()
+    stages = [
+        {
+            "stage": "persist_session_qa",
+            "status": "completed",
+            "reason": None,
+            "error": None,
+            "counts": {"sessions": 1},
+            "duration_ms": 12,
+        },
+        {
+            "stage": "review_conflicts",
+            "status": "skipped",
+            "reason": "no_llm_configured",
+            "error": None,
+            "counts": {},
+            "duration_ms": 0,
+        },
+        {
+            "stage": "global_context_index",
+            "status": "errored",
+            "reason": None,
+            "error": "ValueError: nope",
+            "counts": {},
+            "duration_ms": 3,
+        },
+    ]
+    improve = _run(
+        user_id=user_id,
+        operation_name="improve",
+        outcome="failed",
+        background=True,
+        run_info={"review_conflicts": {"status": "completed"}, "stages": stages},
+    )
+    before_stages_were_stored = _run(
+        user_id=user_id,
+        operation_name="improve",
+        run_info={"review_conflicts": {"status": "completed"}},
+    )
+    without_run_info = _run(user_id=user_id, operation_name="improve")
+    search = _run(user_id=user_id, operation_name="search", run_info={"stages": ["not ours"]})
+    memify = _run(
+        user_id=user_id,
+        status=PipelineRunStatus.DATASET_PROCESSING_COMPLETED,
+        pipeline_name="memify_pipeline",
+        operation_name="memify_pipeline",
+        run_info={"stages": ["not ours"]},
+    )
+    improve_named_pipeline = _run(
+        user_id=user_id,
+        pipeline_name="improve",
+        operation_name="improve",
+        run_info={"stages": ["not ours"]},
+    )
+    _stub_engine(
+        monkeypatch,
+        [
+            _joined(run)
+            for run in (
+                improve,
+                before_stages_were_stored,
+                without_run_info,
+                search,
+                memify,
+                improve_named_pipeline,
+            )
+        ],
+    )
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[])
+
+    rows = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert rows[0]["stages"] == stages
+    assert rows[1]["stages"] is None
+    assert rows[2]["stages"] is None
+    assert all("stages" not in row for row in rows[3:])
+    assert all("run_info" not in row for row in rows)
+    assert set(rows[0]) - {"stages"} == set(rows[3])

@@ -70,7 +70,27 @@ async def test_session_memory_roundtrip_bridge_and_cleanup(clean_env, default_us
 
     # --- 5. bridge into the permanent graph and recall without a session -------
     await stored  # wait for the background self-improvement bridge, if any
-    await cognee.improve(DATASET, session_ids=[SESSION])
+    improved = await cognee.improve(DATASET, session_ids=[SESSION])
+
+    # The run's operation row keeps what each stage did, as improve() returned it.
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.pipelines.models import PipelineRun
+
+    async with get_relational_engine().get_async_session() as db:
+        improve_rows = (
+            await db.scalars(
+                select(PipelineRun)
+                .where(PipelineRun.operation_name == "improve", PipelineRun.status.is_(None))
+                .order_by(PipelineRun.ended_at.desc())
+            )
+        ).all()
+    assert improve_rows, "improve wrote no operation row"
+    assert improve_rows[0].run_info["stages"] == improved.stages_for_operation_row()
+    assert [stage["stage"] for stage in improve_rows[0].run_info["stages"]] == [
+        stage.stage for stage in improved.stages
+    ]
 
     from_graph = await cognee.recall(QUESTION, datasets=[DATASET])
     assert from_graph, "graph recall returned nothing after bridging"
