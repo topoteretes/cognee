@@ -121,20 +121,17 @@ class OllamaAPIAdapter(LLMInterface):
         merged_kwargs: dict[str, Any],
     ) -> BaseModel:
         native_kwargs = dict(merged_kwargs)
+        timeout = native_kwargs.pop("timeout", self.client.timeout)
+        keep_alive = native_kwargs.pop("keep_alive", None)
         extra_body = dict(native_kwargs.pop("extra_body", {}) or {})
         options = dict(extra_body.pop("options", {}) or {})
         options.update(extra_body)
         options.setdefault("num_ctx", self.ollama_num_ctx)
 
-        for name in ("temperature", "top_p", "top_k", "seed", "stop"):
-            if name in native_kwargs:
-                options[name] = native_kwargs.pop(name)
         for name in ("max_tokens", "max_completion_tokens"):
             if name in native_kwargs:
                 options["num_predict"] = native_kwargs.pop(name)
-        if native_kwargs:
-            names = ", ".join(sorted(native_kwargs))
-            raise ValueError(f"Unsupported Ollama native chat parameters: {names}")
+        options.update(native_kwargs)
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -145,6 +142,8 @@ class OllamaAPIAdapter(LLMInterface):
             "stream": False,
             "options": options,
         }
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
         if response_model is not str:
             payload["format"] = response_model.model_json_schema()
 
@@ -153,7 +152,7 @@ class OllamaAPIAdapter(LLMInterface):
         try:
             async with (
                 llm_rate_limiter_context_manager(),
-                AsyncClient(timeout=None) as client,
+                AsyncClient(timeout=timeout) as client,
             ):
                 response = await client.post(endpoint, json=payload, headers=headers)
             response.raise_for_status()
