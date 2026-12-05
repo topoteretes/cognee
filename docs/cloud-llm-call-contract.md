@@ -1,22 +1,22 @@
-# How LLM call metadata reaches MotherDuck
+# Build an eval dataset from captured LLM calls
 
-The SDK sends one record per LLM call. The capture proxy checks the records and saves them for the loader, which writes them to MotherDuck. This proposal covers call metadata only. Product telemetry has its own [contract](cloud-telemetry-contract.md).
+The SDK sends one record per LLM call in the `records` array of `POST /capture`. Each eval example pairs the scrubbed instructions and input with the model's observed output. The [sample batch](../cognee/tests/unit/modules/observability/fixtures/cloud_llm_call_batch.json) contains a successful graph extraction and a failed call. Product telemetry has a separate [contract](cloud-telemetry-contract.md).
 
-## What the SDK sends
+## Grade an extraction
 
-The SDK sends a JSON object with a `records` array to `POST /capture`. Each record copies exactly seven fields from the local call record. See the [sample batch](../cognee/tests/unit/modules/observability/fixtures/cloud_llm_call_batch.json).
+Select successful extraction calls with scrubbed content and a non-null output. In the sample, the passage says that Juniper Tools uses `[PII_1]` for support. Parse the output as JSON and resolve the edge's source and target IDs against the graph nodes. A grader can check whether the model extracted `Juniper Tools → has_support_mailbox → [PII_1]` in the correct direction. For supervised scoring, a reviewer can attach a reference answer or label using `event_id`. The observed output is the prediction being graded.
 
-| Field | Meaning |
+## What each record carries
+
+| Fields | How to use them |
 | --- | --- |
-| `schema_version` | Record format version, currently `2` |
-| `event_id` | UUID assigned to the call by the SDK |
-| `started_at` | Time the call started, in UTC |
-| `duration_ms` | How long the call took, in milliseconds |
-| `status` | `ok` or `error` |
-| `tokens_in` | Number of input tokens |
-| `tokens_out` | Number of output tokens |
-
-Send `null` for an unknown token count and `0` for a known count of zero. Select the seven fields by name so that adding a local field cannot accidentally expose it.
+| `system_prompt`, `text_input`, `output` | Instructions, source text and observed response. All three use consistent replacements within a call. Structured output is serialized JSON text. A failed call has null output. |
+| `content_included`, `content_scrubbed` | Include text in cloud records only after scrubbing. Both flags must be true for a content-bearing row. With content disabled, the three text fields are null and the scrubbed flag is false or absent. |
+| `stage`, `caller`, `run_id`, `chunk_id` | Identify the task, surrounding operation, pipeline run and source chunk when available. Caller and chunk ID may be omitted. |
+| `model`, `framework`, `response_type` | Configured model, adapter and expected result type. Use these to compare runs and interpret outputs. |
+| `system_prompt_sha256`, `system_prompt_chars`, `text_input_chars`, `output_chars` | Original prompt fingerprint and original character counts, measured before scrubbing. |
+| `status`, `error_class` | Call outcome (`ok` or `error`) and exception type on failure. Keep failed calls available for failure analysis. |
+| `schema_version`, `event_id`, `started_at`, `duration_ms`, `tokens_in`, `tokens_out` | SDK record version (2), call UUID, UTC start time, latency and token usage. Unknown counts are null. |
 
 ## When the proxy reports success
 
