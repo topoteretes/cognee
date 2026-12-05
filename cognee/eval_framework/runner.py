@@ -17,6 +17,7 @@ opt-in for distributed runs.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 from collections.abc import Callable
@@ -197,8 +198,12 @@ async def run_eval(config: EvalConfig | None = None) -> EvalResult:
     aggregate_metrics = _load_json(resolved["aggregate_metrics_path"])
 
     config_path = os.path.join(run_dir, "eval_config.json") if run_dir else "eval_config.json"
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(params, f, ensure_ascii=False, indent=4)
+
+    def _write_config() -> None:
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(params, f, ensure_ascii=False, indent=4)
+
+    await asyncio.to_thread(_write_config)
 
     return EvalResult(
         benchmark=config.benchmark,

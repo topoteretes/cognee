@@ -4,7 +4,9 @@ per-file metadata (no content hashing here — that is done lazily by
 ``detect_duplicates.hash_files`` so unique large files are not read in full).
 """
 
+import asyncio
 from pathlib import Path
+from typing import Any
 
 from cognee.infrastructure.files.utils.guess_file_type import guess_file_type
 from cognee.infrastructure.files.utils.is_text_content import is_text_content
@@ -101,11 +103,14 @@ async def scan_folder(
             is_code=extension in SUPPORTED_CODE_EXTENSIONS,
         )
 
-        try:
-            with open(file_path, "rb") as file:
-                sample = file.read(_SNIFF_BYTES)
+        def _sniff(path: Path = file_path) -> tuple[bytes, Any]:
+            with open(path, "rb") as file:
+                sample_bytes = file.read(_SNIFF_BYTES)
                 file.seek(0)
-                file_type = guess_file_type(file, file_path.name)
+                return sample_bytes, guess_file_type(file, path.name)
+
+        try:
+            sample, file_type = await asyncio.to_thread(_sniff)
             record.mime_type = file_type.mime
             if not record.extension:
                 record.extension = file_type.extension

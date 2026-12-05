@@ -1,8 +1,9 @@
+import asyncio
 import os
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
@@ -65,6 +66,11 @@ class AudioLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
+    def _prepare(self, file_path: str) -> str:
+        with open(file_path, "rb") as f:
+            file_metadata = get_file_metadata_sync(f)
+        return "text_" + file_metadata["content_hash"] + ".txt"
+
     async def load(self, file_path: str, **kwargs: Any) -> "str | LoaderResult":
         """
         Load and process the audio file.
@@ -85,10 +91,7 @@ class AudioLoader(LoaderInterface):
 
         require_llm_for_media("Audio", "cognee transcribes audio with the LLM before indexing it")
 
-        with open(file_path, "rb") as f:
-            file_metadata = await get_file_metadata(f)
-        # Name ingested file of current loader based on original file content hash
-        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+        storage_file_name = await asyncio.to_thread(self._prepare, file_path)
 
         result = await LLMGateway.create_transcript(file_path)
 

@@ -5,6 +5,7 @@ from web pages using BeautifulSoup or Playwright for JavaScript-rendered pages. 
 supports robots.txt handling, rate limiting, and custom extraction rules.
 """
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -165,35 +166,16 @@ class BeautifulSoupLoader(LoaderInterface):
             },
         }
 
-    async def load(
+    def _parse(
         self,
         file_path: str,
-        extraction_rules: dict[str, Any] | None = None,
-        join_all_matches: bool = False,
-        **kwargs: Any,
-    ) -> "str | LoaderResult":
-        """Load an HTML file, extract content, and save to storage.
-
-        Args:
-            file_path: Path to the HTML file
-            extraction_rules: Dict of CSS selector rules for content extraction
-            join_all_matches: If True, extract all matching elements for each rule
-            **kwargs: Additional arguments
-
-        Returns:
-            Path to the stored extracted text file
-        """
-        if extraction_rules is None:
-            extraction_rules = self._get_default_extraction_rules()
-            logger.info("Using default comprehensive extraction rules for HTML content")
-
-        logger.info(f"Processing HTML file: {file_path}")
-
-        from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-        from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+        extraction_rules: dict[str, Any],
+        join_all_matches: bool,
+    ) -> tuple[str, str]:
+        from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 
         with open(file_path, "rb") as f:
-            file_metadata = await get_file_metadata(f)
+            file_metadata = get_file_metadata_sync(f)
             f.seek(0)
             html = f.read()
 
@@ -234,6 +216,38 @@ class BeautifulSoupLoader(LoaderInterface):
 
         if not full_content:
             logger.warning(f"No content extracted from HTML file: {file_path}")
+
+        return storage_file_name, full_content
+
+    async def load(
+        self,
+        file_path: str,
+        extraction_rules: dict[str, Any] | None = None,
+        join_all_matches: bool = False,
+        **kwargs: Any,
+    ) -> "str | LoaderResult":
+        """Load an HTML file, extract content, and save to storage.
+
+        Args:
+            file_path: Path to the HTML file
+            extraction_rules: Dict of CSS selector rules for content extraction
+            join_all_matches: If True, extract all matching elements for each rule
+            **kwargs: Additional arguments
+
+        Returns:
+            Path to the stored extracted text file
+        """
+        if extraction_rules is None:
+            extraction_rules = self._get_default_extraction_rules()
+            logger.info("Using default comprehensive extraction rules for HTML content")
+
+        logger.info(f"Processing HTML file: {file_path}")
+
+        from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
+
+        storage_file_name, full_content = await asyncio.to_thread(
+            self._parse, file_path, extraction_rules, join_all_matches
+        )
 
         if not kwargs.get("persist", True):
             return full_content

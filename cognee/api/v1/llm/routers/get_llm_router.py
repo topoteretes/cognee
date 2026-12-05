@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import tempfile
@@ -161,8 +162,12 @@ async def upload_to_temp_path(upload: UploadFile):
 
     try:
         raw = await upload.read()
-        with open(temp_path, "wb") as f:
-            f.write(raw)
+
+        def _write_temp() -> None:
+            with open(temp_path, "wb") as f:
+                f.write(raw)
+
+        await asyncio.to_thread(_write_temp)
 
         await upload.seek(0)  # keep UploadFile reusable
         yield temp_path

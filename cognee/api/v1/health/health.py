@@ -169,14 +169,16 @@ class HealthChecker:
             test_id = str(uuid.uuid4())
             # Test storage accessibility - for local storage, just check directory exists
             if provider == "local":
-                os.makedirs(base_config.data_root_directory, exist_ok=True)
-                # Simple write/read test
-                test_file = os.path.join(
-                    base_config.data_root_directory, f"health_check_test_{test_id}"
-                )
-                with open(test_file, "w") as f:
-                    f.write("test")
-                os.remove(test_file)
+                def _probe_local_storage() -> None:
+                    os.makedirs(base_config.data_root_directory, exist_ok=True)
+                    test_file = os.path.join(
+                        base_config.data_root_directory, f"health_check_test_{test_id}"
+                    )
+                    with open(test_file, "w") as f:
+                        f.write("test")
+                    os.remove(test_file)
+
+                await asyncio.to_thread(_probe_local_storage)
             else:
                 # For object storage (S3, Azure), store and remove through the backend
                 test_path = f"health_check_test_{test_id}"

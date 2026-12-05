@@ -177,8 +177,11 @@ Subcommands:
 
             output = json.dumps(graph, indent=2, default=str)
             if args.output:
-                with open(args.output, "w", encoding="utf-8") as f:
-                    f.write(output)
+                def _write_graph() -> None:
+                    with open(args.output, "w", encoding="utf-8") as f:
+                        f.write(output)
+
+                await asyncio.to_thread(_write_graph)
                 fmt.success(f"Graph exported to {args.output}")
             else:
                 fmt.echo(output)

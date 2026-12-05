@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 from cognee.eval_framework.answer_generation.answer_generation_executor import (
@@ -38,9 +39,12 @@ async def run_question_answering(
 ) -> list[dict]:
     if params.get("answering_questions"):
         logger.info("Question answering started...")
-        try:
+        def _load_questions():
             with open(params["questions_path"], "r", encoding="utf-8") as f:
-                questions = json.load(f)
+                return json.load(f)
+
+        try:
+            questions = await asyncio.to_thread(_load_questions)
         except FileNotFoundError:
             raise FileNotFoundError(f"Could not find the file: {params['questions_path']}")
         except json.JSONDecodeError as e:
@@ -61,8 +65,11 @@ async def run_question_answering(
                     system_prompt_path=system_prompt, top_k=top_k
                 ),
             )
-        with open(params["answers_path"], "w", encoding="utf-8") as f:
-            json.dump(answers, f, ensure_ascii=False, indent=4)
+        def _write_answers() -> None:
+            with open(params["answers_path"], "w", encoding="utf-8") as f:
+                json.dump(answers, f, ensure_ascii=False, indent=4)
+
+        await asyncio.to_thread(_write_answers)
 
         await create_and_insert_answers_table(answers)
         logger.info("Question answering End...")
