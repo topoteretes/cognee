@@ -7,6 +7,7 @@ from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.settings import get_current_settings
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import pipeline_kind_for_name
 from cognee.shared.utils import (
     send_telemetry,
     telemetry_exception_properties,
@@ -122,6 +123,7 @@ def pipeline_run_telemetry_properties(
     pipeline_run_id,
     tenant_id,
     *,
+    actual_pipeline_name: str | None = None,
     recovered: bool = False,
     graph_extractor: str | None = None,
     llm_config=None,
@@ -129,6 +131,14 @@ def pipeline_run_telemetry_properties(
 ) -> dict:
     """Shared properties for pipeline run and item events.
 
+    ``pipeline_name`` is the pipeline id, not the readable name: run emitters
+    pass the uuid5 ``generate_pipeline_id`` returns, and the warehouse's
+    history depends on it staying that way. ``actual_pipeline_name`` is the
+    readable name the caller knows (``run_tasks``' argument, the item path's
+    argument, the run row's ``pipeline_name``); it is only mapped to the
+    closed ``pipeline_kind`` label, never sent as-is, so a custom pipeline
+    cannot leak a free-form name into telemetry. When the caller passes none,
+    the kind is ``"other"``.
     ``pipeline_run_id`` is the run's random UUID (``generate_pipeline_run_id``):
     the join key between a run's Started event and its terminal one, without
     which the warehouse can only compare counts. Startup recovery
@@ -140,6 +150,7 @@ def pipeline_run_telemetry_properties(
     """
     properties = {
         "pipeline_name": str(pipeline_name),
+        "pipeline_kind": pipeline_kind_for_name(actual_pipeline_name),
         "cognee_version": "unknown" if recovered else cognee_version,
         "tenant_id": tenant_label(tenant_id),
     }
@@ -164,6 +175,7 @@ async def run_tasks_with_telemetry(
         pipeline_name,
         ctx.pipeline_run_id if ctx else None,
         user.tenant_id,
+        actual_pipeline_name=pipeline_name,
         graph_extractor=ctx.extras.get("graph_extractor") if ctx else None,
     ) | data_item_telemetry_properties(data)
 

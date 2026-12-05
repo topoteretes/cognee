@@ -45,7 +45,7 @@ from cognee.shared.logging_utils import get_logger
 logger = get_logger()
 
 # Bump on any change to the schemas below; sent with every cloud event.
-CLOUD_SCHEMA_VERSION = 1
+CLOUD_SCHEMA_VERSION = 2
 
 
 def apply_cloud_contract(event_name: str, properties: dict) -> dict | None:
@@ -226,6 +226,14 @@ class ProviderSettings(CloudModel):
 
 class PipelineRunEvent(CloudEvent):
     pipeline_name: _Uuid | None = None  # the pipeline id, not the readable name
+    # Closed kind of the readable pipeline name (see pipeline_kind_for_name in
+    # cognee.shared.pipeline_names); the run's own name is never sent as-is.
+    pipeline_kind: (
+        Literal[
+            "add_pipeline", "indexing_pipeline", "cognify_pipeline", "code_graph_pipeline", "other"
+        ]
+        | None
+    ) = None
     pipeline_run_id: _Uuid | None = None
     pipeline_event_scope: Literal["run"] | None = None
     llm: LlmSettings | None = None
