@@ -56,6 +56,7 @@ from cognee.infrastructure.databases.provenance.source_refs import (
 )
 from cognee.infrastructure.databases.relational import get_relational_config
 from cognee.infrastructure.engine import DataPoint
+from cognee.modules.engine.utils import generate_edge_object_id
 from cognee.modules.storage.utils import JSONEncoder
 from cognee.shared.logging_utils import get_logger
 
@@ -1053,6 +1054,126 @@ class PostgresDemoAdapter(GraphDBInterface):
             )
             await session.commit()
         return True
+
+    async def get_node_feedback_weights(self, node_ids: list[str]) -> dict[str, float]:
+        """The stored ``feedback_weight`` of each given node that exists."""
+        valid_node_ids = [
+            node_id for node_id in node_ids or [] if isinstance(node_id, str) and node_id
+        ]
+        if not valid_node_ids:
+            return {}
+        result: dict[str, float] = {}
+        for node in await self.get_nodes(valid_node_ids):
+            node_id = node.get("id")
+            if not isinstance(node_id, str):
+                continue
+            try:
+                result[node_id] = float(node.get("feedback_weight", 0.5))
+            except (TypeError, ValueError):
+                result[node_id] = 0.5
+        return result
+
+    async def set_node_feedback_weights(
+        self, node_feedback_weights: dict[str, float]
+    ) -> dict[str, bool]:
+        """Merge a ``feedback_weight`` into each given node's properties."""
+        result: dict[str, bool] = {}
+        for node_id, weight in (node_feedback_weights or {}).items():
+            if not isinstance(node_id, str) or not node_id:
+                result[node_id] = False
+                continue
+            result[node_id] = await self.update_node(node_id, {"feedback_weight": float(weight)})
+        return result
+
+    async def get_node_truth_state(self, node_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """The ``truth_alignment`` and ``truth_epoch`` of each given node that exists."""
+        valid_node_ids = [
+            node_id for node_id in node_ids or [] if isinstance(node_id, str) and node_id
+        ]
+        if not valid_node_ids:
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        for node in await self.get_nodes(valid_node_ids):
+            node_id = node.get("id")
+            if not isinstance(node_id, str):
+                continue
+            value = node.get("truth_alignment", [])
+            alignment = list(value) if isinstance(value, (list, tuple)) else []
+            epoch = node.get("truth_epoch")
+            try:
+                truth_epoch = int(epoch) if epoch is not None else None
+            except (TypeError, ValueError):
+                truth_epoch = None
+            result[node_id] = {"truth_alignment": alignment, "truth_epoch": truth_epoch}
+        return result
+
+    async def set_node_truth_state(
+        self, node_truth_state: dict[str, dict[str, Any]]
+    ) -> dict[str, bool]:
+        """Merge ``truth_alignment`` and ``truth_epoch`` into each given node."""
+        result: dict[str, bool] = {}
+        for node_id, state in (node_truth_state or {}).items():
+            if not isinstance(node_id, str) or not node_id or not isinstance(state, dict):
+                result[node_id] = False
+                continue
+            values: dict[str, Any] = {"truth_alignment": list(state.get("truth_alignment") or [])}
+            if state.get("truth_epoch") is not None:
+                values["truth_epoch"] = int(state["truth_epoch"])
+            result[node_id] = await self.update_node(node_id, values)
+        return result
+
+    async def _edges_by_object_ids(
+        self, session: AsyncSession, edge_object_ids: set[str]
+    ) -> dict[str, tuple[str, str, str, dict]]:
+        """The edges whose ``edge_object_id`` is in the set, keyed by that id.
+
+        ``edge_object_id`` is derived from an edge's ends and relationship name, so an
+        edge written without it still matches its generated id.
+        """
+        found = {}
+        for source_id, target_id, relationship_name, properties in await self._edges_where(
+            session, "true", {}
+        ):
+            object_id = properties.get("edge_object_id") or generate_edge_object_id(
+                source_id, target_id, relationship_name
+            )
+            if isinstance(object_id, str) and object_id in edge_object_ids:
+                found[object_id] = (source_id, target_id, relationship_name, properties)
+        return found
+
+    async def get_edge_feedback_weights(self, edge_object_ids: list[str]) -> dict[str, float]:
+        """The stored ``feedback_weight`` of each edge of the given edge_object_ids."""
+        requested = {eid for eid in edge_object_ids or [] if isinstance(eid, str) and eid}
+        if not requested:
+            return {}
+        async with self._read_session() as session:
+            edges = await self._edges_by_object_ids(session, requested)
+        result: dict[str, float] = {}
+        for object_id, (_, _, _, properties) in edges.items():
+            try:
+                result[object_id] = float(properties.get("feedback_weight", 0.5))
+            except (TypeError, ValueError):
+                result[object_id] = 0.5
+        return result
+
+    async def set_edge_feedback_weights(
+        self, edge_feedback_weights: dict[str, float]
+    ) -> dict[str, bool]:
+        """Rewrite each edge of the given edge_object_ids with its new ``feedback_weight``."""
+        requested = {eid for eid in edge_feedback_weights or {} if isinstance(eid, str) and eid}
+        if not requested:
+            return {eid: False for eid in (edge_feedback_weights or {})}
+        async with self._write_session() as session:
+            edges = await self._edges_by_object_ids(session, requested)
+            rows: dict[tuple[str, str, str], dict] = {}
+            for object_id, (source_id, target_id, relationship_name, properties) in edges.items():
+                updated = dict(properties)
+                updated["feedback_weight"] = float(edge_feedback_weights[object_id])
+                rows[_edge_row_key((source_id, target_id, relationship_name))] = updated
+            if rows:
+                await self._write_edges(session, rows, None, None)
+                await session.commit()
+        return {eid: eid in edges for eid in edge_feedback_weights}
 
     async def delete_node(self, node_id: str) -> None:
         """Delete one node. Delegates to delete_nodes."""

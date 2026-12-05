@@ -25,6 +25,7 @@ from cognee.infrastructure.databases.provenance import (
     make_chunk_source_ref_key,
     make_source_ref_key,
 )
+from cognee.modules.engine.utils import generate_edge_object_id
 from cognee.tests.utils.assert_bounded_neighborhood_contract import (
     assert_bounded_neighborhood_contract,
 )
@@ -1194,3 +1195,69 @@ async def test_edge_texts_in_use_on_a_database_that_is_not_utf8(adapter, encodin
         async with adapter.engine.connect() as connection:
             autocommit = await connection.execution_options(isolation_level="AUTOCOMMIT")
             await autocommit.execute(text(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
+
+
+# -- Tests: feedback weights and truth state --
+
+
+@pytest.mark.asyncio
+async def test_node_feedback_weights_round_trip(adapter):
+    await adapter.add_nodes(
+        [
+            _FakeDataPoint(id="fw1", name="A", type="T"),
+            _FakeDataPoint(id="fw2", name="B", type="T"),
+        ]
+    )
+
+    assert await adapter.get_node_feedback_weights(["fw1", "missing"]) == {"fw1": 0.5}
+
+    assert await adapter.set_node_feedback_weights({"fw1": 0.9, "missing": 0.1}) == {
+        "fw1": True,
+        "missing": False,
+    }
+    assert await adapter.get_node_feedback_weights(["fw1", "fw2", "missing"]) == {
+        "fw1": 0.9,
+        "fw2": 0.5,
+    }
+
+
+@pytest.mark.asyncio
+async def test_node_truth_state_round_trip(adapter):
+    await adapter.add_node(_FakeDataPoint(id="ts1", name="A", type="T"))
+    state = {"truth_alignment": [0.2, 0.8], "truth_epoch": 3}
+
+    assert await adapter.get_node_truth_state(["ts1"]) == {
+        "ts1": {"truth_alignment": [], "truth_epoch": None}
+    }
+
+    assert await adapter.set_node_truth_state({"ts1": state, "missing": state}) == {
+        "ts1": True,
+        "missing": False,
+    }
+    assert await adapter.get_node_truth_state(["ts1", "missing"]) == {"ts1": state}
+
+
+@pytest.mark.asyncio
+async def test_edge_feedback_weights_round_trip(adapter):
+    await adapter.add_nodes(
+        [
+            _FakeDataPoint(id="ef1", name="A", type="T"),
+            _FakeDataPoint(id="ef2", name="B", type="T"),
+        ]
+    )
+    await adapter.add_edges([("ef1", "ef2", "R", {"since": 2020})])
+
+    edge_object_id = generate_edge_object_id("ef1", "ef2", "R")
+
+    assert await adapter.get_edge_feedback_weights([edge_object_id, "missing"]) == {
+        edge_object_id: 0.5
+    }
+
+    assert await adapter.set_edge_feedback_weights({edge_object_id: 0.7, "missing": 0.1}) == {
+        edge_object_id: True,
+        "missing": False,
+    }
+    assert await adapter.get_edge_feedback_weights([edge_object_id]) == {edge_object_id: 0.7}
+
+    edge = await adapter.get_edges("ef1")
+    assert edge[0][1] == "R"
