@@ -28,6 +28,10 @@ class Edge(BaseModel, Generic[Source, Target, RelationshipType]):
     ``to_properties`` is the storage property bag: every set metadata field, endpoints
     excluded.
 
+    ``state`` is the value or status the source gives the target ("900 seconds",
+    "removed"). Cognify sets it on a chunk's ``contains`` edge from ``Node.state``, and
+    conflict review compares the states different documents give one entity.
+
     The tuple spelling is the older form, still supported:
 
     Example:
@@ -54,6 +58,7 @@ class Edge(BaseModel, Generic[Source, Target, RelationshipType]):
     weights: dict[str, float] | None = None
     properties: dict[str, Any] | None = None
     edge_text: str | None = None
+    state: str | None = None
 
     @model_validator(mode="before")
     @classmethod

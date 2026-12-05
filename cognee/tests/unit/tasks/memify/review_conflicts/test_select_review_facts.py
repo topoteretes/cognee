@@ -6,6 +6,7 @@ import pytest
 
 from cognee.tasks.memify.review_conflicts.select_review_facts import (
     find_fact_comparisons,
+    find_state_groups,
     find_statement_pairs,
     find_value_groups,
 )
@@ -80,6 +81,73 @@ def test_paired_statements(scope, case, paired):
     if case == "one document":
         scope.facts["e2"]["sources"][0]["data_id"] = "doc-e1"
     assert find_statement_pairs(scope.facts).get("acme") == ([{"e1", "e2"}] if paired else None)
+
+
+def _stated(fact_id, state, text="Acme's upload limit"):
+    """A chunk statement about Acme that gives it a state."""
+    statement = fact(fact_id, "acme", "2026-01-10", relationship="contains", text=text)
+    if state is not None:
+        statement["properties"]["state"] = state
+    return statement
+
+
+@pytest.mark.parametrize(
+    "case, grouped",
+    [
+        ("different states", True),
+        ("no word in common", True),
+        ("same state, written differently", False),
+        ("one document", False),
+        ("one statement gives no state", False),
+    ],
+)
+def test_state_groups(scope, case, grouped):
+    scope.facts = {"e1": _stated("e1", "20 MB"), "e2": _stated("e2", "50 MB")}
+    if case == "no word in common":
+        # Statement pairs need shared words and a figure; states need neither.
+        scope.facts = {
+            "e1": _stated("e1", "removed", "Setting it now fails at startup"),
+            "e2": _stated("e2", "supported", "Cloud deployments still use it"),
+        }
+        assert find_statement_pairs(scope.facts) == {}
+    elif case == "same state, written differently":
+        scope.facts["e2"] = _stated("e2", " 20  mb. ")
+    elif case == "one document":
+        scope.facts["e2"]["sources"][0]["data_id"] = "doc-e1"
+    elif case == "one statement gives no state":
+        scope.facts["e2"] = _stated("e2", None)
+    assert find_state_groups(scope.facts).get("acme") == ([{"e1", "e2"}] if grouped else None)
+
+
+def test_a_state_group_holds_the_statements_that_agree_too(scope):
+    # e3 repeats e1's state from a third document: its date helps order the two values.
+    scope.facts = {
+        "e1": _stated("e1", "20 MB"),
+        "e2": _stated("e2", "50 MB"),
+        "e3": _stated("e3", "20 MB"),
+        "e4": _stated("e4", None),
+    }
+    assert find_state_groups(scope.facts) == {"acme": [{"e1", "e2", "e3"}]}
+
+
+def test_a_state_group_makes_its_entity_a_subject_and_fills_its_section(scope):
+    scope.facts = {"e1": _stated("e1", "removed"), "e2": _stated("e2", "supported")}
+    prompt = build_prompt(scope, ["acme"])
+    assert prompt.shown_facts == {"acme": ["e1", "e2"]}
+
+
+def test_a_watermarked_state_group_is_shown_only_when_it_holds_a_new_statement(scope):
+    scope.since = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    scope.facts = {"e1": _stated("e1", "removed"), "e2": _stated("e2", "supported")}
+    # A claim written since the last review makes Acme a touched entity with new facts.
+    scope.facts["e3"] = fact("e3", "bob", "2026-09-02")
+    scope.facts["e3"]["observed_at"] = datetime(2026, 9, 2, tzinfo=timezone.utc)
+    comparisons = find_fact_comparisons(scope.facts, scope.nodes, scope.since)
+    assert comparisons.state_groups == {}
+
+    scope.facts["e2"]["observed_at"] = datetime(2026, 9, 2, tzinfo=timezone.utc)
+    comparisons = find_fact_comparisons(scope.facts, scope.nodes, scope.since)
+    assert comparisons.state_groups == {"acme": [{"e1", "e2"}]}
 
 
 def test_watermarked_subject_without_new_facts_shows_its_whole_section(scope):

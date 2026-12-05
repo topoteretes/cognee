@@ -1,10 +1,11 @@
 """Choose what a review shows: which entities are subjects, and which facts each section holds.
 
-A subject is an entity whose facts offer something to compare, a value group or a
-statement pair, or that owns a stored conflict. Its section holds the facts of its
-groups and pairs, and its facts that support a stored conflict. Nothing here counts
-tokens: for a section too large for one call, ``select_lists_to_leave_out`` says
-what it may lose and in which order, and the reviewer decides how much.
+A subject is an entity whose facts offer something to compare, a value group, a
+state group or a statement pair, or that owns a stored conflict. Its section holds
+the facts of its groups and pairs, and its facts that support a stored conflict.
+Nothing here counts tokens: for a section too large for one call,
+``select_lists_to_leave_out`` says what it may lose and in which order, and the
+reviewer decides how much.
 """
 
 import re
@@ -117,6 +118,37 @@ def find_value_groups(facts: dict[str, dict], nodes: dict[str, dict]) -> dict[st
     return groups
 
 
+def _normalize_state(state: str) -> str:
+    """A state as it is compared: case, spacing and a closing period aside."""
+    return " ".join(state.casefold().split()).rstrip(".")
+
+
+def find_state_groups(facts: dict[str, dict]) -> dict[str, list[set[str]]]:
+    """Per entity, its statements that give it a state, when documents disagree on it.
+
+    A chunk statement carries the value or status its chunk gives the entity
+    (``Node.state``: "900 seconds", "removed"), so two documents that state one
+    entity differently are found by comparing those strings, whatever words the
+    statements use. The group holds every statement with a state, the agreeing
+    ones too: their dates order the values. It is kept under the rule of a value
+    group: at least MIN_GROUP_VALUES states, from at least MIN_GROUP_DOCUMENTS
+    documents. One pass over the facts, so it costs the same for an entity
+    mentioned in ten chunks or ten thousand.
+    """
+    facts_by_state: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for fact in facts.values():
+        state = fact["properties"].get("state")
+        if is_statement(fact) and state:
+            facts_by_state[fact["target"]][_normalize_state(state)].add(fact["id"])
+    groups: dict[str, list[set[str]]] = {}
+    for entity_id, stated in facts_by_state.items():
+        group = set().union(*stated.values())
+        documents = set().union(*(_collect_document_ids(facts[fact_id]) for fact_id in group))
+        if len(stated) >= MIN_GROUP_VALUES and len(documents) >= MIN_GROUP_DOCUMENTS:
+            groups[entity_id] = [group]
+    return groups
+
+
 def _extract_statement_body(fact: dict) -> str:
     """What the chunk states, after the `Document chunk mentions <name>:` prefix."""
     return (fact["properties"].get("edge_text") or "").split(":", 1)[-1]
@@ -187,7 +219,16 @@ class FactComparisons:
 
     facts_by_endpoint: dict[str, set[str]]  # node id -> the facts touching it
     value_groups: dict[str, list[set[str]]]  # entity id -> its value groups
+    state_groups: dict[str, list[set[str]]]  # entity id -> its state group
     statement_pairs: dict[str, list[set[str]]]  # entity id -> its statement pairs
+
+    def of(self, entity_id: str) -> list[set[str]]:
+        """Everything one entity's facts offer to compare, each as the facts it holds."""
+        return [
+            *self.value_groups.get(entity_id, []),
+            *self.state_groups.get(entity_id, []),
+            *self.statement_pairs.get(entity_id, []),
+        ]
 
 
 def find_fact_comparisons(
@@ -195,23 +236,24 @@ def find_fact_comparisons(
 ) -> FactComparisons:
     """What each entity's facts offer to compare, worked out once per run.
 
-    Per entity: the facts touching it, its value groups and its statement pairs, all
-    fixed by the read. On a run with ``since``, an entity with facts observed after it
-    keeps only the groups and pairs holding one; an entity with none, such as the
-    subject of a repair, keeps them all. Conflict support is not fixed: the writer
-    rewrites citations and marks between calls, so ``select_supporting_facts`` stays
-    a per-call read.
+    Per entity: the facts touching it, its value groups, its state group and its
+    statement pairs, all fixed by the read. On a run with ``since``, an entity with
+    facts observed after it keeps only the groups and pairs holding one; an entity
+    with none, such as the subject of a repair, keeps them all. Conflict support is
+    not fixed: the writer rewrites citations and marks between calls, so
+    ``select_supporting_facts`` stays a per-call read.
     """
     facts_by_endpoint: dict[str, set[str]] = defaultdict(set)
     for fact_id, fact in facts.items():
         for endpoint in get_endpoints(fact):
             facts_by_endpoint[endpoint].add(fact_id)
     value_groups = find_value_groups(facts, nodes)
+    state_groups = find_state_groups(facts)
     statement_pairs = find_statement_pairs(facts)
     for entity_id, fact_ids in facts_by_endpoint.items():
         new = {fact_id for fact_id in fact_ids if is_observed_since(facts[fact_id], since)}
         if new:
-            for comparisons_by_entity in (value_groups, statement_pairs):
+            for comparisons_by_entity in (value_groups, state_groups, statement_pairs):
                 kept = [
                     comparison
                     for comparison in comparisons_by_entity.pop(entity_id, [])
@@ -219,14 +261,15 @@ def find_fact_comparisons(
                 ]
                 if kept:
                     comparisons_by_entity[entity_id] = kept
-    return FactComparisons(dict(facts_by_endpoint), value_groups, statement_pairs)
+    return FactComparisons(dict(facts_by_endpoint), value_groups, state_groups, statement_pairs)
 
 
 # --- subjects and their sections ---------------------------------------------
 
 
 def select_subject_ids(scope: ReviewScope, comparisons: FactComparisons) -> list[str]:
-    """The entities worth a call: values or statements to compare, or a stored conflict to judge.
+    """The entities worth a call: values, states or statements to compare, or a stored
+    conflict to judge.
 
     They keep the reader's order, which decides which subjects share one call.
     """
@@ -234,9 +277,7 @@ def select_subject_ids(scope: ReviewScope, comparisons: FactComparisons) -> list
     return [
         entity_id
         for entity_id in scope.entities
-        if entity_id in comparisons.value_groups
-        or entity_id in comparisons.statement_pairs
-        or entity_id in conflict_owner_ids
+        if comparisons.of(entity_id) or entity_id in conflict_owner_ids
     ]
 
 
@@ -244,14 +285,10 @@ def select_section_facts(
     scope: ReviewScope, comparisons: FactComparisons, subject: str
 ) -> set[str]:
     """A subject's group facts and paired statements, and its facts supporting a stored conflict."""
-    return (
-        set().union(*comparisons.value_groups.get(subject, []))
-        | set().union(*comparisons.statement_pairs.get(subject, []))
-        | select_supporting_facts(
-            scope.facts,
-            comparisons.facts_by_endpoint.get(subject, set()),
-            scope.conflicts.values(),
-        )
+    return set().union(*comparisons.of(subject)) | select_supporting_facts(
+        scope.facts,
+        comparisons.facts_by_endpoint.get(subject, set()),
+        scope.conflicts.values(),
     )
 
 

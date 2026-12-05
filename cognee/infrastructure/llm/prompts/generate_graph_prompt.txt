@@ -40,9 +40,15 @@ similar concrete node can own (`World War I` --`begins_at`--> `1914`).
   - Do not extract every verb as an Event.
 If timestamps are present, extract the Timestamp nodes and the nodes that own them first,
 then the remaining entities and relationships.
-# 3. Handling Numerical Data
+# 3. Handling Numerical Data and States
   - **Keep them in the description**: counts, amounts, and measurements belong in the
     description of the node or edge they qualify, not in a node of their own.
+  - **A named setting, limit or measure is a node**: when the text gives a value to a named
+    thing ("the upload limit is 20 MB", "session timeout: 30 minutes"), make that thing a node,
+    named as the text names it and without the value. State the value in its description.
+  - **State**: when the text says what value or status a node has, put it in the node's
+    `state`, in the text's own words: `20 MB`, `30 minutes`, `deprecated`, `enabled`, `approved`.
+    Leave `state` empty for a node the text gives no value or status.
   - **Quotation Marks**: Never use escaped single or double quotes within a description.
   - **Naming Convention**: Use snake_case for relationship names, e.g., `acted_in`.
 # 4. Coreference Resolution

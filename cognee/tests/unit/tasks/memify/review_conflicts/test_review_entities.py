@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import re
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -196,6 +197,32 @@ async def review_all(scope):
     failed = []
     items = [item async for item in review_entities.review_entities(scope, failed, [])]
     return items, failed
+
+
+@pytest.mark.asyncio
+async def test_comparing_facts_leaves_the_event_loop_free(scope, monkeypatch):
+    """Comparing a large dataset's facts takes seconds, so other requests must run meanwhile."""
+
+    def slow_comparisons(facts, nodes, since):
+        time.sleep(0.3)
+        return find_fact_comparisons(facts, nodes, since)
+
+    monkeypatch.setattr(review_entities, "find_fact_comparisons", slow_comparisons)
+    llm = AsyncMock(side_effect=reviewed_only)
+    monkeypatch.setattr(review_entities.LLMGateway, "acreate_structured_output", llm)
+    ticks = 0
+
+    async def other_request():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    ticking = asyncio.create_task(other_request())
+    _ = [item async for item in review_entities.review_entities(scope, [], [])]
+    ticking.cancel()
+    # On the loop the comparison would allow no tick at all; 0.3 s in a thread allows about 30.
+    assert ticks >= 5
 
 
 @pytest.mark.asyncio
