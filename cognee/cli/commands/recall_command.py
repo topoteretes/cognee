@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import json
 
 import cognee.cli.echo as fmt
 from cognee.cli import DEFAULT_DOCS_URL
@@ -16,7 +15,7 @@ from cognee.cli.config import (
 )
 from cognee.cli.exceptions import CliCommandException, CliCommandInnerException
 from cognee.cli.hints import hint_recall_empty
-from cognee.cli.recall_output import print_recall_results
+from cognee.cli.recall_output import entry_text, print_recall_results, results_as_json
 from cognee.cli.reference import SupportsCliCommand
 
 
@@ -85,6 +84,14 @@ With --query-type CODE, --code-query selects the code-graph operation and
             default="pretty",
             help="Output format (default: pretty)",
         )
+        parser.add_argument(
+            "--include-references",
+            action="store_true",
+            help=(
+                "Attach the source references the answer was built from. "
+                "The references are appended to the answer as an Evidence block."
+            ),
+        )
         add_code_arguments(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
@@ -109,14 +116,23 @@ With --query-type CODE, --code-query selects the code-graph operation and
             # results once the resolved search type is known.
             effective_query_type = args.query_type or AUTO_QUERY_TYPE
 
+            # In the JSON output the document is the whole of stdout, so the
+            # progress line goes to stderr: a script that pipes the output
+            # into a JSON parser gets the document, not a banner above it.
+            progress_to_stderr = args.output_format == "json"
+
             if session_only:
-                fmt.echo(f"Searching session '{args.session_id}': '{args.query_text}'")
+                fmt.echo(
+                    f"Searching session '{args.session_id}': '{args.query_text}'",
+                    err=progress_to_stderr,
+                )
             else:
                 datasets_msg = (
                     f" in datasets {args.datasets}" if args.datasets else " across all datasets"
                 )
                 fmt.echo(
-                    f"Recalling: '{args.query_text}' (type: {effective_query_type}){datasets_msg}"
+                    f"Recalling: '{args.query_text}' (type: {effective_query_type}){datasets_msg}",
+                    err=progress_to_stderr,
                 )
 
             async def run_recall():
@@ -130,6 +146,7 @@ With --query-type CODE, --code-query selects the code-graph operation and
                         "datasets": args.datasets,
                         "top_k": args.top_k,
                         "system_prompt_path": (args.system_prompt or "answer_simple_question.txt"),
+                        "include_references": getattr(args, "include_references", False),
                         **session_kwargs,
                     }
                     if args.query_type is not None:
@@ -146,10 +163,10 @@ With --query-type CODE, --code-query selects the code-graph operation and
             results = asyncio.run(run_recall())
 
             if args.output_format == "json":
-                fmt.echo(json.dumps(results, indent=2, default=str))
+                fmt.echo(results_as_json(results))
             elif args.output_format == "simple":
                 for i, result in enumerate(results, 1):
-                    fmt.echo(f"{i}. {result}")
+                    fmt.echo(f"{i}. {entry_text(result)}")
             else:
                 if not results:
                     fmt.warning("No results found for your query.")
