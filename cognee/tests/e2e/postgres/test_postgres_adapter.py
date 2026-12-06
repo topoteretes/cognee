@@ -26,6 +26,7 @@ from cognee.infrastructure.databases.provenance import (
     make_source_ref_key,
 )
 from cognee.modules.engine.utils import generate_edge_object_id
+from cognee.modules.graph.utils.prepare_edges_for_storage import ensure_default_edge_properties
 from cognee.tests.utils.assert_bounded_neighborhood_contract import (
     assert_bounded_neighborhood_contract,
 )
@@ -1245,9 +1246,11 @@ async def test_edge_feedback_weights_round_trip(adapter):
             _FakeDataPoint(id="ef2", name="B", type="T"),
         ]
     )
-    await adapter.add_edges([("ef1", "ef2", "R", {"since": 2020})])
+    edges = ensure_default_edge_properties([("ef1", "ef2", "R", {"since": 2020})])
+    await adapter.add_edges(edges)
 
-    edge_object_id = generate_edge_object_id("ef1", "ef2", "R")
+    edge_object_id = edges[0][3]["edge_object_id"]
+    assert edge_object_id == generate_edge_object_id("ef1", "ef2", "R")
 
     assert await adapter.get_edge_feedback_weights([edge_object_id, "missing"]) == {
         edge_object_id: 0.5
@@ -1261,3 +1264,48 @@ async def test_edge_feedback_weights_round_trip(adapter):
 
     edge = await adapter.get_edges("ef1")
     assert edge[0][1] == "R"
+
+
+@pytest.mark.asyncio
+async def test_learned_properties_survive_re_add(adapter):
+    """Weights and truth state set by improve() survive the element being written again."""
+    await adapter.add_node(_FakeDataPoint(id="ln1", name="TechCorp", type="Entity"))
+    assert await adapter.set_node_feedback_weights({"ln1": 0.9}) == {"ln1": True}
+    assert await adapter.set_node_truth_state(
+        {"ln1": {"truth_alignment": [1.0, 0.0], "truth_epoch": 3}}
+    ) == {"ln1": True}
+
+    await adapter.add_node(_FakeDataPoint(id="ln1", name="TechCorp", type="Entity"))
+    await adapter.add_node(
+        _FakeDataPoint(id="ln1", name="TechCorp", type="Entity", description="new text")
+    )
+
+    assert await adapter.get_node_feedback_weights(["ln1"]) == {"ln1": 0.9}
+    assert await adapter.get_node_truth_state(["ln1"]) == {
+        "ln1": {"truth_alignment": [1.0, 0.0], "truth_epoch": 3}
+    }
+    assert (await adapter.get_node("ln1"))["description"] == "new text"
+
+
+@pytest.mark.asyncio
+async def test_learned_edge_weight_survives_re_add(adapter):
+    await adapter.add_nodes(
+        [
+            _FakeDataPoint(id="le1", name="A", type="T"),
+            _FakeDataPoint(id="le2", name="B", type="T"),
+        ]
+    )
+    edge = ensure_default_edge_properties([("le1", "le2", "R", {"edge_text": "first"})])
+    edge_object_id = edge[0][3]["edge_object_id"]
+    await adapter.add_edges(edge)
+    assert await adapter.set_edge_feedback_weights({edge_object_id: 0.8}) == {edge_object_id: True}
+
+    await adapter.add_edges(
+        ensure_default_edge_properties([("le1", "le2", "R", {"edge_text": "second"})])
+    )
+    assert await adapter.get_edge_feedback_weights([edge_object_id]) == {edge_object_id: 0.8}
+
+    await adapter.add_edge(
+        "le1", "le2", "R", ensure_default_edge_properties([("le1", "le2", "R", {})])[0][3]
+    )
+    assert await adapter.get_edge_feedback_weights([edge_object_id]) == {edge_object_id: 0.8}

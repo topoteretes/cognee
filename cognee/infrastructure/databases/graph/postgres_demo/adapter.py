@@ -339,6 +339,13 @@ def ref_pairs(
     return [(row_id, keys[row]) for row, row_id in row_ids.items()]
 
 
+# Properties ``improve()`` learns on an element that a DataPoint only ever carries
+# the default of: a write of an element that is already stored keeps the stored
+# values, the way LadybugAdapter's ``_with_learned`` keeps them.
+LEARNED_NODE_PROPERTIES = ("feedback_weight", "truth_alignment", "truth_epoch")
+LEARNED_EDGE_PROPERTIES = ("feedback_weight",)
+
+
 def _edge_row_key(edge: tuple) -> tuple[str, str, Any]:
     """An edge's (source, target, relationship) as the adapter keys it."""
     source_id, target_id, relationship_name = edge
@@ -503,6 +510,12 @@ _UPSERT_EDGES = text("""
 """)
 _SELECT_EDGE_IDS = text("""
     SELECT e.id, w.s AS source, w.t AS target, w.r AS name FROM unnest(
+        CAST(:sources AS int8[]), CAST(:targets AS int8[]), CAST(:names AS text[])
+    ) AS w(s, t, r)
+    JOIN kg_edge e ON e.source_id = w.s AND e.target_id = w.t AND e.relationship_name = w.r
+""")
+_SELECT_EDGE_PROPS = text("""
+    SELECT w.s AS source, w.t AS target, w.r AS name, e.props FROM unnest(
         CAST(:sources AS int8[]), CAST(:targets AS int8[]), CAST(:names AS text[])
     ) AS w(s, t, r)
     JOIN kg_edge e ON e.source_id = w.s AND e.target_id = w.t AND e.relationship_name = w.r
@@ -773,6 +786,14 @@ class PostgresDemoAdapter(GraphDBInterface):
                 if self.schema:
                     await _require_schema(connection, self.schema)
                 await connection.run_sync(_meta.create_all, checkfirst=True)
+                # Edges are looked up by their object id on feedback writes. ``create_all``
+                # only makes indexes with a table it creates, so this one is made on its own.
+                await connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS kg_edge_object_id_idx "
+                        "ON kg_edge ((props->>'edge_object_id'))"
+                    )
+                )
                 # Neither the previous layout's tables nor the mark: a schema this adapter
                 # is the first to open.
                 if not (await connection.execute(_LAYOUT_TABLES)).scalars().all():
@@ -886,17 +907,26 @@ class PostgresDemoAdapter(GraphDBInterface):
         plans = []
         for uid, node in incoming.items():
             node_type = types[node.class_key]
-            row = rebuilt_properties.split_node(
-                node.properties, node_type.text_field, node_type.defaults
-            )
             record = stored.get(uid)
+            properties = node.properties
+            if record is not None and not replace:
+                learned = {
+                    key: record.properties[key]
+                    for key in LEARNED_NODE_PROPERTIES
+                    if key in record.properties
+                }
+                if learned:
+                    properties = {**properties, **learned}
+            row = rebuilt_properties.split_node(
+                properties, node_type.text_field, node_type.defaults
+            )
             plans.append(
                 _NodePlan(
                     uid=uid,
                     row=row,
                     node_type=node_type,
                     record=record,
-                    rewrite=record is None or replace or self._differs(record, node.properties),
+                    rewrite=record is None or replace or self._differs(record, properties),
                 )
             )
         return plans
@@ -1073,17 +1103,56 @@ class PostgresDemoAdapter(GraphDBInterface):
                 result[node_id] = 0.5
         return result
 
+    async def _patch_nodes(self, patches: dict[str, dict]) -> dict[str, bool]:
+        """Merge each patch into its node's properties, in one transaction.
+
+        A call moves all of its nodes or none, so a retry after a failed write
+        does not move a weight twice. Returns per-id success: False for a node
+        that is not stored.
+        """
+        by_uid = {
+            rebuilt_properties.node_key(node_id): (node_id, values)
+            for node_id, values in patches.items()
+        }
+        if not by_uid:
+            return {}
+        async with self._write_session() as session:
+            records = await self._nodes_by_uid(session, list(by_uid))
+            incoming: dict[str, _Incoming] = {}
+            types: dict[ClassKey, NodeType] = {}
+            for uid, record in records.items():
+                values = rebuilt_properties.to_json(by_uid[uid][1])
+                node = _Incoming(
+                    {**record.properties, **values},
+                    record.type.name,
+                    record.type.text_field,
+                    record.type.defaults,
+                )
+                incoming[uid] = node
+                types[node.class_key] = record.type
+            if incoming:
+                await self._write_node_batch(
+                    session,
+                    incoming,
+                    types,
+                    replace=True,
+                    source_ref_key=None,
+                    pipeline_run_id=None,
+                )
+            await session.commit()
+        return {node_id: uid in records for uid, (node_id, _) in by_uid.items()}
+
     async def set_node_feedback_weights(
         self, node_feedback_weights: dict[str, float]
     ) -> dict[str, bool]:
         """Merge a ``feedback_weight`` into each given node's properties."""
-        result: dict[str, bool] = {}
-        for node_id, weight in (node_feedback_weights or {}).items():
-            if not isinstance(node_id, str) or not node_id:
-                result[node_id] = False
-                continue
-            result[node_id] = await self.update_node(node_id, {"feedback_weight": float(weight)})
-        return result
+        patches = {
+            node_id: {"feedback_weight": float(weight)}
+            for node_id, weight in (node_feedback_weights or {}).items()
+            if isinstance(node_id, str) and node_id
+        }
+        found = await self._patch_nodes(patches)
+        return {node_id: found.get(node_id, False) for node_id in (node_feedback_weights or {})}
 
     async def get_node_truth_state(self, node_ids: list[str]) -> dict[str, dict[str, Any]]:
         """The ``truth_alignment`` and ``truth_epoch`` of each given node that exists."""
@@ -1111,35 +1180,36 @@ class PostgresDemoAdapter(GraphDBInterface):
         self, node_truth_state: dict[str, dict[str, Any]]
     ) -> dict[str, bool]:
         """Merge ``truth_alignment`` and ``truth_epoch`` into each given node."""
-        result: dict[str, bool] = {}
+        patches = {}
         for node_id, state in (node_truth_state or {}).items():
             if not isinstance(node_id, str) or not node_id or not isinstance(state, dict):
-                result[node_id] = False
                 continue
             values: dict[str, Any] = {"truth_alignment": list(state.get("truth_alignment") or [])}
             if state.get("truth_epoch") is not None:
                 values["truth_epoch"] = int(state["truth_epoch"])
-            result[node_id] = await self.update_node(node_id, values)
-        return result
+            patches[node_id] = values
+        found = await self._patch_nodes(patches)
+        return {node_id: found.get(node_id, False) for node_id in (node_truth_state or {})}
 
     async def _edges_by_object_ids(
         self, session: AsyncSession, edge_object_ids: set[str]
     ) -> dict[str, tuple[str, str, str, dict]]:
         """The edges whose ``edge_object_id`` is in the set, keyed by that id.
 
-        ``edge_object_id`` is derived from an edge's ends and relationship name, so an
-        edge written without it still matches its generated id.
+        ``edge_object_id`` is stored in ``props`` on every write, so the match is a
+        filtered read: only the requested edges come back.
         """
-        found = {}
-        for source_id, target_id, relationship_name, properties in await self._edges_where(
-            session, "true", {}
-        ):
-            object_id = properties.get("edge_object_id") or generate_edge_object_id(
-                source_id, target_id, relationship_name
-            )
-            if isinstance(object_id, str) and object_id in edge_object_ids:
-                found[object_id] = (source_id, target_id, relationship_name, properties)
-        return found
+        edges = await self._edges_where(
+            session,
+            "e.props->>'edge_object_id' = ANY(:ids)",
+            {"ids": list(edge_object_ids)},
+        )
+        return {
+            object_id: edge
+            for edge in edges
+            if isinstance(object_id := edge[3].get("edge_object_id"), str)
+            and object_id in edge_object_ids
+        }
 
     async def get_edge_feedback_weights(self, edge_object_ids: list[str]) -> dict[str, float]:
         """The stored ``feedback_weight`` of each edge of the given edge_object_ids."""
@@ -1171,7 +1241,7 @@ class PostgresDemoAdapter(GraphDBInterface):
                 updated["feedback_weight"] = float(edge_feedback_weights[object_id])
                 rows[_edge_row_key((source_id, target_id, relationship_name))] = updated
             if rows:
-                await self._write_edges(session, rows, None, None)
+                await self._write_edges(session, rows, None, None, keep_learned=False)
                 await session.commit()
         return {eid: eid in edges for eid in edge_feedback_weights}
 
@@ -1396,12 +1466,30 @@ class PostgresDemoAdapter(GraphDBInterface):
             await self._write_edges(session, rows, source_ref_key, pipeline_run_id)
             await session.commit()
 
+    async def _edge_props(
+        self, session: AsyncSession, identities: Iterable[tuple[int, int, str]]
+    ) -> dict[tuple[int, int, str], dict | None]:
+        """The stored ``props`` of the given edges, keyed by (source, target, name) ids."""
+        keys = list(identities)
+        if not keys:
+            return {}
+        rows = await session.execute(
+            _SELECT_EDGE_PROPS,
+            {
+                "sources": [key[0] for key in keys],
+                "targets": [key[1] for key in keys],
+                "names": [key[2] for key in keys],
+            },
+        )
+        return {(row.source, row.target, row.name): decode_json(row.props) for row in rows}
+
     async def _write_edges(
         self,
         session: AsyncSession,
         rows: dict[tuple[str, str, str], dict],
         source_ref_key: SourceRefKeys,
         pipeline_run_id: str | None,
+        keep_learned: bool = True,
     ) -> None:
         ends = await self._nodes_by_uid(
             session, list({uid for identity in rows for uid in identity[:2]})
@@ -1409,6 +1497,16 @@ class PostgresDemoAdapter(GraphDBInterface):
         missing = sorted({str(uid) for identity in rows for uid in identity[:2] if uid not in ends})
         if missing:
             raise ValueError(f"Edges refer to nodes that are not stored: {missing[:10]}")
+
+        identities: dict[tuple[int, int, str], tuple[str, str, str]] = {}
+        for source_uid, target_uid, relationship_name in rows:
+            source, target = ends[source_uid], ends[target_uid]
+            identities[(source.id, target.id, relationship_name)] = (
+                source_uid,
+                target_uid,
+                relationship_name,
+            )
+        stored_props = await self._edge_props(session, identities) if keep_learned else {}
 
         columns: dict[str, list] = {
             "sources": [],
@@ -1418,23 +1516,27 @@ class PostgresDemoAdapter(GraphDBInterface):
             "updated": [],
             "rebuilt": [],
         }
-        identities: dict[tuple[int, int, str], tuple[str, str, str]] = {}
         for (source_uid, target_uid, relationship_name), properties in sorted(
             rows.items(), key=lambda item: tuple(map(str, item[0]))
         ):
             source, target = ends[source_uid], ends[target_uid]
-            identities[(source.id, target.id, relationship_name)] = (
-                source_uid,
-                target_uid,
-                relationship_name,
-            )
+            kept_props = stored_props.get((source.id, target.id, relationship_name)) or {}
+            learned = {key: kept_props[key] for key in LEARNED_EDGE_PROPERTIES if key in kept_props}
+            if learned:
+                properties = {**properties, **learned}
             stored = rebuilt_properties.split_edge(
                 source.node, target.node, relationship_name, properties
             )
+            kept = dict(stored.props or {})
+            # Kept even when it was rebuilt as the generated id, so an object-id
+            # lookup can find the edge in SQL. An edge written without one is read
+            # back without one.
+            if "edge_object_id" in (properties or {}):
+                kept["edge_object_id"] = properties["edge_object_id"]
             columns["sources"].append(source.id)
             columns["targets"].append(target.id)
             columns["names"].append(relationship_name)
-            columns["props"].append(_json_text(stored.props))
+            columns["props"].append(_json_text(kept))
             columns["updated"].append(stored.updated_at)
             columns["rebuilt"].append(stored.rebuilt)
         written = await session.execute(_UPSERT_EDGES, columns)
