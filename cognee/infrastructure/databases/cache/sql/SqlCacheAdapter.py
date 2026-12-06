@@ -1143,25 +1143,46 @@ class SqlCacheAdapter(CacheDBInterface):
                     await self._lock_session_writes(
                         session, cache_session_context, user_id, session_id
                     )
-                    # Atomic UPDATE using json_set() - works on both SQLite and Postgres
-                    stmt = (
-                        update(cache_session_context)
-                        .where(
-                            self._session_filter(cache_session_context, user_id, session_id),
-                            cache_session_context.c.entry_id == entry_id,
-                            self._not_expired(cache_session_context),
+                    where_clause = [
+                        self._session_filter(cache_session_context, user_id, session_id),
+                        cache_session_context.c.entry_id == entry_id,
+                        self._not_expired(cache_session_context),
+                    ]
+                    if self._is_postgres:
+                        payload_col = cache_session_context.c.payload
+                        current_val = func.coalesce(
+                            func.cast(payload_col.op("->>")(field), text("INTEGER")),
+                            0,
                         )
-                        .values(
-                            payload=func.json_set(
-                                cache_session_context.c.payload,
-                                f'$.{field}',
-                                func.coalesce(
-                                    func.json_extract(cache_session_context.c.payload, f'$.{field}'),
-                                    0
-                                ) + delta
+                        stmt = (
+                            update(cache_session_context)
+                            .where(*where_clause)
+                            .values(
+                                payload=func.jsonb_set(
+                                    payload_col,
+                                    text(f"'{{{field}}}'"),
+                                    func.to_jsonb(current_val + delta),
+                                )
                             )
                         )
-                    )
+                    else:
+                        stmt = (
+                            update(cache_session_context)
+                            .where(*where_clause)
+                            .values(
+                                payload=func.json_set(
+                                    cache_session_context.c.payload,
+                                    f"$.{field}",
+                                    func.coalesce(
+                                        func.json_extract(
+                                            cache_session_context.c.payload, f"$.{field}"
+                                        ),
+                                        0,
+                                    )
+                                    + delta,
+                                )
+                            )
+                        )
                     result = await session.execute(stmt)
                     if result.rowcount == 0:
                         return False

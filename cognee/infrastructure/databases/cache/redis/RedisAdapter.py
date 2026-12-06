@@ -758,8 +758,21 @@ class RedisAdapter(CacheDBInterface):
             local entry = cjson.decode(entry_json)
             if entry.id == ARGV[1] then
                 local current = tonumber(entry[ARGV[2]]) or 0
-                entry[ARGV[2]] = current + tonumber(ARGV[3])
-                redis.call('LSET', KEYS[1], i - 1, cjson.encode(entry))
+                local new_val = current + tonumber(ARGV[3])
+                local int_val = string.format('%d', new_val)
+                -- Targeted string replacement to avoid cjson.encode corrupting
+                -- empty lists ([] -> {}) and losing float precision on other fields.
+                local pat = '"' .. ARGV[2] .. '"%s*:%s*%-?%d[%d%.eE+%-]*'
+                local rep = '"' .. ARGV[2] .. '": ' .. int_val
+                local updated, n = string.gsub(entry_json, pat, rep, 1)
+                if n == 1 then
+                    redis.call('LSET', KEYS[1], i - 1, updated)
+                else
+                    -- Field absent: insert before the closing brace.
+                    local ins = string.gsub(entry_json, '}%s*$',
+                        ', "' .. ARGV[2] .. '": ' .. int_val .. '}')
+                    redis.call('LSET', KEYS[1], i - 1, ins)
+                end
                 return 1
             end
         end
@@ -772,9 +785,9 @@ class RedisAdapter(CacheDBInterface):
                 lua_script,
                 1,  # number of keys
                 context_key,  # KEYS[1]
-                entry_id,     # ARGV[1]
-                field,        # ARGV[2]
-                str(delta),   # ARGV[3]
+                entry_id,  # ARGV[1]
+                field,  # ARGV[2]
+                str(delta),  # ARGV[3]
             )
             if result == 1:
                 await self._apply_session_ttl(context_key)
@@ -785,7 +798,9 @@ class RedisAdapter(CacheDBInterface):
             logger.error(error_msg)
             raise CacheConnectionError(error_msg) from e
         except Exception as e:
-            error_msg = f"Unexpected error while incrementing session context counter in Redis: {e!s}"
+            error_msg = (
+                f"Unexpected error while incrementing session context counter in Redis: {e!s}"
+            )
             logger.error(error_msg)
             raise CacheConnectionError(error_msg) from e
 
