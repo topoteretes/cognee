@@ -199,26 +199,54 @@ async def test_api_diagnostics_are_scoped_and_bounded(state):
 
 
 @pytest.mark.asyncio
-async def test_direct_diagnostics_authorize_before_reading(monkeypatch):
-    methods = importlib.import_module("cognee.modules.data.methods")
-    users = importlib.import_module("cognee.modules.users.methods")
-    pipelines = importlib.import_module("cognee.modules.pipelines.operations.get_pipeline_status")
-    user = SimpleNamespace(id=uuid4())
-    dataset = SimpleNamespace(id=uuid4())
-    authorize = AsyncMock(return_value=[dataset])
-    progress = AsyncMock(return_value={})
-    graph_counts = AsyncMock()
-    monkeypatch.setattr(users, "get_default_user", AsyncMock(return_value=user))
-    monkeypatch.setattr(methods, "get_authorized_existing_datasets", authorize)
-    monkeypatch.setattr(methods, "get_datasets_graph_counts", graph_counts)
-    monkeypatch.setattr(pipelines, "get_pipeline_progress", progress)
+async def test_direct_diagnostics_read_through_the_sdk(monkeypatch):
+    """Direct mode asks cognee.datasets, never the local tables itself.
+
+    Under a serve URL (Cloud mode) there is no local database: the SDK's
+    dataset calls route to the remote instance, so going through them is what
+    makes these diagnostics work there. The SDK's list is already limited to
+    readable datasets, and only the named one is read.
+    """
+    target, other = uuid4(), uuid4()
     client = CogneeClient()
-    assert (await client.get_recall_state(["project"])).state == "none"
-    authorize.assert_awaited_once_with(["project"], "read", user)
-    assert all(call.args[0] == [dataset.id] for call in progress.await_args_list)
+    sdk_datasets = SimpleNamespace(
+        list_datasets=AsyncMock(
+            return_value=[
+                SimpleNamespace(id=target, name="project", created_at=None),
+                SimpleNamespace(id=other, name="other", created_at=None),
+            ]
+        ),
+        get_progress=AsyncMock(
+            return_value={
+                str(target): {"cognify_pipeline": {"status": "DATASET_PROCESSING_STARTED"}}
+            }
+        ),
+    )
+    monkeypatch.setattr(client, "cognee", SimpleNamespace(datasets=sdk_datasets))
+    graph_counts = AsyncMock()
+    methods = importlib.import_module("cognee.modules.data.methods")
+    monkeypatch.setattr(methods, "get_datasets_graph_counts", graph_counts)
+
+    assert (await client.get_recall_state(["project"])).state == "indexing"
+
+    sdk_datasets.get_progress.assert_awaited_once_with(
+        [target], ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+    )
     # The graph traversal is gone: locally it was a full per-dataset walk on the
     # first empty recall after a cognify, and it only served the four-way split.
     graph_counts.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_diagnostics_skip_status_without_a_readable_dataset(monkeypatch):
+    client = CogneeClient()
+    sdk_datasets = SimpleNamespace(
+        list_datasets=AsyncMock(return_value=[]), get_progress=AsyncMock()
+    )
+    monkeypatch.setattr(client, "cognee", SimpleNamespace(datasets=sdk_datasets))
+
+    assert (await client.get_recall_state(["project"])).state == "none"
+    sdk_datasets.get_progress.assert_not_awaited()
 
 
 @pytest.mark.asyncio

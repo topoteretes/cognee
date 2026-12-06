@@ -624,12 +624,14 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_status
-
+            # Direct mode: the SDK reads the local store, or the remote
+            # instance when the server was started with a serve URL. No name
+            # means the SDK default, as API mode leaves it to the server.
+            # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
-                status = await get_pipeline_status(dataset_ids, pipeline_name)
-                return status
+                return await self.cognee.datasets.get_status(
+                    [UUID(str(d)) for d in dataset_ids], [pipeline_name] if pipeline_name else None
+                )
 
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """
@@ -661,13 +663,10 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.data.methods import get_datasets
-            from cognee.modules.users.methods import get_default_user
-
+            # Direct mode: every dataset the default user can read, as in API
+            # mode. The SDK routes to the remote instance under a serve URL.
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
-                datasets = await get_datasets(user.id)
+                datasets = await self.cognee.datasets.list_datasets()
                 return [
                     {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
                     for d in datasets
@@ -928,18 +927,17 @@ class CogneeClient:
             return max(minimum, deadline - asyncio.get_running_loop().time())
 
         pipelines = ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+        hop = remaining()
+        visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
+        selected = (
+            visible
+            if not datasets
+            else [d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets]
+        )
+        if not selected:
+            return RecallState("none")
+
         if self.use_api:
-            hop = remaining()
-            visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
-            selected = (
-                visible
-                if not datasets
-                else [
-                    d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
-                ]
-            )
-            if not selected:
-                return RecallState("none")
             params = [("dataset", str(d["id"])) for d in selected]
             params.extend(("pipeline", pipeline) for pipeline in pipelines)
             response = await self.client.get(
@@ -951,19 +949,11 @@ class CogneeClient:
             response.raise_for_status()
             return classify_recall_state(response.json())
 
-        from cognee.modules.data.methods import get_authorized_existing_datasets
-        from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_progress
-        from cognee.modules.users.methods import get_default_user
-
-        user = await get_default_user()
-        selected = await get_authorized_existing_datasets(datasets, "read", user)
-        if not selected:
-            return RecallState("none")
-        ids = [dataset.id for dataset in selected]
-        progress = {str(dataset.id): {} for dataset in selected}
-        for pipeline in pipelines:
-            for dataset_id, run in (await get_pipeline_progress(ids, pipeline)).items():
-                progress[str(dataset_id)][pipeline] = run
+        # Direct mode: the SDK reads the local store, or the remote instance
+        # when the server was started with a serve URL.
+        progress = await self.cognee.datasets.get_progress(
+            [UUID(d["id"]) for d in selected], pipelines
+        )
         return classify_recall_state(progress)
 
     async def recall(

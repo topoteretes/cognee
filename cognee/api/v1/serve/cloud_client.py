@@ -751,6 +751,47 @@ class CloudClient:
                 matches.append(row)
         return matches
 
+    async def list_datasets(self) -> list:
+        """GET /api/v1/datasets/ — every dataset the caller can read."""
+        session = await self._get_session()
+        # The collection route has a trailing slash; the slash-less form
+        # 307-redirects (and has downgraded to http:// behind proxies).
+        async with session.get(f"{self.service_url}/api/v1/datasets/") as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote list_datasets failed ({resp.status}): {body}")
+            return await resp.json()
+
+    async def get_status(
+        self, dataset_ids: list[UUID], pipeline_names: list[str] | None = None
+    ) -> dict:
+        """GET /api/v1/datasets/status — same shape as ``datasets.get_status``."""
+        return await self._dataset_status("status", dataset_ids, pipeline_names)
+
+    async def get_progress(
+        self, dataset_ids: list[UUID], pipeline_names: list[str] | None = None
+    ) -> dict:
+        """GET /api/v1/datasets/status/progress — same shape as ``datasets.get_progress``."""
+        return await self._dataset_status("status/progress", dataset_ids, pipeline_names)
+
+    async def _dataset_status(
+        self, route: str, dataset_ids: list[UUID], pipeline_names: list[str] | None
+    ) -> dict:
+        # The route reads an empty dataset list as "every readable dataset";
+        # the local call reports nothing for it, so keep the local meaning.
+        if not dataset_ids:
+            return {}
+        params = [("dataset", str(dataset_id)) for dataset_id in dataset_ids]
+        params.extend(("pipeline", name) for name in pipeline_names or [])
+        session = await self._get_session()
+        async with session.get(
+            f"{self.service_url}/api/v1/datasets/{route}", params=params
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote dataset {route} failed ({resp.status}): {body}")
+            return await resp.json()
+
     async def sparql(
         self,
         dataset_id: UUID,
