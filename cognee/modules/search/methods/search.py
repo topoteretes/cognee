@@ -635,17 +635,22 @@ async def search_in_datasets_context(
                     # each searched dataset's. This branch never widens, so the
                     # error is final here, as _collect_dataset_results would raise.
                     graph_is_empty = await (await get_graph_engine()).is_empty()
-                    from cognee.modules.data.methods import count_dataset_data
+                    from cognee.modules.data.methods import count_datasets_data
 
+                    # One query for all of them: an unscoped search names every
+                    # dataset the user can read.
+                    data_item_counts = (
+                        await count_datasets_data([searched.id for searched in search_datasets])
+                        if graph_is_empty
+                        else {}
+                    )
                     raise NoSearchableMemoryError(
                         [
                             DatasetNoDataError(
                                 searched,
                                 error,
                                 graph_is_empty=graph_is_empty,
-                                data_item_count=await count_dataset_data(searched.id)
-                                if graph_is_empty
-                                else None,
+                                data_item_count=data_item_counts.get(searched.id),
                             )
                             for searched in search_datasets
                         ]

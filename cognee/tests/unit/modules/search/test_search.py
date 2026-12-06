@@ -910,14 +910,20 @@ async def test_without_access_control_the_shared_graph_says_whether_it_is_empty(
     monkeypatch, search_mod, names, graph_is_empty
 ):
     """With access control off every dataset reads one shared graph, so its
-    emptiness is each searched dataset's; a populated graph keeps the retriever's
-    reason, which recall still raises as a 404."""
+    emptiness is each searched dataset's, and each reason names that dataset's
+    own data item count; a populated graph keeps the retriever's reason, which
+    recall still raises as a 404."""
     import importlib
     from contextlib import asynccontextmanager
 
     from cognee.modules.retrieval.exceptions.exceptions import NoDataError
 
     datasets = [_make_dataset(name=name) for name in names]
+    item_counts = {dataset.id: {"fresh": 0, "staged": 3}[dataset.name] for dataset in datasets}
+    expected_reason = {
+        "fresh": "no data has been added",
+        "staged": "holds 3 data item(s)",
+    }
 
     @asynccontextmanager
     async def dummy_context(*_args, **_kwargs):
@@ -930,8 +936,11 @@ async def test_without_access_control_the_shared_graph_says_whether_it_is_empty(
     async def dummy_get_graph_engine():
         return _SharedGraph()
 
-    async def dummy_count_dataset_data(dataset_id):
-        return 1
+    counted = []
+
+    async def dummy_count_datasets_data(dataset_ids):
+        counted.append(dataset_ids)
+        return {dataset_id: item_counts[dataset_id] for dataset_id in dataset_ids}
 
     async def dummy_get_retriever_output(**kwargs):
         if graph_is_empty:
@@ -942,7 +951,7 @@ async def test_without_access_control_the_shared_graph_says_whether_it_is_empty(
     monkeypatch.setattr(search_mod, "backend_access_control_enabled", lambda: False)
     monkeypatch.setattr(search_mod, "set_database_global_context_variables", dummy_context)
     monkeypatch.setattr(search_mod, "get_graph_engine", dummy_get_graph_engine)
-    monkeypatch.setattr(data_methods, "count_dataset_data", dummy_count_dataset_data)
+    monkeypatch.setattr(data_methods, "count_datasets_data", dummy_count_datasets_data)
     monkeypatch.setattr(search_mod, "get_retriever_output", dummy_get_retriever_output)
 
     with pytest.raises(search_mod.NoSearchableMemoryError) as raised:
@@ -950,7 +959,13 @@ async def test_without_access_control_the_shared_graph_says_whether_it_is_empty(
 
     assert raised.value.every_graph_is_empty is graph_is_empty
     assert [error.dataset.name for error in raised.value.dataset_errors] == names
-    assert ("holds 1 data item(s)" in raised.value.message) is graph_is_empty
+    # A count looked up for the wrong dataset gives a reason that does not match.
+    assert [
+        error.reason.startswith(expected_reason[error.dataset.name])
+        for error in raised.value.dataset_errors
+    ] == [graph_is_empty] * len(names)
+    # One count query for every searched dataset, only when the reason needs it.
+    assert counted == ([[dataset.id for dataset in datasets]] if graph_is_empty else [])
 
 
 @pytest.mark.asyncio

@@ -1093,6 +1093,11 @@ class TestRecallRoutedConfig:
         monkeypatch.setattr(search, "backend_access_control_enabled", lambda: access_control)
         data_methods = importlib.import_module("cognee.modules.data.methods")
         monkeypatch.setattr(data_methods, "count_dataset_data", AsyncMock(return_value=1))
+        monkeypatch.setattr(
+            data_methods,
+            "count_datasets_data",
+            AsyncMock(side_effect=lambda dataset_ids: dict.fromkeys(dataset_ids, 1)),
+        )
         graph_warmup = importlib.import_module("cognee.modules.recall.methods.graph_warmup")
         monkeypatch.setattr(
             graph_warmup,
