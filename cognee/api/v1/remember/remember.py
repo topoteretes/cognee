@@ -1627,6 +1627,80 @@ def _skill_materialize_root(dataset_id: UUID) -> Path:
     return _Path(tempfile.gettempdir()) / f"cognee-skills-{key}"
 
 
+def _safe_skill_upload_path(root, rel_name):
+    """Resolve an uploaded skill filename to a path inside the staging root.
+
+    A client-supplied filename is untrusted input: it arrives over HTTP and
+    is used to build a path under the staging directory. Two shapes escape a
+    plain "no .." check:
+
+    * A Windows drive-absolute name ("C:\\Windows\\evil.txt"). It has no ".."
+      component, but joining it to the root yields a drive-absolute path, so
+      the write lands outside the staging directory entirely. The same holds
+      for a UNC name ("\\\\host\\share\\evil.txt").
+    * A POSIX-absolute name ("/etc/cron.d/evil"). Stripping the leading
+      slash mangles the name instead of rejecting it.
+
+    Both are rejected here, and the resolved destination is checked against
+    the resolved root afterwards, so a name that still escapes (through a
+    symlinked directory inside the staging root, say) is refused before
+    anything is written.
+    """
+    from pathlib import Path as _Path
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    if not isinstance(rel_name, str) or not rel_name.strip():
+        raise ValueError(f"Invalid skill filename: {rel_name!r}")
+
+    windows_path = PureWindowsPath(rel_name)
+    posix_path = PurePosixPath(rel_name.replace("\\", "/"))
+
+    # Absolute on either platform, or carrying a drive letter ("C:evil.txt",
+    # which is drive-relative but still escapes the root when joined).
+    if windows_path.is_absolute() or windows_path.drive or posix_path.is_absolute():
+        raise ValueError(f"Invalid skill filename: {rel_name}")
+
+    # A ".." is refused whichever separator the client used to write it: a
+    # Windows client sends backslashes, a POSIX one slashes.
+    for parts in (windows_path.parts, posix_path.parts, _Path(rel_name).parts):
+        if any(part == ".." for part in parts):
+            raise ValueError(f"Invalid skill filename: {rel_name}")
+
+    # The destination is built with the host's own path semantics, so a name
+    # that is a single file on this platform stays a single file.
+    destination = _Path(root) / rel_name
+
+    # Belt and braces: the resolved destination has to stay under the resolved
+    # root. Both are resolved the same way, so a symlinked parent of the root
+    # does not make a legitimate path look like an escape. The root itself is
+    # not under the root either: a name that resolves to the directory names
+    # no file.
+    resolved_root = _Path(root).resolve()
+    resolved_destination = destination.resolve()
+    if resolved_root not in resolved_destination.parents:
+        raise ValueError(f"Invalid skill filename: {rel_name}")
+
+    return destination
+
+
+async def _materialize_uploaded_skill(root, upload):
+    """Write one uploaded skill file into the staging root and return its path.
+
+    The name the client sent is untrusted; it is resolved through
+    _safe_skill_upload_path so it can only ever name a file inside the root.
+    """
+    rel_name = getattr(upload, "filename", None) or getattr(upload, "name", None) or "SKILL.md"
+    destination = _safe_skill_upload_path(root, rel_name)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # UploadFile.read() is async; plain file-like .read() is sync.
+    read_result = upload.read()
+    payload = await read_result if hasattr(read_result, "__await__") else read_result
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    destination.write_bytes(payload or b"")
+    return destination
+
+
 def _materialize_inline_skill(skills_text, skill_name, materialize_root):
     """Write inline SKILL.md markdown into a deterministic ``<slug>/SKILL.md`` folder.
 
@@ -2144,25 +2218,11 @@ async def _remember_inner(
 
             if normalized_uploads:
                 for upload in normalized_uploads:
-                    rel_name = (
-                        getattr(upload, "filename", None)
-                        or getattr(upload, "name", None)
-                        or "SKILL.md"
-                    )
-                    # Defensive: reject absolute paths / traversal in client-sent names.
-                    safe_rel = _Path(rel_name).as_posix().lstrip("/")
-                    if ".." in _Path(safe_rel).parts:
-                        raise ValueError(f"Invalid skill filename: {rel_name}")
-                    dest = root / safe_rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    # UploadFile.read() is async; plain file-like .read() is sync.
-                    read_result = upload.read()
-                    payload = (
-                        await read_result if hasattr(read_result, "__await__") else read_result
-                    )
-                    if isinstance(payload, str):
-                        payload = payload.encode("utf-8")
-                    dest.write_bytes(payload or b"")
+                    # Defensive: a client-sent name must not escape the staging
+                    # root. A drive-absolute Windows name ("C:\\evil.txt") has
+                    # no ".." component but joins to a path outside the root,
+                    # so the name is checked for both.
+                    await _materialize_uploaded_skill(root, upload)
                 skill_files = list(root.rglob("SKILL.md"))
                 if skill_files:
                     skill_source = root
