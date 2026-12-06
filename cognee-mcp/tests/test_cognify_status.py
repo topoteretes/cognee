@@ -17,6 +17,8 @@ import pytest
 from src import server
 from src.cognee_client import CogneeClient
 
+from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
+
 
 @pytest.fixture
 def direct_client(monkeypatch):
@@ -35,7 +37,11 @@ def direct_client(monkeypatch):
         list_datasets=AsyncMock(
             return_value=[SimpleNamespace(id=dataset_id, name="project", created_at=None)]
         ),
-        get_status=AsyncMock(return_value={str(dataset_id): "DATASET_PROCESSING_COMPLETED"}),
+        # The SDK returns enum members; the tool prints their string values, as
+        # in API mode.
+        get_status=AsyncMock(
+            return_value={str(dataset_id): PipelineRunStatus.DATASET_PROCESSING_COMPLETED}
+        ),
     )
     monkeypatch.setattr(client, "cognee", SimpleNamespace(datasets=sdk_datasets))
     monkeypatch.setattr(server, "cognee_client", client)

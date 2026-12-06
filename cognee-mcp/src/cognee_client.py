@@ -52,6 +52,17 @@ logger = get_logger()
 READ_TIMEOUT_SECONDS = 30.0
 
 
+def _status_values(tree: Any) -> Any:
+    """Replace the SDK's ``PipelineRunStatus`` members with their string values.
+
+    API mode receives these values as strings over HTTP. Direct mode returns the
+    same form, so callers such as ``classify_recall_state`` see one shape.
+    """
+    if isinstance(tree, dict):
+        return {key: _status_values(value) for key, value in tree.items()}
+    return getattr(tree, "value", tree)
+
+
 def _default_recall_system_prompt() -> str | None:
     """Return the server-side default synthesis prompt for recall, if configured.
 
@@ -629,9 +640,10 @@ class CogneeClient:
             # means the SDK default, as API mode leaves it to the server.
             # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
-                return await self.cognee.datasets.get_status(
+                status = await self.cognee.datasets.get_status(
                     [UUID(str(d)) for d in dataset_ids], [pipeline_name] if pipeline_name else None
                 )
+            return _status_values(status)
 
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """
@@ -954,7 +966,7 @@ class CogneeClient:
         progress = await self.cognee.datasets.get_progress(
             [UUID(d["id"]) for d in selected], pipelines
         )
-        return classify_recall_state(progress)
+        return classify_recall_state(_status_values(progress))
 
     async def recall(
         self,

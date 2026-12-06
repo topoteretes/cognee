@@ -15,6 +15,10 @@ from cognee.api.v1.datasets.datasets import datasets
 from cognee.api.v1.datasets.dto import DatasetDTO
 from cognee.api.v1.serve import state as serve_state
 from cognee.api.v1.serve.cloud_client import CloudClient
+from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
+
+COMPLETED = PipelineRunStatus.DATASET_PROCESSING_COMPLETED
+STARTED = PipelineRunStatus.DATASET_PROCESSING_STARTED
 
 
 class _Response:
@@ -73,14 +77,10 @@ async def test_list_datasets_reads_the_collection_route():
 )
 async def test_status_sends_each_dataset_and_pipeline(method, route):
     first, second = uuid4(), uuid4()
-    payload = {str(first): "DATASET_PROCESSING_COMPLETED"}
-    session = _FakeSession(payload=payload)
+    session = _FakeSession(payload={})
 
-    result = await getattr(_client(session), method)(
-        [first, second], ["add_pipeline", "cognify_pipeline"]
-    )
+    await getattr(_client(session), method)([first, second], ["add_pipeline", "cognify_pipeline"])
 
-    assert result == payload
     assert session.requests == [
         (
             f"https://tenant.example/api/v1/datasets/{route}",
@@ -92,6 +92,62 @@ async def test_status_sends_each_dataset_and_pipeline(method, route):
             ],
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_status_values_come_back_as_the_local_enum():
+    """The route serializes PipelineRunStatus to its value; the local call
+    returns the member, so ``== PipelineRunStatus.X`` must hold in both modes."""
+    flat, nested, empty = uuid4(), uuid4(), uuid4()
+    session = _FakeSession(
+        payload={
+            str(flat): COMPLETED.value,
+            str(nested): {"add_pipeline": COMPLETED.value, "cognify_pipeline": STARTED.value},
+            str(empty): {},
+        }
+    )
+
+    result = await _client(session).get_status([flat, nested, empty])
+
+    assert result == {
+        str(flat): COMPLETED,
+        str(nested): {"add_pipeline": COMPLETED, "cognify_pipeline": STARTED},
+        str(empty): {},
+    }
+
+
+@pytest.mark.asyncio
+async def test_progress_values_come_back_as_the_local_enum():
+    flat, nested = uuid4(), uuid4()
+    tick = {"completed_items": 3, "total_items": 10, "current_stage": "extract_graph"}
+    session = _FakeSession(
+        payload={
+            str(flat): {"status": STARTED.value, "progress": tick},
+            str(nested): {
+                "add_pipeline": {"status": COMPLETED.value, "progress": None},
+                "cognify_pipeline": {"status": STARTED.value, "progress": tick},
+            },
+        }
+    )
+
+    result = await _client(session).get_progress([flat, nested])
+
+    assert result == {
+        str(flat): {"status": STARTED, "progress": tick},
+        str(nested): {
+            "add_pipeline": {"status": COMPLETED, "progress": None},
+            "cognify_pipeline": {"status": STARTED, "progress": tick},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_unknown_status_value_raises():
+    dataset_id = uuid4()
+    session = _FakeSession(payload={str(dataset_id): "NOT_A_STATUS"})
+
+    with pytest.raises(ValueError):
+        await _client(session).get_status([dataset_id])
 
 
 @pytest.mark.asyncio

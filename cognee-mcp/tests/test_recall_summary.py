@@ -19,6 +19,8 @@ from src.server_utils import (
     recall_items,
 )
 
+from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
+
 
 @pytest.mark.parametrize(
     "payload,count",
@@ -218,7 +220,9 @@ async def test_direct_diagnostics_read_through_the_sdk(monkeypatch):
         ),
         get_progress=AsyncMock(
             return_value={
-                str(target): {"cognify_pipeline": {"status": "DATASET_PROCESSING_STARTED"}}
+                str(target): {
+                    "cognify_pipeline": {"status": PipelineRunStatus.DATASET_PROCESSING_STARTED}
+                }
             }
         ),
     )
@@ -235,6 +239,37 @@ async def test_direct_diagnostics_read_through_the_sdk(monkeypatch):
     # The graph traversal is gone: locally it was a full per-dataset walk on the
     # first empty recall after a cognify, and it only served the four-way split.
     graph_counts.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [
+        (PipelineRunStatus.DATASET_PROCESSING_STARTED, "indexing"),
+        (PipelineRunStatus.DATASET_PROCESSING_ERRORED, "build_failed"),
+        (PipelineRunStatus.DATASET_PROCESSING_COMPLETED, "none"),
+    ],
+)
+async def test_direct_diagnostics_classify_the_sdk_enum(monkeypatch, status, state):
+    """The SDK returns PipelineRunStatus members, API mode gets their strings."""
+    target = uuid4()
+    client = CogneeClient()
+    tick = {"completed_items": 3, "total_items": 10}
+    sdk_datasets = SimpleNamespace(
+        list_datasets=AsyncMock(
+            return_value=[SimpleNamespace(id=target, name="project", created_at=None)]
+        ),
+        get_progress=AsyncMock(
+            return_value={str(target): {"cognify_pipeline": {"status": status, "progress": tick}}}
+        ),
+    )
+    monkeypatch.setattr(client, "cognee", SimpleNamespace(datasets=sdk_datasets))
+
+    result = await client.get_recall_state(["project"])
+
+    assert result.state == state
+    if state == "indexing":
+        assert (result.completed, result.total) == (3, 10)
 
 
 @pytest.mark.asyncio
