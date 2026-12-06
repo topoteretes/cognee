@@ -16,7 +16,9 @@ from cognee.tasks.ingestion.connectors import notion as notion_module
 from cognee.tasks.ingestion.connectors.notion import (
     NotionAPIError,
     _iter_rows,
+    _list_block_children,
     _NotionClient,
+    _query_data_source,
     _resolve_workspace_id,
     notion_source,
 )
@@ -1185,3 +1187,90 @@ def test_state_stored_before_structure_existed_emits_every_page_again():
     )
 
     assert _structure_by_id(rows) == {ROOT_PAGE_ID: [], CHILD_PAGE_ID: [_PAGE_ANCESTOR]}
+
+
+# ─── Regression: responses without a "results" list must not silently lose data ───
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"has_more": False},
+        {"results": None, "has_more": False},
+        {"results": "unexpected", "has_more": False},
+    ],
+    ids=["missing_key", "null", "wrong_type"],
+)
+def test_block_children_without_a_results_list_raises(body):
+    """_list_block_children must reject any 200 that lacks a proper results list."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    client = _NotionClient(httpx.Client(transport=httpx.MockTransport(handler)), "secret")
+    with pytest.raises(NotionAPIError, match="results list"):
+        list(_list_block_children(client, "any-block"))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"has_more": False},
+        {"results": None, "has_more": False},
+        {"results": {}, "has_more": False},
+    ],
+    ids=["missing_key", "null", "wrong_type"],
+)
+def test_data_source_query_without_a_results_list_raises(body):
+    """_query_data_source must reject any 200 that lacks a proper results list."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    client = _NotionClient(httpx.Client(transport=httpx.MockTransport(handler)), "secret")
+    with pytest.raises(NotionAPIError, match="results list"):
+        list(_query_data_source(client, "any-ds"))
+
+
+def test_malformed_block_children_response_aborts_tree_walk():
+    """The guard in _list_block_children prevents silent data loss during a full walk."""
+    fake = _basic_tree()
+    original = fake.handler
+
+    def handler(request):
+        if request.url.path.endswith(f"blocks/{ROOT_PAGE_ID}/children"):
+            return httpx.Response(200, json={"has_more": False})
+        return original(request)
+
+    fake.handler = handler
+    previous = {ROOT_PAGE_ID: "x", CHILD_PAGE_ID: "x"}
+    state: dict = {}
+    rows = []
+    with pytest.raises(NotionAPIError, match="results list"):
+        rows.extend(
+            _iter_rows(_client(fake), [ROOT_PAGE_ID], [], WORKSPACE_ID, previous, state, {})
+        )
+    assert not any(row.get("_deleted") for row in rows)
+    assert state == {}
+
+
+def test_malformed_data_source_query_response_aborts_tree_walk():
+    """The guard in _query_data_source prevents silent data loss during a full walk."""
+    fake = _tree_with_database()
+    original = fake.handler
+
+    def handler(request):
+        if request.url.path.endswith(f"data_sources/{DATA_SOURCE_ID}/query"):
+            return httpx.Response(200, json={"has_more": False})
+        return original(request)
+
+    fake.handler = handler
+    previous = {ROOT_PAGE_ID: "x", CHILD_PAGE_ID: "x", ROW_PAGE_ID: "x"}
+    state: dict = {}
+    rows = []
+    with pytest.raises(NotionAPIError, match="results list"):
+        rows.extend(
+            _iter_rows(_client(fake), [ROOT_PAGE_ID], [], WORKSPACE_ID, previous, state, {})
+        )
+    assert not any(row.get("_deleted") for row in rows)
+    assert state == {}
