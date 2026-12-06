@@ -472,24 +472,26 @@ def _fan_out_harness(monkeypatch, search_mod, *, datasets, graph_empty, data_ite
     """
     import importlib
     from contextlib import asynccontextmanager
+    from contextvars import ContextVar
 
     by_id = {dataset.id: dataset for dataset in datasets}
-    current: dict = {}
+    # Per task, as in the real context: the datasets are searched concurrently.
+    current = ContextVar("current")
 
     @asynccontextmanager
     async def dummy_context(dataset_id, *_args, **_kwargs):
-        current["name"] = by_id[dataset_id].name
+        current.set(by_id[dataset_id].name)
         yield
 
     class _Engine:
         async def is_empty(self):
-            return graph_empty[current["name"]]
+            return graph_empty[current.get()]
 
     async def dummy_get_graph_engine():
         return _Engine()
 
-    async def dummy_get_dataset_data(dataset_id):
-        return data_items[by_id[dataset_id].name]
+    async def dummy_count_dataset_data(dataset_id):
+        return len(data_items[by_id[dataset_id].name])
 
     async def dummy_get_retriever_output(query_type, query_text, **kwargs):
         outcome = outcomes[kwargs["dataset"].name]
@@ -501,7 +503,7 @@ def _fan_out_harness(monkeypatch, search_mod, *, datasets, graph_empty, data_ite
     monkeypatch.setattr(search_mod, "backend_access_control_enabled", lambda: True)
     monkeypatch.setattr(search_mod, "set_database_global_context_variables", dummy_context)
     monkeypatch.setattr(search_mod, "get_graph_engine", dummy_get_graph_engine)
-    monkeypatch.setattr(data_methods, "get_dataset_data", dummy_get_dataset_data)
+    monkeypatch.setattr(data_methods, "count_dataset_data", dummy_count_dataset_data)
     monkeypatch.setattr(search_mod, "get_retriever_output", dummy_get_retriever_output)
 
 
@@ -854,6 +856,101 @@ async def test_populated_graph_with_missing_collection_keeps_retriever_reason(
         f"No searchable memory in dataset 'graph_only' (id: {ds.id}): "
         "No data found in the system, please add data first."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("graph_empty", "every_graph_is_empty"),
+    [
+        ({"fresh": True, "nothing_added": True}, True),
+        ({"fresh": True, "graph_only": False}, False),
+    ],
+)
+async def test_no_searchable_memory_error_says_whether_every_graph_is_empty(
+    monkeypatch, search_mod, graph_empty, every_graph_is_empty
+):
+    """recall() answers empty graphs instead of raising, so the error says, without
+    its message being read, whether every searched graph is empty or a populated
+    graph's retriever found nothing to search."""
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    datasets = [_make_dataset(name=name) for name in graph_empty]
+    _fan_out_harness(
+        monkeypatch,
+        search_mod,
+        datasets=datasets,
+        graph_empty=graph_empty,
+        data_items={name: [] for name in graph_empty},
+        outcomes={
+            name: _empty_graph_error()
+            if empty
+            else NoDataError("No data found in the system, please add data first.")
+            for name, empty in graph_empty.items()
+        },
+    )
+
+    with pytest.raises(search_mod.NoSearchableMemoryError) as raised:
+        await _run_fan_out(search_mod, datasets)
+
+    assert raised.value.every_graph_is_empty is every_graph_is_empty
+    assert raised.value.name == "NoDataError"
+    assert raised.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "graph_is_empty"),
+    [
+        pytest.param(["fresh"], True, id="one-dataset-empty-graph"),
+        pytest.param(["fresh", "staged"], True, id="two-datasets-empty-graph"),
+        pytest.param(["fresh", "staged"], False, id="two-datasets-populated-graph"),
+    ],
+)
+async def test_without_access_control_the_shared_graph_says_whether_it_is_empty(
+    monkeypatch, search_mod, names, graph_is_empty
+):
+    """With access control off every dataset reads one shared graph, so its
+    emptiness is each searched dataset's; a populated graph keeps the retriever's
+    reason, which recall still raises as a 404."""
+    import importlib
+    from contextlib import asynccontextmanager
+
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    datasets = [_make_dataset(name=name) for name in names]
+
+    @asynccontextmanager
+    async def dummy_context(*_args, **_kwargs):
+        yield
+
+    class _SharedGraph:
+        async def is_empty(self):
+            return graph_is_empty
+
+    async def dummy_get_graph_engine():
+        return _SharedGraph()
+
+    async def dummy_count_dataset_data(dataset_id):
+        return 1
+
+    async def dummy_get_retriever_output(**kwargs):
+        if graph_is_empty:
+            raise _empty_graph_error()
+        raise NoDataError("No data found in the system, please add data first.")
+
+    data_methods = importlib.import_module("cognee.modules.data.methods")
+    monkeypatch.setattr(search_mod, "backend_access_control_enabled", lambda: False)
+    monkeypatch.setattr(search_mod, "set_database_global_context_variables", dummy_context)
+    monkeypatch.setattr(search_mod, "get_graph_engine", dummy_get_graph_engine)
+    monkeypatch.setattr(data_methods, "count_dataset_data", dummy_count_dataset_data)
+    monkeypatch.setattr(search_mod, "get_retriever_output", dummy_get_retriever_output)
+
+    with pytest.raises(search_mod.NoSearchableMemoryError) as raised:
+        await _run_fan_out(search_mod, datasets)
+
+    assert raised.value.every_graph_is_empty is graph_is_empty
+    assert [error.dataset.name for error in raised.value.dataset_errors] == names
+    assert ("holds 1 data item(s)" in raised.value.message) is graph_is_empty
 
 
 @pytest.mark.asyncio

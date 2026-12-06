@@ -360,7 +360,7 @@ async def test_threshold_above_probe_cap_is_clamped(
 
 
 @pytest.mark.asyncio
-async def test_config_failure_fails_open_and_skips_guard(
+async def test_unparseable_config_fails_the_graph_lane(
     monkeypatch,
     api_recall_mod,
     graph_warmup_mod,
@@ -368,23 +368,80 @@ async def test_config_failure_fails_open_and_skips_guard(
     no_remote_client,
     stubbed_graph_lane,
 ):
-    def broken_config():
-        raise ValueError("malformed RECALL_WARMUP_* env value")
+    """The setting decides whether an empty graph answers or raises, so a value
+    that does not parse fails the recall and names the field."""
+    from pydantic import ValidationError
 
-    monkeypatch.setattr(recall_config_mod, "get_recall_config", broken_config)
+    monkeypatch.setenv("RECALL_WARMUP_THRESHOLD", "abc")
+    monkeypatch.setattr(
+        recall_config_mod, "get_recall_config", lambda: RecallConfig(_env_file=None)
+    )
     probe_calls = _stub_count(monkeypatch, graph_warmup_mod, 0)
 
-    out = await api_recall_mod.recall(
-        query_text="q",
-        query_type=SearchType.GRAPH_COMPLETION,
-        dataset_ids=[uuid4()],
-        auto_route=False,
-        user=_make_user(),
-    )
+    with pytest.raises(ValidationError, match="recall_warmup_threshold"):
+        await api_recall_mod.recall(
+            query_text="q",
+            query_type=SearchType.GRAPH_COMPLETION,
+            dataset_ids=[uuid4()],
+            auto_route=False,
+            user=_make_user(),
+        )
 
-    assert out == []
-    assert len(stubbed_graph_lane) == 1
+    assert stubbed_graph_lane == []
     assert probe_calls == []
+
+
+@pytest.mark.asyncio
+async def test_unparseable_config_raises_from_the_readiness_probe(
+    monkeypatch, graph_warmup_mod, recall_config_mod
+):
+    """The probe fails open on its own errors only; a config error is not one."""
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("RECALL_WARMUP_THRESHOLD", "abc")
+    monkeypatch.setattr(
+        recall_config_mod, "get_recall_config", lambda: RecallConfig(_env_file=None)
+    )
+    probe_calls = _stub_count(monkeypatch, graph_warmup_mod, 7)
+    graph_warmup_mod.clear_warmup_cache()
+
+    with pytest.raises(ValidationError, match="recall_warmup_threshold"):
+        await graph_warmup_mod.assess_memory_readiness(_make_user(), None)
+
+    assert probe_calls == []
+
+
+@pytest.mark.asyncio
+async def test_unparseable_config_stops_the_server_start(monkeypatch, recall_config_mod):
+    """Fail the boot, not every later recall: a running server would answer each
+    graph-lane POST /api/v1/recall with the route's 422 for an invalid scope (the
+    ValidationError is a ValueError), and only a warning would name the field."""
+    from pydantic import ValidationError
+
+    client_module = importlib.import_module("cognee.api.client")
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    # Packages re-export these names, shadowing the submodules; lifespan imports
+    # them from the submodules at call time.
+    for module_name, attr in (
+        ("cognee.run_migrations", "run_migrations"),
+        ("cognee.modules.users.methods", "get_default_user"),
+        ("cognee.modules.cognify.recovery", "recover_stale_pipeline_runs_on_startup"),
+        ("cognee.shared.utils", "flush_telemetry"),
+    ):
+        monkeypatch.setattr(importlib.import_module(module_name), attr, _noop)
+    monkeypatch.setenv("RECALL_WARMUP_THRESHOLD", "abc")
+    recall_config_mod.get_recall_config.cache_clear()
+
+    started = False
+    with pytest.raises(ValidationError, match="recall_warmup_threshold"):
+        async with client_module.lifespan(client_module.app):
+            started = True
+
+    # Raised before the server serves, not when it stops.
+    assert not started
 
 
 @pytest.mark.asyncio
@@ -821,3 +878,265 @@ async def test_partial_verdicts_are_never_cached(monkeypatch, graph_warmup_mod, 
 
     assert first.state == second.state == graph_warmup_mod.STATE_PARTIAL
     assert len(calls) == 2
+
+
+# --- CLO-1781: the search, not the probe, finds every searched graph empty ---
+
+
+def _search_finds_no_memory(monkeypatch, graphs_empty, data_item_count=0):
+    """authorized_search over datasets whose retrievers raise NoDataError.
+
+    The outcomes go through the real ``_collect_dataset_results``; only the
+    per-dataset retrieval is faked. ``graphs_empty`` holds one flag per dataset:
+    an empty knowledge graph, or a populated graph whose retriever found nothing
+    to search (RAG's missing chunk collection). Returns the spy call list.
+    """
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    search_methods = importlib.import_module("cognee.modules.search.methods.search")
+    calls = []
+
+    async def no_memory_search(**kwargs):
+        calls.append(kwargs)
+        outcomes = [
+            search_methods.DatasetNoDataError(
+                types.SimpleNamespace(name=f"agent_sessions_{index}", id=uuid4(), tenant_id=None),
+                NoDataError("The knowledge graph is empty.")
+                if empty
+                else NoDataError("No data found in the system, please add data first."),
+                graph_is_empty=empty,
+                data_item_count=data_item_count,
+            )
+            for index, empty in enumerate(graphs_empty)
+        ]
+        return search_methods._collect_dataset_results(
+            outcomes,
+            query_type=kwargs["query_type"],
+            query_text=kwargs["query_text"],
+            only_context=kwargs["only_context"],
+        )
+
+    monkeypatch.setattr(search_methods, "authorized_search", no_memory_search)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_only_context_on_an_empty_graph_returns_nothing_instead_of_404(
+    monkeypatch,
+    api_recall_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+    caplog,
+):
+    """The agent plugins' per-prompt call: only_context skips the probe, so the
+    search finds the empty graph. Plugins inject every item's text as memory, so
+    they get no marker; recall's log says what it answered instead."""
+    _use_config(monkeypatch, recall_config_mod)
+    calls = _search_finds_no_memory(monkeypatch, [True])
+
+    with caplog.at_level("INFO"):
+        out = await api_recall_mod.recall(
+            query_text="q",
+            query_type=SearchType.GRAPH_COMPLETION,
+            dataset_ids=[uuid4()],
+            auto_route=False,
+            only_context=True,
+            user=_make_user(),
+        )
+
+    assert out == []
+    assert len(calls) == 1
+    assert any(
+        record.name == "recall"
+        and "every searched knowledge graph empty" in record.getMessage()
+        and "no graph results" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_graph_the_probe_calls_warm_but_the_search_finds_empty_returns_the_marker(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+):
+    """Staged data with no cognify: the probe sees only staging runs and calls the
+    memory warm, the search finds the graph empty. Same state as the cold path, so
+    the same marker, with the search's reason as its text."""
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_count(monkeypatch, graph_warmup_mod, 1)
+    graph_warmup_mod.clear_warmup_cache()
+    _search_finds_no_memory(monkeypatch, [True], data_item_count=3)
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        auto_route=False,
+        user=_make_user(),
+    )
+
+    assert len(out) == 1
+    marker = out[0]
+    assert isinstance(marker, ResponseMarkerEntry)
+    assert marker.source == "system"
+    assert marker.status == "memory_warming_up"
+    assert marker.datapoint_count == 0
+    assert marker.text.startswith("No searchable memory in dataset 'agent_sessions_0'")
+    assert "holds 3 data item(s)" in marker.text
+    assert "run cognify" in marker.text
+
+
+@pytest.mark.asyncio
+async def test_multi_source_recall_on_an_empty_graph_keeps_the_session_hits(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+):
+    """The graph lane adds nothing and no longer raises, so the session lane's
+    hits reach the caller instead of being lost to a 404."""
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_count(monkeypatch, graph_warmup_mod, 1)
+    graph_warmup_mod.clear_warmup_cache()
+    calls = _search_finds_no_memory(monkeypatch, [True])
+    session_hit = api_recall_mod.ResponseQAEntry(
+        time="2026-01-01T00:00:00+00:00",
+        question="q",
+        context="",
+        answer="from the session",
+        source="session",
+    )
+
+    async def one_session_hit(**kwargs):
+        return [session_hit]
+
+    monkeypatch.setattr(api_recall_mod, "_search_session", one_session_hit)
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        auto_route=False,
+        session_id="s",
+        scope=["session", "graph"],
+        user=_make_user(),
+    )
+
+    assert out == [session_hit]
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_multi_source_recall_on_partial_memory_with_nothing_to_read_gets_nothing(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+):
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_probe(monkeypatch, graph_warmup_mod, _partial_probe(graph_warmup_mod, "indexed"))
+    graph_warmup_mod.clear_warmup_cache()
+    search_methods = importlib.import_module("cognee.modules.search.methods.search")
+
+    async def _no_data(**kwargs):
+        raise NoDataError("nothing stored")
+
+    monkeypatch.setattr(search_methods, "authorized_search", _no_data)
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        scope=["session", "graph"],
+        user=_make_user(),
+    )
+
+    assert out == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "graphs_empty",
+    [
+        pytest.param([False], id="populated-graph-without-a-collection"),
+        pytest.param([True, False], id="populated-graph-without-a-collection-beside-an-empty-one"),
+    ],
+)
+@pytest.mark.parametrize("only_context", [False, True])
+async def test_a_populated_graph_the_retriever_cannot_search_still_raises(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+    graphs_empty,
+    only_context,
+):
+    """Nothing to build there: the graph exists and a collection is missing, so the
+    404 that names the dataset and the retriever's reason stays."""
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_count(monkeypatch, graph_warmup_mod, 1)
+    graph_warmup_mod.clear_warmup_cache()
+    _search_finds_no_memory(monkeypatch, graphs_empty)
+
+    with pytest.raises(NoDataError) as raised:
+        await api_recall_mod.recall(
+            query_text="q",
+            query_type=SearchType.GRAPH_COMPLETION,
+            dataset_ids=[uuid4()],
+            auto_route=False,
+            only_context=only_context,
+            user=_make_user(),
+        )
+
+    assert raised.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("only_context", [False, True])
+async def test_kill_switch_off_keeps_the_404_on_an_empty_graph(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+    only_context,
+):
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    _use_config(monkeypatch, recall_config_mod, recall_warmup_shortcircuit=False)
+    probe_calls = _stub_count(monkeypatch, graph_warmup_mod, 0)
+    _search_finds_no_memory(monkeypatch, [True])
+
+    with pytest.raises(NoDataError):
+        await api_recall_mod.recall(
+            query_text="q",
+            query_type=SearchType.GRAPH_COMPLETION,
+            dataset_ids=[uuid4()],
+            auto_route=False,
+            only_context=only_context,
+            user=_make_user(),
+        )
+
+    assert probe_calls == []

@@ -378,17 +378,16 @@ def test_callers_only_context_is_kept_when_an_llm_is_available(retry_client):
     assert retry_client.only_context_flags == [True]
 
 
-def test_an_empty_graph_surfaces_through_the_fallback(retry_client):
-    """SDK-270 made an empty graph raise instead of returning []; the retry
-    must surface that rather than swallow it into an empty 200.
+def test_the_fallback_does_not_swallow_a_no_data_error(retry_client):
+    """The retry must not swallow a NoDataError into an empty 200.
 
     CODING_RULES returns [] on an empty graph, so the retry fires and lands on
-    HYBRID_COMPLETION, which is one of the types that raises NoDataError. The
-    error is not in the retry's except tuple, so it propagates — the caller is
-    told the graph is empty instead of getting a silent miss.
+    HYBRID_COMPLETION, which raises NoDataError. The error is not in the retry's
+    except tuple, so it reaches recall's no-memory handling, which raises every
+    NoDataError except the search's finding that each searched graph is empty.
     """
     retry_client.script[SearchType.HYBRID_COMPLETION] = NoDataError(
-        "The knowledge graph is empty. Ingest data through Cognee before searching."
+        "No data found in the system, please add data first."
     )
 
     with pytest.raises(NoDataError):
@@ -403,8 +402,8 @@ def test_an_empty_graph_surfaces_through_the_fallback(retry_client):
 def test_a_pinned_type_never_reaches_the_empty_graph_error(retry_client):
     """The mirror of the above: pinning keeps the fallback out of the path.
 
-    Same query, same empty graph, but CODING_RULES answers alone — so the caller
-    gets a quiet empty result and never learns the graph is empty. That is the
+    Same query, same NoDataError behind it, but CODING_RULES answers alone, so the
+    caller gets a quiet empty result and never learns the graph is empty. That is the
     "a pinned type is never second-guessed" invariant costing information, not a
     bug, and it is worth having pinned so the asymmetry is a decision.
     """
@@ -422,6 +421,45 @@ def test_a_pinned_type_never_reaches_the_empty_graph_error(retry_client):
     assert response.status_code == 200, response.text
     assert response.json() == []
     assert retry_client.calls == [SearchType.CODING_RULES]
+
+
+def _every_searched_graph_empty():
+    """What the search raises for one dataset that exists with an empty graph."""
+    search_methods = importlib.import_module("cognee.modules.search.methods.search")
+    dataset = SimpleNamespace(name="agent_sessions", id=uuid4(), tenant_id=None)
+    return search_methods.NoSearchableMemoryError(
+        [
+            search_methods.DatasetNoDataError(
+                dataset, NoDataError("The knowledge graph is empty."), graph_is_empty=True
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("only_context", "expected"),
+    [
+        pytest.param(False, ["memory_warming_up"], id="graph-only-gets-the-marker"),
+        pytest.param(True, [], id="only-context-gets-no-items"),
+    ],
+)
+def test_an_existing_dataset_with_an_empty_graph_answers_200(retry_client, only_context, expected):
+    """CLO-1781: the dataset exists, so its empty graph is not a missing resource."""
+    retry_client.script[SearchType.HYBRID_COMPLETION] = _every_searched_graph_empty()
+
+    response = retry_client.client.post(
+        "/api/v1/recall",
+        json={
+            "query": "what did we decide?",
+            "scope": "graph",
+            "searchType": "HYBRID_COMPLETION",
+            "onlyContext": only_context,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert retry_client.calls == [SearchType.HYBRID_COMPLETION]
+    assert [entry["status"] for entry in response.json()] == expected
 
 
 def test_session_first_scope_short_circuits_without_omitting_the_type(live_recall_client):

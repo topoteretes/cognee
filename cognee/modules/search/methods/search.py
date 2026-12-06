@@ -470,14 +470,13 @@ async def search_in_datasets_context(
                 data_item_count = None
                 if is_empty:
                     # TODO: we can log here, but not all search types use graph. Still keeping this here for reviewer input
-                    from cognee.modules.data.methods import get_dataset_data
+                    from cognee.modules.data.methods import count_dataset_data
 
-                    dataset_data = await get_dataset_data(dataset.id)
-                    data_item_count = len(dataset_data)
+                    data_item_count = await count_dataset_data(dataset.id)
 
-                    if len(dataset_data) > 0:
+                    if data_item_count > 0:
                         logger.warning(
-                            f"Dataset '{dataset.name}' has {len(dataset_data)} data item(s) but the knowledge graph is empty. "
+                            f"Dataset '{dataset.name}' has {data_item_count} data item(s) but the knowledge graph is empty. "
                             "Please run cognify to process the data before searching."
                         )
                     else:
@@ -630,10 +629,27 @@ async def search_in_datasets_context(
                 try:
                     return await get_retriever_output(**retriever_kwargs)
                 except NoDataError as error:
-                    if dataset is None:
-                        # Shared single-tenant graph, no dataset to name.
+                    if not search_datasets:
                         raise
-                    raise DatasetNoDataError(dataset, error) from error
+                    # Every dataset reads the one shared graph, so its emptiness is
+                    # each searched dataset's. This branch never widens, so the
+                    # error is final here, as _collect_dataset_results would raise.
+                    graph_is_empty = await (await get_graph_engine()).is_empty()
+                    from cognee.modules.data.methods import count_dataset_data
+
+                    raise NoSearchableMemoryError(
+                        [
+                            DatasetNoDataError(
+                                searched,
+                                error,
+                                graph_is_empty=graph_is_empty,
+                                data_item_count=await count_dataset_data(searched.id)
+                                if graph_is_empty
+                                else None,
+                            )
+                            for searched in search_datasets
+                        ]
+                    ) from error
 
         tasks.append(_search_without_context())
 
@@ -649,8 +665,8 @@ async def search_in_datasets_context(
 class DatasetNoDataError(NoDataError):
     """A retriever's NoDataError, tagged with the dataset it was searching.
 
-    Raised only inside the per-dataset fan-out and consumed by
-    ``_collect_dataset_results``; it never leaves ``search_in_datasets_context``.
+    Raised only inside the per-dataset fan-out; it leaves
+    ``search_in_datasets_context`` only inside ``NoSearchableMemoryError.dataset_errors``.
     """
 
     def __init__(
@@ -662,11 +678,47 @@ class DatasetNoDataError(NoDataError):
         data_item_count: int | None = None,
     ):
         self.dataset = dataset
+        self.graph_is_empty = graph_is_empty
+        # recall retries a routed guess on some retriever errors (BroadNoTextError).
+        self.retriever_error = error
         self.reason = _no_data_reason(error, graph_is_empty, data_item_count)
         super().__init__(
             message=f"Dataset '{dataset.name}' (id: {dataset.id}): {self.reason}",
             status_code=error.status_code,
         )
+
+
+class NoSearchableMemoryError(NoDataError):
+    """No searched dataset has searchable memory: one NoDataError (404) naming each.
+
+    Keeps the per-dataset errors, so a caller can tell knowledge graphs that are
+    empty from a populated graph its retriever could not search without reading
+    the message. ``name`` stays ``NoDataError`` for the REST detail; recorders that
+    store the class name (operation rows, telemetry) see ``NoSearchableMemoryError``.
+    """
+
+    def __init__(self, dataset_errors: list[DatasetNoDataError]):
+        self.dataset_errors = dataset_errors
+        if len(dataset_errors) == 1:
+            only = dataset_errors[0]
+            message = (
+                f"No searchable memory in dataset '{only.dataset.name}' "
+                f"(id: {only.dataset.id}): {only.reason}"
+            )
+        else:
+            lines = "\n".join(
+                f"- '{error.dataset.name}' (id: {error.dataset.id}): {error.reason}"
+                for error in dataset_errors
+            )
+            message = (
+                f"No searchable memory in any of the {len(dataset_errors)} searched "
+                f"datasets:\n{lines}"
+            )
+        super().__init__(message=message, status_code=dataset_errors[0].status_code)
+
+    @property
+    def every_graph_is_empty(self) -> bool:
+        return all(error.graph_is_empty for error in self.dataset_errors)
 
 
 def _no_data_reason(error: NoDataError, graph_is_empty: bool, data_item_count: int | None) -> str:
@@ -709,25 +761,7 @@ def _collect_dataset_results(
 
     no_data = [outcome for outcome in outcomes if isinstance(outcome, DatasetNoDataError)]
     if no_data and len(no_data) == len(outcomes) and not widening:
-        if len(no_data) == 1:
-            only = no_data[0]
-            raise NoDataError(
-                message=(
-                    f"No searchable memory in dataset '{only.dataset.name}' "
-                    f"(id: {only.dataset.id}): {only.reason}"
-                ),
-                status_code=only.status_code,
-            )
-        lines = "\n".join(
-            f"- '{error.dataset.name}' (id: {error.dataset.id}): {error.reason}"
-            for error in no_data
-        )
-        raise NoDataError(
-            message=(
-                f"No searchable memory in any of the {len(no_data)} searched datasets:\n{lines}"
-            ),
-            status_code=no_data[0].status_code,
-        )
+        raise NoSearchableMemoryError(no_data)
 
     payloads: list[SearchResultPayload] = []
     for outcome in outcomes:

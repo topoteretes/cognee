@@ -30,6 +30,17 @@ Source of truth: `cognee/api/v1/recall/recall.py` and `cognee/api/v1/search/sear
    with `SKILL_GATE_ENABLED=false`).
 5. **Structured output shorthand.** `response_model=` validates the LLM answer against a
    Pydantic model and returns it in the result's `structured` field.
+6. **Memory state instead of a 404.** On datasets that exist but have no knowledge graph yet
+   (nothing added, or added and never cognified), `search()` with a type that needs the graph
+   raises `NoDataError` (HTTP 404) naming each dataset and what to run. A graph-only
+   `recall()` returns one `source="system"` marker instead: `status="build_failed"` with the
+   failure when the last build failed, otherwise `"memory_warming_up"`, whose text names each
+   dataset and what to run when the search, rather than the readiness check, found the graph
+   empty. A multi-source or `only_context` recall gets no graph results; such a caller reads
+   `GET /api/v1/datasets/status/memory` (`cognee.datasets.get_memory_status()`), where `empty`
+   means add data and `staged` means run cognify. A populated graph its retriever cannot
+   search, such as one missing a collection, still raises. `RECALL_WARMUP_SHORTCIRCUIT=false`
+   restores the 404.
 
 Dataset routing is not on this list because it lives one level down and is shared by `recall()` and `search()` through the same authorized search path. See [dataset routing](retrieval-internals.md#search-retrieval) for details.
 
@@ -51,7 +62,7 @@ Dataset routing is not on this list because it lives one level down and is share
 | `session_id` | Makes the session cache a *source* (and may short-circuit the graph) | Only adds session history to the retrieval *context*; never searches the cache as a source |
 | omitted `query_type` | Router picks one; `HYBRID_COMPLETION` if routing is off | Always `HYBRID_COMPLETION` |
 | `top_k` | default 15 | default 15 (the CLI's `recall --top-k` defaults to 10) |
-| `only_context=True` | Same as `search()`; pin `query_type` so the hybrid retriever cannot defer to `GRAPH_COMPLETION` behind your back | Returns what the LLM would have received instead of its answer: for completion types the user prompt (history, rendered question and context, session guidance) with the system prompt (the task template) alongside; retrieval-only types return their context |
+| `only_context=True` | Same as `search()`, except on an empty graph (item 6 above); pin `query_type` so the hybrid retriever cannot defer to `GRAPH_COMPLETION` behind your back | Returns what the LLM would have received instead of its answer: for completion types the user prompt (history, rendered question and context, session guidance) with the system prompt (the task template) alongside; retrieval-only types return their context |
 
 ## Quick reference
 
