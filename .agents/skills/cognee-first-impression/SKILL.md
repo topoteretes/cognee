@@ -1,13 +1,14 @@
 ---
 name: cognee-first-impression
-description: Use when someone is trying cognee for the first time or evaluating whether it fits their use case — "show me what cognee can do", "is cognee worth it", "demo cognee on my docs", "how is this better than RAG", "onboard me". Runs a short, honest hands-on tour on the user's own data (or a bundled sample) that demonstrates cognee's strong points, then reports what worked, what didn't, and where to go next.
+description: Use when someone is trying cognee for the first time or evaluating whether it fits their use case — "show me what cognee can do", "is cognee worth it", "demo cognee on my docs", "how is this better than RAG", "onboard me". Runs a short, honest hands-on tour on a bundled sample with known expected results, then reports what worked, what didn't, and where to go next, and offers a second round on the user's own data.
 ---
 
 # First impression: test cognee and show its value
 
-Goal: in about 15 minutes, the user sees cognee answer their questions and sees why
-cognee can answer them. The graph and the sources show the reason. At the end, the
-user knows whether cognee fits their case and what to try next. You are the guide,
+Goal: in about 15 minutes, the user sees cognee answer questions over a bundled
+sample with known expected results, and sees why cognee can answer them. The graph
+and the sources show the reason. At the end, the user knows whether cognee fits
+their case and what to try next. You are the guide,
 not a salesperson: show real output, never edit it, and say plainly when a demo did
 not show an advantage.
 
@@ -47,21 +48,23 @@ the report.
 - Do not remove connecting words or merge phrases only to reduce the word count. Keep
   the words that make grammatical relationships explicit.
 
-## 1. Ask two questions (one message)
+## 1. Ask one question
 
-1. **What would you use cognee for?** Pick the closest path. The path determines
-   which data you use and which next step you recommend at the end:
-   - *Company brain*: docs, tickets and databases, connected across sources.
-   - *Personal brain*: notes, email and meetings.
-   - *Agent memory*: an LLM agent or coding agent that remembers across sessions.
-2. **Your data or a sample?** The user's own data is far more convincing. A good
-   choice is a folder of 5–30 related files (docs, notes or exports) in which facts
-   are spread across files. If the user has no such folder at hand, use the sample
-   in step 3.
+The tour always runs on the bundled company-brain sample in step 3, with its fixed
+questions. Every step has an expected result on the sample, so you can tell the
+user what should happen and check that it did. Do not ask for the user's data or
+questions before the tour. Section 6 asks whether the user wants to try their own
+data. If the user has already named their data, say that the sample tour comes
+first and their data follows in section 6.
 
-Also ask for **3–5 real questions** that the user wants answered from that data.
-Questions that need facts from more than one file work best. If the user can't
-think of any, read the data and propose some.
+Ask only: **What would you use cognee for?** The answer determines which demos you
+stress and which next step you recommend at the end:
+
+- *Company brain*: docs, tickets and databases, connected across sources.
+- *Personal brain*: notes, email and meetings.
+- *Agent memory*: an LLM agent or coding agent that remembers across sessions.
+
+If the user says they don't know, or wants to skip the question, start the tour.
 
 ## 2. Preflight
 
@@ -106,56 +109,71 @@ Without a `session_id`, all calls to `recall()` on a dataset share one default
 session, and cognee adds the last turns of that session to the answer prompt. The
 RAG baseline would then see cognee's answer to the same question.
 
-**Sample data.** Use the sample only when the user has no data. It contains three
-short documents, and their facts connect only across documents:
+**Sample data.** Copy `sample_corpus.py` from this skill's folder into the scratch
+folder, next to the script. The file describes a fictional company in 77 short
+documents: 7 team directory entries, 10 vendor register entries and 60 incident
+reports. Each tour question needs a chain of facts across documents, from an
+incident to a service, then to the team and its lead. Plain RAG retrieves 15
+chunks, and the many similar incident reports fill most of them, so RAG often
+finds the incident but not the team entry.
 
 ```python
-SAMPLE = [
-    "Team directory. Priya Raman leads the Payments team. The Payments team owns "
-    "the billing-api service. Tomás Ortega is the Payments on-call engineer in March 2026. "
-    "Aisha Bello leads the Search team, which owns the search-indexer service.",
-    "Incident report. On 14 March 2026 the billing-api service was down for 47 minutes. "
-    "The root cause was an expired TLS certificate issued by CertNova. "
-    "The fix was a manual certificate renewal.",
-    "Vendor register. CertNova supplies TLS certificates under contract C-2291, "
-    "which renews automatically each January. Lena Fischer in Procurement manages "
-    "the CertNova contract.",
-]
-SAMPLE_QUESTIONS = [
-    "Whose team was hit by the March 2026 outage, and who manages the contract "
-    "with the vendor that caused it?",
-    "Who should I talk to about stopping the billing-api certificate problem from happening again?",
-]
+from sample_corpus import DOCS, QUESTIONS
+
+questions = [item["question"] for item in QUESTIONS]
+await ingest(DOCS)
 ```
+
+Tell the user before you ingest: 77 short documents (about 15 KB), about one minute,
+and a few hundred small LLM calls.
 
 ## 4. The tour
 
-Run these steps in order. For each step, show the output. Then say in one or two
+Run these steps in order. For each step, say what the expected result is and show
+the output. Do not mark outputs as matching with ticks or a "match" column: a row
+of ticks makes a loss look like a success. Mention the expected result again only
+when the output differs from it, and then show the output unchanged. The expected results were observed with the default search
+routing and model, so a change in either can change them. Then say in one or two
 sentences what the step demonstrates for the user's use case.
 
 ### a. Answers that combine facts from several documents
 
-Ask each of the user's questions twice: once with cognee's graph-based answer and
-once with plain vector RAG.
+Ask each question twice: once with cognee's graph-based answer and once with
+plain vector RAG.
 
 ```python
-for q in questions:
-    # recall() chooses the search type, usually HYBRID_COMPLETION
-    hybrid = await cognee.recall(q, datasets=[DATASET], session_id=fresh())
+for item in QUESTIONS:
+    q = item["question"]
+    # recall() chooses the search type: TEMPORAL for questions with a date,
+    # otherwise usually HYBRID_COMPLETION
+    routed = await cognee.recall(q, datasets=[DATASET], session_id=fresh())
     rag = await cognee.recall(
         q, datasets=[DATASET], session_id=fresh(),
         query_type=SearchType.RAG_COMPLETION,
     )
-    print("Q:", q, "\n  cognee:", hybrid[0].text, "\n  plain RAG:", rag[0].text)
+    print("Q:", q)
+    print("  cognee:", routed[0].text, f"({routed[0].search_type})")
+    print("  plain RAG:", rag[0].text)
+    print("  expected:", item["cognee"], "|", item["rag"], "|", item["verdict"])
 ```
 
 Give a verdict for each question: better, same or worse. Explain the reason
-honestly. On a tiny corpus, RAG retrieves every chunk anyway, so the two answers
-are often equally good. The graph gives better answers when the facts for an
-answer are spread over many files. It also helps when the question names an
-entity that the relevant text never mentions directly. If every question ends in
-a tie, say so. Then suggest a larger dataset, or one with more connections between
-files, instead of claiming a win.
+honestly. When cognee wins, the reason is that plain RAG found the incident, but
+its 15 chunks did not include the team entry that names the lead. cognee followed
+the chain from the incident to the service, the team and the lead.
+
+**Expected on the sample:** cognee is better on the first three questions, both
+give the same answer on the fourth, and plain RAG is better on the fifth.
+`QUESTIONS` holds the expected answer for each question. On the fifth question,
+the incident report and the vendor register entry are both in RAG's chunks, so
+RAG connects them. cognee finds the incident but not the contract manager. Report
+this loss as plainly as the wins.
+
+Tell the user that the sample is built to show the kind of question where cognee
+helps: one chain of facts across documents, among many similar documents. Also
+tell them that questions which need every matching record (such as "which teams
+had outages caused by any of Lena Fischer's vendors?") failed for both cognee and
+plain RAG in testing.
 
 ### b. The source of each answer
 
@@ -165,6 +183,11 @@ r = await cognee.recall(
 )
 print(r[0].text)  # the answer, followed by an "Evidence" block with document, chunk and snippet
 ```
+
+**Expected on the sample:** the evidence block cites the Checkout entry of the team
+directory, which names Hana Sato. It also lists other team directory entries, and
+in testing it did not list the incident report. Point out the Checkout entry, and
+say plainly which documents the block lists.
 
 This step shows that the user can check each answer against its sources. That
 matters for any team that has to rely on the answers.
@@ -182,7 +205,9 @@ print(path)
 This code writes the entities and relationships around the question to a
 self-contained HTML file. Open the file for the user (`open <path>` on macOS).
 Point out the chain of relationships that connects the question to the answer.
-In the sample, the chain is *billing-api → incident → CertNova → Lena Fischer*.
+
+**Expected on the sample:** the chain *Skyline DNS → incident → cart-service →
+Checkout → Hana Sato*.
 
 ### d. Conversation memory (sessions)
 
@@ -196,23 +221,26 @@ async def ask(q, session_id):
 
 chat = fresh()
 
-print(await ask("Who leads the Search team?", chat))           # Aisha Bello
-print(await ask("What service does her team own?", chat))     # search-indexer
-print(await ask("What service does her team own?", fresh()))  # no history: a guess
+print(await ask("Who leads the Identity team?", chat))           # Marco Bianchi
+print(await ask("Who is the on-call engineer for his team?", chat))     # Sofia Lindqvist
+print(await ask("Who is the on-call engineer for his team?", fresh()))  # no history: a guess
 ```
 
 In the same session, cognee adds the earlier turns to the answer prompt. As a
-result, "her" refers to Aisha, and the answer is search-indexer. The fresh session
-has no history, and the data names two team leads, so its answer is a guess. Say
-that the answer is a guess even when it happens to be right.
+result, "his team" refers to the Identity team, and the answer is Sofia Lindqvist.
+The fresh session has no history, and the data names seven teams, so its answer
+is a guess or a refusal. Say that the answer is a guess even when it happens to
+be right.
 
 Use new session IDs on every run, because session history persists. Set
 `query_type` as shown. Without `query_type`, a call to `recall()` with `datasets`
 and a `session_id` also returns matching questions and answers from earlier in
 the session. It returns them first, as entries without `.text`.
 
-This demo matters most for the agent memory path. On the user's own data, write a
-follow-up question that makes sense only after the first question.
+**Expected on the sample:** Marco Bianchi, then Sofia Lindqvist, then a guess or a
+refusal.
+
+This demo matters most for the agent memory path.
 
 ### e. Memory that updates
 
@@ -220,7 +248,7 @@ Add one new fact that involves existing entities, then ask about it:
 
 ```python
 await cognee.remember(
-    "In April 2026 Omar Haddad took over the CertNova contract from Lena Fischer.",
+    "In October 2026 Omar Haddad took over the CertNova contract from Lena Fischer.",
     dataset_name=DATASET,
 )
 r = await cognee.recall(
@@ -228,6 +256,8 @@ r = await cognee.recall(
 )
 print(r[0].text)
 ```
+
+**Expected on the sample:** Omar Haddad.
 
 cognee adds the new fact to the existing graph without ingesting the earlier
 documents again. Report the answer exactly as `recall()` returned it. If the answer
@@ -241,18 +271,19 @@ which reviews dated facts that replace earlier facts. That example needs
 await cognee.forget(dataset=DATASET)
 ```
 
-Run this step at the end. First ask whether the user wants to keep the dataset for
-more questions. The step shows that cognee can remove data completely, which
-matters for privacy reviews.
+Run this step at the end of the tour. The step shows that cognee can remove data
+completely, which matters for privacy reviews.
 
 ## 5. Report
 
 Close with a short report in this shape:
 
-- **What we ran:** the data (number of files and their size), the time that
-  `remember()` took, and the number of questions.
-- **Scorecard:** one line for each question, with the quality of cognee's answer,
-  the quality of the RAG answer, and the verdict (better, same or worse).
+- **What we ran:** the company-brain sample, the time that `remember()` took, and
+  the number of questions.
+- **Scorecard:** for step a, one line for each question with cognee's answer, the
+  RAG answer and the verdict (better, same or worse). For the other steps, one
+  line each with the result. Add a line for any output that differed from its
+  expected result.
 - **What stood out:** the two or three demos that mattered most for the user's path.
 - **Where it fell short:** wrong answers, ties, slow steps and problems during
   setup. Leave nothing out.
@@ -265,6 +296,25 @@ Close with a short report in this shape:
     `cognee-improve-sessions` and `multiagent-memory-setup` skills.
   - To shape the graph for the user's domain: the `cognee-custom-graph-models` skill.
   - To run cognee as a service: the `cognee-server` and `cognee-docker` skills.
+
+## 6. Ask about the user's own data
+
+After the report, ask: **"Do you want to try this with your own data?"** The
+sample is built to show where cognee helps. The user's own data shows whether
+cognee helps in their case. If the user agrees, ask for:
+
+- A folder of 5–30 related files (docs, notes or exports) in which facts are
+  spread across files.
+- 3–5 real questions that the user wants answered from that data. Questions that
+  need facts from more than one file work best. If the user can't think of any,
+  read the data and propose some.
+
+Name the cost before you ingest (see section 0). Ingest the files into
+`cognee_first_look`, run steps a and b with the user's questions, and give a
+verdict for each question. There are no expected results for this round, so
+report each answer as `recall()` returned it. If every question ends in a tie,
+say so, and suggest a larger dataset or one with more connections between files.
+Ask whether the user wants to keep the dataset, then run step f.
 
 ## Troubleshooting
 
