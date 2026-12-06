@@ -15,6 +15,7 @@ routing keys on. Per-call dlt options (``primary_key``, ``write_disposition``,
 ``preferred_loaders={"dlt_csv_loader": {"primary_key": "id"}}``.
 """
 
+import asyncio
 import hashlib
 from typing import Any
 
@@ -78,7 +79,9 @@ class DltCsvLoader(LoaderInterface):
         source_name = csv_source_name(original_file_name or file_path)
         local_path = get_data_file_path(file_path)
 
-        resource = create_dlt_source_from_csv(local_path, source_name=source_name)
+        resource = await asyncio.to_thread(
+            create_dlt_source_from_csv, local_path, source_name=source_name
+        )
         rows = await ingest_dlt_source(
             resource,
             dataset_name,

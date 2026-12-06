@@ -95,12 +95,15 @@ async def _llm_classify(record: FileRecord) -> None:
     from cognee.infrastructure.llm.extraction.extract_categories import extract_categories
     from cognee.shared.data_models import DefaultContentPrediction
 
-    try:
+    def _read_sample() -> str:
         with open(record.path, "rb") as file:
             # BOM-aware: is_text_content now admits UTF-16/UTF-32 files, so a raw
             # utf-8 decode would hand the LLM interleaved null bytes instead of
             # text. Decode by the BOM so the classifier sees the characters.
-            sample = decode_text_sample(file.read(_LLM_SAMPLE_CHARS * 4))
+            return decode_text_sample(file.read(_LLM_SAMPLE_CHARS * 4))
+
+    try:
+        sample = await asyncio.to_thread(_read_sample)
     except OSError as error:
         record.warnings.append(f"could not read sample for classification: {error}")
         return

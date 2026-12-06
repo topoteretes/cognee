@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import types
@@ -6,7 +7,7 @@ from threading import Lock
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
 from cognee.shared.logging_utils import get_logger
@@ -133,34 +134,37 @@ class DoclingLoader(LoaderInterface):
             return False
         return extension.lower().lstrip(".") in _get_docling_supported_extensions()
 
-    async def load(self, file_path: str, **kwargs: Any) -> "str | LoaderResult":
+    def _parse(self, file_path: str) -> tuple[str, str]:
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
 
         with open(file_path, "rb") as f:
-            file_metadata = await get_file_metadata(f)
+            file_metadata = get_file_metadata_sync(f)
 
-            storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
 
-            with _DOCLING_CONVERTER_LOCK:
-                converter = _get_docling_converter()
-            try:
-                conv_result = converter.convert(file_path)
-            except ModuleNotFoundError as e:
-                if not _is_slim_omitted_module(e):
-                    raise
-                raise ImportError(
-                    f"Converting '{file_path}' with docling requires its torch-based models, "
-                    "which are not part of the slim docling install. "
-                    "Install with: pip install 'cognee[docling-full]'"
-                ) from e
-            text = conv_result.document.export_to_text()
+        with _DOCLING_CONVERTER_LOCK:
+            converter = _get_docling_converter()
+        try:
+            conv_result = converter.convert(file_path)
+        except ModuleNotFoundError as e:
+            if not _is_slim_omitted_module(e):
+                raise
+            raise ImportError(
+                f"Converting '{file_path}' with docling requires its torch-based models, "
+                "which are not part of the slim docling install. "
+                "Install with: pip install 'cognee[docling-full]'"
+            ) from e
+        return storage_file_name, conv_result.document.export_to_text()
 
-            if not kwargs.get("persist", True):
-                return text
+    async def load(self, file_path: str, **kwargs: Any) -> "str | LoaderResult":
+        storage_file_name, text = await asyncio.to_thread(self._parse, file_path)
 
-            storage_config = get_storage_config()
-            data_root_directory = storage_config["data_root_directory"]
-            storage = get_file_storage(data_root_directory)
+        if not kwargs.get("persist", True):
+            return text
 
-            return await store_derived_text(storage, storage_file_name, text)
+        storage_config = get_storage_config()
+        data_root_directory = storage_config["data_root_directory"]
+        storage = get_file_storage(data_root_directory)
+
+        return await store_derived_text(storage, storage_file_name, text)

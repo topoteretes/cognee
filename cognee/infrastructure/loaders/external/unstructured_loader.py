@@ -1,8 +1,9 @@
+import asyncio
 import importlib.util
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
 from cognee.shared.logging_utils import get_logger
@@ -74,6 +75,33 @@ class UnstructuredLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
+    def _parse(self, file_path: str, strategy: str, kwargs: dict[str, Any]) -> tuple[str, str]:
+        from unstructured.partition.auto import partition  # ty:ignore[unresolved-import]
+
+        logger.info(f"Processing document: {file_path}")
+
+        with open(file_path, "rb") as f:
+            file_metadata = get_file_metadata_sync(f)
+        # Name ingested file of current loader based on original file content hash
+        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+
+        # Set partitioning parameters
+        partition_kwargs = {"filename": file_path, "strategy": strategy, **kwargs}
+
+        # Use partition to extract elements
+        elements = partition(**partition_kwargs)
+
+        # Process elements into text content
+        text_parts = []
+
+        for element in elements:
+            element_text = str(element).strip()
+            if element_text:
+                text_parts.append(element_text)
+
+        # Combine all text content
+        return storage_file_name, "\n\n".join(text_parts)
+
     async def load(
         self, file_path: str, strategy: str = "auto", **kwargs: Any
     ) -> "str | LoaderResult":
@@ -92,34 +120,13 @@ class UnstructuredLoader(LoaderInterface):
             ImportError: If unstructured is not installed
             Exception: If document processing fails
         """
-        from unstructured.partition.auto import partition  # ty:ignore[unresolved-import]
-
+        persist = kwargs.pop("persist", True)
         try:
-            logger.info(f"Processing document: {file_path}")
+            storage_file_name, full_content = await asyncio.to_thread(
+                self._parse, file_path, strategy, kwargs
+            )
 
-            with open(file_path, "rb") as f:
-                file_metadata = await get_file_metadata(f)
-            # Name ingested file of current loader based on original file content hash
-            storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
-
-            # Set partitioning parameters
-            partition_kwargs = {"filename": file_path, "strategy": strategy, **kwargs}
-
-            # Use partition to extract elements
-            elements = partition(**partition_kwargs)
-
-            # Process elements into text content
-            text_parts = []
-
-            for element in elements:
-                element_text = str(element).strip()
-                if element_text:
-                    text_parts.append(element_text)
-
-            # Combine all text content
-            full_content = "\n\n".join(text_parts)
-
-            if not kwargs.get("persist", True):
+            if not persist:
                 return full_content
 
             storage_config = get_storage_config()

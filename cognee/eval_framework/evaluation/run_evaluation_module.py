@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 from cognee.eval_framework.analysis.metrics_calculator import calculate_metrics_statistics
@@ -34,9 +35,12 @@ async def create_and_insert_metrics_table(questions_payload):
 async def execute_evaluation(params: dict) -> None:
     """Execute the evaluation step and save results."""
     logger.info("Evaluation started...")
-    try:
+    def _load_answers():
         with open(params["answers_path"], "r", encoding="utf-8") as f:
-            answers = json.load(f)
+            return json.load(f)
+
+    try:
+        answers = await asyncio.to_thread(_load_answers)
     except FileNotFoundError:
         raise FileNotFoundError(f"Could not find the file: {params['answers_path']}")
     except json.JSONDecodeError as e:
@@ -50,8 +54,11 @@ async def execute_evaluation(params: dict) -> None:
     metrics = await evaluator.execute(
         answers=answers, evaluator_metrics=params["evaluation_metrics"]
     )
-    with open(params["metrics_path"], "w", encoding="utf-8") as f:
-        json.dump(metrics, f, ensure_ascii=False, indent=4)
+    def _write_metrics() -> None:
+        with open(params["metrics_path"], "w", encoding="utf-8") as f:
+            json.dump(metrics, f, ensure_ascii=False, indent=4)
+
+    await asyncio.to_thread(_write_metrics)
 
     await create_and_insert_metrics_table(metrics)
     logger.info("Evaluation completed")

@@ -10,6 +10,7 @@ Authentication reuses the ``serve`` stack: run ``cognee-cli serve`` (or
 ``await cognee.serve()``) once, and ``push`` picks up the saved credentials.
 """
 
+import asyncio
 import os
 import tempfile
 from dataclasses import dataclass
@@ -169,7 +170,8 @@ async def push(
                     client.service_url,
                 )
 
-                with open(tar_path, "rb") as archive_file:
+                archive_file = await asyncio.to_thread(open, tar_path, "rb")
+                try:
                     response = await client.remember(
                         archive_file,
                         dataset_name=target_dataset or result.dataset_name,
@@ -177,6 +179,8 @@ async def push(
                         import_mode=mode,
                         run_in_background=run_in_background,
                     )
+                finally:
+                    await asyncio.to_thread(archive_file.close)
 
             _verify_migration_import(response)
 

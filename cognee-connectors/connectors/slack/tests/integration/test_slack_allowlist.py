@@ -323,8 +323,8 @@ async def _content_of(channel: str, root: str) -> str:
         table = record.system_metadata.get("table_name", "").rpartition(".")[2]
         if table != ingestion.resource_name("slack", credential, channel):
             continue
-        with open(record.raw_data_location.removeprefix("file://")) as handle:
-            texts.append(handle.read())
+        path = record.raw_data_location.removeprefix("file://")
+        texts.append(await asyncio.to_thread(lambda p=path: open(p).read()))
     return "\n".join(texts)
 
 

@@ -1,7 +1,8 @@
+import asyncio
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
 from cognee.shared.logging_utils import get_logger
@@ -34,6 +35,30 @@ class PyPdfLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
+    def _parse(self, file_path: str, strict: bool, pdf_reader_cls: Any) -> tuple[str, str]:
+        with open(file_path, "rb") as file:
+            file_metadata = get_file_metadata_sync(file)
+            # Name ingested file of current loader based on original file content hash
+            storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+
+            logger.info(f"Reading PDF: {file_path}")
+            reader = pdf_reader_cls(file, strict=strict)
+
+            content_parts = []
+
+            for page_num, page in enumerate(reader.pages, 1):
+                try:
+                    page_text = page.extract_text()
+                    if page_text.strip():  # Only add non-empty pages
+                        content_parts.append(f"Page {page_num}:\n{page_text}\n")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to extract text from page {page_num}: {e}", exc_info=True
+                    )
+                    continue
+
+            return storage_file_name, "\n".join(content_parts)
+
     async def load(
         self, file_path: str, strict: bool = False, **kwargs: Any
     ) -> "str | LoaderResult":
@@ -60,40 +85,18 @@ class PyPdfLoader(LoaderInterface):
             ) from e
 
         try:
-            with open(file_path, "rb") as file:
-                file_metadata = await get_file_metadata(file)
-                # Name ingested file of current loader based on original file content hash
-                storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+            storage_file_name, full_content = await asyncio.to_thread(
+                self._parse, file_path, strict, PdfReader
+            )
 
-                logger.info(f"Reading PDF: {file_path}")
-                reader = PdfReader(file, strict=strict)
+            if not kwargs.get("persist", True):
+                return full_content
 
-                content_parts = []
-                page_texts = []
+            storage_config = get_storage_config()
+            data_root_directory = storage_config["data_root_directory"]
+            storage = get_file_storage(data_root_directory)
 
-                for page_num, page in enumerate(reader.pages, 1):
-                    try:
-                        page_text = page.extract_text()
-                        if page_text.strip():  # Only add non-empty pages
-                            page_texts.append(page_text)
-                            content_parts.append(f"Page {page_num}:\n{page_text}\n")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to extract text from page {page_num}: {e}", exc_info=True
-                        )
-                        continue
-
-                # Combine all content
-                full_content = "\n".join(content_parts)
-
-                if not kwargs.get("persist", True):
-                    return full_content
-
-                storage_config = get_storage_config()
-                data_root_directory = storage_config["data_root_directory"]
-                storage = get_file_storage(data_root_directory)
-
-                return await store_derived_text(storage, storage_file_name, full_content)
+            return await store_derived_text(storage, storage_file_name, full_content)
 
         except Exception as e:
             logger.error(f"Failed to process PDF {file_path}: {e}")

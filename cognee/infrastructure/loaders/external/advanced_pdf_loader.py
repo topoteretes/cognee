@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.loaders.external.pypdf_loader import PyPdfLoader
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
@@ -47,6 +47,32 @@ class AdvancedPdfLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
+    def _parse(self, file_path: str, strategy: str, kwargs: dict[str, Any]) -> tuple[str, list[str]]:
+        logger.info(f"Processing PDF: {file_path}")
+
+        with open(file_path, "rb") as f:
+            file_metadata = get_file_metadata_sync(f)
+
+        # Name ingested file of current loader based on original file content hash
+        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+
+        # Set partitioning parameters
+        partition_kwargs: dict[str, Any] = {
+            "filename": file_path,
+            "strategy": strategy,
+            "infer_table_structure": True,
+            "include_page_breaks": False,
+            "include_metadata": True,
+            **kwargs,
+        }
+        # Use partition to extract elements
+        from unstructured.partition.pdf import partition_pdf  # ty:ignore[unresolved-import]
+
+        elements = partition_pdf(**partition_kwargs)
+
+        # Process elements into text content
+        return storage_file_name, self._format_elements_by_page(elements)
+
     async def load(
         self, file_path: str, strategy: str = "auto", **kwargs: Any
     ) -> str | LoaderResult:
@@ -61,43 +87,23 @@ class AdvancedPdfLoader(LoaderInterface):
             LoaderResult with extracted text content and metadata
 
         """
+        persist = kwargs.pop("persist", True)
         try:
-            logger.info(f"Processing PDF: {file_path}")
-
-            with open(file_path, "rb") as f:
-                file_metadata = await get_file_metadata(f)
-
-            # Name ingested file of current loader based on original file content hash
-            storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
-
-            # Set partitioning parameters
-            partition_kwargs: dict[str, Any] = {
-                "filename": file_path,
-                "strategy": strategy,
-                "infer_table_structure": True,
-                "include_page_breaks": False,
-                "include_metadata": True,
-                **kwargs,
-            }
-            # Use partition to extract elements
-            from unstructured.partition.pdf import partition_pdf  # ty:ignore[unresolved-import]
-
-            elements = partition_pdf(**partition_kwargs)
-
-            # Process elements into text content
-            page_contents = self._format_elements_by_page(elements)
+            storage_file_name, page_contents = await asyncio.to_thread(
+                self._parse, file_path, strategy, kwargs
+            )
 
             # Check if there is any content
             if not page_contents:
                 logger.warning(
                     "AdvancedPdfLoader returned no content. Falling back to PyPDF loader."
                 )
-                return await self._fallback(file_path, **kwargs)
+                return await self._fallback(file_path, persist=persist, **kwargs)
 
             # Combine all page outputs
             full_content = "\n".join(page_contents)
 
-            if not kwargs.get("persist", True):
+            if not persist:
                 return full_content
 
             # Store the content
@@ -109,7 +115,7 @@ class AdvancedPdfLoader(LoaderInterface):
 
         except Exception as exc:
             logger.warning("Failed to process PDF with AdvancedPdfLoader: %s", exc, exc_info=True)
-            return await self._fallback(file_path, **kwargs)
+            return await self._fallback(file_path, persist=persist, **kwargs)
 
     async def _fallback(self, file_path: str, **kwargs: Any) -> str | LoaderResult:
         logger.info("Falling back to PyPDF loader for %s", file_path)

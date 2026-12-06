@@ -1,5 +1,8 @@
+import asyncio
 import os
 import shutil
+import threading
+import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -102,27 +105,10 @@ class LocalFileStorage(Storage):
 
         return Path(full_file_path)
 
-    async def store(self, file_path: str, data: BinaryIO | str, overwrite: bool = False) -> str:
-        """
-        Store data into a specified file path. The data can be either a string or a binary
-        stream.
-
-        This method ensures that the storage directory exists before attempting to write the
-        data. If the provided data is a stream, it reads from the stream and writes to the file;
-        otherwise, it directly writes the provided data.
-
-        Parameters:
-        -----------
-
-            - file_path (str): The relative path of the file where the data will be stored.
-            - data (Union[BinaryIO, str]): The data to be stored, which can be a string or a
-              binary stream.
-            - overwrite (bool): If True, overwrite the existing file.
-        """
-        full_file_path = self._resolve_storage_path(file_path)
-        file_dir_path = full_file_path.parent
-
-        await self.ensure_directory_exists(file_dir_path)
+    def _store_sync(
+        self, full_file_path: Path, data: BinaryIO | str, overwrite: bool
+    ) -> str:
+        os.makedirs(full_file_path.parent, exist_ok=True)
 
         if overwrite or not full_file_path.exists():
             # Write-then-rename: an ``overwrite=True`` write to a key another
@@ -130,7 +116,9 @@ class LocalFileStorage(Storage):
             # design) must never be observable half-written, which an in-place
             # truncating open is. ``os.replace`` swaps atomically on the same
             # filesystem.
-            temp_file_path = full_file_path.with_name(f".{full_file_path.name}.{os.getpid()}.tmp")
+            temp_file_path = full_file_path.with_name(
+                f".{full_file_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
             try:
                 if isinstance(data, str):
                     with open(temp_file_path, mode="w", encoding="utf-8", newline="\n") as file:
@@ -168,28 +156,27 @@ class LocalFileStorage(Storage):
 
         return Path(full_file_path).as_uri()
 
-    @asynccontextmanager
-    async def open(
-        self, file_path: str, mode: str = "rb", *args, **kwargs
-    ) -> AsyncGenerator[FileBufferedReader]:
+    async def store(self, file_path: str, data: BinaryIO | str, overwrite: bool = False) -> str:
         """
-        Retrieve data from a specified file path, returning the content as bytes.
+        Store data into a specified file path. The data can be either a string or a binary
+        stream.
 
-        This method opens the file in read mode and reads its content. The function expects the
-        file to exist; if it does not, a FileNotFoundError will be raised.
+        This method ensures that the storage directory exists before attempting to write the
+        data. If the provided data is a stream, it reads from the stream and writes to the file;
+        otherwise, it directly writes the provided data.
 
         Parameters:
         -----------
 
-            - file_path (str): The relative path of the file to retrieve data from.
-            - mode (str): The mode to open the file, with "rb" as the default for reading binary
-              files. (default "rb")
-
-        Returns:
-        --------
-
-            The content of the retrieved file as bytes.
+            - file_path (str): The relative path of the file where the data will be stored.
+            - data (Union[BinaryIO, str]): The data to be stored, which can be a string or a
+              binary stream.
+            - overwrite (bool): If True, overwrite the existing file.
         """
+        full_file_path = self._resolve_storage_path(file_path)
+        return await asyncio.to_thread(self._store_sync, full_file_path, data, overwrite)
+
+    def _open_sync(self, file_path: str, mode: str, *args, **kwargs) -> FileBufferedReader:
         parsed_storage_path = Path(self._storage_root())
         full_file_path = self._resolve_storage_path(file_path)
 
@@ -217,13 +204,36 @@ class LocalFileStorage(Storage):
                     f"Requested file: '{file_path}'"
                 )
 
-        with open(full_file_path, mode, *args, **kwargs) as file:
-            file = FileBufferedReader(file, name=Path(full_file_path).as_uri())
+        raw_file = full_file_path.open(mode, *args, **kwargs)
+        return FileBufferedReader(raw_file, name=Path(full_file_path).as_uri())
 
-            try:
-                yield file
-            finally:
-                file.close()
+    @asynccontextmanager
+    async def open(
+        self, file_path: str, mode: str = "rb", *args, **kwargs
+    ) -> AsyncGenerator[FileBufferedReader]:
+        """
+        Retrieve data from a specified file path, returning the content as bytes.
+
+        This method opens the file in read mode and reads its content. The function expects the
+        file to exist; if it does not, a FileNotFoundError will be raised.
+
+        Parameters:
+        -----------
+
+            - file_path (str): The relative path of the file to retrieve data from.
+            - mode (str): The mode to open the file, with "rb" as the default for reading binary
+              files. (default "rb")
+
+        Returns:
+        --------
+
+            The content of the retrieved file as bytes.
+        """
+        file = await asyncio.to_thread(self._open_sync, file_path, mode, *args, **kwargs)
+        try:
+            yield file
+        finally:
+            await asyncio.to_thread(file.close)
 
     async def file_exists(self, file_path: str) -> bool:
         """
@@ -239,7 +249,8 @@ class LocalFileStorage(Storage):
 
             - bool: True if the file exists, otherwise False.
         """
-        return self._resolve_storage_path(file_path).exists()
+        full_file_path = self._resolve_storage_path(file_path)
+        return await asyncio.to_thread(full_file_path.exists)
 
     async def is_file(self, file_path: str) -> bool:
         """
@@ -255,11 +266,14 @@ class LocalFileStorage(Storage):
 
             - bool: True if the file is a regular file, otherwise False.
         """
-        return self._resolve_storage_path(file_path).is_file()
+        full_file_path = self._resolve_storage_path(file_path)
+        return await asyncio.to_thread(full_file_path.is_file)
 
     async def get_size(self, file_path: str) -> int:
         full_file_path = self._resolve_storage_path(file_path)
-        return full_file_path.stat().st_size if full_file_path.exists() else 0
+        return await asyncio.to_thread(
+            lambda: full_file_path.stat().st_size if full_file_path.exists() else 0
+        )
 
     async def ensure_directory_exists(self, directory_path: str | Path = "") -> None:
         """
@@ -273,9 +287,7 @@ class LocalFileStorage(Storage):
             - directory_path (str): The path of the directory to check or create.
         """
         full_directory_path = self._resolve_storage_path(directory_path)
-
-        if not full_directory_path.exists():
-            os.makedirs(full_directory_path, exist_ok=True)
+        await asyncio.to_thread(os.makedirs, full_directory_path, exist_ok=True)
 
     async def copy_file(self, source_file_path: str, destination_file_path: str) -> str:
         """
@@ -297,7 +309,7 @@ class LocalFileStorage(Storage):
         destination_path = self._resolve_storage_path(destination_file_path)
         await self.ensure_directory_exists(destination_path.parent)
 
-        return str(shutil.copy2(source_path, destination_path))
+        return str(await asyncio.to_thread(shutil.copy2, source_path, destination_path))
 
     async def remove(self, file_path: str) -> None:
         """
@@ -309,23 +321,9 @@ class LocalFileStorage(Storage):
             - file_path (str): The path of the file to be removed.
         """
         full_file_path = self._resolve_storage_path(file_path)
+        await asyncio.to_thread(full_file_path.unlink, missing_ok=True)
 
-        if full_file_path.exists():
-            full_file_path.unlink()
-
-    async def list_files(self, directory_path: str, recursive: bool = False) -> list[str]:
-        """
-        List all files in the specified directory.
-
-        Parameters:
-        -----------
-            - directory_path (str): The directory path to list files from
-            - recursive (bool): If True, list files recursively in subdirectories
-
-        Returns:
-        --------
-            - list[str]: List of file paths relative to the storage root
-        """
+    def _list_files_sync(self, directory_path: str, recursive: bool) -> list[str]:
         parsed_storage_path = Path(self._storage_root())
         directory_pathlib = self._resolve_storage_path(directory_path)
 
@@ -355,6 +353,21 @@ class LocalFileStorage(Storage):
 
         return files
 
+    async def list_files(self, directory_path: str, recursive: bool = False) -> list[str]:
+        """
+        List all files in the specified directory.
+
+        Parameters:
+        -----------
+            - directory_path (str): The directory path to list files from
+            - recursive (bool): If True, list files recursively in subdirectories
+
+        Returns:
+        --------
+            - list[str]: List of file paths relative to the storage root
+        """
+        return await asyncio.to_thread(self._list_files_sync, directory_path, recursive)
+
     async def remove_all(self, root_path: str | None = None) -> None:
         """
         Remove an entire directory tree at the specified path, including all files and
@@ -370,8 +383,4 @@ class LocalFileStorage(Storage):
             - tree_path (str): The root path of the directory tree to be removed.
         """
         resolved_root_path = self._resolve_storage_path(root_path)
-
-        try:
-            shutil.rmtree(resolved_root_path)
-        except FileNotFoundError:
-            pass
+        await asyncio.to_thread(shutil.rmtree, resolved_root_path, ignore_errors=True)

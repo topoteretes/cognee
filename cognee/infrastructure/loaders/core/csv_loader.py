@@ -1,9 +1,10 @@
+import asyncio
 import csv
 import os
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
 
@@ -44,6 +45,28 @@ class CsvLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
+    def _parse(self, file_path: str, encoding: str) -> tuple[str, str]:
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"File not found: {file_path}")
+
+        with open(file_path, "rb") as f:
+            file_metadata = get_file_metadata_sync(f)
+        # Name ingested file of current loader based on original file content hash
+        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+
+        row_texts = []
+        row_index = 1
+
+        with open(file_path, encoding=encoding, newline="") as file:
+            reader = csv.DictReader(file)
+            for row in reader:
+                pairs = [f"{k!s}: {v!s}" for k, v in row.items()]
+                row_text = ", ".join(pairs)
+                row_texts.append(f"Row {row_index}:\n{row_text}\n")
+                row_index += 1
+
+        return storage_file_name, "\n".join(row_texts)
+
     async def load(
         self, file_path: str, encoding: str = "utf-8", **kwargs: Any
     ) -> "str | LoaderResult":
@@ -63,26 +86,7 @@ class CsvLoader(LoaderInterface):
             UnicodeDecodeError: If file cannot be decoded with specified encoding
             OSError: If file cannot be read
         """
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(f"File not found: {file_path}")
-
-        with open(file_path, "rb") as f:
-            file_metadata = await get_file_metadata(f)
-        # Name ingested file of current loader based on original file content hash
-        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
-
-        row_texts = []
-        row_index = 1
-
-        with open(file_path, encoding=encoding, newline="") as file:
-            reader = csv.DictReader(file)
-            for row in reader:
-                pairs = [f"{k!s}: {v!s}" for k, v in row.items()]
-                row_text = ", ".join(pairs)
-                row_texts.append(f"Row {row_index}:\n{row_text}\n")
-                row_index += 1
-
-        content = "\n".join(row_texts)
+        storage_file_name, content = await asyncio.to_thread(self._parse, file_path, encoding)
 
         if not kwargs.get("persist", True):
             return content
