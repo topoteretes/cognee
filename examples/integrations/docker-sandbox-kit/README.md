@@ -108,8 +108,8 @@ user/permission commands.
 `supported_dataset_database_handlers.py`): graph — kuzu/ladybug (default),
 Neo4j (multi-db editions, plus a `neo4j_community` container-per-dataset
 handler), Postgres (demo), Turso; vector — LanceDB (default), PGVector,
-Turso. **Not** supported: Neptune, ladybug-remote, Neptune Analytics, and
-community vector adapters unless they register a dataset-database handler.
+Turso. **Not** supported: ladybug-remote, and community
+adapters unless they register a dataset-database handler.
 
 ## Inspecting memory and security
 
@@ -144,7 +144,7 @@ docker-sandbox-kit/
 - `remember` builds a knowledge graph (a few LLM calls), so the first write
 takes noticeably longer than a plain key-value store; `recall` answers from
 the graph.
-- The kit defaults to `openai/gpt-5.6-luna`. To use another provider, edit
+- The kit defaults to `openai/gpt-6-luna`. To use another provider, edit
 `environment.variables`, the `credentials`/`permissions.network` blocks, and
 the stored secret accordingly (see the [cognee provider docs](https://docs.cognee.ai/)).
 - For always-on cross-sandbox memory (concurrent agents, no shared workspace),

@@ -104,7 +104,8 @@ class RecallPayloadDTO(InDTO):
             "Session whose cached QA and trace entries should be searched. With "
             "search_type omitted the session becomes a search source: alone it "
             "short-circuits the graph on a hit, alongside datasets both contribute. "
-            "Pinning search_type leaves the graph as the only source."
+            "Pinning search_type leaves the graph as the only source. An empty or "
+            "blank value means no session, the same as null; surrounding spaces are removed."
         ),
     )
     scope: str | list[str] | None = Field(
@@ -160,6 +161,10 @@ class RecallPayloadDTO(InDTO):
             "the recall; an unknown operation or invalid argument answers 422 with a "
             "stable 'code' and 'param'."
         ),
+    )
+    record_context_usage: bool = Field(
+        default=False,
+        description="Opt in to stamping returned guidance as used; default recall is read-only.",
     )
     context_profile: str = Field(
         default="qa",
@@ -284,8 +289,9 @@ def get_recall_router() -> APIRouter:
           ``structured`` field. 422 on schemas outside the supported subset.
         - **retriever_specific_config** (Optional[dict]): Options for the retriever
           behind search_type, as the SDK's ``recall(retriever_specific_config=...)``
-          takes them; known keys are checked for type and upper bound, and an invalid
-          value or ``response_model`` is rejected with 400 (send response_schema).
+          takes them; known keys are checked for type, the token, megabyte and iteration
+          counts also for an upper bound, and an invalid value or ``response_model`` is
+          rejected with 400 (send response_schema).
         - **contextProfile** (str): Profile to render for the 'session_context' scope: 'qa'
           (conversational) or 'agent' (tool/workflow). Ignored by other scopes. Defaults to 'qa'.
         - **toolConnections** (Optional[List[str]]): Names of authorized external database
@@ -341,6 +347,7 @@ def get_recall_router() -> APIRouter:
                 session_id=payload.session_id,
                 scope=payload.scope,
                 context_profile=payload.context_profile,
+                record_context_usage=payload.record_context_usage,
                 include_references=payload.include_references,
                 response_model=response_model,
                 tool_connections=payload.tool_connections,

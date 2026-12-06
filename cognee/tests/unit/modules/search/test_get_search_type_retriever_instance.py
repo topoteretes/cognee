@@ -273,7 +273,7 @@ async def test_hybrid_completion_decomposition_retriever_receives_config():
     assert isinstance(retriever_instance, HybridDecompositionRetriever)
     # Hybrid lane configuration is shared with HYBRID_COMPLETION.
     assert retriever_instance.chunks_top_k == 7
-    assert retriever_instance.entities_top_k == 10  # top_k=30 capped to the lane default
+    assert retriever_instance.entities_top_k == 30  # a lane that is not sized takes top_k
     assert retriever_instance.include_references is True
     # Decomposition knobs come from retriever_specific_config.
     assert retriever_instance.max_subqueries == 3
@@ -302,21 +302,21 @@ async def test_hybrid_completion_decomposition_defaults_match_hybrid_plus_seven_
 
 
 @pytest.mark.asyncio
-async def test_hybrid_completion_caps_default_channel_limits():
+async def test_hybrid_completion_gives_search_top_k_to_every_lane():
     import cognee.modules.search.methods.get_search_type_retriever_instance as mod
 
     retriever_instance = await mod.get_search_type_retriever_instance(
         SearchType.HYBRID_COMPLETION,
         query_text="q",
-        top_k=11,
+        top_k=30,
     )
 
     assert isinstance(retriever_instance, HybridRetriever)
-    assert retriever_instance.chunks_top_k == 10
-    assert retriever_instance.entities_top_k == 10
+    assert retriever_instance.chunks_top_k == 30
+    assert retriever_instance.entities_top_k == 30
     assert retriever_instance.text_summaries_top_k is None
     assert retriever_instance.use_importance_weight is True
-    assert retriever_instance.facts_top_k == 10
+    assert retriever_instance.facts_top_k == 30
     assert retriever_instance.include_references is False
     # Metadata surfacing is opt-in: off, with an empty allowlist, unless asked for.
     assert retriever_instance.include_external_metadata is False
@@ -331,21 +331,6 @@ async def test_hybrid_completion_leaves_lane_defaults_when_top_k_is_none():
         SearchType.HYBRID_COMPLETION,
         query_text="q",
         top_k=None,
-    )
-
-    assert retriever_instance.chunks_top_k == 5
-    assert retriever_instance.entities_top_k == 5
-    assert retriever_instance.facts_top_k == 5
-
-
-@pytest.mark.asyncio
-async def test_hybrid_completion_keeps_search_top_k_when_below_lane_cap():
-    import cognee.modules.search.methods.get_search_type_retriever_instance as mod
-
-    retriever_instance = await mod.get_search_type_retriever_instance(
-        SearchType.HYBRID_COMPLETION,
-        query_text="q",
-        top_k=5,
     )
 
     assert retriever_instance.chunks_top_k == 5

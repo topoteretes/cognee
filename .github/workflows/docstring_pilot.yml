@@ -1,8 +1,7 @@
 name: automation | Docstring Pilot
 
-# Runs the evidence-led docstring pilot on the files selected in
-# .agents/skills/docstring-author/pilot_files.md — one file, or all ten as a
-# matrix (`path: all`) — and opens one draft PR per changed file against dev
+# Runs the evidence-led docstring pilot on the files named in the `path` input
+# — one file, or a list of up to 30 as a matrix — and opens one draft PR per changed file against dev
 # for review (RES-28). A prepare job validates once and emits the target list;
 # each matrix job then runs the full author -> critic -> guards chain for its
 # file, so every file gets its own ledger, its own summary section, and (in a
@@ -32,9 +31,7 @@ name: automation | Docstring Pilot
 #
 # They are separate skills rather than two sections of one, so the critic never
 # reads the author's marching orders: knowing them invites grading "did the author
-# follow instructions?" instead of "is this claim true?". pilot_files.md is
-# withheld from the critic for the same reason, and lives under docstring-author
-# because the author is its only reader.
+# follow instructions?" instead of "is this claim true?".
 #
 # The cost of two skills is that the shared rules — scope, docstrings-only, what
 # counts as evidence — exist in two copies, and if they drift the critic starts
@@ -44,22 +41,22 @@ name: automation | Docstring Pilot
 # byte for byte. See the RES-28 discussion.
 #
 # Deliberately manual. There is no cron, no push trigger, and no pull_request
-# trigger: the pilot is ten files, so there is nothing for a schedule to watch,
+# trigger: a person picks the files, so there is nothing for a schedule to watch,
 # and a docstring is not drift that appears on its own. It is also deliberately
 # never auto-merged — an unsupported claim in a docstring is exactly the failure
 # this workflow exists to detect, and only a human review detects it.
 #
 # Two guards make the draft PR cheap to review:
 #
-#   1. tools/check_docstring_pilot_path.py rejects any `path` outside the ten
-#      selected files, before either pass is called, and writes the reason into
-#      the run summary. The automation may not pick new files.
+#   1. tools/check_docstring_pilot_path.py rejects any `path` that is not a
+#      Python file in the tree being edited, before either pass is called, and
+#      writes the reason into the run summary.
 #   2. tools/check_docstring_pilot_diff.py compares the file's AST before and
 #      after with docstrings stripped, so a code edit smuggled into a
 #      "docstring" run fails the run instead of reaching the PR. It runs after
 #      the critic, so it covers both passes.
 #
-# The tree being edited is always dev; the machinery (skill, allowlist, guards)
+# The tree being edited is always dev; the machinery (skills, guards)
 # comes from the triggering ref. That split is what lets this be dispatched from
 # its own feature branch before merging. Each result records the dev snapshot
 # it was validated against; dev can advance while a run is in progress.
@@ -68,7 +65,7 @@ on:
   workflow_dispatch:
     inputs:
       path:
-        description: "Pilot file to work on (e.g. cognee/shared/data_models.py), or `all` for the full ten-file matrix"
+        description: "Python file(s) to work on, comma- or space-separated, at most 30 (e.g. cognee/shared/data_models.py, cognee/api/v1/recall/recall.py)"
         required: true
       dry_run:
         description: "Show the diff and ledger in the run summary instead of opening a PR."
@@ -81,8 +78,8 @@ permissions:
 
 jobs:
   # Validates once, fans out once: machinery presence, shared-rules parity, and
-  # the mode/target decision all live here so ten matrix jobs cannot disagree
-  # about them — and a bad dispatch fails in seconds on one runner, not ten.
+  # the mode/target decision all live here so the matrix jobs cannot disagree
+  # about them — and a bad dispatch fails in seconds on one runner, not many.
   prepare:
     name: Validate and resolve targets
     runs-on: ubuntu-22.04
@@ -111,7 +108,6 @@ jobs:
           missing=""
           for path in \
             automation-src/.agents/skills/docstring-author/SKILL.md \
-            automation-src/.agents/skills/docstring-author/pilot_files.md \
             automation-src/.agents/skills/docstring-critic/SKILL.md \
             automation-src/tools/check_docstring_pilot_path.py \
             automation-src/tools/check_docstring_pilot_diff.py; do
@@ -175,36 +171,26 @@ jobs:
 
       # A rejected path must produce zero pull requests, and the reason has to be
       # readable in the run summary — a bad `path` is a human typo, not a bug.
-      # `all` resolves to the ten files parsed from the same allowlist the author
-      # skill reads, so the matrix cannot drift from the selection.
+      # One bad entry rejects the whole list, so a run never covers only part
+      # of what was asked for.
       - name: Resolve the target list
         id: targets
         run: |
-          if [ "${TARGET_SPEC}" = "all" ]; then
-            python3 automation-src/tools/check_docstring_pilot_path.py \
-              --print-list \
-              --allowlist automation-src/.agents/skills/docstring-author/pilot_files.md \
-              --repo-root .
-          else
-            python3 automation-src/tools/check_docstring_pilot_path.py \
-              --path "${TARGET_SPEC}" \
-              --allowlist automation-src/.agents/skills/docstring-author/pilot_files.md \
-              --repo-root .
-            # `target` was written by the guard; wrap it as a one-element matrix.
-            echo "targets=[\"$(sed -n 's/^target=//p' "$GITHUB_OUTPUT" | tail -1)\"]" >> "$GITHUB_OUTPUT"
-          fi
+          python3 automation-src/tools/check_docstring_pilot_path.py \
+            --paths "${TARGET_SPEC}" \
+            --repo-root .
         env:
           TARGET_SPEC: ${{ inputs.path }}
 
   # One matrix job per target file: the full author -> critic -> guards chain.
-  # fail-fast is off so one file's failure never cancels the other nine, and
+  # fail-fast is off so one file's failure never cancels the others, and
   # max-parallel keeps the burst against the Anthropic API bounded.
   docstring-pilot:
     name: ${{ matrix.path }}
     needs: prepare
     runs-on: ubuntu-22.04
     timeout-minutes: 25
-    # Canonical paths coordinate single-file and all-file dispatches through PR update.
+    # Canonical paths coordinate overlapping dispatches through PR update.
     # A running job is preserved; GitHub can still replace an older pending job.
     concurrency:
       group: docstring-pilot-target-${{ matrix.path }}
@@ -234,12 +220,11 @@ jobs:
       # job re-checks its own file so a job can never act on a target the
       # guard has not passed. Also emits the normalized `target` output the
       # rest of this job keys on.
-      - name: Check the path is one of the ten selected files
+      - name: Check the path is a Python file in the tree
         id: target
         run: |
           python3 automation-src/tools/check_docstring_pilot_path.py \
             --path "${TARGET_PATH}" \
-            --allowlist automation-src/.agents/skills/docstring-author/pilot_files.md \
             --repo-root .
         env:
           TARGET_PATH: ${{ matrix.path }}
@@ -370,14 +355,11 @@ jobs:
             Read and follow your skill:
 
             - `automation-src/.agents/skills/docstring-author/SKILL.md` (your skill)
-            - `automation-src/.agents/skills/docstring-author/pilot_files.md` (why your
-              target was selected)
 
             - You are **pass 1, the author**.
             - Target file: `${{ steps.target.outputs.target }}`
 
-            The target has already been checked against the ten selected files, so work
-            on it. Explain supported value and how capabilities fit together, following
+            The target has already been checked, so work on it. Explain supported value and how capabilities fit together, following
             your skill. Edit only that file and only inside docstrings. Do not write a
             claim ledger — pass 2 writes it from your diff. Do not create commits or branches.
 
@@ -423,10 +405,8 @@ jobs:
 
             Do **not** read anything under
             `automation-src/.agents/skills/docstring-author/`. What the author was told
-            to do is not evidence for whether its claims are true, and its
-            `pilot_files.md` says what each file was picked to demonstrate — which is
-            the expected answer. Reading either tilts you toward grading to the test
-            instead of the evidence.
+            to do is not evidence for whether its claims are true. Reading it tilts you
+            toward grading to the test instead of the evidence.
 
             - You are **pass 2, the critic**. You did not write these docstrings and have
               no stake in them.

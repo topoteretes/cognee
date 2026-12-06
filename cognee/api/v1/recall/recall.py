@@ -1,5 +1,6 @@
 import asyncio
 import re
+from contextlib import nullcontext
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -51,9 +52,11 @@ from cognee.modules.search.methods.node_name_scope import node_name_scope
 from cognee.modules.search.models.SearchResultPayload import SearchResultPayload
 from cognee.modules.search.types import SearchResult, SearchType
 from cognee.modules.search.types.SearchType import resolve_deprecated_search_type
+from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.exceptions.exceptions import UserNotFoundError
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import telemetry_on_error
 
 logger = get_logger("recall")
@@ -386,11 +389,14 @@ async def _fetch_session_context(
     session_id: str,
     context_profile: str,
     user: str | None = None,
+    record_context_usage: bool = False,
 ) -> list[ResponseSessionContextEntry]:
     """Render active session-context lessons for one profile as a one-item list.
 
-    Read-only: uses the deterministic builder with ``stamp_served=False`` so it never updates
-    served metadata. Returns an empty list when no lessons match the profile.
+    Read-only by default. ``record_context_usage`` opts into stamping returned guidance,
+    and only in the caller's own session: a read grant on someone else's session never
+    writes to it. Published structured summaries are included without raw transcript
+    fallback.
     """
     from cognee.infrastructure.session.get_session_manager import get_session_manager
     from cognee.infrastructure.session.session_context_builder import build_active_context_block
@@ -412,14 +418,20 @@ async def _fetch_session_context(
         session_id=session_id,
         query=query_text,
         context_profile=context_profile,
-        stamp_served=False,
+        stamp_served=record_context_usage and cache_user_id == caller_user_id,
     )
-    if not block:
+    from cognee.modules.session_distillation.summary import latest_session_summary
+
+    summary = await latest_session_summary(sm, cache_user_id, session_id)
+    if not block and not summary:
         return []
 
     return [
         ResponseSessionContextEntry(
-            content=block, context_profile=context_profile, source="session_context"
+            content=block,
+            context_profile=context_profile,
+            source="session_context",
+            session_summary=summary,
         )
     ]
 
@@ -428,6 +440,23 @@ def _scope_should_forward_resolved(scope: str | list[str] | None) -> bool:
     if isinstance(scope, str):
         return scope in {"all", "graph_context"}
     return bool(scope and {"all", "graph_context"}.intersection(scope))
+
+
+async def _session_usage_scope(session_id: str | None, user):
+    """Bind an explicit session as the usage target for the whole recall.
+
+    Covers retrieval-stage LLM and embedding calls, not just the answer the
+    session turn already records. Without a session_id, or before cognee has a
+    default user, usage stays where it was attributed before.
+    """
+    if not session_id:
+        return nullcontext()
+    if user is None:
+        try:
+            user = await get_default_user()
+        except (DatabaseNotCreatedError, UserNotFoundError):
+            return nullcontext()
+    return track_session_usage(session_id, user.id)
 
 
 @telemetry_on_error("cognee.recall ERRORED")
@@ -451,6 +480,7 @@ async def recall(
     only_context: bool = False,
     session_id: str | None = None,
     context_profile: str = "qa",
+    record_context_usage: bool = False,
     wide_search_top_k: int | None = None,
     triplet_distance_penalty: float | None = None,
     feedback_influence: float = get_base_config().default_feedback_influence,
@@ -467,30 +497,86 @@ async def recall(
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
 ) -> list[RecallResponse]:
-    """Search the knowledge graph for relevant information.
+    """Search Cognee's memory, the memory API's default read path.
 
-    When ``session_id`` is provided without ``datasets`` or
-    ``query_type``, searches session cache entries directly by keyword
-    matching. This returns matching QA entries from the session without
-    hitting the permanent graph. If no session entries match, falls
-    through to the permanent graph search.
+    Without ``session_id``, recall searches the permanent knowledge graph built by
+    ``remember()``/``cognify()``. When ``session_id`` is provided without ``query_type``,
+    it first searches the session's Q&A entries by keyword matching. Without
+    ``datasets``/``dataset_ids`` a session hit is the answer and the graph is searched
+    only when no entry matches; with them, both contribute. ``scope`` picks the sources
+    explicitly, including the opt-in external SQL databases (``"tools"``) and code
+    graph (``"code"``).
 
-    Each result includes a ``source`` field (``"session"`` or
-    ``"graph"``) so callers can tell where the result came from.
+    Each result includes a ``source`` field (``"graph"``, ``"session"``, ...) so callers
+    can tell where it came from.
 
-    When ``query_type`` is omitted and ``auto_route`` is True (default),
-    a lightweight rule-based classifier picks the best search strategy.
-    Set ``auto_route=False`` to skip the classifier and use
-    HYBRID_COMPLETION as the default, or pass ``query_type`` explicitly.
+    When ``query_type`` is omitted and ``auto_route`` is True (default), a rule-based
+    classifier (no LLM call) picks the search type, limited to what the deployment can
+    run: without an LLM it picks only types that work without one, and completion types
+    return context only. Set ``auto_route=False`` to use HYBRID_COMPLETION, or pass
+    ``query_type`` explicitly; a pinned type is never rerouted or retried. A routed type
+    that the backend rejects or whose lane cannot answer (no code symbol, a BROAD query
+    error or limit), or a routed lexical, coding-rules, code or BROAD search that
+    returns nothing, is retried once as HYBRID_COMPLETION.
+
+    The graph lane runs through the same ``authorized_search()`` as ``search()``, so
+    dataset read permissions, per-dataset database routing and retriever selection are
+    handled there, and each answered graph query is written to search history.
+
+    Memory that is not fully built is reported instead of answered from. If a dataset's
+    graph is still cold or its last build failed, a graph-only recall returns one
+    ``source="system"`` marker that names the state. If chunks are indexed but the graph
+    is not yet built, a marker saying so is appended to the graph results, and an
+    unpinned recall that picked a graph-based type answers from the chunks with
+    RAG_COMPLETION. ``RECALL_WARMUP_*`` settings control this; it is skipped when
+    ``only_context=True``.
+
+    When ``"graph"`` is among the sources and one dataset is targeted, a
+    procedural-looking query also starts a metadata-only SKILLS lookup alongside the
+    other lanes. It adds ``source="skills"`` entries and never fails the recall. It is
+    skipped with ``only_context`` or a pinned SKILLS/AGENTIC_COMPLETION type, and
+    ``SKILL_GATE_ENABLED=false`` turns it off.
+
+    When ``cognee.serve()`` has connected a remote Cognee server, the call goes to that
+    server and returns its results. Only the query, ``query_type``, dataset, ``top_k``,
+    ``scope``, ``system_prompt``, node filter, session, ``only_context``, ``verbose``,
+    ``include_references``, ``response_model`` and tool/code arguments are sent;
+    ``llm_config``, ``embedding_config``, ``auto_route``, ``user``,
+    ``system_prompt_path``, ``node_name_filter_operator``, the graph tuning arguments
+    and the rest of ``retriever_specific_config`` are dropped, and the server applies
+    its own settings.
 
     Args:
         query_text: Natural-language query.
         query_type: Search strategy. When provided, the router is bypassed.
-        datasets: Dataset names to search within.
+        datasets: Dataset names to search within. Names resolve only among the
+            datasets the current user owns in the current tenant; pass
+            ``dataset_ids`` for datasets shared with you. When the graph or code
+            lane runs, a name that resolves to nothing raises
+            ``DatasetNotFoundError``.
         dataset_ids: Dataset UUIDs to search within. Takes precedence over datasets.
-        top_k: Maximum results to return (default *15*).
+        top_k: Maximum results per session or trace lane, and the ``top_k`` passed
+            to the graph and code searches (default *15*).
         auto_route: If True and query_type is None, classify the query
-            automatically. If False, fall back to HYBRID_COMPLETION.
+            automatically. If False, use HYBRID_COMPLETION.
+        scope: Which sources to read, as one name or a list. ``"auto"`` (the default,
+            also ``None``) reads only the graph unless ``session_id`` is given and
+            ``query_type`` is not. In that case it reads session QA entries, then the
+            graph. Without ``datasets`` or ``dataset_ids``, a session hit skips the
+            graph; with them, both contribute. Explicit values are ``"graph"``,
+            ``"session"`` (keyword-ranked QA entries of the session),
+            ``"trace"`` (keyword-ranked agent trace steps), ``"session_context"``
+            (distilled session guidance plus the latest session summary),
+            ``"session_first"`` (session first; a session hit ends the recall there,
+            skipping the graph and any source listed after it),
+            ``"all"`` (graph, session, trace and session_context), ``"tools"`` and
+            ``"code"``. ``"tools"`` and ``"code"`` are never implied by ``"auto"`` or
+            ``"all"``. Unknown names raise ``ValueError``.
+        session_id: Session whose short-term memory the session lanes read. You can
+            read another user's session when you have read access to its dataset.
+            When set, model and embedding usage for the whole recall is attributed
+            to this session. An empty or blank value means no session, the same as
+            ``None``; surrounding spaces are removed.
         node_type: What the names in ``node_name`` are, as in ``search()``:
             ``NodeSet`` (the default) means node-set tags; any other graph node
             type (``SchemaColumn``, ``TextDocument``, ``Entity``, ...) means the
@@ -510,6 +596,18 @@ async def recall(
             AGENTIC completion). With a remote Cognee server the model's JSON
             Schema is sent (``model_json_schema()``); the server validates
             structure only — Python-side validators do not travel.
+        context_profile: Which session-context lessons ``"session_context"`` renders:
+            ``"qa"`` (default) for question answering, or ``"agent"`` for tool-loop
+            agents.
+        record_context_usage: Stamp ``last_served_at`` on the returned session
+            guidance, which later context ranking reads as recency. Off by default, so
+            recall is read-only. It writes only to the caller's own session; a read
+            grant on another user's session never writes to it.
+        include_references: Attach structured evidence references (edge evidence,
+            source chunks) to graph completions that support them.
+        llm_config, embedding_config: Per-call provider overrides for the graph
+            lane; ``llm_config`` also decides which search types the router can use.
+            Local only: not sent under ``serve()``.
         tool_connections: Names of authorized external database connections
             for the ``"tools"`` scope. ``None`` uses every connection visible
             to the user. Only consulted when ``scope`` includes ``"tools"``
@@ -531,9 +629,26 @@ async def recall(
             contribute nothing rather than failing the recall.
 
     Returns:
-        Search results. When searching session-only, returns a list of
-        matching QA entries with ``source="session"``.
+        One merged list, lane by lane in the resolved source order (``"session_first"``
+        puts session and graph first; ``"tools"`` with ``tools_trigger="on_empty"`` runs
+        last), with ``"skills"`` entries last, each entry tagged with ``source``:
+        ``"graph"``, ``"session"``, ``"trace"``, ``"session_context"``,
+        ``"tools"``, ``"code"``, ``"skills"``, or ``"system"`` for memory-state
+        markers. Lanes with nothing to contribute add nothing.
+
+    Raises:
+        CogneeValidationError: Cognee has no database or default user yet when the
+            graph or code lane runs; the two
+            ``response_model`` values conflict; ``tools_trigger`` is invalid;
+            ``code_query`` was given without the ``"code"`` scope; the ``"tools"`` lane
+            runs while tool calls are disabled; or ``session_id`` is not a string.
+        DatasetNotFoundError: When the graph or code lane runs, a name in
+            ``datasets`` did not resolve to a dataset the user owns.
+        PermissionDeniedError: When the graph or code lane runs, the user cannot
+            read one of the ``dataset_ids``.
     """
+    # Before any lane or the remote branch: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
     from cognee import __version__ as cognee_version
@@ -667,6 +782,7 @@ async def recall(
                 only_context=only_context,
                 session_id=session_id,
                 context_profile=context_profile,
+                record_context_usage=record_context_usage,
                 verbose=verbose,
                 include_references=include_references,
                 response_schema=(
@@ -682,7 +798,8 @@ async def recall(
             span.set_attribute(COGNEE_RESULT_COUNT, len(results) if results else 0)
             return results
 
-        async with record_operation("recall", user=user, session_ids=[session_id]):
+        usage_scope = await _session_usage_scope(session_id, user)
+        async with usage_scope, record_operation("recall", user=user, session_ids=[session_id]):
             merged: list[RecallResponse] = []
 
             async def _run_session() -> list[RecallResponse]:
@@ -718,6 +835,7 @@ async def recall(
                         session_id=session_id,
                         context_profile=context_profile,
                         user=user,
+                        record_context_usage=record_context_usage,
                     )
                 )
 

@@ -22,12 +22,12 @@ environment:
     # survives restarts and is easy to inspect or back up.
     DATA_ROOT_DIRECTORY: /home/agent/.cognee/data
     SYSTEM_ROOT_DIRECTORY: /home/agent/.cognee/system
-    LLM_MODEL: openai/gpt-5.6-luna
+    LLM_MODEL: openai/gpt-6-luna
     TELEMETRY_DISABLED: "1"
     # User permissioning: multi-tenant ACLs + per-user+dataset DB isolation.
     # This is cognee's default; pinned here so the kit is explicit about it.
     # Supported by the default backends (kuzu/ladybug graph + lancedb vector);
-    # also neo4j, postgres (demo), turso — NOT neptune/ladybug-remote.
+    # also neo4j, postgres (demo), turso — NOT ladybug-remote.
     ENABLE_BACKEND_ACCESS_CONTROL: "true"
 
 # Named cognee-openai (not "openai") on purpose: built-in agent kits (shell,

@@ -33,15 +33,16 @@ either keep a valid OpenAI key or configure both.
 - **Relational** (`DB_PROVIDER`): sqlite (default) or postgres
   (`cognee[postgres]`; host/port/user/password/name via `DB_*` vars).
 - **Vector** (`VECTOR_DB_PROVIDER`): lancedb (default), pgvector
-  (`cognee[postgres]`, needs `VECTOR_DB_URL`), neptune_analytics
-  (`cognee[neptune]`), turso (`cognee[turso]`). Anything else (ChromaDB,
-  Qdrant, Weaviate, Milvus, …) lives in community adapters — install from
+  (`cognee[postgres]`, needs `VECTOR_DB_URL`), turso (`cognee[turso]`).
+  Anything else (ChromaDB, Qdrant, Weaviate, Milvus, Neptune Analytics, …)
+  lives in community adapters — install from
   https://github.com/topoteretes/cognee-community and register with
   `use_vector_adapter` before use; setting `VECTOR_DB_PROVIDER` alone raises
   "Unsupported vector database provider".
 - **Graph** (`GRAPH_DATABASE_PROVIDER`): ladybug (default), neo4j
-  (`cognee[neo4j]`, bolt URL + credentials), neptune (`cognee[neptune]`),
-  ladybug-remote, postgres (no raw Cypher / natural-language search).
+  (`cognee[neo4j]`, bolt URL + credentials), ladybug-remote, postgres (no raw
+  Cypher / natural-language search). Amazon Neptune is a community adapter
+  (`cognee-community-hybrid-adapter-neptune`).
 
 The repo `docker-compose.yml` ships ready-to-use `postgres` (pgvector) and
 `neo4j` profiles with matching default credentials. From a container, reach
@@ -51,6 +52,11 @@ host services with `DB_HOST=host.docker.internal`.
 
 - **S3 storage** (`cognee[aws]`): `STORAGE_BACKEND=s3` + bucket/credentials,
   and point `DATA_ROOT_DIRECTORY`/`SYSTEM_ROOT_DIRECTORY` at `s3://` paths.
+  With the system root on S3, use Postgres for relational data, LanceDB or pgvector for vectors, and a server-backed graph provider such as Neo4j or `ladybug-remote`. SQLite and embedded Ladybug require local database paths.
+- **Azure Blob Storage** (`cognee[azure]`): `STORAGE_BACKEND=azure` +
+  `STORAGE_BUCKET_NAME` (the container) + `AZURE_STORAGE_CONNECTION_STRING`, or
+  `AZURE_STORAGE_ACCOUNT_NAME` with a key or SAS token; point the roots at
+  `az://<container>/...` paths. The same database rule as for S3 applies.
 - **Session cache**: `CACHE_BACKEND` = sqlite (default) | postgres | redis | tapes.
 - **Ontologies**: `ONTOLOGY_FILE_PATH` to an OWL file, resolver/matching via
   `ONTOLOGY_RESOLVER` / `MATCHING_STRATEGY`.

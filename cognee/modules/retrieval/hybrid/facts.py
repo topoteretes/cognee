@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,10 +13,10 @@ CONTAINS_FACT_PREFIX = "Document chunk mentions "
 
 
 def connection_edge_type_id(edge: dict) -> str | None:
-    """Recompute the EdgeType vector row id for a graph connection edge.
+    """The id of a graph edge's retrieval text, the key bullets and facts dedupe on.
 
-    Must mirror index_graph_edges._get_edge_text: nonblank edge_text first
-    (top-level, then nested in properties), falling back to relationship_name.
+    The text is the nonblank edge_text (top-level, then nested in properties),
+    falling back to relationship_name.
     """
     properties = edge.get("properties")
     nested_edge_text = properties.get("edge_text") if isinstance(properties, dict) else None
@@ -26,87 +27,62 @@ def connection_edge_type_id(edge: dict) -> str | None:
     return str(EdgeType.id_for(retrieval_text)) if retrieval_text else None
 
 
-def edge_rank_by_id(edge_hits: list[Any]) -> dict[str, int]:
-    ranks = {}
-    for rank, hit in enumerate(edge_hits or []):
-        hit_id = result_id(hit)
-        if hit_id and hit_id not in ranks:
-            ranks[hit_id] = rank
-    return ranks
+@dataclass(frozen=True)
+class FactCandidates:
+    """The related-fact candidates of one fetch, apart from the entities they dedupe against.
 
-
-def resolve_facts_top_k(
-    entities: list,
-    *,
-    node_scoped: bool,
-    facts_top_k: int,
-    entity_edge_budget: int,
-) -> int:
-    """When the entity lane is empty and unscoped, spend its edge budget on facts.
-
-    NodeSet-scoped searches stay at ``facts_top_k`` so unscoped EdgeType hits
-    cannot leak in when there are no scoped entities to pin them to.
+    ``facts`` are the edges of the neighbourhood read for the matched entities (their own
+    edges and those between their neighbours), nearest to the query first
+    (``build_entities``). Kept apart from the selection so a retriever that
+    cuts its entity list after the fetch (the temporal rerank, its fallback slice) can
+    select facts against the entities it finally shows, not the wider candidate set: a
+    fact dropped as "already under entity X" must not vanish with X.
     """
-    if entities or node_scoped:
-        return facts_top_k
-    return entity_edge_budget
+
+    facts: list = field(default_factory=list)
+    facts_top_k: int = 0
 
 
-def select_facts_for_entities(
-    edge_hits: list,
-    entities: list[dict],
-    reachable_edge_type_ids: set[str],
-    facts_top_k: int,
-    node_scoped: bool,
-) -> list[dict]:
-    if facts_top_k <= 0:
-        return []
+def fact_candidates(bullets: list[dict]) -> list[dict]:
+    """Edge bullets as fact candidates: the id their text is deduped on, and the text."""
+    return [
+        {"id": bullet["edge_type_id"], "text": bullet["text"]}
+        for bullet in bullets
+        if bullet.get("edge_type_id")
+    ]
 
+
+def leading_fact_bullets(bullets: Iterable[dict], reach: int) -> list[dict]:
+    """The bullets up to and including the ``reach``-th one ``select_facts`` could take.
+
+    A bullet ``select_facts`` could take has an id, a text of ``MIN_FACT_WORD_COUNT`` words
+    or more, and an id no earlier such bullet has. Each later bullet with an id met before
+    is skipped there: that id was taken or excluded already. So when ``reach`` is the fact
+    budget plus the size of the exclusion set, selection over this prefix and over all
+    ``bullets`` is the same. Only the prefix is read from ``bullets``.
+    """
+    kept: list[dict] = []
+    seen: set[str] = set()
+    for bullet in bullets:
+        kept.append(bullet)
+        fact_id = bullet.get("edge_type_id")
+        if not fact_id or fact_id in seen or len(bullet["text"].split()) < MIN_FACT_WORD_COUNT:
+            continue
+        seen.add(fact_id)
+        if len(seen) >= reach:
+            break
+    return kept
+
+
+def select_facts_from_candidates(candidates: FactCandidates, entities: list[dict]) -> list[dict]:
+    """The one assembly step: facts for the final ``entities``, minus the edges they show."""
     bullet_ids = {
         edge["edge_type_id"]
         for entity in entities
         for edge in entity.get("edges", [])
         if edge.get("edge_type_id")
     }
-    candidates = edge_hits
-    if node_scoped:
-        # EdgeType rows carry no node-set membership, so a scoped search keeps only the
-        # facts whose text is actually expressed by an edge on a scoped entity.
-        candidates = [hit for hit in edge_hits if result_id(hit) in reachable_edge_type_ids]
-    return select_facts(candidates, bullet_ids, facts_top_k)
-
-
-@dataclass(frozen=True)
-class FactCandidates:
-    """Everything fact selection needs except the entities it dedupes against.
-
-    Kept apart from the selection so a retriever that cuts its entity list
-    after the fetch (the temporal rerank, its fallback slice) can select facts
-    against the entities it finally shows, not the wider candidate set — a
-    fact dropped as "already under entity X" must not vanish with X.
-    """
-
-    edge_hits: list = field(default_factory=list)
-    reachable_edge_type_ids: set = field(default_factory=set)
-    node_scoped: bool = False
-    facts_top_k: int = 0
-    entity_edge_budget: int = 0
-
-
-def select_facts_from_candidates(candidates: FactCandidates, entities: list[dict]) -> list[dict]:
-    """The one assembly step: facts for the final ``entities``."""
-    return select_facts_for_entities(
-        candidates.edge_hits,
-        entities,
-        candidates.reachable_edge_type_ids,
-        resolve_facts_top_k(
-            entities,
-            node_scoped=candidates.node_scoped,
-            facts_top_k=candidates.facts_top_k,
-            entity_edge_budget=candidates.entity_edge_budget,
-        ),
-        candidates.node_scoped,
-    )
+    return select_facts(candidates.facts, bullet_ids, candidates.facts_top_k)
 
 
 def select_facts(edge_hits: list[Any], exclude_ids: set[str], facts_top_k: int) -> list[dict]:

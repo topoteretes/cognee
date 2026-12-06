@@ -48,6 +48,7 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 | [`sessions.py`](guides/sessions.py) | Session-scoped memory via `session_id` |
 | [`session_node_sets.py`](guides/session_node_sets.py) | Per-project session memory: pin a `node_set` on a session, bridge it with `improve()`, recall with `node_name` |
 | [`session_distillation.py`](guides/session_distillation.py) | Distilling a session into durable preferences |
+| [`session_project_memory.py`](guides/session_project_memory.py) | Evidence-backed project guidance, structured summaries and opt-in usage tracking |
 | [`global_context_index.py`](guides/global_context_index.py) | Building the index with `improve(build_global_context_index=True)` and updating it incrementally |
 | [`global_context_index_recall.py`](guides/global_context_index_recall.py) | What `include_global_context_index` adds to `GRAPH_COMPLETION` retrieval |
 | [`importance_weight.py`](guides/importance_weight.py) | Boosting specific memories in retrieval ranking |
@@ -106,7 +107,6 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 ### Backends & deployment
 | Script | Prerequisite |
 |---|---|
-| [`neptune_analytics_example.py`](guides/neptune_analytics_example.py) | AWS account + provisioned Neptune Analytics graph |
 | [`local_ollama_example.py`](guides/local_ollama_example.py) | `ollama serve` + two pulled models — fully local |
 | [`turso_local_example.py`](guides/turso_local_example.py) | Relational, graph, vector and session cache all on the Turso rewrite engine (`cognee[turso]`); `ingest` / `verify` / `cleanup` phases show persistence across a restart |
 | [`s3_storage.py`](guides/s3_storage.py) | Your S3 bucket + AWS credentials |
