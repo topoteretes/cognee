@@ -14,10 +14,14 @@ not show an advantage.
 
 ## 0. Ground rules
 
-- **Don't touch existing memory.** Put everything in one dataset,
-  `cognee_first_look`, pass `datasets=["cognee_first_look"]` to every `recall()`,
-  and clean up with `cognee.forget(dataset="cognee_first_look")`. Never run
-  `forget(everything=True)` unless the user asks for it.
+- **Don't touch existing memory.** The tour uses two datasets of its own and
+  passes the dataset to every `recall()`:
+  - `cognee_first_look` holds only the sample. Step f always deletes it with
+    `cognee.forget(dataset="cognee_first_look")`.
+  - `cognee_first_look_own` holds the user's files from section 6. Delete it only
+    when the user says they don't want to keep it.
+
+  Never run `forget(everything=True)` unless the user asks for it.
 - **Show, don't summarize.** Paste each answer as `recall()` returned it. If an
   answer is wrong, vague, or identical to the baseline, say so.
 - **Name the cost.** `remember()` makes several LLM calls for each document, plus
@@ -81,6 +85,18 @@ locally, so the tour needs no other services. To use other providers, see the
 `cognee-integrations` skill. If the key is missing, stop and ask for it. Do not run
 cognee without an LLM, because a run without one cannot produce answers.
 
+Then check whether an earlier tour left the sample dataset behind, for example
+after a run that stopped before step f:
+
+```python
+existing = {d.name for d in await cognee.datasets.list_datasets()}
+print("cognee_first_look" in existing)
+```
+
+If it exists, ask the user whether to delete it and start clean, or to stop. Do
+not ingest the sample on top of it, because the expected results hold only for
+the sample alone.
+
 ## 3. Ingest
 
 ```python
@@ -142,20 +158,30 @@ Ask each question twice: once with cognee's graph-based answer and once with
 plain vector RAG.
 
 ```python
-for item in QUESTIONS:
-    q = item["question"]
-    # recall() chooses the search type: TEMPORAL for questions with a date,
-    # otherwise usually HYBRID_COMPLETION
-    routed = await cognee.recall(q, datasets=[DATASET], session_id=fresh())
-    rag = await cognee.recall(
-        q, datasets=[DATASET], session_id=fresh(),
-        query_type=SearchType.RAG_COMPLETION,
-    )
-    print("Q:", q)
-    print("  cognee:", routed[0].text, f"({routed[0].search_type})")
-    print("  plain RAG:", rag[0].text)
-    print("  expected:", item["cognee"], "|", item["rag"], "|", item["verdict"])
+EXPECTED = {item["question"]: item for item in QUESTIONS}
+
+async def compare(questions, dataset):
+    """Ask each question routed and as plain RAG; print the expected result if known."""
+    for q in questions:
+        # recall() chooses the search type: TEMPORAL for questions with a date,
+        # otherwise usually HYBRID_COMPLETION
+        routed = await cognee.recall(q, datasets=[dataset], session_id=fresh())
+        rag = await cognee.recall(
+            q, datasets=[dataset], session_id=fresh(),
+            query_type=SearchType.RAG_COMPLETION,
+        )
+        print("Q:", q)
+        print("  cognee:", routed[0].text, f"({routed[0].search_type})")
+        print("  plain RAG:", rag[0].text)
+        if q in EXPECTED:
+            e = EXPECTED[q]
+            print("  expected:", e["cognee"], "|", e["rag"], "|", e["verdict"])
+
+await compare(questions, DATASET)
 ```
+
+Section 6 reuses `compare()` with the user's questions, which have no expected
+results.
 
 Give a verdict for each question: better, same or worse. Explain the reason
 honestly. When cognee wins, the reason is that plain RAG found the incident, but
@@ -303,18 +329,39 @@ After the report, ask: **"Do you want to try this with your own data?"** The
 sample is built to show where cognee helps. The user's own data shows whether
 cognee helps in their case. If the user agrees, ask for:
 
-- A folder of 5–30 related files (docs, notes or exports) in which facts are
-  spread across files.
+- Related files (docs, notes or exports) in which facts are spread across files:
+  at least about 50 documents, or a few long ones. Explain why: plain RAG
+  retrieves 15 chunks, and a chunk is often a whole file. A corpus that fits into
+  one retrieval gives RAG every fact, so the comparison ends in a tie by
+  construction.
 - 3–5 real questions that the user wants answered from that data. Questions that
   need facts from more than one file work best. If the user can't think of any,
   read the data and propose some.
 
-Name the cost before you ingest (see section 0). Ingest the files into
-`cognee_first_look`, run steps a and b with the user's questions, and give a
-verdict for each question. There are no expected results for this round, so
-report each answer as `recall()` returned it. If every question ends in a tie,
+If the user only has a smaller folder, run the round anyway, but say before the
+comparison that a tie is expected and why.
+
+Name the cost before you ingest (see section 0). Ingest the files into their own
+dataset, never into `cognee_first_look`, and run the comparison and the sources
+step against it:
+
+```python
+OWN_DATASET = "cognee_first_look_own"
+
+await cognee.remember(user_paths, dataset_name=OWN_DATASET)
+await compare(user_questions, OWN_DATASET)
+r = await cognee.recall(
+    user_questions[0], datasets=[OWN_DATASET], session_id=fresh(),
+    include_references=True,
+)
+print(r[0].text)
+```
+
+Give a verdict for each question. There are no expected results for this round,
+so report each answer as `recall()` returned it. If every question ends in a tie,
 say so, and suggest a larger dataset or one with more connections between files.
-Ask whether the user wants to keep the dataset, then run step f.
+Ask whether the user wants to keep `cognee_first_look_own`. If they don't, delete
+it with `cognee.forget(dataset=OWN_DATASET)`.
 
 ## Troubleshooting
 
