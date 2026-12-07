@@ -275,4 +275,7 @@ def test_a_bad_chunker_by_type_setting_fails_every_default_call(monkeypatch, set
 
     with pytest.raises(CogneeConfigurationError, match=message):
         resolve_chunker(None)
+    # Naming the default is naming none: the rules still apply, so they are checked.
+    with pytest.raises(CogneeConfigurationError, match=message):
+        resolve_chunker(TextChunker)
     assert resolve_chunker(CsvChunker) is CsvChunker

@@ -121,14 +121,28 @@ def resolve_chunker(chunker: type[Chunker] | None) -> type[Chunker]:
     here, once, so a caller that names none gets the same chunker on every path. The
     helpers below an entry point take the resolved class and have no default.
 
-    The default path also checks the per-type rules (``chunker_rules``), so a
-    ``CHUNKER_BY_TYPE`` naming an unregistered chunker fails before any work starts,
-    as an unregistered ``DEFAULT_CHUNKER`` does.
+    Where the resolved chunker is the default, named or not, the per-type rules
+    apply (``chunker_for_document``), so they are checked here (``chunker_rules``):
+    a ``CHUNKER_BY_TYPE`` naming an unregistered chunker fails before any work
+    starts, as an unregistered ``DEFAULT_CHUNKER`` does.
     """
-    if chunker is not None:
-        return chunker
-    chunker_rules()
-    return get_default_chunker()
+    if chunker is None:
+        chunker = get_default_chunker()
+    if _is_default_chunker(chunker):
+        chunker_rules()
+    return chunker
+
+
+def _is_default_chunker(chunker: type[Chunker]) -> bool:
+    """Whether ``chunker`` is the class registered under ``DEFAULT_CHUNKER``.
+
+    Compared by name, not get_default_chunker(): a call that named its own chunker
+    must not fail on an unregistered ``DEFAULT_CHUNKER`` it never uses.
+    """
+    from cognee.modules.cognify.config import get_cognify_config
+
+    default_name = get_cognify_config().default_chunker or "TextChunker"
+    return registered_chunkers.get(default_name) is chunker
 
 
 def chunker_rules() -> dict[str, type[Chunker]]:
@@ -176,12 +190,7 @@ def chunker_for_document(document, chunker: type[Chunker]) -> type[Chunker]:
     estimator) asks here, so a document is always cut, stamped and updated by one
     chunker.
     """
-    from cognee.modules.cognify.config import get_cognify_config
-
-    # Compared by name, not get_default_chunker(): a call that named its own chunker
-    # must not fail on an unregistered DEFAULT_CHUNKER it never uses.
-    default_name = get_cognify_config().default_chunker or "TextChunker"
-    if registered_chunkers.get(default_name) is not chunker:
+    if not _is_default_chunker(chunker):
         return chunker
     source_mime_type = (getattr(document, "source_mime_type", None) or "").lower()
     return chunker_rules().get(source_mime_type, chunker)
