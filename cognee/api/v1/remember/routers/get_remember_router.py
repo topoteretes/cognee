@@ -300,7 +300,7 @@ def get_remember_router() -> APIRouter:
             ),
         ),
         index_vectors: bool | None = Form(
-            default=False,
+            default=None,
             description=(
                 "content_type='code' only: also embed the extracted code facts so "
                 "semantic/completion retrievers can see them (requires an embedding "
@@ -654,8 +654,14 @@ def get_remember_router() -> APIRouter:
                 skills_text=skills_text or None,
                 skill_name=skill_name or None,
                 # index_vectors may only reach remember() for code — it raises
-                # for any other content_type, including None.
-                **({"index_vectors": bool(index_vectors)} if content_type == "code" else {}),
+                # for any other content_type, including None. Only when sent: an
+                # omitted field must not read as False against a codegraph_config
+                # that sets the key.
+                **(
+                    {"index_vectors": index_vectors}
+                    if content_type == "code" and index_vectors is not None
+                    else {}
+                ),
                 **({"codegraph_config": code_options} if code_options else {}),
                 **({"config": config_to_use} if config_to_use else {}),
                 **({"graph_model": graph_model_schema} if graph_model else {}),

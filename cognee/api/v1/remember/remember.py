@@ -50,7 +50,12 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.session_id import normalize_session_id
-from cognee.tasks.code_graph.config import CodeGraphConfig, validate_codegraph_config
+from cognee.tasks.code_graph.config import (
+    CodeGraphConfig,
+    add_codegraph_options,
+    cognify_codegraph_options,
+    validate_codegraph_config,
+)
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.save_data_item_to_storage import (
     local_file_paths_accepted,
@@ -1933,9 +1938,14 @@ async def _remember_inner(
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
             self_improvement=self_improvement,
-            # The client refuses a server that predates the field; content_type
-            # "code" goes as itself and is read as its config there.
-            codegraph_config=codegraph_config,
+            # Only what the remote would do differently: the client refuses a
+            # server that predates the field, which a config restating the
+            # defaults must not trip. content_type "code" goes as itself and is
+            # read as its config there.
+            codegraph_config={
+                **add_codegraph_options(codegraph_config),
+                **cognify_codegraph_options(codegraph_config),
+            },
             **kwargs,
         )
 

@@ -55,7 +55,7 @@ from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
 from cognee.tasks.code_graph.config import (
     DEFAULT_CODE_GRAPH_BATCH_SIZE,
     CodeGraphConfig,
-    requests_codegraph_options,
+    cognify_codegraph_options,
     validate_codegraph_config,
 )
 from cognee.tasks.documents import (
@@ -861,8 +861,8 @@ async def cognify(
             graph_model=graph_model,
             # Only what cognify would do differently: the client refuses a server
             # that predates the field, which a config restating the defaults (or
-            # holding only add()'s keys) must not trip.
-            codegraph_config=codegraph if requests_codegraph_options(codegraph) else None,
+            # holding only add()'s keys) must not trip. A clone token stays here.
+            codegraph_config=cognify_codegraph_options(codegraph) or None,
         )
 
     chunker = resolve_chunker(chunker)

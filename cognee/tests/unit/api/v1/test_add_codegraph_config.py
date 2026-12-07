@@ -190,8 +190,13 @@ async def test_a_remote_instance_is_sent_the_options(monkeypatch):
     await add_module.add(_REPO, codegraph_config=config)
     await add_module.add("a note")
 
+    # Restating a default, or a key only cognify() reads, asks the remote for
+    # nothing: a server that predates the field must not be refused for it.
+    await add_module.add("a note", codegraph_config={"include_documents": True, "batch_size": 5})
+
     assert client.add.await_args_list[0].kwargs["codegraph_config"] == config
     assert client.add.await_args_list[1].kwargs["codegraph_config"] == {}
+    assert client.add.await_args_list[2].kwargs["codegraph_config"] == {}
 
 
 @pytest.mark.asyncio

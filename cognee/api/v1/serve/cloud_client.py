@@ -12,6 +12,7 @@ import aiohttp
 from cognee.modules.conflicts.models import ConflictDetail
 from cognee.modules.ingestion.data_types.TextData import create_text_data
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.code_graph.config import add_codegraph_options
 
 logger = get_logger("serve.cloud_client")
 
@@ -249,21 +250,11 @@ class CloudClient:
                 form.add_field("data", skill_path.open("rb"), filename=rel)
         # Handle data — string or file-like objects
         elif isinstance(data, str):
-            form.add_field(
-                "data",
-                io.BytesIO(data.encode("utf-8")),
-                filename=_text_upload_filename(data),
-                content_type="text/plain",
-            )
+            self._add_string_field(form, data, codegraph_config)
         elif isinstance(data, list):
             for item in data:
                 if isinstance(item, str):
-                    form.add_field(
-                        "data",
-                        io.BytesIO(item.encode("utf-8")),
-                        filename=_text_upload_filename(item),
-                        content_type="text/plain",
-                    )
+                    self._add_string_field(form, item, codegraph_config)
                 elif hasattr(item, "read"):
                     name = getattr(item, "name", "upload")
                     form.add_field("data", item, filename=name)
@@ -450,21 +441,11 @@ class CloudClient:
             for spec in data if isinstance(data, list) else [data]:
                 form.add_field("raw_data", str(spec))
         elif isinstance(data, str):
-            form.add_field(
-                "data",
-                io.BytesIO(data.encode("utf-8")),
-                filename=_text_upload_filename(data),
-                content_type="text/plain",
-            )
+            self._add_string_field(form, data, codegraph_config)
         elif isinstance(data, list):
             for item in data:
                 if isinstance(item, str):
-                    form.add_field(
-                        "data",
-                        io.BytesIO(item.encode("utf-8")),
-                        filename=_text_upload_filename(item),
-                        content_type="text/plain",
-                    )
+                    self._add_string_field(form, item, codegraph_config)
                 elif hasattr(item, "read"):
                     name = getattr(item, "name", "upload")
                     form.add_field("data", item, filename=name)
@@ -652,6 +633,28 @@ class CloudClient:
                 "lookups over serve() are refused until it is upgraded"
             )
         return self._content_hash_lookup_supported
+
+    @staticmethod
+    def _add_string_field(form: aiohttp.FormData, text: str, codegraph_config: dict) -> None:
+        """One string of the call's data: a text upload, or a repository spec.
+
+        A string is uploaded as a text document. With options for a repository's
+        add (``include_documents=False``, ``repo_credentials``) the server has to
+        see a repository URL as the caller wrote it, in ``raw_data``, to detect
+        the repository those options are for: uploaded, it would be a document
+        holding a URL.
+        """
+        from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
+
+        if add_codegraph_options(codegraph_config) and code_repo_clone_url(text) is not None:
+            form.add_field("raw_data", text)
+            return
+        form.add_field(
+            "data",
+            io.BytesIO(text.encode("utf-8")),
+            filename=_text_upload_filename(text),
+            content_type="text/plain",
+        )
 
     async def _codegraph_config_field(self, codegraph_config: dict | None) -> str | None:
         """The ``codegraph_config`` to send as a JSON string, or None when there is none.

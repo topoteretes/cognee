@@ -100,6 +100,38 @@ async def test_a_config_that_declares_nothing_keeps_the_upload_path():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["add", "remember"])
+@pytest.mark.parametrize(
+    "config", [{"include_documents": False}, {"repo_credentials": "tok"}], ids=["code", "token"]
+)
+async def test_a_repository_url_the_options_are_for_travels_as_a_spec(call, config):
+    """Uploaded as text the server would store a document holding a URL and detect nothing."""
+    client, server = _client(_openapi())
+    url = "https://github.com/org/repo"
+
+    await getattr(client, call)([url, "a note"], "repos", codegraph_config=config)
+
+    fields = _fields(server.posts[0][1])
+    assert fields["raw_data"] == [url]
+    assert len(fields["data"]) == 1  # the note is still a text upload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["add", "remember"])
+async def test_a_repository_url_without_add_options_keeps_the_upload_path(call):
+    client, server = _client(_openapi())
+
+    await getattr(client, call)("https://github.com/org/repo", "repos")
+    await getattr(client, call)(
+        "https://github.com/org/repo", "repos", codegraph_config={"index_vectors": True}
+    )
+
+    for _route, form, _json in server.posts:
+        fields = _fields(form)
+        assert "raw_data" not in fields and len(fields["data"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_cognify_sends_the_config_in_its_body():
     client, server = _client(_openapi())
 

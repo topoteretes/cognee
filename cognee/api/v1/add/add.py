@@ -28,7 +28,11 @@ from cognee.modules.pipelines.models.PipelineRunInfo import (
 )
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.code_graph.config import CodeGraphConfig, validate_codegraph_config
+from cognee.tasks.code_graph.config import (
+    CodeGraphConfig,
+    add_codegraph_options,
+    validate_codegraph_config,
+)
 from cognee.tasks.ingestion import ingest_data, resolve_data_directories
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.dlt_config import resolve_dlt_options, with_csv_loader_options
@@ -356,8 +360,12 @@ async def add(
                 "branch is not supported while connected to a remote Cognee instance. "
                 "Call cognee.disconnect() to clone the branch locally."
             )
-        # The client refuses a server that predates the codegraph_config field.
-        result = await client.add(data, dataset_name, codegraph_config=codegraph_config)
+        # Only what add would do differently: the client refuses a server that
+        # predates the field, which a config restating the defaults (or holding
+        # only cognify()'s keys) must not trip.
+        result = await client.add(
+            data, dataset_name, codegraph_config=add_codegraph_options(codegraph_config)
+        )
         # Wrap in a simple namespace so callers expecting .model_dump() still work
         from types import SimpleNamespace
 

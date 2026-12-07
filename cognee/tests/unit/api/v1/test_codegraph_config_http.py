@@ -195,6 +195,71 @@ def test_the_code_content_type_still_reaches_remember_as_itself(client):
     assert remember.call_args.kwargs["codegraph_config"] == {"batch_size": 500}
 
 
+def test_an_omitted_index_vectors_does_not_contradict_the_config(client):
+    """Read as False it would conflict with a config that sets the key."""
+    with patch.object(
+        remember_pkg, "remember", new_callable=AsyncMock, return_value=_remembered()
+    ) as remember:
+        response = client.post(
+            "/api/v1/remember",
+            data={
+                "datasetName": "repos",
+                "content_type": "code",
+                "raw_data": [REPO],
+                "codegraph_config": json.dumps({"index_vectors": True}),
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert "index_vectors" not in remember.call_args.kwargs
+    assert remember.call_args.kwargs["codegraph_config"] == {"index_vectors": True}
+
+
+# ── the clone token ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def echoing_client(client):
+    """The routes behind the handler that echoes a rejected request back."""
+    from fastapi.exceptions import RequestValidationError
+
+    from cognee.api.client import request_validation_exception_handler
+
+    client.app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
+    return client
+
+
+@pytest.mark.parametrize("route", ["add", "remember"])
+def test_a_rejected_form_is_echoed_without_the_clone_token(echoing_client, route):
+    response = echoing_client.post(
+        f"/api/v1/{route}",
+        data={
+            "datasetName": "repos",
+            "raw_data": [REPO],
+            "run_in_background": "not-a-bool",
+            "codegraph_config": json.dumps({"repo_credentials": "s3cret-token"}),
+        },
+    )
+
+    assert response.status_code == 400, response.text
+    assert "s3cret-token" not in response.text
+    assert json.loads(response.json()["body"]["codegraph_config"]) == {
+        "repo_credentials": "[redacted]"
+    }
+
+
+@pytest.mark.parametrize("key", ["codegraph_config", "codegraphConfig"])
+def test_a_rejected_cognify_body_is_echoed_without_the_clone_token(echoing_client, key):
+    response = echoing_client.post(
+        "/api/v1/cognify",
+        json={"run_in_background": "not-a-bool", key: {"repo_credentials": "s3cret-token"}},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "s3cret-token" not in response.text
+    assert response.json()["body"][key] == {"repo_credentials": "[redacted]"}
+
+
 # ── cognify ─────────────────────────────────────────────────────────────────
 
 

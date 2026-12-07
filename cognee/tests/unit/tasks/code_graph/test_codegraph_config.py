@@ -116,6 +116,52 @@ def test_only_what_cognify_would_do_differently_requests_options():
     )
 
 
+def test_each_call_is_handed_only_what_it_would_do_differently():
+    from cognee.tasks.code_graph.config import add_codegraph_options, cognify_codegraph_options
+
+    everything = {
+        "include_documents": False,
+        "treat_as_repository": True,
+        "repo_credentials": "tok",
+        "index_vectors": True,
+        "batch_size": 5,
+    }
+    assert add_codegraph_options(everything) == {
+        "include_documents": False,
+        "treat_as_repository": True,
+        "repo_credentials": "tok",
+    }
+    # A cognify clones nothing, so the token is not its to carry.
+    assert cognify_codegraph_options(everything) == {"index_vectors": True, "batch_size": 5}
+
+    defaults = {
+        "include_documents": True,
+        "treat_as_repository": False,
+        "index_vectors": False,
+        "batch_size": DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    }
+    assert add_codegraph_options(defaults) == {}
+    assert cognify_codegraph_options(defaults) == {}
+    assert add_codegraph_options(None) == {} and cognify_codegraph_options(None) == {}
+
+
+def test_a_config_is_echoed_without_its_token():
+    import json
+
+    from cognee.tasks.code_graph.config import redact_codegraph_config
+
+    config = {"repo_credentials": "s3cret", "include_documents": False}
+    redacted = {"repo_credentials": "[redacted]", "include_documents": False}
+
+    assert redact_codegraph_config(config) == redacted
+    assert config["repo_credentials"] == "s3cret"  # the caller's dict is not changed
+    assert json.loads(redact_codegraph_config(json.dumps(config))) == redacted
+    assert redact_codegraph_config({"index_vectors": True}) == {"index_vectors": True}
+    # Not a JSON object: the token could be anywhere in it.
+    assert redact_codegraph_config('{"repo_credentials": "s3cret"') == "[redacted]"
+    assert redact_codegraph_config('"s3cret"') == "[redacted]"
+
+
 @pytest.mark.asyncio
 async def test_a_remote_instance_is_sent_only_what_cognify_would_do_differently(monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
@@ -135,3 +181,7 @@ async def test_a_remote_instance_is_sent_only_what_cognify_would_do_differently(
     for options in ({"batch_size": 1}, {"index_vectors": True}):
         await cognify_module.cognify(codegraph_config=options)
         assert client.cognify.await_args.kwargs["codegraph_config"] == options
+
+    # A clone token is add()'s: a cognify never sends it.
+    await cognify_module.cognify(codegraph_config={"index_vectors": True, "repo_credentials": "t"})
+    assert client.cognify.await_args.kwargs["codegraph_config"] == {"index_vectors": True}
