@@ -174,3 +174,36 @@ async def test_api_lifespan_drains_background_tasks_on_shutdown(monkeypatch):
     assert drained["called"] is True
     assert drained["timeout"] == client_module.BACKGROUND_DRAIN_TIMEOUT_SECONDS
     assert finished == ["done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_name", ["data", "system", "cache"])
+async def test_api_lifespan_rejects_missing_azure_container(monkeypatch, root_name):
+    from unittest.mock import AsyncMock, Mock
+
+    from cognee.api import startup_checks
+    from cognee.infrastructure.files.storage.azure_config import AzureStorageConfigurationError
+
+    client_module = importlib.import_module("cognee.api.client")
+    migration_module = importlib.import_module("cognee.run_migrations")
+    azure_root = "az://missing-container/cognee"
+    config = SimpleNamespace(
+        data_root_directory="/tmp/data",
+        system_root_directory="/tmp/system",
+        cache_root_directory="s3://bucket/cache",
+    )
+    setattr(config, f"{root_name}_root_directory", azure_root)
+    probe = AsyncMock(side_effect=AzureStorageConfigurationError("missing container"))
+    storage = Mock(return_value=SimpleNamespace(check_container=probe))
+    migrations = AsyncMock()
+    monkeypatch.setattr(startup_checks, "get_base_config", lambda: config)
+    monkeypatch.setattr(startup_checks, "AzureBlobFileStorage", storage)
+    monkeypatch.setattr(migration_module, "run_migrations", migrations)
+
+    with pytest.raises(AzureStorageConfigurationError, match="missing container"):
+        async with client_module.lifespan(client_module.app):
+            pytest.fail("The API started with a missing Azure container")
+
+    storage.assert_called_once_with(azure_root)
+    probe.assert_awaited_once()
+    migrations.assert_not_awaited()

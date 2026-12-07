@@ -322,16 +322,17 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                     if self.input_type:
                         embedding_kwargs["input_type"] = self.input_type
 
-                    # Ensure each attempt does not hang indefinitely
                     # Ensure each attempt does not hang indefinitely. The
                     # deadline is TOTAL per attempt and starts before any
-                    # network I/O, so under large loads a request can spend
-                    # most of it queued client-side; 300s absorbs that while
-                    # still catching a genuinely hung request (matches the
-                    # OpenAI-compatible engine's deadline).
+                    # network I/O. LiteLLM's HTTP client keeps at most 500
+                    # connections per host, so under large loads a request
+                    # can spend most of the deadline waiting client-side for
+                    # one; 600s absorbs that while still catching a genuinely
+                    # hung request (matches the OpenAI-compatible engine's
+                    # deadline).
                     response = await asyncio.wait_for(
                         litellm.aembedding(**embedding_kwargs),
-                        timeout=300.0,
+                        timeout=600.0,
                     )
 
                 embedding_response = [

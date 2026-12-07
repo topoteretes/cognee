@@ -18,6 +18,7 @@ from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
 from cognee.modules.users.permissions.methods import get_all_user_permission_datasets
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 
 logger = get_logger("agent_memory")
 
@@ -221,11 +222,8 @@ def validate_agent_memory_config(
         save_session_traces=save_session_traces,
         persist_session_trace_after=persist_session_trace_after,
     )
-    if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
-        raise CogneeValidationError(
-            "session_id must be a non-empty string when provided.",
-            log=False,
-        )
+    # A blank session id is no session, as for recall and search.
+    session_id = normalize_session_id(session_id)
     if user is not None and not hasattr(user, "id"):
         raise CogneeValidationError("user must have an id attribute.", log=False)
     if dataset_name is not None and (not isinstance(dataset_name, str) or not dataset_name.strip()):
@@ -250,7 +248,7 @@ def validate_agent_memory_config(
         memory_top_k=memory_top_k,
         memory_only_context=memory_only_context,
         session_memory_last_n=session_memory_last_n,
-        session_id=session_id.strip() if isinstance(session_id, str) else None,
+        session_id=session_id,
         user=user,
         dataset_name=dataset_name.strip() if isinstance(dataset_name, str) else None,
         session_trace_summary=session_trace_summary,
