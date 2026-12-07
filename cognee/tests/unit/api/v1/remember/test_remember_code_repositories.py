@@ -1,8 +1,9 @@
 """remember() builds declared repositories through add() and cognify(data_ids=...).
 
-``codegraph_config={"treat_as_repository": True}`` adds each repository and
-builds it in a pipeline run of its own, so one that fails is reported on its
-item and the rest are still built. ``content_type="code"`` is a deprecated
+``codegraph_config={"treat_as_repository": True}`` adds each repository on its
+own and builds the ones stored in one pipeline run, so the call's repositories
+are linked to each other. One that cannot be added is reported on its item and
+the rest are still built. ``content_type="code"`` is a deprecated
 spelling of that config with the documents left out (SDK-793): it warns, and
 runs the same path.
 """
@@ -16,7 +17,9 @@ from uuid import uuid4
 
 import pytest
 
+from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.improve.config import ImproveConfig
+from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunErrored
 from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
 
@@ -58,14 +61,19 @@ def env(monkeypatch):
     async def cognify(**kwargs):
         return {dataset_id: SimpleNamespace(pipeline_run_id=uuid4())}
 
+    async def resolve_datasets(_dataset, user):
+        return user, [SimpleNamespace(id=dataset_id, name="repos")]
+
     env = SimpleNamespace(
         dataset_id=dataset_id,
         user=SimpleNamespace(id=uuid4()),
         add=AsyncMock(side_effect=add),
         cognify=AsyncMock(side_effect=cognify),
         improve=AsyncMock(return_value=None),
+        resolve_datasets=AsyncMock(side_effect=resolve_datasets),
         rows=rows,
     )
+    monkeypatch.setattr(remember_module, "resolve_authorized_user_datasets", env.resolve_datasets)
     monkeypatch.setattr("cognee.api.v1.add.add", env.add)
     monkeypatch.setattr("cognee.api.v1.cognify.cognify", env.cognify)
     monkeypatch.setattr("cognee.modules.data.methods.get_dataset_data", get_dataset_data)
@@ -109,17 +117,38 @@ async def test_a_declared_repository_is_added_then_built_from_the_rows_add_retur
 
 
 @pytest.mark.asyncio
-async def test_each_repository_gets_an_add_and_a_run_of_its_own(env):
+async def test_each_repository_gets_an_add_and_all_are_built_in_one_run(env):
+    """One run over the call's rows: a run per repository would leave them unlinked."""
     repos = ["https://github.com/org/a", "git@github.com:org/b.git", "/local/c"]
 
     result = await _remember(env, repos, codegraph_config=CODE_ONLY)
 
     assert [call.kwargs["data"] for call in env.add.await_args_list] == repos
-    assert [call.kwargs["data_ids"] for call in env.cognify.await_args_list] == [
-        [row_id] for row_id in env.rows
-    ]
+    env.cognify.assert_awaited_once()
+    assert env.cognify.await_args.kwargs["data_ids"] == list(env.rows)
     assert [item["source"] for item in result.items] == repos
-    assert len({item["pipeline_run_id"] for item in result.items}) == 3
+    assert {item["pipeline_run_id"] for item in result.items} == {result.pipeline_run_id}
+
+
+@pytest.mark.asyncio
+async def test_a_dataset_id_only_call_reports_the_datasets_name(env):
+    result = await _remember(env, "/local/repo", codegraph_config=CODE_ONLY)
+
+    env.resolve_datasets.assert_awaited_once_with(env.dataset_id, env.user)
+    assert result.dataset_name == "repos"
+    assert result.dataset_id == str(env.dataset_id)
+    assert env.add.await_args.kwargs["dataset_id"] == env.dataset_id
+
+
+@pytest.mark.asyncio
+async def test_a_dataset_named_only_is_resolved_before_the_repositories_are_added(env):
+    await remember_module.remember(
+        "/local/repo", dataset_name="repos", user=env.user, codegraph_config=CODE_ONLY
+    )
+
+    env.resolve_datasets.assert_awaited_once_with("repos", env.user)
+    assert env.add.await_args.kwargs["dataset_id"] == env.dataset_id
+    assert env.cognify.await_args.kwargs["datasets"] == [env.dataset_id]
 
 
 @pytest.mark.asyncio
@@ -272,6 +301,42 @@ async def test_declared_data_that_is_no_repository_spec_is_refused(env, data):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("run_in_background", [False, True])
+async def test_a_dataset_id_that_does_not_exist_raises_before_anything_runs(env, run_in_background):
+    """Also in the background, where a raise inside the task would reach only the log."""
+    env.resolve_datasets.side_effect = DatasetNotFoundError(
+        "Dataset with given UUID does not exist"
+    )
+
+    with pytest.raises(DatasetNotFoundError):
+        await _remember(
+            env, "/local/repo", codegraph_config=CODE_ONLY, run_in_background=run_in_background
+        )
+
+    env.add.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_local_path_resolves_no_dataset(env, monkeypatch):
+    """The dataset would be created by the lookup: a refused call must leave none."""
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.tasks.ingestion.save_data_item_to_storage import settings as save_data_settings
+
+    monkeypatch.setattr(save_data_settings, "accept_local_file_path", False)
+
+    with pytest.raises(IngestionError, match="ACCEPT_LOCAL_FILE_PATH=false"):
+        await remember_module.remember(
+            ["https://github.com/org/a", "/local/b"],
+            dataset_name="repos",
+            user=env.user,
+            codegraph_config=CODE_ONLY,
+        )
+
+    env.resolve_datasets.assert_not_awaited()
+    env.add.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.filterwarnings("ignore::FutureWarning")
 async def test_a_remote_instance_is_sent_either_spelling_as_given(env, monkeypatch):
     client = SimpleNamespace(remember=AsyncMock(return_value="sent"))
@@ -330,26 +395,81 @@ async def test_raise_on_error_false_reports_the_failed_repository_and_builds_the
 
     assert [item.get("status") for item in result.items] == [None, "errored", None]
     assert "id" not in result.items[1]  # nothing was stored for it
-    assert env.cognify.await_count == 2
+    env.cognify.assert_awaited_once()
+    assert env.cognify.await_args.kwargs["data_ids"] == list(env.rows)
     assert result.status == "errored"
     assert result.items_processed == 2
     assert result.error.startswith("/local/b: ") and "clone failed" in result.error
 
 
 @pytest.mark.asyncio
-async def test_a_failure_after_the_row_is_stored_keeps_its_id(env):
-    env.cognify.side_effect = _failing_once(
-        env.cognify.side_effect, RuntimeError("enola failed"), on_call=1
-    )
+async def test_a_failed_build_fails_every_repository_in_it_and_keeps_their_ids(env):
+    """One run, so one failure: enola writes no graph for any repository of a failed run."""
+    env.cognify.side_effect = RuntimeError("enola failed")
 
     result = await _remember(
         env, ["/local/a", "/local/b"], codegraph_config=CODE_ONLY, raise_on_error=False
     )
 
-    first, second = result.items
-    assert (first["status"], first["error"]) == ("errored", "enola failed")
-    assert first["id"] == str(next(iter(env.rows)))  # forget(data_id=...) still has its handle
-    assert "status" not in second and "pipeline_run_id" in second
+    assert [(item["status"], item["error"]) for item in result.items] == [
+        ("errored", "enola failed")
+    ] * 2
+    # forget(data_id=...) still has its handles
+    assert [item["id"] for item in result.items] == [str(row_id) for row_id in env.rows]
+    assert result.status == "errored"
+    assert result.items_processed == 0
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_call_raises_a_failed_build(env):
+    env.cognify.side_effect = RuntimeError("enola failed")
+
+    with pytest.raises(RuntimeError, match="enola failed"):
+        await _remember(env, ["/local/a", "/local/b"], codegraph_config=CODE_ONLY)
+
+
+@pytest.mark.asyncio
+async def test_no_build_runs_when_no_repository_was_stored(env):
+    env.add.side_effect = CodeRepositoryError(message="no access")
+
+    result = await _remember(env, "/local/a", codegraph_config=CODE_ONLY, raise_on_error=False)
+
+    env.cognify.assert_not_awaited()
+    assert result.status == "errored"
+
+
+def _after_run_hook_error(env):
+    error = AfterRunHookError([(env.dataset_id, "repos", RuntimeError("compaction failed"))])
+    error.run_info = {
+        env.dataset_id: SimpleNamespace(
+            pipeline_run_id=uuid4(), after_run_error="RuntimeError: compaction failed"
+        )
+    }
+    return error
+
+
+@pytest.mark.asyncio
+async def test_a_failed_step_after_the_build_is_reported_on_the_result(env):
+    """The repositories are built: the result is completed and says what failed after."""
+    env.cognify.side_effect = _after_run_hook_error(env)
+
+    result = await _remember(
+        env, ["/local/a", "/local/b"], codegraph_config=CODE_ONLY, raise_on_error=False
+    )
+
+    assert result.status == "completed"
+    assert result.after_run_error == "RuntimeError: compaction failed"
+    assert result.to_dict()["after_run_error"] == "RuntimeError: compaction failed"
+    assert result.items_processed == 2
+    assert all(item["pipeline_run_id"] == result.pipeline_run_id for item in result.items)
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_call_raises_the_failed_step_after_its_result_is_resolved(env):
+    env.cognify.side_effect = _after_run_hook_error(env)
+
+    with pytest.raises(AfterRunHookError):
+        await _remember(env, "/local/a", codegraph_config=CODE_ONLY)
 
 
 @pytest.mark.asyncio
@@ -393,11 +513,12 @@ async def test_a_background_call_returns_running_and_isolates_failures(env):
 
     async def cognify(**kwargs):
         await release.wait()
-        if kwargs["data_ids"] == [next(iter(env.rows))]:
-            raise RuntimeError("enola failed")
         return await built(**kwargs)
 
     env.cognify.side_effect = cognify
+    env.add.side_effect = _failing_once(
+        env.add.side_effect, CodeRepositoryError(message="clone failed"), on_call=1
+    )
 
     result = await _remember(
         env, ["/local/a", "/local/b"], codegraph_config=CODE_ONLY, run_in_background=True
@@ -435,7 +556,7 @@ async def test_the_code_graph_telemetry_event_counts_the_repositories(env, monke
 
 
 @pytest.mark.asyncio
-async def test_sync_progress_counts_each_repository_as_it_finishes(env, monkeypatch):
+async def test_sync_progress_counts_each_repository_as_it_is_added(env, monkeypatch):
     progress = AsyncMock()
     monkeypatch.setattr("cognee.modules.integrations.sync_progress.report_sync_progress", progress)
     env.add.side_effect = _failing_once(
@@ -444,7 +565,8 @@ async def test_sync_progress_counts_each_repository_as_it_finishes(env, monkeypa
 
     await _remember(env, ["/local/a", "/local/b"], codegraph_config=CODE_ONLY, raise_on_error=False)
 
-    assert [call.kwargs["completed"] for call in progress.await_args_list] == [0, 1, 2]
+    # One report per repository added, then one for the build.
+    assert [call.kwargs["completed"] for call in progress.await_args_list] == [0, 1, 2, 2]
     # One phase for the whole batch: a phase change would reset the repository counter.
     assert {call.kwargs["phase"] for call in progress.await_args_list} == {"processing"}
     assert progress.await_args_list[-1].kwargs["counts"] == {"processed": 1, "failed": 1}

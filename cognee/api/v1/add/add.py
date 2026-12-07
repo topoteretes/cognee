@@ -388,9 +388,14 @@ async def add(
     # behind) and before anything below (CSV detection, the changed-document
     # check, the pipeline) could look it up on disk.
     # Declared repository specs are not screened as text or paths: an ssh remote
-    # is not a server path, and resolve_declared_repositories applies the same
-    # gate to the local ones before it looks at the disk.
-    if not codegraph_config.get("treat_as_repository"):
+    # is not a server path. Their own gate refuses the local ones here, like the
+    # screen does: before anything is written, so a refused call leaves no
+    # dataset behind.
+    if codegraph_config.get("treat_as_repository"):
+        from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
+
+        require_access_for_declared_repositories(data)
+    else:
         data = screen_server_paths(data)
 
     if preferred_loaders is not None:

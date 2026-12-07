@@ -289,6 +289,9 @@ class _ClusterRun:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     done: bool = False
     is_cluster: bool = False
+    # The dataset's other repositories a bounded run left out (see
+    # ``_rows_to_rebuild``), until its own load succeeds and they are marked.
+    deferred: list = field(default_factory=list)
     # The enola or member-load failure that ended this run's cluster load,
     # re-raised for the run's later rows so the load is not repeated per row.
     error: Exception | None = field(default=None, repr=False)
@@ -308,41 +311,56 @@ def _cluster_run(dataset_id: UUID, run_id: Any) -> _ClusterRun:
     return current
 
 
-async def _rows_to_rebuild(dataset_id: UUID, rows: list, scoped_data_ids: list | None) -> list:
-    """The ``code_repo`` rows one cognify run extracts together.
+def _rows_to_rebuild(dataset_id: UUID, rows: list, scoped_data_ids: list | None) -> tuple:
+    """``(rows one cognify run extracts together, rows it leaves for a later run)``.
 
     A cognify() of the whole dataset rebuilds every repository in it. A run
     scoped to some rows (``scoped_data_ids``) rebuilds the dataset's other
     repositories with them, up to CLUSTER_INLINE_REBUILD_LIMIT; with more than
-    that it extracts only its own rows and drops the others' completion stamps,
-    so the next cognify() of the whole dataset rebuilds the cluster and the
-    edges between the repositories arrive with that run.
+    that it extracts only its own rows and leaves the others to the next
+    cognify() of the whole dataset, which rebuilds the cluster, so the edges
+    between the repositories arrive with that run. The rows left out are marked
+    for it once this run's own load has succeeded (``mark_deferred_code_repos``).
     """
     if scoped_data_ids is None:
-        return rows
+        return rows, []
     scoped = {str(data_id) for data_id in scoped_data_ids}
     others = [row for row in rows if str(row.id) not in scoped]
     if len(others) <= CLUSTER_INLINE_REBUILD_LIMIT:
-        return rows
-
-    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
-    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
-
+        return rows, []
     logger.info(
         "Dataset %s holds %d other code repositories (limit %d for an inline rebuild): "
-        "building the %d selected now and marking the rest for the next cognify() of the "
+        "building the %d selected now and leaving the rest to the next cognify() of the "
         "dataset.",
         dataset_id,
         len(others),
         CLUSTER_INLINE_REBUILD_LIMIT,
         len(rows) - len(others),
     )
-    # Only the rows still stamped: the others are marked already.
+    return [row for row in rows if str(row.id) in scoped], others
+
+
+async def mark_deferred_code_repos(ctx: Optional["PipelineContext"]) -> None:
+    """Mark the repositories a bounded run left out, once its own load succeeded.
+
+    Their completion stamps are dropped so the next cognify() of the dataset
+    rebuilds them with the repositories this run built. Not before the load: a
+    run that fails built nothing, so the others have nothing to catch up with,
+    and its rollback does not restore stamps it does not own. Only the rows
+    still stamped are written, and each run marks once.
+    """
+    dataset_id = getattr(getattr(ctx, "dataset", None), "id", None)
+    run = _cluster_runs.get(str(dataset_id))
+    if run is None or not run.deferred:
+        return
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+
+    deferred, run.deferred = run.deferred, []
     await _mark_rows_for_rebuild(
         dataset_id,
-        [row for row in others if is_item_stamped(row, COGNIFY_PIPELINE_NAME, dataset_id)],
+        [row for row in deferred if is_item_stamped(row, COGNIFY_PIPELINE_NAME, dataset_id)],
     )
-    return [row for row in rows if str(row.id) in scoped]
 
 
 async def load_dataset_cluster(
@@ -362,7 +380,8 @@ async def load_dataset_cluster(
 
     A run scoped by ``cognify(data_ids=...)`` in a dataset with more than
     CLUSTER_INLINE_REBUILD_LIMIT other repositories extracts only its own rows
-    (see ``_rows_to_rebuild``).
+    (see ``_rows_to_rebuild``) and, once they are loaded, marks the others for
+    the next cognify() of the dataset.
     """
     dataset_id = getattr(getattr(ctx, "dataset", None), "id", None)
     if ctx is None or dataset_id is None:
@@ -378,7 +397,7 @@ async def load_dataset_cluster(
                 raise run.error
             return run.is_cluster
 
-        rows = await _rows_to_rebuild(
+        rows, run.deferred = _rows_to_rebuild(
             dataset_id,
             await dataset_code_repo_rows(dataset_id),
             (getattr(ctx, "extras", None) or {}).get(SCOPED_DATA_IDS),
@@ -401,6 +420,10 @@ async def load_dataset_cluster(
         finally:
             run.done = True
         run.is_cluster = snapshot is not None
+    if run.is_cluster:
+        # The run's rows are loaded. Without a cluster the caller loads its one
+        # repository and marks after that.
+        await mark_deferred_code_repos(ctx)
     return run.is_cluster
 
 
