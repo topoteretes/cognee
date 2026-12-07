@@ -1073,3 +1073,45 @@ async def test_a_chunker_class_that_is_not_a_chunker_subclass_is_still_compared(
     with pytest.raises(IncrementalUpdateNotPossible) as raised:
         await plan_with(DuckChunker)
     assert raised.value.reason is RefusalReason.UNSUPPORTED_CHUNKER
+
+
+@pytest.mark.parametrize(
+    "source_mime_type, stored_id, planned_with",
+    [("text/markdown", "section_chunker_test", "SectionChunker"), ("text/plain", None, None)],
+    ids=["matched_by_a_rule", "no_rule"],
+)
+@pytest.mark.asyncio
+async def test_update_compares_and_plans_with_the_documents_own_chunker(
+    monkeypatch, source_mime_type, stored_id, planned_with
+):
+    """A rule cut the markdown file with SectionChunker; the call resolved TextChunker.
+
+    Compared with TextChunker the document would be refused and rebuilt on every
+    update. A document no rule matches keeps TextChunker and its stored chunks.
+    """
+    from cognee.api.v1.update import incremental
+    from cognee.modules.chunking import chunker_registry
+
+    class SectionChunker(TextChunker):
+        chunker_id = "section_chunker_test"
+
+    monkeypatch.setattr(chunker_registry, "registered_chunkers", {"TextChunker": TextChunker})
+    monkeypatch.setattr(chunker_registry, "chunkers_by_type", {})
+    monkeypatch.delenv("CHUNKER_BY_TYPE", raising=False)
+    chunker_registry.register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
+
+    plan_with, planner = _stub_staging(
+        monkeypatch, _stored_with_ids(stored_id or TextChunker.chunker_id)
+    )
+    monkeypatch.setattr(
+        incremental,
+        "_build_document",
+        lambda *a, **k: SimpleNamespace(id=uuid4(), source_mime_type=source_mime_type),
+    )
+
+    with pytest.raises(RuntimeError, match="reached the planner"):
+        await plan_with(TextChunker)
+
+    (request,), _ = planner.await_args
+    expected = SectionChunker if planned_with else TextChunker
+    assert request.chunker_cls is expected

@@ -24,18 +24,37 @@ For ``update()`` to replace only the chunks an edit touched, the chunker has to:
 to another, with the ``max_chunk_tokens`` recorded on the chunks it replaces (the
 current limit when none is recorded), so a cut should depend only on the text given.
 
+A chunker can also be picked per document, by the source file's mime type: a rule
+says "documents uploaded as ``text/markdown`` are cut by the chunker registered as
+``MarkdownChunker``". Rules come from ``register_chunker(..., for_types=[...])`` and
+from ``CHUNKER_BY_TYPE`` (a JSON object of mime type to registered name), which wins
+for a type both set. A rule applies only where a call uses the deployment's default
+chunker (``chunker_for_document``): a call that names another chunker cuts every
+document with it, and naming the default itself is the same as naming none. A
+document no rule matches keeps the default, so adding a rule never re-cuts it.
+
 Example: ``examples/guides/custom_chunker.py``.
 """
+
+import json
+from collections.abc import Iterable
 
 from cognee.exceptions import CogneeConfigurationError
 from cognee.modules.chunking.Chunker import Chunker
 from cognee.modules.chunking.TextChunker import TextChunker
 
 registered_chunkers: dict[str, type[Chunker]] = {"TextChunker": TextChunker}
+# Source mime type -> registered name, from register_chunker(for_types=...).
+chunkers_by_type: dict[str, str] = {}
 
 
-def register_chunker(name: str, chunker: type[Chunker]) -> None:
+def register_chunker(name: str, chunker: type[Chunker], for_types: Iterable[str] = ()) -> None:
     """Make ``chunker`` selectable as ``name`` in ``DEFAULT_CHUNKER``.
+
+    ``for_types`` also makes it the chunker for documents whose source file has one
+    of these mime types (``"text/markdown"``), wherever a call uses the default
+    chunker. A type another name already claims raises: two rules for one type
+    would leave the cut to registration order.
 
     The class needs a ``chunker_id`` that no other class uses, registered under any
     name or built into cognee: it is how ``update()`` tells which chunker cut a stored
@@ -67,7 +86,17 @@ def register_chunker(name: str, chunker: type[Chunker]) -> None:
             f"{chunker.__name__} has the chunker_id of the code-docs pipeline "
             f"({CODE_DOCS_ID!r}); declare its own."
         )
+    mime_types = [mime_type.lower() for mime_type in for_types]
+    for mime_type in mime_types:
+        claimed_by = chunkers_by_type.get(mime_type)
+        if claimed_by not in (None, name):
+            raise ValueError(
+                f"Documents of type {mime_type!r} are already cut by {claimed_by!r}; "
+                f"{name!r} cannot claim them too."
+            )
     registered_chunkers[name] = chunker
+    for mime_type in mime_types:
+        chunkers_by_type[mime_type] = name
 
 
 def _builtin_chunkers() -> list[type[Chunker]]:
@@ -91,8 +120,71 @@ def resolve_chunker(chunker: type[Chunker] | None) -> type[Chunker]:
     Every public entry point that takes a chunker defaults to None and resolves it
     here, once, so a caller that names none gets the same chunker on every path. The
     helpers below an entry point take the resolved class and have no default.
+
+    The default path also checks the per-type rules (``chunker_rules``), so a
+    ``CHUNKER_BY_TYPE`` naming an unregistered chunker fails before any work starts,
+    as an unregistered ``DEFAULT_CHUNKER`` does.
     """
-    return chunker if chunker is not None else get_default_chunker()
+    if chunker is not None:
+        return chunker
+    chunker_rules()
+    return get_default_chunker()
+
+
+def chunker_rules() -> dict[str, type[Chunker]]:
+    """Source mime type -> chunker class, from ``register_chunker(for_types=...)`` and
+    ``CHUNKER_BY_TYPE``; the setting wins for a type both name."""
+    from cognee.modules.cognify.config import get_cognify_config
+
+    names = dict(chunkers_by_type)
+    # A blank CHUNKER_BY_TYPE= counts as unset.
+    setting = get_cognify_config().chunker_by_type.strip()
+    if setting:
+        try:
+            configured = json.loads(setting)
+        except json.JSONDecodeError as error:
+            raise CogneeConfigurationError(
+                message=f"CHUNKER_BY_TYPE is not valid JSON: {error}.",
+                remediation='Set it to an object, e.g. {"text/markdown": "MarkdownChunker"}.',
+            ) from error
+        if not isinstance(configured, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in configured.items()
+        ):
+            raise CogneeConfigurationError(
+                message="CHUNKER_BY_TYPE must map mime types to chunker names.",
+                remediation='Set it to an object, e.g. {"text/markdown": "MarkdownChunker"}.',
+            )
+        names.update({mime_type.lower(): name for mime_type, name in configured.items()})
+
+    unknown = sorted({name for name in names.values() if name not in registered_chunkers})
+    if unknown:
+        raise CogneeConfigurationError(
+            message=f"CHUNKER_BY_TYPE names unknown chunkers: {', '.join(unknown)}.",
+            remediation="Register them with register_chunker() before the first cognify call, "
+            f"or use one of: {', '.join(sorted(registered_chunkers))}.",
+        )
+    return {mime_type: registered_chunkers[name] for mime_type, name in names.items()}
+
+
+def chunker_for_document(document, chunker: type[Chunker]) -> type[Chunker]:
+    """The chunker that cuts ``document`` in a call that resolved ``chunker``.
+
+    Where ``chunker`` is the deployment's default, a rule for the document's source
+    mime type (``Document.source_mime_type``) picks another one. Any other chunker
+    was named by the caller and cuts every document as given. Every place that
+    reads a document's chunks (cognify's chunk task, ``update()``, the dry-run
+    estimator) asks here, so a document is always cut, stamped and updated by one
+    chunker.
+    """
+    from cognee.modules.cognify.config import get_cognify_config
+
+    # Compared by name, not get_default_chunker(): a call that named its own chunker
+    # must not fail on an unregistered DEFAULT_CHUNKER it never uses.
+    default_name = get_cognify_config().default_chunker or "TextChunker"
+    if registered_chunkers.get(default_name) is not chunker:
+        return chunker
+    source_mime_type = (getattr(document, "source_mime_type", None) or "").lower()
+    return chunker_rules().get(source_mime_type, chunker)
 
 
 def stamps_every_chunk(chunker: type[Chunker]) -> bool:

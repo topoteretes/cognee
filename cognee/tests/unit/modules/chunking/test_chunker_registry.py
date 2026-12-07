@@ -8,6 +8,8 @@ from cognee.exceptions import CogneeConfigurationError
 from cognee.modules.chunking import chunker_registry
 from cognee.modules.chunking.Chunker import Chunker
 from cognee.modules.chunking.chunker_registry import (
+    chunker_for_document,
+    chunker_rules,
     get_default_chunker,
     register_chunker,
     resolve_chunker,
@@ -26,7 +28,9 @@ class ClauseChunker(Chunker):
 @pytest.fixture(autouse=True)
 def clean_registry(monkeypatch):
     monkeypatch.setattr(chunker_registry, "registered_chunkers", {"TextChunker": TextChunker})
+    monkeypatch.setattr(chunker_registry, "chunkers_by_type", {})
     monkeypatch.delenv("DEFAULT_CHUNKER", raising=False)
+    monkeypatch.delenv("CHUNKER_BY_TYPE", raising=False)
     get_cognify_config.cache_clear()
     yield
     get_cognify_config.cache_clear()
@@ -177,3 +181,98 @@ def test_a_default_that_is_not_registered_is_a_configuration_error(monkeypatch):
 
     with pytest.raises(CogneeConfigurationError, match="DEFAULT_CHUNKER names an unknown chunker"):
         get_default_chunker()
+
+
+# Per-type rules: a document is cut by the chunker its source mime type names.
+
+
+class SectionChunker(Chunker):
+    chunker_id = "section_chunker_test"
+
+
+def _document(source_mime_type):
+    return SimpleNamespace(source_mime_type=source_mime_type)
+
+
+def _set_chunker_by_type(monkeypatch, value: str) -> None:
+    monkeypatch.setenv("CHUNKER_BY_TYPE", value)
+    get_cognify_config.cache_clear()
+
+
+def test_a_rule_cuts_documents_of_its_type_and_leaves_the_rest_to_the_default():
+    register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
+
+    assert chunker_for_document(_document("text/markdown"), TextChunker) is SectionChunker
+    assert chunker_for_document(_document("TEXT/Markdown"), TextChunker) is SectionChunker
+    assert chunker_for_document(_document("text/plain"), TextChunker) is TextChunker
+    assert chunker_for_document(_document(None), TextChunker) is TextChunker
+
+
+def test_a_rule_follows_the_deployments_default_chunker(monkeypatch):
+    register_chunker("ClauseChunker", ClauseChunker)
+    register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
+    monkeypatch.setenv("DEFAULT_CHUNKER", "ClauseChunker")
+    get_cognify_config.cache_clear()
+
+    assert chunker_for_document(_document("text/markdown"), ClauseChunker) is SectionChunker
+    assert chunker_for_document(_document("text/plain"), ClauseChunker) is ClauseChunker
+
+
+def test_a_chunker_the_caller_named_cuts_every_document():
+    """cognify(chunker=CsvChunker) is used as given, whatever the document's type."""
+    register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
+
+    assert chunker_for_document(_document("text/markdown"), CsvChunker) is CsvChunker
+
+
+def test_a_named_chunker_does_not_need_a_registered_default(monkeypatch):
+    """A call that named its chunker never uses DEFAULT_CHUNKER, so it cannot fail on it."""
+    monkeypatch.setenv("DEFAULT_CHUNKER", "NeverRegisteredChunker")
+    get_cognify_config.cache_clear()
+
+    assert chunker_for_document(_document("text/markdown"), CsvChunker) is CsvChunker
+
+
+def test_two_names_cannot_claim_one_type():
+    """Two rules for one type would leave the cut to registration order."""
+    register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
+    register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
+
+    with pytest.raises(ValueError, match="already cut by 'SectionChunker'"):
+        register_chunker("ClauseChunker", ClauseChunker, for_types=["text/markdown"])
+    assert "ClauseChunker" not in chunker_registry.registered_chunkers
+
+
+def test_the_setting_adds_rules_and_wins_over_registered_ones(monkeypatch):
+    register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
+    register_chunker("ClauseChunker", ClauseChunker)
+    _set_chunker_by_type(
+        monkeypatch, '{"text/markdown": "ClauseChunker", "Text/CSV": "SectionChunker"}'
+    )
+
+    assert chunker_rules() == {"text/markdown": ClauseChunker, "text/csv": SectionChunker}
+    assert chunker_for_document(_document("text/markdown"), TextChunker) is ClauseChunker
+
+
+def test_a_blank_chunker_by_type_setting_counts_as_unset(monkeypatch):
+    _set_chunker_by_type(monkeypatch, "  ")
+
+    assert chunker_rules() == {}
+
+
+@pytest.mark.parametrize(
+    "setting, message",
+    [
+        ("text/markdown=SectionChunker", "not valid JSON"),
+        ('["SectionChunker"]', "must map mime types to chunker names"),
+        ('{"text/markdown": 1}', "must map mime types to chunker names"),
+        ('{"text/markdown": "NeverRegisteredChunker"}', "unknown chunkers: NeverRegistered"),
+    ],
+)
+def test_a_bad_chunker_by_type_setting_fails_every_default_call(monkeypatch, setting, message):
+    """Like an unregistered DEFAULT_CHUNKER: before any work, not on the first matching file."""
+    _set_chunker_by_type(monkeypatch, setting)
+
+    with pytest.raises(CogneeConfigurationError, match=message):
+        resolve_chunker(None)
+    assert resolve_chunker(CsvChunker) is CsvChunker
