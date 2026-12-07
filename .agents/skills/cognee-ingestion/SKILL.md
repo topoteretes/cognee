@@ -40,10 +40,14 @@ All cognee functions are async. Without `dataset_name` data goes to
   deterministic graph, no LLM calls, searchable only with
   `SearchType.CODE`. Options for repositories go in `codegraph_config`:
   `{"include_documents": False}` indexes the code graph only (no README or
-  docs, no LLM key needed), `{"treat_as_repository": True}` takes every item
+  docs), `{"treat_as_repository": True}` takes every item
   as a repository where none is detected (an ssh remote, a forge URL without
   `.git`, a tree with no build manifest), `{"repo_credentials": token}`
   clones private URLs, `{"index_vectors": True}` also embeds the code.
+  `remember()` needs no LLM key only with the first two together
+  (`{"treat_as_repository": True, "include_documents": False}`): without the
+  declaration it checks the LLM provider before it knows the data is a
+  repository.
 - **Databases and dlt sources**: a SQL connection string, a dlt
   `DltResource` / `DltSource`, or a CSV. dlt is a core dependency, so no
   extra is needed (`cognee[dlt]` is an empty compatibility extra). Options: `primary_key` (default `"id"`),

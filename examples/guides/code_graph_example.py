@@ -18,11 +18,12 @@ SearchType.CODE does not require an LLM API key or embedding model.
 Prefer a one-liner? cognee.remember(repo_path_or_git_url) builds the same graph
 through add() and cognify(): a code-project directory or a GitHub/GitLab URL is
 recognised as a repository. Pass codegraph_config to change how:
-{"include_documents": False} leaves the README and docs out (no LLM key
-needed), {"treat_as_repository": True} takes a list of specs as repositories
-where none is detected (an ssh remote, a tree with no build manifest), and
-{"index_vectors": True} enables embeddings. This example assembles the pipeline
-explicitly so each step stays visible.
+{"include_documents": False} leaves the README and docs out,
+{"treat_as_repository": True} takes a list of specs as repositories where none
+is detected (an ssh remote, a tree with no build manifest), and
+{"index_vectors": True} enables embeddings. For a call that needs no LLM key,
+pass {"treat_as_repository": True, "include_documents": False} together. This
+example assembles the pipeline explicitly so each step stays visible.
 
 For cross-repository paths, generate one Enola append/multi-repository snapshot
 and ingest it into one dataset. Repositories indexed in separate datasets are
