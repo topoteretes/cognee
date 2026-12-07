@@ -122,6 +122,21 @@ async def test_declared_repositories_are_resolved_ahead_of_the_run_unscreened(
 
 
 @pytest.mark.asyncio
+async def test_a_refused_declared_local_path_creates_no_dataset(executor, monkeypatch):
+    """The gate is closed before the dataset is resolved, which would create it."""
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.tasks.ingestion.save_data_item_to_storage import settings as save_data_settings
+
+    monkeypatch.setattr(save_data_settings, "accept_local_file_path", False)
+
+    with pytest.raises(IngestionError, match="ACCEPT_LOCAL_FILE_PATH=false"):
+        await add_module.add("/srv/repo", codegraph_config={"treat_as_repository": True})
+
+    add_module.resolve_authorized_user_dataset.assert_not_awaited()
+    executor.resolver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_call_without_options_leaves_resolving_to_the_runner(executor):
     await add_module.add(_REPO)
     await add_module.add(

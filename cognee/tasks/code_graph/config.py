@@ -19,8 +19,10 @@ class CodeGraphConfig(TypedDict, total=False):
     # Larger trades RAM for speed: the load holds that many DataPoints at once
     # and makes fewer writes. 2000 when absent.
     batch_size: int
-    # Also embed the code facts the run builds, so completion search types can
-    # reach the code. Off by default: SearchType.CODE reads the graph only.
+    # Also embed the code facts the run writes, so completion search types can
+    # reach the code. Off by default: SearchType.CODE reads the graph only. A
+    # run writes new and changed facts only, so code that is already built and
+    # unchanged gets no vectors from a later run.
     index_vectors: bool
     # Also ingest the repository's document files (README, docs, ...) as
     # ordinary documents, alongside its code graph. On by default. False
