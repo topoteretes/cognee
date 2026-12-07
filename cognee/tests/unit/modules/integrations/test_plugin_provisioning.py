@@ -375,6 +375,8 @@ class _FakeSession:
         self._results = list(results)
         self.execute = AsyncMock(side_effect=self._results)
         self.commit = AsyncMock()
+        # expunge() is synchronous on a real AsyncSession, so a MagicMock.
+        self.expunge = MagicMock()
 
     async def __aenter__(self):
         return self
@@ -413,6 +415,9 @@ async def test_last_used_at_throttle_two_auths_in_window_one_write():
     assert key.last_used_at is not None
     first_session.commit.assert_awaited_once()
     second_session.commit.assert_not_awaited()
+    # The user is detached before the best-effort touch on each auth.
+    first_session.expunge.assert_called_once_with(user)
+    second_session.expunge.assert_called_once_with(user)
 
 
 @pytest.mark.asyncio

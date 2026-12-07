@@ -132,6 +132,14 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
 
             user = (await session.execute(select(User).filter_by(id=user_api_key.user_id))).scalar()
 
+            # Detach before the best-effort commit below: a failed commit rolls
+            # back and expires every instance still in the session, and a user
+            # that was expired when the session closes raises DetachedInstanceError
+            # on first access. Expunging leaves the key (and only the key) in the
+            # session for the touch, and keeps auth on this one short-lived session.
+            if user is not None:
+                session.expunge(user)
+
             # Best-effort "last seen" tracking on the key, throttled to one
             # write per API_KEY_LAST_USED_WRITE_INTERVAL. Reuses the already
             # open session (preserving the single-connection invariant above)
