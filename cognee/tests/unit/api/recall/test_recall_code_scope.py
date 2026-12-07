@@ -199,7 +199,8 @@ def ambiguous_error(operation="explore"):
 async def test_an_ambiguous_name_returns_its_candidates(captured_search):
     """SDK-1894: an ambiguous name is not "no code facts": the nodes it may mean come back."""
     dataset_id = uuid4()
-    captured_search["results"]["value"] = ambiguous_error()
+    error = ambiguous_error()
+    captured_search["results"]["value"] = error
 
     # No code_query: the default explore on the query text.
     results = await recall(
@@ -212,10 +213,16 @@ async def test_an_ambiguous_name_returns_its_candidates(captured_search):
     (entry,) = results
     assert entry.source == "code"
     assert entry.dataset_id == str(dataset_id)
-    assert "ambiguous" in entry.text
+    # The text lists the candidates in raw's order, for callers that read only text.
+    assert entry.text == (
+        "CODE explore name 'remember' matches 2 nodes; showing 2, most referenced first.\n"
+        'Call explore again with {"id": <id>}:\n'
+        "1. pkg/api.remember (symbol, pkg/api.py, repo=r, id=n1)\n"
+        "2. pkg/cli.remember (symbol, pkg/cli.py, repo=r, id=n2)"
+    )
     assert entry.raw == {
         "seed_not_found": True,
-        "error": entry.text,
+        "error": str(error),
         "code": "ambiguous",
         "param": "name",
         "operation": "explore",
@@ -223,6 +230,24 @@ async def test_an_ambiguous_name_returns_its_candidates(captured_search):
         "candidates": CANDIDATES,
         "candidates_total": 2,
     }
+
+
+@pytest.mark.asyncio
+async def test_the_text_says_when_candidates_are_left_out(captured_search):
+    """Ten of twelve shown: the text gives the total and how to list every one."""
+    error = ambiguous_error()
+    error.candidates_total = 12
+    captured_search["results"]["value"] = error
+
+    (entry,) = await recall(
+        "remember", scope=["code"], dataset_ids=[uuid4()], user=SimpleNamespace(id=uuid4())
+    )
+
+    first, second, *_ = entry.text.splitlines()
+    assert first == (
+        "CODE explore name 'remember' matches 12 nodes; showing 2, most referenced first."
+    )
+    assert second == 'Set "all_candidates": true to list every one.'
 
 
 @pytest.mark.asyncio

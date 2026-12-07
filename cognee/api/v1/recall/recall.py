@@ -97,17 +97,55 @@ def _ambiguous_code_entry(
     (``id``, ``name``, ``kind``, ``file``, ``repo``) and
     ``candidates_total``. The entry carries it as ``raw``, so a caller can tell
     an ambiguous name from one the graph does not have and ask again by a
-    candidate's ``id``.
+    candidate's ``id``. Its ``text`` lists the same candidates, for callers
+    that read only ``text`` (the MCP tools); ``raw["error"]`` keeps the error
+    message.
     """
     return ResponseCodeEntry(
         kind=SearchResultKind.CODE,
         search_type=SearchType.CODE,
-        text=str(marker.get("error") or ""),
+        text=_ambiguous_code_text(marker),
         dataset_id=dataset_id,
         dataset_name=dataset_name,
         raw=dict(marker),
         source="code",
     )
+
+
+def _ambiguous_code_text(marker: dict) -> str:
+    """The candidates of an ambiguous code name as text, in ``raw``'s order.
+
+    Example::
+
+        CODE explore name 'remember' matches 12 nodes; showing 10, most referenced
+        first. Set "all_candidates": true to list every one.
+        Call explore again with {"id": <id>}:
+        1. pkg/api.remember (symbol, pkg/api.py, repo=r, id=n1)
+    """
+    candidates = marker.get("candidates") or []
+    total = marker.get("candidates_total", len(candidates))
+    lines = [
+        (
+            f"CODE {marker.get('operation') or 'explore'} name {marker.get('seed')!r} "
+            f"matches {total} nodes; showing {len(candidates)}, most referenced first."
+        )
+    ]
+    if len(candidates) < total:
+        lines.append('Set "all_candidates": true to list every one.')
+    lines.append('Call explore again with {"id": <id>}:')
+    for position, candidate in enumerate(candidates, start=1):
+        details = ", ".join(
+            str(value)
+            for value in (
+                candidate.get("kind"),
+                candidate.get("file"),
+                f"repo={candidate['repo']}" if candidate.get("repo") else None,
+                f"id={candidate.get('id')}",
+            )
+            if value
+        )
+        lines.append(f"{position}. {candidate.get('name')} ({details})")
+    return "\n".join(lines)
 
 
 def _is_ambiguous_code_entry(entry: RecallResponse) -> bool:
@@ -666,8 +704,8 @@ async def recall(
             dataset without a code graph, or flows on a graph without them
             contribute nothing rather than failing the recall. An ``explore``
             name (also the default without ``code_query``) that matches
-            several nodes returns one ``source="code"`` entry whose ``raw``
-            has ``code="ambiguous"``, ``operation``, ``seed`` (the ambiguous
+            several nodes returns one ``source="code"`` entry whose ``text``
+            lists the candidates and whose ``raw`` has ``code="ambiguous"``, ``operation``, ``seed`` (the ambiguous
             name), ``candidates`` (``id``, ``name``, ``kind``, ``file``,
             ``repo``; the 10 most referenced, every one with
             ``"all_candidates": True`` in ``code_query``) and
