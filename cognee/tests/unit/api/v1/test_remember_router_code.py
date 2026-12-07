@@ -106,8 +106,9 @@ def test_empty_repository_entries_are_dropped(client, fake_remember):
 
     assert response.status_code == 200, response.text
     assert fake_remember["data"] == ["https://github.com/org/repo"]
-    # index_vectors defaults off and must not leak to non-code kwargs handling.
-    assert fake_remember["kwargs"]["index_vectors"] is False
+    # An omitted index_vectors stays omitted (remember() defaults it off): sent as
+    # False it would contradict a codegraph_config that sets the key.
+    assert "index_vectors" not in fake_remember["kwargs"]
 
 
 def test_code_requires_raw_data_specs(client, fake_remember):

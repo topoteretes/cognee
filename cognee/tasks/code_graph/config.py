@@ -19,8 +19,10 @@ class CodeGraphConfig(TypedDict, total=False):
     # Larger trades RAM for speed: the load holds that many DataPoints at once
     # and makes fewer writes. 2000 when absent.
     batch_size: int
-    # Also embed the code facts the run builds, so completion search types can
-    # reach the code. Off by default: SearchType.CODE reads the graph only.
+    # Also embed the code facts the run writes, so completion search types can
+    # reach the code. Off by default: SearchType.CODE reads the graph only. A
+    # run writes new and changed facts only, so code that is already built and
+    # unchanged gets no vectors from a later run.
     index_vectors: bool
     # Also ingest the repository's document files (README, docs, ...) as
     # ordinary documents, alongside its code graph. On by default. False
@@ -96,15 +98,71 @@ def validate_codegraph_config(codegraph_config: CodeGraphConfig | None) -> CodeG
     return cast(CodeGraphConfig, config)
 
 
+def add_codegraph_options(codegraph_config: Mapping[str, object] | None) -> CodeGraphConfig:
+    """The keys ``add()`` reads, where they ask for anything beyond the defaults.
+
+    The defaults are ``include_documents=True``, no ``repo_credentials`` and
+    ``treat_as_repository=False``. What a remote instance is sent for an add:
+    a config that only restates them, or sets only keys ``cognify()`` reads,
+    is empty here, so it does not trip the check that refuses a server older
+    than the field.
+    """
+    config = codegraph_config or {}
+    options: dict[str, object] = {}
+    if config.get("include_documents", True) is False:
+        options["include_documents"] = False
+    if config.get("repo_credentials"):
+        options["repo_credentials"] = config["repo_credentials"]
+    if config.get("treat_as_repository", False):
+        options["treat_as_repository"] = True
+    return cast(CodeGraphConfig, options)
+
+
+def cognify_codegraph_options(codegraph_config: Mapping[str, object] | None) -> CodeGraphConfig:
+    """The keys ``cognify()`` reads, where they ask for anything beyond the defaults.
+
+    The defaults are ``batch_size=2000`` (``DEFAULT_CODE_GRAPH_BATCH_SIZE``) and
+    ``index_vectors=False``. What a remote instance is sent for a cognify: never
+    ``repo_credentials``, which only a clone uses.
+    """
+    config = codegraph_config or {}
+    options: dict[str, object] = {}
+    if config.get("index_vectors", False):
+        options["index_vectors"] = True
+    batch_size = config.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE)
+    if batch_size != DEFAULT_CODE_GRAPH_BATCH_SIZE:
+        options["batch_size"] = batch_size
+    return cast(CodeGraphConfig, options)
+
+
 def requests_codegraph_options(codegraph_config: Mapping[str, object] | None) -> bool:
     """Whether the config asks ``cognify()`` for anything beyond the defaults.
 
-    The defaults are ``batch_size=2000`` (``DEFAULT_CODE_GRAPH_BATCH_SIZE``) and
-    ``index_vectors=False``, so a config that only restates them, or sets only
-    keys ``add()`` reads, changes nothing in a cognify and must not trip the
-    checks that reject its options on other paths.
+    A config that only restates them, or sets only keys ``add()`` reads, changes
+    nothing in a cognify and must not trip the checks that reject its options on
+    other paths.
     """
-    config = codegraph_config or {}
-    return bool(config.get("index_vectors", False)) or (
-        config.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE) != DEFAULT_CODE_GRAPH_BATCH_SIZE
-    )
+    return bool(cognify_codegraph_options(codegraph_config))
+
+
+def redact_codegraph_config(codegraph_config: object) -> object:
+    """The config as it may be echoed back to a caller: without the clone token.
+
+    Takes the dict, or the JSON string a form field carries it as, and returns
+    the same kind. A string that is not a JSON object could hold the token
+    anywhere, so it is replaced whole.
+    """
+    import json
+
+    redacted = "[redacted]"
+    if isinstance(codegraph_config, str):
+        try:
+            parsed = json.loads(codegraph_config)
+        except ValueError:
+            return redacted
+        if not isinstance(parsed, dict):
+            return redacted
+        return json.dumps(redact_codegraph_config(parsed))
+    if isinstance(codegraph_config, dict) and "repo_credentials" in codegraph_config:
+        return {**codegraph_config, "repo_credentials": redacted}
+    return codegraph_config

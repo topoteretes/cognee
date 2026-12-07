@@ -50,7 +50,12 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.session_id import normalize_session_id
-from cognee.tasks.code_graph.config import CodeGraphConfig, validate_codegraph_config
+from cognee.tasks.code_graph.config import (
+    CodeGraphConfig,
+    add_codegraph_options,
+    cognify_codegraph_options,
+    validate_codegraph_config,
+)
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.save_data_item_to_storage import (
     local_file_paths_accepted,
@@ -257,15 +262,17 @@ async def _remember_repositories(
     cognify_kwargs: dict,
     isolate_failures: bool,
 ) -> None:
-    """Add and build each declared repository in a pipeline run of its own.
+    """Add each declared repository, then build the ones stored in one pipeline run.
 
     What ``codegraph_config={"treat_as_repository": True}`` runs (and so
-    ``content_type="code"``): ``add()`` stores the repository's manifest row,
-    then ``cognify(data_ids=...)`` builds exactly the rows that add returned.
-    A build scoped to its own repository rolls back alone, so with
-    ``isolate_failures`` (a background run, or ``raise_on_error=False``) a
-    repository that cannot be cloned or built becomes an errored item naming it
-    and the rest are still built. Otherwise the first failure raises.
+    ``content_type="code"``): ``add()`` stores each repository's manifest row,
+    then one ``cognify(data_ids=...)`` builds exactly the rows those adds
+    returned, so the repositories of the call are extracted together and the
+    edges between them arrive with this run. With ``isolate_failures`` (a
+    background run, or ``raise_on_error=False``) a repository that cannot be
+    cloned or stored becomes an errored item naming it and the rest are still
+    built; a build that fails is one run, so it fails every repository in it.
+    Otherwise the first failure raises.
 
     Each repository is one item of ``result.items``: ``kind``, ``source`` (its
     credential-free URL or path), then ``id`` (the Data row, for
@@ -287,13 +294,18 @@ async def _remember_repositories(
     code_only = codegraph_config.get("include_documents", True) is False
     skip_connection_test = code_only and not codegraph_config.get("index_vectors", False)
 
+    def fail(item: dict, error: BaseException) -> None:
+        item["status"] = "errored"
+        item["error"] = str(error)
+
     await report_sync_progress(
         phase="processing", completed=0, total=len(specs), unit="repositories"
     )
-    after_run_hook_error: AfterRunHookError | None = None
+    stored: list[dict] = []
+    data_ids: list = []
     for position, spec in enumerate(specs, start=1):
         # Redacted: a spec may carry a token in its userinfo, which must not reach
-        # results or logs. The item exists before the run, so a failure after the
+        # results or logs. The item exists before the add, so a failure after the
         # repository's row was stored still reports that row's id.
         item: dict[str, Any] = {
             "kind": CODE_REPOSITORY_ITEM_KIND,
@@ -316,11 +328,11 @@ async def _remember_repositories(
                     message="Could not store the code repository: "
                     f"{errored.error_message or errored.error_class or 'ingestion failed'}"
                 )
-            data_ids = list(added.data_ids or [])
+            added_ids = list(added.data_ids or [])
             repository = next(
                 (
                     row
-                    for row in await get_dataset_data(added.dataset_id, data_ids=data_ids)
+                    for row in await get_dataset_data(added.dataset_id, data_ids=added_ids)
                     if is_code_repo_sourced(row)
                 ),
                 None,
@@ -332,41 +344,62 @@ async def _remember_repositories(
             repo_path = code_repo_path(repository)
             if repo_path is not None:
                 item["path"] = str(repo_path)
-            try:
-                run = await cognify(
-                    datasets=[added.dataset_id],
-                    data_ids=data_ids,
-                    run_in_background=False,
-                    **cognify_kwargs,
-                )
-            except AfterRunHookError as error:
-                # The repository is built; only the step after its run failed.
-                after_run_hook_error = after_run_hook_error or error
-                item["after_run_error"] = str(error)
-                run = error.run_info
-            run_info = next(iter(run.values()), None) if isinstance(run, dict) else run
-            run_id = getattr(run_info, "pipeline_run_id", None)
-            if run_id is not None:
-                item["pipeline_run_id"] = str(run_id)
-                result.pipeline_run_id = str(run_id)
+            stored.append(item)
+            data_ids.extend(added_ids)
         except Exception as error:
             if not isolate_failures:
                 raise
             # Specs can embed URL credentials: never log spec-derived values.
-            logger.exception("Code repository %d of %d failed", position, len(specs))
-            item["status"] = "errored"
-            item["error"] = str(error)
-        failed = len([entry for entry in result.items if entry.get("status") == "errored"])
+            logger.exception("Code repository %d of %d could not be added", position, len(specs))
+            fail(item, error)
         await report_sync_progress(
             phase="processing",
             completed=position,
             total=len(specs),
             unit="repositories",
-            counts={"processed": position - failed, "failed": failed},
+            counts={"failed": len(result.items) - len(stored)},
         )
+
+    after_run_hook_error: AfterRunHookError | None = None
+    if stored:
+        try:
+            try:
+                run = await cognify(
+                    datasets=[dataset_id],
+                    data_ids=data_ids,
+                    run_in_background=False,
+                    **cognify_kwargs,
+                )
+            except AfterRunHookError as error:
+                # The repositories are built; only the step after their run failed.
+                after_run_hook_error = error
+                run = error.run_info
+            run_info = next(iter(run.values()), None) if isinstance(run, dict) else run
+            if after_run_hook_error is not None:
+                result.after_run_error = getattr(run_info, "after_run_error", None) or str(
+                    after_run_hook_error
+                )
+            run_id = getattr(run_info, "pipeline_run_id", None)
+            if run_id is not None:
+                result.pipeline_run_id = str(run_id)
+                for item in stored:
+                    item["pipeline_run_id"] = str(run_id)
+        except Exception as error:
+            if not isolate_failures:
+                raise
+            logger.exception("The build of %d code repositories failed", len(stored))
+            for item in stored:
+                fail(item, error)
 
     errored_items = [entry for entry in result.items if entry.get("status") == "errored"]
     result.items_processed = len(result.items) - len(errored_items)
+    await report_sync_progress(
+        phase="processing",
+        completed=len(specs),
+        total=len(specs),
+        unit="repositories",
+        counts={"processed": result.items_processed, "failed": len(errored_items)},
+    )
     if errored_items:
         result.status = "errored"
         result.error = "; ".join(f"{entry['source']}: {entry['error']}" for entry in errored_items)
@@ -1426,10 +1459,12 @@ async def remember(
             git URL (or a list of them), also where ``add()`` detects none: an
             ssh remote, a Bitbucket or self-hosted forge URL without ``.git``,
             a source tree with no build manifest. Each such repository is then
-            added and built in a pipeline run of its own, so with
+            added on its own and the ones stored are built together in one
+            pipeline run, which links them to each other. With
             ``run_in_background=True`` or ``raise_on_error=False`` one that
-            cannot be cloned or built is reported on its result item and the
-            rest are still built. Each is one Data row and one result item
+            cannot be cloned or stored is reported on its result item and the
+            rest are still built; a build that fails is reported on every
+            repository in it. Each is one Data row and one result item
             (``kind="code_repository"``, ``source``, and its ``id`` for
             ``forget(data_id=...)`` once stored, also when it then errored); a
             background result's ``items`` fill in as its repositories run.
@@ -1447,9 +1482,9 @@ async def remember(
             improve has run). If *False*, the failure is reported on the result
             (``status="errored"`` / ``after_run_error``) instead. With *False*, a
             call that declares its repositories (``codegraph_config``
-            ``treat_as_repository``) records a failed repository on its result
-            item and continues with the rest. Background runs always report
-            failures on the result.
+            ``treat_as_repository``) records a repository that could not be
+            added on its result item and builds the rest. Background runs
+            always report failures on the result.
         **kwargs: Additional options -- see ``RememberKwargs``. On the
             add+cognify path each option is forwarded to ``add()``,
             ``cognify()``, or both, and an option outside that routing raises
@@ -1933,9 +1968,14 @@ async def _remember_inner(
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
             self_improvement=self_improvement,
-            # The client refuses a server that predates the field; content_type
-            # "code" goes as itself and is read as its config there.
-            codegraph_config=codegraph_config,
+            # Only what the remote would do differently: the client refuses a
+            # server that predates the field, which a config restating the
+            # defaults must not trip. content_type "code" goes as itself and is
+            # read as its config there.
+            codegraph_config={
+                **add_codegraph_options(codegraph_config),
+                **cognify_codegraph_options(codegraph_config),
+            },
             **kwargs,
         )
 
@@ -2060,7 +2100,11 @@ async def _remember_inner(
                 "codegraph_config treat_as_repository (content_type='code') expects a "
                 "repository path or git URL (or a list of them) as data."
             )
+        from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
         from cognee.tasks.code_graph.resolve_repo import is_remote_repo
+
+        # Before the dataset is resolved below, so a refused local path creates none.
+        require_access_for_declared_repositories(repo_specs)
 
         # Before any clone starts, and before run_in_background hands the clones to a
         # task: a refusal there would reach only the log, not the caller. ssh remotes
@@ -2230,8 +2274,8 @@ async def _remember_inner(
         # Permanent memory: decide caller strings before anything is written, so a
         # refused path leaves no dataset or operation record behind. add() screens
         # again; a screened item passes through unchanged. Session memory stores
-        # text and never reads a path, and declared repository specs are gated
-        # where they are resolved (an ssh remote is not a server path).
+        # text and never reads a path, and declared repository specs took their
+        # own gate above (an ssh remote is not a server path).
         data = screen_server_paths(data)
 
     # Ensure database is initialized (same as add() does internally).
@@ -2264,6 +2308,14 @@ async def _remember_inner(
                 user=user,
             )
             dataset_id, dataset_name = session_dataset.id, session_dataset.name
+        elif declared_repositories:
+            # By id or by name, before the run starts: the result names the dataset
+            # a dataset_id-only call wrote to, and an id that does not exist or is
+            # not writable raises here, not inside a background task.
+            user, repository_datasets = await resolve_authorized_user_datasets(
+                dataset_id or dataset_name, user
+            )
+            dataset_id, dataset_name = repository_datasets[0].id, repository_datasets[0].name
         elif not dataset_id and dataset_name:
             # Create dataset if it doesn't exist
             user, dataset_id = await resolve_authorized_user_datasets(dataset_name, user)

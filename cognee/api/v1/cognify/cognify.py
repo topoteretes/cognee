@@ -55,7 +55,7 @@ from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
 from cognee.tasks.code_graph.config import (
     DEFAULT_CODE_GRAPH_BATCH_SIZE,
     CodeGraphConfig,
-    requests_codegraph_options,
+    cognify_codegraph_options,
     validate_codegraph_config,
 )
 from cognee.tasks.documents import (
@@ -622,13 +622,17 @@ async def cognify(
                  cognify() reads ``batch_size``: nodes per snapshot batch and per
                  graph write (default 2000). A larger value holds more of the
                  snapshot in memory at once and makes fewer writes. It also reads
-                 ``index_vectors`` (default False): True embeds the code facts of
-                 every code file and repository the run builds, so completion
-                 search types can reach the code; SearchType.CODE reads the graph
-                 and needs none. The keys ``add()`` reads are accepted and ignored,
-                 so one dict serves both calls. While connected to a remote
-                 instance a batch_size other than the default or
-                 ``index_vectors=True`` is sent to it.
+                 ``index_vectors`` (default False): True embeds the code facts the
+                 run writes, so completion search types can reach the code;
+                 SearchType.CODE reads the graph and needs none. Only facts that
+                 are new or changed in the run are written: a repository or code
+                 file that is already built and unchanged gets no vectors by
+                 turning this on later, and a changed one gets them for its
+                 changed facts only. Set it on the run that first builds the code.
+                 The keys ``add()`` reads are accepted and ignored, so one dict
+                 serves both calls. While connected to a remote instance a
+                 batch_size other than the default or ``index_vectors=True`` is
+                 sent to it.
         summary_method: How the standard pipeline writes each chunk's summary. "llm"
                  makes one LLM call per chunk; "from_extraction" joins the chunk's
                  extracted types and relation texts with no LLM call, and a chunk
@@ -639,7 +643,13 @@ async def cognify(
                  in their own pipeline run,
                  still recorded as ``cognify_pipeline`` under the dataset lock. A
                  failure then rolls back that run only, and other pending items of
-                 the dataset are left for a later cognify. An id that is not a data
+                 the dataset are left for a later cognify. Code repositories of one
+                 dataset are extracted together: a run scoped to some of them
+                 rebuilds up to five others with them, so the links between them
+                 stay current. With more than five others it builds only its own
+                 and, once they are built, marks the rest as pending; the links
+                 between repositories are then refreshed by the next cognify() of
+                 the whole dataset. An id that is not a data
                  item of the dataset, or an empty list, raises CogneeValidationError.
                  Not supported with ``dry_run`` or while connected to a remote
                  instance.
@@ -861,8 +871,8 @@ async def cognify(
             graph_model=graph_model,
             # Only what cognify would do differently: the client refuses a server
             # that predates the field, which a config restating the defaults (or
-            # holding only add()'s keys) must not trip.
-            codegraph_config=codegraph if requests_codegraph_options(codegraph) else None,
+            # holding only add()'s keys) must not trip. A clone token stays here.
+            codegraph_config=cognify_codegraph_options(codegraph) or None,
         )
 
     chunker = resolve_chunker(chunker)

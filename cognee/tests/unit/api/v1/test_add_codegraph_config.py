@@ -122,6 +122,21 @@ async def test_declared_repositories_are_resolved_ahead_of_the_run_unscreened(
 
 
 @pytest.mark.asyncio
+async def test_a_refused_declared_local_path_creates_no_dataset(executor, monkeypatch):
+    """The gate is closed before the dataset is resolved, which would create it."""
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.tasks.ingestion.save_data_item_to_storage import settings as save_data_settings
+
+    monkeypatch.setattr(save_data_settings, "accept_local_file_path", False)
+
+    with pytest.raises(IngestionError, match="ACCEPT_LOCAL_FILE_PATH=false"):
+        await add_module.add("/srv/repo", codegraph_config={"treat_as_repository": True})
+
+    add_module.resolve_authorized_user_dataset.assert_not_awaited()
+    executor.resolver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_call_without_options_leaves_resolving_to_the_runner(executor):
     await add_module.add(_REPO)
     await add_module.add(
@@ -190,8 +205,13 @@ async def test_a_remote_instance_is_sent_the_options(monkeypatch):
     await add_module.add(_REPO, codegraph_config=config)
     await add_module.add("a note")
 
+    # Restating a default, or a key only cognify() reads, asks the remote for
+    # nothing: a server that predates the field must not be refused for it.
+    await add_module.add("a note", codegraph_config={"include_documents": True, "batch_size": 5})
+
     assert client.add.await_args_list[0].kwargs["codegraph_config"] == config
     assert client.add.await_args_list[1].kwargs["codegraph_config"] == {}
+    assert client.add.await_args_list[2].kwargs["codegraph_config"] == {}
 
 
 @pytest.mark.asyncio

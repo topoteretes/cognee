@@ -44,7 +44,8 @@ logger = get_logger()
 # Code repositories are built under cognify_pipeline; before SDK-793
 # remember(content_type="code") ran them under code_graph_pipeline. A status
 # query for the old name is a query for cognify_pipeline, answered under the
-# name that was asked for.
+# name that was asked for; a dataset with no cognify run yet answers with the
+# run recorded under the old name (see _fan_out_by_pipeline).
 _legacy_alias_warned = False
 
 
@@ -74,26 +75,41 @@ async def _fan_out_by_pipeline(dataset_ids: list[UUID], pipeline_names: list[str
     per-dataset value type differs (a bare status vs. {status, progress});
     the flat-vs-nested decision based on how many pipeline names were
     requested is identical either way, so it lives here once. Each name is
-    read through ``status_pipeline_name`` and reported under the name asked for.
+    read through ``status_pipeline_name`` and reported under the name asked
+    for. A pipeline is read once per call, so two names that read the same
+    pipeline report the same run.
     """
+    read: dict[str, dict] = {}
+
+    async def latest(pipeline_name: str) -> dict:
+        if pipeline_name not in read:
+            read[pipeline_name] = await fetch(dataset_ids, pipeline_name=pipeline_name)
+        return read[pipeline_name]
+
+    async def answer(pipeline_name: str) -> dict:
+        resolved = status_pipeline_name(pipeline_name)
+        statuses = await latest(resolved)
+        if resolved == pipeline_name:
+            return statuses
+        # A dataset whose code was built before SDK-793 and has not been cognified
+        # since has its run recorded under the old name only.
+        return {**(await latest(pipeline_name)), **statuses}
+
     # Backward-compatible default: cognify-only flat map.
     if not pipeline_names:
-        return await fetch(dataset_ids, pipeline_name=COGNIFY_PIPELINE_NAME)
+        return await latest(COGNIFY_PIPELINE_NAME)
 
     # Preserve order while removing duplicates.
     requested_pipelines = list(dict.fromkeys(pipeline_names))
 
     # For one pipeline, keep flat shape.
     if len(requested_pipelines) == 1:
-        return await fetch(dataset_ids, pipeline_name=status_pipeline_name(requested_pipelines[0]))
+        return await answer(requested_pipelines[0])
 
     # For multiple pipelines, return nested shape.
     statuses_by_dataset = {str(dataset_id): {} for dataset_id in dataset_ids}
     for pipeline_name in requested_pipelines:
-        pipeline_status = await fetch(
-            dataset_ids, pipeline_name=status_pipeline_name(pipeline_name)
-        )
-        for dataset_id, status in pipeline_status.items():
+        for dataset_id, status in (await answer(pipeline_name)).items():
             statuses_by_dataset.setdefault(dataset_id, {})[pipeline_name] = status
 
     return statuses_by_dataset
