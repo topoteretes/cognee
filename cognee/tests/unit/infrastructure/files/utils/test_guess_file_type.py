@@ -26,6 +26,7 @@ _CSV_BYTES = b"name,age\nJohn,30\nJane,25\n"
         ("data.CSV", "text/csv", "csv"),
         ("notes.md", "text/markdown", "md"),
         ("notes.MD", "text/markdown", "md"),
+        ("page.mdx", "text/markdown", "md"),
         ("conf.json", "application/json", "json"),
         ("conf.JSON", "application/json", "json"),
         ("doc.XML", "application/xml", "xml"),
