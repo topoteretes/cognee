@@ -19,6 +19,7 @@ import time
 import pytest
 
 from cognee_db_workers.harness import (
+    HandleResult,
     ReplayStep,
     Request,
     Response,
@@ -53,6 +54,9 @@ OP_SLEEP = 2
 OP_RETURN_UNPICKLABLE = 3
 OP_SLEEP_PARAM = 4
 OP_RAISE_PICKLABLE = 5
+OP_OPEN_HANDLE = 6
+OP_USE_HANDLE = 7
+OP_CLOSE_HANDLE = 8
 
 
 def _echo(registry, req):
@@ -93,12 +97,28 @@ def _layer_b():
     raise ValueError("worker-side boom")
 
 
+def _open_handle(registry, req):
+    return HandleResult(value=None, handle_id=registry.register(object()))
+
+
+def _use_handle(registry, req):
+    registry.get(req.handle_id)
+    return req.handle_id
+
+
+def _close_handle(registry, req):
+    registry.pop(req.handle_id)
+
+
 DISPATCH = {
     OP_ECHO: _echo,
     OP_SLEEP: _sleep,
     OP_SLEEP_PARAM: _sleep_param,
     OP_RETURN_UNPICKLABLE: _return_unpicklable,
     OP_RAISE_PICKLABLE: _raise_picklable,
+    OP_OPEN_HANDLE: _open_handle,
+    OP_USE_HANDLE: _use_handle,
+    OP_CLOSE_HANDLE: _close_handle,
 }
 
 
@@ -911,3 +931,83 @@ def test_concurrent_shutdown_with_inflight_call_does_not_hang():
         assert not session._proc.is_alive()
 
     assert not errors, f"unexpected exceptions across {n_iterations} iterations: {errors!r}"
+
+
+# --- stale handle remap (topoteretes/cognee#7056) -------------------------
+#
+# After a respawn, ``SubprocessSession._handle_remap`` used to rewrite EVERY
+# later request whose handle id matched a stale key — including requests
+# built after the respawn whose ids were freshly allocated by the new
+# worker (whose registry restarts counting at 1). The request was then
+# sent to a closed handle (``KeyError``) or to a different live object.
+# Requests are now stamped with the worker generation they were built
+# against and the remap only applies to older generations.
+
+
+class _HandleProxy:
+    """Minimal stand-in for RemoteKuzuDatabase / RemoteKuzuConnection."""
+
+    def __init__(self, session):
+        self.session = session
+        self.hid = session.call(Request(op=OP_OPEN_HANDLE)).new_handle_id
+        self.step = ReplayStep(
+            make_request=lambda: Request(op=OP_OPEN_HANDLE),
+            apply_new_handle=self._apply,
+        )
+        session.add_replay_step(self.step)
+
+    def _apply(self, new):
+        old, self.hid = self.hid, new
+        return old
+
+    def use(self):
+        return self.session.call(Request(op=OP_USE_HANDLE, handle_id=self.hid)).result
+
+    async def ause(self):
+        return (await self.session.call_async(Request(op=OP_USE_HANDLE, handle_id=self.hid))).result
+
+    def close(self):
+        self.session.remove_replay_step(self.step)
+        self.session.call(Request(op=OP_CLOSE_HANDLE, handle_id=self.hid))
+
+
+def test_stale_handle_remap_does_not_rewrite_fresh_handles():
+    """A handle id freshly allocated after a respawn must not be rewritten
+    through the stale remap left by the previous worker."""
+    session = _start_retryable_session(max_retries=2)
+    try:
+        _HandleProxy(session).close()  # worker A: id 1 opened and closed
+        db = _HandleProxy(session)  # worker A: id 2
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        # Retry after the respawn: the in-flight request is remapped 2 -> 1.
+        assert db.use() == 1
+        assert session._handle_remap == {2: 1}
+        # Drop the native handles, as delete_graph / forget does.
+        db.close()
+        # The new worker allocates id 2 again — a stale remap key.
+        db2 = _HandleProxy(session)
+        assert db2.use() == 2
+    finally:
+        session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stale_handle_remap_does_not_rewrite_fresh_handles_async():
+    """Same as above through ``call_async``: the async path stamps the
+    worker generation identically."""
+    session = _start_retryable_session(max_retries=2)
+    try:
+        _HandleProxy(session).close()
+        db = _HandleProxy(session)
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        assert await db.ause() == 1
+        assert session._handle_remap == {2: 1}
+        db.close()
+        db2 = _HandleProxy(session)
+        assert await db2.ause() == 2
+    finally:
+        session.shutdown()

@@ -120,6 +120,12 @@ class Request:
     # ``itertools.count(1)`` in ``_issue`` / ``_issue_async``.
     request_id: int = 0
     handle_id: int | None = None
+    # Worker generation this request was built against, stamped by
+    # ``SubprocessSession.call`` / ``call_async`` when the call starts.
+    # ``_apply_remap`` only rewrites requests from an older generation, so
+    # a handle id freshly allocated by the current worker is never
+    # rewritten through a stale remap entry (topoteretes/cognee#7056).
+    generation: int = 0
     args: tuple = ()
     kwargs: dict = field(default_factory=dict)
 
@@ -672,6 +678,11 @@ class SubprocessSession:
         self._max_retries = max(0, int(max_retries)) if respawn_factory else 0
         self._replay_steps: list[ReplayStep] = []
         self._handle_remap: dict[int, int] = {}
+        # Worker-generation counter: incremented on every successful
+        # respawn (i.e. whenever ``_proc`` is replaced). Requests are
+        # stamped with the generation they were built against so the
+        # remap only rewrites requests that predate the current worker.
+        self._generation = 0
         # Per-request pending registry: request_id -> concurrent.futures.Future.
         # The reader thread sets ``set_result(resp)`` on the matching future;
         # both sync and async callers wait on the same primitive (sync via
@@ -1120,6 +1131,10 @@ class SubprocessSession:
         certainly wedged at that point and issuing the same RPC against
         it would just time out again.
         """
+        # Stamp the worker generation this request was built against, once
+        # per call (not per attempt): a retry after a respawn must still
+        # remap, while a request built after the respawn must not.
+        req = replace(req, generation=self._generation)
         attempts_left = self._max_retries
         while True:
             try:
@@ -1146,6 +1161,10 @@ class SubprocessSession:
         the close-error to the awaiting coroutine.
         """
         loop = asyncio.get_running_loop()
+        # Stamp the worker generation this request was built against, once
+        # per call (not per attempt): a retry after a respawn must still
+        # remap, while a request built after the respawn must not.
+        req = replace(req, generation=self._generation)
         attempts_left = self._max_retries
         while True:
             try:
@@ -1170,8 +1189,15 @@ class SubprocessSession:
         """After a successful respawn, previously-allocated handle ids are
         dead. Any in-flight Request still referring to an old id gets
         rewritten to the new id recorded in ``_handle_remap``.
+
+        Only requests built before the respawn are rewritten: a request
+        stamped with the current worker generation carries a handle id
+        freshly allocated by that worker, so a stale remap key that
+        happens to collide with it must not redirect the call.
         """
         if not self._handle_remap or req.handle_id is None:
+            return req
+        if req.generation >= self._generation:
             return req
         new_id = self._handle_remap.get(req.handle_id)
         if new_id is None:
@@ -1276,6 +1302,9 @@ class SubprocessSession:
 
             new_proc, new_req_q, new_resp_q = self._respawn_factory()
             self._proc = new_proc
+            # New worker incarnation: requests stamped from here on carry
+            # this generation and are no longer remapped.
+            self._generation += 1
             self._req_q = new_req_q
             self._resp_q = new_resp_q
 
