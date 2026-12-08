@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -1031,42 +1032,78 @@ class TestRecallRoutedConfig:
         return results, [call.kwargs for call in authorized_search.await_args_list]
 
     @staticmethod
-    async def _recall_through_search(query: str, failures: dict, monkeypatch, datasets) -> list:
+    async def _recall_through_search(
+        query: str,
+        failures: dict,
+        monkeypatch,
+        datasets,
+        *,
+        access_control: bool = True,
+        empty_graphs=(),
+    ) -> list:
         """recall()'s results over the real search fan-out, stubbed only at its boundaries.
 
         A dataset's routed search raises its entry in ``failures`` or answers;
-        every HYBRID search answers with ``_hybrid_payload``.
+        without access control one search reads the shared graph and raises when
+        every dataset has a failure. Every HYBRID search answers with
+        ``_hybrid_payload``. ``empty_graphs`` names the datasets whose graph is
+        empty; the shared graph is empty when every searched dataset's is. The
+        readiness probe calls the memory built, so the search finds the empty graph.
         """
         search_datasets = [
             SimpleNamespace(id=uuid4(), name=name, tenant_id=uuid4(), owner_id=uuid4())
             for name in datasets
         ]
+        names_by_id = {dataset.id: dataset.name for dataset in search_datasets}
+        # Per task, as in the real context: the datasets are searched concurrently.
+        searching = ContextVar("searching")
 
         async def get_retriever_output(query_type, dataset, **_kwargs):
             if query_type is SearchType.HYBRID_COMPLETION:
                 return TestRecallRoutedConfig._hybrid_payload()
-            if dataset.name in failures:
-                raise failures[dataset.name]
+            searched = [dataset] if dataset is not None else search_datasets
+            if all(each.name in failures for each in searched):
+                raise failures[searched[0].name]
             return SearchResultPayload(
-                completion="routed answer", search_type=query_type, dataset_name=dataset.name
+                completion="routed answer",
+                search_type=query_type,
+                dataset_name=dataset.name if dataset is not None else None,
             )
 
         @asynccontextmanager
-        async def dataset_context(*_args, **_kwargs):
+        async def dataset_context(dataset_id, *_args, **_kwargs):
+            # No dataset id: access control off over several datasets, one graph.
+            searching.set(
+                [names_by_id[dataset_id]] if dataset_id in names_by_id else list(datasets)
+            )
             yield
 
-        graph_engine = MagicMock(is_empty=AsyncMock(return_value=False))
+        class _Graph:
+            async def is_empty(self):
+                return all(name in empty_graphs for name in searching.get())
+
         search = _mod_search_methods
         monkeypatch.setattr(
             search, "get_authorized_existing_datasets", AsyncMock(return_value=search_datasets)
         )
         monkeypatch.setattr(search, "set_database_global_context_variables", dataset_context)
-        monkeypatch.setattr(search, "get_graph_engine", AsyncMock(return_value=graph_engine))
+        monkeypatch.setattr(search, "get_graph_engine", AsyncMock(return_value=_Graph()))
         monkeypatch.setattr(search, "get_retriever_output", get_retriever_output)
         monkeypatch.setattr(search, "send_telemetry", lambda *args, **kwargs: None)
-        monkeypatch.setattr(search, "backend_access_control_enabled", lambda: True)
+        monkeypatch.setattr(search, "backend_access_control_enabled", lambda: access_control)
         data_methods = importlib.import_module("cognee.modules.data.methods")
-        monkeypatch.setattr(data_methods, "get_dataset_data", AsyncMock(return_value=["doc"]))
+        monkeypatch.setattr(data_methods, "count_dataset_data", AsyncMock(return_value=1))
+        monkeypatch.setattr(
+            data_methods,
+            "count_datasets_data",
+            AsyncMock(side_effect=lambda dataset_ids: dict.fromkeys(dataset_ids, 1)),
+        )
+        graph_warmup = importlib.import_module("cognee.modules.recall.methods.graph_warmup")
+        monkeypatch.setattr(
+            graph_warmup,
+            "get_graph_build_status",
+            AsyncMock(return_value=graph_warmup.WarmupProbe(graph_warmup.STATE_WARM, 1)),
+        )
 
         recall_mod = _get_recall_module()
         monkeypatch.setattr("cognee.shared.utils.send_telemetry", lambda *args, **kwargs: None)
@@ -1193,6 +1230,124 @@ class TestRecallRoutedConfig:
         )
 
         assert [result.text for result in results] == ["hybrid answer", "hybrid answer"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "access_control", [True, False], ids=["access-control-on", "access-control-off"]
+    )
+    @pytest.mark.parametrize(
+        "datasets", [("sales",), ("sales", "support")], ids=["one-dataset", "two-datasets"]
+    )
+    async def test_broad_without_document_text_answers_with_hybrid(
+        self, monkeypatch, access_control, datasets
+    ):
+        """The search reports each dataset's BroadNoTextError inside
+        NoSearchableMemoryError; the graph holds data (custom DataPoints), so HYBRID
+        answers from it."""
+        failures = {
+            name: BroadNoTextError("BROAD found no document text in this dataset.")
+            for name in datasets
+        }
+        results = await self._recall_through_search(
+            "How many invoices were paid?",
+            failures,
+            monkeypatch,
+            datasets=datasets,
+            access_control=access_control,
+        )
+
+        searches = len(datasets) if access_control else 1
+        assert [result.text for result in results] == ["hybrid answer"] * searches
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "access_control", [True, False], ids=["access-control-on", "access-control-off"]
+    )
+    async def test_broad_on_empty_graphs_answers_with_the_memory_marker(
+        self, monkeypatch, access_control
+    ):
+        """No search type can answer from an empty graph, so the routed BROAD is not
+        retried and recall answers with the memory's state."""
+        datasets = ("sales", "support")
+        failures = {
+            name: BroadNoTextError("BROAD found no document text in this dataset.")
+            for name in datasets
+        }
+        results = await self._recall_through_search(
+            "How many invoices were paid?",
+            failures,
+            monkeypatch,
+            datasets=datasets,
+            access_control=access_control,
+            empty_graphs=datasets,
+        )
+
+        assert [(result.source, result.status) for result in results] == [
+            ("system", "memory_warming_up")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_broad_without_text_beside_an_empty_graph_answers_with_hybrid(self, monkeypatch):
+        """With access control on every dataset has its own graph: the populated one
+        may still answer HYBRID even though the other dataset's graph is empty."""
+        datasets = ("sales", "support")
+        failures = {
+            name: BroadNoTextError("BROAD found no document text in this dataset.")
+            for name in datasets
+        }
+        results = await self._recall_through_search(
+            "How many invoices were paid?",
+            failures,
+            monkeypatch,
+            datasets=datasets,
+            empty_graphs=("sales",),
+        )
+
+        assert [result.text for result in results] == ["hybrid answer", "hybrid answer"]
+
+    def test_broad_retry_needs_missing_text_in_every_dataset(self):
+        """A routed BROAD raises only BroadNoTextError today; the rule still reads
+        every dataset's error, so another reason for no data keeps the 404."""
+        recall_mod = _get_recall_module()
+
+        def dataset_error(name, error):
+            dataset = SimpleNamespace(id=uuid4(), name=name, tenant_id=None)
+            return _mod_search_methods.DatasetNoDataError(dataset, error, graph_is_empty=False)
+
+        error = _mod_search_methods.NoSearchableMemoryError(
+            [
+                dataset_error("sales", BroadNoTextError("no document text")),
+                dataset_error("support", NoDataError("No data found in the system.")),
+            ]
+        )
+
+        assert recall_mod._broad_found_no_text(error) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "access_control", [True, False], ids=["access-control-on", "access-control-off"]
+    )
+    async def test_routed_search_a_populated_graph_cannot_serve_still_raises(
+        self, monkeypatch, access_control
+    ):
+        """Only BROAD's missing document text retries; another routed type whose
+        populated graph cannot serve it keeps the 404 that names each dataset."""
+        datasets = ("sales", "support")
+        failures = {
+            name: NoDataError("No data found in the system, please add data first.")
+            for name in datasets
+        }
+
+        with pytest.raises(NoDataError) as raised:
+            await self._recall_through_search(
+                '"paid invoices"',
+                failures,
+                monkeypatch,
+                datasets=datasets,
+                access_control=access_control,
+            )
+
+        assert raised.value.status_code == 404
 
     @pytest.mark.asyncio
     async def test_routed_no_data_is_not_retried(self):

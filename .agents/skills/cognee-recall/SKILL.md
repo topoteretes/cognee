@@ -160,9 +160,13 @@ and appends hits with `source="skills"`. Disable with
 - **"Memory warming up".** On an empty graph, a graph-only recall (no
   session sources, not `only_context`) returns one `source="system"` item
   with `status="memory_warming_up"` (or `"build_failed"` plus
-  `error_message`) instead of results; a multi-source recall just returns
-  no graph results. Wait for the
-  remember to finish, or check why it failed.
+  `error_message`) instead of results; when data was added but never
+  cognified, its `text` names each dataset and says to run cognify. A
+  multi-source or `only_context` recall just returns no graph results;
+  `cognee.datasets.get_memory_status()` says why (`empty` or `staged`).
+  Wait for the remember to finish, or check why it failed. `search()`
+  raises `NoDataError` (HTTP 404) for the same state, and so does recall
+  with `RECALL_WARMUP_SHORTCIRCUIT=false`.
 - **Hybrid silently becomes graph completion** when you pass
   `neighborhood_depth` or `feedback_influence > 0` (including a nonzero
   `DEFAULT_FEEDBACK_INFLUENCE`), or the chunk collection is missing.

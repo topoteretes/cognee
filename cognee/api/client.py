@@ -162,6 +162,11 @@ async def lifespan(app: FastAPI):
     from cognee.modules.improve import get_improve_config
 
     get_improve_config()
+    # Same for RECALL_WARMUP_*: the recall route answers a ValueError with a 422
+    # for an invalid scope, which would blame the caller for the server's config.
+    from cognee.modules.recall.config import get_recall_config
+
+    get_recall_config()
 
     from cognee.tasks.ingestion.save_data_item_to_storage import local_file_paths_configured
 

@@ -66,6 +66,15 @@ SAMPLE_ARGUMENTS = {
         name="sample_dataset", id="sample-dataset-id", tenant_id="sample-tenant-id"
     ),
     "error": NoDataError("sample reason"),
+    # NoSearchableMemoryError: the DatasetNoDataError of every searched dataset.
+    "dataset_errors": [
+        SimpleNamespace(
+            dataset=SimpleNamespace(name="sample_dataset", id="sample-dataset-id"),
+            reason="sample reason",
+            graph_is_empty=True,
+            status_code=404,
+        )
+    ],
     "candidates": [
         {
             "dataset_id": "sample-dataset-id",

@@ -222,13 +222,13 @@ async def assess_memory_readiness(user, dataset_ids: list[UUID] | None) -> Warmu
     short-circuiting recalls after a fix or a completed build. Cold states
     therefore always re-run the probe.
 
-    Fails open: any probe or config error reports warm, so a broken probe can
-    never block a real search.
+    Fails open: any probe error reports warm, so a broken probe can never block
+    a real search. A config error raises, as it does in recall.
     """
     from cognee.modules.recall.config import get_recall_config
 
+    config = get_recall_config()
     try:
-        config = get_recall_config()
         key = (
             str(user.id),
             "__all__"
@@ -261,6 +261,9 @@ async def assess_memory_readiness(user, dataset_ids: list[UUID] | None) -> Warmu
 
 
 async def is_memory_warm(user, dataset_ids: list[UUID] | None) -> tuple[bool, int]:
-    """Backward-compatible wrapper over ``assess_memory_readiness``."""
+    """Return the readiness verdict as ``(is_warm, datapoint_count)``.
+
+    A malformed recall config raises, as in ``assess_memory_readiness``.
+    """
     probe = await assess_memory_readiness(user, dataset_ids)
     return probe.is_warm, probe.datapoint_count
