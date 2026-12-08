@@ -20,7 +20,7 @@ They double as the smoke-test corpus the team uses to verify behaviour across th
 
 | Folder | What lives there | Count |
 |---|---|---|
-| [`guides/`](guides/) | One feature per script: concise, self-contained how-tos | 44 |
+| [`guides/`](guides/) | One feature per script: concise, self-contained how-tos | 43 |
 | [`advanced_guides/`](advanced_guides/) | Deeper takes on topics a guide already covers | 8 |
 | [`demos/`](demos/) | Multiple features stitched into use cases, grouped by topic | 28 |
 | [`cookbooks/`](cookbooks/) | Applications you build and keep running: ingest, graph model, UI, live sync, an agent | 6 |
@@ -73,7 +73,6 @@ features, cookbooks build an application.** See [Contributing](#-contributing-a-
 | [`custom_prompts.py`](guides/custom_prompts.py) | Overriding the extraction prompt |
 | [`custom_chunker.py`](guides/custom_chunker.py) | Your own chunker as the deployment default (`register_chunker`, `DEFAULT_CHUNKER`), with `update()` still replacing only the edited chunks |
 | [`custom_tasks_and_pipelines.py`](guides/custom_tasks_and_pipelines.py) | Authoring tasks and composing a pipeline |
-| [`cognify_selected_data.py`](guides/cognify_selected_data.py) | `cognify(data=...)`: process selected documents of one dataset |
 | [`ontology_quickstart.py`](guides/ontology_quickstart.py) | Grounding extraction in an OWL ontology |
 | [`entity_deduplication.py`](guides/entity_deduplication.py) | Merging duplicate entities (dry-run, then real) |
 | [`consolidate_entity_descriptions_example.py`](guides/consolidate_entity_descriptions_example.py) | Deprecated: `review_conflicts.py` reviews facts instead and leaves descriptions as extracted |
