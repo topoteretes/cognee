@@ -22,6 +22,8 @@ Default databases (no extra setup needed):
 - **Vector**: LanceDB (embeddings for semantic search)
 - **Graph**: Ladybug (knowledge graph and relationships)
 
+LanceDB creates new vector collections with `float16` vectors. Existing collections continue serving reads and writes at their stored precision after an upgrade.
+
 All stored in `.venv` by default. Override with `DATA_ROOT_DIRECTORY` and `SYSTEM_ROOT_DIRECTORY`.
 
 ### Switching Databases
@@ -38,10 +40,12 @@ DB_NAME=cognee_db
 ```
 
 #### Vector Databases
-Supported in-tree: lancedb (default), pgvector, neptune_analytics, turso.
+Supported in-tree: lancedb (default), pgvector, turso.
 
 **LanceDB payload schema migrations.** When a payload model changes (a field added or removed on `IndexSchema`, a type or nullability change), the stored `payload` struct is evolved in place by `cognee_db_workers/lancedb_schema_evolution.py` (its module docstring is the reference: Lance schema evolution on the payload column alone, vectors never read, `payload` present at every committed version, rows another process wrote during the run repaired by fragment, which is why compaction leaves a table mid-migration alone, interrupted runs finished by the next one, nothing partial). It runs proactively on every cognee version change (`run_migrations`, schema reads only, every table visited before one error names the failures) and reactively when a write hits LanceDB's schema-drift errors (`create_data_points`); in subprocess mode on the worker's handle (`OP_TABLE_EVOLVE_PAYLOAD`), with the model's required fields carried apart from the relaxed storage schema. Index collections are compared against `IndexSchema`, `TruthCentroid_vector` against its own model (`_resolve_collection_payload_schema`). A table whose vectors are not the configured width is refused with `StoredVectorWidthMismatchError` (a re-embedding, not a schema migration). Commits through pylance, so it needs the pylance line matching lancedb's Lance core, like compaction. Others (ChromaDB, Qdrant, Weaviate, Milvus, …) are community adapters — install from https://github.com/topoteretes/cognee-community and register via `use_vector_adapter` before setting `VECTOR_DB_PROVIDER`, otherwise cognee raises "Unsupported vector database provider".
 **Re-embedding a dataset.** A dataset records the embedding model that built it (in its `dataset_database` row's `vector_database_connection_info`) and refuses any other (`EmbeddingDimensionMismatchError`, compared by vector width). `reembed_dataset(dataset_id)` (`cognee/modules/data/methods/reembed_dataset.py`) moves it to the deployment's configured embedding model, or to the one of an `embedding_config` passed to it, without re-ingesting: every collection of the dataset's vector store is rebuilt from the text its index rows hold (`cognee/tasks/storage/reembed_collections.py`), so the cost is one embedding per stored row and no LLM call, and the graph is not touched. Each collection is embedded into a staging collection first and replaced only once every one is staged, so a failure before that (the embedding provider, a row with no text) leaves the dataset as it was, with what was embedded so far discarded. From its start until it finishes the record carries the progress and every other entry into the dataset raises `DatasetReembedIncompleteError`; after an interrupted call, or one that failed while replacing, calling the function again with the same model continues where it stopped. An operation already inside the dataset is not stopped, so run it where nothing else uses the dataset. A dataset with a truth subspace is refused (`CogneeValidationError`): its centroids and the chunks' coordinates in the graph are computed from vectors and are not rebuilt. The dataset's routing rows are removed, and copied again (`copy_dataset_routes`) when the new model is the deployment's and the routing collection has its width; after an `EMBEDDING_MODEL` change that collection keeps the old width until it is dropped (`prune_dataset_routes`), so drop it before re-embedding the datasets. It works on LanceDB, pgvector and Turso (an adapter needs `get_collection_names` and `get_data_point_ids`), only with backend access control on (off, the datasets share one store), checks no permission, and has no SDK, CLI or HTTP surface: it is a utility for maintenance scripts.
+
+**Shorter vectors per collection (`VECTOR_COLLECTION_DIMENSIONS`).** Off by default: every collection keeps the embedding model's full length. The setting is a JSON object from collection names to vector lengths, for example `VECTOR_COLLECTION_DIMENSIONS='{"Entity_name": 512, "EntityType_name": 512}'`. A text is still embedded once, at the model's length; a collection named here keeps the first N numbers of each vector, made unit length again, and a query is cut the same way for each collection it searches or scores, so no extra embedding call is made. Cutting a vector is only right for an embedding model trained so that the first numbers of a vector carry its meaning on their own (Matryoshka representation learning); for any other model a cut vector ranks poorly. The cost, measured on 22,805 short texts embedded with a 1,024-number model trained this way, as the share of the full-length top 10 still found: 768 numbers 0.96-0.97, 512 numbers 0.92-0.93, 384 numbers 0.89-0.92, 256 numbers 0.85-0.89; the 1-bit index with ten times the hits adds no further loss. Each name must have the form `<Class>_<field>` and each length must be between 1 and the model's length; `DatasetRoute_text` and `GlobalContextSummary_text` take the same length or are both left out (routing rows are copies of the summary vectors). LanceDB and pgvector apply it; any other vector store refuses to start while it is set. A name that is no collection's does nothing. A collection keeps the length it was created with: a setting that disagrees with a stored collection is refused on write and on search (`CollectionVectorLengthMismatchError`), and `reembed_dataset(dataset_id)` rebuilds the dataset's collections at the lengths set now. When the routing collections are explicitly set shorter, re-embedding with the deployment model also shortens the shared `DatasetRoute_text` collection before refreshing routing rows. It preserves the routes for other datasets. The collection is shortened only while it holds the model's full length; at any other length (another model wrote it, or the setting was raised) routing stays off with a warning until the collection is dropped (`prune_dataset_routes`).
 
 **Local default embedding model change.** The local default was `BAAI/bge-small-en-v1.5` (384 dimensions) and is now `perplexity-ai/pplx-embed-v1-0.6b` (1024), which should provide better accuracy. The data migration `reembed_local_default_embedding_model` re-embeds, on upgrade, each dataset recorded as built with the previous default, and only where the local default is in force (no embedding setting, no usable LLM key). A configured model is used as it is and its datasets are left alone. To keep the previous model, set `EMBEDDING_PROVIDER=fastembed` and `EMBEDDING_MODEL=BAAI/bge-small-en-v1.5` before upgrading: the migration then has nothing to do. The migration runs with the others (server start, the first `remember()` or `cognify()`, `cognee-cli upgrade`), downloads the model on first use, and embeds on the CPU, so a large dataset takes a while and writes wait for it. A dataset it cannot re-embed (a truth subspace, a vector store other than LanceDB, pgvector and Turso, a row without text, a model that cannot be downloaded) is recorded as failed and writes to it are blocked; the error names the way out, which is that setting when the dataset is as it was and another run when it stopped while replacing collections. An interrupted re-embed is finished by the next run. If the previous model was set in between, a re-embed that had replaced nothing yet is undone, and one that had started replacing collections fails until it is finished without the setting. The migration reads the installation's settings, not a per-call `embedding_config`. An installation that kept the previous model and drops the setting later is not migrated again (the dataset is already stamped): call `reembed_dataset(dataset_id)` for each dataset then. Datasets whose record names no model (built before cognee 1.6.0) are left alone. With backend access control off the one shared store is not re-embedded: the migration raises with the same setting. `cognee-cli downgrade postgres_graph_source_ref_tables` re-embeds the datasets with the previous default, for going back to an older release. The migration runner enters a dataset without the embedding-model check for this (`runner._dataset_context`), and the re-embed it runs takes no dataset lock (`reembed_dataset_in_context`): the runner already holds the dataset's queue slot.
 ```bash
@@ -51,7 +55,10 @@ VECTOR_DB_URL=postgresql://cognee:cognee@localhost:5432/cognee_db
 ```
 
 #### Graph Databases
-Supported: ladybug (default), neo4j, neptune, ladybug-remote, turso (local file, requires the turso extra), postgres_demo (demo; `postgres` is an accepted alias)
+Supported: ladybug (default), neo4j, ladybug-remote, turso (local file, requires the turso extra), postgres_demo (demo; `postgres` is an accepted alias)
+
+**Amazon Neptune moved out of core.** The `neptune` and `neptune_analytics` providers and the `cognee[neptune]` extra are no longer part of cognee; setting either provider now raises "Unsupported graph database provider" / "Unsupported vector database provider". To keep using them, `pip install cognee-community-hybrid-adapter-neptune` and import its `register` module before using cognee (`from cognee_community_hybrid_adapter_neptune import register`). Provider names, the `neptune-graph://<GRAPH_ID>` endpoint and the stored data layout are unchanged, and Neptune still requires `ENABLE_BACKEND_ACCESS_CONTROL=false`. See the [package README](https://github.com/topoteretes/cognee-community/tree/main/packages/hybrid/neptune).
+
 ```bash
 # Neo4j (requires neo4j extra: pip install cognee[neo4j])
 GRAPH_DATABASE_PROVIDER=neo4j
@@ -77,6 +84,8 @@ GRAPH_DATABASE_URL=postgresql+asyncpg://cognee:cognee@localhost:5432/cognee_db
 > **⚠️ Warning:** Using Postgres as a graph store is currently a demo feature and is not production-ready. Use it to demo keeping relational metadata, PGVector, and graph state in a single Postgres service, but rely on a graph-native backend such as Kuzu or Neo4j for production workloads.
 >
 > Interested in further development or production use of Postgres as a graph database? Write to us at social@cognee.ai to explore the options.
+
+**Upgrading a Postgres graph to the `kg_*` tables.** The Postgres graph adapter (`postgres_demo`) now keeps a graph in the `kg_*` tables (`cognee/infrastructure/databases/graph/postgres_demo/tables.py`). Earlier releases kept it in `graph_node`, `graph_edge`, `graph_node_source_ref`, `graph_edge_source_ref` and `graph_metadata`. The data migration `postgres_graph_kg_tables` converts each dataset's graph on upgrade (server start, the first `remember()` or `cognify()`, `cognee-cli upgrade`): a database per dataset, a schema per dataset with the shared handlers, and the one shared graph with access control off. With access control on, the default graph database (`GRAPH_DATABASE_NAME`) belongs to no dataset and is converted on every such run too: an earlier release created its tables there, and the health check opens it. pgvector's tables are not touched, also when they are in the same database or schema. Everything is copied inside Postgres in batches of 5,000 rows, each its own transaction that records how far it got, so memory does not grow with the dataset and a stopped run continues where it stopped. The new tables' foreign keys are checked once, after the copy, and their lookup indexes are built once at the end. The last transaction compares the row counts of old and new and drops the old tables; until then they stay complete, and a dataset that is not converted yet is refused with `PostgresGraphPreviousLayoutError`, its writes blocked, until a run converts it. A conversion fails only for something a later run can get past (the environment, another writer), never for the content of the data: a row the new tables cannot hold (an edge whose node is gone, a source ref key of no known format, and the other kinds listed in `cognee/modules/migrations/README.md`) is left out, logged at warning level with its count per kind, and kept as stored in the dataset's `kg_conversion_left_out` table, which is safe to drop once looked at; the final count check includes those rows, so a row lost any other way still fails the conversion. Plan for the disk: until the last transaction the old and the new graph tables exist side by side, so a conversion needs free space for the converted graph on top of the WAL Postgres keeps (up to `max_wal_size`). A conversion that runs out of space fails with the old tables complete and continues once space is freed. A process of an older release that writes to the dataset while it converts is caught before anything is dropped: the conversion then fails, keeps the old tables and copies again on the next run. The next two entries change the vectors where they are: `remove_edge_text_vectors` drops the edge-text collection (`EdgeType_relationship_name`) from every vector store, and `pgvector_bit_indexes` gives every pgvector collection the 1-bit index in place of the full-precision one, the default vector store's included. That index build is serial and within the server's `maintenance_work_mem`, which the migration does not raise: while a collection's index graph fits in it the index is built in memory, and once it outgrows it the build goes on on disk, much more slowly (Postgres logs "hnsw graph no longer fits into maintenance_work_mem after N tuples"), so raise it, before the upgrade, to what the server can give one maintenance operation. There is no way back from the graph conversion or the edge-text removal: both entries have no `down`, so `cognee-cli downgrade` refuses any target below them; restore a backup taken before the upgrade to return to an older release.
 
 #### Turso
 
@@ -211,19 +220,43 @@ BAML_LLM_API_KEY="your_api_key"
 ```
 
 ### Storage Backend
-```bash
-# Local filesystem (default)
-STORAGE_BACKEND="local"
 
-# S3 (requires aws extra: pip install cognee[aws])
+The default `STORAGE_BACKEND` is `local`.
+
+```bash
+# S3 example: pip install "cognee[aws,postgres]"
 STORAGE_BACKEND="s3"
-STORAGE_BUCKET_NAME="your-bucket-name"
 AWS_REGION="us-east-1"
 AWS_ACCESS_KEY_ID="your_access_key"
 AWS_SECRET_ACCESS_KEY="your_secret_key"
 DATA_ROOT_DIRECTORY="s3://your-bucket/cognee/data"
 SYSTEM_ROOT_DIRECTORY="s3://your-bucket/cognee/system"
 ```
+
+```bash
+# Azure Blob Storage example: pip install "cognee[azure,postgres]"
+STORAGE_BACKEND="azure"
+# Or AZURE_STORAGE_ACCOUNT_NAME with AZURE_STORAGE_ACCOUNT_KEY or AZURE_STORAGE_SAS_TOKEN
+AZURE_STORAGE_CONNECTION_STRING="DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net"
+DATA_ROOT_DIRECTORY="az://your-container/cognee/data"
+SYSTEM_ROOT_DIRECTORY="az://your-container/cognee/system"
+```
+
+For either cloud example, configure your [Postgres connection](#relational-databases) and set these database options. Vectors use the default `lancedb` provider.
+
+```bash
+DB_PROVIDER="postgres"
+GRAPH_DATABASE_PROVIDER="postgres_demo"
+GRAPH_DATASET_DATABASE_HANDLER="postgres_graph_shared"
+```
+
+Create the Azure container before starting the API. The API checks that it can list blobs before serving requests. To try either setup, run the [hybrid retrieval example](../examples/guides/hybrid_retrieval_recall.py) with these settings.
+
+For session caching with a cloud system root, set `CACHE_BACKEND=postgres`. With `CACHE_DB_URL` unset, the session cache uses the same `DB_*` settings as the relational database.
+
+Both examples use the `postgres` extra and share one Postgres database between `DB_PROVIDER=postgres` and the `postgres_demo` graph. With access control enabled, `postgres_graph_shared` gives each dataset its own graph schema in that database. See [Graph databases](#graph-databases) for the scope of Postgres graph support.
+
+With `SYSTEM_ROOT_DIRECTORY` on an S3 bucket or an Azure container, use Postgres for relational data and LanceDB or pgvector for vectors. LanceDB keeps its tables in object storage. Server-backed graph providers, including Neo4j and `ladybug-remote` (also named `kuzu-remote`), connect to their configured server URL. SQLite and embedded `ladybug` and `kuzu` require local database paths, as does the graph backend for `turso`. To keep using the embedded defaults, set `SYSTEM_ROOT_DIRECTORY` to a local directory and keep `DATA_ROOT_DIRECTORY` on the bucket. Existing setups that kept SQLite or Ladybug files in the bucket can download those files into the new local system root, or move to Postgres and Neo4j.
 
 ## Security Considerations
 
@@ -238,6 +271,8 @@ Several security environment variables in `.env`:
 - `ENABLE_BACKEND_ACCESS_CONTROL` - Multi-tenant isolation (default: True). When `true`, API auth is required and per-user/dataset DB isolation is enabled. When `false`, single-user mode: shared DBs and auth off unless overridden.
 - `REQUIRE_AUTHENTICATION` - Explicit auth override. Unset (default): follows `ENABLE_BACKEND_ACCESS_CONTROL`. `false` is ignored when `ENABLE_BACKEND_ACCESS_CONTROL=true`. For a single-user deployment with auth off, set `ENABLE_BACKEND_ACCESS_CONTROL=false` (and optionally `REQUIRE_AUTHENTICATION=false`).
 - `AUTH_TOKEN_COOKIE_SECURE` - `Secure` attribute on the auth cookie the login route writes (`true` or `false`, default false; anything else raises at import). The cookie is the session; `Secure` stops a browser sending it over plain http. Set it to `true` on any deployment served over TLS, including behind a TLS-terminating proxy, since cognee itself sees plain http there and cannot infer it. Leave it `false` only for `http://localhost`, where a browser will not store a `Secure` cookie.
+- `REFRESH_TOKEN_LIFETIME_SECONDS` - How long a browser login lasts without being used (default: 604800, 7 days). An access token is valid for `JWT_LIFETIME_SECONDS` (default 3600) and cannot be extended, so the login route also sets a refresh cookie (the auth cookie's name with `_refresh` appended) that `POST /api/v1/auth/refresh` exchanges for a new access token; the web UI does this on its own when a request returns 401. Each use restarts the time. The cookie has the auth cookie's attributes except its path, which is the path of the login, refresh and logout routes (`/api/v1/auth`), so the browser sends the token to those routes only. The path is taken from the login request as the server sees it: behind a reverse proxy that serves the API under a path prefix, start the server with that prefix (`uvicorn --root-path`), or the browser will not send the cookie and logins will not be renewed. The token is stored hashed in the relational database: `POST /api/v1/auth/logout` deletes it, and a password change or an inactive user makes it unusable. It is also tied to `FASTAPI_USERS_JWT_SECRET`: changing the secret signs every browser out, and with the secret unset (a random one per process) every restart does. Bearer token and API key clients are unaffected: the refresh token is only ever sent as a cookie.
+- `REFRESH_TOKEN_MAX_LIFETIME_SECONDS` - How long a browser login lasts in total, however often it is used (default: 2592000, 30 days). `REFRESH_TOKEN_LIFETIME_SECONDS` restarts with every use, so on its own a copied refresh cookie could be kept alive for good by using it once a week; this setting ends the login a fixed time after it started, and the user logs in again. Both settings have to be a positive whole number of seconds: the server does not start with any other value.
 
 For production deployments, review and tighten these settings.
 

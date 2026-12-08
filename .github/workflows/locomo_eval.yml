@@ -1,0 +1,183 @@
+name: LoCoMo benchmark
+run-name: LoCoMo ${{ inputs.configuration }} · conversations ${{ inputs.conversations }} · ${{ github.ref_name }}
+
+on:
+  workflow_call:
+    inputs:
+      run_locomo:
+        description: "Explicit opt-in from the release-test workflow"
+        type: boolean
+        required: false
+        default: false
+      conversations:
+        description: "Conversation indices (0-9 for the full release benchmark)"
+        type: string
+        required: false
+        default: "0-9"
+      configuration:
+        description: "Report A.2 configuration: 20-20-20 or 5-5-5-gci"
+        type: string
+        required: false
+        default: "20-20-20"
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      conversations:
+        description: "Conversation indices (0-9 for all, 1 for a quick check, or e.g. 0,3-5)"
+        type: string
+        required: true
+        default: "0-9"
+      configuration:
+        description: "Report A.2 configuration: standard ingestion or adapted ingestion with GCI"
+        type: choice
+        required: true
+        default: "20-20-20"
+        options:
+          - "20-20-20"
+          - "5-5-5-gci"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    # Reusable workflows retain the caller's event AND workflow name. Nightlies
+    # also use dispatch, so require either our own dispatch or an opted-in release.
+    if: >-
+      github.repository == 'topoteretes/cognee' &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.workflow == 'LoCoMo benchmark' ||
+       (github.workflow == 'Release Test Workflow' && inputs.run_locomo))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      CONVERSATIONS: ${{ inputs.conversations }}
+      CONFIGURATION: ${{ inputs.configuration }}
+      RUN_DIR: ${{ github.workspace }}/temp/locomo_runs/${{ github.run_id }}-${{ github.run_attempt }}
+      LLM_PROVIDER: openai
+      LLM_MODEL: openai/gpt-5-mini
+      LOCOMO_JUDGE_MODEL: openai/gpt-5.1
+      EMBEDDING_PROVIDER: openai
+      EMBEDDING_MODEL: openai/text-embedding-3-large
+      ENABLE_BACKEND_ACCESS_CONTROL: "false"
+      CACHING: "true"
+      AUTO_FEEDBACK: "false"
+      TELEMETRY_DISABLED: "1"
+      PYTHONUNBUFFERED: "1"
+      UV_FROZEN: "true"
+
+    steps:
+      - name: Check out the selected ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and credentials
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::Set the OPENAI_API_KEY repository secret with access to gpt-5-mini, text-embedding-3-large and gpt-5.1."
+            exit 1
+          fi
+          # A checkout-local .env would override the driver's explicit settings.
+          if [ -f .env ]; then
+            echo "::error::LoCoMo CI requires a checkout without a .env file."
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          import re
+
+          if os.environ["CONFIGURATION"] not in {"20-20-20", "5-5-5-gci"}:
+              raise SystemExit("Unknown LoCoMo configuration")
+          value = os.environ["CONVERSATIONS"]
+          if not re.fullmatch(r"[0-9](?:-[0-9])?(?:,[0-9](?:-[0-9])?)*", value):
+              raise SystemExit("Use conversation indices 0 through 9, e.g. 1, 0-9 or 0,3-5")
+          for part in value.split(","):
+              if "-" in part and part[0] > part[-1]:
+                  raise SystemExit("Conversation ranges must be ascending")
+          PY
+
+      - name: Cognee setup
+        uses: ./.github/actions/cognee_setup
+        with:
+          python-version: "3.11.x"
+          base-extras: "evals"
+
+      - name: Run LoCoMo
+        id: benchmark
+        env:
+          LLM_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          EMBEDDING_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          LOCOMO_JUDGE_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          args=(--conversations "$CONVERSATIONS" --run-dir "$RUN_DIR"
+                --answer-model "$LLM_MODEL" --judge-model "$LOCOMO_JUDGE_MODEL")
+          case "$CONFIGURATION" in
+            20-20-20)
+              args+=(--config-json-path cognee/eval_framework/locomo/configs/locomo_hybrid_20_20_20.json)
+              ;;
+            5-5-5-gci)
+              args+=(--resolve-dates
+                     --extraction-prompt cognee/eval_framework/locomo/prompts/graph_extraction_conversations.txt
+                     --summary-prompt cognee/eval_framework/locomo/prompts/summarize_content_questions.txt
+                     --global-context-index
+                     --config-json-path cognee/eval_framework/locomo/configs/locomo_hybrid_5_5_5_gci.json)
+              ;;
+          esac
+          uv run --no-sync python -m cognee.eval_framework.locomo.run_locomo_eval "${args[@]}"
+          # This is an output check, not an accuracy threshold.
+          test -s "$RUN_DIR/locomo_summary.json"
+          test -s "$RUN_DIR/locomo_summary.md"
+
+      - name: Record run configuration
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
+        env:
+          BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
+        run: uv run --no-sync python .github/scripts/locomo_run_config.py "$RUN_DIR"
+
+      - name: Publish accuracy summary
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
+        env:
+          BENCHMARK_OUTCOME: ${{ steps.benchmark.outcome }}
+        run: |
+          {
+            echo "## LoCoMo benchmark"
+            echo "Configuration: $CONFIGURATION; conversations: $CONVERSATIONS"
+            echo "Commit: $(git rev-parse HEAD); outcome: $BENCHMARK_OUTCOME"
+            echo
+            if [ "$BENCHMARK_OUTCOME" != success ]; then
+              echo "**Incomplete run. Any accuracy below covers only the records produced before failure.**"
+              echo
+            fi
+            if [ -f "$RUN_DIR/locomo_summary.md" ]; then
+              cat "$RUN_DIR/locomo_summary.md"
+            else
+              echo "No accuracy summary was produced. Check the per-conversation logs in the artifact."
+            fi
+            echo
+            echo "Published main-configuration reference: 90.7% and 91.3% over 1,762 evaluated questions."
+            echo "Only compare full 0-9 runs. REPORT.md A.2 describes changes since the published cognee 1.5.4 runs."
+            echo "There is no accuracy gate. Download the artifact to inspect configuration, timings and individual answers."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload run directory
+        if: ${{ !cancelled() && steps.benchmark.outcome != 'skipped' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: locomo-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RUN_DIR }}/
+          if-no-files-found: error
+          # Only the fresh benchmark directory, never the checkout or its credentials.
+          # Embedded stores can contain hidden files needed to inspect the memory.
+          include-hidden-files: true
+          # Inherit the repository retention policy. Reruns get separate artifacts.
+          retention-days: 0

@@ -97,6 +97,66 @@ def _lock_wait_notice(log, message: str):
         notice.cancel()
 
 
+# The entry that converts a Postgres dataset from the previous graph tables to the
+# ``kg_*`` tables. ``PostgresDemoAdapter`` refuses a dataset in the previous layout, so
+# the entries before it run on that layout's graph adapter, and the ones after it on
+# ``PostgresDemoAdapter``.
+_GRAPH_CONVERSION = "postgres_graph_kg_tables"
+
+# Whether the engine's current schema still holds the previous graph tables.
+_PREVIOUS_POSTGRES_LAYOUT = text("""
+    SELECT EXISTS (
+        SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema() AND c.relname = 'graph_node'
+    )
+""")
+
+
+def _is_postgres_demo(engine) -> bool:
+    # Engines arrive wrapped in the cache's proxy, which spoofs ``__class__``.
+    return engine.__class__.__name__ == "PostgresDemoAdapter"
+
+
+async def _in_previous_postgres_layout(graph_engine) -> bool:
+    """Whether a Postgres graph's database (or schema) is still in the previous layout."""
+    if not _is_postgres_demo(graph_engine):
+        return False
+    async with graph_engine.engine.connect() as connection:
+        return bool((await connection.execute(_PREVIOUS_POSTGRES_LAYOUT)).scalar())
+
+
+@asynccontextmanager
+async def _migration_context(dataset_id: UUID | None):
+    """The context migrations of the current database (pair) run with.
+
+    The engines are the factories', except for a Postgres graph still in the previous
+    layout, which ``PostgresDemoAdapter`` refuses: it gets that layout's graph adapter,
+    built for this run only (the factory's cache keeps ``PostgresDemoAdapter``) and
+    closed after it.
+    """
+    graph_engine = await get_graph_engine()
+    vector_engine = await get_vector_engine_async()
+    graph_is_postgres_demo = _is_postgres_demo(graph_engine)
+    previous = None
+    if await _in_previous_postgres_layout(graph_engine):
+        from cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter import (
+            PostgresPreviousLayoutAdapter,
+        )
+
+        previous = PostgresPreviousLayoutAdapter(graph_engine.db_uri, graph_engine.schema)
+        graph_engine = previous
+    try:
+        yield MigrationContext(
+            graph_engine=graph_engine,
+            vector_engine=vector_engine,
+            dataset_id=dataset_id,
+            graph_is_postgres_demo=graph_is_postgres_demo,
+        )
+    finally:
+        if previous is not None:
+            await previous.close()
+
+
 _WAITING_FOR_ANOTHER_PROCESS = (
     "Waiting for database migrations that another process is running. A migration "
     "that re-embeds datasets can take long; this continues when it is done."
@@ -188,23 +248,33 @@ async def migration_lock():
 
 
 async def _apply(
-    context: MigrationContext,
+    dataset_id: UUID | None,
     stored_revision: str | None,
     target_revision: str = "head",
     stamp=None,
 ) -> list[str]:
     """Run every migration pending up to ``target_revision``, in order,
-    stamping after each step via ``stamp(new_revision)`` when provided."""
+    stamping after each step via ``stamp(new_revision)`` when provided.
+
+    The context is opened before the first one and again after the graph
+    conversion, which moves the dataset to the ``kg_*`` tables.
+    """
     pending = pending_migrations(MIGRATIONS, stored_revision, target_revision)
-    applied = []
-    for migration in pending:
-        logger.info(
-            "Applying migration '%s' (cognee %s).", migration.slug, migration.cognee_version
-        )
-        await migration.up(context)
-        if stamp is not None:
-            await stamp(migration.revision)
-        applied.append(migration.slug)
+    applied: list[str] = []
+    while len(applied) < len(pending):
+        async with _migration_context(dataset_id) as context:
+            for migration in pending[len(applied) :]:
+                logger.info(
+                    "Applying migration '%s' (cognee %s).",
+                    migration.slug,
+                    migration.cognee_version,
+                )
+                await migration.up(context)
+                if stamp is not None:
+                    await stamp(migration.revision)
+                applied.append(migration.slug)
+                if migration.slug == _GRAPH_CONVERSION:
+                    break
     return applied
 
 
@@ -389,17 +459,11 @@ async def _run_global_migrations(
 
         # No context override: without access control, get_graph_engine /
         # get_vector_engine_async resolve the global databases directly.
-        graph_engine = await get_graph_engine()
-        vector_engine = await get_vector_engine_async()
-        migration_context = MigrationContext(
-            graph_engine=graph_engine,
-            vector_engine=vector_engine,
-            dataset_id=None,
-        )
-        applied = await _apply(migration_context, stored, target, stamp)
+        applied = await _apply(None, stored, target, stamp)
         # Version bumped -> sync the vector adapter's stored schema, last.
         if version_changed:
-            await _sync_vector_adapter_storage(migration_context)
+            async with _migration_context(None) as migration_context:
+                await _sync_vector_adapter_storage(migration_context)
         if applied or version_changed:
             async with db_engine.get_async_session() as session:
                 record = await session.get(GlobalDatabaseVersion, GLOBAL_DATABASE_VERSION_ROW_ID)
@@ -414,6 +478,85 @@ async def _run_global_migrations(
     if applied:
         logger.info("Migrated global databases: %s.", applied)
     return [{"database": "global", "migrations_applied": applied}]
+
+
+async def _migrate_default_vector_store() -> dict | None:
+    """Give the deployment's default pgvector store the 1-bit indexes.
+
+    Under access control that store belongs to no dataset (dataset routing keeps its
+    collection there), so no dataset's chain reaches it. ``pgvector_bit_indexes`` is
+    idempotent, so this runs on every migration run and costs a few catalog reads once
+    done. Returns a failure summary, or None.
+    """
+    from cognee.infrastructure.databases.vector import get_vectordb_config
+
+    if get_vectordb_config().vector_db_provider.lower() != "pgvector":
+        return None
+    from cognee.modules.migrations.versions import pgvector_bit_indexes
+    from cognee.modules.search.dataset_routing.store import get_dataset_route_engine
+
+    try:
+        engine = await get_dataset_route_engine()
+        await pgvector_bit_indexes.migrate(MigrationContext(None, engine))
+    except Exception:
+        logger.exception("Migrating the default vector store failed; retried on the next run.")
+        return {"database": "default vector store", "result": "failed"}
+    return None
+
+
+async def _migrate_default_graph_store() -> dict | None:
+    """Convert the deployment's default Postgres graph to the ``kg_*`` tables.
+
+    Under access control that graph belongs to no dataset, so no dataset's chain reaches
+    it, while a release with the previous layout created its tables there (what opens
+    the graph outside a dataset does, the health check for one). ``PostgresDemoAdapter``
+    refuses a schema in that layout, so the health check would report the graph as down
+    for good. ``convert_schema`` returns at once for a schema that is converted, so this
+    runs on every migration run. Returns a failure summary, or None.
+
+    Without ``GRAPH_DATABASE_NAME`` Postgres opens the database named after the user. A
+    deployment whose datasets each have their own graph may have no such database: no
+    release created tables there, so there is nothing to convert. A database that is
+    named and missing is still a failure, since the name may be mistyped.
+
+    An engine this run opens is taken out of the engine cache again: under access control
+    nothing else may ask for the default graph, and the cache would keep its connection
+    pool. An engine that was cached before stays.
+    """
+    from cognee.infrastructure.databases.graph.config import (
+        get_graph_config,
+        get_graph_context_config,
+    )
+
+    graph_config = get_graph_config()
+    if graph_config.graph_database_provider not in ("postgres", "postgres_demo"):
+        return None
+    from cognee.infrastructure.databases.graph.get_graph_engine import graph_engine_cache
+    from cognee.modules.migrations.versions import postgres_graph_kg_tables
+
+    # The runner is outside every dataset's context here: this is the default graph.
+    config = get_graph_context_config()
+    opened_here = not graph_engine_cache.is_cached(**config)
+    try:
+        graph_engine = await get_graph_engine()
+        # An adapter another package registered for the provider keeps its tables.
+        if _is_postgres_demo(graph_engine):
+            await postgres_graph_kg_tables.convert_schema(graph_engine.engine)
+    except Exception as error:
+        # SQLSTATE 3D000 is invalid_catalog_name: the database does not exist.
+        if getattr(error, "sqlstate", None) == "3D000" and not graph_config.graph_database_name:
+            logger.info(
+                "No default graph database to convert: GRAPH_DATABASE_NAME is not set and "
+                "the database Postgres opens instead does not exist (%s).",
+                error,
+            )
+            return None
+        logger.exception("Migrating the default graph store failed; retried on the next run.")
+        return {"database": "default graph store", "result": "failed"}
+    finally:
+        if opened_here:
+            graph_engine_cache.evict(**config)
+    return None
 
 
 def _dataset_context(row) -> DatabaseContextManager:
@@ -455,17 +598,11 @@ async def _migrate_dataset(
     # Resolve this dataset's graph/vector databases through the
     # per-dataset context — the same way every other operation does.
     async with _dataset_context(row):
-        graph_engine = await get_graph_engine()
-        vector_engine = await get_vector_engine_async()
-        migration_context = MigrationContext(
-            graph_engine=graph_engine,
-            vector_engine=vector_engine,
-            dataset_id=row.dataset_id,
-        )
-        applied = await _apply(migration_context, stored, target, stamp)
+        applied = await _apply(row.dataset_id, stored, target, stamp)
         # Version bumped -> sync this dataset's vector adapter schema, last.
         if version_changed:
-            await _sync_vector_adapter_storage(migration_context)
+            async with _migration_context(row.dataset_id) as migration_context:
+                await _sync_vector_adapter_storage(migration_context)
 
     if applied or version_changed:
         try:
@@ -537,6 +674,12 @@ async def run_database_migrations(target: str = "head") -> list[dict]:
 
     db_engine = get_relational_engine()
     summaries: list[dict] = []
+    for default_store_failure in (
+        await _migrate_default_vector_store(),
+        await _migrate_default_graph_store(),
+    ):
+        if default_store_failure is not None:
+            summaries.append(default_store_failure)
 
     for row in rows:
         # Fast path: nothing pending AND no version change for this row — skip
@@ -595,14 +738,7 @@ async def _downgrade_dataset(db_engine, row, target: str | None) -> dict | None:
     async def stamp(revision):
         await _stamp_dataset(db_engine, row.dataset_id, revision)
 
-    async with _dataset_context(row):
-        graph_engine = await get_graph_engine()
-        vector_engine = await get_vector_engine_async()
-        migration_context = MigrationContext(
-            graph_engine=graph_engine,
-            vector_engine=vector_engine,
-            dataset_id=row.dataset_id,
-        )
+    async with _dataset_context(row), _migration_context(row.dataset_id) as migration_context:
         reverted = await _revert_span(migration_context, span, stamp)
 
     return {"dataset_id": str(row.dataset_id), "migrations_reverted": reverted}
@@ -650,14 +786,8 @@ async def downgrade_database_migrations(
             async def stamp(revision):
                 await _stamp_global(db_engine, revision)
 
-            graph_engine = await get_graph_engine()
-            vector_engine = await get_vector_engine_async()
-            migration_context = MigrationContext(
-                graph_engine=graph_engine,
-                vector_engine=vector_engine,
-                dataset_id=None,
-            )
-            reverted = await _revert_span(migration_context, span, stamp)
+            async with _migration_context(None) as migration_context:
+                reverted = await _revert_span(migration_context, span, stamp)
         except Exception:
             logger.exception("Database downgrade failed for the global databases.")
             return [{"database": "global", "result": "failed"}]

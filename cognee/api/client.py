@@ -107,8 +107,11 @@ async def lifespan(app: FastAPI):
     # await prune_data()
     # await prune_system(metadata = True)
     # if app_environment == "local" or app_environment == "dev":
+    from cognee.api.startup_checks import validate_azure_storage_roots
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.run_migrations import run_migrations
+
+    await validate_azure_storage_roots()
 
     try:
         await run_migrations()
@@ -144,6 +147,15 @@ async def lifespan(app: FastAPI):
 
     # Warns at startup, not on the first login, when a token secret was generated.
     resolve_auth_secrets()
+    # Fail the boot, not every later login: a refresh token lifetime that is not
+    # a positive number of seconds raises here, naming the setting.
+    from cognee.modules.users.authentication.refresh_token import (
+        get_refresh_token_lifetime,
+        get_refresh_token_max_lifetime,
+    )
+
+    get_refresh_token_lifetime()
+    get_refresh_token_max_lifetime()
     # Fail the boot, not every later request: a bad IMPROVE_* value (an
     # IMPROVE_STAGES_DISABLED typo, an out-of-range alpha) raises here with the
     # full message instead of surfacing as a generic 409 per improve call.
