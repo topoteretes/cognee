@@ -43,6 +43,8 @@ def servers(monkeypatch):
     pgvector on 127.0.0.2:5433 (by URL, as vec/vecpass), session cache on
     127.0.0.3 (default port, as c/c); graph with a user but no password."""
     monkeypatch.delenv(ALLOW_DATABASE_INGESTION_ENV, raising=False)
+    # Resolving the runner's own hostname takes 35 seconds on macOS CI.
+    monkeypatch.setattr(create_dlt_source, "_this_machine_addresses", frozenset)
     monkeypatch.setattr(
         relational_config,
         "get_relational_config",
