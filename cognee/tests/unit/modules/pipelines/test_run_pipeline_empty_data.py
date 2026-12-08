@@ -54,3 +54,29 @@ async def test_no_data_runs_over_the_whole_dataset(monkeypatch):
     body_data, whole_dataset = await _run_body_data(monkeypatch, None)
 
     assert body_data == whole_dataset
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["incremental_loading", "data_cache"])
+async def test_incremental_dataset_read_selects_pending_rows_in_sql(monkeypatch, flag):
+    pending = [SimpleNamespace(id=uuid4())]
+    read = AsyncMock(return_value=pending)
+    monkeypatch.setattr(pipeline, "get_dataset_data", read)
+    seen = []
+
+    async def tasks(_tasks, _dataset_id, body_data, *_args, **_kwargs):
+        seen.extend(body_data)
+        yield "done"
+
+    monkeypatch.setattr(pipeline, "run_tasks", tasks)
+    dataset = SimpleNamespace(id=uuid4())
+    token = held_datasets.set(frozenset({dataset.id}))
+    try:
+        async for _ in pipeline.run_pipeline_per_dataset(
+            dataset, SimpleNamespace(), [], pipeline_name="cognify_pipeline", **{flag: True}
+        ):
+            pass
+    finally:
+        held_datasets.reset(token)
+    read.assert_awaited_once_with(dataset_id=dataset.id, pending_pipeline="cognify_pipeline")
+    assert seen == pending

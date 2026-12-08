@@ -216,7 +216,8 @@ async def run_pipeline_per_dataset(
 
     ``Data`` rows in ``data`` are read again once the lock is held, so tasks see each row
     as it is now and rows deleted meanwhile are dropped; with ``data`` None the run covers
-    every row of the dataset, and an empty list runs over none (an add whose sources had
+    pending rows when incremental loading or caching is enabled, otherwise every row;
+    an empty list runs over none (an add whose sources had
     nothing new). The remaining arguments pass through to ``run_tasks``.
     Callers normally use ``run_pipeline``, which authorizes the user and datasets first.
     """
@@ -228,7 +229,10 @@ async def run_pipeline_per_dataset(
         body_data = (
             await get_selected_dataset_data(dataset.id, data)
             if data is not None
-            else await get_dataset_data(dataset_id=dataset.id)
+            else await get_dataset_data(
+                dataset_id=dataset.id,
+                pending_pipeline=pipeline_name if incremental_loading or data_cache else None,
+            )
         )
 
         # The run always proceeds. Concurrent runs on one dataset are serialized
