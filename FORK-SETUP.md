@@ -8,11 +8,23 @@ secure local deployment.
 is the canonical guide. It runs the API headless in Docker and connects MCP clients to it. The Web
 UI starts with the stack by default (`up --no-ui` skips it) and is not needed to set up or verify the service.
 
-**Build commands** (plain `docker build`, no extra flags; details in the guide):
-`docker build -t cognee-team:dev .` for the API and
-`docker build -t cognee/cognee-ui:fork cognee-frontend` for the web UI. Then
-`uv run --with keyring distributed/deploy/team/cognee_team.py up --image cognee-team:dev --source <folder>`
-starts both. Rebuild after every upstream sync.
+**Build and start sequence** (in order; the guide has details for each step):
+
+1. Prerequisites: Docker Desktop running, `uv` with Python 3.10 to 3.13, `gitleaks` on `PATH`.
+2. Build the API image with the `docs` extra, which enables `.docx`, `.pptx` and `.xlsx`
+   ingestion (without it uploads fail with `No loader found`):
+   `docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .`
+3. Build the web UI image: `docker build -t cognee/cognee-ui:fork cognee-frontend`
+4. Install the host tooling and optionally seed keyring values (guide steps 2 and 3).
+5. Start both with
+   `uv run --with keyring distributed/deploy/team/cognee_team.py up --image cognee-team:dev --source <folder>`
+6. Mint the first API key and verify (guide steps 5 and 6), including
+   `docker exec cognee-team python -c "import unstructured, docx, pptx, openpyxl"`.
+7. Connect MCP clients (guide step 7).
+
+Rebuild both images after every upstream sync, always keeping `--build-arg COGNEE_EXTRAS=docs`.
+Legacy `.doc/.ppt`, Outlook `.msg` and Visio files are not supported by this image; see
+[Document formats](docs/guides/cognee-team-local-deployment.md#document-formats-and-the-docs-extra).
 
 Other fork guides are indexed in [docs/guides/README.md](docs/guides/README.md). Fork changes and
 upstream conflict hotspots are listed in [docs/divergence-register.md](docs/divergence-register.md).

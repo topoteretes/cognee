@@ -64,7 +64,7 @@ def test_compose_pins_required_environment_values() -> None:
         "REQUIRE_AUTHENTICATION": "true",
         "ENABLE_BACKEND_ACCESS_CONTROL": "true",
         "HASH_API_KEY": "true",
-        "JWT_LIFETIME_SECONDS": "900",
+        "JWT_LIFETIME_SECONDS": "518400",
         "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
         "COGNEE_STRICT_INGEST_PATHS": "true",
         "ACCEPT_LOCAL_FILE_PATH": "true",

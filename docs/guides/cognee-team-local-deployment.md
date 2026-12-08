@@ -44,12 +44,15 @@ The team Compose file requires `COGNEE_IMAGE`. It has no default and never pulls
 not name. Build one from this checkout (the same command on macOS and Windows):
 
 ```bash
-docker build -t cognee-team:dev .
+docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
 ```
 
 Rebuild after every upstream sync (see
 [cognee-fork-upstream-sync.md](cognee-fork-upstream-sync.md)). Check what you have with
 `docker image ls cognee-team`.
+
+The image must be built with `--build-arg COGNEE_EXTRAS=docs` to ingest Word, PowerPoint, Excel
+and other office files; see [Document formats and the `docs` extra](#document-formats-and-the-docs-extra).
 
 `cognee_team.py up` resolves the image in this order and stops at the first value found:
 
@@ -69,6 +72,38 @@ from the same directory reuse it. A value that contains whitespace is rejected.
 
 A tag such as `cognee-team:dev` is fine for local development. For anything shared or long-lived,
 pin a digest (`--image <name>@sha256:<digest>`) so the image cannot change under you.
+
+### Document formats and the `docs` extra
+
+Without optional extras the image reads only text, code, `.md`, `.csv`, `.json`, `.pdf` (plain
+text extraction, no layout or table awareness), images and audio/video. Uploading a `.docx`,
+`.pptx` or `.xlsx` then fails with `No loader found for file ... (extension '.docx')`. The fork
+decision ([ADR-0002](../adr/0002-adr-use-docs-extra-for-document-ingestion.md)) is to install the
+`docs` extra (the `unstructured` library), which also upgrades PDF extraction to be layout and
+table aware. Do **not** use `docling-full`: it pulls in torch and several GB of dependencies.
+
+The error message suggests `cognee[docling]` or `cognee[unstructured]`. Ignore it for this fork:
+there is no `unstructured` extra, and the extra to use is `docs`.
+
+The `docs` extra is set at image build time with the `COGNEE_EXTRAS` build argument (a
+space-separated list of extras; the Dockerfile applies it to both `uv sync` steps). `uv.lock`
+already resolves it, so no lockfile change is needed.
+
+| Format                             | Extensions                                    | With `docs` only          | Notes                                                                                                                                                                                                 |
+| ---------------------------------- | --------------------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Word                               | `.docx`                                     | Supported                   |                                                                                                                                                                                                       |
+| PowerPoint                         | `.pptx`                                     | Supported                   | Slide and note text; charts, SmartArt and pictures are not interpreted.                                                                                                                               |
+| Excel                              | `.xlsx`                                     | Supported                   | Sheet text and tables; formulas are not calculated.                                                                                                                                                   |
+| OpenDocument, RTF, HTML, EML, EPUB | `.odt .ods .odp .rtf .html .htm .eml .epub` | Supported                   |                                                                                                                                                                                                       |
+| Legacy Office                      | `.doc`, `.ppt`, `.xls`                  | Not supported by this image | `unstructured` converts `.doc` and `.ppt` through LibreOffice (`soffice`), which the image does not contain. Re-save as `.docx`/`.pptx`/`.xlsx` before ingesting. `.xls` is untested. |
+| Outlook                            | `.msg`                                      | Not supported               | Needs `unstructured`'s `msg` option, which the fork's `docs` extra does not include. Save as `.eml`.                                                                                          |
+| Visio                              | `.vsdx`, `.vsd`                           | Not supported               | No loader exists. Export the diagram to PDF or Markdown and keep the Visio source out of ingestion (ADR-0002, decision 2 and 3).                                                                      |
+| Audio/video                        | `.mp3 .mp4 ...`                             | Not resolved by `docs`    | Transcription uses the OpenAI endpoint; see ADR-0002, decision 4.                                                                                                                                     |
+
+Known limits: office files are converted to plain text in the API request path, so a very large
+deck or workbook can slow other requests while it converts. The fork UI file pickers list only
+`.pdf,.csv,.txt,.md,.json,.docx`; pick "All files" in the dialog to select `.pptx` or `.xlsx`, or
+ingest them by path with `scripts/cognee_ingest.py`.
 
 ### Keyring items
 
@@ -141,17 +176,18 @@ Run every command from the repository root in a terminal (zsh or bash).
 
 ### 1. Build the images
 
-Two images, both built from this checkout with plain `docker build` (no `--build-arg`, no
-`--no-cache`):
+Two images, both built from this checkout. Only the API image takes a build argument
+(`--build-arg COGNEE_EXTRAS=docs`, required for `.docx`, `.pptx` and `.xlsx`; no `--no-cache`):
 
 ```bash
-docker build -t cognee-team:dev .                              # API image (several minutes)
-docker build -t cognee/cognee-ui:fork cognee-frontend          # fork web UI image (minutes)
+docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .   # API image (several minutes)
+docker build -t cognee/cognee-ui:fork cognee-frontend              # fork web UI image (minutes)
 ```
 
-The API image bakes in its Python extras, the GLiNER runtime and the Ladybug extension, so there
-are no install flags to pass. (The Dockerfile accepts an optional `COGNEE_EXTRAS` build argument
-for extra Python extras; the team stack does not use it.) The UI image is the one `up` starts by
+The API image bakes in its default Python extras, the GLiNER runtime and the Ladybug extension,
+and `COGNEE_EXTRAS=docs` adds the office-document loaders
+([Document formats](#document-formats-and-the-docs-extra)). Pass several extras as a quoted,
+space-separated list, for example `COGNEE_EXTRAS="docs aws"`. The UI image is the one `up` starts by
 default. If you skip the second command, the first `up` builds it for you when no
 `cognee/cognee-ui:fork` image exists. Never use upstream `cognee/cognee-ui:latest`. Rebuild both
 after every upstream sync, and rebuild the UI whenever `cognee-frontend` changes: `up` only builds
@@ -305,6 +341,17 @@ uv run --with keyring python -c "import keyring; print('X-Api-Key: ' + keyring.g
 `/health` returns `"health":"healthy"`. The last command sends the key from a pipe, so it never
 appears in your shell history or a process list. A fresh service lists no datasets.
 
+Confirm the office loaders are in the running image (all four must print `True`):
+
+```bash
+docker exec cognee-team python -c "import importlib.util as u; print({m: bool(u.find_spec(m)) for m in ['unstructured','docx','pptx','openpyxl']})"
+```
+
+If any prints `False`, the image was built without `COGNEE_EXTRAS=docs`; rebuild (step 1) and run
+`up` again. Then upload a `.docx`, a `.pptx` and a multi-sheet `.xlsx` and check that each
+finishes processing and returns text in `recall`. This check has not been run on a rebuilt image
+yet.
+
 ### 7. Connect an MCP client
 
 Follow [Configure MCP Clients](#configure-mcp-clients) and the per-client guides in
@@ -340,12 +387,12 @@ Run every command from the repository root in PowerShell.
 ### 1. Build the images
 
 ```powershell
-docker build -t cognee-team:dev .
+docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
 docker build -t cognee/cognee-ui:fork cognee-frontend
 ```
 
-Plain `docker build`, no extra flags; see the macOS step 1 for what each image is and when to
-rebuild it.
+`COGNEE_EXTRAS=docs` enables Word, PowerPoint and Excel ingestion; see the macOS step 1 for what
+each image is and when to rebuild it.
 
 ### 2. Install tooling
 
@@ -471,7 +518,8 @@ Invoke-RestMethod -Uri http://127.0.0.1:8000/api/v1/datasets -Headers @{ "X-Api-
 Remove-Variable key
 ```
 
-`/health` returns `"health":"healthy"`. A fresh service lists no datasets.
+`/health` returns `"health":"healthy"`. A fresh service lists no datasets. To confirm office
+document support, run the `docker exec cognee-team python -c ...` check from the macOS step 6.
 
 ### 7. Connect an MCP client
 
@@ -805,11 +853,12 @@ The frontend is a separate image; rebuild it even if the frontend code has not c
 want a fully reproducible rebuild.
 
 ```bash
-docker build -t cognee-team:dev .
+docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
 docker build -t cognee/cognee-ui:fork cognee-frontend
 ```
 
-No `--no-cache` or `--build-arg` is required.
+Keep `--build-arg COGNEE_EXTRAS=docs` on every rebuild: an image built without it loses office
+document support. `--no-cache` is not required.
 
 ##### 4. Bring the stack back online with low-memory settings
 
@@ -995,12 +1044,12 @@ curl -sS -X POST -H "X-Api-Key: $COGNEE_API_KEY" \
   "http://127.0.0.1:8000/api/v1/cognify/$COGNEE_DATASET_ID/cancel"
 ```
 
-| Answer | Meaning |
-| ------ | ------- |
-| `202` `{"status":"cancelling", ...}` | Cancel requested. The run rolls back its unfinished item, keeps the completed ones and closes. |
-| `409` "no cognify run in progress" | Nothing to cancel. |
+| Answer                                             | Meaning                                                                                                              |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `202` `{"status":"cancelling", ...}`           | Cancel requested. The run rolls back its unfinished item, keeps the completed ones and closes.                       |
+| `409` "no cognify run in progress"               | Nothing to cancel.                                                                                                   |
 | `409` "not a background run of this API process" | The run was started without `run_in_background`, or its process is gone; abandoned-run recovery closes the latter. |
-| `403` | The key's user cannot write to the dataset. |
+| `403`                                            | The key's user cannot write to the dataset.                                                                          |
 
 The answer comes back at once; rolling back a large document can take minutes. Confirm the run
 has closed as cancelled (`cognify_status` `DATASET_PROCESSING_ERRORED`, `error_class`
@@ -1210,7 +1259,7 @@ leaves the variable unset in the UI container, so the UI always uses your own lo
 ## Troubleshooting
 
 - `up` stops with "No team image is set": no `--image`, no `COGNEE_IMAGE` variable and no saved
-  `.env` value. Build the image (`docker build -t cognee-team:dev .`) and pass
+  `.env` value. Build the image (`docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .`) and pass
   `--image cognee-team:dev`. Nothing was pulled and `.env` was not changed.
 - Raw `docker compose` stops with "Set COGNEE_IMAGE to a built image tag or pinned digest": the
   Compose file requires the variable and there is no `distributed/deploy/team/.env` with it. Run

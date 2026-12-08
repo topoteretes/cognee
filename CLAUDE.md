@@ -1,3 +1,5 @@
+git 
+
 > **Fork:** this checkout is a fork. For setup, deployment and MCP client work start at [FORK-SETUP.md](FORK-SETUP.md); the fork docs there override the upstream setup instructions in the imported guidance below.
 
 @AGENTS.md
