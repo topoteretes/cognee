@@ -639,7 +639,10 @@ async def recall(
         query_facts, explore, traverse, find_path, impact_analysis, insights,
         architecture, delta, capabilities, search, neighbors, subgraph, flows,
         hubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the
-        query text. Most operations take exact node names/IDs or structured
+        query text. If an 'explore' name matches several nodes, the result
+        lists them as candidates (id, name, kind, file, repo; the 10 most
+        referenced, or every one with "all_candidates": true); call again with
+        {"operation": "explore", "id": <the id you meant>}. Most operations take exact node names/IDs or structured
         filters; search and ask take natural-language text.
     include_references : bool
         Show the ids `forget` needs to delete one stored item. Use it when
@@ -708,7 +711,9 @@ async def recall(
                 not task.done() and (not dataset_list or dataset in dataset_list)
                 for task, dataset in _background_task_datasets.items()
             )
-            if not items and queued:
+            # An ambiguous name is answered: no indexing hint, no diagnostics.
+            ambiguous = empty_state is not None and empty_state.state == "ambiguous"
+            if not items and queued and not ambiguous:
                 empty_state = RecallState("indexing")
             elif not items and empty_state is None:
                 try:
@@ -777,7 +782,11 @@ async def code_search(
     memory. Choose an operation and pass its operation-specific fields in
     ``arguments``. For example, use operation="query_facts" with
     arguments={"kinds": ["module", "symbol"], "limit": 100}, or
-    operation="impact_analysis" with arguments={"seeds": ["UserService"]}.
+    operation="impact_analysis" with arguments={"targets": ["UserService"]}.
+    If an "explore" name matches several nodes, the result lists them as
+    candidates (id, name, kind, file, repo; the 10 most referenced, or every
+    one with "all_candidates": true); call again with
+    operation="explore" and arguments={"id": <the id you meant>}.
     For a question in plain words ("how does checkout work?"), use
     operation="ask" with the question as ``query``: it returns matching
     symbols, entry-point flows, their neighbourhood and file:line citations.
