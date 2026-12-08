@@ -50,6 +50,7 @@ class FakeEngine:
         stored_width=None,
         collection_exists=True,
         embed_error=None,
+        compact_error=None,
     ):
         self.scores = scores or {}
         self.existing = existing or {}
@@ -57,6 +58,7 @@ class FakeEngine:
         self.stored_width = stored_width  # what the store's vector columns hold; None = empty
         self.collection_exists = collection_exists
         self.embed_error = embed_error
+        self.compact_error = compact_error
         self.created, self.deleted, self.scored_ids, self.embedded = [], [], [], []
         self.vectors = {}  # row id -> the vector written by upsert_raw_vectors
         self.dropped, self.compacted = [], []
@@ -117,6 +119,8 @@ class FakeEngine:
 
     async def compact(self, collection_name=None):
         self.compacted.append(collection_name)
+        if self.compact_error:
+            raise self.compact_error
 
 
 def _patch(monkeypatch, engine, documents, access_control=True):
@@ -475,6 +479,29 @@ async def test_sync_with_nothing_to_change_does_not_compact(monkeypatch):
     )
 
     assert touched == 0 and engine.compacted == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_compaction_warns_and_the_sync_still_completes(monkeypatch, caplog):
+    """The rows are committed by then, and the index build writes its bucket edges after the sync."""
+    dataset_id, document = uuid4(), uuid4()
+    root_id, bucket_id = dataset_route_ids(dataset_id, [document])
+    engine = FakeEngine(existing={root_id: "root"}, compact_error=RuntimeError("disk full"))
+    _patch(monkeypatch, engine, {dataset_id: [document]})
+
+    with caplog.at_level("WARNING", logger="dataset_routing"):
+        touched = await sync_dataset_routes(
+            str(dataset_id),
+            [
+                _summary(dataset_id, UUID(root_id), "root", is_root=True),
+                _summary(dataset_id, UUID(bucket_id), "bucket"),
+            ],
+            FakeIndexStore({bucket_id: [1.0, 0.0]}),
+        )
+
+    assert touched == 1 and engine.vectors == {bucket_id: [1.0, 0.0]}
+    assert engine.compacted == [DATASET_ROUTE_COLLECTION]
+    assert "Compaction of the dataset routing collection failed" in caplog.text
 
 
 @pytest.mark.asyncio
