@@ -114,7 +114,7 @@ needs no Web UI. See the [canonical guide](cognee-team-local-deployment.md) for 
 including the first-run API key bootstrap.
 
 ```bash
-docker build -t cognee-team:dev .
+docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
 uv run --with keyring distributed/deploy/team/cognee_team.py up --image cognee-team:dev --source <dir>
 uv run --with keyring distributed/deploy/team/cognee_team.py check
 uv run --with keyring scripts/cognee_ingest.py /sources/1/<subdir> --dataset sync_canary --background
