@@ -1,4 +1,4 @@
-"""cognify(data=...) processes only the selected rows of a dataset.
+"""cognify(data=...) processes only the selected rows of a dataset, given as rows or by id.
 
 Runs on the default local stack (sqlite) with a mocked LLM, no API keys.
 """
@@ -106,6 +106,28 @@ def test_cognify_processes_only_the_selected_rows(local_env):
         assert "indexing_pipeline" in status[selected.id]
         assert "cognify_pipeline" not in (status[other.id] or {})
         assert "indexing_pipeline" not in (status[other.id] or {})
+
+    asyncio.run(scenario())
+
+
+def test_cognify_selects_rows_by_id_and_processes_each_once(local_env):
+    cognee = local_env
+
+    async def scenario():
+        from cognee.modules.data.methods.get_dataset_data import get_dataset_data
+
+        added = await cognee.add("Erin plans the release train.", dataset_name="by_id")
+        await cognee.add("Frank audits the access logs.", dataset_name="by_id")
+        dataset = await _dataset("by_id")
+        (selected_id,) = [item["data_id"] for item in added.data_ingestion_info]
+
+        runs = await cognee.cognify(datasets=dataset.id, data=[selected_id, selected_id])
+
+        assert [item["data_id"] for item in runs[dataset.id].data_ingestion_info] == [selected_id]
+        status = {row.id: row.pipeline_status for row in await get_dataset_data(dataset.id)}
+        (other_id,) = [row_id for row_id in status if row_id != selected_id]
+        assert "cognify_pipeline" in status[selected_id]
+        assert "cognify_pipeline" not in (status[other_id] or {})
 
     asyncio.run(scenario())
 

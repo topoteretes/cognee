@@ -409,7 +409,7 @@ async def cognify(
     summary_method: Literal["llm", "from_extraction"] | None = None,
     early_chunk_indexing: bool | None = None,
     data_item_executor: DataItemExecutor | None = None,
-    data: list[Data] | None = None,
+    data: list[Data | UUID] | None = None,
     **kwargs,
 ):
     """
@@ -583,10 +583,13 @@ async def cognify(
                  this process. Each process applies ``data_per_batch`` to the items
                  it runs, so more of the call's items run at a time than in one
                  process. Raises while connected to a remote instance.
-        data: Data rows of one dataset to process instead of every row in it. Pass
-                 that dataset alone in `datasets`. Incremental loading still skips
-                 rows that are already processed. An empty list raises. Raises with
-                 dry_run=True or while connected to a remote instance.
+        data: Data rows of one dataset, or their ids, to process instead of every row
+                 in it. ``add()`` returns the ids as ``data_ingestion_info[...]["data_id"]``.
+                 Pass that dataset alone in `datasets`. A row selected more than once is
+                 processed once, and incremental loading still skips rows that are already
+                 processed. An id that names no row of the dataset raises
+                 ``CogneeValidationError``. An empty list raises. Raises with dry_run=True
+                 or while connected to a remote instance.
         **kwargs: Extra arguments forwarded to the extraction step of the standard route
                  (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 

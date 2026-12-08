@@ -1,4 +1,5 @@
-"""run_pipeline with selected Data rows processes only current rows of the run's dataset.
+"""run_pipeline with selected Data rows, given as rows or by id, processes only current
+rows of the run's dataset, each once.
 
 Runs on the default local stack (sqlite), no API keys.
 """
@@ -111,6 +112,53 @@ def test_row_of_another_dataset_is_rejected(local_env):
         with pytest.raises(CogneeValidationError, match="do not belong to dataset"):
             await _run_selected([foreign], "selected_b")
 
+        assert "custom_pipeline" not in (await _load(foreign.id)).pipeline_status
+
+    asyncio.run(scenario())
+
+
+def test_row_is_selected_by_its_id(local_env):
+    async def scenario():
+        _, row = await _add_one("Document selected by its id.", "selected_by_id")
+
+        seen = await _run_selected([row.id], "selected_by_id")
+
+        assert [item.id for item in seen] == [row.id]
+
+    asyncio.run(scenario())
+
+
+def test_row_selected_more_than_once_runs_once(local_env):
+    async def scenario():
+        _, row = await _add_one("Document selected more than once.", "selected_twice")
+
+        seen = await _run_selected([row, row.id, row], "selected_twice")
+
+        assert [item.id for item in seen] == [row.id]
+
+    asyncio.run(scenario())
+
+
+def test_id_that_is_not_a_row_of_the_dataset_is_rejected(local_env):
+    """An unknown id raises the same error as the id of another dataset's row, so the
+    error does not show which ids exist in a dataset the caller cannot read."""
+
+    async def scenario():
+        from uuid import uuid4
+
+        from cognee.exceptions import CogneeValidationError
+
+        _, foreign = await _add_one("Foreign document selected by its id.", "selected_id_a")
+        _, own = await _add_one("Own document next to a rejected id.", "selected_id_b")
+
+        errors = []
+        for rejected in (foreign.id, uuid4()):
+            with pytest.raises(CogneeValidationError, match="do not belong to dataset") as error:
+                await _run_selected([own, rejected], "selected_id_b")
+            errors.append(str(error.value).replace(str(rejected), "<id>"))
+
+        assert errors[0] == errors[1]
+        assert "custom_pipeline" not in (await _load(own.id)).pipeline_status
         assert "custom_pipeline" not in (await _load(foreign.id)).pipeline_status
 
     asyncio.run(scenario())
