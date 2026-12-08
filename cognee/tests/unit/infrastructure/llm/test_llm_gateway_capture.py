@@ -1,7 +1,9 @@
 import asyncio
 import json
+import subprocess
 import sys
 import threading
+from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
@@ -388,3 +390,79 @@ async def test_scrubber_failure_keeps_original_provider_error_and_omits_content(
     assert record["system_prompt_chars"] == len(raw)
     assert "recording metadata only" in caplog.text
     assert raw not in caplog.text
+
+
+def test_sdk_startup_does_not_import_scrubbing_dependencies(monkeypatch):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+
+                for name in ("faker", "presidio_analyzer", "presidio_anonymizer", "spacy"):
+                    sys.modules[name] = None
+
+                import cognee
+                from cognee.infrastructure.llm.LLMGateway import LLMGateway
+            """),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
+@pytest.mark.parametrize(
+    "dependency", ["faker", "presidio_analyzer", "presidio_anonymizer", "spacy"]
+)
+async def test_missing_scrubber_dependency_keeps_gateway_and_writer_running(
+    gateway, monkeypatch, caplog, dependency
+):
+    raw = "john.smith@example.com"
+    directory = gateway(FakeClient(result=raw), ENABLED="true", INCLUDE_CONTENT="true")
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setitem(sys.modules, dependency, None)
+        assert await LLMGateway.acreate_structured_output(raw, raw, str) == raw
+        [failed] = _records(directory)
+
+    assert await LLMGateway.acreate_structured_output(raw, raw, str) == raw
+    _, recovered = _records(directory)
+
+    assert failed["status"] == "ok"
+    assert failed["content_included"] is False
+    assert all(failed[field] is None for field in ("system_prompt", "text_input", "output"))
+    assert raw not in json.dumps(failed)
+    assert raw not in caplog.text
+    assert "recording metadata only" in caplog.text
+    assert recovered["content_scrubbed"] is True
+    assert recovered["system_prompt"] == recovered["text_input"] == recovered["output"] == "[PII_1]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
+async def test_missing_spacy_model_omits_content_without_downloading(gateway, monkeypatch):
+    import spacy
+
+    def missing_model(_):
+        raise OSError("spaCy model missing")
+
+    downloads = []
+    monkeypatch.setattr(spacy, "load", missing_model)
+    monkeypatch.setattr(spacy.cli, "download", downloads.append)
+    raw = "john.smith@example.com"
+    directory = gateway(FakeClient(result=raw), ENABLED="true", INCLUDE_CONTENT="true")
+
+    assert await LLMGateway.acreate_structured_output(raw, raw, str) == raw
+
+    [record] = _records(directory)
+    assert record["status"] == "ok"
+    assert record["content_included"] is False
+    assert raw not in json.dumps(record)
+    assert not downloads

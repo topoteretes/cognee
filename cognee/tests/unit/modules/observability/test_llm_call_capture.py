@@ -1,5 +1,6 @@
 import asyncio
 import json
+import socket
 import threading
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -359,3 +360,28 @@ def test_serialization_failure_does_not_discard_later_records(capture_env):
     [line] = path.read_text().splitlines()
     assert json.loads(line)["content_scrubbed"] is True
     assert "casey.sample" not in line
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_presidio_and_faker_scrub_without_network(monkeypatch):
+    def block_network(*args, **kwargs):
+        pytest.fail("PII scrubbing attempted a network connection")
+
+    monkeypatch.setattr(socket, "getaddrinfo", block_network)
+    monkeypatch.setattr(socket.socket, "connect", block_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", block_network)
+    source = "John Smith"
+    email = "john.smith@example.com"
+
+    scrubbed = llm_calls.scrub_llm_call_content(
+        f"Contact {source} at {email}.",
+        json.dumps({"name": source, "email": email}),
+        f"{source} wrote from {email}.",
+    )
+
+    captured_input = json.loads(scrubbed["text_input"])
+    alias = captured_input["name"]
+    assert alias != source
+    assert captured_input["email"] == "[PII_1]"
+    assert scrubbed["system_prompt"] == f"Contact {alias} at [PII_1]."
+    assert scrubbed["output"] == f"{alias} wrote from [PII_1]."
