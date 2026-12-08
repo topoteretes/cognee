@@ -94,3 +94,19 @@ def _no_background_task_outlives_its_test():
         _BACKGROUND_TASKS.difference_update(leaked)
         names = ", ".join(sorted(task.get_coro().__qualname__ for task in leaked))
         pytest.fail(f"Test left registered background task(s) unfinished: {names}")
+
+
+@pytest.fixture
+def presidio_spacy_model(monkeypatch):
+    import spacy
+
+    from cognee.modules.observability.llm_calls.scrubber import _get_scrubber
+
+    model = spacy.blank("en")
+    model.add_pipe("entity_ruler").add_patterns(
+        [{"label": "PERSON", "pattern": name} for name in ("John Smith", "Jane Doe")]
+    )
+    monkeypatch.setattr(spacy, "load", lambda _: model)
+    _get_scrubber.cache_clear()
+    yield
+    _get_scrubber.cache_clear()

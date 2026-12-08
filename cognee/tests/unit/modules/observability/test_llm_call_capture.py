@@ -134,6 +134,7 @@ def test_stage_and_run_come_from_the_current_context(capture_env):
     assert second["run_id"] is None
 
 
+@pytest.mark.usefixtures("presidio_spacy_model")
 def test_chunk_id_comes_from_the_enclosing_chunk_scope(capture_env):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
     first_chunk, second_chunk = uuid4(), uuid4()
@@ -342,6 +343,7 @@ def test_metadata_only_capture_skips_the_scrubber(capture_env, monkeypatch):
     assert "content_scrubbed" not in record
 
 
+@pytest.mark.usefixtures("presidio_spacy_model")
 def test_serialization_failure_does_not_discard_later_records(capture_env):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
 

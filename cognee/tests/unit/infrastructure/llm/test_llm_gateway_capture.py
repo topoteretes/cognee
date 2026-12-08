@@ -85,7 +85,9 @@ def _records(directory):
 @pytest.mark.asyncio
 async def test_a_call_through_the_gateway_is_recorded(gateway):
     answer = _with_usage(Person(name="Marie Curie"), prompt_tokens=31, completion_tokens=7)
-    directory = gateway(FakeClient(result=answer), ENABLED="true", INCLUDE_CONTENT="true")
+    directory = gateway(
+        FakeClient(result=answer), ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="false"
+    )
 
     with pipeline_stage("extraction"):
         result = await LLMGateway.acreate_structured_output(
@@ -108,7 +110,9 @@ async def test_a_call_through_the_gateway_is_recorded(gateway):
 
 @pytest.mark.asyncio
 async def test_a_plain_text_call_is_recorded_with_its_text(gateway):
-    directory = gateway(FakeClient(result="OK"), ENABLED="true", INCLUDE_CONTENT="true")
+    directory = gateway(
+        FakeClient(result="OK"), ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="false"
+    )
 
     await LLMGateway.acreate_structured_output("Say OK.", "Reply with one word.", str)
 
@@ -220,27 +224,34 @@ async def test_a_capture_failure_never_replaces_the_cancellation(gateway, monkey
 
 
 class Contact(BaseModel):
+    name: str
     email: str
     details: dict[str, list[str | int | bool | None]]
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
 async def test_local_gateway_writes_scrubbed_jsonl_by_default(gateway):
+    name = "John Smith"
+    second_name = "Jane Doe"
     email = "casey.sample@example.com"
     second_email = "avery.sample@example.com"
     phone = "+1 202-555-0148"
     card = 4111111111111111
-    contact = {"email": email, "details": {email: [phone, card, 7, True, None]}}
-    system_prompt = f"Summarize the contact {email}."
-    text_input = '{"email":"casey.sample\\u0040example.com","phone":"+1 202-555-0148"}'
-    second_prompt = system_prompt.replace(email, second_email)
-    second_input = text_input.replace("casey", "avery")
+    contact = {"name": name, "email": email, "details": {email: [phone, card, 7, True, None]}}
+    system_prompt = f"Summarize the contact {name} at {email}."
+    text_input = (
+        '{"name":"John Smith","email":"casey.sample\\u0040example.com","phone":"+1 202-555-0148"}'
+    )
+    second_prompt = system_prompt.replace(email, second_email).replace(name, second_name)
+    second_input = text_input.replace("casey", "avery").replace(name, second_name)
+    plain_answer = f"{second_name} {second_email} {phone}"
     requests = []
 
     async def chat_completions(request):
         body = await request.json()
         requests.append(body["messages"])
-        content = json.dumps(contact) if body.get("response_format") else f"{second_email} {phone}"
+        content = json.dumps(contact) if body.get("response_format") else plain_answer
         return web.json_response(
             {
                 "id": "chatcmpl-local",
@@ -284,7 +295,7 @@ async def test_local_gateway_writes_scrubbed_jsonl_by_default(gateway):
         await runner.cleanup()
 
     assert result.model_dump() == contact
-    assert plain == f"{second_email} {phone}"
+    assert plain == plain_answer
     assert len(requests) == 2
     for messages, prompt, original_input in zip(
         requests, (system_prompt, second_prompt), (text_input, second_input), strict=True
@@ -294,21 +305,27 @@ async def test_local_gateway_writes_scrubbed_jsonl_by_default(gateway):
         assert original_input in sent["user"]
 
     structured, text = _records(directory)
-    for record in (structured, text):
+    for record, prompt in ((structured, system_prompt), (text, second_prompt)):
         assert record["content_included"] is True
         assert record["content_scrubbed"] is True
-        assert record["system_prompt_chars"] == len(system_prompt)
+        assert record["system_prompt_chars"] == len(prompt)
         stored = json.dumps(record)
-        for sensitive in (email, second_email, phone, str(card), "casey.sample", "avery.sample"):
+        for sensitive in (name, second_name, email, second_email, phone, str(card)):
             assert sensitive not in stored
-        assert record["system_prompt"] == "Summarize the contact [PII_1]."
-        assert json.loads(record["text_input"]) == {"email": "[PII_1]", "phone": "[PII_2]"}
+        pseudonym = json.loads(record["text_input"])["name"]
+        assert record["system_prompt"] == f"Summarize the contact {pseudonym} at [PII_1]."
+        assert json.loads(record["text_input"]) == {
+            "name": pseudonym,
+            "email": "[PII_1]",
+            "phone": "[PII_2]",
+        }
     assert json.loads(structured["output"]) == {
+        "name": json.loads(structured["text_input"])["name"],
         "email": "[PII_1]",
         "details": {"[PII_1]": ["[PII_2]", "[PII_3]", 7, True, None]},
     }
     assert (structured["tokens_in"], structured["tokens_out"]) == (10, 15)
-    assert text["output"] == "[PII_1] [PII_2]"
+    assert text["output"] == f"{json.loads(text['text_input'])['name']} [PII_1] [PII_2]"
 
 
 @pytest.mark.asyncio

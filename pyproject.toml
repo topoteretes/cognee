@@ -146,7 +146,10 @@ dependencies = [
     "dlt[sqlalchemy]>=1.9.0,<1.31",
     # dlt's filesystem read_csv reader requires pandas but does not declare it
     "pandas>=2.2.2,<4.0.0",
-    "scrubadub>=2.0.1,<3",
+    "faker>=40.39.0,<41",
+    "presidio-analyzer>=2.2.365,<3",
+    "presidio-anonymizer>=2.2.365,<3",
+    "spacy>=3.8,<4",
 ]
 
 [project.optional-dependencies]

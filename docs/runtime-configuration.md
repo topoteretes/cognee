@@ -203,14 +203,15 @@ Capture defaults to metadata only. Set `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` t
 scrubbed prompts, inputs, and outputs. Set `LLM_CALL_CAPTURE_SCRUB_CONTENT=false` to store
 included content as raw text.
 
-The writer runs Scrubadub offline and reuses a placeholder for each exact detected value
-within one call. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
+Install the local English name detection model during setup with
+`python -m spacy download en_core_web_sm`. The writer uses Presidio and that model offline.
+Faker gives a detected name a consistent alias within a call, and other detected identifiers
+get placeholders. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
 and detected numeric identifiers become placeholder strings. The prompt hash and character
-counts describe the original content. If scrubbing fails, capture writes only metadata.
+counts describe the original content. If the model is missing or scrubbing fails, capture
+writes only metadata.
 
-Scrubadub uses pattern-based detection with US English defaults. Free-form names and
-addresses may remain. The setting affects the local capture copy. LLM requests and
-responses continue to use the original content.
+Detection uses English names and a set of identifier patterns and can miss personal data.
 
 #### Instructor Mode (Structured Output)
 ```bash
