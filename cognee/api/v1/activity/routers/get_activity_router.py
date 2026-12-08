@@ -116,6 +116,10 @@ def get_activity_router() -> APIRouter:
         - **background** (bool|null): True when the call launched background work.
           NULL means not applicable / not recorded.
         - **error_class** (str|null): Exception class name when `outcome="failed"`.
+        - **error_message** (str|null): The failure's message, PII-scrubbed and cut to
+          512 characters when it was stored (`modules/operations/scrub_error.py`).
+          It can name the dataset's content, so it is withheld, like `dataset_name`,
+          on a row whose dataset the caller cannot read.
         - **tokens_in** / **tokens_out** (int|null): Provider-billed LLM token counts.
           NULL means *not measured*; `0` means *measured zero* — do not conflate.
         - **embedding_tokens** (int|null): Embedding token count, same NULL/0 convention.
@@ -233,6 +237,11 @@ def get_activity_router() -> APIRouter:
                 # accepted-and-started, not finished. See docstring.
                 "background": run.background,
                 "error_class": run.error_class,
+                # Read-gated like dataset_name: the message can name the
+                # dataset's content (a file, a repository path).
+                "error_message": run.error_message
+                if run.dataset_id is None or run.dataset_id in permitted_dataset_id_set
+                else None,
                 # Passed through untouched: 0 is "measured zero" and NULL is
                 # "not measured", so a truthiness check would destroy the
                 # distinction the schema deliberately encodes.
