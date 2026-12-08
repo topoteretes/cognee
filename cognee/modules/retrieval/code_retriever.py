@@ -1431,6 +1431,10 @@ class CodeRetriever(BaseRetriever):
         self.operation = operation
         self.config = combined
         self.diagram_format = self._diagram_format(combined.get("diagram"), operation)
+        # Parsed here so a bad value fails whatever the graph holds, not only on a miss.
+        self.all_candidates = bool(
+            _optional_bool(combined.get("all_candidates"), field="all_candidates")
+        )
 
     @staticmethod
     def _diagram_format(value: Any, operation: str) -> str | None:
@@ -1498,7 +1502,7 @@ class CodeRetriever(BaseRetriever):
             result = handler(snapshot, query or "")
         except CodeSeedNotFoundError as error:
             error.operation = self.operation
-            if not _optional_bool(self.config.get("all_candidates"), field="all_candidates"):
+            if not self.all_candidates:
                 error.keep_top_candidates(_LIMITS["candidates"]["default"])
             raise
         if self.diagram_format is not None:

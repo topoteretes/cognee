@@ -72,12 +72,30 @@ def test_pydantic_results_and_markers():
     assert format_recall_results([marker]).startswith("memory indexing failed")
 
 
+_AMBIGUOUS = {
+    "source": "code",
+    "text": "CODE explore name 'remember' matches 2 nodes; showing 2, most referenced first.",
+    "raw": {"seed_not_found": True, "code": "ambiguous", "candidates": []},
+}
+
+
+def test_ambiguous_name_header_does_not_say_nothing_matched():
+    rendered = format_recall_results([_AMBIGUOUS])
+    assert recall_items([_AMBIGUOUS]) == []
+    assert rendered.splitlines()[0] == "name is ambiguous — pick a candidate"
+    assert rendered.partition("\n")[2] == format_recall_body([_AMBIGUOUS])
+    # Next to real memories the usual count line already fits.
+    mixed = [_AMBIGUOUS, {"source": "graph", "text": "B"}]
+    assert format_recall_results(mixed).startswith("1 memory found")
+
+
 @pytest.mark.parametrize(
     "state,prefix",
     [
         (RecallState("indexing", 12, 40), "still indexing — 12/40 items processed"),
         (RecallState("indexing"), "still indexing — retry shortly"),
         (RecallState("build_failed"), "memory indexing failed — check cognify_status"),
+        (RecallState("ambiguous"), "name is ambiguous — pick a candidate"),
         (RecallState("none"), "no matching memories"),
     ],
 )
@@ -308,3 +326,30 @@ def test_multiple_active_pipelines_do_not_double_count_progress():
     assert classify_recall_state({"ds": {"add_pipeline": run, "cognify_pipeline": run}}) == (
         RecallState("indexing")
     )
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_name_skips_indexing_hint_and_diagnostics(monkeypatch):
+    gate = asyncio.Event()
+    fake = SimpleNamespace(
+        recall=AsyncMock(return_value=[_AMBIGUOUS]),
+        get_recall_state=AsyncMock(return_value=RecallState("none")),
+    )
+
+    async def remember(**kwargs):
+        await gate.wait()
+
+    fake.remember = remember
+    monkeypatch.setattr(server, "cognee_client", fake)
+    await server.remember("synthetic data", dataset_name="target", background=True)
+    tasks = list(server._background_task_datasets)
+    try:
+        # A queued ingest must not tell the agent to retry the same ambiguous name.
+        for datasets in ("target", "unrelated"):
+            result = await server.recall("query", datasets=datasets)
+            assert result[0].text.startswith("name is ambiguous — pick a candidate\n[code] ")
+            assert result[0].meta["cognee/memory"] == {"count": 0, "state": "ambiguous"}
+        fake.get_recall_state.assert_not_awaited()
+    finally:
+        gate.set()
+        await asyncio.gather(*tasks)

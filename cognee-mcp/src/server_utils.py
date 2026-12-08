@@ -311,13 +311,18 @@ def _is_ambiguous_code_entry(item: Any) -> bool:
 
 
 def recall_marker_state(results: Any) -> RecallState | None:
+    """The empty-state the results themselves carry: a failed build, else an
+    ambiguous code name, which asks the caller to pick a candidate."""
     results = _unwrap_results(results)
-    for item in results if isinstance(results, list) else [results]:
+    items = results if isinstance(results, list) else [results]
+    for item in items:
         if (
             _get_field(item, "_source", "source") == "system"
             and _get_field(item, "status") == "build_failed"
         ):
             return RecallState("build_failed")
+    if any(_is_ambiguous_code_entry(item) for item in items):
+        return RecallState("ambiguous")
     return None
 
 
@@ -397,6 +402,7 @@ def format_recall_results(
         summary = {
             "indexing": "still indexing — retry shortly",
             "build_failed": "memory indexing failed — check cognify_status",
+            "ambiguous": "name is ambiguous — pick a candidate",
             "none": "no matching memories",
         }.get(state.state, "no matching memories")
         if state.state == "indexing" and state.total is not None:

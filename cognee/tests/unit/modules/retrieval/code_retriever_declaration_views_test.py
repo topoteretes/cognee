@@ -13,6 +13,7 @@ import pytest
 
 from cognee.modules.retrieval.code_retriever import (
     CodeRetriever,
+    CodeSearchValidationError,
     CodeSeedNotFoundError,
     invalidate_code_graph_snapshot_cache,
 )
@@ -361,6 +362,18 @@ async def test_candidates_rank_by_references_and_keep_ten():
         await _run({"operation": "explore", "name": MODEL, "all_candidates": True}, facts=facts)
     assert len(error.value.candidates) == 12
     assert {candidate["repo"] for candidate in error.value.candidates} == {REPO, *repos}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seed",
+    [{"id": USER}, {"name": MODEL}, {"name": "App\\Models\\Missing"}],
+    ids=["resolves", "ambiguous", "missing"],
+)
+async def test_a_bad_all_candidates_fails_whatever_the_graph_holds(seed):
+    facts = [*_app(), *_model(), *_model("other")]
+    with pytest.raises(CodeSearchValidationError, match="all_candidates must be a boolean"):
+        await _run({"operation": "explore", **seed, "all_candidates": "yes"}, facts=facts)
 
 
 @pytest.mark.asyncio

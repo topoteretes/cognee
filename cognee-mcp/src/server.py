@@ -700,7 +700,9 @@ async def recall(
                 not task.done() and (not dataset_list or dataset in dataset_list)
                 for task, dataset in _background_task_datasets.items()
             )
-            if not items and queued:
+            # An ambiguous name is answered: no indexing hint, no diagnostics.
+            ambiguous = empty_state is not None and empty_state.state == "ambiguous"
+            if not items and queued and not ambiguous:
                 empty_state = RecallState("indexing")
             elif not items and empty_state is None:
                 try:
