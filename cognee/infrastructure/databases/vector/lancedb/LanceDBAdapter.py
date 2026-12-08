@@ -873,10 +873,12 @@ class LanceDBAdapter(VectorDBInterface):
         wrote (that pass raises ``PylanceIncompatibleError``, later ones skip).
         A failure on one collection does not stop the pass: the rest are
         compacted, the failed one stays first in line for the next pass, and
-        one error naming every failed collection is raised at the end. A table
-        in the middle of a payload schema migration is left alone (reported
-        ``skipped``): a rewrite would renumber the fragments the migration
-        repairs by id (see ``cognee_db_workers.lancedb_schema_evolution``).
+        one error naming every failed collection is raised at the end. A rewrite
+        another process's commit preempted (Lance's retryable commit conflict)
+        is not a failure: that table is reported ``skipped`` and stays first in
+        line. A table in the middle of a payload schema migration is left alone
+        (reported ``skipped``): a rewrite would renumber the fragments the
+        migration repairs by id (see ``cognee_db_workers.lancedb_schema_evolution``).
         """
         options = self._compaction_options()
         reason = self._compaction_skip_reason()
@@ -922,8 +924,17 @@ class LanceDBAdapter(VectorDBInterface):
                 except Exception as error:
                     # The others still drain; this table stays first in line. The
                     # error raised after the pass chains only the first failure.
-                    logger.warning("Compaction failed for collection '%s'", name, exc_info=True)
                     self._compaction_dirty.add(name)
+                    if isinstance(error, OSError) and str(error).startswith(
+                        "Retryable commit conflict"
+                    ):
+                        # Another process committed to the table mid-rewrite (the
+                        # locks are per process). Lance rejects the rewrite as a
+                        # plain OSError; nothing was lost, the next pass retries it.
+                        logger.info("Compaction of '%s' lost a commit race; skipped", name)
+                        results[name] = {"skipped": "commit_conflict"}
+                        continue
+                    logger.warning("Compaction failed for collection '%s'", name, exc_info=True)
                     failures.append((name, error))
                     continue
                 results[name] = stats
