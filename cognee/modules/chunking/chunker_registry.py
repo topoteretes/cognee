@@ -86,6 +86,9 @@ def register_chunker(name: str, chunker: type[Chunker], for_types: Iterable[str]
             f"{chunker.__name__} has the chunker_id of the code-docs pipeline "
             f"({CODE_DOCS_ID!r}); declare its own."
         )
+    # A str is an Iterable[str] too: iterated, it would claim one type per character.
+    if isinstance(for_types, str):
+        raise TypeError('for_types takes a list of mime types, e.g. ["text/markdown"].')
     mime_types = [mime_type.lower() for mime_type in for_types]
     for mime_type in mime_types:
         claimed_by = chunkers_by_type.get(mime_type)
@@ -139,10 +142,14 @@ def _is_default_chunker(chunker: type[Chunker]) -> bool:
     Compared by name, not get_default_chunker(): a call that named its own chunker
     must not fail on an unregistered ``DEFAULT_CHUNKER`` it never uses.
     """
+    return registered_chunkers.get(_default_chunker_name()) is chunker
+
+
+def _default_chunker_name() -> str:
+    """The name ``DEFAULT_CHUNKER`` gives; a blank setting counts as unset."""
     from cognee.modules.cognify.config import get_cognify_config
 
-    default_name = get_cognify_config().default_chunker or "TextChunker"
-    return registered_chunkers.get(default_name) is chunker
+    return get_cognify_config().default_chunker or "TextChunker"
 
 
 def chunker_rules() -> dict[str, type[Chunker]]:
@@ -228,10 +235,7 @@ def stamp_chunk(chunker: type[Chunker], chunk) -> None:
 
 def get_default_chunker() -> type[Chunker]:
     """The chunker a call uses when it names none (``DEFAULT_CHUNKER``, else TextChunker)."""
-    from cognee.modules.cognify.config import get_cognify_config
-
-    # A blank DEFAULT_CHUNKER= counts as unset.
-    name = get_cognify_config().default_chunker or "TextChunker"
+    name = _default_chunker_name()
     if name not in registered_chunkers:
         raise CogneeConfigurationError(
             message=f"DEFAULT_CHUNKER names an unknown chunker {name!r}.",

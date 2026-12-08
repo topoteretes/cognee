@@ -243,6 +243,14 @@ def test_two_names_cannot_claim_one_type():
     assert "ClauseChunker" not in chunker_registry.registered_chunkers
 
 
+def test_a_single_mime_type_string_is_refused():
+    """A str is iterable, so it would claim "t", "e", "x"... and no rule for its type."""
+    with pytest.raises(TypeError, match=r"for_types takes a list of mime types"):
+        register_chunker("SectionChunker", SectionChunker, for_types="text/markdown")
+    assert "SectionChunker" not in chunker_registry.registered_chunkers
+    assert chunker_registry.chunkers_by_type == {}
+
+
 def test_the_setting_adds_rules_and_wins_over_registered_ones(monkeypatch):
     register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"])
     register_chunker("ClauseChunker", ClauseChunker)
