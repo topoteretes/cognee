@@ -65,8 +65,7 @@ async def test_stores_the_chunks_and_records_what_it_embedded(mock_add):
     assert result is chunks, "the extraction task must receive the very same chunk objects"
     mock_add.assert_awaited_once()
     stored, kwargs = mock_add.await_args.args[0], mock_add.await_args.kwargs
-    assert stored == chunks and kwargs["ctx"] is ctx
-    assert kwargs["index_edges"] is False, "structural edges are indexed by the final write"
+    assert stored == chunks and kwargs == {"ctx": ctx}
     assert ctx.extras[SEARCH_INDEXED_IDS] == {
         str(chunks[0].id),
         str(chunks[1].id),
@@ -103,13 +102,12 @@ async def test_an_empty_batch_writes_nothing(mock_add):
 
 
 @pytest.mark.asyncio
-@patch.object(adp_module, "index_graph_edges")
 @patch.object(adp_module, "index_data_points")
 @patch.object(adp_module, "get_unified_engine")
 @patch.object(adp_module, "deduplicate_nodes_and_edges")
 @patch.object(adp_module, "get_graph_from_model")
 async def test_add_data_points_skips_embedding_already_indexed_nodes(
-    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes, mock_index_edges
+    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes
 ):
     """The final write upserts every graph row but embeds only the new nodes."""
     early = SimplePoint(text="embedded by index_chunks_for_search")
@@ -162,13 +160,12 @@ async def test_add_data_points_skips_the_record_on_hybrid_backends_too(
 
 
 @pytest.mark.asyncio
-@patch.object(adp_module, "index_graph_edges")
 @patch.object(adp_module, "index_data_points")
 @patch.object(adp_module, "get_unified_engine")
 @patch.object(adp_module, "deduplicate_nodes_and_edges")
 @patch.object(adp_module, "get_graph_from_model")
-async def test_add_data_points_can_leave_edge_indexing_to_a_later_write(
-    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes, mock_index_edges
+async def test_add_data_points_index_edges_is_deprecated_and_ignored(
+    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes
 ):
     first = SimplePoint(text="a chunk")
     second = SimplePoint(text="its document")
@@ -178,21 +175,20 @@ async def test_add_data_points_can_leave_edge_indexing_to_a_later_write(
     unified, graph_engine, _ = _make_unified_mock()
     mock_get_unified.return_value = unified
 
-    await add_data_points([first], ctx=PipelineContext(), index_edges=False)
+    with pytest.warns(FutureWarning, match="index_edges"):
+        await add_data_points([first], ctx=PipelineContext(), index_edges=False)
 
     graph_engine.add_edges.assert_awaited_once(), "the edges are still written"
     mock_index_nodes.assert_awaited_once()
-    mock_index_edges.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@patch.object(adp_module, "index_graph_edges")
 @patch.object(adp_module, "index_data_points")
 @patch.object(adp_module, "get_unified_engine")
 @patch.object(adp_module, "deduplicate_nodes_and_edges")
 @patch.object(adp_module, "get_graph_from_model")
 async def test_add_data_points_embeds_everything_without_a_record(
-    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes, mock_index_edges
+    mock_get_graph, mock_dedup, mock_get_unified, mock_index_nodes
 ):
     point = SimplePoint(text="nothing was embedded earlier")
     mock_get_graph.return_value = ([point], [])

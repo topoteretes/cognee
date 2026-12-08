@@ -6,7 +6,11 @@ from sqlalchemy import select
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.utils.run_cpu_bound import run_cpu_bound
 from cognee.modules.chunking.Chunker import Chunker
-from cognee.modules.chunking.chunker_registry import resolve_chunker, stamp_chunk
+from cognee.modules.chunking.chunker_registry import (
+    chunker_for_document,
+    resolve_chunker,
+    stamp_chunk,
+)
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
 from cognee.modules.engine.utils.temporal_hints import hint_lines
@@ -63,10 +67,12 @@ async def extract_chunks_from_documents(
         # (the same pass ``document_temporal_hints`` runs over a text list).
         temporal_base = None
 
+        # A per-type rule may cut this document with another chunker than the run's.
+        document_chunker = chunker_for_document(document, chunker)
         async for document_chunk in document.read(
-            max_chunk_size=max_chunk_size, chunker_cls=chunker
+            max_chunk_size=max_chunk_size, chunker_cls=document_chunker
         ):
-            stamp_chunk(chunker, document_chunk)
+            stamp_chunk(document_chunker, document_chunk)
             document_token_count += document_chunk.chunk_size
             document_chunk.belongs_to_set = document.belongs_to_set
             if temporal_hints:

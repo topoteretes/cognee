@@ -13,6 +13,7 @@ from cognee.infrastructure.databases.vector.exceptions import CollectionNotFound
 from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
 from cognee.modules.search.dataset_routing import (
     DATASET_ROUTE_COLLECTION,
+    copy_dataset_routes,
     dataset_route_ids,
     route_datasets,
     sync_dataset_routes,
@@ -73,7 +74,8 @@ class FakeEngine:
         assert collection_name == DATASET_ROUTE_COLLECTION
         return self.collection_exists
 
-    async def get_stored_vector_size(self):
+    async def get_collection_vector_size(self, collection_name):
+        assert collection_name == DATASET_ROUTE_COLLECTION
         return self.stored_width
 
     async def score_by_ids(self, collection_name, data_point_ids, query_vector):
@@ -337,13 +339,13 @@ async def test_a_routing_collection_of_another_width_turns_routing_off(monkeypat
     assert decision.unindexed == (a, b)
     assert decision.narrowed is False
     assert engine.embedded == [] and engine.scored_ids == []
-    assert "3-dimensional" in caplog.text and "produces 2" in caplog.text
+    assert "3-dimensional" in caplog.text and "configured width is 2" in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_an_adapter_without_a_width_probe_is_not_checked(monkeypatch):
     class EngineWithoutProbe(FakeEngine):
-        get_stored_vector_size = None  # Turso and community adapters have no probe
+        get_collection_vector_size = None  # Turso and community adapters have no probe
 
     a, b = uuid4(), uuid4()
     engine = EngineWithoutProbe(scores={})
@@ -563,6 +565,96 @@ async def test_sync_on_an_adapter_without_raw_vector_writes_warns_and_moves_on(m
     assert touched == 0 and engine.created == []
 
 
+def _reembedded_store(vectors, model="deployment-model", width=2):
+    """A dataset's store after a re-embed: its index rows, and the model that embedded them."""
+    store = FakeIndexStore(vectors)
+    store.embedding_engine = types.SimpleNamespace(model=model, get_vector_size=lambda: width)
+    return store
+
+
+def _routing_engine(**kwargs):
+    """The routing store, embedding with the deployment's model (two dimensions)."""
+    engine = FakeEngine(**kwargs)
+    engine.embedding_engine.model = "deployment-model"
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_copy_writes_the_rows_the_dataset_store_holds_now(monkeypatch):
+    """After a re-embed no build follows, so the rows are copied by their derivable ids."""
+    dataset_id, doc, deleted_doc = uuid4(), uuid4(), uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    bucket_id = str(create_document_bucket_id(str(dataset_id), str(doc)))
+    # Still in the dataset's store, but its document is gone: recall cannot derive its id.
+    orphan_id = str(create_document_bucket_id(str(dataset_id), str(deleted_doc)))
+    engine = _routing_engine(stored_width=2)
+    _patch(monkeypatch, engine, {dataset_id: [doc]})
+    store = _reembedded_store({root_id: [1.0, 0.0], bucket_id: [0.0, 1.0], orphan_id: [0.5, 0.5]})
+
+    assert await copy_dataset_routes(dataset_id, store) == 2
+
+    assert engine.vectors == {root_id: [1.0, 0.0], bucket_id: [0.0, 1.0]}
+    assert engine.created == [store.stored_row(root_id), store.stored_row(bucket_id)]
+    assert engine.embedded == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dataset_model",
+    [{"model": "another-model"}, {"width": 3}],
+    ids=["another model of the same width", "the same name with another width"],
+)
+async def test_copy_writes_nothing_from_a_store_of_another_model(monkeypatch, dataset_model):
+    """Routing rows are scored with the deployment's model, so only its vectors are copied."""
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=2)
+    _patch(monkeypatch, engine, {dataset_id: []})
+    store = _reembedded_store({root_id: [1.0, 0.0]}, **dataset_model)
+
+    assert await copy_dataset_routes(dataset_id, store) == 0
+    assert engine.created == [] and store.retrieved == []
+
+
+@pytest.mark.asyncio
+async def test_copy_writes_nothing_into_a_collection_of_another_width(monkeypatch):
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=3)
+    _patch(monkeypatch, engine, {dataset_id: []})
+
+    assert await copy_dataset_routes(dataset_id, _reembedded_store({root_id: [1.0, 0.0]})) == 0
+    assert engine.created == []
+
+
+@pytest.mark.asyncio
+async def test_copy_on_an_adapter_without_raw_vector_writes_warns_and_moves_on(monkeypatch, caplog):
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=2)
+
+    async def no_raw_writes(collection_name, points, payload_schema=None):
+        raise NotImplementedError
+
+    engine.upsert_raw_vectors = no_raw_writes
+    _patch(monkeypatch, engine, {dataset_id: []})
+
+    with caplog.at_level("WARNING"):
+        assert await copy_dataset_routes(dataset_id, _reembedded_store({root_id: [1.0, 0.0]})) == 0
+    assert "cannot write precomputed vectors" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_copy_is_a_no_op_without_backend_access_control(monkeypatch):
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=2)
+    _patch(monkeypatch, engine, {dataset_id: []}, access_control=False)
+
+    assert await copy_dataset_routes(dataset_id, _reembedded_store({root_id: [1.0, 0.0]})) == 0
+    assert engine.created == []
+
+
 @pytest.mark.asyncio
 async def test_removing_a_dataset_deletes_its_root_and_every_bucket(monkeypatch):
     from cognee.modules.search.dataset_routing import remove_dataset_routes
@@ -778,7 +870,8 @@ async def test_routing_width_check_awaits_the_engines_vector_size():
         def __init__(self, stored):
             self.stored = stored
 
-        async def get_stored_vector_size(self):
+        async def get_collection_vector_size(self, collection_name):
+            assert collection_name == DATASET_ROUTE_COLLECTION
             return self.stored
 
     assert await routing_width_matches(Store(4)) is True

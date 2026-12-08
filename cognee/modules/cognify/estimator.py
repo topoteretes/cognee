@@ -34,6 +34,7 @@ from cognee.infrastructure.llm.config import get_llm_config
 from cognee.infrastructure.llm.prompts import read_query_prompt, render_prompt
 from cognee.infrastructure.llm.tokenizer.TikToken import TikTokenTokenizer
 from cognee.infrastructure.llm.utils import get_llm_tokenizer
+from cognee.modules.chunking.chunker_registry import chunker_for_document
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.cognify.config import get_cognify_config
 from cognee.modules.data.exceptions import DatasetNotFoundError
@@ -507,7 +508,9 @@ async def _chunks_from_data_items(
         if isinstance(document, (AudioDocument, ImageDocument)):
             skipped += 1
             continue
-        async for chunk in document.read(chunker_cls=chunker, max_chunk_size=chunk_size):
+        async for chunk in document.read(
+            chunker_cls=chunker_for_document(document, chunker), max_chunk_size=chunk_size
+        ):
             chunks.append(chunk)
     return chunks, skipped, skipped_dlt_chunks, skipped_code_items
 

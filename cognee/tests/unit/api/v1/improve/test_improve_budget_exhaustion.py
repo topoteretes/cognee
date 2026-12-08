@@ -442,9 +442,6 @@ def session_bridge(harness, monkeypatch):
     monkeypatch.setattr(
         run_tasks_module, "set_database_global_context_variables", _no_database_context
     )
-    monkeypatch.setattr(
-        run_tasks_module, "get_graph_engine", AsyncMock(return_value=SimpleNamespace())
-    )
 
     sessions = _FakeSessionManager()
     for module in (session_manager_module, extract_module, cognify_session_module):

@@ -1,6 +1,7 @@
 """BROAD's record store: documents as SQLite tables, queried read-only (SDK-324)."""
 
 import json
+import sqlite3
 
 import pytest
 
@@ -24,6 +25,24 @@ def store():
     records = RecordStore()
     yield records
     records.close()
+
+
+@pytest.mark.parametrize("provider", ["sqlite", "postgres"])
+def test_record_stores_are_private_in_memory_and_discarded_on_close(monkeypatch, provider):
+    monkeypatch.setenv("DB_PROVIDER", provider)
+    first, second = RecordStore(), RecordStore()
+    try:
+        assert first.connection.execute("PRAGMA database_list").fetchall() == [(0, "main", "")]
+        assert first.connection.execute("PRAGMA temp_store").fetchone() == (2,)
+        first.add_document("private.txt", "Only the first search can see this.")
+        assert first.run("SELECT COUNT(*) FROM lines")[1] == [(1,)]
+        assert second.run("SELECT COUNT(*) FROM lines")[1] == [(0,)]
+    finally:
+        first.close()
+        second.close()
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        first.connection.execute("SELECT 1")
 
 
 def test_delimited_json_markdown_and_mail_documents_are_records():
@@ -97,6 +116,49 @@ def test_only_one_read_only_select_runs(store):
 
 def test_norm_folds_case_and_accents():
     assert norm("  Ünal  ÖZTÜRK ") == "unal ozturk"
+
+
+def test_like_and_words_read_the_separators_between_two_words_as_the_same(store):
+    store.add_document(
+        "notes.txt",
+        "A long-term plan.\nA long term plan.\nRead and/or write.\n"
+        "Named in snake_case.\nPages 10\u201312.",
+    )
+
+    def lines(pattern: str) -> int:
+        return store.run(f"SELECT COUNT(*) FROM lines WHERE norm(text) LIKE '{pattern}'")[1][0][0]
+
+    assert lines("%long term plan%") == lines("%long-term plan%") == 2
+    assert lines("%and or%") == lines("%snake case%") == lines("%10-12%") == 1
+    assert lines("%longterm%") == 0  # the separator may change, not disappear
+    assert store.run("SELECT SUM(words(text, 'long term')) FROM lines")[1] == [(2,)]
+    assert store.run("SELECT COUNT(*) FROM lines WHERE text NOT LIKE '%long term%'")[1] == [(3,)]
+
+
+def test_a_separator_that_is_not_between_two_words_stays_itself(store):
+    store.add_document(
+        "notes.txt",
+        "Grade A- in maths.\nGrade A in art.\nDown -5 points.\nUp 5 points.\n"
+        "The mayor may stay.\nThe mayor spoke.",
+    )
+
+    def found(pattern: str) -> list[tuple]:
+        return store.run(f"SELECT text FROM lines WHERE norm(text) LIKE '{pattern}'")[1]
+
+    assert found("grade a-%") == [("Grade A- in maths.",)]
+    assert found("%-5%") == [("Down -5 points.",)]
+    assert found("% may %") == [("The mayor may stay.",)]  # a space at the edge is a space
+
+
+def test_like_keeps_its_wildcards_case_folding_and_nulls(store):
+    assert store.run(
+        "SELECT 'Cat' LIKE 'c_t', 'Cart' LIKE 'c_t', 'CART' LIKE 'c%t', "
+        "'a.b' LIKE 'axb', NULL LIKE 'a', 'a' LIKE NULL"
+    )[1] == [(1, 0, 1, 0, None, None)]
+    # With ESCAPE, SQLite's own LIKE runs: a literal percent sign, compared as written.
+    assert store.run("SELECT '50%' LIKE '50!%' ESCAPE '!', '50x' LIKE '50!%' ESCAPE '!'")[1] == [
+        (1, 0)
+    ]
 
 
 def test_the_schema_shows_how_a_text_is_laid_out(store):

@@ -158,7 +158,6 @@ If you'd rather run cognee-mcp in a container, you have two options:
       - `aws` - S3 storage support
       - `postgres` / `postgres-binary` - PostgreSQL database support
       - `neo4j` - Neo4j graph database support
-      - `neptune` - AWS Neptune support
       - `turso` - Turso vector/graph store support
       - `scraping` - Web scraping capabilities
       - `langchain` - LangChain integration
@@ -516,9 +515,9 @@ docker run \
 - `API_TOKEN`: Authentication token (optional, required if API has authentication enabled)
 
 **API Mode behavior:**
-The MCP server intentionally exposes only the memory API: `remember`, `recall`, and `forget` (plus the `cognify_status` progress check).
+The MCP server intentionally exposes only the memory API: `remember`, `recall`, and `forget` (plus the unadvertised `cognify_status` progress check and `improve`).
 In API mode these tools call the Cognee API server endpoints directly. Operational helpers such as
-`cognify`, `search`, `list_data`, `delete`, `prune`, `improve`, and document retrieval helpers are
+`cognify`, `search`, `list_data`, `delete`, `prune`, and document retrieval helpers are
 kept internal and are not exposed as MCP tools.
 
 ## 💻 Basic Usage
@@ -528,12 +527,13 @@ The MCP server exposes its functionality through tools. Call them from any MCP c
 
 ### Available Tools
 
-The MCP server exposes four tools (three memory tools pinned in `tools/list`, plus `cognify_status`):
+The MCP server exposes five tools (three memory tools pinned in `tools/list`, plus `cognify_status` and `improve`):
 
 - **remember**: Store data in memory. Pass `data` for text, or `filename` + `content_base64` to ingest an uploaded file (up to 10 MB). With `session_id`: fast session cache (text only). Without `session_id`: permanent graph memory
-- **recall**: Search memory with auto-routing. Searches session cache first when `session_id` is provided, then falls through to the permanent graph
+- **recall**: Search memory with auto-routing. Searches session cache first when `session_id` is provided, then falls through to the permanent graph. `only_context=True` returns the retrieved context instead of the answer. `retriever_specific_config` passes retriever options such as `max_subqueries` for `HYBRID_COMPLETION_DECOMPOSITION`; see [Recall defaults](#recall-defaults) for server-side defaults
 - **forget**: Delete memory by dataset name or id, a single data item by `data_id` (paired with its `dataset_id`, both shown by `recall` with `include_references=True`), or delete all owned memory with `everything=True`
 - **cognify_status**: Check the progress of background ingestion started by `remember(background=True)`. Unadvertised by default; discoverable via `search_tools` and callable by name
+- **improve**: Run the improve loop over a dataset and report each stage. With `session_ids` it writes those sessions into the graph. Pass `dataset_id` for a dataset shared with you, since a name resolves only among the datasets you own. With `run_in_background=True` it returns at once and the run goes on; its outcome is then only in the log. Unadvertised by default; discoverable via `search_tools` and callable by name
 
 ### Recall result summaries
 
@@ -562,17 +562,65 @@ The MCP content remains a single `TextContent` block. Text consumers can separat
 line one from the unchanged body with `text.partition("\n")`. Machine consumers
 can read `content[0]._meta["cognee/memory"]`, containing `count` and `state`.
 
-`state` is one of four values, one per action a caller can take:
+`state` is one of five values, one per action a caller can take:
 
 | state | meaning |
 | --- | --- |
 | `found` | memory contributed; `count` is how many entries |
 | `indexing` | ingestion is still running — retry shortly |
 | `build_failed` | ingestion failed — check `cognify_status` |
+| `ambiguous` | a `code_query` name matches several code nodes — call `explore` again with a listed candidate's `id` |
 | `none` | nothing to return |
 
 `indexing` additionally carries `completed`/`total` when the pipeline reports
 them. Tool errors retain their existing `Error:` response.
+
+### Recall defaults
+
+In chat apps the model writes the `recall` call itself and rarely sets more than the
+query. These server-side settings fill in what a call leaves out; anything the call
+sends wins. All are optional, and with none set `recall` behaves as before.
+
+| Variable | Used when the call sends no |
+| --- | --- |
+| `COGNEE_MCP_RECALL_SEARCH_TYPE` | `search_type` and no `session_id` (otherwise auto-routing) |
+| `COGNEE_MCP_RECALL_TOP_K` | `top_k` (otherwise 15) |
+| `COGNEE_MCP_RECALL_SYSTEM_PROMPT` / `_FILE` | `system_prompt` |
+| `COGNEE_MCP_RECALL_RETRIEVER_CONFIG` / `_FILE` | `retriever_specific_config` keys (merged; keys the call sends win) |
+| `COGNEE_MCP_RECALL_FRESH_SESSION=true` | `session_id`: the call gets a new session of its own instead of the default session |
+
+Without a `session_id`, a call runs in the default session, which every call made with the
+same API key shares, so earlier questions and answers come back as conversation history.
+`COGNEE_MCP_RECALL_FRESH_SESSION` keeps each such call separate. Leave it off when the
+assistant should build on earlier questions.
+
+For example, to answer every question with decomposition search and a planning prompt
+of your own:
+
+```bash
+COGNEE_MCP_RECALL_SEARCH_TYPE=HYBRID_COMPLETION_DECOMPOSITION
+COGNEE_MCP_RECALL_TOP_K=20
+COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE=/path/to/recall.json
+```
+
+```json
+{
+  "max_subqueries": 4,
+  "chunks_top_k": 20,
+  "entities_top_k": 20,
+  "facts_top_k": 20,
+  "decomposition_system_prompt_file": "decomposition_prompt.txt"
+}
+```
+
+`decomposition_system_prompt_file` is read relative to the JSON file and sent as
+`decomposition_system_prompt`. Keys the chosen search type does not read are ignored,
+so the defaults do not affect calls that ask for another search type. A setting that
+cannot be read is logged and skipped.
+
+The default search type is not applied to a call that sends a `session_id`: cognee
+reads the session cache only when no search type is given, so filling one in would
+turn off session recall for that caller.
 
 ### Tool surface (`COGNEE_MCP_TOOL_MODE`)
 
@@ -596,6 +644,7 @@ Search works well on natural-language queries. Every phrasing below returns its 
 |---|---|
 | "is my background ingestion finished?" | `cognify_status` |
 | "check the progress of a pipeline job" | `cognify_status` |
+| "write my session into the graph" | `improve` |
 
 The one thing to know when **adding** a tool: matching is purely lexical. FastMCP's BM25 tokenizer does no stemming and drops tools that score zero, so a query shares no credit with a word it doesn't literally contain. Multi-word queries paper over this (they usually contain some matching token), which is why the table above passes, but terse queries won't.
 
@@ -605,7 +654,7 @@ So: **write descriptions in the words an agent would use, including both singula
 
 By default, each MCP client gets its own auto-named dataset (e.g. Cursor → `cursor_vscode_memory`, Claude Code → `claude_code_memory`) so different agents don't share memory unintentionally. The dataset is created on demand the first time a client writes to it.
 
-`remember` and `cognify_status` route to the agent-scoped dataset when `dataset_name` is omitted (the internal `cognify`/`improve` helpers, which are not exposed as tools, do the same). Pass `dataset_name` explicitly to override (e.g. `dataset_name="main_dataset"` still works).
+`remember`, `cognify_status` and `improve` route to the agent-scoped dataset when `dataset_name` is omitted (the internal `cognify` helper, which is not exposed as a tool, does the same). Pass `dataset_name` explicitly to override (e.g. `dataset_name="main_dataset"` still works).
 
 To disable agent scoping and have all clients share `main_dataset` as the default, set in `.env`:
 
@@ -659,18 +708,20 @@ recall(query="What is the vault recovery phrase?", include_references=True)
 #
 #    Evidence:
 #    - chunk 1 of document text_<hash> (data_id: <uuid>, chunk_id: <uuid>): "The vault recovery phrase is ..."
-#      dataset: main_dataset (dataset_id=<uuid>)
+#      refs: data_id=<uuid>, dataset_id=<uuid>, document=text_<hash>
 forget(data_id="<uuid>", dataset_id="<uuid>")
 ```
 
 `include_references=True` shows the ids `forget` needs; without it the output is
-unchanged. The default answer cites its sources in an `Evidence:` block (best
-match first) and gets a `dataset:` line. CHUNKS, SUMMARIES, RAG and
-graph-completion hits get `refs: data_id=..., dataset_id=..., document=...`
-lines instead (at most five per hit, best match first). A chunk hit names the
-one item its text came from, while a graph-completion answer lists every item
-in its context, so use the default type or `search_type="CHUNKS"` to find one
-fact. Session hits are not stored data and carry no ids. With backend access
+unchanged. Every hit backed by stored data gets
+`refs: data_id=..., dataset_id=..., document=...` lines (at most five per hit,
+best match first), read from the hit's structured references. A chunk hit
+lists the one item its text came from, and the default answer the items its
+`Evidence:` block cites. A RAG or graph-completion answer lists every item in
+its context, and so does the default answer when it falls back to graph
+completion (for example when the dataset has no chunk index yet). To find one
+fact, use `search_type="CHUNKS"`. Session hits are not
+stored data and carry no ids. With backend access
 control off, ids are only shown when recall is scoped to a single dataset.
 
 `self_improvement` defaults to `True`; only an explicit `False` is forwarded, so
@@ -755,7 +806,7 @@ In order to use local cognee:
     #"cognee[postgres-binary,docs,neo4j] @ file:/path/to/your/cognee"
     ```
     Replace `/path/to/your/cognee` with the absolute path to your cognee checkout, and
-    comment out the released `"cognee[...]>=1.5.0,<2.0.0"` line directly below it —
+    comment out the released `"cognee[...]==1.6.12"` line directly below it —
     otherwise both requirements apply and uv resolves the published package instead.
 
 2. Install dependencies with uv in the mcp folder
