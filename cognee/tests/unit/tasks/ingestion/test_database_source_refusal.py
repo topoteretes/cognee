@@ -394,7 +394,7 @@ def test_other_drivers_are_pinned_by_the_url_host(address, pinned):
 def test_the_source_connects_to_the_checked_address(servers, monkeypatch):
     """The name is resolved once: what was checked is what the driver is handed.
     Real dlt and a real engine, stopped at the driver's connect."""
-    import psycopg2
+    psycopg2 = pytest.importorskip("psycopg2")
 
     connects = []
 
