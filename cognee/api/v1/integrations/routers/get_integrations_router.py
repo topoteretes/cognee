@@ -548,14 +548,14 @@ def _start_authorization(provider: str, user: User) -> tuple[str, str]:
         )
 
 
-async def _drop_staging_copy(provider: str, dataset_name: str, drop_dlt_dataset) -> None:
+async def _drop_staging_copy(provider: str, dataset_id: UUID, drop_dlt_dataset) -> None:
     """Drop the staging copy, waiting at most ``STAGING_DROP_WAIT_SECONDS``.
 
     A failure within the wait raises, so the owner is told. The drop is background work from
     the start, so whatever ends the wait (the timeout, a cancelled request) it still finishes,
     the shutdown drains it, and a failure is logged.
     """
-    drop = asyncio.ensure_future(drop_dlt_dataset(dataset_name))
+    drop = asyncio.ensure_future(drop_dlt_dataset(dataset_id))
     spawn_background(_finish(drop), description=f"{provider} staging copy drop on disconnect")
     try:
         await asyncio.wait_for(asyncio.shield(drop), timeout=STAGING_DROP_WAIT_SECONDS)
@@ -1672,10 +1672,13 @@ def get_integrations_router():
                 from cognee.modules.data.exceptions import DatasetNotFoundError
                 from cognee.tasks.ingestion.ingest_dlt_source import drop_dlt_dataset
 
+                # Staging is keyed by the dataset id, which only the deleted dataset names.
+                deleted_dataset_id = None
                 try:
                     try:
                         try:
-                            await forget(dataset=dataset_name, user=user)
+                            forgotten = await forget(dataset=dataset_name, user=user)
+                            deleted_dataset_id = UUID(forgotten["dataset_id"])
                         except DatasetNotFoundError:
                             pass  # nothing was synced yet, so there is no dataset to delete
                     finally:
@@ -1685,7 +1688,8 @@ def get_integrations_router():
                     # forget leaves dlt's staging copy, state and load packages, which hold
                     # every synced row's text: the next connect and sync would build every
                     # document again.
-                    await _drop_staging_copy(provider, dataset_name, drop_dlt_dataset)
+                    if deleted_dataset_id is not None:
+                        await _drop_staging_copy(provider, deleted_dataset_id, drop_dlt_dataset)
                 except HTTPException:
                     raise
                 except Exception:

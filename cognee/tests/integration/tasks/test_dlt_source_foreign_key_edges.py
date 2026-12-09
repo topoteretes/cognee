@@ -15,6 +15,7 @@ import logging
 import pathlib
 import sqlite3
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -335,11 +336,12 @@ async def test_a_source_does_not_inherit_the_keys_of_an_earlier_source(clean_env
     linked = _write_source_db(clean_env / "linked.sqlite", LINKED_SQL)
     unlinked = _write_source_db(clean_env / "unlinked.sqlite", UNLINKED_SQL)
 
+    dataset_id = uuid4()
     linked_rows = await ingest_dlt_source(
-        create_dlt_source_from_connection_string(f"sqlite:///{linked}"), "shop"
+        create_dlt_source_from_connection_string(f"sqlite:///{linked}"), "shop", dataset_id
     )
     unlinked_rows = await ingest_dlt_source(
-        create_dlt_source_from_connection_string(f"sqlite:///{unlinked}"), "shop"
+        create_dlt_source_from_connection_string(f"sqlite:///{unlinked}"), "shop", dataset_id
     )
 
     def orders_keys(rows):

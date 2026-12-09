@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import URL, text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -17,6 +18,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from cognee.infrastructure.databases.postgres.admin import (
     create_pg_database_if_not_exists,
     drop_pg_database_if_exists,
+    list_pg_databases_with_schema,
 )
 from cognee.infrastructure.databases.relational.config import get_relational_config
 from cognee.infrastructure.locks.loop_agnostic_lock import LoopAgnosticLock
@@ -63,19 +65,20 @@ def _staging_lock(key: str) -> LoopAgnosticLock:
 
 
 @asynccontextmanager
-async def _staging(pipeline_name: str, dataset_name: str) -> AsyncIterator[None]:
+async def _staging(pipeline_name: str, dlt_db_name: str) -> AsyncIterator[None]:
     """Exclusive use of one staging dataset and one dlt pipeline's working directory.
 
-    A staging dataset is one database every pipeline of that dataset loads into, and that
-    a drop removes. A pipeline's working directory is not safe for concurrent runs:
-    normalize's package cleanup deletes folders under the other run's feet. Runs on other
-    datasets and pipelines go on meanwhile, so a connector that waits on its provider
-    (Slack's rate limits) holds up only its own dataset. Taken dataset first, then pipeline,
-    by every caller: waiting for a busy dataset holds no pipeline, so a drop queued behind a
-    run never keeps the pipeline every CSV and database source shares.
+    A staging dataset is one database (``dlt_staging_db_name``) every pipeline of that
+    dataset loads into, and that a drop removes. A pipeline's working directory is not
+    safe for concurrent runs: normalize's package cleanup deletes folders under the other
+    run's feet. Runs on other datasets and pipelines go on meanwhile, so a connector that
+    waits on its provider (Slack's rate limits) holds up only its own dataset. Taken
+    dataset first, then pipeline, by every caller: waiting for a busy dataset holds no
+    pipeline, so a drop queued behind a run never keeps the pipeline every CSV and
+    database source shares.
     """
     async with (
-        _staging_lock(f"dataset:{dataset_name}"),
+        _staging_lock(f"dataset:{dlt_db_name}"),
         _staging_lock(f"pipeline:{pipeline_name}"),
     ):
         yield
@@ -166,6 +169,28 @@ def strip_nul_from_rows(dlt_source) -> None:
 VALID_WRITE_DISPOSITIONS = ("merge", "append", "replace")
 
 
+_STAGING_DB_PREFIX = "dlt_database_"
+# A staging database as ``dlt_staging_db_name`` names it. SQLite attaches its dataset
+# files as ``<name>__<dataset>`` and keeps side files as ``<name>-wal``.
+_ID_KEYED_STAGING_RE = re.compile(rf"^{_STAGING_DB_PREFIX}[0-9a-f]{{32}}($|__|-)")
+
+
+def dlt_staging_db_name(dataset_id: UUID) -> str:
+    """The staging database of one dataset: a Postgres database, or the SQLite file dlt
+    attaches its ``__<dataset>`` and ``__<dataset>_staging`` files to.
+
+    Keyed by the dataset id, never by its name: a name is unique only per owner, so two
+    users' ``main_dataset`` would stage same-named tables in one database and each would
+    read the other's rows back.
+    """
+    if not isinstance(dataset_id, UUID):
+        raise InvalidDLTArgumentError(
+            message="dlt ingestion needs the id (a UUID) of the dataset it stages for, "
+            f"got {type(dataset_id).__name__}."
+        )
+    return f"{_STAGING_DB_PREFIX}{dataset_id.hex}"
+
+
 def require_valid_write_disposition(write_disposition) -> None:
     if write_disposition not in VALID_WRITE_DISPOSITIONS:
         raise InvalidDLTArgumentError(
@@ -177,6 +202,7 @@ def require_valid_write_disposition(write_disposition) -> None:
 async def ingest_dlt_source(
     dlt_source,
     dataset_name: str,
+    dataset_id: UUID,
     primary_key: str | None = None,
     write_disposition: str | None = "replace",
     max_rows_per_table: int | None = None,
@@ -190,7 +216,11 @@ async def ingest_dlt_source(
 
     Parameters:
         dlt_source: The dlt resource or source to ingest.
-        dataset_name: The name of the dataset.
+        dataset_name: The name of the dataset. Names the dlt dataset inside the staging
+                      database (on Postgres its schema), so it stays part of a staged
+                      table's name.
+        dataset_id: The id of the dataset. Keys the staging database and the dlt
+                    pipeline, so datasets that share a name never share staging.
         primary_key: Optional primary key column name. If not provided, auto-detected
                      from schema or defaults to 'id' or first column.
         write_disposition: DLT write disposition. One of:
@@ -214,7 +244,7 @@ async def ingest_dlt_source(
     dataset_name = _to_safe_ident(dataset_name)
 
     relational_config = get_relational_config()
-    dlt_db_name = f"dlt_database_{dataset_name}"
+    dlt_db_name = dlt_staging_db_name(dataset_id)
 
     if relational_config.db_provider == "postgres":
         await create_pg_database_if_not_exists(
@@ -252,8 +282,8 @@ async def ingest_dlt_source(
 
     # The add pipeline processes items concurrently (two CSVs in one add() reach the
     # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
-    pipeline_name = pipeline_name_for_source(dlt_source, original_dataset_name)
-    async with _staging(pipeline_name, dataset_name):
+    pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
+    async with _staging(pipeline_name, dlt_db_name):
         pipeline = dlt.pipeline(
             pipeline_name=pipeline_name,
             destination=destination,
@@ -270,7 +300,7 @@ async def ingest_dlt_source(
         forgotten = getattr(dlt_source, FORGET_TABLE_ATTR, None)
         if forgotten:
             scope = forgotten.removeprefix(f"{original_dataset_name}.")
-            owner_name = pipeline_name_for_scope(scope, original_dataset_name)
+            owner_name = pipeline_name_for_scope(scope, dataset_id)
             try:
                 async with AsyncExitStack() as stack:
                     if owner_name != pipeline_name:
@@ -306,8 +336,9 @@ async def ingest_dlt_source(
             }
 
     # Scope the read-back to the tables this source actually loaded. The
-    # staging DB is shared per dataset, so it can still hold tables from other
-    # sources ingested earlier; reading those would leak rows across sources.
+    # staging DB is shared by the sources of one dataset, so it can still hold
+    # tables from other sources ingested earlier; reading those would leak rows
+    # across sources.
     # Completed jobs identify tables written this time; document sources also
     # reconcile their own retained tables on a zero-change run (above).
     loaded_tables: set = set(retained_tables)
@@ -902,21 +933,20 @@ def _key_value(row, key_columns: list[str]) -> str:
 _SAFE_IDENT_CHARS = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789_"}
 
 
-async def drop_dlt_dataset(dataset_name: str) -> None:
-    """Delete everything dlt keeps of ``dataset_name``, for a dataset deleted for good.
+async def drop_dlt_dataset(dataset_id: UUID) -> None:
+    """Delete everything dlt keeps of the dataset ``dataset_id``, for a dataset deleted for good.
 
     ``forget`` removes the documents, graph and vectors, not the staging copy: the staging
-    database (``dlt_database_<dataset>``, on SQLite with its attached ``__<dataset>`` and
+    database (``dlt_staging_db_name``, on SQLite with its attached ``__<dataset>`` and
     ``__<dataset>_staging`` files) and, under dlt's pipelines directory, the working
     directory of every pipeline that loaded into it (state, schemas and completed load
     packages, which hold the rendered text of every row). A later sync would read the
     staged rows back. Taken under the dataset's staging lock, so no dlt run is mid-write.
 
-    Staging is keyed by dataset name alone, not by owner or dataset id: datasets that
-    share a name (two users' ``main_dataset``, or names that differ only in characters
-    ``_to_safe_ident`` replaces) share one staging database and pipeline state, and this
-    drops it for all of them, sync cursors included. A caller must know no other dataset
-    of that name is still syncing.
+    Staging is keyed by dataset id, so another dataset of the same name keeps its staging
+    database, pipeline state and sync cursors. Staging written before it was keyed by id
+    (``dlt_database_<dataset name>``) may hold several owners' tables; it is deleted as a
+    whole on upgrade (``drop_name_keyed_dlt_staging``), never here.
 
     Sources with no pipeline scope (database and CSV sources) share the one
     ``ingest_dlt_source`` directory across datasets. It is removed only when its last
@@ -924,11 +954,10 @@ async def drop_dlt_dataset(dataset_name: str) -> None:
     """
     apply_dlt_runtime_defaults()
 
-    safe_name = _to_safe_ident(dataset_name)
-    db_name = f"dlt_database_{safe_name}"
+    db_name = dlt_staging_db_name(dataset_id)
     relational_config = get_relational_config()
     # The unscoped pipeline too: its directory is removed when its last load was here.
-    async with _staging(UNSCOPED_PIPELINE_NAME, safe_name):
+    async with _staging(UNSCOPED_PIPELINE_NAME, db_name):
         if relational_config.db_provider == "postgres":
             await drop_pg_database_if_exists(
                 db_name=db_name,
@@ -940,10 +969,10 @@ async def drop_dlt_dataset(dataset_name: str) -> None:
             staging_dir = None
         else:
             staging_dir = relational_config.db_path
-        await asyncio.to_thread(_delete_dlt_files, safe_name, db_name, staging_dir)
+        await asyncio.to_thread(_delete_dlt_files, db_name, staging_dir)
 
 
-def _delete_dlt_files(safe_name: str, db_name: str, staging_dir: str | None) -> None:
+def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
     """Remove a dataset's SQLite staging files (``staging_dir``) and pipeline directories."""
     import shutil
     from pathlib import Path
@@ -951,29 +980,106 @@ def _delete_dlt_files(safe_name: str, db_name: str, staging_dir: str | None) -> 
     from dlt.common.pipeline import get_dlt_pipelines_dir
 
     if staging_dir is not None:
-        # The database and the two datasets dlt attaches to it, under the name as given
-        # and as dlt normalizes it; never by prefix, which also matched a dataset whose
-        # name starts with this one (``<name>__other``).
-        from dlt.common.normalizers.naming.snake_case import NamingConvention
-
-        normalized = NamingConvention().normalize_identifier(safe_name)
-        files = {db_name}
-        for dataset in {safe_name, normalized}:
-            files |= {f"{db_name}__{dataset}", f"{db_name}__{dataset}_staging"}
-        for name in files:
-            Path(staging_dir, name).unlink(missing_ok=True)
+        # The database and every dataset dlt attached to it (``__<dataset>``,
+        # ``__<dataset>_staging``). The name ends in the dataset id, so the prefix matches
+        # no other dataset's files.
+        Path(staging_dir, db_name).unlink(missing_ok=True)
+        for attached in Path(staging_dir).glob(f"{db_name}__*"):
+            attached.unlink()
 
     # Only the directories pipeline_name_for_source names: dlt's pipelines directory is
-    # shared with the host's own pipelines, which may load into a dataset of this name.
+    # shared with the host's own pipelines. A pipeline's state names the destination it
+    # loads into, which get_dlt_destination names after the staging database.
     pipelines = Path(get_dlt_pipelines_dir())
     for pipeline_dir in pipelines.glob("ingest_dlt_*"):
         state_path = pipeline_dir / "state.json"
-        if state_path.is_file() and _pipeline_dataset(state_path) == safe_name:
+        if state_path.is_file() and _pipeline_destination(state_path) == db_name:
             shutil.rmtree(pipeline_dir)
 
 
-def _pipeline_dataset(state_path) -> str | None:
-    """The dataset a dlt pipeline loads into, or ``None`` for a state dlt did not write.
+async def drop_name_keyed_dlt_staging() -> list[str]:
+    """Delete the staging written before it was keyed by dataset id; the names deleted.
+
+    That staging was keyed by dataset name (``dlt_database_<dataset name>``), so one
+    database could hold the rows of every owner of that name. Nothing reads it any more:
+    each source stages again under its dataset id on its next sync. Deleted with it are
+    the pipeline directories that loaded into it, whose state holds their sync cursors.
+
+    On Postgres only a database that also holds a schema of the same name is dropped,
+    which is how this module laid staging out: the server is shared with databases that
+    are not cognee's. A dataset whose name is 32 hex characters is spelled like an
+    id-keyed database and keeps its old staging. Run under the migration lock, before
+    this process stages anything.
+    """
+    apply_dlt_runtime_defaults()
+
+    relational_config = get_relational_config()
+    credentials = {
+        "host": relational_config.db_host,
+        "port": relational_config.db_port,
+        "username": relational_config.db_username,
+        "password": relational_config.db_password,
+    }
+    deleted = []
+    if relational_config.db_provider == "postgres":
+        for db_name in await list_pg_databases_with_schema(_STAGING_DB_PREFIX, **credentials):
+            if not _ID_KEYED_STAGING_RE.match(db_name):
+                await drop_pg_database_if_exists(db_name=db_name, **credentials)
+                deleted.append(db_name)
+    elif relational_config.db_provider == "sqlite":
+        deleted += await asyncio.to_thread(
+            _delete_name_keyed_staging_files, relational_config.db_path
+        )
+    if dlt is not None:
+        deleted += await asyncio.to_thread(_delete_name_keyed_pipelines)
+    if deleted:
+        logger.info(
+            "Deleted %d dlt staging item(s) written before staging was keyed by dataset id: %s",
+            len(deleted),
+            ", ".join(deleted),
+        )
+    return deleted
+
+
+def _delete_name_keyed_staging_files(staging_dir: str) -> list[str]:
+    """Remove the SQLite staging files not named after a dataset id; their names."""
+    from pathlib import Path
+
+    deleted = []
+    for path in sorted(Path(staging_dir).glob(f"{_STAGING_DB_PREFIX}*")):
+        if path.is_file() and not _ID_KEYED_STAGING_RE.match(path.name):
+            path.unlink()
+            deleted.append(path.name)
+    return deleted
+
+
+def _delete_name_keyed_pipelines() -> list[str]:
+    """Remove cognee's pipeline directories whose state names no id-keyed staging database
+    (``get_dlt_destination`` names the destination after it); their names."""
+    import shutil
+    from pathlib import Path
+
+    from dlt.common.pipeline import get_dlt_pipelines_dir
+
+    deleted = []
+    for pipeline_dir in sorted(Path(get_dlt_pipelines_dir()).glob("ingest_dlt_*")):
+        state_path = pipeline_dir / "state.json"
+        if not state_path.is_file():
+            continue
+        try:
+            state = json.loads(state_path.read_text())
+        except (ValueError, OSError):
+            continue  # not a state dlt wrote: see _pipeline_destination
+        if not isinstance(state, dict) or "pipeline_name" not in state:
+            continue
+        if not _ID_KEYED_STAGING_RE.match(state.get("destination_name") or ""):
+            shutil.rmtree(pipeline_dir)
+            deleted.append(pipeline_dir.name)
+    return deleted
+
+
+def _pipeline_destination(state_path) -> str | None:
+    """The destination a dlt pipeline loads into, or ``None`` for a state dlt did not write.
 
     dlt writes its state atomically, so a file that cannot be read as a state object
     (truncated, not UTF-8, unreadable) is not a pipeline of ours and is skipped.
@@ -982,7 +1088,7 @@ def _pipeline_dataset(state_path) -> str | None:
         state = json.loads(state_path.read_text())
     except (ValueError, OSError):
         return None
-    return state.get("dataset_name") if isinstance(state, dict) else None
+    return state.get("destination_name") if isinstance(state, dict) else None
 
 
 def _to_safe_ident(s: str) -> str:

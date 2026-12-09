@@ -16,6 +16,8 @@ from cognee.tasks.ingestion.dlt_utils import (
 
 resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
 
+DATASET_ID = uuid4()
+
 
 def _resource(declares=None, document=True):
     dlt = pytest.importorskip("dlt")
@@ -58,7 +60,7 @@ async def test_write_disposition_passed_to_the_staging_run(declares, document, p
             _resource(declares, document),
             "dataset",
             SimpleNamespace(id=uuid4()),
-            dataset_id=uuid4(),
+            dataset_id=DATASET_ID,
             **kwargs,
         )
     assert ingest.await_args.kwargs["write_disposition"] == expected
@@ -136,7 +138,7 @@ async def test_invalid_disposition_is_refused_before_staging(document, invalid):
             _resource("merge", document),
             "dataset",
             SimpleNamespace(id=uuid4()),
-            dataset_id=uuid4(),
+            dataset_id=DATASET_ID,
             write_disposition=invalid,
         )
     ingest.assert_not_awaited()

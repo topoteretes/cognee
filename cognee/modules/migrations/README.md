@@ -27,6 +27,12 @@ last started); nothing gates on them. Revisions are the only gates.
 Steady state is cheap: an in-memory revision comparison per database, nothing
 opened, nothing written.
 
+After the two chains, under the same lock, `apply_all_migrations` deletes dlt
+staging written before it was keyed by dataset id
+(`ingest_dlt_source.drop_name_keyed_dlt_staging`): it is not a revision, it
+finds nothing once it has run, and a failure is logged and tried again on the
+next start.
+
 ## Operator commands (alembic-style)
 
 ```

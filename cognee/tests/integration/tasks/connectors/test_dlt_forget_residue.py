@@ -22,15 +22,29 @@ import cognee
 from cognee.tasks.ingestion.connectors import onenote_source
 from cognee.tests.unit.tasks.connectors.fake_onenote import Graph
 
-DATASET = f"forget_residue_{uuid.uuid4().hex[:8]}"  # one staging database per process
+DATASET = f"forget_residue_{uuid.uuid4().hex[:8]}"
 SECRET = "Zebracorpsecret"
-STAGING_DB = f"dlt_database_{DATASET}"
 PG = {
     "host": os.environ.get("TEST_POSTGRES_HOST", "localhost"),
     "port": 5432,
     "user": "cognee",
     "password": "cognee",
 }
+
+
+async def _dataset_id() -> uuid.UUID | None:
+    """The id of the test dataset, which keys its staging database and pipelines."""
+    from cognee.modules.data.methods import get_datasets_by_name
+    from cognee.modules.users.methods import get_default_user
+
+    datasets = await get_datasets_by_name(DATASET, (await get_default_user()).id)
+    return datasets[0].id if datasets else None
+
+
+async def _staging_db() -> str:
+    from cognee.tasks.ingestion.ingest_dlt_source import dlt_staging_db_name
+
+    return dlt_staging_db_name(await _dataset_id())
 
 
 async def _pg_admin(sql: str) -> None:
@@ -41,6 +55,19 @@ async def _pg_admin(sql: str) -> None:
         await conn.execute(sql)
     finally:
         await conn.close()
+
+
+async def _pg_staging_databases() -> set[str]:
+    import asyncpg
+
+    conn = await asyncpg.connect(database="postgres", **PG)
+    try:
+        rows = await conn.fetch(
+            r"select datname from pg_database where datname like 'dlt\_database\_%'"
+        )
+    finally:
+        await conn.close()
+    return {row["datname"] for row in rows}
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -64,6 +91,7 @@ async def backend(request, tmp_path, monkeypatch):
             if os.environ.get("TEST_POSTGRES_HOST"):
                 raise  # CI provides Postgres: a skip there would hide the half it exists for.
             pytest.skip(f"no Postgres on localhost:5432 ({type(error).__name__})")
+        staging_before = await _pg_staging_databases()
         cognee.config.set_relational_db_config(
             {
                 "db_provider": "postgres",
@@ -83,7 +111,9 @@ async def backend(request, tmp_path, monkeypatch):
     await cognee.prune.prune_system(metadata=True)
     if database:
         await _pg_admin(f'drop database if exists "{database}" with (force)')
-        await _pg_admin(f'drop database if exists "{STAGING_DB}" with (force)')
+        # Staging databases are named after dataset ids, which the prune just deleted.
+        for staging_db in await _pg_staging_databases() - staging_before:
+            await _pg_admin(f'drop database if exists "{staging_db}" with (force)')
 
 
 def _is_sqlite(path: Path) -> bool:
@@ -122,7 +152,7 @@ async def _holders(backend, token: str, only: str = "") -> list[str]:
     else:
         import asyncpg
 
-        conn = await asyncpg.connect(database=STAGING_DB, **PG)
+        conn = await asyncpg.connect(database=await _staging_db(), **PG)
         try:
             tables = await conn.fetch(
                 "select table_schema, table_name from information_schema.tables "
@@ -143,7 +173,7 @@ async def _state_rows(backend, table: str) -> int:
     """``_dlt_pipeline_state`` rows of the pipeline a table's sync runs under."""
     from cognee.tasks.ingestion.dlt_utils import pipeline_name_for_scope
 
-    pipeline = pipeline_name_for_scope(table, DATASET)
+    pipeline = pipeline_name_for_scope(table, await _dataset_id())
     kind, system_root, _ = backend
     if kind == "sqlite":
         total = 0
@@ -159,7 +189,7 @@ async def _state_rows(backend, table: str) -> int:
         return total
     import asyncpg
 
-    conn = await asyncpg.connect(database=STAGING_DB, **PG)
+    conn = await asyncpg.connect(database=await _staging_db(), **PG)
     try:
         return await conn.fetchval(
             f'select count(*) from "{DATASET}"._dlt_pipeline_state where pipeline_name = $1',
@@ -328,7 +358,9 @@ async def test_a_worker_that_kept_its_own_pipeline_directory_fetches_every_recor
     graph = _notebook()
     await _onenote_sync(graph, "onenote_x")
     assert _bodies_fetched(graph) == 6
-    pipeline_dir = Path(get_dlt_pipelines_dir()) / pipeline_name_for_scope("onenote_x", DATASET)
+    pipeline_dir = Path(get_dlt_pipelines_dir()) / pipeline_name_for_scope(
+        "onenote_x", await _dataset_id()
+    )
     shutil.copytree(pipeline_dir, tmp_path / "worker_b")  # worker B synced it before the forget
 
     await _forget(spelling)  # served by worker A
@@ -406,7 +438,9 @@ async def test_a_dotted_forget_works_on_a_pod_without_the_local_pipeline_directo
 
     await _merge_load("onenote_x", "page", tags=[{"name": f"tag {SECRET}"}])
     assert await _holders(backend, SECRET, "onenote_x")
-    shutil.rmtree(Path(get_dlt_pipelines_dir()) / pipeline_name_for_scope("onenote_x", DATASET))
+    shutil.rmtree(
+        Path(get_dlt_pipelines_dir()) / pipeline_name_for_scope("onenote_x", await _dataset_id())
+    )
 
     await _forget(f"{DATASET}.onenote_x")
 
@@ -425,7 +459,7 @@ async def test_a_dotted_forget_of_a_name_dlt_normalizes_keeps_only_the_cleared_s
     await _forget(f"{DATASET}.OneNote-X")
 
     assert await _state_rows(backend, "OneNote-X") == 1, pipeline_name_for_scope(
-        "OneNote-X", DATASET
+        "OneNote-X", await _dataset_id()
     )
     assert await _holders(backend, SECRET) == []
 

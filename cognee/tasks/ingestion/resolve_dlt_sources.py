@@ -234,6 +234,7 @@ async def resolve_dlt_sources(
         rows = await ingest_dlt_source(
             dlt_item,
             dataset_name,
+            dataset_id,
             primary_key=primary_key or "id",
             write_disposition=write_disposition
             if write_disposition_passed
@@ -261,6 +262,7 @@ async def resolve_dlt_sources(
         rows = await ingest_dlt_source(
             dlt_item,
             dataset_name,
+            dataset_id,
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
