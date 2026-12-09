@@ -417,7 +417,8 @@ async def add_data_points(
                 await _write_custom_edges()
 
         await _run_to_completion(
-            index_data_points(nodes_to_embed, vector_engine=vector_engine), _write_edges()
+            index_data_points(nodes_to_embed, vector_engine=vector_engine, text_in_graph=True),
+            _write_edges(),
         )
 
     if custom_edges:

@@ -66,8 +66,10 @@ from ..collection_vector_length import (
 from ..embeddings.EmbeddingGateway import EmbeddingGateway
 from ..exceptions import CollectionNotFoundError, PgvectorVersionError, SharedDatabasePruneError
 from ..models.ScoredResult import ScoredResult
+from ..payload_text_from_graph import TEXT_HASH, fill_text_from_graph, without_text
 from ..stored_vector_size import choose_stored_vector_size
 from ..vector_db_interface import VectorDBInterface, validate_raw_vector_points
+from .index_payload import compact_payload, rebuild_payload
 from .one_bit_index import HNSW_EF_CONSTRUCTION, HNSW_M, index_candidates, scan_settings
 from .serialize_data import serialize_data
 
@@ -979,9 +981,11 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         leaves the indexed column alone and can stay a HOT update.
         """
         table = f'"{collection_name}"'
+        stored, incoming = f"{table}.payload::jsonb", "EXCLUDED.payload::jsonb"
         return (
-            f"CASE WHEN {table}.payload::jsonb->'text' IS DISTINCT FROM "
-            f"EXCLUDED.payload::jsonb->'text' THEN EXCLUDED.vector ELSE {table}.vector END"
+            f"CASE WHEN {stored}->'text' IS DISTINCT FROM {incoming}->'text' "
+            f"OR {stored}->'{TEXT_HASH}' IS DISTINCT FROM {incoming}->'{TEXT_HASH}' "
+            f"THEN EXCLUDED.vector ELSE {table}.vector END"
         )
 
     @staticmethod
@@ -1081,7 +1085,13 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         wait=wait_exponential(multiplier=2, min=1, max=6),
         reraise=True,
     )
-    async def create_data_points(self, collection_name: str, data_points: list[DataPoint]):
+    async def create_data_points(
+        self,
+        collection_name: str,
+        data_points: list[DataPoint],
+        *,
+        text_in_graph_field: str | None = None,
+    ):
         """Upsert DataPoints into `collection_name`, merging belongs_to_set on conflict.
 
         Only the rows an upsert would write are embedded: a re-run over data already
@@ -1100,7 +1110,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             )
 
         length = await self._require_length(collection_name)
-        rows, texts = self._data_point_rows(data_points)
+        rows, texts = self._data_point_rows(data_points, text_in_graph_field)
 
         # Which rows would an upsert write at all? Asked in a short read of its own, on a
         # connection given back before the embedding request, so no transaction stays
@@ -1137,9 +1147,14 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             to_embed = await self._write_data_point_rows(collection_name, rows, vectors)
 
     @staticmethod
-    def _data_point_rows(data_points: list[DataPoint]) -> tuple[list[dict], dict[str, str]]:
+    def _data_point_rows(
+        data_points: list[DataPoint], text_in_graph_field: str | None = None
+    ) -> tuple[list[dict], dict[str, str]]:
         """One ``id``/``payload`` row per id, in ``_row_order``, and each id's text to
         embed (keyed by the id's text).
+
+        With ``text_in_graph_field`` a row keeps no copy of its text: a read takes it from
+        that field of the node (``payload_text_from_graph``).
 
         The same id twice would otherwise be two upserts of one row, and entity
         extraction may emit same-UUID5 rows in one batch. The last duplicate's payload
@@ -1153,7 +1168,9 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         for data_point in data_points:
             # Strip NUL bytes: the json column accepts \u0000 on insert, but
             # the payload::jsonb casts in search/merge queries reject it.
-            payload = sanitize_relational_payload(serialize_data(data_point.model_dump()))
+            payload = compact_payload(
+                sanitize_relational_payload(serialize_data(data_point.model_dump())), IndexSchema
+            )
             key = str(data_point.id)
             existing = rows_by_id.get(key)
             if existing is not None:
@@ -1162,8 +1179,10 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 if existing_tags or incoming_tags:
                     merged_tags = list(dict.fromkeys(list(existing_tags) + list(incoming_tags)))
                     payload = {**(payload or {}), "belongs_to_set": merged_tags}
-            rows_by_id[key] = {"id": data_point.id, "payload": payload}
             texts[key] = DataPoint.get_embeddable_data(data_point)
+            if text_in_graph_field is not None:
+                payload = without_text(payload, text_in_graph_field)
+            rows_by_id[key] = {"id": data_point.id, "payload": payload}
         rows = sorted(rows_by_id.values(), key=lambda row: _row_order(row["id"]))
         return rows, texts
 
@@ -1232,10 +1251,22 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         """Create the underlying index collection (table) for the given name/property pair."""
         await self.create_collection(f"{index_name}_{index_property_name}")
 
+    # The adapter can keep a node's text in the graph only (``VECTOR_PAYLOAD_SOURCE``).
+    supports_text_in_graph = True
+
     async def index_data_points(
-        self, index_name: str, index_property_name: str, data_points: list[DataPoint]
+        self,
+        index_name: str,
+        index_property_name: str,
+        data_points: list[DataPoint],
+        *,
+        text_in_graph: bool = False,
     ):
-        """Write index rows derived from `data_points` into the `{index}_{property}` table."""
+        """Write index rows derived from `data_points` into the `{index}_{property}` table.
+
+        With ``text_in_graph`` the rows are for nodes the graph holds, and keep no copy of
+        their text: it is read from the node's ``index_property_name`` field.
+        """
         await self.create_data_points(
             f"{index_name}_{index_property_name}",
             [
@@ -1255,6 +1286,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 )
                 for data_point in data_points
             ],
+            text_in_graph_field=index_property_name if text_in_graph else None,
         )
 
     async def get_table(self, collection_name: str) -> Table:
@@ -1396,7 +1428,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 )
             ).all()
             for row in rows:
-                payload = dict(row.payload or {})
+                payload = rebuild_payload(dict(row.payload or {}), IndexSchema)
                 updates = payload_updates[str(row.id)]
                 # Caller contract: the fields already exist in the payload. The
                 # JSON column would accept anything, so an unknown field would
@@ -1411,7 +1443,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 await session.execute(
                     PGVectorDataPoint.update()
                     .where(PGVectorDataPoint.c.id == row.id)
-                    .values(payload=payload)
+                    .values(payload=compact_payload(payload, IndexSchema))
                 )
             await session.commit()
 
@@ -1449,7 +1481,9 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 {
                     "id": row["id"],
                     "vector": shorten_vector(row["vector"], length),
-                    "payload": sanitize_relational_payload(serialize_data(row["payload"])),
+                    "payload": compact_payload(
+                        sanitize_relational_payload(serialize_data(row["payload"])), IndexSchema
+                    ),
                 }
                 for row in validate_raw_vector_points(points, vector_size, length).values()
             ),
@@ -1493,18 +1527,23 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 seen_ids.add(result.id)
                 unique_results.append(result)
 
-            return [
-                ScoredResult(
-                    id=parse_id(result.id),
-                    # pgvector hands a vector column back as a numpy array and a halfvec
-                    # one as a HalfVector; callers get floats.
-                    payload={**result.payload, "vector": _vector_values(result.vector)}
-                    if include_vector
-                    else result.payload,
-                    score=0,
-                )
-                for result in unique_results
-            ]
+            return await fill_text_from_graph(
+                [
+                    ScoredResult(
+                        id=parse_id(result.id),
+                        # pgvector hands a vector column back as a numpy array and a halfvec
+                        # one as a HalfVector; callers get floats.
+                        payload={
+                            **rebuild_payload(result.payload, IndexSchema),
+                            "vector": _vector_values(result.vector),
+                        }
+                        if include_vector
+                        else rebuild_payload(result.payload, IndexSchema),
+                        score=0,
+                    )
+                    for result in unique_results
+                ]
+            )
 
     async def score_by_ids(
         self, collection_name: str, data_point_ids: list[str], query_vector: list[float]
@@ -1733,7 +1772,9 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             vector_list.append(
                 {
                     "id": parse_id(str(vector.id)),
-                    "payload": vector.payload if include_payload else None,
+                    "payload": rebuild_payload(vector.payload, IndexSchema)
+                    if include_payload
+                    else None,
                     "_distance": vector.similarity,
                 }
             )
@@ -1748,14 +1789,16 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             vector_list[i]["score"] = float(vector_list[i]["_distance"])
 
         # Create and return ScoredResult objects
-        return [
-            ScoredResult(
-                id=row.get("id"),
-                payload=row.get("payload") if include_payload else None,
-                score=row.get("score"),
-            )
-            for row in vector_list
-        ]
+        return await fill_text_from_graph(
+            [
+                ScoredResult(
+                    id=row.get("id"),
+                    payload=row.get("payload") if include_payload else None,
+                    score=row.get("score"),
+                )
+                for row in vector_list
+            ]
+        )
 
     async def batch_search(
         self,
