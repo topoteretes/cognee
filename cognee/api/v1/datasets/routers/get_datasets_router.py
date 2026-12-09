@@ -141,6 +141,12 @@ class PipelineRunStatusWithProgress(BaseModel):
     stalled: bool | None = Field(default=None, examples=[False])
 
 
+class PipelineRunStatusWithError(BaseModel):
+    status: PipelineRunStatus
+    reason: str | None = None
+    error: str | None = None
+
+
 class DataItemProcessingStatusDTO(OutDTO):
     """One data item's completion state for the requested pipeline."""
 
@@ -875,11 +881,16 @@ def get_datasets_router() -> APIRouter:
 
     @router.get(
         "/status",
-        response_model=dict[str, PipelineRunStatus] | dict[str, dict[str, PipelineRunStatus]],
+        response_model=dict[str, PipelineRunStatus | PipelineRunStatusWithError]
+        | dict[str, dict[str, PipelineRunStatus | PipelineRunStatusWithError]],
     )
     async def get_dataset_status(
         datasets: StatusDatasetIdsQuery = [],
         pipelines: StatusPipelineNamesQuery = [],
+        include_error_detail: bool = Query(
+            False,
+            description="Include the stored error class and PII-scrubbed message for failed runs.",
+        ),
         user: User = Depends(get_authenticated_user),
     ):
         """
@@ -942,6 +953,7 @@ def get_datasets_router() -> APIRouter:
             datasets_statuses = await cognee_datasets.get_status(
                 [dataset.id for dataset in authorized_datasets],
                 pipeline_names=pipelines or None,
+                include_error_detail=include_error_detail,
             )
 
             return datasets_statuses

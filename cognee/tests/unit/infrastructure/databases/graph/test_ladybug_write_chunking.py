@@ -118,6 +118,34 @@ async def test_add_nodes_keeps_learned_properties_of_the_rows_it_updates():
 
 
 @pytest.mark.asyncio
+async def test_ladybug_capacity_preflight_names_graph_and_pool(tmp_path):
+    from cognee.modules.pipelines.exceptions import LadybugGraphCapacityError
+
+    graph_file = tmp_path / "graph.lbug"
+    graph_file.write_bytes(b"x" * 100)
+    adapter = object.__new__(LadybugAdapter)
+    adapter.db_path = str(graph_file)
+    adapter.kuzu_buffer_pool_size = 50
+
+    error = adapter.capacity_preflight_error("git-repository-prose")
+
+    assert isinstance(error, LadybugGraphCapacityError)
+    assert error.dataset_name == "git-repository-prose"
+    assert error.graph_file_size == 100
+    assert error.buffer_pool_size == 50
+
+
+@pytest.mark.asyncio
+async def test_add_nodes_skips_unchanged_node_set():
+    adapter = _adapter_with_mocked_writes(existing_rows=[("node-0", "n0", "Node", "{}")])
+
+    await adapter.add_nodes([SimpleNamespace(id="node-0", name="n0", type="Node")])
+
+    set_calls = [call for call in adapter.query.await_args_list if "SET n.name" in call.args[0]]
+    assert set_calls == []
+
+
+@pytest.mark.asyncio
 async def test_add_edges_keeps_learned_properties_of_the_rows_it_updates():
     import json
 
@@ -139,6 +167,22 @@ async def test_add_edges_keeps_learned_properties_of_the_rows_it_updates():
     }
     assert written[("from-0", "to-0")] == {"feedback_weight": 0.8, "edge_text": "new"}
     assert written[("from-1", "to-1")] == {"feedback_weight": 0.5}
+
+
+@pytest.mark.asyncio
+async def test_add_edges_skips_unchanged_edge_set():
+    import json
+
+    adapter = _adapter_with_mocked_writes(
+        existing_rows=[("from-0", "to-0", "relates_to", json.dumps({"edge_text": "same"}))]
+    )
+
+    await adapter.add_edges([("from-0", "to-0", "relates_to", {"edge_text": "same"})])
+
+    set_calls = [
+        call for call in adapter.query.await_args_list if "SET r.updated_at" in call.args[0]
+    ]
+    assert set_calls == []
 
 
 @pytest.mark.asyncio
@@ -303,6 +347,32 @@ async def test_edge_provenance_read_and_write_chunk_and_seek():
     assert adapter.query.await_count == 2
     write_query = adapter.query.await_args_list[0].args[0]
     assert "MATCH (a:Node {id: row.s})-[r:EDGE]->(b:Node {id: row.t})" in write_query
+
+
+@pytest.mark.asyncio
+async def test_one_more_owner_does_not_grow_a_row_provenance_value():
+    from uuid import uuid4
+
+    from cognee.infrastructure.databases.provenance import make_source_ref_key
+
+    adapter = _adapter_with_mocked_writes()
+    dataset_id = uuid4()
+    keys = [make_source_ref_key(dataset_id, uuid4()) for _ in range(10_000)]
+
+    await adapter._write_node_provenance(
+        [{"id": "hub", "refs": keys, "datasets": [], "runs": [], "run_refs": []}]
+    )
+
+    merge_calls = [
+        call for call in adapter.query.await_args_list if "MERGE (r:NodeSourceRef" in call.args[0]
+    ]
+    assert sum(len(call.args[1]["rows"]) for call in merge_calls) == 10_000
+    assert all(
+        len(str(row.get("source_ref_key", ""))) < 200
+        for call in merge_calls
+        for row in call.args[1]["rows"]
+    )
+    assert all("n.source_ref_keys" not in call.args[0] for call in adapter.query.await_args_list)
 
 
 @pytest.mark.asyncio

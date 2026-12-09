@@ -40,7 +40,13 @@ from cognee.shared.logging_utils import get_logger
 logger = get_logger()
 
 
-async def _fan_out_by_pipeline(dataset_ids: list[UUID], pipeline_names: list[str] | None, fetch):
+async def _fan_out_by_pipeline(
+    dataset_ids: list[UUID],
+    pipeline_names: list[str] | None,
+    fetch,
+    *,
+    include_error_detail: bool = False,
+):
     """Shared flat/nested shaping for get_status and get_progress.
 
     ``fetch`` is get_pipeline_status or get_pipeline_progress — only the
@@ -50,19 +56,31 @@ async def _fan_out_by_pipeline(dataset_ids: list[UUID], pipeline_names: list[str
     """
     # Backward-compatible default: cognify-only flat map.
     if not pipeline_names:
-        return await fetch(dataset_ids, pipeline_name="cognify_pipeline")
+        return await fetch(
+            dataset_ids,
+            pipeline_name="cognify_pipeline",
+            include_error_detail=include_error_detail,
+        )
 
     # Preserve order while removing duplicates.
     requested_pipelines = list(dict.fromkeys(pipeline_names))
 
     # For one pipeline, keep flat shape.
     if len(requested_pipelines) == 1:
-        return await fetch(dataset_ids, pipeline_name=requested_pipelines[0])
+        return await fetch(
+            dataset_ids,
+            pipeline_name=requested_pipelines[0],
+            include_error_detail=include_error_detail,
+        )
 
     # For multiple pipelines, return nested shape.
     statuses_by_dataset = {str(dataset_id): {} for dataset_id in dataset_ids}
     for pipeline_name in requested_pipelines:
-        pipeline_status = await fetch(dataset_ids, pipeline_name=pipeline_name)
+        pipeline_status = await fetch(
+            dataset_ids,
+            pipeline_name=pipeline_name,
+            include_error_detail=include_error_detail,
+        )
         for dataset_id, status in pipeline_status.items():
             statuses_by_dataset.setdefault(dataset_id, {})[pipeline_name] = status
 
@@ -387,8 +405,17 @@ class datasets:
         return await has_dataset_data(dataset.id)
 
     @staticmethod
-    async def get_status(dataset_ids: list[UUID], pipeline_names: list[str] | None = None) -> dict:
-        return await _fan_out_by_pipeline(dataset_ids, pipeline_names, get_pipeline_status)
+    async def get_status(
+        dataset_ids: list[UUID],
+        pipeline_names: list[str] | None = None,
+        include_error_detail: bool = False,
+    ) -> dict:
+        return await _fan_out_by_pipeline(
+            dataset_ids,
+            pipeline_names,
+            get_pipeline_status,
+            include_error_detail=include_error_detail,
+        )
 
     @staticmethod
     async def get_progress(

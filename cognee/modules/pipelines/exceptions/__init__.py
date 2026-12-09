@@ -4,4 +4,6 @@ from .exceptions import (
     AbandonedPipelineRunError,
     CancelledPipelineRunError,
     AfterRunHookError,
+    GraphStoreCapacityError,
+    LadybugGraphCapacityError,
 )

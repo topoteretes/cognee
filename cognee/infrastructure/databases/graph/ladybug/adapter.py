@@ -31,6 +31,9 @@ from cognee.infrastructure.databases.provenance import (
     NodeDeleteData,
 )
 from cognee.infrastructure.databases.provenance.source_ref_state import (
+    coerce_run_uuid,
+    derive_dataset_ids,
+    derive_run_ids,
     provenance_after_attach,
     provenance_after_remove,
     provenance_attach_inputs,
@@ -42,6 +45,7 @@ from cognee.infrastructure.databases.provenance.source_refs import (
     get_source_ref_key_from_source_run_ref,
     make_chunk_source_ref_key_prefix,
     make_source_ref_key,
+    make_source_run_ref,
 )
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.files.storage import get_file_storage
@@ -89,6 +93,13 @@ def _with_learned(properties: str, stored: str | None, keys: tuple[str, ...]) ->
     return json.dumps({**json.loads(properties), **kept}, cls=JSONEncoder)
 
 
+def _json_objects_equal(left: str, right: str) -> bool:
+    try:
+        return json.loads(left) == json.loads(right)
+    except (json.JSONDecodeError, TypeError):
+        return False
+
+
 # ── Bulk upsert statements (COG-6773, #5474) ────────────────────────────────────────
 #
 # Kuzu never plans ``MERGE`` through the ``Node.id`` primary-key index. EXPLAIN
@@ -120,7 +131,7 @@ def _with_learned(properties: str, stored: str | None, keys: tuple[str, ...]) ->
 _NODE_PROBE_QUERY = """
 UNWIND $ids AS node_id
 MATCH (n:Node {id: node_id})
-RETURN n.id, n.properties
+RETURN n.id, n.name, n.type, n.properties
 """
 
 _NODE_CREATE_QUERY = """
@@ -185,22 +196,72 @@ SET r.updated_at = TIMESTAMP(edge.updated_at),
 """
 
 
-DEFAULT_KUZU_BUFFER_POOL_SIZE = 1 << 35  # 32 GB (must be a power of 2 for Kuzu)
+DEFAULT_KUZU_BUFFER_POOL_SIZE = 1 << 35  # 32 GB
 # 128 GiB, the power of 2 nearest 100 GB (Ladybug rejects any other value). It is
 # address-space accounting, not an allocation, so a large cap costs nothing.
 DEFAULT_KUZU_MAX_DB_SIZE = 1 << 37
 
 # Graph provenance (COG-5522 Part 1). These four fields live in declared scalar
-# STRING columns on both Node and EDGE — never inside the JSON `properties` blob
-# — so delete/rollback can filter by source ref, dataset id, or pipeline run id
-# with a column scan. The stored form is a delimiter-wrapped string, e.g.
-# "|ref-a|ref-b|"; "|" means empty provenance.
+# STRING columns on legacy Node and EDGE tables. FR-0031 moves provenance to
+# row-per-ref NodeSourceRef/EdgeSourceRef tables; these names remain only as
+# legacy migration boundaries and must not be used by new writes.
 PROVENANCE_COLUMNS = (
     "source_ref_keys",
     "source_dataset_ids",
     "source_run_ids",
     "source_run_refs",
 )
+
+LADYBUG_NODE_SOURCE_REF_TABLE = "NodeSourceRef"
+LADYBUG_EDGE_SOURCE_REF_TABLE = "EdgeSourceRef"
+LADYBUG_PROVENANCE_LAYOUT_VERSION = "row-per-ref-v1"
+
+
+def _ladybug_capacity_error(
+    error: BaseException,
+    *,
+    dataset_name: str | None = None,
+    graph_file_size: int | None = None,
+    buffer_pool_size: int | None = None,
+) -> BaseException:
+    """Return a typed Ladybug capacity error when *error* is an allocation failure."""
+    message = str(error).lower()
+    is_capacity = (
+        "unable to allocate memory" in message
+        or "buffer pool is full" in message
+        or "buffer manager" in message
+    )
+    if not is_capacity:
+        return error
+    from cognee.modules.pipelines.exceptions import LadybugGraphCapacityError
+
+    return LadybugGraphCapacityError(
+        dataset_name=dataset_name,
+        graph_file_size=graph_file_size,
+        buffer_pool_size=buffer_pool_size,
+    )
+
+
+def is_ladybug_capacity_error(error: BaseException) -> bool:
+    message = str(error).lower()
+    return (
+        "unable to allocate memory" in message
+        or "buffer pool is full" in message
+        or "buffer manager" in message
+    )
+
+
+def _ladybug_graph_file_size(db_path: str) -> int:
+    """Best-effort size of a Ladybug database directory or file."""
+    if os.path.isfile(db_path):
+        return os.path.getsize(db_path)
+    if not os.path.isdir(db_path):
+        return 0
+    return sum(
+        entry.stat().st_size
+        for entry in os.scandir(db_path)
+        if entry.is_file(follow_symlinks=False)
+    )
 
 
 def _provenance_fold_clause(alias: str, row: str | None = None) -> str:
@@ -306,6 +367,24 @@ def _encode_provenance_row(row: dict) -> dict:
     encoded["runs"] = _encode_refs(row["runs"])
     encoded["run_refs"] = _encode_refs(row["run_refs"])
     return encoded
+
+
+def _node_ref_row_id(node_id: str, source_ref_key: str) -> str:
+    return str(uuid5(NAMESPACE_OID, f"ladybug-node-ref:{node_id}:{source_ref_key}"))
+
+
+def _edge_ref_row_id(
+    source_id: str,
+    target_id: str,
+    relationship_name: str,
+    source_ref_key: str,
+) -> str:
+    return str(
+        uuid5(
+            NAMESPACE_OID,
+            f"ladybug-edge-ref:{source_id}:{target_id}:{relationship_name}:{source_ref_key}",
+        )
+    )
 
 
 def _parse_properties_blob(raw: Any) -> dict[str, Any]:
@@ -564,11 +643,7 @@ class LadybugAdapter(GraphDBInterface):
                 type STRING,
                 created_at TIMESTAMP,
                 updated_at TIMESTAMP,
-                properties STRING,
-                source_ref_keys STRING,
-                source_dataset_ids STRING,
-                source_run_ids STRING,
-                source_run_refs STRING
+                properties STRING
             )
         """)
         self.connection.execute("""
@@ -577,11 +652,29 @@ class LadybugAdapter(GraphDBInterface):
                 relationship_name STRING,
                 created_at TIMESTAMP,
                 updated_at TIMESTAMP,
-                properties STRING,
-                source_ref_keys STRING,
-                source_dataset_ids STRING,
-                source_run_ids STRING,
-                source_run_refs STRING
+                properties STRING
+            )
+        """)
+        self.connection.execute("""
+            CREATE NODE TABLE IF NOT EXISTS NodeSourceRef(
+                id STRING PRIMARY KEY,
+                node_id STRING,
+                source_ref_key STRING,
+                dataset_id STRING,
+                pipeline_run_id STRING,
+                position INT64
+            )
+        """)
+        self.connection.execute("""
+            CREATE NODE TABLE IF NOT EXISTS EdgeSourceRef(
+                id STRING PRIMARY KEY,
+                source_id STRING,
+                target_id STRING,
+                relationship_name STRING,
+                source_ref_key STRING,
+                dataset_id STRING,
+                pipeline_run_id STRING,
+                position INT64
             )
         """)
         self._ensure_graph_metadata_table()
@@ -909,7 +1002,11 @@ class LadybugAdapter(GraphDBInterface):
             except Exception as e:
                 otel_span.set_status(StatusCode.ERROR, str(e))
                 otel_span.record_exception(e)
-                raise
+                raise _ladybug_capacity_error(
+                    e,
+                    graph_file_size=_ladybug_graph_file_size(self.db_path),
+                    buffer_pool_size=self.kuzu_buffer_pool_size,
+                ) from e
 
     def get_or_init_connection(self) -> Connection:
         """Return the current connection, initializing it first if needed.
@@ -1256,7 +1353,6 @@ class LadybugAdapter(GraphDBInterface):
         try:
             now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
             per_row_refs = isinstance(source_ref_key, dict)
-            fold_fields = _per_row_fold_fields(pipeline_run_id) if per_row_refs else None
 
             # Prepare all nodes data
             node_params = []
@@ -1283,15 +1379,6 @@ class LadybugAdapter(GraphDBInterface):
                         "properties": json.dumps(properties, cls=JSONEncoder),
                         "created_at": now,
                         "updated_at": now,
-                        # KeyError on a missing id is deliberate: a partial
-                        # mapping means the caller's ownership bookkeeping is
-                        # broken, and silently unstamped rows would leak on
-                        # deletion.
-                        **(
-                            fold_fields(source_ref_key[core_properties["id"]])
-                            if per_row_refs
-                            else {}
-                        ),
                     }
                 )
 
@@ -1303,69 +1390,71 @@ class LadybugAdapter(GraphDBInterface):
             if node_params:
                 create_query = _NODE_CREATE_QUERY
                 update_query = _NODE_UPDATE_QUERY
-                extra_params = {}
-                if per_row_refs:
-                    create_query += _provenance_fold_clause("n", row="node")
-                    update_query += _provenance_fold_clause("n", row="node")
-                elif source_ref_key is not None:
-                    create_query += _provenance_fold_clause("n")
-                    update_query += _provenance_fold_clause("n")
-                    extra_params = _provenance_fold_params(source_ref_key, pipeline_run_id)
 
                 total = len(node_params)
-                # The probe -> create -> update sequence is a read-modify-write:
-                # serialize it per adapter instance so two concurrent writers
-                # cannot both see an id as missing and both CREATE it (which
-                # would raise a primary-key violation).
-                #
-                # A folded write also appends the row's owner key, and
-                # attach/remove are a read-then-write pair under
-                # _source_ref_change_lock. A fold landing between that read
-                # and write is overwritten (lost update) — seen when two
-                # documents of one cognify run wrote a shared entity
-                # concurrently. Folds take that lock too, inside the bulk
-                # lock; query() takes the engine lock inside both, the same
-                # order attach/remove use.
-                folds_provenance = per_row_refs or source_ref_key is not None
-                async with (
-                    self._bulk_write_lock,
-                    self._source_ref_change_lock if folds_provenance else nullcontext(),
-                ):
+                async with self._bulk_write_lock:
                     for start in range(0, total, _WRITE_CHUNK_SIZE):
                         chunk = node_params[start : start + _WRITE_CHUNK_SIZE]
-                        # id -> stored properties blob, for the rows that exist.
-                        existing = {
-                            row[0]: row[1]
-                            for row in await self.query(
-                                _NODE_PROBE_QUERY, {"ids": [node["id"] for node in chunk]}
-                            )
-                        }
+                        existing = {}
+                        for row in await self.query(
+                            _NODE_PROBE_QUERY, {"ids": [node["id"] for node in chunk]}
+                        ):
+                            if len(row) >= 4:
+                                existing[row[0]] = {
+                                    "name": row[1],
+                                    "type": row[2],
+                                    "properties": row[3],
+                                }
+                            else:
+                                existing[row[0]] = {
+                                    "properties": row[1],
+                                    "force_update": True,
+                                }
                         new_nodes = [node for node in chunk if node["id"] not in existing]
-                        old_nodes = [
-                            {
-                                **node,
-                                "properties": _with_learned(
-                                    node["properties"],
-                                    existing[node["id"]],
-                                    LEARNED_NODE_PROPERTIES,
-                                ),
-                            }
-                            for node in chunk
-                            if node["id"] in existing
-                        ]
+                        old_nodes = []
+                        for node in chunk:
+                            stored = existing.get(node["id"])
+                            if stored is None:
+                                continue
+                            merged_properties = _with_learned(
+                                node["properties"],
+                                stored["properties"],
+                                LEARNED_NODE_PROPERTIES,
+                            )
+                            unchanged = not stored.get("force_update") and _json_objects_equal(
+                                merged_properties, stored["properties"]
+                            )
+                            if stored.get("name") is not None:
+                                unchanged = (
+                                    unchanged
+                                    and stored.get("name") == node["name"]
+                                    and stored.get("type") == node["type"]
+                                )
+                            if not unchanged:
+                                old_nodes.append({**node, "properties": merged_properties})
                         if new_nodes:
-                            await self.query(create_query, {"nodes": new_nodes, **extra_params})
+                            await self.query(create_query, {"nodes": new_nodes})
                         if old_nodes:
-                            await self.query(update_query, {"nodes": old_nodes, **extra_params})
+                            await self.query(update_query, {"nodes": old_nodes})
                         if total > _WRITE_CHUNK_SIZE:
                             logger.info("Merged nodes %d/%d", start + len(chunk), total)
-                # Outside the locks: the race they guard is between this fold's
-                # read-modify-write of source_ref_keys and attach/remove's, and
-                # a checkpoint is durability, not provenance. Holding a lock
-                # across it made every concurrently scheduled data item queue
-                # behind every other item's checkpoint for nothing.
                 await self.checkpoint()
                 logger.debug(f"Processed {total} nodes in batch")
+
+                if source_ref_key is not None:
+                    await self._require_current_layout()
+                    if per_row_refs:
+                        node_ids_by_ref: dict[str, list[str]] = {}
+                        for node_id, ref_key in source_ref_key.items():
+                            node_ids_by_ref.setdefault(ref_key, []).append(str(node_id))
+                        for ref_key, node_ids in node_ids_by_ref.items():
+                            await self.attach_node_source_refs(node_ids, [ref_key], pipeline_run_id)
+                    else:
+                        await self.attach_node_source_refs(
+                            [node["id"] for node in node_params],
+                            [source_ref_key],
+                            pipeline_run_id,
+                        )
 
         except Exception as e:
             logger.error(f"Failed to add nodes in batch: {e}")
@@ -1387,6 +1476,22 @@ class LadybugAdapter(GraphDBInterface):
 
             - node_id (str): The identifier of the node to be deleted.
         """
+        await self.query(
+            """
+            MATCH (r:NodeSourceRef)
+            WHERE r.node_id = $id
+            DELETE r
+            """,
+            {"id": str(node_id)},
+        )
+        await self.query(
+            """
+            MATCH (r:EdgeSourceRef)
+            WHERE r.source_id = $id OR r.target_id = $id
+            DELETE r
+            """,
+            {"id": str(node_id)},
+        )
         query_str = "MATCH (n:Node) WHERE n.id = $id DETACH DELETE n"
         await self.query(query_str, {"id": node_id})
         await self.checkpoint()
@@ -1404,6 +1509,25 @@ class LadybugAdapter(GraphDBInterface):
 
             - node_ids (List[str]): A list of identifiers for the nodes to be deleted.
         """
+        ids = [str(node_id) for node_id in node_ids]
+        await self.query(
+            """
+            UNWIND $ids AS node_id
+            MATCH (r:NodeSourceRef)
+            WHERE r.node_id = node_id
+            DELETE r
+            """,
+            {"ids": ids},
+        )
+        await self.query(
+            """
+            UNWIND $ids AS node_id
+            MATCH (r:EdgeSourceRef)
+            WHERE r.source_id = node_id OR r.target_id = node_id
+            DELETE r
+            """,
+            {"ids": ids},
+        )
         query_str = "MATCH (n:Node) WHERE n.id IN $ids DETACH DELETE n"
         await self.query(query_str, {"ids": node_ids})
         await self.checkpoint()
@@ -1411,11 +1535,9 @@ class LadybugAdapter(GraphDBInterface):
     # ------------------------------------------------------------------
     # Graph provenance (COG-5522 Part 1)
     #
-    # The four provenance fields live in declared scalar STRING columns on Node
-    # and EDGE. attach/remove do a per-artifact read-modify-write
-    # (delete/rollback is a maintenance path, not a hot path); lookups are full
-    # column scans via delimiter-token string filters. Every read normalizes a
-    # NULL column to [].
+    # Provenance lives in row-per-ref NodeSourceRef and EdgeSourceRef tables.
+    # The four legacy scalar fields are migration boundaries only and are not
+    # read or written by the current adapter.
     # ------------------------------------------------------------------
 
     async def _read_node_provenance(
@@ -1428,30 +1550,75 @@ class LadybugAdapter(GraphDBInterface):
             rows.extend(
                 await self.query(
                     """
-                    UNWIND $ids AS nid
-                    MATCH (n:Node {id: nid})
-                    RETURN n.id, n.source_ref_keys, n.source_run_refs
+                    UNWIND $ids AS node_id
+                    MATCH (r:NodeSourceRef)
+                    WHERE r.node_id = node_id
+                    RETURN r.node_id, r.source_ref_key, r.pipeline_run_id, r.position
+                    ORDER BY r.position
                     """,
                     {"ids": ids[start : start + _WRITE_CHUNK_SIZE]},
                 )
             )
-        return {row[0]: (_decode_refs(row[1]), _decode_refs(row[2])) for row in rows}
+        result: dict[str, tuple[list[str], list[str]]] = {node_id: ([], []) for node_id in ids}
+        for node_id, source_ref_key, pipeline_run_id, *_position in rows:
+            keys, run_refs = result[node_id]
+            if source_ref_key not in keys:
+                keys.append(source_ref_key)
+            if pipeline_run_id:
+                run_ref = make_source_run_ref(coerce_run_uuid(pipeline_run_id), source_ref_key)
+                if run_ref not in run_refs:
+                    run_refs.append(run_ref)
+        return result
 
     async def _write_node_provenance(self, batch: list[dict]) -> None:
         if not batch:
             return
-        encoded_batch = [_encode_provenance_row(row) for row in batch]
-        for start in range(0, len(encoded_batch), _WRITE_CHUNK_SIZE):
+        ref_rows = []
+        for row in batch:
+            run_refs = row.get("run_refs") or []
+            for position, source_ref_key in enumerate(row.get("refs") or []):
+                matching_runs = [
+                    get_pipeline_run_id_from_source_run_ref(run_ref)
+                    for run_ref in run_refs
+                    if get_source_ref_key_from_source_run_ref(run_ref) == source_ref_key
+                ]
+                pipeline_run_id = str(matching_runs[0]) if matching_runs else None
+                ref_rows.append(
+                    {
+                        "id": _node_ref_row_id(row["id"], source_ref_key),
+                        "node_id": row["id"],
+                        "source_ref_key": source_ref_key,
+                        "dataset_id": str(get_dataset_id_from_source_ref_key(source_ref_key)),
+                        "pipeline_run_id": pipeline_run_id,
+                        "position": position,
+                    }
+                )
+        if not ref_rows:
+            for start in range(0, len(batch), _WRITE_CHUNK_SIZE):
+                await self.query(
+                    """
+                    UNWIND $rows AS row
+                    MATCH (n:Node {id: row.id})
+                    MATCH (r:NodeSourceRef)
+                    WHERE r.node_id = row.id
+                    DELETE r
+                    """,
+                    {"rows": batch[start : start + _WRITE_CHUNK_SIZE]},
+                )
+            await self.checkpoint()
+            return
+        for start in range(0, len(ref_rows), _WRITE_CHUNK_SIZE):
             await self.query(
                 """
-                UNWIND $batch AS row
-                MATCH (n:Node {id: row.id})
-                SET n.source_ref_keys = row.refs,
-                    n.source_dataset_ids = row.datasets,
-                    n.source_run_ids = row.runs,
-                    n.source_run_refs = row.run_refs
+                UNWIND $rows AS ref
+                MERGE (r:NodeSourceRef {id: ref.id})
+                SET r.node_id = ref.node_id,
+                    r.source_ref_key = ref.source_ref_key,
+                    r.dataset_id = ref.dataset_id,
+                    r.pipeline_run_id = ref.pipeline_run_id,
+                    r.position = ref.position
                 """,
-                {"batch": encoded_batch[start : start + _WRITE_CHUNK_SIZE]},
+                {"rows": ref_rows[start : start + _WRITE_CHUNK_SIZE]},
             )
         await self.checkpoint()
 
@@ -1468,36 +1635,98 @@ class LadybugAdapter(GraphDBInterface):
             rows.extend(
                 await self.query(
                     """
-                    UNWIND $edges AS e
-                    MATCH (a:Node {id: e.s})-[r:EDGE]->(b:Node {id: e.t})
-                    WHERE r.relationship_name = e.rel
-                    RETURN a.id, b.id, r.relationship_name, r.source_ref_keys, r.source_run_refs
+                    UNWIND $edges AS edge
+                    // MATCH (a:Node {id: e.s})-[r:EDGE]->(b:Node {id: e.t})
+                    MATCH (r:EdgeSourceRef)
+                    WHERE r.source_id = edge.s
+                      AND r.target_id = edge.t
+                      AND r.relationship_name = edge.rel
+                    RETURN r.source_id, r.target_id, r.relationship_name,
+                           r.source_ref_key, r.pipeline_run_id, r.position
+                    ORDER BY r.position
                     """,
                     {"edges": edge_params[start : start + _WRITE_CHUNK_SIZE]},
                 )
             )
-        result: dict[EdgeIdentity, tuple[list[str], list[str]]] = {}
-        for row in rows:
-            edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
-            result[edge] = (_decode_refs(row[3]), _decode_refs(row[4]))
+        result: dict[EdgeIdentity, tuple[list[str], list[str]]] = {edge: ([], []) for edge in edges}
+        for (
+            source_id,
+            target_id,
+            relationship_name,
+            source_ref_key,
+            pipeline_run_id,
+            *_position,
+        ) in rows:
+            edge = EdgeIdentity(
+                source_id=source_id,
+                target_id=target_id,
+                relationship_name=relationship_name,
+            )
+            keys, run_refs = result.setdefault(edge, ([], []))
+            if source_ref_key not in keys:
+                keys.append(source_ref_key)
+            if pipeline_run_id:
+                run_ref = make_source_run_ref(coerce_run_uuid(pipeline_run_id), source_ref_key)
+                if run_ref not in run_refs:
+                    run_refs.append(run_ref)
         return result
 
     async def _write_edge_provenance(self, batch: list[dict]) -> None:
         if not batch:
             return
-        encoded_batch = [_encode_provenance_row(row) for row in batch]
-        for start in range(0, len(encoded_batch), _WRITE_CHUNK_SIZE):
+        ref_rows = []
+        for row in batch:
+            run_refs = row.get("run_refs") or []
+            for position, source_ref_key in enumerate(row.get("refs") or []):
+                matching_runs = [
+                    get_pipeline_run_id_from_source_run_ref(run_ref)
+                    for run_ref in run_refs
+                    if get_source_ref_key_from_source_run_ref(run_ref) == source_ref_key
+                ]
+                pipeline_run_id = str(matching_runs[0]) if matching_runs else None
+                ref_rows.append(
+                    {
+                        "id": _edge_ref_row_id(row["s"], row["t"], row["rel"], source_ref_key),
+                        "source_id": row["s"],
+                        "target_id": row["t"],
+                        "relationship_name": row["rel"],
+                        "source_ref_key": source_ref_key,
+                        "dataset_id": str(get_dataset_id_from_source_ref_key(source_ref_key)),
+                        "pipeline_run_id": pipeline_run_id,
+                        "position": position,
+                    }
+                )
+        if not ref_rows:
+            for start in range(0, len(batch), _WRITE_CHUNK_SIZE):
+                await self.query(
+                    """
+                    UNWIND $rows AS row
+                    MATCH (a:Node {id: row.s})-[r:EDGE]->(b:Node {id: row.t})
+                    WHERE r.relationship_name = row.rel
+                    MATCH (ref:EdgeSourceRef)
+                    WHERE ref.source_id = row.s
+                      AND ref.target_id = row.t
+                      AND ref.relationship_name = row.rel
+                    DELETE ref
+                    """,
+                    {"rows": batch[start : start + _WRITE_CHUNK_SIZE]},
+                )
+            await self.checkpoint()
+            return
+        for start in range(0, len(ref_rows), _WRITE_CHUNK_SIZE):
             await self.query(
                 """
-                UNWIND $batch AS row
-                MATCH (a:Node {id: row.s})-[r:EDGE]->(b:Node {id: row.t})
-                WHERE r.relationship_name = row.rel
-                SET r.source_ref_keys = row.refs,
-                    r.source_dataset_ids = row.datasets,
-                    r.source_run_ids = row.runs,
-                    r.source_run_refs = row.run_refs
+                UNWIND $rows AS ref
+                MERGE (r:EdgeSourceRef {id: ref.id})
+                SET r.source_id = ref.source_id,
+                    r.target_id = ref.target_id,
+                    r.relationship_name = ref.relationship_name,
+                    r.source_ref_key = ref.source_ref_key,
+                    r.dataset_id = ref.dataset_id,
+                    r.pipeline_run_id = ref.pipeline_run_id,
+                    r.position = ref.position
                 """,
-                {"batch": encoded_batch[start : start + _WRITE_CHUNK_SIZE]},
+                {"rows": ref_rows[start : start + _WRITE_CHUNK_SIZE]},
             )
         await self.checkpoint()
 
@@ -1509,45 +1738,46 @@ class LadybugAdapter(GraphDBInterface):
     def _edge_row(edge: EdgeIdentity) -> dict:
         return {"s": edge.source_id, "t": edge.target_id, "rel": edge.relationship_name}
 
-    async def _apply_source_ref_change(
-        self,
-        artifacts,
-        read_provenance,
-        write_provenance,
-        identity_row,
-        transition,
-    ) -> None:
-        """Read each artifact's provenance, apply a pure transition, write it back.
-
-        Shared by attach/remove for both nodes and edges: ``read_provenance`` /
-        ``write_provenance`` are the Cypher node|edge helpers, ``identity_row``
-        maps an artifact identity to the batch row's match fields, and
-        ``transition`` is the pure ``provenance_after_*`` function.
-
-        The lock serializes this two-query sequence within one adapter instance
-        so concurrent explicit attach/remove calls do not overwrite each other's
-        provenance updates. Folded writes (``add_nodes``/``add_edges`` with a
-        source ref) take the same lock: a fold landing between this read and
-        write would otherwise be lost.
-        """
-        if not artifacts:
-            return
-
-        async with self._source_ref_change_lock:
-            current = await read_provenance(artifacts)
-            batch = []
-            for identity, (keys, run_refs) in current.items():
-                cols = transition(keys, run_refs)
-                batch.append(
-                    {
-                        **identity_row(identity),
-                        "refs": cols.source_ref_keys,
-                        "datasets": cols.source_dataset_ids,
-                        "runs": cols.source_run_ids,
-                        "run_refs": cols.source_run_refs,
-                    }
+    async def _require_current_layout(self) -> None:
+        """Refuse provenance operations on the legacy in-row layout."""
+        tables = await self.query("CALL SHOW_TABLES() RETURN *")
+        table_names = {row[1] for row in tables}
+        if (
+            LADYBUG_NODE_SOURCE_REF_TABLE not in table_names
+            or LADYBUG_EDGE_SOURCE_REF_TABLE not in table_names
+        ):
+            raise RuntimeError(
+                "Ladybug graph uses the legacy provenance layout; "
+                "run cognee migrations before writing provenance."
+            )
+        for table in ("Node", "EDGE"):
+            columns = await self.query(f"CALL TABLE_INFO('{table}') RETURN *")
+            if set(PROVENANCE_COLUMNS) & {row[1] for row in columns}:
+                raise RuntimeError(
+                    "Ladybug graph uses the legacy provenance layout; "
+                    "run cognee migrations before writing provenance."
                 )
-            await write_provenance(batch)
+
+    def graph_file_size(self) -> int:
+        return _ladybug_graph_file_size(self.db_path)
+
+    def capacity_preflight_error(self, dataset_name: str | None = None) -> BaseException | None:
+        """Return a capacity error when the pool is smaller than the graph."""
+        graph_file_size = self.graph_file_size()
+        if graph_file_size and self.kuzu_buffer_pool_size < graph_file_size:
+            from cognee.modules.pipelines.exceptions import LadybugGraphCapacityError
+
+            return LadybugGraphCapacityError(
+                dataset_name=dataset_name,
+                graph_file_size=graph_file_size,
+                buffer_pool_size=self.kuzu_buffer_pool_size,
+            )
+        return None
+
+    def preflight_capacity(self, dataset_name: str | None = None) -> None:
+        error = self.capacity_preflight_error(dataset_name)
+        if error is not None:
+            raise error
 
     async def attach_node_source_refs(
         self,
@@ -1557,16 +1787,41 @@ class LadybugAdapter(GraphDBInterface):
     ) -> None:
         if not source_ref_keys:
             return
-        add_keys = list(source_ref_keys)
-        await self._apply_source_ref_change(
-            node_ids,
-            self._read_node_provenance,
-            self._write_node_provenance,
-            self._node_row,
-            lambda keys, run_refs: provenance_after_attach(
-                keys, run_refs, add_keys, pipeline_run_id
-            ),
-        )
+        await self._require_current_layout()
+        run = None if pipeline_run_id is None else str(coerce_run_uuid(pipeline_run_id))
+        rows = [
+            {
+                "id": _node_ref_row_id(node_id, source_ref_key),
+                "node_id": node_id,
+                "source_ref_key": source_ref_key,
+                "dataset_id": str(get_dataset_id_from_source_ref_key(source_ref_key)),
+                "pipeline_run_id": run,
+                "position": 0,
+            }
+            for node_id in dict.fromkeys(str(node_id) for node_id in node_ids)
+            for source_ref_key in dict.fromkeys(source_ref_keys)
+        ]
+        async with self._source_ref_change_lock:
+            for start in range(0, len(rows), _WRITE_CHUNK_SIZE):
+                await self.query(
+                    """
+                    UNWIND $rows AS ref
+                    MERGE (r:NodeSourceRef {id: ref.id})
+                    SET r.node_id = ref.node_id,
+                        r.source_ref_key = ref.source_ref_key,
+                        r.dataset_id = ref.dataset_id,
+                        r.pipeline_run_id = CASE
+                            WHEN r.pipeline_run_id IS NULL THEN ref.pipeline_run_id
+                            ELSE r.pipeline_run_id
+                        END,
+                        r.position = CASE
+                            WHEN r.position IS NULL THEN ref.position
+                            ELSE r.position
+                        END
+                    """,
+                    {"rows": rows[start : start + _WRITE_CHUNK_SIZE]},
+                )
+            await self.checkpoint()
 
     async def attach_edge_source_refs(
         self,
@@ -1576,16 +1831,50 @@ class LadybugAdapter(GraphDBInterface):
     ) -> None:
         if not source_ref_keys:
             return
-        add_keys = list(source_ref_keys)
-        await self._apply_source_ref_change(
-            edges,
-            self._read_edge_provenance,
-            self._write_edge_provenance,
-            self._edge_row,
-            lambda keys, run_refs: provenance_after_attach(
-                keys, run_refs, add_keys, pipeline_run_id
-            ),
-        )
+        await self._require_current_layout()
+        run = None if pipeline_run_id is None else str(coerce_run_uuid(pipeline_run_id))
+        rows = [
+            {
+                "id": _edge_ref_row_id(
+                    edge.source_id,
+                    edge.target_id,
+                    edge.relationship_name,
+                    source_ref_key,
+                ),
+                "source_id": edge.source_id,
+                "target_id": edge.target_id,
+                "relationship_name": edge.relationship_name,
+                "source_ref_key": source_ref_key,
+                "dataset_id": str(get_dataset_id_from_source_ref_key(source_ref_key)),
+                "pipeline_run_id": run,
+                "position": 0,
+            }
+            for edge in dict.fromkeys(edges)
+            for source_ref_key in dict.fromkeys(source_ref_keys)
+        ]
+        async with self._source_ref_change_lock:
+            for start in range(0, len(rows), _WRITE_CHUNK_SIZE):
+                await self.query(
+                    """
+                    UNWIND $rows AS ref
+                    MERGE (r:EdgeSourceRef {id: ref.id})
+                    SET r.source_id = ref.source_id,
+                        r.target_id = ref.target_id,
+                        r.relationship_name = ref.relationship_name,
+                        r.source_ref_key = ref.source_ref_key,
+                        r.dataset_id = ref.dataset_id,
+                        r.pipeline_run_id = CASE
+                            WHEN r.pipeline_run_id IS NULL THEN ref.pipeline_run_id
+                            ELSE r.pipeline_run_id
+                        END,
+                        r.position = CASE
+                            WHEN r.position IS NULL THEN ref.position
+                            ELSE r.position
+                        END
+                    """,
+                    {"rows": rows[start : start + _WRITE_CHUNK_SIZE]},
+                )
+            await self.checkpoint()
 
     async def remove_node_source_refs(
         self,
@@ -1594,14 +1883,23 @@ class LadybugAdapter(GraphDBInterface):
     ) -> None:
         if not source_ref_keys:
             return
-        remove_keys = list(source_ref_keys)
-        await self._apply_source_ref_change(
-            node_ids,
-            self._read_node_provenance,
-            self._write_node_provenance,
-            self._node_row,
-            lambda keys, run_refs: provenance_after_remove(keys, run_refs, remove_keys),
-        )
+        await self._require_current_layout()
+        ids = [
+            _node_ref_row_id(node_id, source_ref_key)
+            for node_id in dict.fromkeys(str(node_id) for node_id in node_ids)
+            for source_ref_key in dict.fromkeys(source_ref_keys)
+        ]
+        async with self._source_ref_change_lock:
+            for start in range(0, len(ids), _WRITE_CHUNK_SIZE):
+                await self.query(
+                    """
+                    UNWIND $ids AS ref_id
+                    MATCH (r:NodeSourceRef {id: ref_id})
+                    DELETE r
+                    """,
+                    {"ids": ids[start : start + _WRITE_CHUNK_SIZE]},
+                )
+            await self.checkpoint()
 
     async def remove_edge_source_refs(
         self,
@@ -1610,14 +1908,28 @@ class LadybugAdapter(GraphDBInterface):
     ) -> None:
         if not source_ref_keys:
             return
-        remove_keys = list(source_ref_keys)
-        await self._apply_source_ref_change(
-            edges,
-            self._read_edge_provenance,
-            self._write_edge_provenance,
-            self._edge_row,
-            lambda keys, run_refs: provenance_after_remove(keys, run_refs, remove_keys),
-        )
+        await self._require_current_layout()
+        ids = [
+            _edge_ref_row_id(
+                edge.source_id,
+                edge.target_id,
+                edge.relationship_name,
+                source_ref_key,
+            )
+            for edge in dict.fromkeys(edges)
+            for source_ref_key in dict.fromkeys(source_ref_keys)
+        ]
+        async with self._source_ref_change_lock:
+            for start in range(0, len(ids), _WRITE_CHUNK_SIZE):
+                await self.query(
+                    """
+                    UNWIND $ids AS ref_id
+                    MATCH (r:EdgeSourceRef {id: ref_id})
+                    DELETE r
+                    """,
+                    {"ids": ids[start : start + _WRITE_CHUNK_SIZE]},
+                )
+            await self.checkpoint()
 
     async def delete_edge_triples(self, edges: list[EdgeIdentity]) -> None:
         if not edges:
@@ -1651,8 +1963,7 @@ class LadybugAdapter(GraphDBInterface):
                     """
                     UNWIND $ids AS nid
                     MATCH (n:Node {id: nid})
-                    RETURN n.id, n.name, n.type, n.properties,
-                           n.source_ref_keys, n.source_dataset_ids, n.source_run_ids, n.source_run_refs
+                    RETURN n.id, n.name, n.type, n.properties
                     """,
                     {"ids": ids[start : start + _WRITE_CHUNK_SIZE]},
                 )
@@ -1670,15 +1981,18 @@ class LadybugAdapter(GraphDBInterface):
             indexed_fields = (
                 list(metadata.get("index_fields") or []) if isinstance(metadata, dict) else []
             )
+            source_ref_keys, source_run_refs = (await self._read_node_provenance([node_id]))[
+                node_id
+            ]
             result[node_id] = NodeDeleteData(
                 node_id=node_id,
                 node_type=node_type or "",
                 indexed_fields=indexed_fields,
                 node_properties=properties,
-                source_ref_keys=_decode_refs(row[4]),
-                source_dataset_ids=_decode_refs(row[5]),
-                source_run_ids=_decode_refs(row[6]),
-                source_run_refs=_decode_refs(row[7]),
+                source_ref_keys=source_ref_keys,
+                source_dataset_ids=derive_dataset_ids(source_ref_keys),
+                source_run_ids=derive_run_ids(source_run_refs),
+                source_run_refs=source_run_refs,
             )
         return result
 
@@ -1699,8 +2013,7 @@ class LadybugAdapter(GraphDBInterface):
                     UNWIND $edges AS e
                     MATCH (a:Node {id: e.s})-[r:EDGE]->(b:Node {id: e.t})
                     WHERE r.relationship_name = e.rel
-                    RETURN a.id, b.id, r.relationship_name, r.properties,
-                           r.source_ref_keys, r.source_dataset_ids, r.source_run_ids, r.source_run_refs
+                    RETURN a.id, b.id, r.relationship_name, r.properties
                     """,
                     {"edges": edge_params[start : start + _WRITE_CHUNK_SIZE]},
                 )
@@ -1716,36 +2029,39 @@ class LadybugAdapter(GraphDBInterface):
             properties = _parse_properties_blob(row[3])
             # Stored edge_text wins; fall back to relationship_name when absent.
             edge_text = get_edge_retrieval_text(properties.get("edge_text"), edge.relationship_name)
+            source_ref_keys, source_run_refs = (await self._read_edge_provenance([edge]))[edge]
             result[edge] = EdgeDeleteData(
                 edge=edge,
                 edge_text=edge_text,
                 edge_properties=properties,
-                source_ref_keys=_decode_refs(row[4]),
-                source_dataset_ids=_decode_refs(row[5]),
-                source_run_ids=_decode_refs(row[6]),
-                source_run_refs=_decode_refs(row[7]),
+                source_ref_keys=source_ref_keys,
+                source_dataset_ids=derive_dataset_ids(source_ref_keys),
+                source_run_ids=derive_run_ids(source_run_refs),
+                source_run_refs=source_run_refs,
             )
         return result
 
     async def find_nodes_by_source_ref(self, source_ref_key: str) -> list[str]:
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (n:Node)
-            WHERE coalesce(n.source_ref_keys, '|') CONTAINS $token
-            RETURN n.id
+            MATCH (r:NodeSourceRef)
+            WHERE r.source_ref_key = $source_ref_key
+            RETURN r.node_id
             """,
-            {"token": _provenance_token(source_ref_key)},
+            {"source_ref_key": source_ref_key},
         )
         return [row[0] for row in rows]
 
     async def find_edges_by_source_ref(self, source_ref_key: str) -> list[EdgeIdentity]:
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (a:Node)-[r:EDGE]->(b:Node)
-            WHERE coalesce(r.source_ref_keys, '|') CONTAINS $token
-            RETURN a.id, b.id, r.relationship_name
+            MATCH (r:EdgeSourceRef)
+            WHERE r.source_ref_key = $source_ref_key
+            RETURN r.source_id, r.target_id, r.relationship_name
             """,
-            {"token": _provenance_token(source_ref_key)},
+            {"source_ref_key": source_ref_key},
         )
         return [
             EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
@@ -1753,46 +2069,36 @@ class LadybugAdapter(GraphDBInterface):
         ]
 
     async def find_node_source_refs_by_dataset(self, dataset_id: str) -> dict[str, list[str]]:
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (n:Node)
-            WHERE coalesce(n.source_dataset_ids, '|') CONTAINS $token
-            RETURN n.id, n.source_ref_keys
+            MATCH (r:NodeSourceRef)
+            WHERE r.dataset_id = $dataset_id
+            RETURN r.node_id, r.source_ref_key
             """,
-            {"token": _provenance_token(dataset_id)},
+            {"dataset_id": dataset_id},
         )
         result: dict[str, list[str]] = {}
         for row in rows:
-            owned = [
-                key
-                for key in _decode_refs(row[1])
-                if str(get_dataset_id_from_source_ref_key(key)) == dataset_id
-            ]
-            if owned:
-                result[row[0]] = owned
+            result.setdefault(row[0], []).append(row[1])
         return result
 
     async def find_edge_source_refs_by_dataset(
         self, dataset_id: str
     ) -> dict[EdgeIdentity, list[str]]:
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (a:Node)-[r:EDGE]->(b:Node)
-            WHERE coalesce(r.source_dataset_ids, '|') CONTAINS $token
-            RETURN a.id, b.id, r.relationship_name, r.source_ref_keys
+            MATCH (r:EdgeSourceRef)
+            WHERE r.dataset_id = $dataset_id
+            RETURN r.source_id, r.target_id, r.relationship_name, r.source_ref_key
             """,
-            {"token": _provenance_token(dataset_id)},
+            {"dataset_id": dataset_id},
         )
         result: dict[EdgeIdentity, list[str]] = {}
         for row in rows:
-            owned = [
-                key
-                for key in _decode_refs(row[3])
-                if str(get_dataset_id_from_source_ref_key(key)) == dataset_id
-            ]
-            if owned:
-                edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
-                result[edge] = owned
+            edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
+            result.setdefault(edge, []).append(row[3])
         return result
 
     @staticmethod
@@ -1809,90 +2115,77 @@ class LadybugAdapter(GraphDBInterface):
     async def find_node_source_refs_by_data(
         self, dataset_id: str, data_id: str
     ) -> dict[str, list[str]]:
-        """The source refs one dataset document owns on nodes. The engine picks the
-        nodes that carry one, so only those reach Python."""
+        """The source refs one dataset document owns on nodes."""
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (n:Node)
-            WHERE coalesce(n.source_ref_keys, '|') CONTAINS $document_token
-               OR coalesce(n.source_ref_keys, '|') CONTAINS $chunk_token
-            RETURN n.id, n.source_ref_keys
+            MATCH (r:NodeSourceRef)
+            WHERE r.dataset_id = $dataset_id
+            RETURN r.node_id, r.source_ref_key
             """,
-            self._data_source_ref_tokens(dataset_id, data_id),
+            {"dataset_id": dataset_id},
         )
         select = data_source_ref_key_selector(UUID(str(dataset_id)), UUID(str(data_id)))
         result: dict[str, list[str]] = {}
         for row in rows:
-            owned = select(_decode_refs(row[1]))
-            if owned:
-                result[row[0]] = owned
+            if select([row[1]]):
+                result.setdefault(row[0], []).append(row[1])
         return result
 
     async def find_edge_source_refs_by_data(
         self, dataset_id: str, data_id: str
     ) -> dict[EdgeIdentity, list[str]]:
         """The source refs one dataset document owns on edges; see the node lookup."""
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (a:Node)-[r:EDGE]->(b:Node)
-            WHERE coalesce(r.source_ref_keys, '|') CONTAINS $document_token
-               OR coalesce(r.source_ref_keys, '|') CONTAINS $chunk_token
-            RETURN a.id, b.id, r.relationship_name, r.source_ref_keys
+            MATCH (r:EdgeSourceRef)
+            WHERE r.dataset_id = $dataset_id
+            RETURN r.source_id, r.target_id, r.relationship_name, r.source_ref_key
             """,
-            self._data_source_ref_tokens(dataset_id, data_id),
+            {"dataset_id": dataset_id},
         )
         select = data_source_ref_key_selector(UUID(str(dataset_id)), UUID(str(data_id)))
         result: dict[EdgeIdentity, list[str]] = {}
         for row in rows:
-            owned = select(_decode_refs(row[3]))
-            if owned:
+            if select([row[3]]):
                 edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
-                result[edge] = owned
+                result.setdefault(edge, []).append(row[3])
         return result
 
     async def find_node_source_refs_by_pipeline_run(
         self, pipeline_run_id: str
     ) -> dict[str, list[str]]:
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (n:Node)
-            WHERE coalesce(n.source_run_ids, '|') CONTAINS $token
-            RETURN n.id, n.source_run_refs
+            MATCH (r:NodeSourceRef)
+            WHERE r.pipeline_run_id = $pipeline_run_id
+            RETURN r.node_id, r.source_ref_key
             """,
-            {"token": _provenance_token(pipeline_run_id)},
+            {"pipeline_run_id": pipeline_run_id},
         )
         result: dict[str, list[str]] = {}
         for row in rows:
-            contributed = [
-                get_source_ref_key_from_source_run_ref(ref)
-                for ref in _decode_refs(row[1])
-                if str(get_pipeline_run_id_from_source_run_ref(ref)) == pipeline_run_id
-            ]
-            if contributed:
-                result[row[0]] = contributed
+            result.setdefault(row[0], []).append(row[1])
         return result
 
     async def find_edge_source_refs_by_pipeline_run(
         self, pipeline_run_id: str
     ) -> dict[EdgeIdentity, list[str]]:
+        await self._require_current_layout()
         rows = await self.query(
             """
-            MATCH (a:Node)-[r:EDGE]->(b:Node)
-            WHERE coalesce(r.source_run_ids, '|') CONTAINS $token
-            RETURN a.id, b.id, r.relationship_name, r.source_run_refs
+            MATCH (r:EdgeSourceRef)
+            WHERE r.pipeline_run_id = $pipeline_run_id
+            RETURN r.source_id, r.target_id, r.relationship_name, r.source_ref_key
             """,
-            {"token": _provenance_token(pipeline_run_id)},
+            {"pipeline_run_id": pipeline_run_id},
         )
         result: dict[EdgeIdentity, list[str]] = {}
         for row in rows:
-            contributed = [
-                get_source_ref_key_from_source_run_ref(ref)
-                for ref in _decode_refs(row[3])
-                if str(get_pipeline_run_id_from_source_run_ref(ref)) == pipeline_run_id
-            ]
-            if contributed:
-                edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
-                result[edge] = contributed
+            edge = EdgeIdentity(source_id=row[0], target_id=row[1], relationship_name=row[2])
+            result.setdefault(edge, []).append(row[3])
         return result
 
     async def set_graph_metadata(self, metadata: dict[str, str]) -> None:
@@ -2211,7 +2504,6 @@ class LadybugAdapter(GraphDBInterface):
         try:
             now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
             per_row_refs = isinstance(source_ref_key, dict)
-            fold_fields = _per_row_fold_fields(pipeline_run_id) if per_row_refs else None
 
             # Endpoint ids are stringified here, not just handed to Kuzu as
             # whatever the caller passed (usually UUID): the existing-edge probe
@@ -2225,14 +2517,6 @@ class LadybugAdapter(GraphDBInterface):
                     "properties": json.dumps(properties, cls=JSONEncoder),
                     "created_at": now,
                     "updated_at": now,
-                    # KeyError on a missing identity is deliberate — see add_nodes.
-                    **(
-                        fold_fields(
-                            source_ref_key[(str(from_node), str(to_node), str(relationship_name))]
-                        )
-                        if per_row_refs
-                        else {}
-                    ),
                 }
                 for from_node, to_node, relationship_name, properties in edges
             ]
@@ -2250,24 +2534,9 @@ class LadybugAdapter(GraphDBInterface):
 
             create_query = _EDGE_CREATE_QUERY
             update_query = _EDGE_UPDATE_QUERY
-            extra_params = {}
-            if per_row_refs:
-                create_query += _provenance_fold_clause("r", row="edge")
-                update_query += _provenance_fold_clause("r", row="edge")
-            elif source_ref_key is not None:
-                create_query += _provenance_fold_clause("r")
-                update_query += _provenance_fold_clause("r")
-                extra_params = _provenance_fold_params(source_ref_key, pipeline_run_id)
 
             total = len(edge_params)
-            # Same two guards as add_nodes: the probe -> create -> update
-            # sequence under the bulk lock, folded writes also under the
-            # attach/remove lock.
-            folds_provenance = per_row_refs or source_ref_key is not None
-            async with (
-                self._bulk_write_lock,
-                self._source_ref_change_lock if folds_provenance else nullcontext(),
-            ):
+            async with self._bulk_write_lock:
                 # One lookup for the whole call, ahead of the chunk loop: the
                 # same probe once per chunk read the graph once per chunk, so
                 # a big write paid for the graph as many times as it had chunks.
@@ -2282,24 +2551,60 @@ class LadybugAdapter(GraphDBInterface):
                     for edge in chunk:
                         key = (edge["from_id"], edge["to_id"], edge["relationship_name"])
                         if key in existing:
-                            old_edges.append(
-                                {
-                                    **edge,
-                                    "properties": _with_learned(
-                                        edge["properties"], existing[key], LEARNED_EDGE_PROPERTIES
-                                    ),
-                                }
+                            merged_properties = _with_learned(
+                                edge["properties"],
+                                existing[key],
+                                LEARNED_EDGE_PROPERTIES,
                             )
+                            if not _json_objects_equal(
+                                merged_properties,
+                                existing[key],
+                            ):
+                                old_edges.append({**edge, "properties": merged_properties})
                         else:
                             new_edges.append(edge)
                     if new_edges:
-                        await self.query(create_query, {"edges": new_edges, **extra_params})
+                        await self.query(create_query, {"edges": new_edges})
                     if old_edges:
-                        await self.query(update_query, {"edges": old_edges, **extra_params})
+                        await self.query(update_query, {"edges": old_edges})
                     if total > _WRITE_CHUNK_SIZE:
                         logger.info("Merged edges %d/%d", start + len(chunk), total)
-            # Outside the locks, same reasoning as add_nodes.
             await self.checkpoint()
+
+            if source_ref_key is not None:
+                await self._require_current_layout()
+                if per_row_refs:
+                    edges_by_ref: dict[str, list[EdgeIdentity]] = {}
+                    for edge in edge_params:
+                        edge_identity = EdgeIdentity(
+                            source_id=edge["from_id"],
+                            target_id=edge["to_id"],
+                            relationship_name=edge["relationship_name"],
+                        )
+                        ref_key = source_ref_key[
+                            (
+                                edge["from_id"],
+                                edge["to_id"],
+                                edge["relationship_name"],
+                            )
+                        ]
+                        edges_by_ref.setdefault(ref_key, []).append(edge_identity)
+                    for ref_key, edge_identities in edges_by_ref.items():
+                        await self.attach_edge_source_refs(
+                            edge_identities, [ref_key], pipeline_run_id
+                        )
+                else:
+                    edge_identities = [
+                        EdgeIdentity(
+                            source_id=edge["from_id"],
+                            target_id=edge["to_id"],
+                            relationship_name=edge["relationship_name"],
+                        )
+                        for edge in edge_params
+                    ]
+                    await self.attach_edge_source_refs(
+                        edge_identities, [source_ref_key], pipeline_run_id
+                    )
 
         except Exception as e:
             logger.error(f"Failed to add edges in batch: {e}")
