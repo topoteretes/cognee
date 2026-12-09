@@ -56,7 +56,7 @@ def _cursor_source(dlt, emitted: list):
 async def test_a_same_named_dataset_never_reads_another_owners_rows(
     staging, tmp_path, write_disposition
 ):
-    """The reported leak: the second owner's same-named CSV read the first owner's rows."""
+    """Two owners' same-named CSVs in same-named datasets each read back only their own rows."""
     await ingest.ingest_dlt_source(
         _csv(tmp_path, "alice", ["1,Alice secret"]), "main_dataset", ALICE, primary_key="id"
     )
