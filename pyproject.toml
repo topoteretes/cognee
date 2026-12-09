@@ -67,7 +67,7 @@ dependencies = [
     # PYSEC-2026-3552/3553/3554; our usage (Fernet, AESGCM) is stable across 50.x.
     "cryptography>=43.0.0,<51",
     "rdflib>=7.1.4,<7.2.0",
-    "pypdf>=6.6.2,<7.0.0",
+    "pypdf>=6.6.2,<8.0.0",
     "jinja2>=3.1.3,<4",
     # lancedb bundles its own Lance core and pylance must ship the same one:
     # the bounded compaction in cognee_db_workers.lancedb_compaction hands
@@ -368,6 +368,10 @@ exclude-newer = "2 days"
 # Enola releases are deliberately pinned and validated against the code-graph
 # known answers. Allow a newly pinned release to resolve during that 2-day window.
 exclude-newer-package = { enola-cli = "0 days" }
+# The unstructured releases the docs extra resolves to require pypdf<7. Lock pypdf 7
+# anyway, so that taking it does not move unstructured back to the 0.18 line.
+# Remove once unstructured allows pypdf 7.
+override-dependencies = ["pypdf>=7.0.0,<8.0.0"]
 constraint-dependencies = [
     "protobuf>=5.29.6, !=6.30.*, !=6.31.*, !=6.32.*, !=6.33.1, !=6.33.2, !=6.33.3, !=6.33.4", # protobuf 6.33.5 and higher versions + version 5.29.6
     "pyasn1>=0.6.2",
