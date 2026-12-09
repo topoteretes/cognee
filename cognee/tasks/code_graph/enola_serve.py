@@ -12,7 +12,8 @@ Nothing starts before the first call. The first question or refresh for a
 checkout starts its process and loads the checkout. A question waits for this
 load, which takes several seconds for a large repository. A caller that needs
 fast answers therefore asks for a refresh when its session starts. The process
-then runs until the server stops.
+then runs until the server stops. A server that is killed or that crashes does
+not stop its processes, and they run on until someone ends them.
 
 Every process writes only under ``<system_root_directory>/enola_serve/`` and
 nothing into a checkout.
