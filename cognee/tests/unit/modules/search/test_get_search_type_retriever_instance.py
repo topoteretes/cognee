@@ -6,6 +6,7 @@ import pytest
 from cognee.modules.data.processing.document_types import TextDocument
 from cognee.modules.engine.models import Entity
 from cognee.modules.engine.models.node_set import NodeSet
+from cognee.modules.retrieval.broad_retriever import BroadRetriever
 from cognee.modules.retrieval.chunks_retriever import ChunksRetriever
 from cognee.modules.retrieval.code_retriever import CodeRetriever
 from cognee.modules.retrieval.completion_retriever import CompletionRetriever
@@ -662,6 +663,20 @@ async def test_types_that_ignore_node_name_refuse_it(search_type):
 
     with pytest.raises(QueryValidationError, match="does not apply node_name"):
         await mod.get_search_type_retriever_instance(search_type, query_text="q", node_name=["tag"])
+
+
+@pytest.mark.asyncio
+async def test_broad_leaves_an_unset_reading_size_to_the_retriever():
+    import cognee.modules.search.methods.get_search_type_retriever_instance as mod
+
+    unset = await mod.get_search_type_retriever_instance(SearchType.BROAD, query_text="q")
+    chosen = await mod.get_search_type_retriever_instance(
+        SearchType.BROAD, query_text="q", retriever_specific_config={"reading_tokens": 500}
+    )
+
+    assert isinstance(unset, BroadRetriever) and isinstance(chosen, BroadRetriever)
+    assert unset.reading_tokens is None  # sized from the model when the text is read
+    assert chosen.reading_tokens == 500
 
 
 @pytest.mark.asyncio
