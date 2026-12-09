@@ -131,9 +131,13 @@ async def test_recreated_database_evicts_only_its_cached_adapters(pg_storage):
     dataset, _row, create = pg_storage
     create.return_value = True
     with (
-        patch("cognee.infrastructure.databases.graph.get_graph_engine.graph_engine_cache") as graph,
-        patch(
-            "cognee.infrastructure.databases.vector.create_vector_engine.vector_engine_cache"
+        patch.object(
+            importlib.import_module("cognee.infrastructure.databases.graph.get_graph_engine"),
+            "graph_engine_cache",
+        ) as graph,
+        patch.object(
+            importlib.import_module("cognee.infrastructure.databases.vector.create_vector_engine"),
+            "vector_engine_cache",
         ) as vector,
     ):
         await preflight.preflight_dataset_storage(dataset)
