@@ -648,10 +648,11 @@ def get_integrations_router():
         """Create or replace the caller's default sync policy. A pause is kept.
 
         ## Request Parameters
-        - **intervalMinutes** (int): How often the sync becomes due; must be one of the
-          offered presets or a whole number of hours within the supported custom range,
-          otherwise the request is rejected with 400. A weekly interval takes exactly one
-          weekday.
+        - **intervalMinutes** (int): How often the sync becomes due; must be one of 15,
+          30, 60, 120, 240, 360, 480, 1440 (daily) or 10080 (weekly), or a whole number of
+          hours from 1 to 23 (60 to 1380), otherwise the request is rejected with 400.
+          Daily and weekly run once, at 10:00 local; shorter intervals restart at local
+          midnight on each listed day. A weekly interval takes exactly one weekday, else 400.
         - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
           weekdays and the next due slot are interpreted; any name not in the tz database is
           rejected with 400. Defaults to 'UTC'.
@@ -1525,9 +1526,10 @@ def get_integrations_router():
 
         ## Request Parameters
         - **intervalMinutes** (int): How often this connection becomes due for sync; must be
-          one of the offered presets or a whole number of hours within the supported custom
-          range, otherwise the request is rejected with 400. A weekly interval takes exactly
-          one weekday.
+          one of 15, 30, 60, 120, 240, 360, 480, 1440 (daily) or 10080 (weekly), or a whole
+          number of hours from 1 to 23 (60 to 1380), otherwise the request is rejected with
+          400. Daily and weekly run once, at 10:00 local; shorter intervals restart at local
+          midnight on each listed day. A weekly interval takes exactly one weekday, else 400.
         - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
           weekdays and the next due slot are interpreted; any name not in the tz database is
           rejected with 400. Defaults to 'UTC'.
