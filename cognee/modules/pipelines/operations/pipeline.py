@@ -106,8 +106,9 @@ async def run_pipeline(
     ``datasets`` takes names or ids. Omitted, the run covers every dataset the user may
     write to. A name the user has no dataset for creates that dataset; an unknown
     ``UUID``, or no dataset at all, raises ``DatasetNotFoundError``. ``data`` limits the
-    run to those items; without it each dataset's run covers all of its rows.
-    ``llm_config`` and ``embedding_config`` apply inside each dataset's database context.
+    run to those items; with ``data=None`` each dataset's run covers all of its rows,
+    while an empty selection runs over no data. ``llm_config`` and ``embedding_config``
+    apply inside each dataset's database context.
 
     ``tasks`` is either the task list every data item runs, or a callable
     mapping one item to its task list (a task resolver — see ``run_tasks``);
@@ -215,18 +216,21 @@ async def run_pipeline_per_dataset(
     holds instead of deadlocking on it.
 
     ``Data`` rows in ``data`` are read again once the lock is held, so tasks see each row
-    as it is now and rows deleted meanwhile are dropped; without ``data`` the run covers
-    every row of the dataset. The remaining arguments pass through to ``run_tasks``.
-    Callers normally use ``run_pipeline``, which authorizes the user and datasets first.
+    as it is now and rows deleted meanwhile are dropped; with ``data=None`` the run covers
+    every row of the dataset, while an empty selection runs over no data. The remaining
+    arguments pass through to ``run_tasks``. Callers normally use ``run_pipeline``, which
+    authorizes the user and datasets first.
     """
 
     # The actual work of a single run, factored out so it can run either under
     # the per-dataset lock (normal case) or directly (re-entrant case below).
     async def _run_body():
         # Read under the dataset lock, so the run sees each selected row as it is now.
+        # Only "no selection" (None) means the whole dataset: an empty selection is the
+        # result of filtering a caller's items down to none, and must stay empty.
         body_data = (
             await get_selected_dataset_data(dataset.id, data)
-            if data
+            if data is not None
             else await get_dataset_data(dataset_id=dataset.id)
         )
 
