@@ -57,6 +57,14 @@ class ForgetPayloadDTO(InDTO):
         "data is deleted. Dataset and everything forgets purge the deleted datasets' "
         "history regardless of this flag.",
     )
+    reason: str | None = Field(
+        default=None,
+        examples=["user_request"],
+        description="Why a single data item is forgotten: `user_request`, `legal`, "
+        "`retention_expiry` or `error`. Only with `dataId` and without `memoryOnly`. "
+        "Written on the tombstone that keeps an exported or imported memory from "
+        "coming back with a later import.",
+    )
 
 
 def get_forget_router() -> APIRouter:
@@ -102,6 +110,8 @@ def get_forget_router() -> APIRouter:
         - **cleanHistory** (bool): When true, also delete the caller's own search and
           recall history before the data is deleted (default: false). Forgetting a dataset
           or everything purges that data's history regardless.
+        - **reason** (Optional[str]): Why a single data item is forgotten: `user_request`,
+          `legal`, `retention_expiry` or `error`. Only with `dataId` and without `memoryOnly`.
 
         Provide either `dataset` or `datasetId`, not both. Field names are shown camelCased
         in the schema; snake_case aliases (`data_id`, `dataset_id`, `memory_only`, `clean_history`) are also
@@ -112,7 +122,8 @@ def get_forget_router() -> APIRouter:
         union of shapes, so it is not bound to one response model). For a `dataId` delete
         it is the deletion receipt — the fields of `DeleteDataReceiptDTO` in snake_case
         (`status`, `dataset_id`, `data_id`, `data_record_found`, `deleted_nodes`,
-        `deleted_edges`, `data_remaining`, `dataset_deleted`); `status` is `"success"`,
+        `deleted_edges`, `data_remaining`, `dataset_deleted`) plus `tombstoned`, whether a
+        tombstone now covers the memory; `status` is `"success"`,
         or `"not_found"` when nothing existed for the id. The two dataset-data DELETE
         routes return the same receipt camelCased.
 
@@ -120,7 +131,8 @@ def get_forget_router() -> APIRouter:
         - **404 Not Found**: Dataset name does not exist or is not accessible
         - **403 Forbidden**: Caller lacks delete permission on the dataset
         - **422 Unprocessable Content**: Invalid parameter combination (e.g. both `dataset`
-          and `datasetId`, `dataId` without a dataset, or `memoryOnly` without a dataset)
+          and `datasetId`, `dataId` without a dataset, `memoryOnly` without a dataset,
+          or a `reason` outside the four values or without `dataId`)
         - **500 Internal Server Error**: Error during deletion
         """
         send_telemetry(
@@ -142,6 +154,7 @@ def get_forget_router() -> APIRouter:
                 everything=payload.everything,
                 memory_only=payload.memory_only,
                 clean_history=payload.clean_history,
+                reason=payload.reason,
                 user=user,
             )
             return result
