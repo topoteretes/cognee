@@ -54,6 +54,7 @@ async def test_no_data_runs_over_the_whole_dataset(monkeypatch):
     body_data, whole_dataset = await _run_body_data(monkeypatch, None)
 
     assert body_data == whole_dataset
+    assert pipeline.get_dataset_data.await_args.kwargs["pending_pipeline"] is None
 
 
 @pytest.mark.asyncio

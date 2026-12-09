@@ -99,14 +99,16 @@ async def run_pipeline(
     An async generator: iterate it to drive the runs. Datasets run one after another,
     each under its dataset lock (see ``run_pipeline_per_dataset``), and each yields
     ``PipelineRunStarted`` followed by ``PipelineRunCompleted`` or ``PipelineRunErrored``.
-    With ``incremental_loading`` or ``data_cache`` set, a data item already completed for
-    ``pipeline_name`` in that dataset is skipped, recorded as
-    ``PipelineRunAlreadyCompleted`` in the run's ``data_ingestion_info``.
+    With ``incremental_loading`` or ``data_cache`` set, dataset-wide reads select only
+    pending items. Completed items are absent from ``data_ids`` and ``data_ingestion_info``;
+    a fully completed dataset returns empty lists. Explicitly supplied completed items
+    still produce ``PipelineRunAlreadyCompleted`` entries.
 
     ``datasets`` takes names or ids. Omitted, the run covers every dataset the user may
     write to. A name the user has no dataset for creates that dataset; an unknown
     ``UUID``, or no dataset at all, raises ``DatasetNotFoundError``. ``data`` limits the
-    run to those items; without it each dataset's run covers all of its rows.
+    run to those items; without it each dataset covers pending rows when incremental
+    loading or caching is enabled, and all rows otherwise.
     ``llm_config`` and ``embedding_config`` apply inside each dataset's database context.
 
     ``tasks`` is either the task list every data item runs, or a callable
