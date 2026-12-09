@@ -659,25 +659,26 @@ def _quote_identifier(name: str) -> str:
     return f'"{escaped}"'
 
 
-# What an unset reserved column reads back as: NULL, or the empty forms a
-# connector may emit for "no tags" (an empty list, or its text encodings).
-_EMPTY_RESERVED_VALUES = (None, [], "", "[]", "null")
+# What an unset column reads back as: NULL, or the empty forms a connector
+# may emit for "no value" (an empty list, or its text encodings).
+_EMPTY_COLUMN_VALUES = (None, [], "", "[]", "null")
 
 
 def _row_content_hash(row_dict: dict) -> str:
     """Hash a row's columns (``_dlt_*`` already stripped).
 
-    The reserved node_set column is left out while it is unset, so a table
-    that merely gained the column (NULL or empty on every row) hashes exactly
-    as it did before and no existing document gets a new id. A row that sets
-    it is re-hashed like any other column change. The structure column is never
-    hashed: moving a row must not give it a new id and a new extraction.
+    Columns that are unset are left out, so a table that merely gained a
+    column — e.g. a nullable metadata column like ``thread_ts`` that dlt adds
+    on a later export and reads back as NULL on every existing row — hashes
+    exactly as it did before and no existing document gets a new id. A row
+    that sets the column is re-hashed like any other column change. The
+    structure column is never hashed: moving a row must not give it a new id
+    and a new extraction.
     """
     hashable = {
         key: value
         for key, value in row_dict.items()
-        if key != STRUCTURE_COLUMN
-        and not (key == NODE_SET_COLUMN and value in _EMPTY_RESERVED_VALUES)
+        if key != STRUCTURE_COLUMN and value not in _EMPTY_COLUMN_VALUES
     }
     return hashlib.md5(json.dumps(hashable, sort_keys=True, default=str).encode()).hexdigest()
 
