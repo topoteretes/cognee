@@ -50,14 +50,21 @@ async def resolve_data_directories(
     Other http(s) URLs pass through untouched and are fetched as web pages by
     ``save_data_item_to_storage``.
 
+    An ``s3://`` prefix whose root carries a project marker (see
+    ``PROJECT_MARKERS``) is a code project too: it is downloaded under the
+    repos root (where git clones land) and resolved exactly like the local
+    code project directory below. Other ``s3://`` paths keep the per-object
+    behavior.
+
     A local directory that IS a code project (see
     ``cognee.tasks.code_graph.code_repo.PROJECT_MARKERS``) is not flattened:
     it resolves to ONE repo-level manifest DataItem (cognify runs a single
     enola pass over the whole project) plus its document-like files as
     individual items; VCS internals, caches, dotfiles, and binaries are
     skipped. ``user``/``dataset_id`` pin the repo item's stable identity so
-    re-adds update one record — pass them when available (S3 paths and plain
-    directories are unaffected).
+    re-adds update one record — pass them when available (S3 code-project
+    prefixes are pinned like local projects; plain directories, single S3
+    objects, and non-project prefixes are unaffected).
 
     Args:
         data: A single file, directory, or binary stream, or a list of such items.
@@ -111,7 +118,57 @@ async def resolve_data_directories(
                                 s3_files.append("s3://" + key)
                             else:
                                 s3_files.append(key)
-                    resolved_data.extend(s3_files)
+                    # An s3:// prefix whose root carries
+                    # a project marker is a code project like a local one:
+                    # materialize it under the repos root (where git clones
+                    # land) and resolve it like the local directory below --
+                    # one code_repo manifest plus the repo's documents, a
+                    # single enola pass over the whole tree with cross-file
+                    # edges. Prefixes without a root marker and single
+                    # objects keep the flat per-item s3:// behavior.
+                    prefix_root = item.rstrip("/")
+                    from cognee.tasks.code_graph.code_repo import PROJECT_MARKERS
+
+                    marker_keys = {f"{prefix_root}/{marker}" for marker in PROJECT_MARKERS}
+                    if include_subdirectories and any(key in marker_keys for key in s3_files):
+                        import shutil
+
+                        from cognee.base_config import get_base_config
+
+                        bucket, _, key_prefix = prefix_root[len("s3://"):].partition("/")
+                        prefix_parts = [
+                            part for part in key_prefix.split("/") if part not in ("", ".", "..")
+                        ]
+                        repo_dir = Path(get_base_config().repos_root_directory).joinpath(
+                            "s3", bucket, *prefix_parts
+                        )
+                        if repo_dir.exists():
+                            shutil.rmtree(repo_dir)
+                        repo_dir.mkdir(parents=True, exist_ok=True)
+                        remote_paths = []
+                        local_paths = []
+                        for key in s3_files:
+                            rel_parts = [
+                                part
+                                for part in key[len(prefix_root):].split("/")
+                                if part not in ("", ".", "..")
+                            ]
+                            remote_paths.append(key)
+                            local_paths.append(str(repo_dir.joinpath(*rel_parts)))
+                        for local_path in local_paths:
+                            Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+                        fs.get(remote_paths, local_paths)
+                        resolved_data.extend(
+                            await resolve_data_directories(
+                                [str(repo_dir)],
+                                include_subdirectories,
+                                user=user,
+                                dataset_id=dataset_id,
+                                branch=branch,
+                            )
+                        )
+                    else:
+                        resolved_data.extend(s3_files)
                 else:
                     raise S3FileSystemNotFoundError()
                 continue
