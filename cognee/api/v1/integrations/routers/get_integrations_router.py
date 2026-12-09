@@ -648,10 +648,16 @@ def get_integrations_router():
         """Create or replace the caller's default sync policy. A pause is kept.
 
         ## Request Parameters
-        - **intervalMinutes** (int): No description provided in code yet.
-        - **timezone** (str): No description provided in code yet. Defaults to 'UTC'.
-        - **weekdays** (Tuple[int, Ellipsis]): No description provided in code yet. Defaults to (0,
-          1, 2, 3, 4, 5, 6).
+        - **intervalMinutes** (int): How often the sync becomes due; must be one of the
+          offered presets or a whole number of hours within the supported custom range,
+          otherwise the request is rejected with 400. A weekly interval takes exactly one
+          weekday.
+        - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
+          weekdays and the next due slot are interpreted; any name not in the tz database is
+          rejected with 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local days the sync may run on, 0 (Monday)
+          through 6 (Sunday); duplicates are dropped and the days sorted. An empty list or a
+          day outside that range is rejected with 400. Defaults to (0, 1, 2, 3, 4, 5, 6).
         """
         return _sync_policy_dto(await save_sync_policy(user, user.id, policy))
 
@@ -1518,10 +1524,17 @@ def get_integrations_router():
         - **account_id** (str, optional): As for POST /{provider}/sync.
 
         ## Request Parameters
-        - **intervalMinutes** (int): No description provided in code yet.
-        - **timezone** (str): No description provided in code yet. Defaults to 'UTC'.
-        - **weekdays** (Tuple[int, Ellipsis]): No description provided in code yet. Defaults to (0,
-          1, 2, 3, 4, 5, 6).
+        - **intervalMinutes** (int): How often this connection becomes due for sync; must be
+          one of the offered presets or a whole number of hours within the supported custom
+          range, otherwise the request is rejected with 400. A weekly interval takes exactly
+          one weekday.
+        - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
+          weekdays and the next due slot are interpreted; any name not in the tz database is
+          rejected with 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local days this connection may sync on, 0
+          (Monday) through 6 (Sunday); duplicates are dropped and the days sorted. An empty
+          list or a day outside that range is rejected with 400. Defaults to (0, 1, 2, 3, 4,
+          5, 6).
         """
         credential = await _connected_credential_or_404(
             user, _integration_or_404(provider), account_id
