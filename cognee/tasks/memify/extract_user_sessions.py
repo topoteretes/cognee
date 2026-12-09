@@ -68,8 +68,9 @@ async def extract_user_sessions(
                     context_rows = await read_session_context_strict(
                         session_manager, user_id, session_id
                     )
+                    stored_count = SESSION_PERSIST_WATERMARK.count_from_rows(context_rows)
                     persisted_count = SESSION_PERSIST_WATERMARK.resolve_effective(
-                        SESSION_PERSIST_WATERMARK.count_from_rows(context_rows),
+                        stored_count,
                         qa_count,
                         session_id=session_id,
                     )
@@ -88,11 +89,14 @@ async def extract_user_sessions(
                         session_manager, user_id, session_id
                     )
                     covered_count = persisted_count + len(new_entries)
-                    latest_count = SESSION_PERSIST_WATERMARK.resolve_effective(
-                        SESSION_PERSIST_WATERMARK.count_from_rows(context_rows),
-                        covered_count,
-                        session_id=session_id,
-                    )
+                    latest_count = SESSION_PERSIST_WATERMARK.count_from_rows(context_rows)
+                    # Preserve the initial stale-session reset only if its state
+                    # did not change. A newer watermark beyond our snapshot means
+                    # another pass covered it, not that the session was rebuilt.
+                    if latest_count == stored_count:
+                        latest_count = persisted_count
+                    if latest_count >= covered_count:
+                        continue
                     new_entries = new_entries[max(0, latest_count - persisted_count) :]
                     if not new_entries:
                         logger.info(

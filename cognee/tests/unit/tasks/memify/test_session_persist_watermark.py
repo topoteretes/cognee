@@ -387,3 +387,33 @@ async def test_append_after_count_stays_pending_for_next_pass(user, manager, mon
     windows = await _extract_windows([SESSION])
     assert windows[0].persisted_qa_count == 3
     assert "arrived during read" in windows[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_count", [7, 10, 12])
+async def test_concurrent_persistence_never_replays_covered_window(
+    user, manager, monkeypatch, concurrent_count
+):
+    user_id = str(user.id)
+    for index in range(10):
+        manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+    await save_persisted_qa_count(manager, user_id, SESSION, 5)
+    read_range = manager.get_qa_entries_range
+
+    async def concurrent_persist(**kwargs):
+        for index in range(10, concurrent_count):
+            manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+        await save_persisted_qa_count(manager, user_id, SESSION, concurrent_count)
+        return await read_range(**kwargs)
+
+    monkeypatch.setattr(manager, "get_qa_entries_range", concurrent_persist)
+    windows = await _extract_windows([SESSION])
+    if concurrent_count >= 10:
+        assert windows == []
+    else:
+        assert len(windows) == 1
+        assert windows[0].persisted_qa_count == 10
+        assert "question-6" not in windows[0].text
+        assert "question-7" in windows[0].text
+        assert "question-9" in windows[0].text
+    assert await get_persisted_qa_count(manager, user_id, SESSION) == concurrent_count

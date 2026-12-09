@@ -380,8 +380,12 @@ class RedisAdapter(CacheDBInterface):
     ) -> list[SessionQAEntry]:
         if start == end:
             return []
-        data = await self.async_redis.lrange(self._session_key(user_id, session_id), start, end - 1)
-        return [SessionQAEntry.model_validate_json(entry) for entry in data]
+        return [
+            SessionQAEntry(**entry)
+            for entry in await self._load_entries(
+                self._session_key(user_id, session_id), start, end - 1
+            )
+        ]
 
     async def get_qa_entries_by_ids(
         self,
