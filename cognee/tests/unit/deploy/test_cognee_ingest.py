@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import http.client
 import importlib.util
+import json
+import stat
 import sys
 import types
 from pathlib import Path
@@ -375,7 +377,7 @@ def test_unrelated_400_detail_is_not_echoed(monkeypatch: pytest.MonkeyPatch) -> 
     assert "/Users/someone" not in str(error.value)
 
 
-# gitleaks preflight allowlist (FR-0026)
+# gitleaks preflight controls (FR-0024, FR-0026)
 
 import re  # noqa: E402
 import shutil  # noqa: E402
@@ -429,15 +431,16 @@ def test_built_in_rules_are_case_insensitive_like_the_server(tmp_path: Path) -> 
     assert _matches(regexes, f"{tmp_path}/web/Node_Modules/pkg/README.md")
 
 
-def test_config_extends_the_default_ruleset_or_the_sources_own_config(tmp_path: Path) -> None:
+def test_config_extends_only_the_default_ruleset(tmp_path: Path) -> None:
     text, count = ingest.gitleaks_config_text(tmp_path, [".cache/"])
     assert "useDefault = true" in text
     assert count >= 2  # built-ins plus the global rule
 
-    (tmp_path / ".gitleaks.toml").write_text("title = 'mine'\n")
+    source_config = tmp_path / ".gitleaks.toml"
+    source_config.write_text("this is not valid toml\n")
     text, _ = ingest.gitleaks_config_text(tmp_path, [".cache/"])
-    assert "useDefault" not in text
-    assert str(tmp_path / ".gitleaks.toml") in text
+    assert "useDefault = true" in text
+    assert str(source_config) not in text
 
 
 def test_config_includes_the_target_directorys_own_cogneeignore(tmp_path: Path) -> None:
@@ -449,7 +452,32 @@ def test_config_includes_the_target_directorys_own_cogneeignore(tmp_path: Path) 
     assert "html" not in text
 
 
-def _run_with_exit(monkeypatch: pytest.MonkeyPatch, returncode: int, stderr: str = "") -> list:
+def _finding(
+    file_path: Path,
+    *,
+    rule_id: str = "generic-api-key",
+    line: int = 1,
+    description: str = "Generic API key",
+    secret: str = "sk_live_unredacted",
+) -> dict[str, object]:
+    return {
+        "RuleID": rule_id,
+        "Description": description,
+        "File": str(file_path),
+        "StartLine": line,
+        "Fingerprint": f"{file_path}:{rule_id}:{line}",
+        "Secret": secret,
+        "Match": f'token = "{secret}"',
+    }
+
+
+def _run_with_result(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    returncode: int = 0,
+    stderr: str = "",
+    report: object = (),
+) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(ingest.shutil, "which", lambda _: "/usr/bin/gitleaks")
 
@@ -457,60 +485,403 @@ def _run_with_exit(monkeypatch: pytest.MonkeyPatch, returncode: int, stderr: str
         calls.append(cmd)
         config = Path(cmd[cmd.index("--config") + 1])
         assert config.exists()  # present while gitleaks runs
+        ignore_dir = Path(cmd[cmd.index("--gitleaks-ignore-path") + 1])
+        assert ignore_dir.is_dir()
+        assert not any(ignore_dir.iterdir())
+        report_path = Path(cmd[cmd.index("--report-path") + 1])
+        if isinstance(report, str):
+            report_path.write_text(report, encoding="utf-8")
+        elif report != ():
+            report_path.write_text(json.dumps(report), encoding="utf-8")
         return types.SimpleNamespace(returncode=returncode, stderr=stderr, stdout="")
 
     monkeypatch.setattr(ingest.subprocess, "run", fake_run)
     return calls
 
 
-def test_scan_passes_a_config_and_removes_it_afterwards(
+def _state_and_source(tmp_path: Path) -> tuple[Path, Path]:
+    state_root = tmp_path / ".cognee" / "test"
+    state_root.mkdir(parents=True)
+    host_path = tmp_path / "source"
+    host_path.mkdir()
+    return state_root, host_path
+
+
+def _scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    report: object = (),
+    returncode: int = 0,
+    stderr: str = "",
+) -> tuple[Path, Path, list[list[str]]]:
+    state_root, host_path = _state_and_source(tmp_path)
+    calls = _run_with_result(monkeypatch, report=report, returncode=returncode, stderr=stderr)
+    return state_root, host_path, calls
+
+
+def test_state_root_comes_from_cognee_home_dir(tmp_path: Path) -> None:
+    state_root = tmp_path / ".cognee" / "team"
+    home = state_root / "home"
+    home.mkdir(parents=True)
+
+    assert ingest.gitleaks_state_root({"COGNEE_HOME_DIR": str(home)}) == state_root
+    with pytest.raises(ingest.IngestError, match="requires COGNEE_HOME_DIR"):
+        ingest.gitleaks_state_root({})
+
+
+def test_state_root_must_exist(tmp_path: Path) -> None:
+    with pytest.raises(ingest.IngestError, match="state root is missing"):
+        ingest.gitleaks_state_root({"COGNEE_HOME_DIR": str(tmp_path / "missing-state" / "home")})
+
+
+def test_state_root_cannot_overlap_any_source_slot(tmp_path: Path) -> None:
+    state_root = tmp_path / "sources"
+    (state_root / "home").mkdir(parents=True)
+    with pytest.raises(ingest.IngestError, match="overlaps COGNEE_SOURCE_3"):
+        ingest.gitleaks_state_root(
+            {
+                "COGNEE_HOME_DIR": str(state_root / "home"),
+                "COGNEE_SOURCE_3": str(state_root / "nested"),
+            }
+        )
+
+
+def test_direct_scan_rejects_overlapping_state_root(tmp_path: Path) -> None:
+    host_path = tmp_path / "source"
+    state_root = host_path / ".state"
+    state_root.mkdir(parents=True)
+
+    with pytest.raises(ingest.IngestError, match="overlaps the scanned source"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert not (state_root / ingest.GITLEAKS_REPORT_FILE).exists()
+
+
+def test_scan_uses_team_config_redacted_report_and_empty_ignore_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls = _run_with_exit(monkeypatch, 0)
+    state_root, host_path, calls = _scan(tmp_path, monkeypatch, report=[])
 
-    ingest.run_gitleaks_scan(tmp_path, [".cache/"])
+    ingest.run_gitleaks_scan(host_path, state_root, [".cache/"])
 
-    assert calls[0][:5] == ["gitleaks", "detect", "--source", str(tmp_path), "--no-git"]
+    assert calls[0][:5] == ["gitleaks", "detect", "--source", str(host_path), "--no-git"]
     assert not Path(calls[0][calls[0].index("--config") + 1]).exists()
+    assert "--ignore-gitleaks-allow" in calls[0]
+    assert calls[0][calls[0].index("--exit-code") + 1] == "0"
+    assert "--redact" in calls[0]
+    assert calls[0][calls[0].index("--report-path") + 1] == str(
+        state_root / ingest.GITLEAKS_REPORT_FILE
+    )
+    report = state_root / ingest.GITLEAKS_REPORT_FILE
+    assert stat.S_IMODE(report.stat().st_mode) == 0o600
 
 
-def test_scan_findings_and_tool_errors_both_fail_closed(
+def test_scan_failure_is_distinct_from_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _run_with_exit(monkeypatch, 1)
-    with pytest.raises(ingest.IngestError, match="potential secrets"):
-        ingest.run_gitleaks_scan(tmp_path, [])
+    state_root, host_path, _ = _scan(
+        tmp_path, monkeypatch, returncode=126, stderr="invalid generated config"
+    )
+    with pytest.raises(ingest.IngestError, match=r"(?s)scan failed.*invalid generated config"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
 
-    _run_with_exit(monkeypatch, 126, stderr="bad config")
-    with pytest.raises(ingest.IngestError, match="(?s)failing closed.*bad config"):
-        ingest.run_gitleaks_scan(tmp_path, [])
+    assert json.loads((state_root / ingest.GITLEAKS_REPORT_FILE).read_text()) == []
+
+
+def test_scan_spawn_failure_removes_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state_root, host_path = _state_and_source(tmp_path)
+    monkeypatch.setattr(ingest.shutil, "which", lambda _: "/usr/bin/gitleaks")
+
+    def fail_to_spawn(*_args: object, **_kwargs: object) -> types.SimpleNamespace:
+        raise FileNotFoundError("gitleaks disappeared")
+
+    monkeypatch.setattr(ingest.subprocess, "run", fail_to_spawn)
+
+    with pytest.raises(ingest.IngestError, match="gitleaks disappeared"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert not (state_root / ingest.GITLEAKS_REPORT_FILE).exists()
+
+
+def test_unavailable_gitleaks_removes_a_stale_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root, host_path = _state_and_source(tmp_path)
+    report_path = state_root / ingest.GITLEAKS_REPORT_FILE
+    report_path.write_text('[{"stale": true}]', encoding="utf-8")
+    monkeypatch.setattr(ingest.shutil, "which", lambda _: None)
+
+    with pytest.raises(ingest.IngestError, match="gitleaks unavailable"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert not report_path.exists()
+
+
+def test_source_gitleaksignore_fails_closed_and_removes_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root, host_path = _state_and_source(tmp_path)
+    (host_path / ".gitleaksignore").write_text("anything\n", encoding="utf-8")
+    calls = _run_with_result(monkeypatch, report=[])
+
+    with pytest.raises(ingest.IngestError, match="source-controlled suppression present"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert calls == []
+    assert not (state_root / ingest.GITLEAKS_REPORT_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "/tmp/source/a.md:generic-api-key:1\n",
+        "# reviewed 2026-12-09 reviewer\n/tmp/source/a.md:generic-api-key:1\n",
+        "# reviewed 2026-02-31 reviewer: test\n/tmp/source/a.md:generic-api-key:1\n",
+        "# reviewed 2026-12-09 reviewer: test\nrelative.md:generic-api-key:1\n",
+        ("# reviewed 2026-12-09 reviewer: test\n/tmp/source/a.md:generic-api-key:1 # approved\n"),
+        (
+            "# reviewed 2026-12-09 reviewer: test\n"
+            "/tmp/source/a.md:generic-api-key:1\n"
+            "/tmp/source/a.md:generic-api-key:1\n"
+        ),
+    ],
+    ids=[
+        "missing-review",
+        "malformed-review",
+        "invalid-date",
+        "relative-path",
+        "trailing-comment",
+        "duplicate",
+    ],
+)
+def test_invalid_review_file_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: str
+) -> None:
+    state_root, host_path = _state_and_source(tmp_path)
+    ignore_path = state_root / ingest.GITLEAKS_IGNORE_FILE
+    ignore_path.write_text(contents, encoding="utf-8")
+    ignore_path.chmod(0o600)
+    calls = _run_with_result(monkeypatch, report=[])
+
+    with pytest.raises(ingest.IngestError, match="invalid suppression file"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert calls == []
+    assert not (state_root / ingest.GITLEAKS_REPORT_FILE).exists()
+
+
+def test_review_file_requires_mode_0600(tmp_path: Path) -> None:
+    ignore_path = tmp_path / ingest.GITLEAKS_IGNORE_FILE
+    ignore_path.write_text(
+        "# reviewed 2026-12-09 reviewer: synthetic fixture\n/tmp/source/a.md:generic-api-key:1\n",
+        encoding="utf-8",
+    )
+    ignore_path.chmod(0o640)
+
+    with pytest.raises(ingest.IngestError, match=r"mode 0600"):
+        ingest.load_reviewed_fingerprints(ignore_path)
+
+
+def test_unreviewed_report_is_sanitized_and_actionable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root, host_path = _state_and_source(tmp_path)
+    source_file = host_path / "docs" / "a.md"
+    source_file.parent.mkdir()
+    raw_secret = "sk_live_unredacted"
+    finding = _finding(source_file, secret=raw_secret)
+    _run_with_result(monkeypatch, report=[finding])
+
+    with pytest.raises(ingest.IngestError) as error:
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    message = str(error.value)
+    assert "gitleaks findings detected: 1" in message
+    assert "generic-api-key: 1" in message
+    assert "docs: 1" in message
+    assert finding["Fingerprint"] in message
+    assert "Generic API key" in message
+    assert raw_secret not in message
+
+    report_path = state_root / ingest.GITLEAKS_REPORT_FILE
+    report_text = report_path.read_text(encoding="utf-8")
+    assert raw_secret not in report_text
+    report_data = json.loads(report_text)
+    assert report_data[0]["Secret"] == "REDACTED"
+    assert report_data[0]["Match"] == "REDACTED"
+    assert stat.S_IMODE(report_path.stat().st_mode) == 0o600
+
+
+def test_exact_review_suppresses_only_that_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root, host_path = _state_and_source(tmp_path)
+    synthetic = _finding(host_path / "tests" / "fixture.md")
+    new_finding = _finding(host_path / "docs" / "live.md", line=4)
+    ignore_path = state_root / ingest.GITLEAKS_IGNORE_FILE
+    ignore_path.write_text(
+        f"# reviewed 2026-12-09 reviewer: synthetic fixture\n{synthetic['Fingerprint']}\n",
+        encoding="utf-8",
+    )
+    ignore_path.chmod(0o600)
+    _run_with_result(monkeypatch, report=[synthetic])
+
+    ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    _run_with_result(monkeypatch, report=[synthetic, new_finding])
+    with pytest.raises(ingest.IngestError) as error:
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert new_finding["Fingerprint"] in str(error.value)
+    assert synthetic["Fingerprint"] not in str(error.value)
+
+
+def test_stale_reviewed_fingerprints_warn_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_root, host_path = _state_and_source(tmp_path)
+    stale = _finding(host_path / "tests" / "old.md")["Fingerprint"]
+    ignore_path = state_root / ingest.GITLEAKS_IGNORE_FILE
+    ignore_path.write_text(
+        f"# reviewed 2026-12-09 reviewer: synthetic fixture\n{stale}\n",
+        encoding="utf-8",
+    )
+    ignore_path.chmod(0o600)
+    _run_with_result(monkeypatch, report=[])
+
+    ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    output = capsys.readouterr().out
+    assert "gitleaks stale reviewed fingerprints" in output
+    assert stale in output
+
+
+def test_unparseable_report_fails_as_scan_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root, host_path, _ = _scan(tmp_path, monkeypatch, report="{not json")
+
+    with pytest.raises(ingest.IngestError, match="cannot read JSON report"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert json.loads((state_root / ingest.GITLEAKS_REPORT_FILE).read_text()) == []
+
+
+def test_report_rejects_findings_outside_the_scanned_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root, host_path, _ = _scan(
+        tmp_path,
+        monkeypatch,
+        report=[_finding(tmp_path / "outside" / "a.md")],
+    )
+
+    with pytest.raises(ingest.IngestError, match="outside the scanned source"):
+        ingest.run_gitleaks_scan(host_path, state_root, [])
+
+    assert json.loads((state_root / ingest.GITLEAKS_REPORT_FILE).read_text()) == []
 
 
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks is not installed")
 def test_real_gitleaks_ignores_skipped_directories_but_still_catches_ingested_files(
     tmp_path: Path,
 ) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    source_root = tmp_path / "source"
     body = "\n".join("".join(chr(65 + (i * 7 + j * 13) % 26) for j in range(64)) for i in range(8))
     secret = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n"
-    (tmp_path / ".cache" / "uv").mkdir(parents=True)
-    (tmp_path / ".cache" / "uv" / "fixture.md").write_text(secret)
-    (tmp_path / "docs").mkdir()
-    (tmp_path / "docs" / "clean.md").write_text("# nothing here\n")
+    (source_root / ".cache" / "uv").mkdir(parents=True)
+    (source_root / ".cache" / "uv" / "fixture.md").write_text(secret)
+    (source_root / "docs").mkdir()
+    (source_root / "docs" / "clean.md").write_text("# nothing here\n")
 
     # The secret sits only in a directory cognee skips: the preflight passes.
-    ingest.run_gitleaks_scan(tmp_path, [".cache/"])
+    ingest.run_gitleaks_scan(source_root, state_root, [".cache/"])
 
     # The same secret in a file cognee would ingest: the preflight blocks.
-    (tmp_path / "docs" / "leak.md").write_text(secret)
-    with pytest.raises(ingest.IngestError, match="potential secrets"):
-        ingest.run_gitleaks_scan(tmp_path, [".cache/"])
+    (source_root / "docs" / "leak.md").write_text(secret)
+    with pytest.raises(ingest.IngestError, match="findings detected"):
+        ingest.run_gitleaks_scan(source_root, state_root, [".cache/"])
 
     # And without the allowlist the cached file alone would have blocked it.
-    (tmp_path / "docs" / "leak.md").unlink()
+    (source_root / "docs" / "leak.md").unlink()
     result = subprocess.run(
-        ["gitleaks", "detect", "--source", str(tmp_path), "--no-git"],
+        ["gitleaks", "detect", "--source", str(source_root), "--no-git"],
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 1
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks is not installed")
+def test_real_gitleaks_exact_review_blocks_new_findings(tmp_path: Path) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    source_root = tmp_path / "source"
+    (source_root / "tests").mkdir(parents=True)
+    (source_root / "docs").mkdir()
+    body = "\n".join("A" * 64 for _ in range(8))
+    secret = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n"
+    synthetic = source_root / "tests" / "fixture.md"
+    live = source_root / "docs" / "leak.md"
+    synthetic.write_text(secret)
+    live.write_text(secret)
+
+    with pytest.raises(ingest.IngestError, match="findings detected"):
+        ingest.run_gitleaks_scan(source_root, state_root, [])
+
+    report = json.loads((state_root / ingest.GITLEAKS_REPORT_FILE).read_text())
+    synthetic_fingerprint = next(
+        finding["Fingerprint"] for finding in report if finding["File"] == str(synthetic)
+    )
+    ignore_path = state_root / ingest.GITLEAKS_IGNORE_FILE
+    ignore_path.write_text(
+        f"# reviewed 2026-12-09 reviewer: synthetic private-key fixture\n{synthetic_fingerprint}\n",
+        encoding="utf-8",
+    )
+    ignore_path.chmod(0o600)
+
+    with pytest.raises(ingest.IngestError) as error:
+        ingest.run_gitleaks_scan(source_root, state_root, [])
+    assert str(live) in str(error.value)
+    assert synthetic_fingerprint not in str(error.value)
+
+    live.unlink()
+    ingest.run_gitleaks_scan(source_root, state_root, [])
+    (source_root / "docs" / "new.md").write_text(secret)
+
+    with pytest.raises(ingest.IngestError, match="findings detected"):
+        ingest.run_gitleaks_scan(source_root, state_root, [])
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks is not installed")
+def test_real_gitleaks_ignores_source_and_cwd_suppression_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    body = "\n".join("".join(chr(65 + (i * 7 + j * 13) % 26) for j in range(64)) for i in range(8))
+    secret = (
+        f"-----BEGIN RSA PRIVATE KEY----- # gitleaks:allow\n{body}\n-----END RSA PRIVATE KEY-----\n"
+    )
+    source_file = source_root / "token.md"
+    source_file.write_text(secret)
+    (source_root / ".gitleaks.toml").write_text("invalid source config\n")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    with pytest.raises(ingest.IngestError, match="findings detected"):
+        ingest.run_gitleaks_scan(source_root, state_root, [])
+
+    report = json.loads((state_root / ingest.GITLEAKS_REPORT_FILE).read_text())
+    fingerprint = report[0]["Fingerprint"]
+    (cwd / ".gitleaksignore").write_text(f"{fingerprint}\n", encoding="utf-8")
+
+    with pytest.raises(ingest.IngestError, match="findings detected"):
+        ingest.run_gitleaks_scan(source_root, state_root, [])
