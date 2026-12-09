@@ -195,6 +195,24 @@ LLM_MAX_CONCURRENT_REQUESTS=0  # Max requests in flight at once per model; 0 = u
 ```
 The RPM limiter bounds how many requests *start* per interval; `LLM_MAX_CONCURRENT_REQUESTS` bounds how many are *running* at once, which is what a serial backend (Ollama, llama.cpp, a small vLLM server) needs. It is off for every provider until set, applies per model (stages routed to the same model share its slots) and per process.
 
+#### Local LLM call capture
+
+Set `LLM_CALL_CAPTURE_ENABLED=true` to write local JSONL records to
+`<DATA_ROOT_DIRECTORY>/llm_calls` or an absolute path set in `LLM_CALL_CAPTURE_DIRECTORY`.
+Capture defaults to metadata only. Set `LLM_CALL_CAPTURE_INCLUDE_CONTENT=true` to include
+scrubbed prompts, inputs, and outputs. Set `LLM_CALL_CAPTURE_SCRUB_CONTENT=false` to store
+included content as raw text.
+
+Install the local English name detection model during setup with
+`python -m spacy download en_core_web_sm`. The writer uses Presidio and that model offline.
+Faker gives a detected name a consistent alias within a call, and other detected identifiers
+get placeholders. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
+and detected numeric identifiers become placeholder strings. The prompt hash and character
+counts describe the original content. If the model is missing or scrubbing fails, capture
+writes only metadata.
+
+Detection uses English names and a set of identifier patterns and can miss personal data.
+
 #### Instructor Mode (Structured Output)
 ```bash
 # LLM_INSTRUCTOR_MODE controls how structured data is extracted

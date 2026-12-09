@@ -1,5 +1,6 @@
 import asyncio
 import json
+import socket
 import threading
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -28,7 +29,7 @@ def capture_env(monkeypatch, tmp_path):
     """Capture configured through the environment, with a fresh config and writer per test."""
 
     def configure(**env):
-        for key in ("ENABLED", "INCLUDE_CONTENT", "DIRECTORY"):
+        for key in ("ENABLED", "INCLUDE_CONTENT", "SCRUB_CONTENT", "DIRECTORY"):
             monkeypatch.delenv(f"LLM_CALL_CAPTURE_{key}", raising=False)
         for key, value in env.items():
             monkeypatch.setenv(f"LLM_CALL_CAPTURE_{key}", value)
@@ -80,7 +81,7 @@ def test_capture_is_off_by_default_and_writes_nothing(capture_env):
     assert not calls_dir.exists()
 
 
-def test_scrubbed_record_keeps_metadata_and_no_text(capture_env):
+def test_metadata_only_record_keeps_no_text(capture_env):
     directory = capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
 
     _capture()
@@ -101,16 +102,18 @@ def test_scrubbed_record_keeps_metadata_and_no_text(capture_env):
         assert text not in raw
 
 
-def test_record_with_content_included_keeps_the_text(capture_env):
-    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+def test_explicitly_disabling_scrubbing_keeps_raw_content(capture_env):
+    directory = capture_env(
+        ENABLED="true", INCLUDE_CONTENT="true", SCRUB_CONTENT="false", DIRECTORY=str(capture_env())
+    )
+    email = "casey.sample@example.com"
 
-    _capture()
+    _capture(system_prompt=email, text_input=email, output=email)
 
     [record] = _records(directory)
     assert record["content_included"] is True
-    assert record["system_prompt"] == SYSTEM_PROMPT
-    assert record["text_input"] == TEXT_INPUT
-    assert record["output"] == OUTPUT
+    assert "content_scrubbed" not in record
+    assert all(record[field] == email for field in ("system_prompt", "text_input", "output"))
 
 
 def test_stage_and_run_come_from_the_current_context(capture_env):
@@ -132,17 +135,20 @@ def test_stage_and_run_come_from_the_current_context(capture_env):
     assert second["run_id"] is None
 
 
+@pytest.mark.usefixtures("presidio_spacy_model")
 def test_chunk_id_comes_from_the_enclosing_chunk_scope(capture_env):
     directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
     first_chunk, second_chunk = uuid4(), uuid4()
 
-    async def extract(chunk_id):
+    async def extract(chunk_id, text):
         with chunk_scope(chunk_id):
             await asyncio.sleep(0)
-            _capture(text_input=str(chunk_id))
+            _capture(text_input=text)
 
     async def run():
-        await asyncio.gather(extract(first_chunk), extract(second_chunk))
+        await asyncio.gather(
+            extract(first_chunk, "first chunk"), extract(second_chunk, "second chunk")
+        )
 
     asyncio.run(run())
     _capture(text_input="outside")
@@ -150,8 +156,8 @@ def test_chunk_id_comes_from_the_enclosing_chunk_scope(capture_env):
     records = _records(directory)
     chunk_by_input = {r["text_input"]: r.get("chunk_id") for r in records}
     assert chunk_by_input == {
-        str(first_chunk): str(first_chunk),
-        str(second_chunk): str(second_chunk),
+        "first chunk": str(first_chunk),
+        "second chunk": str(second_chunk),
         "outside": None,
     }
     assert "chunk_id" not in next(r for r in records if r["text_input"] == "outside")
@@ -319,3 +325,63 @@ def test_flush_is_true_once_every_record_is_on_disk(capture_env):
 
     assert flush_llm_call_capture() is True
     assert len(_records(directory)) == 1
+
+
+def test_metadata_only_capture_skips_the_scrubber(capture_env, monkeypatch):
+    directory = capture_env(ENABLED="true", DIRECTORY=str(capture_env()))
+    scrubbed = []
+
+    def unexpected_scrub(*args):
+        scrubbed.append(args)
+        raise AssertionError("metadata-only capture must skip the scrubber")
+
+    monkeypatch.setattr(llm_calls, "scrub_llm_call_content", unexpected_scrub)
+    _capture()
+
+    [record] = _records(directory)
+    assert not scrubbed
+    assert not record["content_included"]
+    assert "content_scrubbed" not in record
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_serialization_failure_does_not_discard_later_records(capture_env):
+    directory = capture_env(ENABLED="true", INCLUDE_CONTENT="true", DIRECTORY=str(capture_env()))
+
+    class BrokenOutput:
+        def __str__(self):
+            raise RuntimeError("casey.sample@example.com")
+
+    _capture(output=BrokenOutput())
+    _capture()
+
+    assert flush_llm_call_capture() is False
+    [path] = directory.glob("llm_calls-*.jsonl")
+    [line] = path.read_text().splitlines()
+    assert json.loads(line)["content_scrubbed"] is True
+    assert "casey.sample" not in line
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_presidio_and_faker_scrub_without_network(monkeypatch):
+    def block_network(*args, **kwargs):
+        pytest.fail("PII scrubbing attempted a network connection")
+
+    monkeypatch.setattr(socket, "getaddrinfo", block_network)
+    monkeypatch.setattr(socket.socket, "connect", block_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", block_network)
+    source = "John Smith"
+    email = "john.smith@example.com"
+
+    scrubbed = llm_calls.scrub_llm_call_content(
+        f"Contact {source} at {email}.",
+        json.dumps({"name": source, "email": email}),
+        f"{source} wrote from {email}.",
+    )
+
+    captured_input = json.loads(scrubbed["text_input"])
+    alias = captured_input["name"]
+    assert alias != source
+    assert captured_input["email"] == "[PII_1]"
+    assert scrubbed["system_prompt"] == f"Contact {alias} at [PII_1]."
+    assert scrubbed["output"] == f"{alias} wrote from [PII_1]."
