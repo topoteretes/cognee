@@ -17,7 +17,14 @@ from cognee.shared.logging_utils import get_logger
 
 from .constants import AGENT_TRACE_FEEDBACKS_NODE_SET
 from .inputs import ImproveRunInputs
-from .result import LEGACY_CUSTOM_TASKS_STAGE_NAME, REASON_BACKEND_UNSUPPORTED, StageResult
+from .result import (
+    LEGACY_CUSTOM_TASKS_STAGE_NAME,
+    LESSONS_RUN_INFO_KEY,
+    REASON_BACKEND_UNSUPPORTED,
+    REASON_NO_CHECKOUT,
+    REASON_NOT_CODING_DISTILLATION,
+    StageResult,
+)
 from .stage import BaseStage
 
 logger = get_logger("improve")
@@ -388,7 +395,14 @@ class DistillSessionsStage(BaseStage):
     async def run(self, inputs: ImproveRunInputs) -> StageResult:
         from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
         from cognee.modules.session_distillation import distill_session
+        from cognee.modules.session_distillation.distill import DistillationCallsFailedError
         from cognee.modules.session_distillation.summary import publish_session_summary
+
+        lessons: dict[str, list[dict]] = {"stored": [], "rejected": []}
+
+        def report(session_id: str, stored: list[dict], rejected: list[dict]) -> None:
+            lessons["stored"] += [{"session_id": session_id, **lesson} for lesson in stored]
+            lessons["rejected"] += [{"session_id": session_id, **lesson} for lesson in rejected]
 
         distilled = 0
         summaries = 0
@@ -404,7 +418,9 @@ class DistillSessionsStage(BaseStage):
                     dataset=inputs.dataset_id,
                     user=inputs.user,
                     max_batches=inputs.config.distill_max_batches_per_run,
+                    checkout=inputs.checkout,
                 )
+                report(session_id, result.stored, result.rejected)
                 distilled += len(result.documents)
                 uncurated += result.uncurated_entries
                 if result.status == "completed":
@@ -430,6 +446,8 @@ class DistillSessionsStage(BaseStage):
             except Exception as e:
                 failed += 1
                 last_error = e
+                if isinstance(e, DistillationCallsFailedError):
+                    report(session_id, e.stored, e.rejected)
                 logger.warning(
                     "improve: session distillation failed for '%s' (non-fatal): %s",
                     session_id,
@@ -472,8 +490,15 @@ class DistillSessionsStage(BaseStage):
             "entries_uncurated": uncurated,
         }
         if failed or summaries_failed:
-            return StageResult.errored(self.name, last_error, **counts)
-        return StageResult.completed(self.name, **counts)
+            result = StageResult.errored(self.name, last_error, **counts)
+        else:
+            result = StageResult.completed(self.name, **counts)
+        if inputs.config.coding_distillation:
+            result.lessons = lessons
+            # Kept on the run's row too, so the report of a background run can be
+            # read back (``GET /api/v1/activity/pipeline-runs``).
+            result._run_info_stamp = {LESSONS_RUN_INFO_KEY: lessons}
+        return result
 
 
 class UpdateUserPreferencesStage(BaseStage):
@@ -566,6 +591,42 @@ class BuildTruthSubspaceStage(BaseStage):
             # capability first. Reachable by a mid-run capability change; the
             # mapping should not lie about it.
             return StageResult.skipped(self.name, (result_ts or {}).get("reason") or "skipped")
+        return StageResult.completed(self.name, **counts)
+
+
+class JudgeStoredLessonsStage(BaseStage):
+    """Stage 8: judge the project's stored coding lessons by the quality gate.
+
+    Delegates to ``session_distillation.stored_lessons.judge_stored_lessons``, which
+    marks each lesson that has no verdict yet as passed or failed. It needs coding
+    distillation, an LLM and the run's ``checkout``; the project is the one the run's
+    sessions are pinned to.
+    """
+
+    name = "judge_stored_lessons"
+    needs_sessions = True
+
+    def gate(self, inputs: ImproveRunInputs) -> str | None:
+        if not inputs.config.coding_distillation:
+            return REASON_NOT_CODING_DISTILLATION
+        if not inputs.checkout:
+            return REASON_NO_CHECKOUT
+        if not llm_available():
+            return REASON_NO_LLM_CONFIGURED
+        return None
+
+    async def run(self, inputs: ImproveRunInputs) -> StageResult:
+        from cognee.modules.session_distillation.stored_lessons import judge_stored_lessons
+
+        try:
+            counts = await judge_stored_lessons(
+                inputs.dataset_id, str(inputs.user.id), inputs.session_id_list, inputs.checkout
+            )
+        except Exception as error:
+            logger.warning("improve: judging stored lessons failed: %s", error, exc_info=True)
+            return StageResult.errored(self.name, error)
+        if "skipped" in counts:
+            return StageResult.skipped(self.name, counts["skipped"])
         return StageResult.completed(self.name, **counts)
 
 

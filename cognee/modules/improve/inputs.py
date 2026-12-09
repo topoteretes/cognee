@@ -32,6 +32,9 @@ class ImproveRunInputs:
     build_global_context_index: bool = False
     build_truth_subspace: bool = False
     review_conflicts: bool = True
+    # The folder of the project's checkout on this machine, for the stages that hold
+    # coding lessons to the quality gate (``session_distillation.lesson_gate``).
+    checkout: str | None = None
     # Deprecated (SDK-1115): the caller's improve(extraction_tasks=...,
     # enrichment_tasks=...) and the options that scope them (data, node_type,
     # node_name, vector_db_config, graph_db_config). None unless custom tasks

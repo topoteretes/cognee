@@ -121,6 +121,11 @@ def get_activity_router() -> APIRouter:
           are replaced with `[email]`, `[secret]`, `[user]` and `[number]`, and the
           text is cut to 512 characters. It can name the dataset's content, so it is
           withheld, like `dataset_name`, on a row whose dataset the caller cannot read.
+        - **lessons** (dict|null): On `improve` rows of a dataset the caller can read
+          (the key is absent on every other row): the coding lessons the run's
+          `distill_sessions` stage stored and rejected, as `{"stored": [{session_id,
+          data_id, statement, lesson_type}], "rejected": [{session_id, statement,
+          reason}]}`. NULL when the run did not distill in coding mode.
         - **tokens_in** / **tokens_out** (int|null): Provider-billed LLM token counts.
           NULL means *not measured*; `0` means *measured zero* — do not conflate.
         - **embedding_tokens** (int|null): Embedding token count, same NULL/0 convention.
@@ -146,6 +151,8 @@ def get_activity_router() -> APIRouter:
 
         from cognee.infrastructure.databases.relational import get_relational_engine
         from cognee.modules.data.models.Dataset import Dataset
+        from cognee.modules.improve.result import LESSONS_RUN_INFO_KEY
+        from cognee.modules.improve.watermarks import IMPROVE_OPERATION_NAME
         from cognee.modules.pipelines.models import PipelineRun
         from cognee.modules.pipelines.operations.run_sessions import (
             get_run_session_ids,
@@ -260,6 +267,14 @@ def get_activity_router() -> APIRouter:
                 "parent_operation_id": str(run.parent_operation_id)
                 if run.parent_operation_id
                 else None,
+                # The lessons an improve run stored and rejected. They are the
+                # dataset's content, so they are read-gated like dataset_name.
+                **(
+                    {"lessons": (run.run_info or {}).get(LESSONS_RUN_INFO_KEY)}
+                    if run.operation_name == IMPROVE_OPERATION_NAME
+                    and run.dataset_id in permitted_dataset_id_set
+                    else {}
+                ),
             }
             for run, ds_name, owner_id, owner_email in rows
         ]

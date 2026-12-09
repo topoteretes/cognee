@@ -56,6 +56,7 @@ class LessonDocument:
     text: str
     metadata: dict
     data_id: UUID
+    statement: str = ""
 
 
 def lesson_data_id(dataset_id, text: str) -> UUID:

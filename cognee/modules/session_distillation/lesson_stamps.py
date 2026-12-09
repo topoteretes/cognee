@@ -1,0 +1,194 @@
+"""Stamps of a coding lesson: where the code it names is, and a fingerprint of it.
+
+A stamp is stored in the lesson's metadata (``stamps``) when the lesson is written,
+and checked again when lessons are requested, so the caller learns whether the code a
+lesson is about changed since. There are three shapes:
+
+- a function or class enola found once: ``{"kind": "symbol", "id", "name", "file",
+  "body_hash"}``, enola's own stamp (``enola locate --names``);
+- a name enola found several times: ``{"kind": "symbol", "name"}``, with no id;
+- a file: ``{"kind": "file", "file", "content_hash"}``. enola has no stamp for a whole
+  file, so the fingerprint is cognee's content hash of the file in the checkout.
+
+Every lookup goes through the ``enola serve`` process of
+``cognee.tasks.code_graph.enola_serve``, for the checkout the caller names.
+"""
+
+import asyncio
+import json
+from pathlib import Path
+
+from cognee.modules.data.content_hash import compute_content_hash
+from cognee.tasks.code_graph import enola_serve
+
+STATUS_UNCHANGED = "unchanged"
+STATUS_CHANGED = "changed"
+STATUS_MOVED = "moved"
+STATUS_REMOVED = "removed"
+STATUS_SEVERAL_MATCHES = "several_matches"
+
+# enola's status of a stamp (``enola locate --stamps``) under the names the lessons
+# request returns.
+_ENOLA_STATUSES = {
+    "current": STATUS_UNCHANGED,
+    "rewritten": STATUS_CHANGED,
+    "moved": STATUS_MOVED,
+    "gone": STATUS_REMOVED,
+    "ambiguous": STATUS_SEVERAL_MATCHES,
+}
+# enola's answer for a name (``enola locate --names``) that was stored without an id.
+_NAME_MATCHES = {
+    "one": STATUS_UNCHANGED,
+    "several": STATUS_SEVERAL_MATCHES,
+    "none": STATUS_REMOVED,
+}
+
+
+class EnolaAnswerError(RuntimeError):
+    """enola answered a ``locate`` call with an error."""
+
+
+async def locate(checkout: str, arguments: dict) -> dict:
+    """One ``locate`` call to enola for the checkout; its JSON answer."""
+    answer = await enola_serve.call_tool(checkout, "locate", arguments)
+    if answer["is_error"]:
+        raise EnolaAnswerError(answer["text"])
+    return json.loads(answer["text"])
+
+
+def _file_in_checkout(checkout: str, file: str) -> Path | None:
+    """The file's path inside the checkout; None when it is missing, a link or outside."""
+    root = enola_serve.resolve_checkout_path(checkout)
+    path = root / file
+    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+        return None
+    return path
+
+
+def _file_content_hash(checkout: str, file: str) -> str | None:
+    path = _file_in_checkout(checkout, file)
+    return compute_content_hash(path.read_bytes()) if path else None
+
+
+def _names_file(named: str, file: str) -> bool:
+    """Whether the file name a lesson wrote means ``file`` (the path or its tail)."""
+    named = named.removeprefix("./")
+    return file == named or file.endswith("/" + named)
+
+
+async def stamp_files(checkout: str, files: list[str]) -> list[dict]:
+    """The stamps of the files enola finds in the checkout, in the order given.
+
+    enola resolves a name as the path the graph holds or any path ending in it; a file
+    it does not find gets no stamp.
+    """
+    if not files:
+        return []
+    answer = await locate(checkout, {"locations": [f"{file}:1" for file in files]})
+    stamps: list[dict] = []
+    for location in answer["locations"]:
+        file = location.get("file")
+        if not file or any(stamp["file"] == file for stamp in stamps):
+            continue
+        content_hash = await asyncio.to_thread(_file_content_hash, checkout, file)
+        if content_hash:
+            stamps.append({"kind": "file", "file": file, "content_hash": content_hash})
+    return stamps
+
+
+async def stamp_symbols(checkout: str, names: list[str], files: list[str]) -> list[dict]:
+    """The stamps of the names enola finds in the checkout, in the order given.
+
+    A name with several declarations is narrowed to the files the lesson names
+    (``files``); when one declaration is left it is stamped, otherwise only the name
+    is kept. A name enola does not find gets no stamp.
+    """
+    if not names:
+        return []
+    answer = await locate(checkout, {"names": names})
+    stamps: list[dict] = []
+    for found in answer["names"]:
+        symbols = found.get("symbols") or []
+        if len(symbols) > 1:
+            in_named_files = [
+                symbol
+                for symbol in symbols
+                if any(_names_file(file, symbol["file"]) for file in files)
+            ]
+            symbols = in_named_files if len(in_named_files) == 1 else symbols
+        # A declaration enola measures no body for (a Markdown section) has no
+        # fingerprint, so there is nothing to stamp.
+        if len(symbols) == 1 and "body_hash" in symbols[0]:
+            symbol = symbols[0]
+            stamps.append(
+                {
+                    "kind": "symbol",
+                    "id": symbol["id"],
+                    "name": symbol["name"],
+                    "file": symbol["file"],
+                    "body_hash": symbol["body_hash"],
+                }
+            )
+        elif len(symbols) > 1:
+            stamps.append({"kind": "symbol", "name": found["name"]})
+    return stamps
+
+
+async def stamp_statuses(checkout: str, stamps: list[dict]) -> list[dict]:
+    """The stamps with their status now, in the order given.
+
+    Each stamp comes back with ``status``: ``unchanged``, ``changed``, ``moved`` (with
+    ``moved_to``, the file the code is in now), ``removed`` or ``several_matches``.
+    The symbols of all the stamps are checked in one enola call, so the cost does not
+    grow with the number of lessons.
+    """
+    statuses: list[dict] = [dict(stamp) for stamp in stamps]
+    with_id = [stamp for stamp in statuses if stamp["kind"] == "symbol" and "id" in stamp]
+    by_name = [stamp for stamp in statuses if stamp["kind"] == "symbol" and "id" not in stamp]
+    if with_id:
+        answer = await locate(
+            checkout,
+            {
+                "stamps": [
+                    {"id": stamp["id"], "body_hash": stamp["body_hash"], "name": stamp["name"]}
+                    for stamp in with_id
+                ]
+            },
+        )
+        for checked in answer["stamps"]:
+            stamp = with_id[checked["i"]]
+            stamp["status"] = _ENOLA_STATUSES[checked["status"]]
+            if stamp["status"] == STATUS_MOVED:
+                stamp["moved_to"] = checked["symbol"]["file"]
+    if by_name:
+        answer = await locate(checkout, {"names": [stamp["name"] for stamp in by_name]})
+        for stamp, found in zip(by_name, answer["names"], strict=True):
+            stamp["status"] = _NAME_MATCHES[found["match"]]
+    for stamp in statuses:
+        if stamp["kind"] == "file":
+            content_hash = await asyncio.to_thread(_file_content_hash, checkout, stamp["file"])
+            if content_hash is None:
+                stamp["status"] = STATUS_REMOVED
+            elif content_hash == stamp["content_hash"]:
+                stamp["status"] = STATUS_UNCHANGED
+            else:
+                stamp["status"] = STATUS_CHANGED
+    return statuses
+
+
+def lesson_status(stamps: list[dict]) -> dict:
+    """The one status of a lesson from its checked stamps.
+
+    ``unchanged`` when every stamp is unchanged, otherwise the status of the first
+    stamp that is not (with ``moved_to`` when that stamp moved). A lesson without
+    stamps has no status (``{}``).
+    """
+    if not stamps:
+        return {}
+    for stamp in stamps:
+        if stamp["status"] != STATUS_UNCHANGED:
+            status = {"stamp_status": stamp["status"]}
+            if "moved_to" in stamp:
+                status["moved_to"] = stamp["moved_to"]
+            return status
+    return {"stamp_status": STATUS_UNCHANGED}

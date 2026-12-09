@@ -945,6 +945,18 @@ async def cognify(
             task for route_tasks in tasks_by_route.values() for task in route_tasks
         )
 
+        async def after_run_completed() -> None:
+            # Fold the vector fragments this run wrote, once per dataset, after the
+            # run is recorded complete; bounded per run, so a bloated store drains
+            # over several cognify runs. Then write the first lessons of the
+            # repositories the dataset holds (coding distillation only).
+            from cognee.modules.session_distillation.first_lessons import (
+                write_first_lessons_of_current_dataset,
+            )
+
+            await compact_vector_store()
+            await write_first_lessons_of_current_dataset(user)
+
         try:
             # One executor call drives both runs (see
             # cognee.modules.cognify.memory_pipelines): blocking mode still
@@ -971,10 +983,7 @@ async def cognify(
                 # Reconcile the structure document sources describe, also when an
                 # item failed: one bad page must not freeze the tree of the rest.
                 after_items_ran=reconcile_document_structure,
-                # Fold the vector fragments this run wrote, once per dataset,
-                # after the run is recorded complete; bounded per run, so a
-                # bloated store drains over several cognify runs.
-                after_run_completed=compact_vector_store,
+                after_run_completed=after_run_completed,
             )
         except AfterRunHookError as error:
             # Every run completed and its data is stored; only the step after it

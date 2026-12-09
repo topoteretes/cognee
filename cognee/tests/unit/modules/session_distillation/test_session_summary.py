@@ -214,3 +214,77 @@ async def test_deleted_summary_document_is_written_again(env):
     assert await _publish(env)
 
     assert env.add.await_count == 2
+
+
+# -- To-do items (coding distillation, SDK-2023) ----------------------------------
+
+
+async def test_default_mode_stores_the_summary_as_plain_text(env):
+    await _publish(env)
+
+    assert env.add.await_args.args[0] == [env.add.await_args.args[0][0]]
+    assert isinstance(env.add.await_args.args[0][0], str)
+    assert env.llm.await_args.kwargs["response_model"] is module.SessionSummary
+
+
+async def test_coding_mode_stores_the_open_items_with_the_sessions_branch(env, monkeypatch):
+    monkeypatch.setattr(module, "coding_distillation_enabled", lambda: True)
+    monkeypatch.setattr(module, "summary_rows", AsyncMock(return_value=[]))
+    env.cache.turns = [
+        {"question": "Start", "answer": "ok", "time": "2026-12-01T09:00:00", "context": ""},
+        {
+            "question": "Go on",
+            "answer": "ok",
+            "time": "2026-12-01T10:00:00",
+            "context": '{"branch": "feature/outbox"}',
+        },
+    ]
+
+    await _publish(env)
+
+    item = env.add.await_args.args[0][0]
+    assert item.external_metadata == item.system_metadata
+    metadata = item.system_metadata
+    assert metadata["summary_type"] == module.SUMMARY_TYPE and metadata["session_id"] == "s"
+    assert metadata["opened_items"] == [
+        {
+            "id": module.todo_item_id("s", "Run crash recovery test"),
+            "text": "Run crash recovery test",
+            "git_branch": "feature/outbox",
+        }
+    ]
+    assert metadata["closed_items"] == []
+
+
+async def test_a_later_session_closes_the_items_it_finished_and_the_record_stays(env, monkeypatch):
+    monkeypatch.setattr(module, "coding_distillation_enabled", lambda: True)
+    earlier = module.summary_metadata(
+        "earlier",
+        ["Add a retry test", "Update the README"],
+        "feature/outbox",
+        [],
+        [],
+        "2026-12-01T10:00:00+00:00",
+    )
+    rows = [SimpleNamespace(system_metadata=earlier)]
+    monkeypatch.setattr(module, "summary_rows", AsyncMock(return_value=rows))
+    env.llm.return_value = module.SessionSummaryWithFinished(
+        **SUMMARY.model_dump(), finished_items=[2, 7]
+    )
+
+    await _publish(env)
+
+    call = env.llm.await_args.kwargs
+    assert call["response_model"] is module.SessionSummaryWithFinished
+    assert "1. Add a retry test\n2. Update the README" in call["text_input"]
+    metadata = env.add.await_args.args[0][0].system_metadata
+    finished_id = module.todo_item_id("earlier", "Update the README")
+    # Number 7 names no item and is ignored.
+    assert metadata["closed_items"] == [finished_id]
+
+    still_open = module.open_todo_items([earlier, metadata], "feature/outbox")
+    assert [item["text"] for item in still_open] == ["Add a retry test"]
+    # The finished item stays on the row of the session that opened it, and the row
+    # that closed it names the session and the time.
+    assert finished_id in [item["id"] for item in earlier["opened_items"]]
+    assert metadata["session_id"] == "s" and metadata["updated_at"]

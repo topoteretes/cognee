@@ -248,7 +248,7 @@ async def _ensure_checkout_loaded(path: Path) -> _Checkout:
     return record
 
 
-def _resolve_checkout_path(checkout: str) -> Path:
+def resolve_checkout_path(checkout: str) -> Path:
     """Return the folder of a checkout that this server may read."""
     if not local_file_paths_accepted():
         raise EnolaUnavailableError(
@@ -268,13 +268,13 @@ def _resolve_checkout_path(checkout: str) -> Path:
 
 async def call_tool(checkout: str, tool: str, arguments: dict) -> dict:
     """Pass one question to enola. Return {"is_error": bool, "text": str}."""
-    record = await _ensure_checkout_loaded(_resolve_checkout_path(checkout))
+    record = await _ensure_checkout_loaded(resolve_checkout_path(checkout))
     return await _call_tool_in_session(record, tool, arguments)
 
 
 def request_refresh(checkout: str) -> None:
     """Ask for a refresh of the checkout's index. Return at once."""
-    path = _resolve_checkout_path(checkout)
+    path = resolve_checkout_path(checkout)
     record = _checkouts.setdefault(path, _Checkout(path))
     record.refresh_requested = True
     if record.refresh_task is None or record.refresh_task.done():

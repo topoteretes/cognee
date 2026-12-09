@@ -223,6 +223,92 @@ failed-trace candidate; any other rejection (a location that only cites the cand
 typed or left `other`) stays rejected. The evidence rules above settle the lesson type after the
 writer.
 
+## The quality gate (SDK-2023)
+
+`improve(checkout=...)` names the folder of the project's checkout on the machine that
+runs the stages. When enola can read it (`cognee.tasks.code_graph.enola_serve`; a server
+reads a caller's path only with `ACCEPT_LOCAL_FILE_PATH=true`), the run is held to the
+quality gate in `cognee/modules/session_distillation/lesson_gate.py`. Without a checkout,
+or when enola cannot read it, everything in this section is off and the run is as
+described above.
+
+**Two parts.** The first is plain code (`LessonGate.check_statement`), run on every lesson
+the writer accepted:
+
+| Test | Reason when it fails |
+|---|---|
+| One sentence | `not_one_sentence` |
+| Does not start with one capitalised word and a colon ("Solution:") | `starts_with_label` |
+| Has a recorded source (the session and at least one turn) | `no_source` |
+| Under 0.20 of its neighbouring word pairs are in the project's `CLAUDE.md`, `AGENTS.md` and READMEs | `copied_from_markdown` |
+| Names a file or function enola finds, or a command, test or setting | `names_nothing` |
+
+A file or function enola does not find is ignored; the lesson fails only when nothing it
+names is left. enola resolves functions, classes and files, not module names: a lesson that
+names only a dotted module such as `cognee.shared.logging_utils` has nothing enola finds
+and fails with `names_nothing`. The second part is judged by the writer call, which reads the gate's copy of
+the prompts (`session_distillation_curator_gate_system.txt`,
+`session_distillation_writer_gate_system.txt`): every lesson, state and pitfall lessons
+included, is one instruction with a reason or the situation it applies to, and the writer
+can reject with `not_an_instruction` or `no_reason_or_situation`.
+
+**What a lesson carries.** `qa_ids`, the ids of all the turns it came from, oldest first
+(always, also without the gate). Under the gate also `gate_status: "passed"` and `stamps`:
+
+- a function or class enola found once: `{"kind": "symbol", "id", "name", "file",
+  "body_hash"}`, enola's own stamp;
+- a name enola found several times, after narrowing to the files the lesson names:
+  `{"kind": "symbol", "name"}`;
+- a file: `{"kind": "file", "file", "content_hash"}`, with cognee's content hash, because
+  enola has no stamp for a whole file. A moved file therefore reads as removed.
+
+**The run report.** `DistillationResult.stored` and `.rejected` list the lessons of a run,
+each rejection with its reason (the writer's or the gate's). The `distill_sessions` stage
+gathers them in `StageResult.lessons` and on the improve row's `run_info`, and
+`GET /api/v1/activity/pipeline-runs` returns them as `lessons` on improve rows of a dataset
+the caller can read. The report holds lesson text, and `forget()` does not remove it from
+that row.
+
+**Stored lessons.** The `judge_stored_lessons` stage of `improve()` puts each lesson of the
+project that has no `gate_status` through both parts and marks its row `passed` or `failed`
+with `gate_reason`. The project is the one the run's sessions are pinned to; a run whose
+sessions are pinned to different projects skips the stage. A lesson stored before turns
+were recorded has its session id as its source.
+
+**First lessons.** Once a `cognify()` run of a dataset completes, each repository it holds
+gets lessons written by an LLM from its `CLAUDE.md`, `AGENTS.md` and README files
+(`first_lessons.py`): the first 20, in the writer's order, that pass the gate. The copy test
+does not apply to them. Each records `source: "markdown_file"`, `source_file` and
+`source_hash` (cognee's content hash of that file). A run is recorded as a `first_lessons`
+operation of the dataset, with the project and the hash of every Markdown file it read, so a
+later run makes no LLM call when nothing changed, also when the first run stored no lesson,
+and replaces only the lessons of a changed or removed file. They need coding distillation,
+an LLM and a checkout enola can read.
+
+**Reading lessons.** `POST /api/v1/datasets/{dataset_id}/lessons`
+(`cognee.datasets.lessons(...)`, capability `coding_lessons_v1` on `/health`) returns a
+project's lessons and open to-do items in one answer:
+
+- without `query`, the project's lessons, most used first; with `query`, every lesson of
+  the dataset nearest first, each with its `distance`, and `onlyStampedFromOtherProjects`
+  leaves out the lessons of other projects that have no stamp;
+- `gate_status` is `passed`, `failed` or `unjudged`; failed lessons are left out unless
+  `includeFailed`;
+- with a `checkout` enola can read, each lesson of the project has its `stamps` with a
+  `status` each, and one `stamp_status`: `unchanged` when every stamp is, otherwise the
+  status of the first stamp that is not: `changed`, `moved` (with `moved_to`), `removed` or
+  `several_matches`. The status is worked out on each request.
+
+`POST /api/v1/datasets/{dataset_id}/lessons/use` (`cognee.datasets.increase_lesson_use`)
+adds one use to each named lesson, under a row lock.
+
+**To-do items.** The session summary's open items are stored on its row with the git branch
+of the session's newest turn (`summary.py`). When a later session of the project is
+summarised, the items other sessions left open are shown to the model and the ones it
+finished are recorded under `closed_items` on that session's row, which is the record of who
+closed an item and when. The lessons request returns the open items, of `gitBranch` when
+given.
+
 ## Not in this mode
 
 Trace persistence (`persist_agent_traces`) is unchanged; disable it with

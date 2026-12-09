@@ -86,6 +86,7 @@ def test_response_is_the_improve_result_with_one_entry_per_stage(client, improve
         "counts": {},
         "duration_ms": 0,
         "run": None,
+        "lessons": None,
     }
     assert body["stages"][1]["counts"] == {"entries": 3}
     # A pipeline-backed stage carries its run info.
@@ -105,11 +106,13 @@ def test_forwards_every_option_to_improve(client, improve_stub):
             "reviewConflicts": True,
             "feedbackAlpha": 0.25,
             "runInBackground": True,
+            "checkout": "/work/shop",
         },
     )
 
     assert resp.status_code == 200
     kwargs = improve_stub.call_args.kwargs
+    assert kwargs["checkout"] == "/work/shop"
     assert kwargs["dataset"] == DATASET_ID
     assert kwargs["session_ids"] == ["s1", "s2"]
     assert kwargs["build_global_context_index"] is True

@@ -62,6 +62,52 @@ class DataCountDTO(OutDTO):
     count: int
 
 
+class LessonsPayloadDTO(InDTO):
+    project_node_sets: list[str] = Field(
+        ...,
+        examples=[["repo:cognee"]],
+        description=(
+            "The project: the node sets its sessions are pinned to. A lesson or to-do "
+            "item belongs to the project when its own project node sets are the same "
+            "set. An empty list is the scope of sessions with no pinned node set."
+        ),
+    )
+    query: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "A text, for example the user's prompt. With it, every lesson of the dataset "
+            "is returned nearest first, each with its distance from the text."
+        ),
+    )
+    checkout: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Path of the project's checkout folder on the server. When enola can read "
+            "it, each lesson of the project says whether the code it names changed."
+        ),
+    )
+    git_branch: str | None = Field(
+        default=None,
+        examples=[None],
+        description="Return only the to-do items of this git branch. Omit for all of them.",
+    )
+    include_failed: bool = Field(
+        default=False, description="Also return the lessons that failed the quality gate."
+    )
+    only_stamped_from_other_projects: bool = Field(
+        default=False,
+        description=("With a query: leave out the lessons of other projects that have no stamp."),
+    )
+
+
+class LessonUsePayloadDTO(InDTO):
+    lesson_ids: list[UUID] = Field(
+        ..., description="The data ids of the lessons that were used, each counted once."
+    )
+
+
 # Shared by GET /status and GET /status/progress — both accept the same
 # dataset/pipeline selection, so the query param definitions (alias,
 # description, examples) live here once instead of twice.
@@ -850,6 +896,137 @@ def get_datasets_router() -> APIRouter:
             )
 
         return DataCountDTO(count=await count_dataset_data(dataset_id=dataset[0].id))
+
+    @router.post(
+        "/{dataset_id}/lessons",
+        response_model=dict,
+        responses={404: {"model": ErrorResponseDTO}},
+    )
+    async def read_dataset_lessons(
+        payload: LessonsPayloadDTO,
+        dataset_id: UUID = PathParam(
+            description="Dataset UUID, the id field from GET /api/v1/datasets (not the name)",
+            examples=["b8a7c3de-4f5a-4b6c-8d9e-0f1a2b3c4d5e"],
+        ),
+        user: User = Depends(get_authenticated_user),
+    ):
+        """
+        Read a project's coding lessons and open to-do items in one response.
+
+        The lessons are the documents coding distillation stored
+        (`DISTILLATION_MODE=coding`). The health endpoint advertises this route and
+        `POST /{dataset_id}/lessons/use` as the `coding_lessons_v1` capability.
+
+        ## Path Parameters
+        - **dataset_id** (UUID): The unique identifier of the dataset
+
+        ## Request Parameters
+        - **projectNodeSets** (List[str]): The project's node sets.
+        - **query** (Optional[str]): Return every lesson of the dataset nearest first,
+          each with its `distance`. Without it the project's lessons come back most
+          used first.
+        - **checkout** (Optional[str]): Path of the project's checkout folder on the
+          server, for the stamp status.
+        - **gitBranch** (Optional[str]): Return only the to-do items of this branch.
+        - **includeFailed** (bool): Also return lessons that failed the quality gate.
+        - **onlyStampedFromOtherProjects** (bool): With a query, leave out the lessons
+          of other projects that have no stamp.
+
+        ## Response
+        Keys are snake_case, as in the stored metadata.
+        - **dataset_id**, **project_node_sets**: what was read
+        - **stamps_checked**: whether enola could read the checkout
+        - **lessons**: each `{"data_id", "statement", "metadata", "gate_status",
+          "gate_reason", "use_count"}`. `gate_status` is `passed`, `failed` or
+          `unjudged`. With a query each has `"distance"` (cosine distance, lower is
+          nearer; null for a lesson that is not in the vector store). When
+          `stamps_checked`, a lesson of the project has `"stamps"`, each with its
+          `status`, and one `"stamp_status"`: `unchanged`, `changed`, `moved` (with
+          `"moved_to"`), `removed` or `several_matches`.
+        - **todo_items**: the items the project's sessions left unfinished, each
+          `{"id", "text", "git_branch", "session_id", "updated_at"}`
+
+        ## Error Codes
+        - **404 Not Found**: Dataset doesn't exist or user doesn't have read access
+        """
+        send_telemetry(
+            "Datasets API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": f"POST /v1/datasets/{dataset_id!s}/lessons",
+                "dataset_id": str(dataset_id),
+                "cognee_version": cognee_version,
+            },
+        )
+
+        from cognee.modules.data.exceptions import DatasetNotFoundError
+
+        try:
+            return await datasets.lessons(
+                dataset_id,
+                payload.project_node_sets,
+                query=payload.query,
+                checkout=payload.checkout,
+                git_branch=payload.git_branch,
+                include_failed=payload.include_failed,
+                only_stamped_from_other_projects=payload.only_stamped_from_other_projects,
+                user=user,
+            )
+        except DatasetNotFoundError as error:
+            return JSONResponse(
+                status_code=404, content=ErrorResponseDTO(message=error.message).model_dump()
+            )
+
+    @router.post(
+        "/{dataset_id}/lessons/use",
+        response_model=dict,
+        responses={404: {"model": ErrorResponseDTO}},
+    )
+    async def increase_dataset_lesson_use(
+        payload: LessonUsePayloadDTO,
+        dataset_id: UUID = PathParam(
+            description="Dataset UUID, the id field from GET /api/v1/datasets (not the name)",
+            examples=["b8a7c3de-4f5a-4b6c-8d9e-0f1a2b3c4d5e"],
+        ),
+        user: User = Depends(get_authenticated_user),
+    ):
+        """
+        Add one use to each named coding lesson of a dataset.
+
+        A client calls it when it showed the lessons to its agent.
+        `POST /{dataset_id}/lessons` returns a project's lessons most used first.
+
+        ## Path Parameters
+        - **dataset_id** (UUID): The unique identifier of the dataset
+
+        ## Request Parameters
+        - **lessonIds** (List[UUID]): The `data_id` of each lesson that was used.
+
+        ## Response
+        - **increased**: the ids whose count went up by one
+        - **unknown**: the ids that are not lessons of the dataset
+
+        ## Error Codes
+        - **404 Not Found**: Dataset doesn't exist or user doesn't have write access
+        """
+        send_telemetry(
+            "Datasets API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": f"POST /v1/datasets/{dataset_id!s}/lessons/use",
+                "dataset_id": str(dataset_id),
+                "cognee_version": cognee_version,
+            },
+        )
+
+        from cognee.modules.data.exceptions import DatasetNotFoundError
+
+        try:
+            return await datasets.increase_lesson_use(dataset_id, payload.lesson_ids, user=user)
+        except DatasetNotFoundError as error:
+            return JSONResponse(
+                status_code=404, content=ErrorResponseDTO(message=error.message).model_dump()
+            )
 
     @router.get(
         "/status",

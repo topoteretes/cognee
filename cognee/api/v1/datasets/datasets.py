@@ -428,6 +428,73 @@ class datasets:
         return await has_dataset_data(dataset.id)
 
     @staticmethod
+    async def lessons(
+        dataset_id: UUID,
+        project_node_sets: list[str],
+        *,
+        query: str | None = None,
+        checkout: str | None = None,
+        git_branch: str | None = None,
+        include_failed: bool = False,
+        only_stamped_from_other_projects: bool = False,
+        user: User | None = None,
+    ) -> dict:
+        """The coding lessons and open to-do items of one project of a dataset.
+
+        The lessons are the ones coding distillation stored (``DISTILLATION_MODE=coding``).
+        ``project_node_sets`` is the project the sessions were pinned to (``[]`` for
+        none). Without ``query`` the project's lessons come back most used first; with
+        ``query`` every lesson of the dataset comes back nearest first, each with its
+        ``distance``. ``checkout`` is the folder of the project's checkout on this
+        machine: when enola can read it, each lesson of the project says whether the
+        code it names changed. Requires read access and always runs locally; the
+        answer is described on
+        ``cognee.modules.session_distillation.lessons.read_lessons``.
+        """
+        from cognee.modules.data.exceptions import DatasetNotFoundError
+        from cognee.modules.session_distillation.lessons import read_lessons
+
+        if not user:
+            user = await get_default_user()
+
+        dataset = await get_authorized_dataset(user, dataset_id)
+        if dataset is None:
+            raise DatasetNotFoundError(message=f"Dataset ({dataset_id}) not found.")
+
+        return await read_lessons(
+            dataset,
+            project_node_sets,
+            query=query,
+            checkout=checkout,
+            git_branch=git_branch,
+            include_failed=include_failed,
+            only_stamped_from_other_projects=only_stamped_from_other_projects,
+        )
+
+    @staticmethod
+    async def increase_lesson_use(
+        dataset_id: UUID, lesson_ids: list[UUID | str], user: User | None = None
+    ) -> dict:
+        """Add one use to each named coding lesson of a dataset.
+
+        A client calls it when it showed the lessons to its agent; ``lessons()``
+        returns a project's lessons most used first. Requires write access and always
+        runs locally. Returns ``{"increased": [ids], "unknown": [ids]}``, where
+        ``unknown`` are the ids that are not lessons of the dataset.
+        """
+        from cognee.modules.data.exceptions import DatasetNotFoundError
+        from cognee.modules.session_distillation.lessons import increase_use_counts
+
+        if not user:
+            user = await get_default_user()
+
+        dataset = await get_authorized_dataset(user, dataset_id, "write")
+        if dataset is None:
+            raise DatasetNotFoundError(message=f"Dataset ({dataset_id}) not found.")
+
+        return await increase_use_counts(dataset.id, lesson_ids)
+
+    @staticmethod
     async def get_status(dataset_ids: list[UUID], pipeline_names: list[str] | None = None) -> dict:
         """Status of each dataset's latest pipeline run, keyed by dataset id string.
 

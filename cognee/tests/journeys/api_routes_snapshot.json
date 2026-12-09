@@ -165,5 +165,7 @@
   "PUT /api/v1/integrations/{provider}/resources",
   "PUT /api/v1/integrations/{provider}/sync/policy",
   "PUT /api/v1/slack/channels",
-  "PUT /api/v1/slack/settings"
+  "PUT /api/v1/slack/settings",
+  "POST /api/v1/datasets/{dataset_id}/lessons",
+  "POST /api/v1/datasets/{dataset_id}/lessons/use"
 ]
