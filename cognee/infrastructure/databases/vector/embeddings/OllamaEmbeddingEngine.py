@@ -13,7 +13,10 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-from cognee.infrastructure.databases.exceptions import EmbeddingException
+from cognee.infrastructure.databases.exceptions import (
+    EmbeddingException,
+    EmbeddingTimeoutError,
+)
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
     EmbeddingResult,
@@ -164,6 +167,14 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
                 vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
                 tokens=sum(result.tokens for result in results),
             )
+        except asyncio.TimeoutError as error:
+            logger.error(
+                "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
+                self.endpoint,
+            )
+            raise EmbeddingTimeoutError(
+                "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
+            ) from error
         except Exception as error:
             # A spend cap is terminal and is neither a context-window nor a
             # connectivity problem, so it must not fall through to the branches

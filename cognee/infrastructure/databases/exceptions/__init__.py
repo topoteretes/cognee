@@ -16,6 +16,7 @@ from .exceptions import (
     EmbeddingCredentialsError,
     EmbeddingEncodingError,
     EmbeddingException,
+    EmbeddingTimeoutError,
     MissingQueryParameterError,
     MutuallyExclusiveQueryParametersError,
     CacheConnectionError,
