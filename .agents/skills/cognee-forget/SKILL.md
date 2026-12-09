@@ -74,7 +74,7 @@ candidates (name + a short preview) before deleting.
 | Goal | Call | What remains |
 |---|---|---|
 | One document | `forget(data_id=..., dataset_id=...)` (or `dataset="name"`) | Nothing of that document; shared entities stay while another document still references them |
-| A whole dataset | `forget(dataset="name")` or `forget(dataset_id=...)` | The dataset is deleted outright: the record, its data rows, graph and vector stores, and attributed sessions |
+| A whole dataset | `forget(dataset="name")` or `forget(dataset_id=...)` | The dataset is deleted outright: the record, its data rows, graph and vector stores, attributed sessions, and the dlt staging copy (staged rows, sync cursors) of CSV, database and connector sources |
 | Rebuild a dataset's graph later | `forget(dataset="name", memory_only=True)` | Raw files and data rows; graph, vectors, sessions and pipeline status are reset, so the data can be re-processed. A search finds nothing afterwards, but the data is not deleted |
 | One document's memory only | `forget(dataset="name", data_id=..., memory_only=True)` | That document's raw file and row |
 | One document and your own search history | `forget(data_id=..., dataset_id=..., clean_history=True)` | Nothing of that document; the caller's recorded questions and answers are gone in every dataset, other users' stay |
@@ -121,6 +121,10 @@ combinations return 422.
 - **An empty search after `memory_only` is not deletion.** The raw file and
   the data row are still there and the next cognify re-processes them. Use a
   plain `forget(dataset=...)` or `forget(data_id=...)` to remove the data.
+- **Only a deleted dataset loses its dlt staging copy.** Forgetting one
+  document, or `memory_only`, keeps the dataset, and the rows a CSV, database
+  or connector source staged for it stay in the staging database
+  (`dlt_database_<dataset id>`) until the dataset itself is forgotten.
 - **Deleted bytes can outlive the delete inside the storage engines.** Every
   mode removes the records and the memory it names; it does not scrub the
   engines' files. LanceDB keeps deleted rows in its append-only fragments until

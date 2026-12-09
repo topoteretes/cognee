@@ -936,12 +936,13 @@ _SAFE_IDENT_CHARS = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789_"}
 async def drop_dlt_dataset(dataset_id: UUID) -> None:
     """Delete everything dlt keeps of the dataset ``dataset_id``, for a dataset deleted for good.
 
-    ``forget`` removes the documents, graph and vectors, not the staging copy: the staging
+    Called by ``delete_dataset``, so a deleted dataset leaves no staging copy: the staging
     database (``dlt_staging_db_name``, on SQLite with its attached ``__<dataset>`` and
     ``__<dataset>_staging`` files) and, under dlt's pipelines directory, the working
     directory of every pipeline that loaded into it (state, schemas and completed load
     packages, which hold the rendered text of every row). A later sync would read the
     staged rows back. Taken under the dataset's staging lock, so no dlt run is mid-write.
+    A dataset no dlt source wrote into has none of these, and nothing is deleted.
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
@@ -977,8 +978,6 @@ def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
     import shutil
     from pathlib import Path
 
-    from dlt.common.pipeline import get_dlt_pipelines_dir
-
     if staging_dir is not None:
         # The database and every dataset dlt attached to it (``__<dataset>``,
         # ``__<dataset>_staging``). The name ends in the dataset id, so the prefix matches
@@ -986,6 +985,10 @@ def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
         Path(staging_dir, db_name).unlink(missing_ok=True)
         for attached in Path(staging_dir).glob(f"{db_name}__*"):
             attached.unlink()
+
+    if dlt is None:
+        return  # without the dlt extra no pipeline ran here, and its directory is unknown
+    from dlt.common.pipeline import get_dlt_pipelines_dir
 
     # Only the directories pipeline_name_for_source names: dlt's pipelines directory is
     # shared with the host's own pipelines. A pipeline's state names the destination it
