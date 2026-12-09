@@ -20,6 +20,7 @@ from cognee.infrastructure.databases.exceptions import (
     EmbeddingContextWindowTooSmallError,
     EmbeddingEncodingError,
     EmbeddingException,
+    EmbeddingTimeoutError,
 )
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
@@ -418,7 +419,7 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                 "Verify that the endpoint is reachable and correct.",
                 str(self.endpoint),
             )
-            raise EmbeddingException(
+            raise EmbeddingTimeoutError(
                 "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
             ) from e
 

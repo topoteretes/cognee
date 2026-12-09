@@ -33,6 +33,7 @@ from cognee.infrastructure.databases.exceptions import (
     EmbeddingCredentialsError,
     EmbeddingEncodingError,
     EmbeddingException,
+    EmbeddingTimeoutError,
 )
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
@@ -262,7 +263,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                     "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,
                 )
-                raise EmbeddingException(
+                raise EmbeddingTimeoutError(
                     "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
                 ) from error
 
