@@ -385,6 +385,42 @@ def collect_llm_provider_mismatches(
     return [f"LLM provider {provider!r} is not approved for key-bearing operation."]
 
 
+def ladybug_directory_size(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    if not path.is_dir():
+        return 0
+    return sum(
+        entry.stat().st_size
+        for entry in path.rglob("*")
+        if entry.is_file() and not entry.is_symlink()
+    )
+
+
+def collect_ladybug_capacity_mismatches(
+    system_root: Path,
+    configured_pool: int,
+) -> list[str]:
+    """Report Ladybug datasets whose graph file size exceeds the configured pool."""
+    mismatches: list[str] = []
+    if not system_root.is_dir():
+        return mismatches
+    for graph_dir in sorted(
+        path
+        for path in system_root.rglob("*")
+        if path.is_dir() and path.suffix in (".lbug", ".kuzu")
+    ):
+        graph_size = ladybug_directory_size(graph_dir)
+        if graph_size and configured_pool < graph_size:
+            mismatches.append(
+                f"Ladybug graph {graph_dir} is {graph_size} bytes; "
+                f"KUZU_BUFFER_POOL_SIZE is {configured_pool} bytes. "
+                "Set KUZU_BUFFER_POOL_SIZE above the graph file size "
+                "(2x is recommended)."
+            )
+    return mismatches
+
+
 def run_checks(http_port: int) -> None:
     api_key = get_keyring_value(KEY_API_KEY)
     if not api_key:
@@ -398,6 +434,21 @@ def run_checks(http_port: int) -> None:
 
     mismatches = collect_pin_mismatches(container_env)
     mismatches.extend(collect_llm_provider_mismatches(settings_payload, container_env))
+    pool_raw = container_env.get("KUZU_BUFFER_POOL_SIZE", "")
+    if pool_raw:
+        try:
+            configured_pool = int(pool_raw)
+            env_values = parse_env_file(ENV_FILE)
+            host_system_dir = env_values.get("COGNEE_SYSTEM_DIR")
+            if host_system_dir:
+                mismatches.extend(
+                    collect_ladybug_capacity_mismatches(
+                        Path(host_system_dir),
+                        configured_pool,
+                    )
+                )
+        except ValueError:
+            mismatches.append(f"KUZU_BUFFER_POOL_SIZE must be an integer, got {pool_raw!r}")
 
     if mismatches:
         raise TeamDeployError("Configuration check failed:\n- " + "\n- ".join(mismatches))

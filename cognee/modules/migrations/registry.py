@@ -21,6 +21,12 @@ from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import 
 from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import (
     migrate as ladybug_graph_provenance_columns,
 )
+from cognee.modules.migrations.versions.ladybug_graph_source_ref_tables import (
+    downgrade as ladybug_graph_source_ref_tables_down,
+)
+from cognee.modules.migrations.versions.ladybug_graph_source_ref_tables import (
+    migrate as ladybug_graph_source_ref_tables,
+)
 from cognee.modules.migrations.versions.namespace_edge_type_point_ids import (
     downgrade as namespace_edge_type_point_ids_down,
 )
@@ -157,6 +163,15 @@ MIGRATIONS: list[Migration] = [
         up=reembed_local_default_embedding_model,
         down_revision="postgres_graph_source_ref_tables",
         down=reembed_local_default_embedding_model_down,
+    ),
+    # FR-0031: Ladybug provenance moves from four growing STRING columns on every
+    # hub row to row-per-ref NodeSourceRef/EdgeSourceRef tables.
+    Migration(
+        slug="ladybug_graph_source_ref_tables",
+        cognee_version="1.7.0",
+        up=ladybug_graph_source_ref_tables,
+        down_revision="reembed_local_default_embedding_model",
+        down=ladybug_graph_source_ref_tables_down,
     ),
 ]
 

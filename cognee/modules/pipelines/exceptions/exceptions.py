@@ -20,6 +20,51 @@ class PipelineRunFailedError(CogneeSystemError):
         super().__init__(message, name, status_code)
 
 
+class GraphStoreCapacityError(CogneeSystemError):
+    """A graph store has insufficient capacity for the dataset being written."""
+
+    def __init__(
+        self,
+        dataset_name: str | None = None,
+        graph_file_size: int | None = None,
+        buffer_pool_size: int | None = None,
+        sizing_rule: str | None = None,
+        hint: str | None = None,
+    ):
+        self.dataset_name = dataset_name
+        self.graph_file_size = graph_file_size
+        self.buffer_pool_size = buffer_pool_size
+        self.sizing_rule = sizing_rule or (
+            "Set KUZU_BUFFER_POOL_SIZE to at least twice the Ladybug graph file size."
+        )
+
+        target = f" for dataset '{dataset_name}'" if dataset_name else ""
+        sizes = ""
+        if graph_file_size is not None or buffer_pool_size is not None:
+            graph = (
+                f"{graph_file_size} bytes"
+                if graph_file_size is not None
+                else "an unknown graph size"
+            )
+            pool = (
+                f"{buffer_pool_size} bytes"
+                if buffer_pool_size is not None
+                else "an unknown pool size"
+            )
+            sizes = f" (graph={graph}, KUZU_BUFFER_POOL_SIZE={pool})"
+
+        remedy = hint or f"Increase KUZU_BUFFER_POOL_SIZE; {self.sizing_rule}"
+        super().__init__(
+            f"Ladybug graph-store capacity exhausted{target}{sizes}. {remedy}",
+            "GraphStoreCapacityError",
+            status.HTTP_507_INSUFFICIENT_STORAGE,
+        )
+
+
+class LadybugGraphCapacityError(GraphStoreCapacityError):
+    """Ladybug-specific graph-store capacity exhaustion."""
+
+
 class CognifyFailedError(CogneeSystemError):
     """A foreground cognify pipeline run ended ERRORED and raise_on_error is on.
 

@@ -185,6 +185,28 @@ def test_check_pins_agree_with_the_literal_values_in_the_compose_file() -> None:
         assert str(compose_env.get(key) or "") == good_env()[key], key
 
 
+def test_ladybug_capacity_check_reports_undersized_pool(tmp_path: Path) -> None:
+    graph_dir = tmp_path / "01a2cec4.lbug"
+    graph_dir.mkdir()
+    (graph_dir / "data.mdb").write_bytes(b"x" * 100)
+
+    mismatches = team.collect_ladybug_capacity_mismatches(tmp_path, 50)
+
+    assert len(mismatches) == 1
+    assert str(graph_dir) in mismatches[0]
+    assert "100 bytes" in mismatches[0]
+    assert "50 bytes" in mismatches[0]
+
+
+def test_ladybug_capacity_check_accepts_sufficient_pool(tmp_path: Path) -> None:
+    graph_dir = tmp_path / "01a2cec4.lbug"
+    graph_dir.mkdir()
+    (graph_dir / "data.mdb").write_bytes(b"x" * 100)
+
+    assert team.collect_ladybug_capacity_mismatches(tmp_path, 200) == []
+    assert team.ladybug_directory_size(graph_dir) == 100
+
+
 def test_key_with_unapproved_provider_is_reported() -> None:
     env = {"LLM_API_KEY": "not-a-real-key", "LLM_PROVIDER": "openai"}
 

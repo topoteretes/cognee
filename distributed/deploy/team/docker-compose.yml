@@ -45,10 +45,10 @@ services:
       # the per-write storage cost once per 16 chunks (36% faster than 1 on the clean sample);
       # 1 restores one write per chunk.
       COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH: ${COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH:-16}
-      # Graph (Ladybug/Kuzu) buffer pool in bytes (FR-0026). The default is upstream's own
-      # 1 << 35 (32 GiB), so leaving it unset changes nothing. It must be an integer: an empty
-      # value fails config parsing and the API will not start. Set it in the shell that runs
-      # `cognee_team.py up`, e.g. 2147483648 (2 GiB) on a 16 GB host.
+      # Graph (Ladybug/Kuzu) buffer pool in bytes (FR-0026/FR-0031). The default is upstream's
+      # 1 << 35 (32 GiB). Size it from the graph file and use at least 2x for growth. It must
+      # be an integer: an empty value fails config parsing. The FR-0031 stopgap is
+      # 4294967296 (4 GiB) on the 16 GB team host.
       KUZU_BUFFER_POOL_SIZE: ${KUZU_BUFFER_POOL_SIZE:-34359738368}
       # Graph address-space cap in bytes, a power of 2. Default 128 GiB, upstream's value since
       # 2b0eac807 (ladybug 0.22.3; 0.19.0 charged each CHECKPOINT against this cap and a long cognify

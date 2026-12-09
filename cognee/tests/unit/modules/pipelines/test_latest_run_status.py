@@ -162,6 +162,43 @@ async def test_latest_run_that_failed_still_reads_errored(pipeline_runs_engine):
 
 
 @pytest.mark.asyncio
+async def test_failed_status_can_include_typed_error_detail(pipeline_runs_engine):
+    dataset_id = uuid4()
+    await _add_rows(
+        pipeline_runs_engine,
+        [
+            _row(
+                dataset_id,
+                status=PipelineRunStatus.DATASET_PROCESSING_ERRORED,
+                started_at=TWO_HOURS_AGO,
+                created_at=TWO_HOURS_AGO,
+                error_class="LadybugGraphCapacityError",
+                error_message=(
+                    "Ladybug graph-store capacity exhausted for dataset "
+                    "'git-repository-prose' (graph=100 bytes, "
+                    "KUZU_BUFFER_POOL_SIZE=50 bytes)"
+                ),
+            )
+        ],
+    )
+
+    statuses = await get_pipeline_status(
+        [dataset_id],
+        PIPELINE_NAME,
+        include_error_detail=True,
+    )
+
+    assert statuses[str(dataset_id)] == {
+        "status": PipelineRunStatus.DATASET_PROCESSING_ERRORED,
+        "reason": "LadybugGraphCapacityError",
+        "error": (
+            "Ladybug graph-store capacity exhausted for dataset "
+            "'git-repository-prose' (graph=100 bytes, KUZU_BUFFER_POOL_SIZE=50 bytes)"
+        ),
+    }
+
+
+@pytest.mark.asyncio
 async def test_newer_in_flight_run_outranks_an_older_completed_run(pipeline_runs_engine):
     dataset_id = uuid4()
     completed_run_id = uuid4()

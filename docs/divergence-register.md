@@ -77,6 +77,7 @@ on top of upstream.
 | FR-0027 | Cognify run lifecycle: background recovery with a readiness signal, cancel of a background cognify run (API, SDK, CLI) | implemented (413 unit and 4 journey/snapshot tests pass; live Docker cancel/resume passed; operator accepted combined controlled 180-second and real deployment evidence) | upstream-candidate |
 | FR-0028 | Cognify extraction offload to a network LLM host | draft (to be re-scoped after the first sync against upstream's remote GLiNER worker, SDK-980) | unresolved |
 | FR-0029 | Merge upstream releases into the fork, starting with the first sync | draft (Phase 0, the history link, done 2026-12-02; first sync not started) | proprietary |
+| FR-0031 | Stable graph storage for long-running cognify | in progress (row-per-ref Ladybug provenance, capacity preflight and 4 GiB stopgap) | upstream-candidate |
 
 Work orders live in `work-orders/feature-request/`.
 
@@ -117,6 +118,9 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/api/v1/datasets/routers/get_datasets_router.py` | FR-0025 | Optional `stalled` in `/status/progress` (unset fields excluded) |
 | `cognee/tasks/graph/gliner_demo/schema.py` | FR-0025 | Schema-probe sketch capped at 384 words / 3,000 characters (was 3,000 words / 12,000 characters) |
 | `cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py` | FR-0026 | Step timing only: `lance_embed`, `lance_lock_wait`, `lance_lookup`, `lance_merge` in `create_data_points`. The maintenance counter was retired by the `v1.6.11` sync |
+| `cognee/infrastructure/databases/graph/ladybug/adapter.py`, `cognee/modules/migrations/versions/ladybug_graph_source_ref_tables.py`, `cognee/modules/migrations/registry.py` | FR-0031 | Row-per-ref Ladybug provenance tables, migration, no-op node/edge updates and typed capacity preflight |
+| `cognee/modules/pipelines/exceptions/exceptions.py`, `cognee/api/v1/cognify/cognify.py` | FR-0031 | Typed Ladybug graph-store capacity error and pre-run pool check |
+| `distributed/deploy/team/cognee_team.py`, `docs/guides/cognee-team-local-deployment.md`, `docs/adr/0003-ladybug-row-per-ref-provenance.md` | FR-0031 | 4 GiB stopgap, graph-size/deployment check guidance and storage-layout ADR |
 | `cognee/shared/step_timing.py`, `cognee/tasks/storage/add_data_points.py` | FR-0026 | Opt-in `COGNEE_STEP_TIMING`: one `add_data_points timing` log line per call with per-stage milliseconds; no-op when off. Upstream now overlaps node-vector and edge writes, so `vector_nodes` and `graph_edges` overlap and their sum can exceed the wall time. The `triplets` step is gone (upstream removed triplet embedding from this task) |
 | `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0003, FR-0026 | `.cogneeignore` filtering in directory walks; ignored directories are pruned, not entered; `documents_only` follows the ingest scope |
 | `cognee/tasks/ingestion/refuse_changed_existing_documents.py` | FR-0003 | Passes ignore options through |

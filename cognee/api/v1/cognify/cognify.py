@@ -119,6 +119,23 @@ def _wrap_cognify_exception(error: BaseException, datasets) -> "Exception":
     )
 
 
+async def preflight_ladybug_capacity(datasets) -> None:
+    """Refuse an undersized Ladybug pool before a cognify item starts."""
+    from cognee.infrastructure.databases.graph.get_graph_engine import get_graph_engine
+
+    graph_engine = await get_graph_engine()
+    preflight = getattr(graph_engine, "preflight_capacity", None)
+    if preflight is None:
+        return
+    if datasets is None:
+        dataset_name = None
+    elif isinstance(datasets, (list, tuple)):
+        dataset_name = ", ".join(str(dataset) for dataset in datasets)
+    else:
+        dataset_name = str(datasets)
+    preflight(dataset_name)
+
+
 def raise_if_cognify_errored(result) -> None:
     """Raise ``CognifyFailedError`` if any dataset's foreground run errored.
 
@@ -810,6 +827,7 @@ async def cognify(
         from cognee.modules.migrations.startup import run_migrations_and_block
 
         await run_migrations_and_block(datasets, user)
+        await preflight_ladybug_capacity(datasets)
 
         # Whether the caller passed its own ontology configuration decides if
         # another process can rebuild this call's tasks (see portable_args below).

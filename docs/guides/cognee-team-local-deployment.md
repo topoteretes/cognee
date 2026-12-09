@@ -176,7 +176,9 @@ Run every command from the repository root in a terminal (zsh or bash).
 
 ### 1. Build the images
 
-Two images, both built from this checkout. Only the API image takes a build argument
+Two images, both built from this checkout. Only the API image takes a build argument/KUZU_BUFFER_POOL_SIZE=4294967296
+
+
 (`--build-arg COGNEE_EXTRAS=docs`, required for `.docx`, `.pptx` and `.xlsx`; no `--no-cache`):
 
 ```bash
@@ -874,7 +876,7 @@ unset \
 
 COGNIFY_PROCESSING_MODE=sequential \
 COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH=16 \
-KUZU_BUFFER_POOL_SIZE=2147483648 \
+KUZU_BUFFER_POOL_SIZE=4294967296 \
 COGNEE_UI_TAG=fork \
 uv run --with keyring distributed/deploy/team/cognee_team.py up \
   --env-name team-local \
@@ -887,12 +889,12 @@ uv run --with keyring distributed/deploy/team/cognee_team.py up \
 
 These settings are recommended for a memory-starved 16 GB macOS host:
 
-| Setting                                 | Value          | Effect                                                                                                                                    |
-| --------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `COGNIFY_PROCESSING_MODE`             | `sequential` | One data item and one GLiNER runtime batch at a time.                                                                                     |
-| `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` | `16`         | Preferred throughput/memory balance from FR-0026. Use `1` if OOM pressure remains.                                                      |
-| `KUZU_BUFFER_POOL_SIZE`               | `2147483648` | Host-specific memory guard for this laptop; limits the graph worker's buffer pool to 2 GiB instead of the 32 GiB deployment-wide default. |
-| `COGNEE_UI_TAG`                       | `fork`       | Runs the repository's UI image, not an upstream UI image.                                                                                 |
+| Setting                                 | Value          | Effect                                                                                                                                |
+| --------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `COGNIFY_PROCESSING_MODE`             | `sequential` | One data item and one GLiNER runtime batch at a time.                                                                                 |
+| `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` | `16`         | Preferred throughput/memory balance from FR-0026. Do not lower it for Ladybug buffer-manager failures.                                |
+| `KUZU_BUFFER_POOL_SIZE`               | `4294967296` | FR-0031 stopgap for `git-repository-prose` on this 16 GB host. The pool must exceed the Ladybug graph file size; 2x is recommended. |
+| `COGNEE_UI_TAG`                       | `fork`       | Runs the repository's UI image, not an upstream UI image.                                                                             |
 
 The five compaction controls cleared above then use these Compose defaults:
 
@@ -1131,9 +1133,18 @@ version count rose to 186 and fell back to 142 **on this 50-document run**; FR-0
 no trigger. The periodic hook above targets that gap; a long full-corpus run has not confirmed it yet.
 This benchmark covers a 50-document run only. The Kuzu buffer pool is the remaining fork setting:
 
-| Setting                   | Default              | Meaning                                                                                                                          |
-| ------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `KUZU_BUFFER_POOL_SIZE` | 34359738368 (32 GiB) | Graph buffer pool in bytes; an integer, never empty. Set it in the shell that runs `up`, for example 2147483648 on a 16 GB Mac |
+| Setting                   | Default              | Meaning                                                                                                            |
+| ------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `KUZU_BUFFER_POOL_SIZE` | 34359738368 (32 GiB) | Graph buffer pool in bytes; an integer, never empty. Size it from the Ladybug graph file, not a static host value. |
+
+FR-0031 sizing rule: for a Ladybug database directory, set
+`KUZU_BUFFER_POOL_SIZE` above the directory's current byte size and prefer at
+least 2x for future growth. Do not lower `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH`
+to address `Unable to allocate memory`; that changes extraction batching but
+not the Ladybug working-set failure. Run `cognee_team.py check` to report graph
+size and pool mismatches. The 4 GiB value above is the measured stopgap for the
+2.01 GiB `git-repository-prose` graph; FR-0031 row-per-ref provenance is the
+root-cause fix.
 
 The memory figures below were measured on the pre-sync image with the old compaction. On the stack
 (FR-0026 run A, 50 documents, 1,259 chunks, 81 minutes) container memory rose from 3.4 to about

@@ -71,6 +71,17 @@ def lance_version_gate_reason(versions: int, maximum: int) -> str | None:
     return None
 
 
+def storage_growth_ratio(values: list[float], sample_size: int = 25) -> float | None:
+    """Median ratio of the latest storage calls to the earliest storage calls."""
+    if len(values) < sample_size * 2:
+        return None
+    first = statistics.median(values[:sample_size])
+    last = statistics.median(values[-sample_size:])
+    if first <= 0:
+        return None
+    return last / first
+
+
 def api_key() -> str:
     key = os.environ.get("COGNEE_API_KEY", "")
     if not key:
@@ -187,6 +198,13 @@ def main() -> int:
     parser.add_argument("--mem-warn-gib", type=float, default=10.0)
     parser.add_argument("--store-warn-ms", type=float, default=2000.0)
     parser.add_argument(
+        "--storage-growth-warn",
+        type=float,
+        default=1.20,
+        help="Warn when the median of the latest 25 add_data_points calls is above "
+        "this multiple of the first 25 (FR-0031).",
+    )
+    parser.add_argument(
         "--slow-ms",
         type=float,
         default=10000.0,
@@ -268,6 +286,7 @@ def main() -> int:
     unresponsive_since: datetime | None = None
     last_ticks = worker_cpu_ticks(args.container)
     slow_streak = 0
+    store_history: list[float] = []
     ticks = 0
 
     while True:
@@ -345,6 +364,7 @@ def main() -> int:
         # --- log activity and store-step timing over the last window ----------------------
         lines = window_logs(args.container, prev_tick.strftime("%Y-%m-%dT%H:%M:%SZ"))
         store_ms = [float(m.group(1)) for line in lines if (m := TIMING_LINE.search(line))]
+        store_history.extend(store_ms)
         kills = sum(1 for line in lines if WORKER_KILL.search(line))
         started_tasks = sum(1 for line in lines if "Coroutine task started" in line)
         record["window"] = {
@@ -354,6 +374,15 @@ def main() -> int:
             "tasks_started": started_tasks,
             "worker_kills": kills,
         }
+        growth_ratio = storage_growth_ratio(store_history)
+        record["storage_growth_ratio"] = (
+            round(growth_ratio, 3) if growth_ratio is not None else None
+        )
+        if growth_ratio is not None and growth_ratio > args.storage_growth_warn:
+            reasons_warn.append(
+                f"storage cost grew to {growth_ratio:.2f}x the first 25 calls "
+                "(median latest 25 / median first 25)"
+            )
         if store_ms and statistics.fmean(store_ms) > args.store_warn_ms:
             reasons_warn.append(f"store step mean {statistics.fmean(store_ms):.0f} ms")
         if kills:
