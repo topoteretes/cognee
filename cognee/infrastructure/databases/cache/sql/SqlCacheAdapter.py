@@ -9,7 +9,9 @@ from hashlib import sha256
 
 from pydantic import ValidationError
 from sqlalchemy import (
+    Integer,
     NullPool,
+    cast,
     create_engine,
     delete,
     event,
@@ -1151,7 +1153,7 @@ class SqlCacheAdapter(CacheDBInterface):
                     if self._is_postgres:
                         payload_col = cache_session_context.c.payload
                         current_val = func.coalesce(
-                            func.cast(payload_col.op("->>")(field), text("INTEGER")),
+                            cast(payload_col.op("->>")(field), Integer),
                             0,
                         )
                         stmt = (
