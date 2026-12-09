@@ -299,7 +299,9 @@ async def test_a_chunk_re_dated_by_an_edit_keeps_its_chunker_id(
         data_id=row.id, data=DATED_V2, dataset_id=dataset_id, user=default_user
     )
     assert redated["status"] == "incremental", redated
-    assert redated["redated_chunks"] == 1, "the edit did not re-date the later section"
+    # Both later sections list 1947 with its text in their year context, so both
+    # are re-dated, the undated Charter section too.
+    assert redated["redated_chunks"] == 2, "the edit did not re-date the later sections"
     chunks = await _stored_chunks(dataset_id, default_user)
     assert {chunk["chunker_id"] for chunk in chunks} == {SectionChunker.chunker_id}
 
