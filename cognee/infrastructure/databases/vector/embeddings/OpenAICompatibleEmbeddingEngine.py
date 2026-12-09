@@ -283,7 +283,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                         tokens=left_result.tokens + right_result.tokens,
                     )
 
-            if isinstance(error, asyncio.TimeoutError):
+            if isinstance(error, (asyncio.TimeoutError, openai.APITimeoutError)):
                 logger.error(
                     "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,
@@ -292,7 +292,16 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                     "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
                 ) from error
 
-            if isinstance(error, (httpx.ConnectError, httpx.ReadTimeout)):
+            if isinstance(error, httpx.TimeoutException):
+                logger.error(
+                    "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
+                    self.endpoint,
+                )
+                raise EmbeddingTimeoutError(
+                    "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
+                ) from error
+
+            if isinstance(error, httpx.ConnectError):
                 logger.error(
                     "Failed to connect to embedding endpoint. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,

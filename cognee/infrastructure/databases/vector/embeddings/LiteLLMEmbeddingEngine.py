@@ -448,7 +448,31 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                 "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
             ) from e
 
-        except (httpx.ConnectError, httpx.ReadTimeout) as e:
+        except httpx.TimeoutException as e:
+            logger.error(
+                "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'. "
+                "Verify that the endpoint is reachable and correct.",
+                str(self.endpoint),
+            )
+            raise EmbeddingTimeoutError(
+                "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
+            ) from e
+
+        except litellm.exceptions.Timeout as e:
+            # A provider-level timeout (litellm.Timeout) is not an
+            # asyncio.TimeoutError; without this branch it would fall through
+            # to the generic handler and be reported as a 422 configuration
+            # error.
+            logger.error(
+                "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'. "
+                "Verify that the endpoint is reachable and correct.",
+                str(self.endpoint),
+            )
+            raise EmbeddingTimeoutError(
+                "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
+            ) from e
+
+        except httpx.ConnectError as e:
             logger.error(
                 "Failed to connect to embedding endpoint. EMBEDDING_ENDPOINT='%s'. "
                 "Ensure the URL is correct and the server is running.",
