@@ -2,13 +2,16 @@
 
 import importlib
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 from sqlalchemy.exc import InternalError, OperationalError
 
-from cognee.infrastructure.databases.exceptions.exceptions import DatasetDatabaseLimitError
+from cognee.infrastructure.databases.exceptions.exceptions import (
+    DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
+)
 from cognee.infrastructure.databases.postgres import admin
 
 preflight = importlib.import_module(
@@ -113,9 +116,9 @@ def pg_storage(monkeypatch):
     monkeypatch.setattr(
         preflight, "resolve_dataset_database_connection_info", AsyncMock(return_value=row)
     )
-    create = AsyncMock(return_value=False)
-    monkeypatch.setattr(preflight, "create_pg_database_if_not_exists", create)
-    return dataset, row, create
+    check = AsyncMock()
+    monkeypatch.setattr(preflight, "ensure_pg_database_exists", check)
+    return dataset, row, check
 
 
 @pytest.mark.asyncio
@@ -124,25 +127,6 @@ async def test_shared_graph_vector_database_checked_once_with_stored_location(pg
     await preflight.preflight_dataset_storage(dataset)
     create.assert_awaited_once_with(str(dataset.id), "stored-host", 5432, "owner", "secret")
     preflight.get_user.assert_awaited_once_with(dataset.owner_id)
-
-
-@pytest.mark.asyncio
-async def test_recreated_database_evicts_only_its_cached_adapters(pg_storage):
-    dataset, _row, create = pg_storage
-    create.return_value = True
-    with (
-        patch.object(
-            importlib.import_module("cognee.infrastructure.databases.graph.get_graph_engine"),
-            "graph_engine_cache",
-        ) as graph,
-        patch.object(
-            importlib.import_module("cognee.infrastructure.databases.vector.create_vector_engine"),
-            "vector_engine_cache",
-        ) as vector,
-    ):
-        await preflight.preflight_dataset_storage(dataset)
-    graph.evict_for_database.assert_called_once_with(str(dataset.id))
-    vector.evict_for_database.assert_called_once_with(str(dataset.id))
 
 
 @pytest.mark.asyncio
@@ -166,11 +150,15 @@ async def test_non_postgres_and_shared_schema_do_not_check_database_capacity(
 
 
 @pytest.mark.asyncio
-async def test_capacity_failure_precedes_run_start_and_dataset_payload_read(
-    pg_storage, monkeypatch
+@pytest.mark.parametrize("error_type", [DatasetDatabaseLimitError, DatasetStorageMissingError])
+async def test_storage_failure_precedes_run_start_and_dataset_payload_read(
+    pg_storage, monkeypatch, error_type
 ):
-    dataset, _row, create = pg_storage
-    create.side_effect = DatasetDatabaseLimitError()
+    dataset, _row, check = pg_storage
+    if error_type is DatasetDatabaseLimitError:
+        preflight.get_or_create_dataset_database.side_effect = error_type()
+    else:
+        check.side_effect = error_type()
     monkeypatch.setattr(
         pipeline, "get_dataset_data", AsyncMock(side_effect=AssertionError("payload read"))
     )
@@ -179,14 +167,15 @@ async def test_capacity_failure_precedes_run_start_and_dataset_payload_read(
     source = pipeline.run_pipeline_per_dataset(
         dataset=dataset, user=SimpleNamespace(id=uuid4()), tasks=[]
     )
-    with pytest.raises(DatasetDatabaseLimitError):
+    with pytest.raises(error_type):
         await anext(source)
     pipeline.run_tasks.assert_not_called()
     pipeline.get_dataset_data.assert_not_awaited()
 
 
 @pytest.mark.parametrize("operation", ["add", "cognify"])
-def test_capacity_error_survives_http_router(monkeypatch, operation):
+@pytest.mark.parametrize("error_type", [DatasetDatabaseLimitError, DatasetStorageMissingError])
+def test_storage_error_survives_http_router(monkeypatch, operation, error_type):
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse
     from fastapi.testclient import TestClient
@@ -206,7 +195,7 @@ def test_capacity_error_survives_http_router(monkeypatch, operation):
     async def handler(request, exc):
         return JSONResponse(status_code=exc.status_code, content={"error": exc.message})
 
-    monkeypatch.setattr(package, operation, AsyncMock(side_effect=DatasetDatabaseLimitError()))
+    monkeypatch.setattr(package, operation, AsyncMock(side_effect=error_type()))
     with TestClient(app) as client:
         response = (
             client.post(
@@ -218,4 +207,65 @@ def test_capacity_error_survives_http_router(monkeypatch, operation):
             else client.post("/cognify", json={"datasets": ["test"], "run_in_background": True})
         )
     assert response.status_code == 409
-    assert "database limit" in response.json()["error"]
+    assert response.json()["error"] == error_type().message
+
+
+@pytest.mark.asyncio
+async def test_nested_pipeline_reuses_outer_preflight(pg_storage, monkeypatch):
+    dataset, _row, check = pg_storage
+    user = SimpleNamespace(id=uuid4())
+    monkeypatch.setattr(pipeline, "get_dataset_data", AsyncMock(return_value=[]))
+
+    async def run_tasks(*args, **kwargs):
+        assert dataset.id in pipeline.held_datasets.get()
+        if args[4] == "outer":
+            async for event in pipeline.run_pipeline_per_dataset(
+                dataset=dataset, user=user, tasks=[], pipeline_name="inner"
+            ):
+                yield event
+        yield args[4]
+
+    monkeypatch.setattr(pipeline, "run_tasks", run_tasks)
+    assert [
+        event
+        async for event in pipeline.run_pipeline_per_dataset(
+            dataset=dataset, user=user, tasks=[], pipeline_name="outer"
+        )
+    ] == ["inner", "outer"]
+    check.assert_awaited_once()
+    preflight.get_user.assert_awaited_once()
+    preflight.get_or_create_dataset_database.assert_awaited_once()
+    preflight.resolve_dataset_database_connection_info.assert_awaited_once()
+    assert dataset.id not in pipeline.held_datasets.get()
+
+
+@pytest.mark.asyncio
+async def test_storage_check_caches_success_only_without_ddl_or_locks(monkeypatch):
+    monkeypatch.setattr(admin, "_confirmed_databases", set())
+    connection = AsyncMock()
+    connection.execute.side_effect = [
+        MagicMock(scalar=lambda: None),
+        OperationalError("SELECT", {}, Exception("connection lost")),
+        MagicMock(scalar=lambda: 1),
+        MagicMock(scalar=lambda: 1),
+        MagicMock(scalar=lambda: 1),
+    ]
+    engine = MagicMock(dispose=AsyncMock())
+    engine.connect.return_value.__aenter__.return_value = connection
+    factory = MagicMock(return_value=engine)
+    monkeypatch.setattr(admin, "create_async_engine", factory)
+    args = ("dataset", "stored-host", 5432, "owner", "secret")
+    with pytest.raises(DatasetStorageMissingError, match="storage is missing"):
+        await admin.ensure_pg_database_exists(*args)
+    with pytest.raises(OperationalError):
+        await admin.ensure_pg_database_exists(*args)
+    await admin.ensure_pg_database_exists(*args)
+    await admin.ensure_pg_database_exists(*args)
+    assert connection.execute.await_count == 3
+    # A same-named database on another host/port must still be checked.
+    await admin.ensure_pg_database_exists("dataset", "other-host", 5432, "owner", "secret")
+    await admin.ensure_pg_database_exists("dataset", "stored-host", 5433, "owner", "secret")
+    assert connection.execute.await_count == 5
+    for call in connection.execute.call_args_list:
+        assert str(call.args[0]) == "SELECT 1 FROM pg_database WHERE datname = :db"
+    assert engine.dispose.await_count == 5

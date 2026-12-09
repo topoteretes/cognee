@@ -223,13 +223,6 @@ async def run_pipeline_per_dataset(
     # The actual work of a single run, factored out so it can run either under
     # the per-dataset lock (normal case) or directly (re-entrant case below).
     async def _run_body():
-        # Provision before the first run event: background clients must receive
-        # a capacity error now, rather than a run ID that immediately fails.
-        from cognee.infrastructure.databases.utils.preflight_dataset_storage import (
-            preflight_dataset_storage,
-        )
-
-        await preflight_dataset_storage(dataset)
         # Read under the dataset lock, so the run sees each selected row as it is now.
         body_data = (
             await get_selected_dataset_data(dataset.id, data)
@@ -273,5 +266,12 @@ async def run_pipeline_per_dataset(
             await get_dataset_lock(dataset.id),
             aclosing(drive_marking_held(dataset.id, body)) as source,
         ):
+            # Only the outermost run provisions/checks storage. Nested runs reuse
+            # its lock and preflight, before any payload read or run ID is emitted.
+            from cognee.infrastructure.databases.utils.preflight_dataset_storage import (
+                preflight_dataset_storage,
+            )
+
+            await preflight_dataset_storage(dataset)
             async for run_info in source:
                 yield run_info

@@ -11,6 +11,7 @@ from .exceptions import (
     UnsupportedProvenanceCapability,
     DatabaseNotCreatedError,
     DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
     EmbeddingContextWindowTooSmallError,
     EmbeddingCredentialsError,
     EmbeddingEncodingError,

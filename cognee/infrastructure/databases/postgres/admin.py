@@ -18,9 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
 
-from cognee.infrastructure.databases.exceptions.exceptions import DatasetDatabaseLimitError
+from cognee.infrastructure.databases.exceptions.exceptions import (
+    DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
+)
 
 _MAINTENANCE_DB_NAME = "postgres"
+_confirmed_databases: set[tuple[str, int, str]] = set()
 
 # Advisory locks that make the create helpers atomic across every process in
 # the cluster: a fixed namespace hash plus the hash of the resource being
@@ -236,6 +240,39 @@ async def drop_pg_schema_if_exists(
         await engine.dispose()
 
 
+async def ensure_pg_database_exists(
+    db_name: str,
+    host: str,
+    port: int | str,
+    username: str,
+    password: str,
+) -> None:
+    """Confirm registered storage without recreating it or acquiring a DDL lock.
+
+    Successful checks are memoized per process and invalidated by Cognee's drop
+    helper. This is a provisioning preflight, not continuous drift detection:
+    later external deletion is reported by the normal store connection path.
+    Missing storage and connection failures are never cached.
+    """
+    key = (_direct_host(host), int(port), db_name)
+    if key in _confirmed_databases:
+        return
+    engine = create_async_engine(
+        _build_maintenance_url(host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        async with engine.connect() as connection:
+            result = await connection.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :db"), {"db": db_name}
+            )
+            if not result.scalar():
+                raise DatasetStorageMissingError()
+        _confirmed_databases.add(key)
+    finally:
+        await engine.dispose()
+
+
 async def create_pg_database_if_not_exists(
     db_name: str,
     host: str,
@@ -306,6 +343,7 @@ async def drop_pg_database_if_exists(
     superuser sessions. If an unpermitted session still uses the database, DROP
     must fail visibly so cleanup can be retried once that session closes.
     """
+    _confirmed_databases.discard((_direct_host(host), int(port), db_name))
     engine = create_async_engine(
         _build_maintenance_url(host, port, username, password),
         connect_args=_admin_connect_args(),

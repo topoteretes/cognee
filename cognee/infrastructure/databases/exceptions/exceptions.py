@@ -432,3 +432,15 @@ class DatasetDatabaseLimitError(CogneeValidationError):
             status_code=status.HTTP_409_CONFLICT,
             remediation="Use an existing dataset, remove datasets you no longer need, or contact support to increase workspace capacity.",
         )
+
+
+class DatasetStorageMissingError(CogneeValidationError):
+    """Registered dataset storage was removed outside the dataset lifecycle."""
+
+    def __init__(self):
+        super().__init__(
+            message="The dataset's registered storage is missing. Its graph and vectors must be restored or rebuilt before processing can continue.",
+            name="DatasetStorageMissingError",
+            status_code=status.HTTP_409_CONFLICT,
+            remediation="Restore the missing database, or re-ingest the source documents into a new dataset. An incremental retry cannot rebuild missing storage from already-processed items.",
+        )

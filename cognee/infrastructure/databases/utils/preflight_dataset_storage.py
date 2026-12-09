@@ -1,7 +1,7 @@
 """Check per-dataset Postgres storage before starting a write pipeline (CLO-1871)."""
 
 from cognee.infrastructure.databases.graph.config import get_graph_config
-from cognee.infrastructure.databases.postgres import create_pg_database_if_not_exists
+from cognee.infrastructure.databases.postgres import ensure_pg_database_exists
 from cognee.infrastructure.databases.utils.get_or_create_dataset_database import (
     get_or_create_dataset_database,
 )
@@ -18,10 +18,10 @@ async def preflight_dataset_storage(dataset) -> None:
     Only database-per-dataset Postgres handlers need this check. Shared-schema
     handlers do not consume additional databases. No project API credentials or
     guessed database-count cap are needed: the provider's CREATE is authoritative.
-    Existing storage is untouched. A missing physical database is recreated using
-    the registry's stored host/name; graph/vector adapters initialize its tables
-    on use. This repairs failed provisioning, not lost data: recreating a database
-    cannot restore content that was deleted outside Cognee.
+    Existing storage is untouched. Missing registered storage raises an actionable
+    error instead of silently recreating an empty graph/vector store that
+    incremental loading would skip rebuilding. Successful existence checks are
+    memoized by the Postgres admin helper for this process.
     """
     from cognee.context_global_variables import backend_access_control_enabled
 
@@ -62,14 +62,4 @@ async def preflight_dataset_storage(dataset) -> None:
     # Graph and vectors normally share one Neon database. Check it once; never
     # connect to either store's payload tables simply to check capacity.
     for name, host, port, username, password in dict.fromkeys(stores):
-        created = await create_pg_database_if_not_exists(name, host, port, username, password)
-        if created:
-            # Cached adapters may have initialized the database before it went
-            # missing. Discard those handles so their next use builds tables.
-            from cognee.infrastructure.databases.graph.get_graph_engine import graph_engine_cache
-            from cognee.infrastructure.databases.vector.create_vector_engine import (
-                vector_engine_cache,
-            )
-
-            graph_engine_cache.evict_for_database(name)
-            vector_engine_cache.evict_for_database(name)
+        await ensure_pg_database_exists(name, host, port, username, password)

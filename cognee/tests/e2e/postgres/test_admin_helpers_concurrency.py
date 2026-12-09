@@ -19,11 +19,13 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from cognee.infrastructure.databases.exceptions import DatasetStorageMissingError
 from cognee.infrastructure.databases.postgres import (
     create_pg_database_if_not_exists,
     create_pg_schema_if_not_exists,
     drop_pg_database_if_exists,
     drop_pg_schema_if_exists,
+    ensure_pg_database_exists,
 )
 
 logger = logging.getLogger(__name__)
@@ -92,6 +94,36 @@ async def test_concurrent_create_database_creates_it_once():
             )
             == 1
         )
+    finally:
+        await drop_pg_database_if_exists(db_name, **creds)
+
+
+@pytest.mark.asyncio
+async def test_missing_storage_stays_missing_until_explicitly_restored():
+    if not await _postgres_reachable():
+        pytest.skip("Postgres not reachable")
+    d = _db()
+    creds = {k: d[k] for k in ("host", "port", "username", "password")}
+    db_name = f"clo1871_{uuid.uuid4().hex[:12]}"
+
+    try:
+        # Repeated preflights must not create an empty store and make a retry pass.
+        for _ in range(2):
+            with pytest.raises(DatasetStorageMissingError):
+                await ensure_pg_database_exists(db_name, **creds)
+        assert (
+            await _count(
+                d["name"], "SELECT count(*) FROM pg_database WHERE datname = :n", n=db_name
+            )
+            == 0
+        )
+        await create_pg_database_if_not_exists(db_name, **creds)
+        await ensure_pg_database_exists(db_name, **creds)
+        await ensure_pg_database_exists(db_name, **creds)
+        # Cognee's delete path invalidates the process-local confirmation.
+        await drop_pg_database_if_exists(db_name, **creds)
+        with pytest.raises(DatasetStorageMissingError):
+            await ensure_pg_database_exists(db_name, **creds)
     finally:
         await drop_pg_database_if_exists(db_name, **creds)
 
