@@ -680,19 +680,36 @@ class SqlCacheAdapter(CacheDBInterface):
             if self._is_postgres
             else func.json_type(payload, '$."memify_metadata".' + json.dumps(applied_key)) == "true"
         )
-        return await self._read_qa_query(
-            select(payload)
-            .where(
-                self._session_filter(cache_qa_entries, user_id, session_id),
-                self._not_expired(cache_qa_entries),
-                applied.is_not(True),
-                or_(
-                    payload["feedback_score"].as_integer().is_not(None),
-                    cache_qa_entries.c.qa_id.in_(implicit_qa_ids),
-                ),
-            )
-            .order_by(cache_qa_entries.c.seq.asc())
-        )
+        await self._ensure_initialized()
+        try:
+            async with self.sessionmaker() as session:
+                query = select(cache_qa_entries.c.seq, payload).where(
+                    self._session_filter(cache_qa_entries, user_id, session_id),
+                    self._not_expired(cache_qa_entries),
+                    applied.is_not(True),
+                )
+                score = payload["feedback_score"].as_integer()
+                rows = list((await session.execute(query.where(score.is_not(None)))).all())
+                # Explicit ratings take precedence. Read implicit-only rows in
+                # bounded IN lists so a long session cannot exhaust the driver's
+                # bind-parameter limit. The existing batch size drops no IDs.
+                implicit_ids = list(dict.fromkeys(implicit_qa_ids))
+                for start in range(0, len(implicit_ids), _IDS_PER_STATEMENT):
+                    result = await session.execute(
+                        query.where(
+                            score.is_(None),
+                            cache_qa_entries.c.qa_id.in_(
+                                implicit_ids[start : start + _IDS_PER_STATEMENT]
+                            ),
+                        )
+                    )
+                    rows.extend(result.all())
+            return [
+                SessionQAEntry.model_validate(row.payload)
+                for row in sorted(rows, key=lambda row: row.seq)
+            ]
+        except Exception as error:
+            raise CacheConnectionError(f"Could not read session feedback: {error}") from error
 
     async def _read_qa_query(self, query) -> list[SessionQAEntry]:
         await self._ensure_initialized()

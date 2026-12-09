@@ -149,3 +149,32 @@ async def test_sql_count_never_selects_payload_and_reads_do_not_refresh_ttl(adap
         assert all(not query.lstrip().upper().startswith("UPDATE") for query in queries)
     finally:
         event.remove(adapter.engine.sync_engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.asyncio
+async def test_sql_feedback_batches_all_implicit_ids_without_duplicates(adapter):
+    if not isinstance(adapter, SqlCacheAdapter):
+        pytest.skip("SQL query contract")
+    user = str(uuid4())
+    await seed(adapter, user, "s", "explicit", feedback_score=4)
+    await seed(adapter, user, "s", "implicit-first")
+    await seed(adapter, user, "s", "implicit-last")
+    ids = [
+        "implicit-first",
+        *(f"missing-{n}" for n in range(1200)),
+        "implicit-last",
+        "explicit",
+        "implicit-first",
+    ]
+    bind_counts = []
+
+    def capture(conn, cursor, statement, params, context, many):
+        bind_counts.append(len(params))
+
+    event.listen(adapter.engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        entries = await adapter.get_unapplied_feedback_entries(user, "s", APPLIED, ids)
+    finally:
+        event.remove(adapter.engine.sync_engine, "before_cursor_execute", capture)
+    assert [entry.qa_id for entry in entries] == ["explicit", "implicit-first", "implicit-last"]
+    assert max(bind_counts) < 510  # existing 500-ID batch + scope/JSON predicate binds
