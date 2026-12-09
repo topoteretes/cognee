@@ -1,8 +1,9 @@
 """Shared tenacity retry policy for embedding calls.
 
 The mirror of ``cognee.infrastructure.llm.retry_config`` for the embedding side:
-each engine keeps its own terminal error classes at the decorator, while the one
-rule every engine needs -- a spend cap cannot clear by retrying -- lives here.
+each engine keeps its own terminal error classes at the decorator, while the rules
+every engine needs -- a spend cap cannot clear by retrying, and when to stop
+retrying -- live here.
 
 Budget exhaustion cannot be recognised by exception class:
 
@@ -29,7 +30,7 @@ in ``EmbeddingException``. ``is_missing_package_error`` walks ``__cause__`` and
 looks one ``__context__`` step down at each link, which covers exactly that shape.
 """
 
-from tenacity import retry_if_exception
+from tenacity import retry_if_exception, stop_after_attempt, stop_after_delay
 
 from cognee.infrastructure.llm.exceptions import (
     LLMPaymentRequiredError,
@@ -71,3 +72,14 @@ def embedding_retry_condition(*terminal_types: type[BaseException]) -> retry_if_
         return not (is_budget_exhausted_error(error) or is_missing_package_error(error))
 
     return retry_if_exception(should_retry)
+
+
+EMBEDDING_MIN_RETRY_ATTEMPTS = 3
+EMBEDDING_MIN_RETRY_SECONDS = 128
+
+# Stop retrying only once BOTH floors are met. The wait for a request slot or a rate
+# token happens inside the retried call, so a time floor alone would leave a request
+# that queued past it with a single attempt.
+embedding_retry_stop_condition = stop_after_attempt(
+    EMBEDDING_MIN_RETRY_ATTEMPTS
+) & stop_after_delay(EMBEDDING_MIN_RETRY_SECONDS)
