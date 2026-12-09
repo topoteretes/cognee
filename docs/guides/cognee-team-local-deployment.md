@@ -720,7 +720,17 @@ Preflight behavior:
 - Refuses paths outside `/sources/<1|2|3>/`, and paths that resolve outside the slot's host
   directory.
 - Refuses file paths (directories only).
-- Scans host content with `gitleaks detect --source <path> --no-git`.
+- Runs a Gitleaks 8.30.1 preflight over the current host directory with `--no-git`. The helper
+  always uses Gitleaks' default rules plus only the FR-0026 path allowlist for directories Cognee
+  never ingests. A target's `.gitleaks.toml` and inline `gitleaks:allow` comments do not control
+  this preflight.
+- Applies exact reviewed fingerprints from
+  `~/.cognee/<env-name>/gitleaks.ignore`; any unreviewed finding blocks ingestion. A
+  `.gitleaksignore` at the scan root also blocks the preflight because Gitleaks always loads that
+  file and no flag can disable it.
+- Writes an always-redacted report to `~/.cognee/<env-name>/gitleaks-report.json` with mode
+  `0600`. The previous report is deleted first; a new report exists whenever Gitleaks runs,
+  including when the scan fails or findings block the request.
 - Rejects `.cogneeignore` re-includes that clash with `global.cogneeignore` deny patterns. Only
   the `.cogneeignore` in the target directory is checked.
 - `global.cogneeignore` also lists environments and caches the built-in skips do not cover
@@ -732,6 +742,86 @@ Preflight behavior:
   middle is anchored to the ingestion root; write `**/build/lib/` to match at any depth. A change
   to this file reaches the container on the next `up`.
 - Reads the owner key from the keyring item `COGNEE_WRITE_API_KEY`.
+
+### Review a Gitleaks finding
+
+The state root is the parent of `COGNEE_HOME_DIR` in `distributed/deploy/team/.env`; it is
+outside every configured source slot:
+
+```bash
+STATE_ROOT="$(
+  dirname "$(
+    awk -F= '$1=="COGNEE_HOME_DIR" {print substr($0,index($0,"=")+1)}' \
+      distributed/deploy/team/.env
+  )"
+)"
+REPORT="$STATE_ROOT/gitleaks-report.json"
+IGNORE="$STATE_ROOT/gitleaks.ignore"
+```
+
+The helper never reveals the candidate value in terminal output or in the report. Open the
+reported file at `StartLine` to inspect the value. A test or fixture path is not proof that a
+value is synthetic: confirm that it is a placeholder, mock, or test-only value and is not
+usable.
+
+After a blocked ingest, list all findings in the redacted report:
+
+```bash
+jq '.[] | {
+  rule: .RuleID,
+  description: .Description,
+  file: .File,
+  line: .StartLine,
+  fingerprint: .Fingerprint,
+  secret: .Secret,
+  match: .Match
+}' "$REPORT"
+```
+
+Exceptions are manual and one exact fingerprint at a time. Do not paste every fingerprint in
+bulk. For each reviewed finding, append a review comment followed by one or more exact
+fingerprints:
+
+```bash
+# Run once when this env has no review file.
+umask 077
+touch "$IGNORE"
+chmod 600 "$IGNORE"
+${EDITOR:?set EDITOR} "$IGNORE"
+```
+
+Use this format:
+
+```text
+# reviewed 2026-12-09 John Castano: synthetic private-key fixture for test XYZ
+/Users/johncastano/Documents/GIT-HOME/example/tests/fixture.md:private-key:1
+```
+
+The header covers all fingerprints until the next blank line or review comment. The reviewer,
+date, reason, and absolute fingerprint are mandatory. Trailing comments on fingerprint lines,
+duplicate entries, relative paths, missing review comments, and mode other than `0600` make the
+file invalid and block the preflight. The helper never edits this file.
+
+Run the ingest again. The terminal distinguishes:
+
+| Status                                      | Meaning and action                                                                                              |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `gitleaks unavailable`                      | Install Gitleaks 8.30.1 on `PATH`; no report remains.                                                           |
+| `invalid suppression file`                  | Fix the named line and run `chmod 600 "$IGNORE"`; no report remains.                                             |
+| `source-controlled suppression present`     | Remove `.gitleaksignore` from the exact scan root, or choose a parent or child directory; no report remains.     |
+| `gitleaks scan failed`                       | Diagnose the Gitleaks stderr tail and config or filesystem error. This is not a finding result; the report is `[]`. |
+| `gitleaks findings detected`                | Review every listed finding. A same-rule finding elsewhere is still new; remediate it or add one exact review.   |
+| `gitleaks preflight: passed`                | No unreviewed findings. The line states how many reviewed fingerprints were suppressed and FR-0026 rules skipped. |
+
+Any reviewed fingerprint under the scanned directory that no longer appears is printed as a
+stale warning. Remove its block. Moving or editing the original finding changes its fingerprint
+and fails again as new. A new `--env-name` starts with no review file and therefore has no
+exceptions.
+
+Do not create `.gitleaks.toml` allowlists, add `gitleaks:allow` comments, or put a
+`.gitleaksignore` in the scan root to bypass the helper. The generated config takes precedence
+over every source-controlled config and inline comment. The preflight keeps `--no-git`: it scans
+the current files Cognee can ingest, not historical commits.
 
 The call waits for the whole add and cognify run. Options:
 
@@ -1284,7 +1374,12 @@ leaves the variable unset in the UI container, so the UI always uses your own lo
   not match the default user's stored password. The service only sets that password once, so a
   state folder from an earlier run keeps its old one. Use the earlier password, or start from a
   new `--env-name`.
-- `gitleaks` missing: install gitleaks and rerun ingest.
+- `gitleaks unavailable`: install gitleaks and rerun ingest.
+- `invalid suppression file`, or `source-controlled suppression present`: follow the review
+  workflow above. Do not move the report or review file back into the repository.
+- `gitleaks findings detected`: read
+  `~/.cognee/<env-name>/gitleaks-report.json`. It is redacted, mode `0600`, and is overwritten
+  by the next scan.
 - Service not healthy: inspect container logs with:
 
 ```bash

@@ -7,10 +7,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
+from datetime import date
 from fnmatch import fnmatch
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -34,6 +37,11 @@ INGEST_IGNORE_SOURCE = (
 SOURCE_PATH_RE = re.compile(r"^/sources/([1-3])(?:/(.*))?$")
 DEFAULT_TIMEOUT_SECONDS = 1800
 SKIP_LOG_MARKER = "Skipped "
+GITLEAKS_IGNORE_FILE = "gitleaks.ignore"
+GITLEAKS_REPORT_FILE = "gitleaks-report.json"
+GITLEAKS_REVIEW_RE = re.compile(
+    r"^# reviewed (?P<date>\d{4}-\d{2}-\d{2}) (?P<reviewer>[^:]+): (?P<reason>\S.*)$"
+)
 
 
 class IngestError(RuntimeError):
@@ -211,15 +219,11 @@ def gitleaks_config_text(host_path: Path, global_patterns: list[str]) -> tuple[s
         + directory_allowlist_regexes(global_patterns, host_path)
         + directory_allowlist_regexes(local_patterns, host_path)
     )
-    user_config = host_path / ".gitleaks.toml"
-    extend = (
-        f"path = {json.dumps(str(user_config))}" if user_config.exists() else "useDefault = true"
-    )
     lines = [
         'title = "cognee ingest preflight"',
         "",
         "[extend]",
-        extend,
+        "useDefault = true",
         "",
         "[allowlist]",
         'description = "Directories the cognee ingest skips (built-in, global and local rules)"',
@@ -231,19 +235,268 @@ def gitleaks_config_text(host_path: Path, global_patterns: list[str]) -> tuple[s
     return "\n".join(lines), len(regexes)
 
 
-def run_gitleaks_scan(host_path: Path, global_patterns: list[str] | None = None) -> None:
+def gitleaks_state_root(env_values: dict[str, str]) -> Path:
+    home_raw = env_values.get("COGNEE_HOME_DIR", "").strip()
+    if not home_raw:
+        raise IngestError(
+            "gitleaks preflight requires COGNEE_HOME_DIR in "
+            f"{TEAM_ENV_FILE}. Start the team stack with cognee_team.py up."
+        )
+    state_root = Path(home_raw).expanduser().resolve().parent
+    if not state_root.is_dir():
+        raise IngestError(f"Gitleaks state root is missing or not a directory: {state_root}")
+    for slot in range(1, 4):
+        source_raw = env_values.get(f"COGNEE_SOURCE_{slot}", "").strip()
+        if not source_raw:
+            continue
+        source_root = Path(source_raw).expanduser().resolve()
+        if _paths_overlap(state_root, source_root):
+            raise IngestError(
+                f"Gitleaks state root overlaps COGNEE_SOURCE_{slot}: {state_root} vs {source_root}"
+            )
+    return state_root
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    try:
+        first.relative_to(second)
+        return True
+    except ValueError:
+        pass
+    try:
+        second.relative_to(first)
+        return True
+    except ValueError:
+        return False
+
+
+def _fingerprint_parts(fingerprint: str) -> tuple[str, str, int]:
+    if "\n" in fingerprint or "\r" in fingerprint:
+        raise ValueError("fingerprint contains a line break")
+    try:
+        file_name, rule_id, line_raw = fingerprint.rsplit(":", 2)
+        line = int(line_raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("fingerprint must end in :rule-id:line") from exc
+    if not file_name or not Path(file_name).is_absolute():
+        raise ValueError("fingerprint file must be absolute")
+    if not rule_id or any(character.isspace() for character in rule_id):
+        raise ValueError("fingerprint rule ID is empty or contains whitespace")
+    if line < 1:
+        raise ValueError("fingerprint line must be positive")
+    return file_name, rule_id, line
+
+
+def load_reviewed_fingerprints(ignore_path: Path) -> set[str]:
+    if not ignore_path.exists():
+        return set()
+    try:
+        file_stat = ignore_path.stat()
+    except OSError as exc:
+        raise IngestError(f"invalid suppression file: cannot inspect {ignore_path}: {exc}") from exc
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise IngestError(f"invalid suppression file: {ignore_path} is not a regular file")
+    mode = stat.S_IMODE(file_stat.st_mode)
+    if mode != 0o600:
+        raise IngestError(
+            f"invalid suppression file: {ignore_path} must have mode 0600 (current {mode:04o})"
+        )
+
+    fingerprints: set[str] = set()
+    reviewed = False
+    try:
+        lines = ignore_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise IngestError(f"invalid suppression file: cannot read {ignore_path}: {exc}") from exc
+
+    for line_number, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            reviewed = False
+            continue
+        if line.startswith("#"):
+            matched = GITLEAKS_REVIEW_RE.fullmatch(line)
+            if matched is None:
+                raise IngestError(
+                    f"invalid suppression file {ignore_path}:{line_number}: "
+                    "expected '# reviewed YYYY-MM-DD reviewer: reason'"
+                )
+            try:
+                date.fromisoformat(matched.group("date"))
+            except ValueError as exc:
+                raise IngestError(
+                    f"invalid suppression file {ignore_path}:{line_number}: invalid review date"
+                ) from exc
+            reviewed = True
+            continue
+        if not reviewed:
+            raise IngestError(
+                f"invalid suppression file {ignore_path}:{line_number}: "
+                "fingerprint has no review comment"
+            )
+        if "#" in line:
+            raise IngestError(
+                f"invalid suppression file {ignore_path}:{line_number}: "
+                "trailing comments are not allowed"
+            )
+        try:
+            _fingerprint_parts(line)
+        except ValueError as exc:
+            raise IngestError(
+                f"invalid suppression file {ignore_path}:{line_number}: {exc}"
+            ) from exc
+        if line in fingerprints:
+            raise IngestError(
+                f"invalid suppression file {ignore_path}:{line_number}: duplicate fingerprint"
+            )
+        fingerprints.add(line)
+    return fingerprints
+
+
+def _secure_write_json(path: Path, payload: object) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(path, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.write(json.dumps(payload, indent=2) + "\n")
+    finally:
+        if descriptor != -1:
+            os.close(descriptor)
+
+
+def _reset_gitleaks_report(report_path: Path) -> None:
+    report_path.unlink(missing_ok=True)
+    _secure_write_json(report_path, [])
+
+
+def _parse_gitleaks_report(report_path: Path, host_path: Path) -> list[dict[str, str | int]]:
+    try:
+        raw_findings = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise IngestError(f"gitleaks scan failed: cannot read JSON report: {exc}") from exc
+    if not isinstance(raw_findings, list):
+        raise IngestError("gitleaks scan failed: JSON report must contain a list")
+
+    findings: list[dict[str, str | int]] = []
+    for index, raw in enumerate(raw_findings):
+        if not isinstance(raw, dict):
+            raise IngestError(f"gitleaks scan failed: finding {index} is not an object")
+        values: dict[str, str | int] = {}
+        for field in ("RuleID", "Description", "File", "Fingerprint"):
+            value = raw.get(field)
+            if not isinstance(value, str) or not value:
+                raise IngestError(f"gitleaks scan failed: finding {index} has invalid {field}")
+            values[field] = value
+        line = raw.get("StartLine")
+        if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+            raise IngestError(f"gitleaks scan failed: finding {index} has invalid StartLine")
+        values["StartLine"] = line
+        try:
+            file_name, rule_id, fingerprint_line = _fingerprint_parts(values["Fingerprint"])
+        except ValueError as exc:
+            raise IngestError(
+                f"gitleaks scan failed: finding {index} has invalid Fingerprint: {exc}"
+            ) from exc
+        if file_name != values["File"] or rule_id != values["RuleID"] or fingerprint_line != line:
+            raise IngestError(
+                f"gitleaks scan failed: finding {index} has an inconsistent Fingerprint"
+            )
+        if not _path_under_root(file_name, host_path):
+            raise IngestError(
+                f"gitleaks scan failed: finding {index} is outside the scanned source"
+            )
+        values["Secret"] = "REDACTED"
+        values["Match"] = "REDACTED"
+        findings.append(values)
+    return findings
+
+
+def _finding_directory(host_path: Path, file_name: str) -> str:
+    try:
+        relative = Path(file_name).relative_to(host_path)
+    except ValueError:
+        return "<outside source>"
+    return relative.parts[0] if len(relative.parts) > 1 else "."
+
+
+def _format_gitleaks_findings(
+    host_path: Path, report_path: Path, findings: list[dict[str, str | int]]
+) -> str:
+    rules = Counter(str(finding["RuleID"]) for finding in findings)
+    directories = Counter(
+        _finding_directory(host_path, str(finding["File"])) for finding in findings
+    )
+    lines = [
+        (
+            f"gitleaks findings detected: {len(findings)} unreviewed finding(s); "
+            f"report: {report_path}"
+        )
+    ]
+    lines.append("by rule:")
+    lines.extend(f"  {rule}: {count}" for rule, count in sorted(rules.items()))
+    lines.append("by top-level directory:")
+    lines.extend(f"  {directory}: {count}" for directory, count in sorted(directories.items()))
+    lines.append("findings:")
+    for finding in findings:
+        description = " ".join(str(finding["Description"]).split())
+        lines.append(
+            f"  {finding['RuleID']}  {finding['File']}:{finding['StartLine']}  "
+            f"{finding['Fingerprint']}  {description}"
+        )
+    return "\n".join(lines)
+
+
+def _path_under_root(file_name: str, root: Path) -> bool:
+    try:
+        Path(file_name).relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def run_gitleaks_scan(
+    host_path: Path,
+    state_root: Path,
+    global_patterns: list[str] | None = None,
+) -> None:
+    if _paths_overlap(state_root, host_path):
+        raise IngestError(
+            f"Gitleaks state root overlaps the scanned source: {state_root} vs {host_path}"
+        )
+    report_path = state_root / GITLEAKS_REPORT_FILE
+    ignore_path = state_root / GITLEAKS_IGNORE_FILE
+    try:
+        _reset_gitleaks_report(report_path)
+    except OSError as exc:
+        raise IngestError(f"gitleaks report setup failed: {exc}") from exc
+
     if shutil.which("gitleaks") is None:
-        raise IngestError("gitleaks is not installed. Install it before ingesting.")
+        report_path.unlink(missing_ok=True)
+        raise IngestError(
+            "gitleaks unavailable: gitleaks is not installed. Install it before ingesting."
+        )
+
+    source_ignore = host_path / ".gitleaksignore"
+    if source_ignore.exists():
+        report_path.unlink(missing_ok=True)
+        raise IngestError(f"source-controlled suppression present: {source_ignore}")
+
+    try:
+        reviewed = load_reviewed_fingerprints(ignore_path)
+    except IngestError:
+        report_path.unlink(missing_ok=True)
+        raise
 
     config_text, skipped = gitleaks_config_text(
         host_path, load_global_patterns() if global_patterns is None else global_patterns
     )
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".toml", prefix="cognee-gitleaks-", delete=False, encoding="utf-8"
-    ) as handle:
-        handle.write(config_text)
-        config_path = Path(handle.name)
-    try:
+    with tempfile.TemporaryDirectory(prefix="cognee-gitleaks-") as temporary:
+        temporary_path = Path(temporary)
+        config_path = temporary_path / "config.toml"
+        empty_ignore_dir = temporary_path / "ignore"
+        config_path.write_text(config_text, encoding="utf-8")
+        empty_ignore_dir.mkdir()
         print(
             f"gitleaks preflight: scanning {host_path} except {skipped} directory rules cognee "
             "never ingests."
@@ -256,17 +509,61 @@ def run_gitleaks_scan(host_path: Path, global_patterns: list[str] | None = None)
             "--no-git",
             "--config",
             str(config_path),
+            "--gitleaks-ignore-path",
+            str(empty_ignore_dir),
+            "--ignore-gitleaks-allow",
+            "--redact",
+            "--exit-code",
+            "0",
+            "--report-format",
+            "json",
+            "--report-path",
+            str(report_path),
+            "--no-banner",
+            "--no-color",
         ]
-        result = subprocess.run(cmd, check=False, text=True, capture_output=True)
-    finally:
-        config_path.unlink(missing_ok=True)
-    if result.returncode == 1:
-        raise IngestError("gitleaks detected potential secrets. Resolve findings before ingesting.")
+        try:
+            result = subprocess.run(cmd, check=False, text=True, capture_output=True)
+        except OSError as exc:
+            report_path.unlink(missing_ok=True)
+            raise IngestError(f"gitleaks scan failed: {exc}") from exc
+
+    if source_ignore.exists():
+        report_path.unlink(missing_ok=True)
+        raise IngestError(f"source-controlled suppression present: {source_ignore}")
     if result.returncode != 0:
+        _secure_write_json(report_path, [])
         raise IngestError(
-            f"gitleaks failed (exit {result.returncode}); failing closed.\n"
+            f"gitleaks scan failed (exit {result.returncode}); failing closed.\n"
             + (result.stderr or "").strip()[-1500:]
         )
+    try:
+        findings = _parse_gitleaks_report(report_path, host_path)
+        _secure_write_json(report_path, findings)
+    except IngestError:
+        _secure_write_json(report_path, [])
+        raise
+
+    finding_fingerprints = {str(finding["Fingerprint"]) for finding in findings}
+    suppressed = reviewed & finding_fingerprints
+    unreviewed = [finding for finding in findings if str(finding["Fingerprint"]) not in suppressed]
+    stale = sorted(
+        fingerprint
+        for fingerprint in reviewed - finding_fingerprints
+        if _path_under_root(_fingerprint_parts(fingerprint)[0], host_path)
+    )
+    if stale:
+        print(f"gitleaks stale reviewed fingerprints in {ignore_path}:")
+        for fingerprint in stale:
+            print(f"  {fingerprint}")
+
+    if unreviewed:
+        raise IngestError(_format_gitleaks_findings(host_path, report_path, unreviewed))
+
+    print(
+        f"gitleaks preflight: passed; {len(suppressed)} reviewed finding(s) suppressed, "
+        f"{skipped} directory rules skipped."
+    )
 
 
 def get_write_api_key() -> str:
@@ -537,8 +834,9 @@ def main() -> int:
                 "Local .cogneeignore re-includes globally denied patterns: " + ", ".join(conflicts)
             )
 
+        state_root = gitleaks_state_root(env_values)
         run_team_check(http_port=http_port)
-        run_gitleaks_scan(host_path, global_patterns)
+        run_gitleaks_scan(host_path, state_root, global_patterns)
         api_key = get_write_api_key()
 
         log_dir = log_dir_from_env(env_values)
