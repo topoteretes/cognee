@@ -417,3 +417,25 @@ async def test_concurrent_persistence_never_replays_covered_window(
         assert "question-7" in windows[0].text
         assert "question-9" in windows[0].text
     assert await get_persisted_qa_count(manager, user_id, SESSION) == concurrent_count
+
+
+@pytest.mark.asyncio
+async def test_persistence_after_initial_count_does_not_look_like_a_session_reset(
+    user, manager, monkeypatch
+):
+    user_id = str(user.id)
+    for index in range(10):
+        manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+    await save_persisted_qa_count(manager, user_id, SESSION, 5)
+    count_qa = manager.get_qa_count
+
+    async def concurrent_persist(**kwargs):
+        count = await count_qa(**kwargs)
+        for index in range(10, 12):
+            manager.add_entry(user_id, SESSION, f"question-{index}", "answer")
+        await save_persisted_qa_count(manager, user_id, SESSION, 12)
+        return count
+
+    monkeypatch.setattr(manager, "get_qa_count", concurrent_persist)
+    assert await _extract_windows([SESSION]) == []
+    assert await get_persisted_qa_count(manager, user_id, SESSION) == 12

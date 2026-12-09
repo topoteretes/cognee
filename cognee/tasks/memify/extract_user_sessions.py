@@ -60,15 +60,18 @@ async def extract_user_sessions(
         if session_ids:
             for session_id in session_ids:
                 try:
+                    # Read the watermark before counting: a count captured first
+                    # can lag a concurrent persistence pass and make its newer
+                    # watermark look like state from a cleared/rebuilt session.
+                    context_rows = await read_session_context_strict(
+                        session_manager, user_id, session_id
+                    )
+                    stored_count = SESSION_PERSIST_WATERMARK.count_from_rows(context_rows)
                     qa_count = await session_manager.get_qa_count(
                         user_id=user_id, session_id=session_id
                     )
                     if not qa_count:
                         continue
-                    context_rows = await read_session_context_strict(
-                        session_manager, user_id, session_id
-                    )
-                    stored_count = SESSION_PERSIST_WATERMARK.count_from_rows(context_rows)
                     persisted_count = SESSION_PERSIST_WATERMARK.resolve_effective(
                         stored_count,
                         qa_count,
