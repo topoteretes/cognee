@@ -17,7 +17,7 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from starlette.datastructures import UploadFile
@@ -25,9 +25,19 @@ from starlette.datastructures import UploadFile
 from cognee.shared.logging_utils import get_logger
 
 try:
-    from .server_utils import RecallState, classify_recall_state, normalize_delete_mode
+    from .server_utils import (
+        RecallState,
+        classify_recall_state,
+        normalize_delete_mode,
+        validate_top_k,
+    )
 except ImportError:
-    from server_utils import RecallState, classify_recall_state, normalize_delete_mode
+    from server_utils import (
+        RecallState,
+        classify_recall_state,
+        normalize_delete_mode,
+        validate_top_k,
+    )
 
 try:
     from .retrieval_utils import get_chunk_neighbors_from_graph, get_document_from_graph
@@ -40,6 +50,17 @@ logger = get_logger()
 # 300s client timeout intended for long POSTs like cognify: a hung or black-holed
 # GET would otherwise freeze the caller for a full 5 minutes.
 READ_TIMEOUT_SECONDS = 30.0
+
+
+def _status_values(tree: Any) -> Any:
+    """Replace the SDK's ``PipelineRunStatus`` members with their string values.
+
+    API mode receives these values as strings over HTTP. Direct mode returns the
+    same form, so callers such as ``classify_recall_state`` see one shape.
+    """
+    if isinstance(tree, dict):
+        return {key: _status_values(value) for key, value in tree.items()}
+    return getattr(tree, "value", tree)
 
 
 def _default_recall_system_prompt() -> str | None:
@@ -68,6 +89,95 @@ def _default_recall_system_prompt() -> str | None:
         if text:
             return text
     return None
+
+
+def _default_recall_search_type() -> str | None:
+    """Return the server-side default search type for recall, if configured.
+
+    Opt-in via COGNEE_MCP_RECALL_SEARCH_TYPE, for example
+    HYBRID_COMPLETION_DECOMPOSITION. Used only when the caller names no
+    search type and sends no session_id, so clients that cannot be told which
+    search type to use (chat apps where the model writes the tool call) still
+    get it. A call with a session_id is left alone: core reads the session
+    cache only when no search type is given, so filling one in would silently
+    turn off session recall for that caller.
+    Returns None when unset, leaving auto-routing in place.
+    """
+    value = (os.environ.get("COGNEE_MCP_RECALL_SEARCH_TYPE") or "").strip()
+    return value.upper() or None
+
+
+def _default_recall_top_k() -> int:
+    """Return the default top_k for recall: COGNEE_MCP_RECALL_TOP_K, else 15.
+
+    An unusable value is logged and ignored rather than failing every recall.
+    """
+    raw = (os.environ.get("COGNEE_MCP_RECALL_TOP_K") or "").strip()
+    if raw:
+        try:
+            return validate_top_k(raw)
+        except ValueError as error:
+            logger.warning("Ignoring COGNEE_MCP_RECALL_TOP_K=%r: %s", raw, error)
+    return 15
+
+
+def _fresh_recall_session_id() -> str | None:
+    """Return a new session id for one recall call, if COGNEE_MCP_RECALL_FRESH_SESSION is on.
+
+    A recall without a session_id runs in the tenant's default session, which every
+    call made with the same API key shares, so earlier questions and answers come
+    back as conversation history. With the setting on, a call that sends no
+    session_id gets a session of its own. Off (the default) leaves requests unchanged.
+    """
+    flag = (os.environ.get("COGNEE_MCP_RECALL_FRESH_SESSION") or "").strip().lower()
+    if flag in {"1", "true", "yes", "on"}:
+        return f"mcp-recall-{uuid4().hex}"
+    return None
+
+
+def _default_recall_retriever_config() -> dict | None:
+    """Return the server-side default retriever_specific_config for recall, if configured.
+
+    Opt-in via environment:
+      COGNEE_MCP_RECALL_RETRIEVER_CONFIG       inline JSON object
+      COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE  path to a JSON file holding the object
+
+    The object is the retriever_specific_config that /api/v1/recall and
+    cognee.recall() take, for example {"max_subqueries": 4, "chunks_top_k": 20}.
+    A "decomposition_system_prompt_file" key is read (relative to the JSON file
+    when given in the file form) and sent as "decomposition_system_prompt", so a
+    long planning prompt can live in its own text file. Keys the chosen search
+    type does not read are ignored by cognee.
+
+    Returns None when neither is set or the configuration cannot be read.
+    """
+    inline = (os.environ.get("COGNEE_MCP_RECALL_RETRIEVER_CONFIG") or "").strip()
+    path = (os.environ.get("COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE") or "").strip()
+    if not inline and not path:
+        return None
+    source = (
+        "COGNEE_MCP_RECALL_RETRIEVER_CONFIG"
+        if inline
+        else "COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE"
+    )
+    try:
+        if inline:
+            config, base = json.loads(inline), None
+        else:
+            file = Path(path).expanduser()
+            config, base = json.loads(file.read_text(encoding="utf-8")), file.parent
+        if not isinstance(config, dict):
+            raise ValueError("expected a JSON object")
+        prompt_file = config.pop("decomposition_system_prompt_file", None)
+        if prompt_file:
+            prompt_path = Path(str(prompt_file)).expanduser()
+            if not prompt_path.is_absolute() and base is not None:
+                prompt_path = base / prompt_path
+            config["decomposition_system_prompt"] = prompt_path.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError) as error:  # json.JSONDecodeError is a ValueError
+        logger.warning("Ignoring %s: %s", source, error)
+        return None
+    return config or None
 
 
 class CogneeClient:
@@ -525,12 +635,15 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_status
-
+            # Direct mode: the SDK reads the local store, or the remote
+            # instance when the server was started with a serve URL. No name
+            # means the SDK default, as API mode leaves it to the server.
+            # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
-                status = await get_pipeline_status(dataset_ids, pipeline_name)
-                return status
+                status = await self.cognee.datasets.get_status(
+                    [UUID(str(d)) for d in dataset_ids], [pipeline_name] if pipeline_name else None
+                )
+            return _status_values(status)
 
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """
@@ -562,13 +675,10 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.data.methods import get_datasets
-            from cognee.modules.users.methods import get_default_user
-
+            # Direct mode: every dataset the default user can read, as in API
+            # mode. The SDK routes to the remote instance under a serve URL.
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
-                datasets = await get_datasets(user.id)
+                datasets = await self.cognee.datasets.list_datasets()
                 return [
                     {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
                     for d in datasets
@@ -829,18 +939,17 @@ class CogneeClient:
             return max(minimum, deadline - asyncio.get_running_loop().time())
 
         pipelines = ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+        hop = remaining()
+        visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
+        selected = (
+            visible
+            if not datasets
+            else [d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets]
+        )
+        if not selected:
+            return RecallState("none")
+
         if self.use_api:
-            hop = remaining()
-            visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
-            selected = (
-                visible
-                if not datasets
-                else [
-                    d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
-                ]
-            )
-            if not selected:
-                return RecallState("none")
             params = [("dataset", str(d["id"])) for d in selected]
             params.extend(("pipeline", pipeline) for pipeline in pipelines)
             response = await self.client.get(
@@ -852,20 +961,12 @@ class CogneeClient:
             response.raise_for_status()
             return classify_recall_state(response.json())
 
-        from cognee.modules.data.methods import get_authorized_existing_datasets
-        from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_progress
-        from cognee.modules.users.methods import get_default_user
-
-        user = await get_default_user()
-        selected = await get_authorized_existing_datasets(datasets, "read", user)
-        if not selected:
-            return RecallState("none")
-        ids = [dataset.id for dataset in selected]
-        progress = {str(dataset.id): {} for dataset in selected}
-        for pipeline in pipelines:
-            for dataset_id, run in (await get_pipeline_progress(ids, pipeline)).items():
-                progress[str(dataset_id)][pipeline] = run
-        return classify_recall_state(progress)
+        # Direct mode: the SDK reads the local store, or the remote instance
+        # when the server was started with a serve URL.
+        progress = await self.cognee.datasets.get_progress(
+            [UUID(d["id"]) for d in selected], pipelines
+        )
+        return classify_recall_state(_status_values(progress))
 
     async def recall(
         self,
@@ -874,14 +975,34 @@ class CogneeClient:
         datasets: list[str] | None = None,
         session_id: str | None = None,
         system_prompt: str | None = None,
-        top_k: int = 15,
+        top_k: int | None = None,
         scope: list[str] | str | None = None,
         code_query: dict | None = None,
         include_references: bool = False,
+        only_context: bool = False,
+        retriever_specific_config: dict | None = None,
     ) -> Any:
-        """Search memory via recall() with auto-routing and session awareness."""
+        """Search memory via recall() with auto-routing and session awareness.
+
+        Server-side defaults (COGNEE_MCP_RECALL_*) fill in what the caller leaves
+        out; retriever_specific_config keys sent by the caller override the
+        configured ones.
+        """
         if not system_prompt:
             system_prompt = _default_recall_system_prompt()
+        if not search_type and not session_id:
+            search_type = _default_recall_search_type()
+        if top_k is None:
+            top_k = _default_recall_top_k()
+        default_config = _default_recall_retriever_config()
+        if default_config or retriever_specific_config:
+            retriever_specific_config = {
+                **(default_config or {}),
+                **(retriever_specific_config or {}),
+            }
+        # Only for a call that sends no session of its own; decided before the
+        # dataset fallback below, which looks at the caller's session_id.
+        fresh_session_id = None if session_id else _fresh_recall_session_id()
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/recall"
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
@@ -898,8 +1019,8 @@ class CogneeClient:
                 datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
             if datasets:
                 payload["datasets"] = datasets
-            if session_id:
-                payload["session_id"] = session_id
+            if session_id or fresh_session_id:
+                payload["session_id"] = session_id or fresh_session_id
             if system_prompt:
                 payload["system_prompt"] = system_prompt
             if scope:
@@ -908,6 +1029,10 @@ class CogneeClient:
                 payload["code_query"] = code_query
             if include_references:
                 payload["include_references"] = True
+            if only_context:
+                payload["only_context"] = True
+            if retriever_specific_config:
+                payload["retriever_specific_config"] = retriever_specific_config
             response = await self.client.post(endpoint, json=payload, headers=self._get_headers())
             response.raise_for_status()
             return response.json()
@@ -920,8 +1045,8 @@ class CogneeClient:
                     kwargs["query_type"] = SearchType[search_type.upper()]
                 if datasets:
                     kwargs["datasets"] = datasets
-                if session_id:
-                    kwargs["session_id"] = session_id
+                if session_id or fresh_session_id:
+                    kwargs["session_id"] = session_id or fresh_session_id
                 if system_prompt:
                     kwargs["system_prompt"] = system_prompt
                 if scope:
@@ -930,6 +1055,10 @@ class CogneeClient:
                     kwargs["code_query"] = code_query
                 if include_references:
                     kwargs["include_references"] = True
+                if only_context:
+                    kwargs["only_context"] = True
+                if retriever_specific_config:
+                    kwargs["retriever_specific_config"] = retriever_specific_config
                 return await self.cognee.recall(query_text=query_text, **kwargs)
 
     async def forget(
@@ -977,8 +1106,13 @@ class CogneeClient:
         session_ids: list[str] | None = None,
         build_global_context_index: bool = False,
         build_truth_subspace: bool = False,
+        dataset_id: UUID | None = None,
+        run_in_background: bool = False,
     ) -> dict[str, Any]:
         """Run the improve loop and return the ImproveResult as a JSON-shaped dict.
+
+        ``dataset_id`` takes precedence over ``dataset_name``. ``run_in_background``
+        returns the result as ``running`` while the stages go on.
 
         Both modes return the same shape: ``status`` plus one ``stages`` entry
         per stage (name, status, reason, counts). An older server that still
@@ -987,24 +1121,30 @@ class CogneeClient:
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/improve"
             payload: dict[str, Any] = {"dataset_name": dataset_name}
+            if dataset_id:
+                payload["dataset_id"] = str(dataset_id)
             if session_ids:
                 payload["session_ids"] = session_ids
             if build_global_context_index:
                 payload["build_global_context_index"] = True
             if build_truth_subspace:
                 payload["build_truth_subspace"] = True
+            if run_in_background:
+                payload["run_in_background"] = True
             response = await self.client.post(endpoint, json=payload, headers=self._get_headers())
             response.raise_for_status()
             return response.json()
         else:
             with redirect_stdout(sys.stderr):
-                kwargs: dict[str, Any] = {"dataset": dataset_name}
+                kwargs: dict[str, Any] = {"dataset": dataset_id or dataset_name}
                 if session_ids:
                     kwargs["session_ids"] = session_ids
                 if build_global_context_index:
                     kwargs["build_global_context_index"] = True
                 if build_truth_subspace:
                     kwargs["build_truth_subspace"] = True
+                if run_in_background:
+                    kwargs["run_in_background"] = True
                 result = await self.cognee.improve(**kwargs)
                 if hasattr(result, "model_dump"):
                     return result.model_dump(mode="json")

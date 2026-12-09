@@ -296,7 +296,7 @@ class TursoDatabaseInUseError(CogneeConfigurationError):
     """
     Raised when a Turso database file is already open in another process.
 
-    The Turso engine (pyturso 0.7.x) locks a database file to the one process that
+    The Turso engine (pyturso 0.8.x) locks a database file to the one process that
     opened it, until that process exits, so a second cognee process on the same
     files cannot open them. Stock SQLite allows this; the Turso backend does not.
     """
@@ -314,6 +314,24 @@ class TursoDatabaseInUseError(CogneeConfigurationError):
             "until that process exits. Stop the other cognee process using these files (an "
             "API server, CLI command, or script), or give each process its own "
             "SYSTEM_ROOT_DIRECTORY. See docs/turso-local.md."
+        )
+        super().__init__(message, name, status_code)
+
+
+class DatabaseOnObjectStoreError(CogneeConfigurationError):
+    """Raised when a database provider cannot use its configured object-store location."""
+
+    def __init__(
+        self,
+        provider: str,
+        location: str,
+        name: str = "DatabaseOnObjectStoreError",
+        status_code: int = status.HTTP_400_BAD_REQUEST,
+    ):
+        message = (
+            f"The {provider} database can't be kept on an object store ({location}). "
+            "Use Postgres, pgvector, Neo4j or LanceDB, or set SYSTEM_ROOT_DIRECTORY "
+            "to a local directory."
         )
         super().__init__(message, name, status_code)
 
@@ -355,6 +373,29 @@ class Neo4jMultiDatabaseSupportError(CogneeConfigurationError):
         status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT,
     ):
         super().__init__(message, name, status_code)
+
+
+class PostgresGraphPreviousLayoutError(CogneeConfigurationError):
+    """A Postgres graph is still stored in the tables of the previous layout."""
+
+    def __init__(
+        self,
+        name: str = "PostgresGraphPreviousLayoutError",
+        status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+    ):
+        super().__init__(
+            message=(
+                "This Postgres database still holds a graph in the previous layout "
+                "(graph_node, graph_edge and their source-ref tables), which this release "
+                "of cognee neither reads nor writes. It has to be converted before use."
+            ),
+            name=name,
+            status_code=status_code,
+            remediation=(
+                "Run cognee's migrations (cognee.run_migrations() or cognee-cli upgrade), "
+                "which convert the dataset to the current layout."
+            ),
+        )
 
 
 class PostgresGraphLayoutError(CogneeConfigurationError):

@@ -60,7 +60,7 @@ def get_activity_router() -> APIRouter:
     ):
         """Recent `pipeline_runs` rows, newest first, with dataset owner info.
 
-        The table records both pipeline runs and — since SDK-399 — one row per
+        The table records both pipeline runs and one row per
         non-pipeline operation (`search`, `recall`, `remember`, `forget`,
         `delete`, `prune`). Use the **kind** field to tell them apart:
 
@@ -98,9 +98,10 @@ def get_activity_router() -> APIRouter:
         ## Response
         A JSON array. Alongside the original `id`, `pipeline_name`, `status`,
         `dataset_id`, `dataset_name`, `owner_id`, `owner_email`, `created_at`
-        and `pipeline_run_id` keys, each row carries the SDK-399 operation
-        columns. **Every one of them is nullable**: rows written before SDK-399
-        were not backfilled, and each writer sets only the subset it knows.
+        and `pipeline_run_id` keys, each row carries the operation columns
+        below. **Every one of them is nullable** except `kind` and
+        `session_ids`: rows written before these columns existed were not
+        backfilled, and each writer sets only the subset it knows.
 
         - **kind** (str): `"pipeline"` or `"operation"` (never null).
         - **operation_name** (str|null): Operation name; for pipeline rows this
@@ -115,12 +116,20 @@ def get_activity_router() -> APIRouter:
         - **background** (bool|null): True when the call launched background work.
           NULL means not applicable / not recorded.
         - **error_class** (str|null): Exception class name when `outcome="failed"`.
+        - **error_message** (str|null): The failure's message when `outcome="failed"`.
+          Emails, secret-like tokens, home-directory user names and long digit runs
+          are replaced with `[email]`, `[secret]`, `[user]` and `[number]`, and the
+          text is cut to 512 characters. It can name the dataset's content, so it is
+          withheld, like `dataset_name`, on a row whose dataset the caller cannot read.
         - **tokens_in** / **tokens_out** (int|null): Provider-billed LLM token counts.
           NULL means *not measured*; `0` means *measured zero* — do not conflate.
         - **embedding_tokens** (int|null): Embedding token count, same NULL/0 convention.
         - **started_at** / **ended_at** (str|null): ISO-8601 timestamps.
         - **user_id** (str|null): Triggering user.
-        - **session_id** (str|null): Session-cache id; joins `session_model_usage`.
+        - **session_ids** (list[str]): Every session-cache id the row belongs to:
+          one for a session-bound search, recall or remember, several for an
+          improve or remember given several sessions, `[]` for most rows.
+          Never null. Replaces the former single `session_id` field.
         - **parent_operation_id** (str|null): Parent's `pipeline_run_id`.
 
         ## Aggregation caveats (append-only table)
@@ -229,6 +238,12 @@ def get_activity_router() -> APIRouter:
                 # accepted-and-started, not finished. See docstring.
                 "background": run.background,
                 "error_class": run.error_class,
+                # Scrubbed when stored (modules/operations/scrub_error.py).
+                # Read-gated like dataset_name: the message can name the
+                # dataset's content (a file, a repository path).
+                "error_message": run.error_message
+                if run.dataset_id is None or run.dataset_id in permitted_dataset_id_set
+                else None,
                 # Passed through untouched: 0 is "measured zero" and NULL is
                 # "not measured", so a truthiness check would destroy the
                 # distinction the schema deliberately encodes.

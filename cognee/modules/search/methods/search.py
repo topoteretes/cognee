@@ -105,8 +105,8 @@ async def search(
         user: The requesting user; drives permission filtering and history.
         system_prompt_path: Prompt template file for completion-style types.
         system_prompt: Inline system prompt; overrides ``system_prompt_path``.
-        top_k: Maximum retrieved objects per dataset (default 15). Hybrid caps
-            its per-lane ``top_k`` unless overridden via ``retriever_specific_config``.
+        top_k: Maximum retrieved objects per dataset (default 15). Hybrid gives it to
+            each lane that ``retriever_specific_config`` does not size.
         node_type: What ``node_name`` names (default ``NodeSet``): node-set tags, else
             the graph nodes of that type and their one-hop neighbours. See
             ``node_name_scope`` for which search types honour each.
@@ -535,13 +535,10 @@ async def search_in_datasets_context(
             # completion marker is the shape this case shipped with and stays
             # for callers that already parse it, plus the error's stable code
             # (not_found, ambiguous, no_code_graph, feature_unavailable).
-            completion = {"seed_not_found": True, "error": str(error), "code": error.error_code}
-            if error.error_param:
-                completion["param"] = error.error_param
             return SearchResultPayload(
                 result_object=None,
                 context=None,
-                completion=completion,
+                completion=error.marker(),
                 error=str(error),
                 search_type=query_type,
                 only_context=False,

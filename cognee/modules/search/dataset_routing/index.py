@@ -23,6 +23,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from cognee.infrastructure.databases.vector.config import get_vectordb_config
+from cognee.infrastructure.databases.vector.embeddings.vector_size import engine_vector_size
 from cognee.modules.data.methods.get_data_ids_by_dataset import get_data_ids_by_dataset
 from cognee.shared.logging_utils import get_logger
 
@@ -82,6 +84,9 @@ async def sync_dataset_routes(
     schema stores that shape). One embedding model for the deployment is what
     makes the copy correct, and it is the assumption routing rests on anyway
     (the width check above is its guard).
+
+    A sync that writes or deletes rows compacts the routing collection
+    afterwards. A compaction failure is logged and does not fail the sync.
     """
     if not backend_access_control_enabled():
         return 0
@@ -130,6 +135,21 @@ async def sync_dataset_routes(
                 dataset_id,
             )
             return len(stale)
+    if stale or changed:
+        # No cognify runs on the default store, so its compaction never
+        # reaches this collection. Each sync appends fragments here.
+        try:
+            await engine.compact(DATASET_ROUTE_COLLECTION)
+        except Exception:
+            # The rows are already committed and the callers have writes still
+            # to make (bucket edges, the rebuilt root), so a failed compaction
+            # must not fail the sync. The next sync that writes compacts again.
+            logger.warning(
+                "Compaction of the dataset routing collection failed after the sync of %s; "
+                "the rows are written.",
+                dataset_id,
+                exc_info=True,
+            )
     logger.info(
         "Dataset routing index for %s: %d row(s) written, %d removed",
         dataset_id,
@@ -165,6 +185,101 @@ async def _index_rows(
             "is mirrored, so the routing rows copy its vectors instead of embedding again."
         )
     return stored
+
+
+async def copy_dataset_routes(dataset_id: UUID | str, index_engine) -> int:
+    """Write the dataset's routing rows from the index rows its store holds now.
+
+    For when the dataset's vectors were computed again (``reembed_dataset``): the
+    routing rows are copies of them, and no index build follows to copy them
+    anew. The rows are the ones a build mirrors, the index rows whose id the read
+    path can derive (see ``sync_dataset_routes``).
+
+    Nothing is written when ``index_engine`` embeds with another model than the
+    routing store, the deployment's, which every routing row is scored against;
+    nor, as in a build, while the routing collection's vector width differs from
+    that model's. Returns the rows written.
+    """
+    if not backend_access_control_enabled():
+        return 0
+
+    engine = await get_dataset_route_engine()
+    if not await _embed_with_one_model(index_engine, engine):
+        return 0
+    if not await routing_width_matches(engine):
+        return 0
+
+    from cognee.tasks.memify.global_context_index.constants import (
+        GLOBAL_CONTEXT_SUMMARY_COLLECTION,
+    )
+
+    dataset_key = UUID(str(dataset_id))
+    documents = await get_data_ids_by_dataset([dataset_key])
+    rows = await index_engine.retrieve(
+        GLOBAL_CONTEXT_SUMMARY_COLLECTION,
+        dataset_route_ids(dataset_key, documents.get(dataset_key, [])),
+        include_vector=True,
+    )
+    if not rows:
+        return 0
+    try:
+        await engine.upsert_raw_vectors(
+            DATASET_ROUTE_COLLECTION,
+            [
+                {
+                    "id": row.id,
+                    "vector": row.payload["vector"],
+                    "payload": {
+                        key: value for key, value in row.payload.items() if key != "vector"
+                    },
+                }
+                for row in rows
+            ],
+        )
+    except NotImplementedError:
+        logger.warning(
+            "The %s vector adapter cannot write precomputed vectors; the dataset routing "
+            "rows of %s were not written and the dataset is searched without routing.",
+            type(engine).__name__,
+            dataset_id,
+        )
+        return 0
+    return len(rows)
+
+
+async def prepare_dataset_route_width(index_engine) -> None:
+    """Apply an explicit routing width before a refresh can remove existing routes."""
+    width = get_vectordb_config().vector_collection_dimensions.get(DATASET_ROUTE_COLLECTION)
+    if width is None or not backend_access_control_enabled():
+        return
+    route_engine = await get_dataset_route_engine()
+    if not await _embed_with_one_model(index_engine, route_engine):
+        return
+    stored = await route_engine.get_collection_vector_size(DATASET_ROUTE_COLLECTION)
+    if stored is None or stored == width:
+        return
+    # Only the model's full width is known to hold this model's vectors; any other
+    # was written by another model or cannot be shortened to ``width``.
+    model_width = await engine_vector_size(route_engine.embedding_engine)
+    if stored != model_width:
+        logger.warning(
+            "Dataset routing stays off: the routing collection holds %d-dimensional vectors, "
+            "neither the configured %d nor the embedding model's %d. Drop it "
+            "(prune_dataset_routes) to rebuild it.",
+            stored,
+            width,
+            model_width,
+        )
+        return
+    await route_engine.shorten_collection_vectors(DATASET_ROUTE_COLLECTION, width)
+
+
+async def _embed_with_one_model(index_engine, route_engine) -> bool:
+    """Whether a dataset's store and the routing store embed with the same model."""
+    index_embedder, route_embedder = index_engine.embedding_engine, route_engine.embedding_engine
+    return index_embedder.model == route_embedder.model and await engine_vector_size(
+        index_embedder
+    ) == await engine_vector_size(route_embedder)
 
 
 async def remove_dataset_routes(dataset_id: UUID | str, document_ids: list[UUID | str]) -> None:
