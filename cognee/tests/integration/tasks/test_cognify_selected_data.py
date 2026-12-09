@@ -4,58 +4,13 @@ Runs on the default local stack (sqlite) with a mocked LLM, no API keys.
 """
 
 import asyncio
-import importlib
-import shutil
-import tempfile
-from pathlib import Path
 
 import pytest
 
-CACHED_CONFIGS = [
-    ("cognee.base_config", "get_base_config"),
-    ("cognee.infrastructure.databases.relational.config", "get_relational_config"),
-    ("cognee.infrastructure.databases.relational.get_relational_engine", "get_relational_engine"),
-    ("cognee.infrastructure.databases.graph.config", "get_graph_config"),
-    ("cognee.infrastructure.databases.vector.config", "get_vectordb_config"),
-    ("cognee.infrastructure.databases.cache.config", "get_cache_config"),
-    ("cognee.infrastructure.databases.cache.get_cache_engine", "create_cache_engine"),
-    ("cognee.infrastructure.databases.vector.embeddings.config", "get_embedding_config"),
-    (
-        "cognee.infrastructure.databases.vector.embeddings.get_embedding_engine",
-        "create_embedding_engine",
-    ),
-    ("cognee.infrastructure.llm.config", "get_llm_config"),
-]
-
-
-def _clear_config_caches():
-    for module_name, factory_name in CACHED_CONFIGS:
-        try:
-            getattr(importlib.import_module(module_name), factory_name).cache_clear()
-        except (ImportError, AttributeError):
-            pass
-
 
 @pytest.fixture(scope="module")
-def local_env():
-    root = Path(tempfile.mkdtemp(prefix="cognee_cognify_selected_test_"))
-    import cognee  # (cognee's import runs load_dotenv(override=True))
-
-    mp = pytest.MonkeyPatch()
-    for key, value in {
-        "DB_PROVIDER": "sqlite",
-        "VECTOR_DB_PROVIDER": "lancedb",
-        "GRAPH_DATABASE_PROVIDER": "kuzu",
-        "CACHE_BACKEND": "sqlite",
-        "MOCK_EMBEDDING": "true",
-        "TELEMETRY_DISABLED": "1",
-        "DATA_ROOT_DIRECTORY": str(root / "data"),
-        "SYSTEM_ROOT_DIRECTORY": str(root / "system"),
-        "ENABLE_BACKEND_ACCESS_CONTROL": "false",
-    }.items():
-        mp.setenv(key, value)
-    _clear_config_caches()
-
+def cognee_with_mocked_llm(local_env):
+    import cognee
     from cognee.infrastructure.llm.LLMGateway import LLMGateway
     from cognee.shared.data_models import KnowledgeGraph, SummarizedContent
 
@@ -75,9 +30,6 @@ def local_env():
     yield cognee
 
     LLMGateway.acreate_structured_output = original
-    mp.undo()
-    _clear_config_caches()
-    shutil.rmtree(root, ignore_errors=True)
 
 
 async def _dataset(name):
@@ -88,8 +40,8 @@ async def _dataset(name):
     return next(d for d in await get_datasets(user.id) if d.name == name)
 
 
-def test_cognify_processes_only_the_selected_rows(local_env):
-    cognee = local_env
+def test_cognify_processes_only_the_selected_rows(cognee_with_mocked_llm):
+    cognee = cognee_with_mocked_llm
 
     async def scenario():
         from cognee.modules.data.methods.get_dataset_data import get_dataset_data
@@ -110,8 +62,8 @@ def test_cognify_processes_only_the_selected_rows(local_env):
     asyncio.run(scenario())
 
 
-def test_cognify_selects_rows_by_id_and_processes_each_once(local_env):
-    cognee = local_env
+def test_cognify_selects_rows_by_id_and_processes_each_once(cognee_with_mocked_llm):
+    cognee = cognee_with_mocked_llm
 
     async def scenario():
         from cognee.modules.data.methods.get_dataset_data import get_dataset_data
@@ -132,8 +84,8 @@ def test_cognify_selects_rows_by_id_and_processes_each_once(local_env):
     asyncio.run(scenario())
 
 
-def test_cognify_rejects_a_row_of_another_dataset(local_env):
-    cognee = local_env
+def test_cognify_rejects_a_row_of_another_dataset(cognee_with_mocked_llm):
+    cognee = cognee_with_mocked_llm
 
     async def scenario():
         from cognee.exceptions import CogneeValidationError
