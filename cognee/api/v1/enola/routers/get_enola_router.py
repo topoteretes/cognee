@@ -5,7 +5,10 @@ module cannot serve the checkout, the answer is ``{"available": false, "reason":
 with HTTP 200, because this is the normal case for a server that cannot read the checkout.
 """
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel
 
 from cognee.api.DTO import InDTO
 from cognee.modules.users.methods import get_authenticated_user
@@ -26,10 +29,27 @@ class EnolaRefreshPayloadDTO(InDTO):
     checkout: str
 
 
+# The answer models describe the answers in the API schema. They do not subclass
+# OutDTO, which would turn the key `is_error` into `isError`.
+class EnolaCallAnswerDTO(BaseModel):
+    available: Literal[True]
+    is_error: bool
+    text: str
+
+
+class EnolaRefreshAnswerDTO(BaseModel):
+    available: Literal[True]
+
+
+class EnolaUnavailableDTO(BaseModel):
+    available: Literal[False]
+    reason: str
+
+
 def get_enola_router() -> APIRouter:
     router = APIRouter()
 
-    @router.post("/call")
+    @router.post("/call", response_model=EnolaCallAnswerDTO | EnolaUnavailableDTO)
     async def call_enola_tool(
         payload: EnolaCallPayloadDTO, user: User = Depends(get_authenticated_user)
     ):
@@ -52,7 +72,7 @@ def get_enola_router() -> APIRouter:
             return {"available": False, "reason": str(error)}
         return {"available": True, **answer}
 
-    @router.post("/refresh")
+    @router.post("/refresh", response_model=EnolaRefreshAnswerDTO | EnolaUnavailableDTO)
     async def request_enola_refresh(
         payload: EnolaRefreshPayloadDTO, user: User = Depends(get_authenticated_user)
     ):
