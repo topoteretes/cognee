@@ -110,6 +110,18 @@ async def test_second_checkout_gets_its_own_process_and_the_first_is_not_loaded_
 
 
 @pytest.mark.asyncio
+async def test_second_start_does_not_write_the_shared_files_again(repos, tmp_path):
+    first, second = repos
+    files = [tmp_path / "system" / "enola_serve" / name for name in ("token", "mcp-arch.yaml")]
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    written = [file.stat().st_mtime_ns for file in files]
+
+    await enola_serve.call_tool(str(second), "show_symbol", {"name": "ship_parcel"})
+
+    assert [file.stat().st_mtime_ns for file in files] == written
+
+
+@pytest.mark.asyncio
 async def test_process_refuses_the_folder_of_another_checkout(repos):
     first, second = repos
 

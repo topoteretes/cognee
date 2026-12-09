@@ -68,9 +68,17 @@ class _Checkout:
 _checkouts: dict[Path, _Checkout] = {}
 # Every process of this server accepts this token.
 _TOKEN = secrets.token_hex(32)
-# The processes share one folder. enola reads two files of this folder at its
-# start, and each start writes them, so the starts run one after another.
-_start_lock = asyncio.Lock()
+
+
+def _write_shared_file(file: Path, text: str) -> None:
+    """Write a file of the folder that all processes share, unless it already holds the text.
+
+    enola reads the file at its start. A start that wrote the file again would
+    empty it for a moment, and the process of another checkout could read it then.
+    """
+    if not file.exists() or file.read_text() != text:
+        file.touch(mode=0o600)
+        file.write_text(text)
 
 
 async def _start_process(path: Path) -> _Process:
@@ -78,12 +86,11 @@ async def _start_process(path: Path) -> _Process:
     folder = Path(get_base_config().system_root_directory) / "enola_serve"
     folder.mkdir(parents=True, exist_ok=True)
     token_file = folder / "token"
-    token_file.touch(mode=0o600)
-    token_file.write_text(_TOKEN)
+    _write_shared_file(token_file, _TOKEN)
     # enola reads this file from its working directory. Without the setting it
     # writes a revision of its architecture history to ~/.enola/graphs/ each
     # time an index changes, also with --output-root.
-    (folder / "mcp-arch.yaml").write_text("history:\n  enabled: false\n")
+    _write_shared_file(folder / "mcp-arch.yaml", "history:\n  enabled: false\n")
 
     # enola accepts paths only inside its root, so a process cannot be asked
     # about the checkout of another process.
@@ -139,7 +146,6 @@ async def _stop_process(process: _Process) -> None:
 
 async def stop() -> None:
     """Stop every process and forget every checkout."""
-    global _start_lock
     records = list(_checkouts.values())
     for record in records:
         for task in (record.load_task, record.refresh_task):
@@ -149,9 +155,6 @@ async def stop() -> None:
         if record.process:
             await _stop_process(record.process)
     _checkouts.clear()
-    # A lock stays bound to the event loop in which a task waited for it, and
-    # each test runs in its own event loop.
-    _start_lock = asyncio.Lock()
 
 
 async def _send_rpc_message(record: _Checkout, method: str, params: dict) -> dict | None:
@@ -201,8 +204,7 @@ async def _load_checkout(record: _Checkout) -> None:
     """Build the checkout's index. Start the process and open the session if they are missing."""
     if record.process is None or record.process.subprocess.returncode is not None:
         record.session_id = None
-        async with _start_lock:
-            record.process = await _start_process(record.path)
+        record.process = await _start_process(record.path)
     # enola keeps a session until the process ends, so a load after a failed
     # load uses the session again.
     if record.session_id is None:
