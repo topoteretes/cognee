@@ -276,12 +276,15 @@ async def _refresh_index(record: _Checkout) -> None:
         # loop runs once more.
         record.refresh_requested = False
         try:
+            load = record.load_task
             await _ensure_checkout_loaded(record.path)
-            answer = await _call_tool_in_session(
-                record, "generate_snapshot", {"repo_path": str(record.path)}
-            )
+            # A load that started for this refresh has built the index from
+            # the current files, so a second snapshot would repeat its work.
+            if record.load_task is load:
+                answer = await _call_tool_in_session(
+                    record, "generate_snapshot", {"repo_path": str(record.path)}
+                )
+                if answer["is_error"]:
+                    logger.warning("enola did not refresh %s: %s", record.path, answer["text"])
         except Exception:
             logger.warning("enola did not refresh %s", record.path, exc_info=True)
-        else:
-            if answer["is_error"]:
-                logger.warning("enola did not refresh %s: %s", record.path, answer["text"])

@@ -220,6 +220,20 @@ async def test_stop_while_enola_starts_ends_the_new_process(repos, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_refresh_of_a_checkout_that_is_not_loaded_builds_the_index_once(
+    repos, snapshot_calls
+):
+    first, _ = repos
+
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert snapshot_calls.count == 1
+    assert "return make_invoice(amount)" in answer["text"]
+
+
+@pytest.mark.asyncio
 async def test_two_refresh_requests_within_one_second_lead_to_one_snapshot(repos, snapshot_calls):
     first, _ = repos
     await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
