@@ -719,6 +719,12 @@ class SubprocessSession:
         self._max_retries = max(0, int(max_retries)) if respawn_factory else 0
         self._replay_steps: list[ReplayStep] = []
         self._handle_remap: dict[int, int] = {}
+        # Bumped after every successful respawn. A call remembers the
+        # generation it started in: only a request that was in flight when the
+        # worker died may be rewritten by ``_handle_remap``. A request created
+        # after the respawn already carries a fresh handle id and must not be
+        # rewritten by a stale key that happens to collide with it.
+        self._generation = 0
         # Per-request pending registry: request_id -> concurrent.futures.Future.
         # The reader thread sets ``set_result(resp)`` on the matching future;
         # both sync and async callers wait on the same primitive (sync via
@@ -1065,7 +1071,7 @@ class SubprocessSession:
                 raise SubprocessTransportError("Subprocess session is closed")
             self._pending[rid] = fut
 
-    def _issue(self, req: Request, timeout) -> Response:
+    def _issue(self, req: Request, timeout, generation: int) -> Response:
         """Single-shot sync RPC: register a future, send the request, block
         on ``future.result(timeout)``. ``try/finally`` pops the registry
         entry on every exit path (success, timeout, exception) so the
@@ -1080,7 +1086,7 @@ class SubprocessSession:
         self._check_alive()
         rid = next(self._id_counter)
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        req_to_send = self._apply_remap(replace(req, request_id=rid))
+        req_to_send = self._apply_remap(replace(req, request_id=rid), generation)
         self._register_pending(rid, fut)
         try:
             self.touch()
@@ -1101,7 +1107,7 @@ class SubprocessSession:
             with self._pending_lock:
                 self._pending.pop(rid, None)
 
-    async def _issue_async(self, req: Request, timeout) -> Response:
+    async def _issue_async(self, req: Request, timeout, generation: int) -> Response:
         """Async counterpart of ``_issue``. Wraps the ``concurrent.futures.Future``
         for the current event loop and awaits with ``asyncio.wait_for`` so
         per-call deadlines work uniformly across sync / async callers.
@@ -1111,7 +1117,7 @@ class SubprocessSession:
         self._check_alive()
         rid = next(self._id_counter)
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        req_to_send = self._apply_remap(replace(req, request_id=rid))
+        req_to_send = self._apply_remap(replace(req, request_id=rid), generation)
         self._register_pending(rid, fut)
         try:
             self.touch()
@@ -1176,9 +1182,10 @@ class SubprocessSession:
         it would just time out again.
         """
         attempts_left = self._max_retries
+        generation = self._generation
         while True:
             try:
-                return self._issue(req, timeout)
+                return self._issue(req, timeout, generation)
             except TimeoutError:
                 if attempts_left <= 0 or not self._can_respawn():
                     raise
@@ -1202,9 +1209,10 @@ class SubprocessSession:
         """
         loop = asyncio.get_running_loop()
         attempts_left = self._max_retries
+        generation = self._generation
         while True:
             try:
-                return await self._issue_async(req, timeout)
+                return await self._issue_async(req, timeout, generation)
             except TimeoutError:
                 if attempts_left <= 0 or not self._can_respawn():
                     raise
@@ -1221,12 +1229,16 @@ class SubprocessSession:
     def _can_respawn(self) -> bool:
         return self._respawn_factory is not None and not self._shutdown_requested
 
-    def _apply_remap(self, req: Request) -> Request:
-        """After a successful respawn, previously-allocated handle ids are
-        dead. Any in-flight Request still referring to an old id gets
-        rewritten to the new id recorded in ``_handle_remap``.
+    def _apply_remap(self, req: Request, generation: int) -> Request:
+        """Rewrite an in-flight request's dead handle id after a respawn.
+
+        ``generation`` is the session generation captured when the call
+        started. A request created after the respawn (same generation) already
+        carries a fresh handle id; its id may collide with a stale key in
+        ``_handle_remap``, so it must not be rewritten. Only requests that
+        started before the respawn (older generation) are remapped.
         """
-        if not self._handle_remap or req.handle_id is None:
+        if generation == self._generation or not self._handle_remap or req.handle_id is None:
             return req
         new_id = self._handle_remap.get(req.handle_id)
         if new_id is None:
@@ -1408,9 +1420,10 @@ class SubprocessSession:
             self._handle_remap = composed
 
             # Replay finished, remap is final, reader can take over.
-            # Clear the close flag and start the reader in that order so
-            # any caller that races past the in-lock check finds a
-            # running reader.
+            # The generation bump is what tells callers that a request built
+            # after this point must keep the handle id it carries; only calls
+            # that started before it are rewritten by ``_handle_remap``.
+            self._generation += 1
             self._closed_event.clear()
             self._start_reader_thread()
 

@@ -20,6 +20,7 @@ import time
 import pytest
 
 from cognee_db_workers.harness import (
+    HandleResult,
     ReplayStep,
     Request,
     Response,
@@ -105,6 +106,41 @@ DISPATCH = {
 
 def _worker_main(req_q, resp_q):
     run_worker_loop(DISPATCH, req_q, resp_q)
+
+
+# --- handle-lifecycle worker ---------------------------------------------
+#
+# Mirrors the RemoteKuzuDatabase / RemoteKuzuConnection proxy lifecycle: each
+# proxy opens one worker-side handle and re-registers that open as a replay
+# step, so a respawn allocates a fresh handle and reports the old one back.
+
+OP_OPEN_HANDLE = 10
+OP_USE_HANDLE = 11
+OP_CLOSE_HANDLE = 12
+
+
+def _open_handle(registry, req):
+    return HandleResult(value=None, handle_id=registry.register(object()))
+
+
+def _use_handle(registry, req):
+    registry.get(req.handle_id)
+    return req.handle_id
+
+
+def _close_handle(registry, req):
+    registry.pop(req.handle_id)
+
+
+HANDLE_DISPATCH = {
+    OP_OPEN_HANDLE: _open_handle,
+    OP_USE_HANDLE: _use_handle,
+    OP_CLOSE_HANDLE: _close_handle,
+}
+
+
+def _handle_worker(req_q, resp_q):
+    run_worker_loop(HANDLE_DISPATCH, req_q, resp_q)
 
 
 def _init_that_raises(registry):
@@ -629,6 +665,64 @@ def test_replay_steps_fire_on_respawn():
         assert replay_invocations == ["fired"], (
             "Replay step must run exactly once during the respawn"
         )
+    finally:
+        session.shutdown()
+
+
+class _HandleProxy:
+    """One worker-side handle plus the replay step that rebuilds it."""
+
+    def __init__(self, session: SubprocessSession):
+        self._session = session
+        self.handle_id = session.call(Request(op=OP_OPEN_HANDLE)).new_handle_id
+        self._step = ReplayStep(
+            make_request=lambda: Request(op=OP_OPEN_HANDLE),
+            apply_new_handle=self._apply_new_handle,
+        )
+        session.add_replay_step(self._step)
+
+    def _apply_new_handle(self, new_handle_id: int) -> int:
+        old_handle_id = self.handle_id
+        self.handle_id = new_handle_id
+        return old_handle_id
+
+    def use(self) -> int:
+        return self._session.call(Request(op=OP_USE_HANDLE, handle_id=self.handle_id)).result
+
+    def close(self) -> None:
+        self._session.remove_replay_step(self._step)
+        self._session.call(Request(op=OP_CLOSE_HANDLE, handle_id=self.handle_id))
+
+
+def test_handle_remap_does_not_rewrite_handles_allocated_after_respawn():
+    """A stale remap key must not rewrite a handle id allocated after the respawn.
+
+    Reproduces #7056: the cumulative ``_handle_remap`` used to be applied to
+    every later request. After a respawn, the new worker starts its handle
+    counter at 1, so a newly opened handle can collide with an old key and be
+    rewritten to a closed (KeyError) or foreign handle.
+    """
+    session = _start_retryable_session(target=_handle_worker, max_retries=2)
+    try:
+        # Worker A: allocate and release handle 1, then keep handle 2 open.
+        _HandleProxy(session).close()
+        db = _HandleProxy(session)
+        assert db.handle_id == 2
+
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        # The in-flight call is retried after the respawn: replay reopens the
+        # handle as 1, and the request's old id 2 must be remapped to it.
+        assert db.use() == 1
+
+        # Drop the replayed handle. Worker B now allocates id 2, which is also
+        # a stale key in _handle_remap (2 -> 1). A request built after the
+        # respawn must keep 2; applying the stale remap would hit closed 1.
+        db.close()
+        db2 = _HandleProxy(session)
+        assert db2.handle_id == 2
+        assert db2.use() == 2
     finally:
         session.shutdown()
 
