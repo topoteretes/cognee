@@ -37,7 +37,7 @@ class PersonModel(BaseModel):
 # ---- Helpers ----
 
 
-def _make_mock_response(content: str) -> MagicMock:
+def _make_mock_response(content: str | None) -> MagicMock:
     """Build a mock LiteLLM ``ModelResponse`` with the given message content."""
     message = MagicMock()
     message.content = content
@@ -864,3 +864,36 @@ async def test_empty_json_fallback_reply_is_retried_not_returned(_clean_demotion
 
     assert result.nodes == ["Alice"]
     assert mock_acompletion.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_persistently_empty_reply_raises_a_clear_error(_clean_demotions):
+    """When every reply is empty, the error names the model and where the tokens went."""
+    from cognee.infrastructure.llm.exceptions import LLMEmptyResponseError
+
+    empty_response = _make_mock_response(None)
+    empty_response.choices[0].finish_reason = "stop"
+    empty_response.usage.completion_tokens = 23653
+    empty_response.usage.completion_tokens_details.reasoning_tokens = 23653
+    mock_acompletion = AsyncMock(return_value=empty_response)
+
+    # _acreate_structured, not the public method: its tenacity retry would
+    # repeat this for the 240s floor.
+    with patch("litellm.acompletion", mock_acompletion), pytest.raises(LLMEmptyResponseError) as e:
+        await _schema_adapter()._acreate_structured(
+            "Alice met Bob.",
+            "Extract a graph.",
+            _DefaultsOnlyGraph,
+            model="openai/gpt-5-mini",
+            api_key="test-key",
+            endpoint=None,
+            api_version=None,
+        )
+
+    assert "openai/gpt-5-mini returned an empty reply" in e.value.message
+    assert "finish_reason=stop" in e.value.message
+    assert "reasoning_tokens=23653" in e.value.message
+    # One native call, then every self-correction attempt of the JSON fallback.
+    assert mock_acompletion.call_count == 4
+    retry_prompt = mock_acompletion.call_args_list[-1].kwargs["messages"][1]["content"]
+    assert "Your previous response was empty" in retry_prompt
