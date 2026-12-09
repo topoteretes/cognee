@@ -232,6 +232,20 @@ async def test_stop_while_enola_starts_ends_the_new_process(repos, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stop_ends_every_process_and_forgets_every_checkout(repos):
+    first, second = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    await enola_serve.call_tool(str(second), "show_symbol", {"name": "ship_parcel"})
+    subprocesses = [record.process.subprocess for record in enola_serve._checkouts.values()]
+
+    await enola_serve.stop()
+
+    assert len(subprocesses) == 2
+    assert all(subprocess.returncode is not None for subprocess in subprocesses)
+    assert not enola_serve._checkouts
+
+
+@pytest.mark.asyncio
 async def test_refresh_of_a_checkout_that_is_not_loaded_builds_the_index_once(
     repos, snapshot_calls
 ):
