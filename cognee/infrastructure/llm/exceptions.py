@@ -1,6 +1,12 @@
 import re
 
-from cognee.exceptions.exceptions import CogneeConfigurationError, CogneeValidationError
+from fastapi import status
+
+from cognee.exceptions.exceptions import (
+    CogneeConfigurationError,
+    CogneeSystemError,
+    CogneeValidationError,
+)
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
@@ -260,6 +266,36 @@ class LLMQuotaExceededError(CogneeValidationError):
         if detail:
             message = f"{message} Provider error: {detail}"
         super().__init__(message=message, name="LLMQuotaExceededError")
+
+
+class LLMEmptyResponseError(CogneeSystemError):
+    """Raised when a structured-output call comes back with no content to parse.
+
+    Typically the model spent its whole output on hidden reasoning and wrote no
+    answer. Retryable: the next call can answer.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        finish_reason: str | None = None,
+        completion_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+    ) -> None:
+        super().__init__(
+            message=(
+                f"LLM model {model} returned an empty reply (finish_reason={finish_reason}, "
+                f"completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens})."
+            ),
+            name="LLMEmptyResponseError",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            # Raised once per attempt; the adapter logs each retry as a warning.
+            log=False,
+            remediation=(
+                "If the reasoning tokens used up the output, lower the reasoning effort "
+                "or raise LLM_MAX_COMPLETION_TOKENS."
+            ),
+        )
 
 
 class ProviderNotDeducibleError(CogneeValidationError):
