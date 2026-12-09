@@ -10,16 +10,19 @@ from hashlib import sha256
 from pydantic import ValidationError
 from sqlalchemy import (
     NullPool,
+    cast,
     create_engine,
     delete,
     event,
     func,
     insert,
+    literal,
     or_,
     select,
     text,
     update,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
@@ -635,6 +638,70 @@ class SqlCacheAdapter(CacheDBInterface):
             error_msg = f"Unexpected error while reading Q&A from SQL cache: {error}"
             logger.error(error_msg)
             raise CacheConnectionError(error_msg) from error
+
+    async def get_qa_count(self, user_id: str, session_id: str) -> int:
+        await self._ensure_initialized()
+        try:
+            async with self.sessionmaker() as session:
+                result = await session.execute(
+                    select(func.count())
+                    .select_from(cache_qa_entries)
+                    .where(
+                        self._session_filter(cache_qa_entries, user_id, session_id),
+                        self._not_expired(cache_qa_entries),
+                    )
+                )
+                return result.scalar_one()
+        except Exception as error:
+            raise CacheConnectionError(f"Could not count session QAs: {error}") from error
+
+    async def get_qa_entries_range(
+        self, user_id: str, session_id: str, start: int, end: int
+    ) -> list[SessionQAEntry]:
+        return await self._read_qa_query(
+            select(cache_qa_entries.c.payload)
+            .where(
+                self._session_filter(cache_qa_entries, user_id, session_id),
+                self._not_expired(cache_qa_entries),
+            )
+            .order_by(cache_qa_entries.c.seq.asc())
+            .offset(start)
+            .limit(end - start)
+        )
+
+    async def get_unapplied_feedback_entries(
+        self, user_id: str, session_id: str, applied_key: str, implicit_qa_ids: list[str]
+    ) -> list[SessionQAEntry]:
+        payload = cache_qa_entries.c.payload
+        # SQL NULL covers missing metadata as well as a JSON null. Only the
+        # fully-applied flag excludes a row; partial element IDs remain intact.
+        applied = (
+            payload["memify_metadata"][applied_key] == cast(literal("true"), JSONB)
+            if self._is_postgres
+            else func.json_type(payload, '$."memify_metadata".' + json.dumps(applied_key)) == "true"
+        )
+        return await self._read_qa_query(
+            select(payload)
+            .where(
+                self._session_filter(cache_qa_entries, user_id, session_id),
+                self._not_expired(cache_qa_entries),
+                applied.is_not(True),
+                or_(
+                    payload["feedback_score"].as_integer().is_not(None),
+                    cache_qa_entries.c.qa_id.in_(implicit_qa_ids),
+                ),
+            )
+            .order_by(cache_qa_entries.c.seq.asc())
+        )
+
+    async def _read_qa_query(self, query) -> list[SessionQAEntry]:
+        await self._ensure_initialized()
+        try:
+            async with self.sessionmaker() as session:
+                result = await session.execute(query)
+                return [SessionQAEntry.model_validate(row) for row in result.scalars().all()]
+        except Exception as error:
+            raise CacheConnectionError(f"Could not read session QAs: {error}") from error
 
     async def get_qa_entries_since(
         self, user_id: str, session_id: str, since: datetime, lead_in: int = 0
