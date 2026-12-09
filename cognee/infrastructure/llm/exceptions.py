@@ -396,3 +396,23 @@ class GraphExtractionReasoningEffortError(CogneeConfigurationError):
                 "point LLM_EXTRACTION_MODEL at a model that accepts it."
             ),
         )
+
+
+class GraphExtractionReasoningEffortBamlError(CogneeConfigurationError):
+    """``GRAPH_EXTRACTION_REASONING_EFFORT`` is set under the ``baml`` structured-output framework.
+
+    Raised by ``extract_content_graph`` before the call: the BAML framework takes no
+    per-call arguments, so the setting could not be applied.
+    """
+
+    def __init__(self, reasoning_effort: str) -> None:
+        super().__init__(
+            f"GRAPH_EXTRACTION_REASONING_EFFORT={reasoning_effort!r} cannot be applied with "
+            'STRUCTURED_OUTPUT_FRAMEWORK="baml", which takes no per-call arguments, so graph '
+            "extraction cannot run.",
+            "GraphExtractionReasoningEffortBamlError",
+            remediation=(
+                "Unset GRAPH_EXTRACTION_REASONING_EFFORT, or use the default "
+                "STRUCTURED_OUTPUT_FRAMEWORK=litellm_native."
+            ),
+        )

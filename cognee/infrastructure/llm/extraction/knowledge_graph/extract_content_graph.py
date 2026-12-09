@@ -7,8 +7,12 @@ from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.llm.config import (
     get_llm_config,
     get_llm_context_config,
+    resolve_structured_output_framework,
 )
-from cognee.infrastructure.llm.exceptions import GraphExtractionReasoningEffortError
+from cognee.infrastructure.llm.exceptions import (
+    GraphExtractionReasoningEffortBamlError,
+    GraphExtractionReasoningEffortError,
+)
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import render_prompt
 from cognee.shared.llm_graph_model import (
@@ -31,12 +35,16 @@ async def extract_content_graph(
     A ``custom_prompt`` is sent verbatim and receives no hints.
     ``GRAPH_EXTRACTION_REASONING_EFFORT`` is sent as ``reasoning_effort`` on this call
     only; a ``reasoning_effort`` kwarg wins. A model litellm will not send it to raises
-    ``GraphExtractionReasoningEffortError``.
+    ``GraphExtractionReasoningEffortError``, and the ``baml`` framework, which takes no
+    per-call arguments, ``GraphExtractionReasoningEffortBamlError``.
     """
     # The context config, as the client uses: it carries LLM_EXTRACTION_MODEL in cognify.
     llm_context_config = get_llm_context_config()
     configured_effort = llm_context_config.graph_extraction_reasoning_effort
     if configured_effort:
+        # The global config, as the gateway reads to pick the framework.
+        if resolve_structured_output_framework(get_llm_config()) == "baml":
+            raise GraphExtractionReasoningEffortBamlError(configured_effort)
         kwargs.setdefault("reasoning_effort", configured_effort)
 
     if custom_prompt:

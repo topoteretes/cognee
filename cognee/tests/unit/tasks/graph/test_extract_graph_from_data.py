@@ -764,6 +764,37 @@ async def test_reasoning_effort_kwarg_rejected_by_model_keeps_litellm_error():
         await _extract_on_rejecting_model("", reasoning_effort="low")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort, raises", [("low", True), ("", False)])
+async def test_graph_extraction_reasoning_effort_is_rejected_under_baml(effort, raises):
+    # BAML takes no per-call arguments: the setting would be dropped without a word.
+    from cognee.infrastructure.llm.config import get_llm_config
+    from cognee.infrastructure.llm.exceptions import GraphExtractionReasoningEffortBamlError
+
+    ecg = importlib.import_module(
+        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
+    )
+    # model_copy skips model_post_init, which needs the baml extra installed.
+    config = get_llm_config().model_copy(
+        update={"graph_extraction_reasoning_effort": effort, "structured_output_framework": "baml"}
+    )
+    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
+    with (
+        patch.object(ecg, "get_llm_context_config", return_value=config),
+        patch.object(ecg, "get_llm_config", return_value=config),
+        patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
+    ):
+        if raises:
+            with pytest.raises(GraphExtractionReasoningEffortBamlError) as raised:
+                await ecg.extract_content_graph("text", KnowledgeGraph)
+            assert "GRAPH_EXTRACTION_REASONING_EFFORT='low'" in str(raised.value)
+            assert 'STRUCTURED_OUTPUT_FRAMEWORK="baml"' in str(raised.value)
+            llm.assert_not_called()
+        else:
+            await ecg.extract_content_graph("text", KnowledgeGraph)
+            llm.assert_called_once()
+
+
 def test_graph_extraction_reasoning_effort_rejects_unknown_value(monkeypatch):
     from pydantic import ValidationError
 
