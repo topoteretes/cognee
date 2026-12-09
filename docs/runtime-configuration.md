@@ -195,6 +195,17 @@ LLM_MAX_CONCURRENT_REQUESTS=0  # Max requests in flight at once per model; 0 = u
 ```
 The RPM limiter bounds how many requests *start* per interval; `LLM_MAX_CONCURRENT_REQUESTS` bounds how many are *running* at once, which is what a serial backend (Ollama, llama.cpp, a small vLLM server) needs. It is off for every provider until set, applies per model (stages routed to the same model share its slots) and per process.
 
+`AUTO_RATE_LIMIT` (default `true`) throttles through the RPM limiter by itself when a provider shows overload (a rate-limit error, a timeout, or HTTP 429/503/529), with one warning each time throttling starts. Throttling lasts until no overload has been seen for 900 s for LLM calls, or 300 s for embedding calls, longer than the longest wait between two embedding retries, so a rejected request is retried while throttling still holds. Each side throttles on its own, so overload on one side never slows the other. `AUTO_RATE_LIMIT=false` turns it off for both.
+
+#### Embedding Rate Limiting
+```bash
+EMBEDDING_MAX_CONCURRENT_REQUESTS=128  # Embedding requests in flight at once, per process; 0 = no cap (default 128 for hosted APIs, 16 for openai_compatible, 4 for Ollama / LM Studio / fastembed, unless set)
+EMBEDDING_RATE_LIMIT_ENABLED=false  # Throttle all the time instead of only after an overload
+EMBEDDING_RATE_LIMIT_REQUESTS=60  # Requests per interval while throttling (default 60)
+EMBEDDING_RATE_LIMIT_INTERVAL=60  # Interval in seconds
+```
+`EMBEDDING_MAX_CONCURRENT_REQUESTS` is one cap for every embedding call in the process (indexing, vector migrations, query embeddings). Indexing write batches admitted at once follow the cap, as many as request slots, so a slow vector store holds back embedding; with the cap at 0 they are bounded by half of the memory free to the process (the machine's, or a container's remaining limit when smaller), so set 0 only on a machine with ample resources. Unless set, the cap comes from the provider, never from `EMBEDDING_ENDPOINT`, and its values from a benchmark (`cognee/tests/performance/embedding_concurrency_benchmark.py`). Hosted APIs get 128: against OpenAI (`text-embedding-3-large`) throughput was flat from 32 requests in flight up to no cap, and 128 was as fast as no cap with calls three times shorter (1.6 s against 4.7 s) and the event loop far less blocked, which matters when query embeddings or API requests share the process with a large ingestion. `openai_compatible` gets 16: TEI on an NVIDIA L4 ran at full speed with 16 requests of 32 texts, exactly its default queue limit of 512 texts, and from 32 it answered 429, which throttled the run four to six times slower. Set `EMBEDDING_PROVIDER=openai_compatible` for a self-hosted server so it gets this cap, and raise the cap if your server queues more. Ollama, LM Studio and fastembed get 4: Ollama with `nomic-embed-text` on a 14-core CPU served about 950 texts a minute at any cap from 1 to 64. The local cap of 4 covers Ollama's default of one request at a time (`OLLAMA_NUM_PARALLEL=1`) and LM Studio's default of 4 parallel requests (Max Concurrent Predictions); if you raise either, raise `EMBEDDING_MAX_CONCURRENT_REQUESTS` to match. Each request carries up to `EMBEDDING_BATCH_SIZE` (32) texts, so the cap × 32 texts must embed within the 60 s request timeout: at 4, Ollama has 128 texts queued at most, about 18 s at 7 texts/s, while 16 failed with timeouts. Set both values to what your provider or machine sustains. The throttled rate of 60 requests a minute fits the lowest paid tiers of OpenAI, Azure OpenAI and Gemini (1M tokens a minute, about 100 requests of 32 chunks); with a known, smaller quota set `EMBEDDING_RATE_LIMIT_REQUESTS` to it.
+
 #### Instructor Mode (Structured Output)
 ```bash
 # LLM_INSTRUCTOR_MODE controls how structured data is extracted
@@ -317,8 +328,9 @@ For production deployments, review and tighten these settings.
 - Docker users: Use `DB_HOST=host.docker.internal` for local databases
 
 **Rate Limiting Errors**
-- Enable client-side rate limiting: `LLM_RATE_LIMIT_ENABLED=true`
-- Adjust limits: `LLM_RATE_LIMIT_REQUESTS` and `LLM_RATE_LIMIT_INTERVAL`
+- With `AUTO_RATE_LIMIT=true` (default) cognee throttles itself after the first overload and logs one warning naming the setting to tune
+- Enable client-side rate limiting all the time: `LLM_RATE_LIMIT_ENABLED=true` / `EMBEDDING_RATE_LIMIT_ENABLED=true`
+- Adjust limits: `LLM_RATE_LIMIT_REQUESTS` and `LLM_RATE_LIMIT_INTERVAL`; for embeddings `EMBEDDING_RATE_LIMIT_REQUESTS`, `EMBEDDING_RATE_LIMIT_INTERVAL` and `EMBEDDING_MAX_CONCURRENT_REQUESTS`
 
 **Local LLM server times out during ingestion**
 - Issue: cognify sends one extraction call per chunk at once, so a serial server (Ollama, llama.cpp, a small vLLM deployment) queues them until callers time out and retry. The RPM limiter does not help: it limits how many calls start per interval, not how many are running
