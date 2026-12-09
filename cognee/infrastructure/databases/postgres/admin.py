@@ -13,9 +13,12 @@ import re
 from uuid import UUID
 
 from sqlalchemy import URL, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
+
+from cognee.infrastructure.databases.exceptions.exceptions import DatasetDatabaseLimitError
 
 _MAINTENANCE_DB_NAME = "postgres"
 
@@ -268,7 +271,16 @@ async def create_pg_database_if_not_exists(
                 )
                 if result.scalar():
                     return False
-                await connection.execute(CreateDatabase(db_name))
+                try:
+                    await connection.execute(CreateDatabase(db_name))
+                except DBAPIError as error:
+                    # Neon's control-plane quota arrives through asyncpg as XX000
+                    # (HTTP 422 embedded in its message), not a Postgres quota code.
+                    # Match only this observed provider error; auth/network/SQL errors
+                    # retain their original type and are never reported as capacity.
+                    if "databases limit exceeded" in str(error.orig).lower():
+                        raise DatasetDatabaseLimitError() from error
+                    raise
                 return True
             finally:
                 await connection.execute(text(_RELEASE_PROVISIONING_LOCK), {"key": db_name})

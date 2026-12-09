@@ -420,3 +420,15 @@ class PostgresGraphLayoutError(CogneeConfigurationError):
                 "the current release."
             ),
         )
+
+
+class DatasetDatabaseLimitError(CogneeValidationError):
+    """The database provider refused another per-dataset database."""
+
+    def __init__(self):
+        super().__init__(
+            message="The workspace has reached its database limit and cannot create storage for another dataset.",
+            name="DatasetDatabaseLimitError",
+            status_code=status.HTTP_409_CONFLICT,
+            remediation="Use an existing dataset, remove datasets you no longer need, or contact support to increase workspace capacity.",
+        )

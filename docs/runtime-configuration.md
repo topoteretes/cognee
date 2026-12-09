@@ -335,3 +335,12 @@ For production deployments, review and tighten these settings.
 **Local LLM server times out during ingestion**
 - Issue: cognify sends one extraction call per chunk at once, so a serial server (Ollama, llama.cpp, a small vLLM deployment) queues them until callers time out and retry. The RPM limiter does not help: it limits how many calls start per interval, not how many are running
 - Solution: set `LLM_MAX_CONCURRENT_REQUESTS` to what the server runs in parallel (Ollama's `OLLAMA_NUM_PARALLEL`), usually 1 to 4. It applies per model and per process, so N workers can send N times that
+
+With the `postgres_graph` / `pgvector` database-per-dataset handlers, write
+pipelines check their physical storage before creating a run. Neon's
+`databases limit exceeded` refusal is a `DatasetDatabaseLimitError` (HTTP 409),
+with guidance to reuse a dataset, remove unneeded datasets or request more
+capacity. Other SQL errors keep their original types. Missing physical databases
+are recreated at the location recorded in `dataset_database`; this repairs
+incomplete provisioning, not data deleted outside Cognee. Shared-schema handlers
+and non-Postgres stores do not perform this extra preflight.
