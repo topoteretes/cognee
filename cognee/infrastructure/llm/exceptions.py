@@ -377,3 +377,22 @@ class InstructorNotInstalledError(CogneeConfigurationError):
                 "or use the default STRUCTURED_OUTPUT_FRAMEWORK=litellm_native."
             ),
         )
+
+
+class GraphExtractionReasoningEffortError(CogneeConfigurationError):
+    """``GRAPH_EXTRACTION_REASONING_EFFORT`` holds a value the extraction model does not accept.
+
+    Raised by ``extract_content_graph`` when litellm refuses to send the configured
+    ``reasoning_effort`` to the model, before any request is made.
+    """
+
+    def __init__(self, reasoning_effort: str, model: str) -> None:
+        super().__init__(
+            f"GRAPH_EXTRACTION_REASONING_EFFORT={reasoning_effort!r} was rejected: {model} does "
+            f"not accept reasoning_effort={reasoning_effort!r}, so graph extraction cannot run.",
+            "GraphExtractionReasoningEffortError",
+            remediation=(
+                "Unset GRAPH_EXTRACTION_REASONING_EFFORT, set a value this model accepts, or "
+                "point LLM_EXTRACTION_MODEL at a model that accepts it."
+            ),
+        )

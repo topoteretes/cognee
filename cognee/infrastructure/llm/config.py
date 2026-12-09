@@ -2,7 +2,7 @@ import json
 from functools import lru_cache
 from typing import Any, Literal
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 try:
@@ -163,13 +163,14 @@ class LLMConfig(BaseSettings):
     # speech. Set it when the base model has no vision capability.
     image_transcribe_model: str = ""
     graph_prompt_path: str = "generate_graph_prompt.txt"
-    image_transcription_prompt_path: str = "transcribe_image_prompt.txt"
-    image_transcription_max_completion_tokens: int = 1024
-    image_transcription_reasoning_effort: str = "low"
-    # Reasoning effort for graph extraction only; empty sends none. Values are the OpenAI SDK's.
+    # Reasoning effort for graph extraction only; empty sends none. Values are the OpenAI SDK's,
+    # matched after trimming whitespace and lowercasing.
     graph_extraction_reasoning_effort: Literal[
         "", "none", "minimal", "low", "medium", "high", "xhigh", "max"
     ] = ""
+    image_transcription_prompt_path: str = "transcribe_image_prompt.txt"
+    image_transcription_max_completion_tokens: int = 1024
+    image_transcription_reasoning_effort: str = "low"
     llm_rate_limit_enabled: bool = False
     # Default 60 requests per interval; local inference servers get
     # LOCAL_DEFAULT_RATE_LIMIT_REQUESTS instead (see default_local_rate_limit_budget).
@@ -203,6 +204,12 @@ class LLMConfig(BaseSettings):
     baml_registry: Any | None = None
 
     model_config = SettingsConfigDict(extra="allow")
+
+    @field_validator("graph_extraction_reasoning_effort", mode="before")
+    @classmethod
+    def normalize_graph_extraction_reasoning_effort(cls, value: Any) -> Any:
+        """Trim and lowercase, so `` Low `` reads as ``low`` and a blank value as unset."""
+        return value.strip().lower() if isinstance(value, str) else value
 
     @model_validator(mode="before")
     @classmethod

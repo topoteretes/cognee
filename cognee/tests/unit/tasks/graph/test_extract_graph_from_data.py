@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -670,146 +671,97 @@ async def test_each_chunk_extraction_call_sees_only_its_own_chunk_id(mock_integr
     assert current_chunk_id.get() is None
 
 
-def _config_with_effort(effort, model="openai/gpt-5-mini", fallback_model="", fallback_key=""):
+async def _sent_kwargs(effort, model="openai/gpt-5-mini", **call_kwargs):
+    """The kwargs extract_content_graph passes to the LLM with the setting at ``effort``."""
     from cognee.infrastructure.llm.config import get_llm_config
 
-    config = get_llm_config().model_copy()
-    config.graph_extraction_reasoning_effort = effort
-    config.llm_model = model
-    config.fallback_model = fallback_model
-    config.fallback_api_key = fallback_key
-    return config
-
-
-async def _sent_kwargs(config):
     ecg = importlib.import_module(
         "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
+    )
+    config = get_llm_config().model_copy(
+        update={"graph_extraction_reasoning_effort": effort, "llm_model": model}
     )
     llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
     with (
         patch.object(ecg, "get_llm_context_config", return_value=config),
         patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
     ):
-        await ecg.extract_content_graph("text", KnowledgeGraph)
+        await ecg.extract_content_graph("text", KnowledgeGraph, **call_kwargs)
     return llm.call_args.kwargs
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("custom_prompt", [None, "MINE"])
 async def test_graph_extraction_reasoning_effort_is_sent_when_set(custom_prompt):
-    ecg = importlib.import_module(
-        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
-    )
-    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
-
-    with (
-        patch.object(ecg, "get_llm_context_config", return_value=_config_with_effort("low")),
-        patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
-    ):
-        await ecg.extract_content_graph("text", KnowledgeGraph, custom_prompt=custom_prompt)
-
-    assert llm.call_args.kwargs["reasoning_effort"] == "low"
+    sent = await _sent_kwargs("low", custom_prompt=custom_prompt)
+    assert sent["reasoning_effort"] == "low"
 
 
 @pytest.mark.asyncio
 async def test_graph_extraction_reasoning_effort_unset_sends_nothing():
-    ecg = importlib.import_module(
-        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
-    )
-    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
-
-    with (
-        patch.object(ecg, "get_llm_context_config", return_value=_config_with_effort("")),
-        patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
-    ):
-        await ecg.extract_content_graph("text", KnowledgeGraph)
-
-    assert "reasoning_effort" not in llm.call_args.kwargs
+    assert "reasoning_effort" not in await _sent_kwargs("")
 
 
 @pytest.mark.asyncio
 async def test_graph_extraction_reasoning_effort_call_kwarg_wins():
-    ecg = importlib.import_module(
-        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
-    )
-    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
-
-    with (
-        patch.object(ecg, "get_llm_context_config", return_value=_config_with_effort("low")),
-        patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
-    ):
-        await ecg.extract_content_graph("text", KnowledgeGraph, reasoning_effort="high")
-
-    assert llm.call_args.kwargs["reasoning_effort"] == "high"
+    sent = await _sent_kwargs("low", reasoning_effort="high")
+    assert sent["reasoning_effort"] == "high"
 
 
 @pytest.mark.asyncio
-async def test_graph_extraction_reasoning_effort_skipped_on_non_reasoning_model():
-    ecg = importlib.import_module(
-        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
-    )
-    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
-    config = _config_with_effort("low", model="openai/gpt-4o-mini")
-
-    with (
-        patch.object(ecg, "get_llm_context_config", return_value=config),
-        patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
-    ):
-        await ecg.extract_content_graph("text", KnowledgeGraph)
-
-    assert "reasoning_effort" not in llm.call_args.kwargs
+async def test_graph_extraction_reasoning_effort_is_sent_whatever_the_model():
+    # Not dropped for a model that rejects it: the call fails loudly instead.
+    sent = await _sent_kwargs("low", model="openai/gpt-4o-mini")
+    assert sent["reasoning_effort"] == "low"
 
 
-@pytest.mark.asyncio
-async def test_graph_extraction_reasoning_effort_skipped_when_fallback_is_not_reasoning():
-    # The content-policy fallback reuses the call's kwargs, so it must accept them too.
-    config = _config_with_effort("low", fallback_model="gpt-4o-mini", fallback_key="k")
-    assert "reasoning_effort" not in await _sent_kwargs(config)
-
-
-@pytest.mark.asyncio
-async def test_graph_extraction_reasoning_effort_sent_when_fallback_is_reasoning():
-    config = _config_with_effort("low", fallback_model="gpt-5-mini", fallback_key="k")
-    assert (await _sent_kwargs(config))["reasoning_effort"] == "low"
-
-
-@pytest.mark.asyncio
-async def test_graph_extraction_reasoning_effort_ignores_fallback_without_key():
-    # The adapters use the fallback only when both its model and key are set.
-    config = _config_with_effort("low", fallback_model="gpt-4o-mini")
-    assert (await _sent_kwargs(config))["reasoning_effort"] == "low"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "base_model, extraction_model, sent",
-    [("openai/gpt-5-mini", "openai/gpt-4o-mini", False), ("gpt-4o-mini", "gpt-5-mini", True)],
-)
-async def test_graph_extraction_reasoning_effort_checks_extraction_stage_model(
-    base_model, extraction_model, sent
-):
-    # Cognify extracts inside pipeline_stage("extraction"), which routes to LLM_EXTRACTION_MODEL.
+async def _extract_on_rejecting_model(effort, **call_kwargs):
+    """Run a real (never sent) extraction call on gpt-4o-mini, which takes no reasoning_effort."""
     from cognee.context_global_variables import llm_config as llm_config_ctx
-    from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
+    from cognee.infrastructure.llm.config import LLMConfig
+    from cognee.infrastructure.llm.extraction import extract_content_graph
 
-    ecg = importlib.import_module(
-        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
+    config = LLMConfig(
+        llm_provider="openai",
+        llm_model="openai/gpt-4o-mini",
+        llm_api_key="test-key",
+        llm_endpoint="",
+        llm_extraction_model="",
+        fallback_model="",
+        llm_args={},
+        structured_output_framework="litellm_native",
+        graph_extraction_reasoning_effort=effort,
     )
-    config = _config_with_effort("low", model=base_model)
-    config.llm_extraction_model = extraction_model
-    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
-
     token = llm_config_ctx.set(config)
     try:
-        with (
-            pipeline_stage("extraction"),
-            patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
-        ):
-            await ecg.extract_content_graph("text", KnowledgeGraph)
+        # A retried call would wait at least 8 seconds: the timeout proves it fails at once.
+        await asyncio.wait_for(
+            extract_content_graph("text", KnowledgeGraph, **call_kwargs), timeout=5
+        )
     finally:
         llm_config_ctx.reset(token)
 
-    assert ("reasoning_effort" in llm.call_args.kwargs) is sent
+
+@pytest.mark.asyncio
+async def test_graph_extraction_reasoning_effort_rejected_by_model_names_the_setting():
+    from cognee.infrastructure.llm.exceptions import GraphExtractionReasoningEffortError
+
+    with pytest.raises(GraphExtractionReasoningEffortError) as raised:
+        await _extract_on_rejecting_model("low")
+
+    message = str(raised.value)
+    assert "GRAPH_EXTRACTION_REASONING_EFFORT='low'" in message
+    assert "openai/gpt-4o-mini" in message
+    assert "Unset GRAPH_EXTRACTION_REASONING_EFFORT" in message
+
+
+@pytest.mark.asyncio
+async def test_reasoning_effort_kwarg_rejected_by_model_keeps_litellm_error():
+    # The setting is not the cause, so its error must not be blamed.
+    import litellm
+
+    with pytest.raises(litellm.exceptions.UnsupportedParamsError):
+        await _extract_on_rejecting_model("", reasoning_effort="low")
 
 
 def test_graph_extraction_reasoning_effort_rejects_unknown_value(monkeypatch):
@@ -822,16 +774,6 @@ def test_graph_extraction_reasoning_effort_rejects_unknown_value(monkeypatch):
         LLMConfig()
 
 
-@pytest.mark.parametrize(
-    "model, expected",
-    [("openai/gpt-5-mini", True), ("gpt-4o-mini", False), ("claude-3-5-haiku-20241022", False)],
-)
-def test_supports_reasoning_effort(model, expected):
-    from cognee.infrastructure.llm.utils import supports_reasoning_effort
-
-    assert supports_reasoning_effort(model) is expected
-
-
 def test_graph_extraction_reasoning_effort_reads_env(monkeypatch):
     from cognee.infrastructure.llm.config import LLMConfig
 
@@ -839,3 +781,13 @@ def test_graph_extraction_reasoning_effort_reads_env(monkeypatch):
     assert LLMConfig().graph_extraction_reasoning_effort == "low"
     monkeypatch.delenv("GRAPH_EXTRACTION_REASONING_EFFORT")
     assert LLMConfig().graph_extraction_reasoning_effort == ""
+
+
+@pytest.mark.parametrize("value, expected", [(" Low ", "low"), ("HIGH", "high"), ("  ", "")])
+def test_graph_extraction_reasoning_effort_ignores_case_and_whitespace(
+    monkeypatch, value, expected
+):
+    from cognee.infrastructure.llm.config import LLMConfig
+
+    monkeypatch.setenv("GRAPH_EXTRACTION_REASONING_EFFORT", value)
+    assert LLMConfig().graph_extraction_reasoning_effort == expected

@@ -1,50 +1,20 @@
 import os
-from functools import lru_cache
 from typing import Any
 
 from pydantic import BaseModel
 
 from cognee.infrastructure.engine import DataPoint
 from cognee.infrastructure.llm.config import (
-    LLMConfig,
     get_llm_config,
     get_llm_context_config,
 )
+from cognee.infrastructure.llm.exceptions import GraphExtractionReasoningEffortError
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import render_prompt
-from cognee.infrastructure.llm.utils import supports_reasoning_effort
 from cognee.shared.llm_graph_model import (
     content_graph_to_data_point,
     datapoint_model_to_basemodel,
 )
-from cognee.shared.logging_utils import get_logger
-
-logger = get_logger("extract_content_graph")
-
-
-def _graph_extraction_reasoning_effort(llm_config: LLMConfig) -> str | None:
-    """The setting, if the model and the fallback model (same kwargs) accept it."""
-    effort = llm_config.graph_extraction_reasoning_effort
-    if not effort:
-        return None
-    models = [llm_config.llm_model]
-    if llm_config.fallback_model and llm_config.fallback_api_key:
-        models.append(llm_config.fallback_model)
-    unsupported = tuple(model for model in models if not supports_reasoning_effort(model))
-    if unsupported:
-        _warn_reasoning_effort_skipped(unsupported)
-        return None
-    return effort
-
-
-@lru_cache
-def _warn_reasoning_effort_skipped(models: tuple[str, ...]) -> None:
-    """Once per model set, not per chunk."""
-    logger.warning(
-        "GRAPH_EXTRACTION_REASONING_EFFORT is set, but %s does not accept reasoning_effort; "
-        "sending none.",
-        ", ".join(models),
-    )
 
 
 async def extract_content_graph(
@@ -60,12 +30,14 @@ async def extract_content_graph(
     TEMPORAL_NORMALIZATION_HINTS block (see ``engine/utils/temporal_hints.py``).
     A ``custom_prompt`` is sent verbatim and receives no hints.
     ``GRAPH_EXTRACTION_REASONING_EFFORT`` is sent as ``reasoning_effort`` on this call
-    only; a ``reasoning_effort`` kwarg wins.
+    only; a ``reasoning_effort`` kwarg wins. A model litellm will not send it to raises
+    ``GraphExtractionReasoningEffortError``.
     """
     # The context config, as the client uses: it carries LLM_EXTRACTION_MODEL in cognify.
-    reasoning_effort = _graph_extraction_reasoning_effort(get_llm_context_config())
-    if reasoning_effort:
-        kwargs.setdefault("reasoning_effort", reasoning_effort)
+    llm_context_config = get_llm_context_config()
+    configured_effort = llm_context_config.graph_extraction_reasoning_effort
+    if configured_effort:
+        kwargs.setdefault("reasoning_effort", configured_effort)
 
     if custom_prompt:
         system_prompt = custom_prompt
@@ -92,9 +64,20 @@ async def extract_content_graph(
             response_model, strip_metadata=True
         )
 
-    content_graph = await LLMGateway.acreate_structured_output(
-        content, system_prompt, simplified_response_model, **kwargs
-    )
+    import litellm  # Lazy, as in llm/utils.py: this module is on the ``import cognee`` path.
+
+    try:
+        content_graph = await LLMGateway.acreate_structured_output(
+            content, system_prompt, simplified_response_model, **kwargs
+        )
+    except litellm.exceptions.UnsupportedParamsError as error:
+        # Only when the setting put it there and it is the parameter refused.
+        from_setting = configured_effort and kwargs["reasoning_effort"] == configured_effort
+        if not from_setting or "reasoning_effort" not in str(error):
+            raise
+        raise GraphExtractionReasoningEffortError(
+            configured_effort, llm_context_config.llm_model
+        ) from error
 
     if isinstance(response_model, type) and issubclass(response_model, DataPoint):
         return await content_graph_to_data_point(content_graph, response_model)
