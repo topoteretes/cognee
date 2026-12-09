@@ -8,6 +8,7 @@ credentials came from.
 """
 
 import json
+import logging
 import os
 import re
 from uuid import UUID
@@ -22,6 +23,8 @@ from cognee.infrastructure.databases.exceptions.exceptions import (
     DatasetDatabaseLimitError,
     DatasetStorageMissingError,
 )
+
+logger = logging.getLogger(__name__)
 
 _MAINTENANCE_DB_NAME = "postgres"
 _confirmed_databases: set[tuple[str, int, str]] = set()
@@ -316,6 +319,9 @@ async def create_pg_database_if_not_exists(
                     # Match only this observed provider error; auth/network/SQL errors
                     # retain their original type and are never reported as capacity.
                     if "databases limit exceeded" in str(error.orig).lower():
+                        logger.warning(
+                            "Database provider refused CREATE DATABASE: database limit exceeded"
+                        )
                         raise DatasetDatabaseLimitError() from error
                     raise
                 return True
@@ -369,4 +375,8 @@ async def drop_pg_database_if_exists(
         finally:
             await connection.close()
     finally:
-        await engine.dispose()
+        try:
+            await engine.dispose()
+        finally:
+            # A concurrent check can repopulate this while DROP/close awaits.
+            _confirmed_databases.discard((_direct_host(host), int(port), db_name))

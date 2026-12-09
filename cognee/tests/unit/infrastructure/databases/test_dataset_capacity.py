@@ -269,3 +269,63 @@ async def test_storage_check_caches_success_only_without_ddl_or_locks(monkeypatc
     for call in connection.execute.call_args_list:
         assert str(call.args[0]) == "SELECT 1 FROM pg_database WHERE datname = :db"
     assert engine.dispose.await_count == 5
+
+
+def test_missing_storage_remediation_explains_same_name_recovery():
+    remediation = DatasetStorageMissingError().remediation
+    assert "delete this dataset" in remediation
+    assert "original documents" in remediation
+    assert "same name without deleting cannot repair" in remediation
+
+
+@pytest.mark.asyncio
+async def test_drop_invalidates_checks_that_complete_during_drop(monkeypatch):
+    key = ("host", 5432, "dataset")
+    monkeypatch.setattr(admin, "_confirmed_databases", {key})
+    connection = AsyncMock()
+    connection.execution_options.return_value = connection
+
+    async def execute(statement, *args):
+        if isinstance(statement, admin.DropDatabaseIfExists):
+            assert key not in admin._confirmed_databases
+            admin._confirmed_databases.add(key)  # concurrent successful check
+
+    connection.execute.side_effect = execute
+    monkeypatch.setattr(
+        admin,
+        "create_async_engine",
+        lambda *a, **k: MagicMock(connect=AsyncMock(return_value=connection), dispose=AsyncMock()),
+    )
+    await admin.drop_pg_database_if_exists("dataset", "host", 5432, "owner", "secret")
+    assert key not in admin._confirmed_databases
+
+
+@pytest.mark.asyncio
+async def test_preflight_holds_and_releases_queue_slot_on_failure(pg_storage, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    dataset, _row, check = pg_storage
+    held = False
+
+    @asynccontextmanager
+    async def acquire():
+        nonlocal held
+        held = True
+        try:
+            yield
+        finally:
+            held = False
+
+    async def provision(*args):
+        assert held
+        raise DatasetDatabaseLimitError()
+
+    monkeypatch.setattr(
+        "cognee.infrastructure.databases.dataset_queue.dataset_queue",
+        lambda: SimpleNamespace(acquire=acquire),
+    )
+    preflight.get_or_create_dataset_database.side_effect = provision
+    with pytest.raises(DatasetDatabaseLimitError):
+        await preflight.preflight_dataset_storage(dataset)
+    assert not held
+    check.assert_not_awaited()

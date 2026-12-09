@@ -33,33 +33,38 @@ async def preflight_dataset_storage(dataset) -> None:
     ):
         return
 
-    owner = await get_user(dataset.owner_id)
-    row = await get_or_create_dataset_database(dataset.id, owner)
-    row = await resolve_dataset_database_connection_info(row)
-    stores = []
-    if row.graph_dataset_database_handler == "postgres_graph":
-        info = row.graph_database_connection_info
-        stores.append(
-            (
-                row.graph_database_name,
-                info["graph_database_host"],
-                info["graph_database_port"],
-                info["graph_database_username"],
-                info["graph_database_password"],
+    from cognee.infrastructure.databases.dataset_queue import dataset_queue
+
+    # This preflight precedes the normal database context's ensure_slot. Use
+    # the same queue here so first-run CREATEs remain bounded; release on error.
+    async with dataset_queue().acquire():
+        owner = await get_user(dataset.owner_id)
+        row = await get_or_create_dataset_database(dataset.id, owner)
+        row = await resolve_dataset_database_connection_info(row)
+        stores = []
+        if row.graph_dataset_database_handler == "postgres_graph":
+            info = row.graph_database_connection_info
+            stores.append(
+                (
+                    row.graph_database_name,
+                    info["graph_database_host"],
+                    info["graph_database_port"],
+                    info["graph_database_username"],
+                    info["graph_database_password"],
+                )
             )
-        )
-    if row.vector_dataset_database_handler == "pgvector":
-        info = row.vector_database_connection_info
-        stores.append(
-            (
-                row.vector_database_name,
-                info["host"],
-                info["port"],
-                info["username"],
-                info["password"],
+        if row.vector_dataset_database_handler == "pgvector":
+            info = row.vector_database_connection_info
+            stores.append(
+                (
+                    row.vector_database_name,
+                    info["host"],
+                    info["port"],
+                    info["username"],
+                    info["password"],
+                )
             )
-        )
-    # Graph and vectors normally share one Neon database. Check it once; never
-    # connect to either store's payload tables simply to check capacity.
-    for name, host, port, username, password in dict.fromkeys(stores):
-        await ensure_pg_database_exists(name, host, port, username, password)
+        # Graph and vectors normally share one Neon database. Check it once; never
+        # connect to either store's payload tables simply to check capacity.
+        for name, host, port, username, password in dict.fromkeys(stores):
+            await ensure_pg_database_exists(name, host, port, username, password)

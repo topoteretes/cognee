@@ -427,7 +427,7 @@ class DatasetDatabaseLimitError(CogneeValidationError):
 
     def __init__(self):
         super().__init__(
-            message="The workspace has reached its database limit and cannot create storage for another dataset.",
+            message="The workspace has reached its database limit and cannot create another database.",
             name="DatasetDatabaseLimitError",
             status_code=status.HTTP_409_CONFLICT,
             remediation="Use an existing dataset, remove datasets you no longer need, or contact support to increase workspace capacity.",
@@ -435,12 +435,12 @@ class DatasetDatabaseLimitError(CogneeValidationError):
 
 
 class DatasetStorageMissingError(CogneeValidationError):
-    """Registered dataset storage was removed outside the dataset lifecycle."""
+    """Registered dataset storage is absent; the registry does not prove it was empty."""
 
     def __init__(self):
         super().__init__(
             message="The dataset's registered storage is missing. Its graph and vectors must be restored or rebuilt before processing can continue.",
             name="DatasetStorageMissingError",
             status_code=status.HTTP_409_CONFLICT,
-            remediation="Restore the missing database, or re-ingest the source documents into a new dataset. An incremental retry cannot rebuild missing storage from already-processed items.",
+            remediation="Contact support to restore the missing storage. To rebuild from source instead, keep your original documents, delete this dataset, add the documents again, and run cognify. Adding under the same name without deleting cannot repair the missing storage.",
         )

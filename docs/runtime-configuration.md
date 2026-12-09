@@ -340,7 +340,18 @@ With the `postgres_graph` / `pgvector` database-per-dataset handlers, write
 pipelines check their physical storage before creating a run. Neon's
 `databases limit exceeded` refusal is a `DatasetDatabaseLimitError` (HTTP 409),
 with guidance to reuse a dataset, remove unneeded datasets or request more
-capacity. Other SQL errors keep their original types. Missing physical databases
-are recreated at the location recorded in `dataset_database`; this repairs
-incomplete provisioning, not data deleted outside Cognee. Shared-schema handlers
-and non-Postgres stores do not perform this extra preflight.
+capacity. Other SQL errors keep their original types. Missing registered physical
+databases raise `DatasetStorageMissingError` (HTTP 409); they are never silently
+recreated as empty stores. Retrying or adding under the same dataset name still
+addresses the same registry row and cannot repair it.
+
+To recover, contact support to restore the missing storage. If you have the
+original source documents and choose to rebuild instead, delete the broken
+dataset (`DELETE /api/v1/datasets/{dataset_id}`), add those documents again, and
+run cognify. Deletion removes the dataset and its remaining associated data;
+keep the source documents before deleting. This also repairs an old registry
+row whose physical database was never provisioned. Do not infer that a missing
+database was empty from pipeline bookkeeping alone. Shared-schema handlers and
+non-Postgres stores do not perform this extra preflight. Preflight provisioning
+uses the existing dataset queue so first-run creates respect its concurrency
+limit.
