@@ -8,6 +8,7 @@ from cognee.infrastructure.databases.utils.get_vector_dataset_database_handler i
     get_vector_dataset_database_handler,
 )
 from cognee.modules.data.models import Data, Dataset
+from cognee.modules.memory_revisions.queries import delete_dataset_revisions
 from cognee.modules.users.models import DatasetDatabase
 
 
@@ -59,6 +60,11 @@ async def delete_dataset(dataset: Dataset):
     # content shared with other datasets' rows keeps its file.
     for data_id in data_ids:
         await db_engine.delete_data_entity(data_id, dataset.id)
+
+    # The revision records of the dataset's memories go with their Data rows.
+    # Its forget tombstones stay: a dataset id is deterministic, and a dataset
+    # created again under it must still refuse what was forgotten.
+    await delete_dataset_revisions(dataset.id)
 
     # Use ORM session.delete() instead of raw table reflection with hardcoded
     # schema.  The previous ``delete_entity_by_id`` call reflected the table

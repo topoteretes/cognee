@@ -41,6 +41,7 @@ async def forget(
     everything: bool = False,
     memory_only: bool = False,
     clean_history: bool = False,
+    reason: str | None = None,
     user: Any = None,
 ) -> dict:
     """Remove data, or only its derived memory, from Cognee in one call.
@@ -79,6 +80,9 @@ async def forget(
         # Forget only memory for a single file in a dataset
         await cognee.forget(dataset="scientists", data_id=data_id, memory_only=True)
 
+        # Forget a memory for good and say why: the tombstone travels with every export
+        await cognee.forget(data_id=data_id, dataset_id=dataset_id, reason="user_request")
+
         # Forget one item and the caller's own search history with it
         await cognee.forget(data_id=data_id, dataset_id=dataset_id, clean_history=True)
 
@@ -111,7 +115,20 @@ async def forget(
             document. A dataset or everything forget purges the deleted
             datasets' history for every user regardless of this flag. Alone,
             with no target, the call deletes only the history.
+        reason: Why a data item is forgotten: ``user_request``, ``legal``,
+            ``retention_expiry`` or ``error``. Only with ``data_id`` and without
+            ``memory_only``; it is written on the tombstone (see below).
         user: User context. Resolved to default user when None.
+
+    Tombstones:
+        A data item that was exported or imported as an Open Memory Protocol
+        memory has a revision record. Forgetting it by ``data_id`` first writes
+        a tombstone for the whole memory, so no later import brings it back,
+        then deletes every data item holding a current revision of it: when an
+        import left two conflicting revisions, both go. If the tombstone cannot
+        be written nothing is deleted. The tombstone outlives the dataset.
+        Forgetting a dataset, everything, or memory only writes no tombstone,
+        and neither does ``datasets.delete_data``.
 
     Returns:
         Dict summarizing the deletion; its keys depend on the mode, and every
@@ -122,12 +139,15 @@ async def forget(
         dataset reports
         ``data_records_reset``. A data-item forget returns the
         ``datasets.delete_data`` receipt, whose ``status`` is ``"not_found"``
-        when nothing existed for the id, so a repeated forget is safe. Removing
+        when nothing existed for the id, so a repeated forget is safe, plus
+        ``tombstoned`` (whether a tombstone covers the memory). Removing
         a dataset's last item keeps the empty dataset.
 
     Raises:
         ValueError: Both ``dataset`` and ``dataset_id`` are given, a required
-            dataset is missing, or no target is given.
+            dataset is missing, no target is given, ``reason`` is not one of
+            the four values, or ``reason`` is given for anything but a data-item
+            forget.
         PermissionDeniedError: A dataset UUID is not found or not deletable by
             the user.
         DatasetNotFoundError: A dataset name is not found or not deletable by
@@ -135,8 +155,8 @@ async def forget(
 
         A data-item forget can also raise the errors of ``datasets.delete_data``
         (e.g. ``DataDeletionIncompleteError``). After ``cognee.serve()``, every check
-        above except passing both ``dataset`` and ``dataset_id`` runs on the remote
-        instance, and its failures raise ``RuntimeError``.
+        above except passing both ``dataset`` and ``dataset_id`` and the ``reason``
+        checks runs on the remote instance, and its failures raise ``RuntimeError``.
 
     What stays on disk:
         Every mode removes the records and the memory it names; it does not
@@ -154,6 +174,13 @@ async def forget(
 
     if dataset and dataset_id:
         raise ValueError("Provide either dataset or dataset_id, not both.")
+
+    if reason is not None:
+        from cognee.modules.memory_revisions.record_forget import validate_forget_reason
+
+        validate_forget_reason(reason)
+        if everything or memory_only or data_id is None:
+            raise ValueError("reason applies only to forgetting a data item (data_id).")
 
     if everything:
         target = ForgetTarget.EVERYTHING
@@ -204,6 +231,7 @@ async def forget(
                 everything=everything,
                 memory_only=memory_only,
                 clean_history=clean_history,
+                reason=reason,
             )
             span.set_attribute(
                 COGNEE_RESULT_COUNT,
@@ -284,7 +312,7 @@ async def forget(
             elif memory_only:
                 result = await _forget_dataset_memory(dataset_ref, user)
             elif data_id is not None:
-                result = await _forget_data_item(data_id, dataset_ref, user)
+                result = await _forget_data_item(data_id, dataset_ref, user, reason)
             else:
                 result = await _forget_dataset(dataset_ref, user)
             result["history_cleaned"] = clean_history
@@ -413,8 +441,34 @@ async def _forget_dataset(dataset_ref: str | UUID, user: Any) -> dict:
     }
 
 
-async def _forget_data_item(data_id: UUID, dataset_ref: str | UUID, user: Any) -> dict:
+async def _tombstone_memory(
+    dataset_id: UUID, data_id: UUID, user: Any, reason: str | None
+) -> list[UUID] | None:
+    """Write the tombstone of the memory ``data_id`` holds, before anything is deleted.
+
+    Returns the ids of the Data rows holding the memory's content, or ``None``
+    when the item has no revision record and so leaves no tombstone.
+    """
+    from cognee.modules.data.methods import get_data
+    from cognee.modules.memory_revisions.record_forget import record_forget
+
+    # The revision record names the resolved id; a legacy id resolves to it.
+    # No row at all is a forget repeated after its erasure was interrupted.
+    data = await get_data(user.id, data_id, dataset_id, verify_owner=False)
+    forgotten = await record_forget(
+        dataset_id, data.id if data is not None else data_id, forgotten_by=user, reason=reason
+    )
+    return None if forgotten is None else forgotten.data_ids
+
+
+async def _forget_data_item(
+    data_id: UUID, dataset_ref: str | UUID, user: Any, reason: str | None = None
+) -> dict:
     """Delete a single data item from a dataset.
+
+    An item that holds a revision of an OMP memory is forgotten as that
+    memory: its tombstone is written first, then every Data row holding the
+    memory's content is deleted, the conflicting heads with it.
 
     Dataset search history is NOT purged here: rows are attributed to a
     dataset, not to a document, so the only purge available would drop every
@@ -428,12 +482,29 @@ async def _forget_data_item(data_id: UUID, dataset_ref: str | UUID, user: Any) -
 
     dataset_id = await _resolve_dataset_id(dataset_ref, user)
 
+    memory_data_ids = await _tombstone_memory(dataset_id, data_id, user, reason)
+
     receipt = await datasets.delete_data(
         dataset_id=dataset_id,
         data_id=data_id,
         user=user,
         delete_dataset_if_empty=False,
     )
+
+    if memory_data_ids is not None:
+        from cognee.modules.memory_revisions.erasure import confirm_erased
+
+        # The receipt names the resolved id of the item just deleted; the
+        # other rows are the memory's other heads.
+        for other_data_id in memory_data_ids:
+            if str(other_data_id) != receipt["data_id"]:
+                await datasets.delete_data(
+                    dataset_id=dataset_id,
+                    data_id=other_data_id,
+                    user=user,
+                    delete_dataset_if_empty=False,
+                )
+        await confirm_erased(dataset_id, memory_data_ids)
 
     if receipt["status"] == "not_found":
         # Nothing existed for the id (wrong id, or already deleted): say so, so
@@ -455,7 +526,11 @@ async def _forget_data_item(data_id: UUID, dataset_ref: str | UUID, user: Any) -
     # *resolved* id, which differs from the input when a legacy id was passed, so
     # it must not be overwritten with the caller's value. Dataset search history
     # is never purged for one item (see the docstring).
-    return {**receipt, "search_history_removed": False}
+    return {
+        **receipt,
+        "search_history_removed": False,
+        "tombstoned": memory_data_ids is not None,
+    }
 
 
 async def _forget_dataset_memory(dataset_ref: str | UUID, user: Any) -> dict:

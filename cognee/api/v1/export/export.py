@@ -9,7 +9,7 @@ from cognee.modules.migration.export import ExportResult, export_dataset
 from cognee.modules.migration.snapshot import GraphSnapshot
 from cognee.modules.observability import COGNEE_DATASET_NAME, new_span
 
-_FileFormat = Literal["cogx", "json", "graphml", "cypher"]
+_FileFormat = Literal["cogx", "cogx_inline", "json", "graphml", "cypher"]
 
 
 @overload
@@ -54,7 +54,7 @@ async def export(
     link_relations: bool = False,
     include_permissions: bool = False,
 ) -> ExportResult | GraphSnapshot:
-    """Export a dataset's knowledge graph.
+    """Export a dataset's knowledge graph, or with ``format="cogx"`` its whole memory.
 
     Args:
         dataset: Dataset name or id. Requires read permission.
@@ -64,11 +64,17 @@ async def export(
               custom-model objects). Losslessly serializable:
               ``snapshot.model_dump_json()`` /
               ``GraphSnapshot.model_validate_json()``.
-            - ``"cogx"`` — re-importable archive directory
-              (``cognee.remember(COGXArchiveSource(path))`` restores it)
+            - ``"cogx"`` — re-importable COGX 1.0 bundle directory: the
+              dataset's memories and forget tombstones as an Open Memory
+              Protocol export, with the graph beside them
+              (``cognee.remember(open_archive_source(path))`` restores it)
+            - ``"cogx_inline"`` — the same memories and tombstones as one
+              JSON file, the inline form of an Open Memory Protocol export,
+              without the graph (``cognee.remember(OMPSource(path))``)
             - ``"json"`` / ``"graphml"`` / ``"cypher"`` — file exports
         destination: Output path. Optional for ``pydantic`` (saves JSON when
-            given); a directory for ``cogx``; a file otherwise. File formats
+            given); a directory for ``cogx``; a file otherwise
+            (``<dataset>_cogx.json`` by default for ``cogx_inline``). File formats
             default to ``<dataset>_export.<ext>`` in the working directory.
         user: User context; defaults to the default user.
         link_relations: ``pydantic`` only — re-attach edges as object

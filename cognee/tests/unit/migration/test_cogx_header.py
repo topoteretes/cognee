@@ -1,5 +1,6 @@
-"""COGX 0.2 header: the OMP fields (origin, content_hash, subject, kind,
-validity, evidence, confidence) on export, through the loader, and on re-export.
+"""The header of COGX graph records: the fields (origin, content_hash, subject,
+kind, validity, evidence, confidence) on the entities and facts an export
+writes into its graph extension, through the loader, and on re-export.
 
 Pure tests: synthetic ``get_graph_data()``-shaped graphs, no databases, no LLM.
 """
@@ -16,6 +17,7 @@ from cognee.modules.migration.cogx import (
     COGXEntity,
     COGXEvidence,
     COGXFact,
+    COGXManifest,
     COGXMemory,
     COGXOrigin,
     checksum_of,
@@ -32,9 +34,15 @@ from cognee.modules.migration.export import (
     Actor,
     EdgeSupport,
     ExportFacts,
-    _write_cogx,
+    _write_graph,
 )
 from cognee.modules.migration.loader import translate_records
+
+
+def _write_cogx(nodes, edges, destination, dataset_name, facts):
+    """The export's graph mapping, written as the record files of ``destination``."""
+    _write_graph(nodes, edges, destination, facts)
+
 
 ALICE = "11111111-1111-4111-8111-111111111111"
 BERLIN = "22222222-2222-4222-8222-222222222222"
@@ -70,6 +78,7 @@ def graph():
                 "omp_header": json.dumps({"origin": {"system": "mem0", "id": "mem-42"}}),
                 "semantic_kind": "fact",
                 "valid_from": "2026-01-01T00:00:00+00:00",
+                "source_user": "agent-1",
             },
         ),
         (PARIS, {"type": "Entity", "name": "Paris", "description": "A city"}),
@@ -209,20 +218,30 @@ class TestModels:
 
 
 class TestExportHeader:
-    def test_manifest_declares_version_and_coverage(self, tmp_path):
-        destination, _ = export(tmp_path)
-        manifest = read_manifest(destination)
-        assert manifest.cogx_version == COGX_VERSION == "0.2"
-        assert manifest.coverage == COGX_EXPORT_COVERAGE
-        assert {"contributors", "accountable", "checksum"} <= set(manifest.coverage)
+    def test_versions_and_coverage(self):
+        # An export is a 1.0 bundle; the record archive the graph extension
+        # is made of keeps the version it had.
+        assert COGX_VERSION == "1.0"
+        assert COGXManifest().cogx_version == "0.2"
+        assert {"contributors", "accountable", "checksum"} <= set(COGX_EXPORT_COVERAGE)
+
+    def test_graph_extension_holds_graph_records_and_no_manifest(self, tmp_path):
+        destination, records = export(tmp_path)
+        assert sorted(path.name for path in destination.iterdir()) == [
+            "entities.jsonl",
+            "facts.jsonl",
+            "nodes.jsonl",
+        ]
+        # A chunk travels as its raw node: its content is the memories'.
+        assert {record.kind for record in records} == {"entity", "fact", "raw_node"}
+        raw_ids = {record.properties["id"] for record in records if record.kind == "raw_node"}
+        assert raw_ids == {CHUNK, CHUNK_2, DOC}
 
     def test_legacy_0_1_archive_still_reads(self, tmp_path):
         destination, _ = export(tmp_path)
-        manifest_path = destination / "manifest.json"
-        manifest = json.loads(manifest_path.read_text())
-        manifest["cogx_version"] = "0.1"
-        manifest.pop("coverage")
-        manifest_path.write_text(json.dumps(manifest))
+        (destination / "manifest.json").write_text(
+            json.dumps({"cogx_version": "0.1", "source_system": "cognee"})
+        )
         assert read_manifest(destination).coverage == {}
         # 0.1 records have none of the header fields; they parse untouched.
         for line in (destination / "entities.jsonl").read_text().splitlines():
@@ -238,17 +257,10 @@ class TestExportHeader:
         fact = by_id(records, "fact", f"{ALICE}:lives_in:{BERLIN}")
         assert fact.origin == COGXOrigin(system="cognee", id=fact.external_id)
 
-    def test_chunk_takes_its_documents_imported_header(self, tmp_path):
+    def test_entity_subject_hash_and_evidence(self, tmp_path):
         _, records = export(tmp_path)
-        assert by_id(records, "document", CHUNK_2).origin == COGXOrigin(**DOC_ORIGIN)
-        assert by_id(records, "document", CHUNK).origin == COGXOrigin(system="cognee", id=CHUNK)
-
-    def test_document_hash_subject_and_entity_evidence(self, tmp_path):
-        _, records = export(tmp_path)
-        document = by_id(records, "document", CHUNK)
-        assert document.content_hash == content_hash_of(TEXT)
-        assert document.subject == ["Alice", "Berlin"]
         alice = by_id(records, "entity", ALICE)
+        assert alice.content_hash == content_hash_of("Alice: A person")
         assert alice.subject == ["Alice"]
         assert alice.evidence == [COGXEvidence(role="derived", ref=CHUNK)]
 
@@ -258,7 +270,7 @@ class TestExportHeader:
         assert lives_in.evidence == [COGXEvidence(role="inferred", ref=CHUNK, confidence=0.8)]
         assert lives_in.ai_involvement == "full"
         assert lives_in.confidence == COGXConfidence(score=0.8)
-        assert lives_in.subject == ["Alice", "Berlin"]  # names, as documents and entities
+        assert lives_in.subject == ["Alice", "Berlin"]  # names, as entities
         # Nothing recorded: no evidence and no AI claim, never a guess from co-mentions.
         visited = by_id(records, "fact", f"{ALICE}:visited:{PARIS}")
         assert visited.evidence == []
@@ -314,11 +326,8 @@ class TestLoaderRetention:
     def test_header_lands_in_metadata_and_edge_properties(self, tmp_path):
         _, records = export(tmp_path)
         result = translate_records(records, "preserve")
-        document = next(item for item in result.data_items if TEXT in item.data)
-        header = document.external_metadata["omp_header"]
-        assert "content_hash" not in header  # recomputed by every export
-        assert header["subject"] == ["Alice", "Berlin"]
-        assert header["origin"] == {"system": "cognee", "id": CHUNK}
+        # Graph records carry no content: nothing lands as a data item.
+        assert result.data_items == []
 
         edges = [edge for batch in result.graph_batches for edge in batch["edges"]]
         lives_in = next(edge for edge in edges if edge[2] == "lives_in")
@@ -384,12 +393,12 @@ class TestLoaderRetention:
 class TestRemainingHeaderRows:
     def test_writer_stamps_record_checksum_and_tamper_is_detected(self, tmp_path):
         _, records = export(tmp_path)
-        document = by_id(records, "document", CHUNK)
-        assert document.checksum and document.checksum.startswith("sha256:")
-        assert verify_checksum(document) is True
-        assert document.checksum != document.content_hash  # record hash is not the body hash
-        document.subject = ["someone else"]
-        assert verify_checksum(document) is False
+        entity = by_id(records, "entity", ALICE)
+        assert entity.checksum and entity.checksum.startswith("sha256:")
+        assert verify_checksum(entity) is True
+        assert entity.checksum != entity.content_hash  # record hash is not the body hash
+        entity.subject = ["someone else"]
+        assert verify_checksum(entity) is False
         assert verify_checksum(COGXDocument(external_id="x", content="y")) is None
 
     def test_content_type_declares_body_format(self, tmp_path):
@@ -398,7 +407,7 @@ class TestRemainingHeaderRows:
             == "text/markdown"
         )
         _, records = export(tmp_path)
-        assert by_id(records, "document", CHUNK).content_type == "text/plain"
+        assert by_id(records, "entity", ALICE).content_type == "text/plain"
         assert by_id(records, "fact", f"{ALICE}:lives_in:{BERLIN}").content_type == "text/plain"
 
     def test_version_and_tags_from_node_properties(self, tmp_path):
@@ -417,11 +426,8 @@ class TestRemainingHeaderRows:
             COGXContributor(role="initiator", actor="user-1", kind="human"),
             COGXContributor(role="system", actor="cognee:cognify_pipeline", kind="agent"),
         ]
-        chunk = by_id(records, "document", CHUNK)
-        assert chunk.ai_involvement == "none"  # a source artifact
-        assert chunk.accountable == "user-1"
-        # An agent wrote CHUNK_2: its owning human is the accountable one.
-        by_agent = by_id(records, "document", CHUNK_2)
+        # An agent wrote Berlin: its owning human is the accountable one.
+        by_agent = by_id(records, "entity", BERLIN)
         assert by_agent.contributors[0] == COGXContributor(
             role="initiator", actor="agent-1", kind="agent"
         )
@@ -453,8 +459,13 @@ class TestRemainingHeaderRows:
     def test_loader_retains_remaining_rows(self, tmp_path):
         _, records = export(tmp_path)
         result = translate_records(records, "preserve")
-        document = next(item for item in result.data_items if TEXT in item.data)
-        header = document.external_metadata["omp_header"]
+        alice = next(
+            node
+            for batch in result.graph_batches
+            for node in batch["nodes"]
+            if getattr(node, "name", None) == "Alice"
+        )
+        header = json.loads(alice.omp_header)
         assert "checksum" not in header and "content_type" not in header
         assert header["accountable"] == "user-1"
-        assert header["ai_involvement"] == "none"
+        assert header["ai_involvement"] == "full"

@@ -3,6 +3,7 @@ from .cogx_archive import COGXArchiveSource
 from .langmem import LangMemSource
 from .letta import LettaSource
 from .mem0 import Mem0Source
+from .omp import OMPSource, open_archive_source
 from .zep import GraphitiSource, ZepSource
 
 __all__ = [
@@ -13,5 +14,7 @@ __all__ = [
     "LettaSource",
     "Mem0Source",
     "MemorySource",
+    "OMPSource",
     "ZepSource",
+    "open_archive_source",
 ]

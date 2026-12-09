@@ -28,6 +28,7 @@ from cognee.modules.migration.sources import (
     LangMemSource,
     LettaSource,
     Mem0Source,
+    OMPSource,
     ZepSource,
 )
 from cognee.modules.pipelines.operations.run_tasks_with_telemetry import (
@@ -128,7 +129,15 @@ _RecallScopes = Annotated[
     StringConstraints(pattern=rf"^({_SCOPE})(,({_SCOPE})){{0,{len(get_args(RecallScope)) - 1}}}$"),
 ]
 
-_SOURCES = (COGXArchiveSource, GraphitiSource, LangMemSource, LettaSource, Mem0Source, ZepSource)
+_SOURCES = (
+    COGXArchiveSource,
+    GraphitiSource,
+    LangMemSource,
+    LettaSource,
+    Mem0Source,
+    OMPSource,
+    ZepSource,
+)
 
 _AgentPlugin = Annotated[
     str, StringConstraints(pattern=_one_of((*KNOWN_PLUGINS, CUSTOM_AGENT_PLUGIN)))

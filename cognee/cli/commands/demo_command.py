@@ -98,7 +98,7 @@ Clean up with: cognee-cli forget --dataset demo
     def execute(self, args: argparse.Namespace) -> None:
         try:
             import cognee
-            from cognee.modules.migration.sources.cogx_archive import COGXArchiveSource
+            from cognee.modules.migration.sources.omp import open_archive_source
             from cognee.modules.search.types import SearchType
 
             # The demo's contract is zero LLM calls. With the defaults
@@ -115,7 +115,7 @@ Clean up with: cognee-cli forget --dataset demo
             async def run_demo():
                 try:
                     result = await cognee.remember(
-                        COGXArchiveSource(archive_path, mode="preserve"),
+                        open_archive_source(archive_path, mode="preserve"),
                         dataset_name=args.dataset_name,
                         # Graph-only restore: no embeddings, no LLM, no API key.
                         index_vectors=False,

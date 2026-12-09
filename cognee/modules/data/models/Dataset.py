@@ -2,7 +2,7 @@ from uuid import uuid4
 from typing import List
 from datetime import datetime, timezone
 from sqlalchemy.orm import relationship, Mapped
-from sqlalchemy import Column, Text, DateTime, Uuid
+from sqlalchemy import Column, Integer, Text, DateTime, Uuid
 from cognee.infrastructure.databases.relational import Base
 
 
@@ -18,6 +18,10 @@ class Dataset(Base):
 
     owner_id = Column(Uuid, index=True)
     tenant_id = Column(Uuid, index=True, nullable=True)
+
+    # Version of this dataset's grant list, as an OMP manifest states it.
+    # Raised when a grant is revoked.
+    acl_version = Column(Integer, nullable=False, server_default="0")
 
     acls = relationship("ACL", back_populates="dataset", cascade="all, delete-orphan")
     configuration = relationship(
