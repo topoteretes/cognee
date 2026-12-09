@@ -5,6 +5,7 @@ only retrieved copies, and never relies on a later re-embedding or improve run.
 """
 
 import asyncio
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -13,7 +14,6 @@ from cognee.context_global_variables import current_dataset_id
 from cognee.modules.engine.utils.generate_edge_object_id import generate_edge_object_id
 from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.graph.utils.fact_conflicts import read_conflict_marks, read_list_property
-from cognee.modules.retrieval.utils.results import payload, result_id
 
 _resolution_reads: ContextVar[dict | None] = ContextVar("resolution_reads", default=None)
 
@@ -152,29 +152,25 @@ def apply_graph_resolutions(edges: list, resolutions: list[dict]) -> list:
     return result
 
 
-def apply_fact_hit_resolutions(hits: list, resolutions: list[dict]) -> list:
-    """Replace standalone obsolete EdgeType hits, which otherwise bypass graph marks."""
-    replacements: dict[str, set[str]] = {}
-    for resolution in resolutions:
-        for text in resolution["rejected_fact_texts"]:
-            replacements.setdefault(str(EdgeType.id_for(text)), set()).add(
-                resolution["selected_fact"]
-            )
-    updated = []
-    for hit in hits:
-        texts = replacements.get(result_id(hit))
-        if not texts:
-            updated.append(hit)
-            continue
-        text = "\n".join(sorted(texts))
-        props = {**payload(hit), "text": text, "relationship_name": text}
-        if isinstance(hit, dict):
-            updated.append(props)
-        else:
-            item = copy(hit)
-            item.payload = props
-            updated.append(item)
-    return updated
+def drop_rejected_facts(bullets: Iterable[dict], resolutions: Sequence[dict]) -> Iterator[dict]:
+    """The fact bullets minus those a user decision rejected, by edge or by text, in order.
+
+    Lazy: a bullet is read from ``bullets`` only when the result is. The accepted fact
+    reaches the context through the entities and the accepted-facts section, not as a
+    fact of its own.
+    """
+    rejected_ids = {fid for resolution in resolutions for fid in resolution["rejected_fact_ids"]}
+    rejected_texts = {
+        str(EdgeType.id_for(text))
+        for resolution in resolutions
+        for text in resolution["rejected_fact_texts"]
+    }
+    return (
+        bullet
+        for bullet in bullets
+        if str(bullet.get("edge_object_id")) not in rejected_ids
+        and bullet.get("edge_type_id") not in rejected_texts
+    )
 
 
 def apply_entity_resolutions(entities: list[dict], resolutions: list[dict]) -> None:

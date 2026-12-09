@@ -20,8 +20,8 @@ Abandoned-run recovery checks at API startup and every 5 minutes. The `COGNEE_ST
 
 #### 2. Interface-Based Database Adapters
 Multiple backends are supported through adapter interfaces:
-- **Graph**: Ladybug (default), Neo4j, Neptune, Postgres (demo) via `GraphDBInterface`
-- **Vector**: LanceDB (default), PGVector, Neptune Analytics, Turso via `VectorDBInterface` (ChromaDB/Qdrant/Weaviate/Milvus via community adapters)
+- **Graph**: Ladybug (default), Neo4j, Postgres (demo) via `GraphDBInterface` (Neptune and others via community adapters)
+- **Vector**: LanceDB (default), PGVector, Turso via `VectorDBInterface` (ChromaDB/Qdrant/Weaviate/Milvus/Neptune Analytics via community adapters)
 - **Relational**: SQLite (default), PostgreSQL
 
 Key files:
@@ -39,11 +39,10 @@ User → Dataset → Data hierarchy with permission-based filtering. Enable with
 | Graph | Neo4j | ✅ | default handler `neo4j`: one Neo4j database per dataset inside the DBMS — requires an edition with multi-database support (Enterprise/Aura). Two alternates: `neo4j_community` runs one Docker container per dataset, because Community edition serves exactly one database per server (needs Docker); `neo4j_aura_dev` provisions a whole Aura instance per dataset — dev/PoC only, not production-ready |
 | Graph | Postgres | ✅ | default handler `postgres_graph`: one Postgres database per dataset. `postgres_graph_shared` instead gives each dataset a schema (`ds_<dataset_id>`) in cognee's main database, so no `CREATE DATABASE` privilege is needed. graph-on-Postgres is itself a demo feature (see [Postgres graph configuration](runtime-configuration.md#graph-databases)) |
 | Graph | Turso | ✅ | one Turso database file per dataset; local only (no remote sync in this version) |
-| Graph | Neptune, ladybug-remote | ❌ | requires `ENABLE_BACKEND_ACCESS_CONTROL=false` |
+| Graph | ladybug-remote | ❌ | requires `ENABLE_BACKEND_ACCESS_CONTROL=false` |
 | Vector | LanceDB (default) | ✅ | |
 | Vector | PGVector | ✅ | default handler `pgvector`: one Postgres database per dataset. `pgvector_shared` uses a schema (`ds_<dataset_id>`) in cognee's main database instead — no `CREATE DATABASE` privilege needed |
 | Vector | Turso | ✅ | one Turso database file per dataset; exact cosine scan, no approximate index |
-| Vector | Neptune Analytics | ❌ | requires `ENABLE_BACKEND_ACCESS_CONTROL=false` |
 | Vector | Community adapters (ChromaDB, Qdrant, …) | ❌ | unless the adapter registers a handler via `use_dataset_database_handler()` |
 | Relational | SQLite / Postgres / Turso | n/a — always shared | one relational DB holds users, ACLs, and the dataset-database registry; it is never isolated per dataset |
 
@@ -106,7 +105,7 @@ Support for PDF, CSV, images, audio, video, code files (DOCX/PPTX and other offi
 4. **New Document Processor**: Implement `LoaderInterface` in `cognee/infrastructure/loaders/` and register it in `supported_loaders.py` there
 5. **New Search Type**: Add to `SearchType` enum and implement retriever in `cognee/modules/retrieval/`
 6. **Custom Graph Models**: Define Pydantic models extending `DataPoint` in your code
-7. **Custom Chunker**: Subclass `Chunker` with its own `chunker_id`, add it with `register_chunker(name, cls)` (`cognee/modules/chunking/chunker_registry.py`) and name it in `DEFAULT_CHUNKER`; every call that names no chunker (SDK, CLI, API, cognee's own pipelines) then cuts with it. Register it in every process that reads the setting
+7. **Custom Chunker**: Subclass `Chunker` with its own `chunker_id`, add it with `register_chunker(name, cls)` (`cognee/modules/chunking/chunker_registry.py`) and name it in `DEFAULT_CHUNKER`; every call that names no chunker (SDK, CLI, API, cognee's own pipelines) then cuts with it. To use it for some file types only, register it with `for_types=["text/markdown"]` or map the types in `CHUNKER_BY_TYPE`; other documents keep the default. Register it in every process that reads the setting
 
 ## API Structure
 

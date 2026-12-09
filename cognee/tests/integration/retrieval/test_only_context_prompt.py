@@ -59,11 +59,13 @@ async def small_company_graph():
     class Company(DataPoint):
         name: str
         description: str
+        metadata: dict = {"index_fields": ["name"]}
 
     class Person(DataPoint):
         name: str
         description: str
         works_for: Company
+        metadata: dict = {"index_fields": ["name"]}
 
     figma = Company(name="Figma", description="Figma is a company")
     canva = Company(name="Canva", description="Canva is a company")

@@ -119,7 +119,11 @@ def _adapter(log, schema="", changed=frozenset(), unchanged=frozenset(), events=
     def no_lock(name):
         raise AssertionError("an insert must not take the collection lock")
 
+    async def stored_length(name):
+        return adapter.embedding_engine.get_vector_size()
+
     adapter.has_collection = has_collection
+    adapter._stored_length = stored_length
     adapter._get_write_pool = get_write_pool
     adapter._get_write_lock = no_lock
     adapter.embed_data = adapter.embedding_engine.embed_text

@@ -29,7 +29,7 @@ from cognee.modules.graph.utils.get_graph_from_model import get_graph_from_model
 from cognee.modules.pipelines.models import DataItemStatus
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.data_models import Edge, KnowledgeGraph, Node, SummarizedContent
-from cognee.tasks.storage import index_data_points, index_graph_edges
+from cognee.tasks.storage import index_data_points
 from cognee.tests.utils.assert_edges_vector_index_not_present import (
     assert_edges_vector_index_not_present,
 )
@@ -48,14 +48,13 @@ from cognee.tests.utils.extract_summary import extract_summary
 from cognee.tests.utils.filter_overlapping_entities import filter_overlapping_entities
 from cognee.tests.utils.filter_overlapping_relationships import filter_overlapping_relationships
 from cognee.tests.utils.get_contains_edge_text import get_contains_edge_text
+from cognee.tests.utils.index_legacy_edge_texts import index_legacy_edge_texts
 
 
-async def assert_relationships_vector_index_present(formatted_relationships, legacy_relationships):
-    """Helper to check both formatted (new) and unformatted (legacy) relationships."""
-    if formatted_relationships:
-        await assert_edges_vector_index_present(formatted_relationships, convert_to_new_format=True)
-    if legacy_relationships:
-        await assert_edges_vector_index_present(legacy_relationships, convert_to_new_format=False)
+async def assert_relationships_vector_index_present(legacy_relationships):
+    """The legacy relationships keep the edge-text vectors they were written with
+    (unformatted). Relationships cognee writes now get none: edges are not embedded."""
+    await assert_edges_vector_index_present(legacy_relationships, convert_to_new_format=False)
 
 
 def build_relationships(chunk, document, summary, graph):
@@ -338,9 +337,7 @@ async def main(mock_create_structured_output: AsyncMock):
     )
 
     await assert_graph_edges_present(expected_relationships)
-    await assert_relationships_vector_index_present(
-        all_johns_relationships + all_maries_relationships, all_legacy_relationships
-    )
+    await assert_relationships_vector_index_present(all_legacy_relationships)
 
     # Delete John's data
     await datasets.delete_data(dataset_id, johns_data_id, user)  # type: ignore
@@ -373,9 +370,7 @@ async def main(mock_create_structured_output: AsyncMock):
 
     # Assert relationships presence in the graph, vector collections and nodes table
     await assert_graph_edges_present(all_maries_relationships + all_legacy_relationships)
-    await assert_relationships_vector_index_present(
-        all_maries_relationships, all_legacy_relationships
-    )
+    await assert_relationships_vector_index_present(all_legacy_relationships)
 
     (__, strictly_johns_relationships, __, __) = filter_overlapping_relationships(
         all_johns_relationships,
@@ -420,7 +415,7 @@ async def main(mock_create_structured_output: AsyncMock):
 
     # Assert relationships presence in the graph, vector collections and nodes table
     await assert_graph_edges_present(all_legacy_relationships)
-    await assert_relationships_vector_index_present([], all_legacy_relationships)
+    await assert_relationships_vector_index_present(all_legacy_relationships)
 
     (__, strictly_johns_relationships, strictly_maries_relationships, __) = (
         filter_overlapping_relationships(
@@ -482,7 +477,7 @@ async def create_mocked_legacy_data(user):
 
     await index_data_points(graph_nodes)
     # Legacy relationships should NOT be formatted - index them as-is
-    await index_graph_edges(graph_edges)
+    await index_legacy_edge_texts(graph_edges)
 
     await record_data_in_legacy_ledger(graph_nodes, graph_edges)
 

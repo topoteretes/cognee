@@ -48,6 +48,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 )
 from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.save_data_item_to_storage import (
     local_file_paths_accepted,
@@ -113,7 +114,7 @@ class RememberKwargs(TypedDict, total=False):
     extractor: Literal["llm", "gliner_demo", "gliner"]
     summary_method: Literal["llm", "from_extraction"]
     node_set: list[str]
-    preferred_loaders: list
+    preferred_loaders: dict[str, dict[str, Any]] | list[str | dict[str, dict[str, Any]]]
     incremental_loading: bool
     data_cache: bool
     data_per_batch: int
@@ -137,6 +138,8 @@ class RememberKwargs(TypedDict, total=False):
     max_rows_per_table: int
     llm_config: Any
     embedding_config: Any
+    # May run this call's data items in other processes; see cognify().
+    data_item_executor: Any
     # presort options — consumed only by dry_run="presort" (analyze) and by
     # remember(report) (apply); rejected on normal remember paths.
     include_subdirectories: bool
@@ -178,6 +181,7 @@ _COGNIFY_ONLY = frozenset(
         "early_chunk_indexing",
         "chunks_per_batch",
         "config",
+        "data_item_executor",
     }
 )
 _SHARED = frozenset(
@@ -1173,8 +1177,10 @@ async def remember(
             checked before anything is cached, and the session is bound to
             that dataset. Not supported for ``MemorySource`` imports, which are
             dataset-name based.
-        session_id: Optional session ID. When set, stores data in the
-            session cache instead of the permanent graph.
+        session_id: Optional session ID. When set to a non-blank id, stores data in
+            the session cache instead of the permanent graph. An empty or blank value
+            means no session, the same as ``None``; surrounding spaces are removed. A
+            value that is not a string raises ``CogneeValidationError``.
         chunk_size: Max tokens per chunk. Auto-calculated when *None*.
         chunker: Text chunking strategy. None uses the chunker DEFAULT_CHUNKER
                  names (TextChunker when unset).
@@ -1280,6 +1286,8 @@ async def remember(
     from cognee.shared.graph_model_utils import resolve_graph_model
     from cognee.shared.utils import send_telemetry
 
+    # Before any branch reads it: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     drop_deprecated_temporal_cognify(kwargs)
     # A graph_model schema is checked here, before add() stores anything: in background
     # mode add() and cognify() run after this call returns. cognify() still receives the
@@ -1549,6 +1557,9 @@ async def remember(
     if session_id is not None and kwargs.get("branch") is not None:
         # The session path never calls add(), so the branch would be dropped silently.
         raise ValueError("branch is not supported when session_id is provided.")
+    if session_id is not None and kwargs.get("data_item_executor") is not None:
+        # The session path runs no pipeline over data items.
+        raise ValueError("data_item_executor is not supported when session_id is provided.")
 
     data_size = _estimate_data_size(data)
     item_count = len(data) if isinstance(data, list) else 1
@@ -1682,6 +1693,13 @@ async def _remember_inner(
             raise ValueError(
                 "early_chunk_indexing is not supported while connected to a remote Cognee "
                 "instance. Call cognee.disconnect() to choose it locally."
+            )
+        if kwargs.get("data_item_executor") is not None:
+            # Same as extractor: an executor is an object of this process, and
+            # client.remember() would drop it.
+            raise ValueError(
+                "data_item_executor is not supported while connected to a remote Cognee "
+                "instance. Call cognee.disconnect() to run the pipeline locally."
             )
         if session_ids:
             # Same discipline as extractor: POST /remember carries no

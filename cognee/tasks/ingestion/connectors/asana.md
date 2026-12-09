@@ -345,8 +345,8 @@ every way a run can end:
 
 and exactly one reason key when a run stopped: `failed_rate_limit`, `failed_budget`,
 `failed_unavailable` (5xx or no answer) or `failed_auth`. A run that raises carries `failed_auth`
-for a rejected token and `failed_budget` for a budget too small; any other raise carries no
-reason key: the host names it (for Asana it has no classifier and records
+for a rejected token and `failed_cap` for a budget too small to cover the selection; any other
+raise carries no reason key: the host names it (for Asana it has no classifier and records
 `failed_ingestion`, next to the key above when there is one). What `check_active` raises is the
 host's own stop: it adds nothing to `failed` and no reason key (the refused request still counts
 in `requests`).

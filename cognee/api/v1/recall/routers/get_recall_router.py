@@ -104,7 +104,8 @@ class RecallPayloadDTO(InDTO):
             "Session whose cached QA and trace entries should be searched. With "
             "search_type omitted the session becomes a search source: alone it "
             "short-circuits the graph on a hit, alongside datasets both contribute. "
-            "Pinning search_type leaves the graph as the only source."
+            "Pinning search_type leaves the graph as the only source. An empty or "
+            "blank value means no session, the same as null; surrounding spaces are removed."
         ),
     )
     scope: str | list[str] | None = Field(
@@ -152,13 +153,18 @@ class RecallPayloadDTO(InDTO):
         description=(
             "'code' scope only: structured operation and arguments for the "
             "deterministic code-graph query (same format and operations as /v1/search "
-            'code_query, e.g. {"operation": "impact_analysis", "seeds": ["UserService"]} '
+            'code_query, e.g. {"operation": "impact_analysis", "targets": ["UserService"]} '
             'or {"operation": "ask", "question": "where are tokens validated?"}). '
             "Omit to run the default 'explore' operation with the query text as seed. "
-            "A seed the code graph cannot resolve, a dataset without a code graph, or "
+            "A name the code graph does not have, a dataset without a code graph, or "
             "flows on a graph without them contribute no results rather than failing "
-            "the recall; an unknown operation or invalid argument answers 422 with a "
-            "stable 'code' and 'param'."
+            "the recall. An 'explore' name (also the default) that matches several nodes "
+            "returns one 'code' entry whose raw has code='ambiguous', operation, seed (the "
+            "ambiguous name), candidates (id, name, kind, file, repo; the 10 most "
+            'referenced, or every one with "all_candidates": true) and candidates_total; '
+            'ask again with {"operation": "explore", "id": <candidate id>}. Other operations '
+            "contribute no results for an ambiguous name. An unknown operation or invalid "
+            "argument answers 422 with a stable 'code' and 'param'."
         ),
     )
     record_context_usage: bool = Field(
@@ -288,8 +294,9 @@ def get_recall_router() -> APIRouter:
           ``structured`` field. 422 on schemas outside the supported subset.
         - **retriever_specific_config** (Optional[dict]): Options for the retriever
           behind search_type, as the SDK's ``recall(retriever_specific_config=...)``
-          takes them; known keys are checked for type and upper bound, and an invalid
-          value or ``response_model`` is rejected with 400 (send response_schema).
+          takes them; known keys are checked for type, the token, megabyte and iteration
+          counts also for an upper bound, and an invalid value or ``response_model`` is
+          rejected with 400 (send response_schema).
         - **contextProfile** (str): Profile to render for the 'session_context' scope: 'qa'
           (conversational) or 'agent' (tool/workflow). Ignored by other scopes. Defaults to 'qa'.
         - **toolConnections** (Optional[List[str]]): Names of authorized external database
