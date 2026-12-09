@@ -1,4 +1,4 @@
-"""Tests of the long-running enola process, against the real enola binary.
+"""Tests of the long-running enola processes, against the real enola binary.
 
 The tests are skipped when the binary is not installed.
 """
@@ -91,19 +91,33 @@ async def test_show_symbol_returns_the_body_of_the_function(repos):
 
 
 @pytest.mark.asyncio
-async def test_second_checkout_restarts_the_process_and_each_checkout_answers_for_itself(repos):
+async def test_second_checkout_gets_its_own_process_and_the_first_is_not_loaded_again(
+    repos, snapshot_calls
+):
     first, second = repos
     await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
-    first_process = enola_serve._process.subprocess
+    first_process = enola_serve._checkouts[first].process
 
     second_answer = await enola_serve.call_tool(str(second), "show_symbol", {"name": "ship_parcel"})
     first_answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
 
-    assert first_process.returncode is not None
-    assert enola_serve._process.subprocess is not first_process
-    assert enola_serve._process.subprocess.returncode is None
+    assert enola_serve._checkouts[first].process is first_process
+    assert first_process.subprocess.returncode is None
+    assert enola_serve._checkouts[second].process is not first_process
+    assert snapshot_calls.count == 2
     assert "return weight + 1" in second_answer["text"]
     assert "return make_invoice(amount)" in first_answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_process_refuses_the_folder_of_another_checkout(repos):
+    first, second = repos
+
+    answer = await enola_serve.call_tool(
+        str(first), "generate_snapshot", {"repo_path": str(second)}
+    )
+
+    assert answer["is_error"] is True
 
 
 @pytest.mark.asyncio
@@ -111,7 +125,7 @@ async def test_path_that_is_not_a_folder_raises_and_starts_no_process(repos, tmp
     with pytest.raises(enola_serve.EnolaUnavailableError):
         await enola_serve.call_tool(str(tmp_path / "missing"), "show_symbol", {})
 
-    assert enola_serve._process is None
+    assert not enola_serve._checkouts
 
 
 @pytest.mark.asyncio
@@ -136,13 +150,13 @@ async def test_checkout_outside_the_allowed_roots_raises(repos, monkeypatch, tmp
 async def test_question_after_the_process_was_killed_starts_a_new_process(repos):
     first, _ = repos
     await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
-    killed = enola_serve._process.subprocess
+    killed = enola_serve._checkouts[first].process.subprocess
     killed.kill()
     await killed.wait()
 
     answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
 
-    assert enola_serve._process.subprocess is not killed
+    assert enola_serve._checkouts[first].process.subprocess is not killed
     assert "return make_invoice(amount)" in answer["text"]
 
 
@@ -245,12 +259,13 @@ async def test_question_is_answered_from_the_old_index_while_a_refresh_runs(repo
 
 @pytest.mark.asyncio
 async def test_baseline_and_refresh_report_a_cycle_and_leave_no_enola_folder(repos, tmp_path):
-    first, second = repos
+    first, _ = repos
     await enola_serve.call_tool(str(first), "set_baseline", {})
-    baseline_process = enola_serve._process.subprocess
-    # The question about the second checkout restarts enola, so the test also
-    # shows that the baseline outlasts a restart.
-    await enola_serve.call_tool(str(second), "show_symbol", {"name": "ship_parcel"})
+    # enola keeps the baseline on disk, so the test also shows that the
+    # baseline outlasts the end of the process.
+    baseline_process = enola_serve._checkouts[first].process.subprocess
+    baseline_process.kill()
+    await baseline_process.wait()
     with open(first / "billing" / "invoice.py", "a") as file:
         file.write(
             "\n\nfrom orders.order import place_order\n\n\n"
@@ -261,8 +276,7 @@ async def test_baseline_and_refresh_report_a_cycle_and_leave_no_enola_folder(rep
     await enola_serve._checkouts[first].refresh_task
     diff = await enola_serve.call_tool(str(first), "diff_snapshot", {})
 
-    assert baseline_process.returncode is not None
+    assert enola_serve._checkouts[first].process.subprocess is not baseline_process
     assert "Cyclic dependency" in diff["text"]
     assert not (first / ".enola").exists()
-    assert not (second / ".enola").exists()
     assert not (tmp_path / "home" / ".enola").exists()

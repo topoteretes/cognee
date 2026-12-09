@@ -210,8 +210,8 @@ async def lifespan(app: FastAPI):
 
     await flush_telemetry()
 
-    # stop() cancels the loads and refreshes of enola_serve and terminates enola,
-    # which then ends at once and drops an index that it has not finished.
+    # stop() cancels the loads and refreshes of enola_serve and terminates every enola
+    # process, which then ends at once and drops an index that it has not finished.
     from cognee.tasks.code_graph import enola_serve
 
     await enola_serve.stop()
