@@ -386,19 +386,89 @@ def get_datasets_router() -> APIRouter:
                 detail="Error creating dataset.",
             ) from error
 
-    @router.delete("")
-    async def delete_all(user: User = Depends(get_authenticated_user)):
+    @router.delete(
+        "",
+        response_model=None,
+        responses={400: {"model": ErrorResponseDTO}, 404: {"model": ErrorResponseDTO}},
+    )
+    async def delete_dataset_by_query(
+        dataset: str | None = Query(
+            default=None,
+            description=(
+                "Name or UUID of the dataset to delete. Required:"
+                " an absent or empty target deletes nothing."
+            ),
+        ),
+        user: User = Depends(get_authenticated_user),
+    ):
         """
-        Delete all user's data.
+        Delete ONE dataset, the one the `dataset` query parameter names.
 
-        This endpoint permanently deletes all datasets that user created and all its associated data.
+        This endpoint permanently deletes the named dataset and all its associated data.
         The user must have delete permissions on the dataset to perform this operation.
+        Deleting by UUID is also available at `DELETE /api/v1/datasets/{dataset_id}`.
+
+        There is no delete-all route: a DELETE without a target is refused
+        and deletes nothing, so a scoped delete can never drop datasets the
+        caller did not name.
+
+        ## Query Parameters
+        - **dataset** (string): Name or UUID of the dataset to delete
 
         ## Response
         No content returned on successful deletion.
-        If no datasets exist for the users, nothing happens.
+
+        ## Error Codes
+        - **400 Bad Request**: `dataset` parameter absent or empty; nothing is deleted
+        - **404 Not Found**: no dataset owned by the user with this name
+        - **401/403 Unauthorized/Forbidden**: UUID unknown, or user lacks delete permission
+        - **500 Internal Server Error**: Error during deletion
+
+        Name lookup is owner-scoped: a dataset shared with delete permission
+        (not owned) resolves by UUID only, through this route or the by-id path.
         """
-        await datasets.delete_all(user)
+        send_telemetry(
+            "Datasets API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": "DELETE /v1/datasets",
+                "cognee_version": cognee_version,
+            },
+        )
+
+        dataset = (dataset or "").strip()
+        if not dataset:
+            logger.warning(
+                "DELETE /v1/datasets refused: no dataset target given, nothing deleted (user %s)",
+                user.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "The `dataset` query parameter is required (name or UUID);"
+                    " an empty target deletes nothing."
+                ),
+            )
+
+        try:
+            dataset_id = UUID(dataset)
+        except ValueError:
+            named_datasets = await get_datasets_by_name([dataset], user.id)
+            if not named_datasets:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Dataset '{dataset}' not found.",
+                )
+            dataset_id = named_datasets[0].id
+
+        logger.info(
+            "DELETE /v1/datasets: deleting dataset %r (id %s) for user %s",
+            dataset,
+            dataset_id,
+            user.id,
+        )
+
+        await datasets.empty_dataset(dataset_id, user)
 
     @router.delete(
         "/{dataset_id}", response_model=None, responses={404: {"model": ErrorResponseDTO}}

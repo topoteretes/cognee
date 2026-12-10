@@ -254,8 +254,13 @@ class CogneeApiClient:
         self._raise_for_status(r)
 
     def datasets_delete_all(self) -> None:
-        r = self._get_client().delete(self._url("/api/v1/datasets/"))
-        self._raise_for_status(r)
+        """Delete every dataset the caller can delete, one by one.
+
+        The server refuses a bare DELETE on the collection (no delete-all
+        route), so enumerate the datasets first and delete each by id.
+        """
+        for dataset in self.datasets_list():
+            self.datasets_delete(dataset["id"])
 
     # -- remember --------------------------------------------------------
 

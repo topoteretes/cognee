@@ -89,10 +89,12 @@ class TestDatasetsEndpoints:
         client.datasets_create("alpha")
         assert http.post.call_args[0][0] == "https://tenant.aws.cognee.ai/api/v1/datasets/"
 
-    def test_datasets_delete_all_uses_trailing_slash(self):
-        client, http = self._client_with_mock(None)
+    def test_datasets_delete_all_deletes_each_dataset_by_id(self):
+        client, http = self._client_with_mock([{"id": "d1", "name": "alpha"}])
         client.datasets_delete_all()
-        assert http.delete.call_args[0][0] == "https://tenant.aws.cognee.ai/api/v1/datasets/"
+        assert [c.args[0] for c in http.delete.call_args_list] == [
+            "https://tenant.aws.cognee.ai/api/v1/datasets/d1",
+        ]
 
 
 class TestHealthProbe:
