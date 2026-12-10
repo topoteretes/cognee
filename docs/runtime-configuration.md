@@ -352,6 +352,9 @@ run cognify. Deletion removes the dataset and its remaining associated data;
 keep the source documents before deleting. This also repairs an old registry
 row whose physical database was never provisioned. Do not infer that a missing
 database was empty from pipeline bookkeeping alone. Shared-schema handlers and
-non-Postgres stores do not perform this extra preflight. Preflight provisioning
-uses the existing dataset queue so first-run creates respect its concurrency
-limit.
+non-Postgres stores do not perform this extra preflight. Only first-time
+provisioning takes a dataset queue slot; existing datasets reach the background
+run handoff without waiting for one. A full dataset delete checks the physical
+Postgres stores afresh and skips per-item graph/vector cleanup if storage is
+missing. It still removes ownership records, files, registry entries and any
+remaining stores. Connection and permission failures still abort deletion.

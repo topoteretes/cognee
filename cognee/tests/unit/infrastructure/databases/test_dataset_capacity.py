@@ -112,6 +112,7 @@ def pg_storage(monkeypatch):
     monkeypatch.setattr(
         preflight, "get_user", AsyncMock(return_value=SimpleNamespace(id=dataset.owner_id))
     )
+    monkeypatch.setattr(preflight, "_existing_dataset_database", AsyncMock(return_value=None))
     monkeypatch.setattr(preflight, "get_or_create_dataset_database", AsyncMock(return_value=row))
     monkeypatch.setattr(
         preflight, "resolve_dataset_database_connection_info", AsyncMock(return_value=row)
@@ -125,7 +126,9 @@ def pg_storage(monkeypatch):
 async def test_shared_graph_vector_database_checked_once_with_stored_location(pg_storage):
     dataset, _row, create = pg_storage
     await preflight.preflight_dataset_storage(dataset)
-    create.assert_awaited_once_with(str(dataset.id), "stored-host", 5432, "owner", "secret")
+    create.assert_awaited_once_with(
+        str(dataset.id), "stored-host", 5432, "owner", "secret", use_cache=True
+    )
     preflight.get_user.assert_awaited_once_with(dataset.owner_id)
 
 
@@ -329,3 +332,21 @@ async def test_preflight_holds_and_releases_queue_slot_on_failure(pg_storage, mo
         await preflight.preflight_dataset_storage(dataset)
     assert not held
     check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_existing_storage_preflight_does_not_wait_for_busy_queue(pg_storage, monkeypatch):
+    import asyncio
+
+    from cognee.infrastructure.databases.dataset_queue.queue import DatasetQueue
+
+    dataset, row, check = pg_storage
+    monkeypatch.setattr(preflight, "_existing_dataset_database", AsyncMock(return_value=row))
+    queue = DatasetQueue(enabled=True, max_concurrent=1)
+    monkeypatch.setattr(
+        "cognee.infrastructure.databases.dataset_queue.dataset_queue", lambda: queue
+    )
+    async with queue.acquire():
+        await asyncio.wait_for(preflight.preflight_dataset_storage(dataset), timeout=0.5)
+    check.assert_awaited_once()
+    preflight.get_or_create_dataset_database.assert_not_awaited()

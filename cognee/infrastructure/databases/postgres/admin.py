@@ -249,17 +249,21 @@ async def ensure_pg_database_exists(
     port: int | str,
     username: str,
     password: str,
+    *,
+    use_cache: bool = True,
 ) -> None:
     """Confirm registered storage without recreating it or acquiring a DDL lock.
 
     Successful checks are memoized per process and invalidated by Cognee's drop
     helper. This is a provisioning preflight, not continuous drift detection:
     later external deletion is reported by the normal store connection path.
-    Missing storage and connection failures are never cached.
+    Missing storage and connection failures are never cached. Deletion uses
+    ``use_cache=False`` to detect storage removed outside this process.
     """
     key = (_direct_host(host), int(port), db_name)
-    if key in _confirmed_databases:
+    if use_cache and key in _confirmed_databases:
         return
+    _confirmed_databases.discard(key)
     engine = create_async_engine(
         _build_maintenance_url(host, port, username, password),
         connect_args=_admin_connect_args(),

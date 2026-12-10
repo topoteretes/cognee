@@ -3,6 +3,7 @@
 from cognee.infrastructure.databases.graph.config import get_graph_config
 from cognee.infrastructure.databases.postgres import ensure_pg_database_exists
 from cognee.infrastructure.databases.utils.get_or_create_dataset_database import (
+    _existing_dataset_database,
     get_or_create_dataset_database,
 )
 from cognee.infrastructure.databases.utils.resolve_dataset_database_connection_info import (
@@ -10,6 +11,7 @@ from cognee.infrastructure.databases.utils.resolve_dataset_database_connection_i
 )
 from cognee.infrastructure.databases.vector import get_vectordb_config
 from cognee.modules.users.methods import get_user
+from cognee.modules.users.models import DatasetDatabase
 
 
 async def preflight_dataset_storage(dataset) -> None:
@@ -35,36 +37,43 @@ async def preflight_dataset_storage(dataset) -> None:
 
     from cognee.infrastructure.databases.dataset_queue import dataset_queue
 
-    # This preflight precedes the normal database context's ensure_slot. Use
-    # the same queue here so first-run CREATEs remain bounded; release on error.
-    async with dataset_queue().acquire():
-        owner = await get_user(dataset.owner_id)
-        row = await get_or_create_dataset_database(dataset.id, owner)
-        row = await resolve_dataset_database_connection_info(row)
-        stores = []
-        if row.graph_dataset_database_handler == "postgres_graph":
-            info = row.graph_database_connection_info
-            stores.append(
-                (
-                    row.graph_database_name,
-                    info["graph_database_host"],
-                    info["graph_database_port"],
-                    info["graph_database_username"],
-                    info["graph_database_password"],
-                )
+    row = await _existing_dataset_database(dataset.id)
+    if row is None:
+        # Only first provisioning competes for a slot. Existing datasets must
+        # reach the background run handoff before waiting on the execution queue.
+        async with dataset_queue().acquire():
+            owner = await get_user(dataset.owner_id)
+            row = await get_or_create_dataset_database(dataset.id, owner)
+    await ensure_dataset_storage_exists(row)
+
+
+async def ensure_dataset_storage_exists(row: DatasetDatabase, *, use_cache: bool = True) -> None:
+    """Check registered per-dataset Postgres stores without creating anything."""
+    row = await resolve_dataset_database_connection_info(row)
+    stores = []
+    if row.graph_dataset_database_handler == "postgres_graph":
+        info = row.graph_database_connection_info
+        stores.append(
+            (
+                row.graph_database_name,
+                info["graph_database_host"],
+                info["graph_database_port"],
+                info["graph_database_username"],
+                info["graph_database_password"],
             )
-        if row.vector_dataset_database_handler == "pgvector":
-            info = row.vector_database_connection_info
-            stores.append(
-                (
-                    row.vector_database_name,
-                    info["host"],
-                    info["port"],
-                    info["username"],
-                    info["password"],
-                )
+        )
+    if row.vector_dataset_database_handler == "pgvector":
+        info = row.vector_database_connection_info
+        stores.append(
+            (
+                row.vector_database_name,
+                info["host"],
+                info["port"],
+                info["username"],
+                info["password"],
             )
-        # Graph and vectors normally share one Neon database. Check it once; never
-        # connect to either store's payload tables simply to check capacity.
-        for name, host, port, username, password in dict.fromkeys(stores):
-            await ensure_pg_database_exists(name, host, port, username, password)
+        )
+    # Graph and vectors normally share one Neon database. Check it once; never
+    # connect to either store's payload tables simply to check capacity.
+    for name, host, port, username, password in dict.fromkeys(stores):
+        await ensure_pg_database_exists(name, host, port, username, password, use_cache=use_cache)
