@@ -99,15 +99,17 @@ async def run_pipeline(
     An async generator: iterate it to drive the runs. Datasets run one after another,
     each under its dataset lock (see ``run_pipeline_per_dataset``), and each yields
     ``PipelineRunStarted`` followed by ``PipelineRunCompleted`` or ``PipelineRunErrored``.
-    With ``incremental_loading`` or ``data_cache`` set, a data item already completed for
-    ``pipeline_name`` in that dataset is skipped, recorded as
-    ``PipelineRunAlreadyCompleted`` in the run's ``data_ingestion_info``.
+    With ``incremental_loading`` or ``data_cache`` set, dataset-wide reads select only
+    pending items. Completed items are absent from ``data_ids`` and ``data_ingestion_info``;
+    a fully completed dataset returns empty lists. Explicitly supplied completed items
+    still produce ``PipelineRunAlreadyCompleted`` entries.
 
     ``datasets`` takes names or ids. Omitted, the run covers every dataset the user may
     write to. A name the user has no dataset for creates that dataset; an unknown
     ``UUID``, or no dataset at all, raises ``DatasetNotFoundError``. ``data`` limits the
     run to those items, and a ``Data`` row or its id (a ``UUID``) selects that row;
-    without it each dataset's run covers all of its rows.
+    without it each dataset covers pending rows when incremental loading or caching is
+    enabled, and all rows otherwise.
     ``llm_config`` and ``embedding_config`` apply inside each dataset's database context.
 
     ``tasks`` is either the task list every data item runs, or a callable
@@ -218,8 +220,9 @@ async def run_pipeline_per_dataset(
     ``Data`` rows in ``data``, given as rows or by id, are read once the lock is held, so
     tasks see each row as it is now, and once however often it was selected. Rows deleted
     meanwhile are dropped, and an id that names no row of the dataset raises (see
-    ``get_selected_dataset_data``). With ``data`` None the run covers every row of the
-    dataset, and an empty list runs over none (an add whose sources had nothing new).
+    ``get_selected_dataset_data``). With ``data`` None the run covers pending rows when
+    incremental loading or caching is enabled, otherwise every row; an empty list runs
+    over none (an add whose sources had nothing new).
     The remaining arguments pass through to ``run_tasks``.
     Callers normally use ``run_pipeline``, which authorizes the user and datasets first.
     """
@@ -231,7 +234,10 @@ async def run_pipeline_per_dataset(
         body_data = (
             await get_selected_dataset_data(dataset.id, data)
             if data is not None
-            else await get_dataset_data(dataset_id=dataset.id)
+            else await get_dataset_data(
+                dataset_id=dataset.id,
+                pending_pipeline=pipeline_name if incremental_loading or data_cache else None,
+            )
         )
 
         # The run always proceeds. Concurrent runs on one dataset are serialized

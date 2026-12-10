@@ -599,8 +599,11 @@ async def cognify(
               PipelineRunInfo with:
                 * ``status`` (``PipelineRunCompleted`` or ``PipelineRunErrored``),
                   ``pipeline_run_id``, ``dataset_id`` and ``dataset_name``
-                * ``data_ingestion_info``: one entry per data item, including items
-                  skipped as ``PipelineRunAlreadyCompleted``; ``data_ids`` lists their ids
+                * ``data_ingestion_info``: one entry per data item the run covered, and
+                  ``data_ids`` lists their ids. Without ``data``, an incremental run
+                  covers only the rows not yet processed, so a fully processed dataset
+                  returns empty lists. Rows passed in ``data`` that were already
+                  processed are listed as ``PipelineRunAlreadyCompleted``
                 * ``error_class`` and ``error_message`` on an errored run
                   (with ``raise_on_error=False``)
                 * ``after_run_error`` on a completed run whose step after the run
