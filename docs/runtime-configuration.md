@@ -335,3 +335,26 @@ For production deployments, review and tighten these settings.
 **Local LLM server times out during ingestion**
 - Issue: cognify sends one extraction call per chunk at once, so a serial server (Ollama, llama.cpp, a small vLLM deployment) queues them until callers time out and retry. The RPM limiter does not help: it limits how many calls start per interval, not how many are running
 - Solution: set `LLM_MAX_CONCURRENT_REQUESTS` to what the server runs in parallel (Ollama's `OLLAMA_NUM_PARALLEL`), usually 1 to 4. It applies per model and per process, so N workers can send N times that
+
+With the `postgres_graph` / `pgvector` database-per-dataset handlers, write
+pipelines check their physical storage before creating a run. Neon's
+`databases limit exceeded` refusal is a `DatasetDatabaseLimitError` (HTTP 409),
+with guidance to reuse a dataset, remove unneeded datasets or request more
+capacity. Other SQL errors keep their original types. Missing registered physical
+databases raise `DatasetStorageMissingError` (HTTP 409); they are never silently
+recreated as empty stores. Retrying or adding under the same dataset name still
+addresses the same registry row and cannot repair it.
+
+To recover, contact support to restore the missing storage. If you have the
+original source documents and choose to rebuild instead, delete the broken
+dataset (`DELETE /api/v1/datasets/{dataset_id}`), add those documents again, and
+run cognify. Deletion removes the dataset and its remaining associated data;
+keep the source documents before deleting. This also repairs an old registry
+row whose physical database was never provisioned. Do not infer that a missing
+database was empty from pipeline bookkeeping alone. Shared-schema handlers and
+non-Postgres stores do not perform this extra preflight. Only first-time
+provisioning takes a dataset queue slot; existing datasets reach the background
+run handoff without waiting for one. A full dataset delete checks the physical
+Postgres stores afresh and skips per-item graph/vector cleanup if storage is
+missing. It still removes ownership records, files, registry entries and any
+remaining stores. Connection and permission failures still abort deletion.

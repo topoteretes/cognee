@@ -276,5 +276,12 @@ async def run_pipeline_per_dataset(
             await get_dataset_lock(dataset.id),
             aclosing(drive_marking_held(dataset.id, body)) as source,
         ):
+            # Only the outermost run provisions/checks storage. Nested runs reuse
+            # its lock and preflight, before any payload read or run ID is emitted.
+            from cognee.infrastructure.databases.utils.preflight_dataset_storage import (
+                preflight_dataset_storage,
+            )
+
+            await preflight_dataset_storage(dataset)
             async for run_info in source:
                 yield run_info
