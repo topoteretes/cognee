@@ -20,7 +20,6 @@ from tenacity import (
     before_sleep_log,
     retry,
     retry_if_not_exception_type,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
@@ -38,6 +37,9 @@ from cognee.infrastructure.databases.vector.embeddings.fastembed_models import (
 from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     init_input_limit,
     sane_limit,
+)
+from cognee.infrastructure.databases.vector.embeddings.retry_config import (
+    embedding_retry_stop_condition,
 )
 from cognee.infrastructure.databases.vector.embeddings.utils import (
     count_input_tokens,
@@ -209,7 +211,7 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
 
     @observe(as_type="embeddings")
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(8, 128),
         retry=retry_if_not_exception_type(
             (

@@ -60,6 +60,18 @@ setting does not cap process RAM: SQLite storage, parsed rows and document batch
 consume memory, and concurrent retrievals each own a separate store. The 256 MB batching
 budget and token and result-row limits are independent of this threshold.
 
+In a query over the store, `norm()` folds case and accents, and `LIKE` and
+`words()` read a space, hyphen, dash, slash or underscore between two letters or
+digits as the same thing, so `'%long term%'` also finds `long-term`. A separator
+anywhere else stays itself (`A-`, `-5`), and so does a pattern used with `ESCAPE`.
+
+When a question needs the text read and the dataset is larger than
+`context_tokens`, the parts most similar to the question fill one prompt of
+`retriever_specific_config["reading_tokens"]`. Unset, that is half of
+the input limit litellm lists for the configured model, and `12,000` when litellm
+lists none (a self-hosted model, a deployment name). Set it when the model's server
+runs with a smaller context than the model's own (Ollama's `num_ctx`).
+
 ## The contract
 
 All retrievers subclass `BaseRetriever` (`base_retriever.py`) and implement three

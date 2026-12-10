@@ -562,13 +562,14 @@ The MCP content remains a single `TextContent` block. Text consumers can separat
 line one from the unchanged body with `text.partition("\n")`. Machine consumers
 can read `content[0]._meta["cognee/memory"]`, containing `count` and `state`.
 
-`state` is one of four values, one per action a caller can take:
+`state` is one of five values, one per action a caller can take:
 
 | state | meaning |
 | --- | --- |
 | `found` | memory contributed; `count` is how many entries |
 | `indexing` | ingestion is still running — retry shortly |
 | `build_failed` | ingestion failed — check `cognify_status` |
+| `ambiguous` | a `code_query` name matches several code nodes — call `explore` again with a listed candidate's `id` |
 | `none` | nothing to return |
 
 `indexing` additionally carries `completed`/`total` when the pipeline reports
