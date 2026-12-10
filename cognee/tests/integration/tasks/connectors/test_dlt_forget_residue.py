@@ -19,6 +19,7 @@ import pytest
 import pytest_asyncio
 
 import cognee
+from cognee.infrastructure.databases.relational import get_relational_config
 from cognee.tasks.ingestion.connectors import onenote_source
 from cognee.tests.unit.tasks.connectors.fake_onenote import Graph
 
@@ -77,6 +78,12 @@ async def backend(request, tmp_path, monkeypatch):
     monkeypatch.setenv("COGNEE_SKIP_CONNECTION_TEST", "true")
     cognee.config.data_root_directory(str(tmp_path / "data"))
     cognee.config.system_root_directory(str(tmp_path / "system"))
+    # Put back afterwards: a later test would otherwise connect to the dropped database.
+    relational_config = get_relational_config()
+    configured = {
+        key: getattr(relational_config, key)
+        for key in ("db_provider", "db_host", "db_port", "db_username", "db_password", "db_name")
+    }
     database = None
     if request.param == "postgres":
         # CI sets TEST_POSTGRES_HOST: a missing driver there must fail, not skip the half.
@@ -114,6 +121,7 @@ async def backend(request, tmp_path, monkeypatch):
         # Staging databases are named after dataset ids, which the prune just deleted.
         for staging_db in await _pg_staging_databases() - staging_before:
             await _pg_admin(f'drop database if exists "{staging_db}" with (force)')
+    cognee.config.set_relational_db_config(configured)
 
 
 def _is_sqlite(path: Path) -> bool:

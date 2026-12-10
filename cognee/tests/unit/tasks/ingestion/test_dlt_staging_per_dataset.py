@@ -11,7 +11,6 @@ from uuid import UUID
 
 import pytest
 
-from cognee.tasks.ingestion.create_dlt_source import create_dlt_source_from_csv
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_SOURCE_ATTR,
     PIPELINE_SCOPE_ATTR,
@@ -22,16 +21,18 @@ from cognee.tasks.ingestion.exceptions.exceptions import InvalidDLTArgumentError
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
 
 ALICE = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-MALLORY = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+BOB = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
 
 
-def _csv(tmp_path, owner: str, rows: list[str]):
-    """``customers.csv`` of one owner: both owners use the same file name."""
-    folder = tmp_path / owner
-    folder.mkdir()
-    path = folder / "customers.csv"
-    path.write_text("id,name\n" + "\n".join(rows) + "\n")
-    return create_dlt_source_from_csv(str(path), source_name="customers")
+def _customers(rows: list[dict]):
+    """A ``customers`` table of one owner: both owners use the same table name."""
+    dlt = pytest.importorskip("dlt")
+
+    @dlt.resource(name="customers", primary_key="id")
+    def customers():
+        yield from rows
+
+    return customers()
 
 
 def _cursor_source(dlt, emitted: list):
@@ -56,21 +57,21 @@ def _cursor_source(dlt, emitted: list):
 async def test_a_same_named_dataset_never_reads_another_owners_rows(
     staging, tmp_path, write_disposition
 ):
-    """Two owners' same-named CSVs in same-named datasets each read back only their own rows."""
+    """Two owners' same-named tables in same-named datasets each read back only their own rows."""
     await ingest.ingest_dlt_source(
-        _csv(tmp_path, "alice", ["1,Alice secret"]), "main_dataset", ALICE, primary_key="id"
+        _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
     )
 
     rows = await ingest.ingest_dlt_source(
-        _csv(tmp_path, "mallory", ["2,Mallory"]),
+        _customers([{"id": 2, "name": "Bob"}]),
         "main_dataset",
-        MALLORY,
+        BOB,
         primary_key="id",
         write_disposition=write_disposition,
     )
 
-    assert [row.row_data["name"] for row in rows] == ["Mallory"]
-    assert {row.dlt_db_name for row in rows} == {f"dlt_database_{MALLORY.hex}"}
+    assert [row.row_data["name"] for row in rows] == ["Bob"]
+    assert {row.dlt_db_name for row in rows} == {f"dlt_database_{BOB.hex}"}
 
 
 @pytest.mark.asyncio
@@ -94,16 +95,16 @@ async def test_dropping_a_dataset_keeps_a_same_named_datasets_staging_and_cursor
         return [row.row_data["id"] for row in rows]
 
     assert await sync(ALICE) == ["1"]
-    assert await sync(MALLORY) == ["1"]
+    assert await sync(BOB) == ["1"]
     assert emitted == ["full", "full"]  # each dataset has its own cursor
 
     await ingest.drop_dlt_dataset(ALICE)
 
     pipelines = tmp_path / "pipelines"
     assert not (pipelines / pipeline_name_for_scope("pages", ALICE)).exists()
-    assert (pipelines / pipeline_name_for_scope("pages", MALLORY)).exists()
+    assert (pipelines / pipeline_name_for_scope("pages", BOB)).exists()
     assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
-    assert await sync(MALLORY) == ["1"]
+    assert await sync(BOB) == ["1"]
     assert emitted == ["full", "full"]
 
 
@@ -121,14 +122,14 @@ async def test_staging_written_under_the_dataset_name_is_never_read(staging, tmp
     before = legacy.read_bytes()
 
     rows = await ingest.ingest_dlt_source(
-        _csv(tmp_path, "mallory", ["2,Mallory"]),
+        _customers([{"id": 2, "name": "Bob"}]),
         "main_dataset",
-        MALLORY,
+        BOB,
         primary_key="id",
         write_disposition="append",
     )
 
-    assert [row.row_data["name"] for row in rows] == ["Mallory"]
+    assert [row.row_data["name"] for row in rows] == ["Bob"]
     assert legacy.read_bytes() == before
 
 
@@ -138,7 +139,7 @@ async def test_staging_without_a_dataset_id_is_refused(staging, tmp_path, datase
     """No name-keyed path is left: a caller without the dataset's id stages nothing."""
     with pytest.raises(InvalidDLTArgumentError):
         await ingest.ingest_dlt_source(
-            _csv(tmp_path, "alice", ["1,Alice"]), "main_dataset", dataset_id
+            _customers([{"id": 1, "name": "Alice"}]), "main_dataset", dataset_id
         )
     assert not list(tmp_path.glob("dlt_database_*"))
 
