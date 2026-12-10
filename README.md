@@ -72,7 +72,7 @@
 </table>
 </div>
 
-📄 Read the research paper: [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) — Markovic et al., 2025
+📄 Read the research: [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410) — Santi et al., 2026 · [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) — Markovic et al., 2025
 
 ## When to use Cognee
 
@@ -297,7 +297,7 @@ The [BEAM evaluation](cognee/eval_framework/beam/REPORT.md) measures conversatio
 
 The two settings use different conversations, ingestion models, and retrieval-selection procedures. Read the [methodology, models, limitations, and reproduction instructions](cognee/eval_framework/beam/REPORT.md) before comparing these scores with other systems. The report also documents the remaining reproduction gap for the distributed 10M ingestion.
 
-For the research behind Cognee's graph/LLM interface, see [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) (Markovic et al., 2025).
+For the research behind Cognee's retrieval, see [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410) (Santi et al., 2026), which folds graph structure into the embeddings offline so vector search recovers evidence linked through intermediate entities without touching the graph at query time, and [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) (Markovic et al., 2025) on the graph/LLM interface.
 
 ## Latest News
 
@@ -320,7 +320,21 @@ We're committed to fostering an inclusive and respectful community. Read our [Co
 
 ## Research & Citation
 
-We recently published a research paper on optimizing knowledge graphs for LLM reasoning:
+Two papers describe the research behind Cognee. The first folds graph structure into embeddings so plain vector search finds evidence linked through intermediate entities:
+
+```bibtex
+@misc{santi2026graphfreeretrieval,
+      title={Graph-free Retrieval with Graph-Modified Embeddings},
+      author={Federica Santi and Vasilije Markovic and Daniel Scott and Lazar Obradovic},
+      year={2026},
+      eprint={2610.18410},
+      archivePrefix={arXiv},
+      primaryClass={cs.IR},
+      url={https://arxiv.org/abs/2610.18410},
+}
+```
+
+The second is on optimizing knowledge graphs for LLM reasoning:
 
 ```bibtex
 @misc{markovic2025optimizinginterfaceknowledgegraphs,
