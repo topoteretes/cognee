@@ -15,6 +15,7 @@ from cognee.infrastructure.llm.exceptions import (
 )
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import render_prompt
+from cognee.modules.engine.utils.temporal_hints import TemporalHints
 from cognee.shared.llm_graph_model import (
     content_graph_to_data_point,
     datapoint_model_to_basemodel,
@@ -25,13 +26,13 @@ async def extract_content_graph(
     content: str,
     response_model: type[BaseModel],
     custom_prompt: str | None = None,
-    temporal_hints: list[str] | None = None,
+    temporal_hints: TemporalHints | None = None,
     **kwargs: Any,
 ) -> BaseModel:
     """Extract a graph from ``content`` with one structured-output LLM call.
 
-    ``temporal_hints`` are rendered into the default graph prompt's
-    TEMPORAL_NORMALIZATION_HINTS block (see ``engine/utils/temporal_hints.py``).
+    ``temporal_hints`` are rendered into the default graph prompt's DATE_HINTS and
+    POSSIBLE_YEAR_CONTEXT blocks (see ``engine/utils/temporal_hints.py``).
     A ``custom_prompt`` is sent verbatim and receives no hints.
     ``GRAPH_EXTRACTION_REASONING_EFFORT`` is sent as ``reasoning_effort`` on this call
     only; a ``reasoning_effort`` kwarg wins. A model litellm will not send it to raises
@@ -62,8 +63,11 @@ async def extract_content_graph(
         else:
             base_directory = None
 
+        hints = temporal_hints or TemporalHints()
         system_prompt = render_prompt(
-            prompt_path, {"temporal_hints": temporal_hints or []}, base_directory=base_directory
+            prompt_path,
+            {"date_hints": hints.date_hints, "year_context": hints.year_context},
+            base_directory=base_directory,
         )
 
     simplified_response_model = response_model
