@@ -150,3 +150,73 @@ async def test_single_s3_object_keeps_per_item_behavior(s3_pipeline):
     resolved = await resolve_data_directories(["s3://bucket/repo/main.py"])
 
     assert resolved == ["s3://bucket/repo/main.py"]
+
+
+async def test_s3_prefix_with_project_in_a_top_level_subdirectory(s3_pipeline, tmp_path):
+    """The GitHub-zip layout: no marker at the prefix root, one top-level
+    subdirectory is a project — it resolves as a repo, the rest stays flat."""
+    src = tmp_path / "src"
+    extract = src / "extract"
+    repo = extract / "myrepo-main"
+    repo.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    (repo / "main.py").write_text("def main():\n    pass\n")
+    (extract / "NOTES.md").write_text("# loose file at the prefix root\n")
+
+    repos_root = s3_pipeline(
+        FakeS3FileSystem(
+            bucket="bucket",
+            source_root=src,
+            keys=[
+                "extract/NOTES.md",
+                "extract/myrepo-main/pyproject.toml",
+                "extract/myrepo-main/main.py",
+            ],
+        )
+    )
+
+    resolved = await resolve_data_directories(["s3://bucket/extract"])
+
+    manifest, *rest = resolved
+    assert isinstance(manifest, DataItem)
+    assert manifest.label == "code_repo:myrepo-main"
+    assert manifest.system_metadata["source"] == "code_repo"
+    repo_dir = Path(manifest.system_metadata["repo_path"])
+    assert repo_dir == repos_root / "s3" / "bucket" / "extract" / "myrepo-main"
+    assert (repo_dir / "pyproject.toml").is_file()
+    # The file outside the detected project keeps the flat per-item behavior.
+    assert rest == ["s3://bucket/extract/NOTES.md"]
+
+
+async def test_s3_prefix_with_projects_in_several_top_level_subdirectories(s3_pipeline, tmp_path):
+    src = tmp_path / "src"
+    repos = src / "repos"
+    for name, marker in (("repo_a", "pyproject.toml"), ("repo_b", "package.json")):
+        repo = repos / name
+        repo.mkdir(parents=True)
+        (repo / marker).write_text("{}\n")
+        (repo / f"{name}.py").write_text("x = 1\n")
+
+    s3_pipeline(
+        FakeS3FileSystem(
+            bucket="bucket",
+            source_root=src,
+            keys=[
+                "repos/repo_a/pyproject.toml",
+                "repos/repo_a/repo_a.py",
+                "repos/repo_b/package.json",
+                "repos/repo_b/repo_b.py",
+            ],
+        )
+    )
+
+    resolved = await resolve_data_directories(["s3://bucket/repos"])
+
+    # Each project subdir resolves as its own repo; nothing is left over.
+    assert all(isinstance(item, DataItem) for item in resolved)
+    assert [item.label for item in resolved] == ["code_repo:repo_a", "code_repo:repo_b"]
+    assert {Path(item.system_metadata["repo_path"]).name for item in resolved} == {
+        "repo_a",
+        "repo_b",
+    }
+
