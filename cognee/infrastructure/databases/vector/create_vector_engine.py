@@ -1,6 +1,7 @@
 import inspect
 import os
 from numbers import Number
+from urllib.parse import quote
 
 from cognee.infrastructure.databases.check_database_location import (
     ensure_database_location_allowed,
@@ -201,7 +202,8 @@ def _create_vector_engine(
                 vector_db_name = get_relational_config().db_name
 
             connection_string: str = (
-                f"postgresql+asyncpg://{vector_db_username}:{vector_db_password}"
+                f"postgresql+asyncpg://{quote(vector_db_username, safe='')}"
+                f":{quote(vector_db_password, safe='')}"
                 f"@{vector_db_host}:{vector_db_port}/{vector_db_name}"
             )
         else:
@@ -213,7 +215,8 @@ def _create_vector_engine(
                 and vector_db_name
             ):
                 connection_string: str = (
-                    f"postgresql+asyncpg://{vector_db_username}:{vector_db_password}"
+                    f"postgresql+asyncpg://{quote(vector_db_username, safe='')}"
+                    f":{quote(vector_db_password, safe='')}"
                     f"@{vector_db_host}:{vector_db_port}/{vector_db_name}"
                 )
             else:
@@ -238,7 +241,8 @@ def _create_vector_engine(
                     raise OSError("Missing required pgvector credentials!")
 
                 connection_string: str = (
-                    f"postgresql+asyncpg://{db_username}:{db_password}"
+                    f"postgresql+asyncpg://{quote(db_username, safe='')}"
+                    f":{quote(db_password, safe='')}"
                     f"@{db_host}:{db_port}/{db_name}"
                 )
 

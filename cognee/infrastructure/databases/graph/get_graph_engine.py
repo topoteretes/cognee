@@ -3,6 +3,7 @@
 import inspect
 import os
 from numbers import Number
+from urllib.parse import quote
 
 from cognee.infrastructure.databases.check_database_location import (
     ensure_database_location_allowed,
@@ -399,7 +400,8 @@ def _create_graph_engine(
                 raise OSError("Missing required Postgres graph credentials.")
 
             connection_string: str = (
-                f"postgresql+asyncpg://{graph_database_username}:{graph_database_password}"
+                f"postgresql+asyncpg://{quote(graph_database_username, safe='')}"
+                f":{quote(graph_database_password, safe='')}"
                 f"@{graph_database_host}:{graph_database_port}/{graph_database_name}"
             )
         else:
@@ -411,7 +413,8 @@ def _create_graph_engine(
                 and graph_database_name
             ):
                 connection_string: str = (
-                    f"postgresql+asyncpg://{graph_database_username}:{graph_database_password}"
+                    f"postgresql+asyncpg://{quote(graph_database_username, safe='')}"
+                    f":{quote(graph_database_password, safe='')}"
                     f"@{graph_database_host}:{graph_database_port}/{graph_database_name}"
                 )
             else:
@@ -435,7 +438,8 @@ def _create_graph_engine(
                     raise OSError("Missing required Postgres graph credentials!")
 
                 connection_string: str = (
-                    f"postgresql+asyncpg://{db_username}:{db_password}"
+                    f"postgresql+asyncpg://{quote(db_username, safe='')}"
+                    f":{quote(db_password, safe='')}"
                     f"@{db_host}:{db_port}/{db_name}"
                 )
 
