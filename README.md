@@ -57,8 +57,6 @@
   <a href="https://www.readme-i18n.com/topoteretes/cognee?lang=zh">中文</a>
   </p>
 
-<p><sub>The Cognee plugin gives Claude Code a memory. Auto-ontology is how that memory stays organised, so the plugin can see where the agent goes wrong and correct it.</sub></p>
-
 <table align="center" width="100%">
   <tr>
     <!-- Column widths match the GIF shapes (3:1 and 16:9) so both render at the same height. -->
