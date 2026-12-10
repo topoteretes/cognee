@@ -551,7 +551,7 @@ async def run_tasks(
                         PIPELINE_RUN_ERRORED,
                         user,
                         additional_properties=telemetry_properties
-                        | telemetry_exception_properties(error),
+                        | telemetry_exception_properties(root_error),
                     )
 
                 await log_pipeline_run_error(

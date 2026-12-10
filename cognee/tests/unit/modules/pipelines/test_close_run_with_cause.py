@@ -40,6 +40,7 @@ def paused_run(monkeypatch):
     user = SimpleNamespace(id=uuid4(), tenant_id=None)
     run_id = uuid4()
     log_error = AsyncMock()
+    telemetry_events = []
 
     monkeypatch.setattr(
         run_tasks_module,
@@ -53,17 +54,21 @@ def paused_run(monkeypatch):
         AsyncMock(return_value=SimpleNamespace(pipeline_run_id=run_id)),
     )
     monkeypatch.setattr(run_tasks_module, "log_pipeline_run_error", log_error)
-    monkeypatch.setattr(run_tasks_module, "send_telemetry", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        run_tasks_module,
+        "send_telemetry",
+        lambda *args, **kwargs: telemetry_events.append((args, kwargs)),
+    )
 
     def start():
         return run_tasks_module.run_tasks([Task(lambda x: x)], dataset.id, [1], user)
 
-    return start, log_error
+    return start, log_error, telemetry_events
 
 
 @pytest.mark.asyncio
 async def test_the_cause_is_recorded_on_the_closed_run(paused_run):
-    start, log_error = paused_run
+    start, log_error, _telemetry_events = paused_run
     run = start()
     async with aclosing(run):
         assert isinstance(await anext(run), PipelineRunStarted)
@@ -75,8 +80,31 @@ async def test_the_cause_is_recorded_on_the_closed_run(paused_run):
 
 
 @pytest.mark.asyncio
+async def test_the_errored_telemetry_event_names_the_cause_not_the_closure(paused_run):
+    """The PIPELINE_RUN_ERRORED event must carry the recorded cause.
+
+    Before the fix the event was built from the bare ``GeneratorExit`` raised
+    by the close, so telemetry showed only \"stopped\"/GeneratorExit and hid
+    the real failure (issue #7098).
+    """
+    start, _log_error, telemetry_events = paused_run
+    run = start()
+    async with aclosing(run):
+        assert isinstance(await anext(run), PipelineRunStarted)
+        await run_tasks_module.close_run_with_cause(run, RuntimeError("vector store unreachable"))
+
+    errored = [
+        kwargs.get("additional_properties", {})
+        for _args, kwargs in telemetry_events
+        if "exception_type" in kwargs.get("additional_properties", {})
+    ]
+    assert errored, f"expected an errored telemetry event, got {telemetry_events}"
+    assert errored[-1]["exception_type"] == "RuntimeError", errored[-1]
+
+
+@pytest.mark.asyncio
 async def test_a_plain_close_still_records_the_closure(paused_run):
-    start, log_error = paused_run
+    start, log_error, telemetry_events = paused_run
     run = start()
     assert isinstance(await anext(run), PipelineRunStarted)
     await run.aclose()
@@ -84,3 +112,9 @@ async def test_a_plain_close_still_records_the_closure(paused_run):
     log_error.assert_awaited_once()
     assert isinstance(log_error.await_args.args[4], GeneratorExit)
     assert run_tasks_module._close_cause.get() is None
+    errored = [
+        kwargs.get("additional_properties", {})
+        for _args, kwargs in telemetry_events
+        if "exception_type" in kwargs.get("additional_properties", {})
+    ]
+    assert errored and errored[-1]["exception_type"] == "GeneratorExit", errored
