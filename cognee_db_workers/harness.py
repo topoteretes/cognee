@@ -111,6 +111,20 @@ class SubprocessTransportError(RuntimeError):
     """
 
 
+class RemoteWorkerError(RuntimeError):
+    """An application error raised inside the worker whose exception could
+    not be pickled back to the parent.
+
+    ``remote_type`` carries the worker-side class name so callers and
+    telemetry can classify the failure instead of receiving a bare
+    ``RuntimeError``. The message remains the worker's formatted traceback.
+    """
+
+    def __init__(self, message: str, remote_type: str | None = None):
+        self.remote_type = remote_type
+        super().__init__(message)
+
+
 @dataclass
 class Request:
     op: int
@@ -134,6 +148,9 @@ class Response:
     new_handle_id: int | None = None
     error: str | None = None
     exception: BaseException | None = None
+    # Worker-side class name, kept even when ``exception`` is None because
+    # the exception itself could not be pickled.
+    exception_type: str | None = None
 
 
 @dataclass
@@ -515,7 +532,13 @@ def run_worker_loop(
         resp_q.put(Response(result=_READY_SENTINEL))
     except Exception as e:
         logger.debug("Giving up after error in run_worker_loop", exc_info=True)
-        resp_q.put(Response(error=traceback.format_exc(), exception=_safe_pickle_exception(e)))
+        resp_q.put(
+            Response(
+                error=traceback.format_exc(),
+                exception=_safe_pickle_exception(e),
+                exception_type=type(e).__name__,
+            )
+        )
         return
 
     pending: set[asyncio.Task] = set()
@@ -534,6 +557,7 @@ def run_worker_loop(
                 request_id=rid,
                 error=traceback.format_exc(),
                 exception=_safe_pickle_exception(e),
+                exception_type=type(e).__name__,
             )
         )
 
@@ -1269,7 +1293,7 @@ class SubprocessSession:
                 resp.exception.add_note(f"Remote subprocess traceback:\n{resp.error}")
             raise resp.exception
         if resp.error:
-            raise RuntimeError(resp.error)
+            raise RemoteWorkerError(resp.error, resp.exception_type)
         return resp
 
     def _check_alive(self) -> None:
