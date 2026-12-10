@@ -94,31 +94,15 @@ uv pip install cognee
 
 ### Step 2: Add your LLM API key
 
-Cognee uses an LLM to extract entities and relationships from your data and to generate answers. OpenAI is the default. Put the key in a `.env` file in the directory you run from:
+Create a `.env` file in the directory you run from and add your key. OpenAI is the default:
 
 ```bash
-# 1. Create the file. From a clone of this repository, start from the template:
-cp .env.template .env
-# or, in your own project, create it by hand:
-touch .env
-```
-
-```bash
-# 2. Add the key (.env). Uncomment the next two lines to use another model or provider.
 LLM_API_KEY="your_openai_api_key"
-#LLM_MODEL="openai/gpt-6-luna"
-#LLM_PROVIDER="openai"
 ```
 
-Cognee loads the `.env` file when it is imported. It looks in the working directory and its parents up to the project root (the nearest folder with a `.git` or `pyproject.toml`), or at the path in `COGNEE_ENV_FILE` if you set one. Values in the file win over variables already in your shell. The [template](https://github.com/topoteretes/cognee/blob/main/.env.template) documents every setting; the quick-start section at its top is all you need here.
+Cognee reads `.env` on import, from the working directory or any parent. Or export `LLM_API_KEY` in your shell instead.
 
-If you would rather not use a file, set the variable in the shell before you run:
-
-```bash
-export LLM_API_KEY="your_openai_api_key"
-```
-
-Any provider works: Anthropic, Gemini, Azure OpenAI, AWS Bedrock, Ollama, OpenRouter and other OpenAI-compatible endpoints. See [installation](https://docs.cognee.ai/getting-started/installation), [LLM providers](https://docs.cognee.ai/setup-configuration/llm-providers), or [local Ollama models](https://docs.cognee.ai/guides/local-ollama).
+Any provider works: Anthropic, Gemini, Azure OpenAI, AWS Bedrock, Ollama, OpenRouter and other OpenAI-compatible endpoints. See [LLM providers](https://docs.cognee.ai/setup-configuration/llm-providers) and the full [`.env.template`](https://github.com/topoteretes/cognee/blob/main/.env.template).
 
 ### Step 3: Run the pipeline
 
