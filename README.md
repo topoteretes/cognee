@@ -57,9 +57,18 @@
   <a href="https://www.readme-i18n.com/topoteretes/cognee?lang=zh">中文</a>
   </p>
 
-<p align="center">
-  <img src="assets/cognee-demo.gif" alt="Cognee Demo" width="80%" />
-</p>
+<table align="center" width="100%">
+  <tr>
+    <td width="50%" valign="top" align="center">
+      <img src="assets/cognee-demo.gif" alt="Claude alone next to Claude with Cognee memory, answering the same prompt" width="100%" />
+      <br /><sub><b>Claude alone vs. Claude with Cognee memory</b></sub>
+    </td>
+    <td width="50%" valign="top" align="center">
+      <img src="assets/auto-ontology-demo.gif" alt="The Cognee graph before and after an auto-ontology change proposed in the ontology editor" width="100%" />
+      <br /><sub><b>Auto-ontology informs your agent about its behaviour</b></sub>
+    </td>
+  </tr>
+</table>
 </div>
 
 📄 Read the research paper: [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) — Markovic et al., 2025
@@ -69,17 +78,6 @@
 - **Build a Company Brain.** Bring documentation, conversations, tickets, code, and agent work into shared memory. Help your team and agents connect a decision to the discussion and implementation behind it. [Explore Company Brain](https://www.cognee.ai/company-brain).
 - **Give agents memory across runs.** Retain project context, past decisions, fixes, and learned rules. Distill useful session lessons into durable knowledge that another session can retrieve. [Connect your agent](#connect-your-agent).
 - **Ground agents in your domain.** Structure memory around the entities and relationships your application needs, with custom data models and ontologies. [Explore ontologies](https://docs.cognee.ai/guides/ontology-support).
-
-## Choose your starting point
-
-| I want to… | Start here |
-| --- | --- |
-| Build and query memory with an LLM | [Quickstart](#quickstart) |
-| Try Cognee for free, with no API key | [Free local alternative](#free-alternative-run-without-an-api-key) |
-| See a prebuilt graph without installing models | [Bundled demo](#explore-the-bundled-demo) |
-| Give an existing agent memory | [Plugins and MCP](#connect-your-agent) |
-| Run Cognee on my infrastructure | [Deployment options](#deploy-cognee) |
-| Use a managed service | [Cognee Cloud](https://docs.cognee.ai/cognee-cloud/overview) |
 
 ## Quickstart
 
