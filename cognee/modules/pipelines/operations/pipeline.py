@@ -217,8 +217,9 @@ async def run_pipeline_per_dataset(
 
     ``Data`` rows in ``data``, given as rows or by id, are read once the lock is held, so
     tasks see each row as it is now, and once however often it was selected. Rows deleted
-    meanwhile are dropped, and an id that names no row of the dataset raises; without
-    ``data`` the run covers every row of the dataset (see ``get_selected_dataset_data``).
+    meanwhile are dropped, and an id that names no row of the dataset raises (see
+    ``get_selected_dataset_data``). With ``data`` None the run covers every row of the
+    dataset, and an empty list runs over none (an add whose sources had nothing new).
     The remaining arguments pass through to ``run_tasks``.
     Callers normally use ``run_pipeline``, which authorizes the user and datasets first.
     """
@@ -229,7 +230,7 @@ async def run_pipeline_per_dataset(
         # Read under the dataset lock, so the run sees each selected row as it is now.
         body_data = (
             await get_selected_dataset_data(dataset.id, data)
-            if data
+            if data is not None
             else await get_dataset_data(dataset_id=dataset.id)
         )
 
