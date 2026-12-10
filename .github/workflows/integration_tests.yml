@@ -177,6 +177,9 @@ jobs:
           python-version: '3.11.x'
           extra-dependencies: "scraping"
 
+      - name: Install Chromium for the real browser boundary tests
+        run: uv run python -m playwright install --with-deps chromium
+
       - name: Run Web Integration Tests
         run: uv run pytest cognee/tests/integration/web_url_crawler/
 
