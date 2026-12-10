@@ -36,7 +36,7 @@ async def _staging_exists(kind: str, system_root, dataset_id: uuid.UUID) -> bool
 @pytest.mark.asyncio
 async def test_same_named_datasets_stage_apart_and_drop_apart(backend, tmp_path):  # noqa: F811
     kind, system_root, _ = backend
-    alice, mallory = uuid.uuid4(), uuid.uuid4()
+    alice, bob = uuid.uuid4(), uuid.uuid4()
 
     async def add_customers(owner: str, dataset_id: uuid.UUID, row: str):
         folder = tmp_path / owner
@@ -52,23 +52,21 @@ async def test_same_named_datasets_stage_apart_and_drop_apart(backend, tmp_path)
         return [(row.table_name.split(".")[-1], row.row_data["name"]) for row in rows]
 
     try:
-        assert await add_customers("alice", alice, "1,Alice secret") == [
-            ("customers", "Alice secret")
-        ]
-        assert await add_customers("mallory", mallory, "2,Mallory") == [("customers", "Mallory")]
+        assert await add_customers("alice", alice, "1,Alice") == [("customers", "Alice")]
+        assert await add_customers("bob", bob, "2,Bob") == [("customers", "Bob")]
 
         await drop_dlt_dataset(alice)
 
         assert not await _staging_exists(kind, system_root, alice)
-        assert await _staging_exists(kind, system_root, mallory)
-        # Mallory's staged rows are still there: an append adds to them.
-        assert await add_customers("mallory", mallory, "3,Mallory again") == [
-            ("customers", "Mallory"),
-            ("customers", "Mallory again"),
+        assert await _staging_exists(kind, system_root, bob)
+        # Bob's staged rows are still there: an append adds to them.
+        assert await add_customers("bob", bob, "3,Bob again") == [
+            ("customers", "Bob"),
+            ("customers", "Bob again"),
         ]
     finally:
         await drop_dlt_dataset(alice)
-        await drop_dlt_dataset(mallory)
+        await drop_dlt_dataset(bob)
 
 
 @pytest.mark.asyncio
