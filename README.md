@@ -157,33 +157,7 @@ No LLM key? Cognee still builds and searches memory, using small models that run
 uv pip install "cognee[gliner]"
 ```
 
-With no `LLM_API_KEY` set, the same `remember` and `recall` calls extract the graph with the local GLiNER model and embed with a local embedding model. Both download on first use.
-
-```python
-import asyncio
-
-import cognee
-
-
-async def main():
-    # Extract a knowledge graph and embed the text with local models.
-    await cognee.remember(
-        "Marie Curie was born in Warsaw and worked at the University of Paris.",
-        dataset_name="local_quickstart",
-    )
-
-    # Retrieve the matching source text; no LLM generates an answer.
-    results = await cognee.recall(
-        "Where was Marie Curie born?",
-        datasets=["local_quickstart"],
-    )
-    for result in results:
-        print(result)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
+Then skip Step 2 and run the Step 3 code as it is. With no `LLM_API_KEY` set, the same `remember` and `recall` calls extract the graph with the local GLiNER model and embed with a local embedding model; both download on first use. The one visible difference: `recall` returns the matching passages instead of a generated answer.
 
 What you get without a key: text ingestion, graph extraction, retrieval of the matching passages, and session storage. LLM-dependent improvement stages skip automatically. What needs a key: generated answers, and media that requires a vision or transcription model. Add `LLM_API_KEY` at any time to switch to the full pipeline.
 
