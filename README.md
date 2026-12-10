@@ -59,16 +59,17 @@
 
 <p align="center">
   <img src="assets/cognee-plugin-demo.gif" alt="A Claude Code session where the Cognee plugin surfaces a colleague's conflicting change to send_batch and a Queue rule from the ontology before the change ships" width="100%" />
-  <br /><sub><b>1. With the Cognee plugin, Claude Code knows who changed the code, why, and which rule from your ontology applies before it ships</b></sub>
 </p>
 
 <p align="center">
   <img src="assets/auto-ontology-demo.gif" alt="The ontology editor proposing the change Claude just learned, and the graph after it lands" width="100%" />
-  <br /><sub><b>2. The rule it learned lands in the ontology as a proposed change; you approve it and every agent sees it</b></sub>
 </p>
 </div>
 
-📄 Read the research: [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410) — Santi et al., 2026 · [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) — Markovic et al., 2025
+**Research behind Cognee**
+
+- [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410), Santi et al., 2026
+- [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478), Markovic et al., 2025
 
 ## When to use Cognee
 
