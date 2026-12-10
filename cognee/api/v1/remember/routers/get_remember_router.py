@@ -124,8 +124,9 @@ def get_remember_router() -> APIRouter:
             description=(
                 "Data given as strings instead of uploads, one entry each: raw text to "
                 "remember, a local file or directory path on the server's filesystem or an "
-                "s3:// object read with the server's AWS credentials (both require "
-                "ACCEPT_LOCAL_FILE_PATH), a web URL to fetch, a GitHub/GitLab repository URL, "
+                "s3:// object read with the server's AWS credentials (both refused "
+                "over HTTP unless the server sets ACCEPT_LOCAL_FILE_PATH=true), a web URL "
+                "to fetch, a GitHub/GitLab repository URL, "
                 "which is shallow-cloned and indexed as a code graph (both require "
                 "ALLOW_HTTP_REQUESTS=true on the server), or a database connection "
                 "string (postgresql://, mysql://, sqlite:///, ...), refused over the "
@@ -317,9 +318,9 @@ def get_remember_router() -> APIRouter:
         - **data** (List[UploadFile]): Files to upload and process.
         - **raw_data** (Optional[List[str]]): String inputs, one entry each: raw text, a
           local file or directory path on the server or an s3:// object read with the
-          server's AWS credentials (both require ACCEPT_LOCAL_FILE_PATH), a web URL
-          fetched as a page, a GitHub/GitLab repository URL, shallow-cloned and indexed
-          as a code graph (both require ALLOW_HTTP_REQUESTS=true on the server), or a database
+          server's AWS credentials (both refused over HTTP unless the server sets
+          ACCEPT_LOCAL_FILE_PATH=true), a web URL fetched as a page, a GitHub/GitLab
+          repository URL, shallow-cloned and indexed as a code graph (both require ALLOW_HTTP_REQUESTS=true on the server), or a database
           connection string (postgresql://, mysql://, sqlite:///, ...). Database
           ingestion is disabled over the API by default: the request fails with
           422 DatabaseIngestionDisabled unless the server sets
@@ -377,9 +378,9 @@ def get_remember_router() -> APIRouter:
         - **400 Bad Request**: Neither datasetId nor datasetName provided, unsupported
           content_type, invalid graph_model JSON/schema, or invalid code-ingestion
           combination (no raw_data repository specs, file uploads or session_id with
-          content_type="code", index_vectors without it, or local repo paths while
-          ACCEPT_LOCAL_FILE_PATH=false)
-        - **422 Unprocessable Entity**: A database connection string in raw_data while
+          content_type="code", index_vectors without it, or local repo paths unless
+          the server sets ACCEPT_LOCAL_FILE_PATH=true)
+        - **422 Unprocessable Content**: A database connection string in raw_data while
           ALLOW_DATABASE_INGESTION is unset or false (DatabaseIngestionDisabled), or one
           that names cognee's own storage (DatabaseSourceRefused, SqliteSourceRefused)
         - **403 Forbidden**: A server-side path in raw_data while ACCEPT_LOCAL_FILE_PATH is

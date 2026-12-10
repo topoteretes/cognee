@@ -18,8 +18,12 @@ def read_list_property(properties: dict, name: str) -> list:
     """Read a list or Neo4j's JSON alias, preserving an explicit empty list."""
     value = properties.get(name)
     if value is None:
+        alias = properties.get(f"{name}_json")
+        # Most edges carry neither; every ranked edge is read several times.
+        if not alias:
+            return []
         try:
-            value = json.loads(properties.get(f"{name}_json") or "null")
+            value = json.loads(alias)
         except (ValueError, TypeError):
             return []
     return value if isinstance(value, list) else []

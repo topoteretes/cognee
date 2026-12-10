@@ -17,7 +17,6 @@ from cognee.modules.ontology.schema_alignment import align_tables_with_ontology
 from cognee.tasks.schema.ingest_database_schema import ingest_database_schema
 from cognee.tasks.schema.models import SchemaTable
 from cognee.tasks.storage.index_data_points import index_data_points
-from cognee.tasks.storage.index_graph_edges import index_graph_edges
 
 logger = logging.getLogger(__name__)
 
@@ -101,10 +100,9 @@ async def migrate_relational_database(
     await graph_db.add_nodes(list(node_mapping.values()))
     await graph_db.add_edges(_remove_duplicate_edges(edge_mapping))
 
-    # In these steps we calculate the vector embeddings of our nodes and edges and save them to vector database
-    # Cognee uses this information to perform searches on the knowledge graph.
+    # Embed the nodes and save them to the vector database; searches use them to find
+    # nodes and to rank the edges between them.
     await index_data_points(list(node_mapping.values()))
-    await index_graph_edges()
 
     logger.info("Data successfully migrated from relational database to desired graph database.")
     return await graph_db.get_graph_data()

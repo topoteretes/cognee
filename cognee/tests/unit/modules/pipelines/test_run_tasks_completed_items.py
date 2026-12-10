@@ -74,7 +74,6 @@ async def relational(monkeypatch, tmp_path):
     )
     for module in (run_tasks_module, item_module):
         monkeypatch.setattr(module, "get_relational_engine", lambda: engine)
-    monkeypatch.setattr(run_tasks_module, "get_graph_engine", AsyncMock(return_value=object()))
     monkeypatch.setattr(
         run_tasks_module, "set_database_global_context_variables", _no_database_context
     )

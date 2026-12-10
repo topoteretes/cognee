@@ -48,6 +48,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 )
 from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.save_data_item_to_storage import (
     local_file_paths_accepted,
@@ -1176,8 +1177,10 @@ async def remember(
             checked before anything is cached, and the session is bound to
             that dataset. Not supported for ``MemorySource`` imports, which are
             dataset-name based.
-        session_id: Optional session ID. When set, stores data in the
-            session cache instead of the permanent graph.
+        session_id: Optional session ID. When set to a non-blank id, stores data in
+            the session cache instead of the permanent graph. An empty or blank value
+            means no session, the same as ``None``; surrounding spaces are removed. A
+            value that is not a string raises ``CogneeValidationError``.
         chunk_size: Max tokens per chunk. Auto-calculated when *None*.
         chunker: Text chunking strategy. None uses the chunker DEFAULT_CHUNKER
                  names (TextChunker when unset).
@@ -1283,6 +1286,8 @@ async def remember(
     from cognee.shared.graph_model_utils import resolve_graph_model
     from cognee.shared.utils import send_telemetry
 
+    # Before any branch reads it: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     drop_deprecated_temporal_cognify(kwargs)
     # A graph_model schema is checked here, before add() stores anything: in background
     # mode add() and cognify() run after this call returns. cognify() still receives the

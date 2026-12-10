@@ -69,7 +69,7 @@ async def test_brute_force_triplet_search_end_to_end(clean_environment):
 
 
 @pytest.mark.asyncio
-async def test_node_feedback_does_not_modify_penalty_placeholder_in_edge_only_retrieval(
+async def test_node_feedback_does_not_modify_penalty_placeholder_of_unmatched_nodes(
     clean_environment,
 ):
     """The penalty placeholder assigned to a node with no vector match in the
@@ -78,16 +78,16 @@ async def test_node_feedback_does_not_modify_penalty_placeholder_in_edge_only_re
     that blend.
 
     Setup: two candidate edges, identical in every factor that the scorer
-    weighs except the node-level feedback_weight. Both edges share the
-    same explicit edge_text (so the EdgeType vector is shared and edge
-    distance is tied by construction) and the same edge feedback_weight.
-    Limiting retrieval to the EdgeType collection forces both candidates'
-    nodes to receive the penalty placeholder.
+    weighs except the feedback_weight of the company node. Both people have
+    the same name (so the same distance), the same feedback_weight, and their
+    edges the same edge feedback_weight; an edge takes the distance of its one
+    matched endpoint, so the edge distance is tied too. Searching the person
+    collection only gives both companies the penalty placeholder.
 
     If the placeholder were affected by feedback_weight, cranking
-    feedback_influence from 0 to 1 would let the high-node-feedback pair
-    overtake the low-node-feedback pair. The penalty floor must prevent
-    that, so the same edge must win in both runs.
+    feedback_influence from 0 to 1 would let the high-feedback company's pair
+    overtake the low-feedback one. The penalty floor must prevent that, so
+    the same edge must win in both runs.
     """
 
     await setup()
@@ -100,9 +100,9 @@ async def test_node_feedback_does_not_modify_penalty_placeholder_in_edge_only_re
         name: str
         metadata: dict = {"index_fields": ["name"]}
 
-    person_a = Person(name="Person A", feedback_weight=0.95)
+    person_a = Person(name="Some person", feedback_weight=0.5)
     company_a = Company(name="Company A", feedback_weight=0.95)
-    person_b = Person(name="Person B", feedback_weight=0.05)
+    person_b = Person(name="Some person", feedback_weight=0.5)
     company_b = Company(name="Company B", feedback_weight=0.05)
 
     shared_edge_text = "Some person works for some company."
@@ -135,7 +135,7 @@ async def test_node_feedback_does_not_modify_penalty_placeholder_in_edge_only_re
     search_kwargs = {
         "query": shared_edge_text,
         "top_k": 1,
-        "collections": ["EdgeType_relationship_name"],
+        "collections": ["Person_name"],
     }
 
     top_with_no_feedback = await brute_force_triplet_search(**search_kwargs, feedback_influence=0.0)
@@ -146,12 +146,12 @@ async def test_node_feedback_does_not_modify_penalty_placeholder_in_edge_only_re
     assert len(top_with_no_feedback) == 1
     assert len(top_with_full_feedback) == 1
 
-    winner_without_feedback = top_with_no_feedback[0].node1.attributes["name"]
-    winner_with_full_feedback = top_with_full_feedback[0].node1.attributes["name"]
+    winner_without_feedback = top_with_no_feedback[0].node2.attributes["name"]
+    winner_with_full_feedback = top_with_full_feedback[0].node2.attributes["name"]
 
     assert winner_without_feedback == winner_with_full_feedback, (
-        "Edge-only retrieval ranking flipped between feedback_influence=0.0 "
-        "and feedback_influence=1.0. The high-node-feedback pair overtook the "
-        "low-node-feedback pair, which means the penalty placeholder on the "
-        "missing nodes was being blended by feedback instead of held fixed."
+        "Ranking flipped between feedback_influence=0.0 and feedback_influence=1.0. "
+        "The high-feedback company's pair overtook the low-feedback one, which means "
+        "the penalty placeholder on the unmatched nodes was being blended by feedback "
+        "instead of held fixed."
     )

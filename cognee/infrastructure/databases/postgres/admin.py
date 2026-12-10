@@ -13,7 +13,7 @@ import re
 from uuid import UUID
 
 from sqlalchemy import URL, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
 
@@ -172,6 +172,40 @@ async def create_pg_schema_if_not_exists(
         await engine.dispose()
 
 
+async def drop_pg_schema_tables(engine: AsyncEngine, schema: str) -> None:
+    """Drop every table of ``schema``, one transaction per table.
+
+    A drop locks the table, its indexes and its TOAST table until its transaction ends,
+    and a pgvector collection of 16 partitions is 83 such relations. Dropped in one
+    transaction, a dataset's collections can exceed Postgres' lock table
+    (``max_locks_per_transaction`` times ``max_connections``, 6,400 by default): 100
+    collections of 16 partitions failed with "out of shared memory", where 60 passed.
+    A partitioned table goes with its partitions, so only the parent is named.
+
+    The drop is no longer one atomic step: a failure leaves the tables it had not
+    reached, and running it again drops those.
+    """
+    async with engine.connect() as connection:
+        tables = (
+            (
+                await connection.execute(
+                    text(
+                        "SELECT c.relname FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = :schema AND c.relkind IN ('r', 'p') "
+                        "AND NOT c.relispartition"
+                    ),
+                    {"schema": schema},
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for table in tables:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE'))
+
+
 async def drop_pg_schema_if_exists(
     db_name: str,
     schema: str,
@@ -182,15 +216,17 @@ async def drop_pg_schema_if_exists(
 ) -> None:
     """Drop a dataset schema (and everything in it) from ``db_name``.
 
-    ``DROP SCHEMA ... CASCADE`` removes every table/index the dataset created,
-    giving the shared-database handlers an atomic, single-statement cleanup that
-    mirrors ``drop_pg_database_if_exists`` for the database-per-dataset mode.
+    The schema's tables are dropped first, one transaction each (see
+    ``drop_pg_schema_tables``); ``DROP SCHEMA ... CASCADE`` then removes the schema and
+    whatever else the dataset created in it. This is the shared-database handlers'
+    cleanup, as ``drop_pg_database_if_exists`` is the database-per-dataset mode's.
     """
     engine = create_async_engine(
         _build_db_url(db_name, host, port, username, password),
         connect_args=_admin_connect_args(),
     )
     try:
+        await drop_pg_schema_tables(engine, schema)
         async with engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE;'))
     finally:

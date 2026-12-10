@@ -24,7 +24,7 @@ class PGVectorSharedDatasetDatabaseHandler(DatasetDatabaseHandlerInterface):
 
     - No ``CREATE DATABASE`` privilege required (only ``CREATE SCHEMA``).
     - One shared connection target, so no fan-out of separate per-database pools.
-    - Cleanup is a single atomic ``DROP SCHEMA ... CASCADE``.
+    - Cleanup drops the schema's tables one transaction each, then the schema.
 
     Isolation is enforced by pinning the per-dataset PGVector engine's
     ``search_path`` to the dataset schema (see ``PGVectorAdapter``); the shared
