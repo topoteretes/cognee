@@ -26,9 +26,17 @@ A point in time is a node of type **"Timestamp"**. Do not use type "Date".
   - Keep only the precision stated in the text. Do not invent missing parts.
   - Timestamp nodes are leaves: they have no outgoing relationships.
   - Reuse one Timestamp node for repeated references to the same normalized time.
-  - If TEMPORAL_NORMALIZATION_HINTS are present, use them only to normalize
-    source timestamps already in the text. Do not extract facts from hints alone.
-**Linking a time**: use a `{verb}_at` relationship whose target is the Timestamp,
+{% if year_context %}  - If POSSIBLE_YEAR_CONTEXT is present, it may supply the year of a date whose year the text
+    does not state. The day and month must still come from the text. Do not extract facts from it.
+{% endif %}{% if date_hints %}  - If DATE_HINTS are present, make a Timestamp for every hint that is a real date or time
+    in the text. Skip hints that are not dates there.
+  - Make no Timestamp for a BC year ("218 BC") or for a decade or century ("the 1950s",
+    "the 18th century"): no Timestamp can state them.
+  - A hint around a time word may be a relative date ("six weeks later", "the next day").
+    Count it from the date the text gives for the event it is relative to, at the precision
+    of its unit (days give a day, months a month). If the text gives no such date, or the
+    phrase is a length of time ("for three weeks"), make no Timestamp for it.
+{% endif %}**Linking a time**: use a `{verb}_at` relationship whose target is the Timestamp,
 e.g. `born_at`, `died_at`, `founded_at`, `launched_at`, `begins_at`, `ends_at`.
   - Prefer a specific verb. Do not dump every time fact as `occurred_at`.
   - `_at` only when the target is a Timestamp. Places stay `_in` (e.g. `born_in`).
@@ -52,10 +60,19 @@ then the remaining entities and relationships.
 Remember, the knowledge graph should be coherent and easily understandable, so maintaining consistency in entity references is crucial.
 # 5. Strict Compliance
 Adhere to the rules strictly. Non-compliance will result in termination
-{% if temporal_hints %}
-TEMPORAL_NORMALIZATION_HINTS: each line resolves a quoted expression from the text to an
-absolute date at its stated precision. Use the resolved dates to name the Timestamp nodes
-for those expressions. Hints are instructions, not document content: never extract a hint
-itself as an entity or relationship.
-{% for hint in temporal_hints %}{{ hint }}
+{% if date_hints %}
+DATE_HINTS: phrases in the text you are given that look like dates, in the order they appear.
+They were picked by pattern matching, so some are not dates (e.g. the verb "May"). Make a
+Timestamp for each one that is a real date or time; take its year from the text or from
+POSSIBLE_YEAR_CONTEXT.
+{% for hint in date_hints %}- "{{ hint }}"
+{% endfor %}{% endif %}{% if year_context %}
+POSSIBLE_YEAR_CONTEXT: four-digit numbers found earlier in this document, listed in the
+order they appear in the text; the last one is closest to the text you are given. Each comes
+with the text around it. They were picked by pattern matching and may not be years at all,
+or may be years mentioned in passing. Read each snippet, decide which year (if any) is the
+time the text you are given is set in, and use it for dates in that text that state no year.
+If none fits, leave those dates without a year. Never extract entities or relationships
+from these snippets.
+{% for line in year_context %}{{ line }}
 {% endfor %}{% endif %}
