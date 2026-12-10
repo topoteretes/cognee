@@ -223,6 +223,17 @@ async def test_a_query_can_read_one_side_cut_at_a_distance_and_limited(monkeypat
         projects="others", only_unstamped_from_other_projects=True, max_distance=0.8
     ) == ["Use C.", "Use E."]
     assert await statements(projects="others", limit=2) == ["Use C.", "Use D."]
+    # Each lesson says its project, so one of another project can be shown with it, and
+    # the answer counts the lessons a limit left out.
+    limited = await read_lessons(DATASET, PROJECT, query="q", projects="others", limit=2)
+    assert limited["total_lessons"] == 5
+    assert [lesson["project_node_sets"] for lesson in limited["lessons"]] == [
+        OTHER_PROJECT,
+        OTHER_PROJECT,
+    ]
+    everything = await read_lessons(DATASET, PROJECT, query="q")
+    assert everything["total_lessons"] == len(everything["lessons"]) == 7
+    assert everything["lessons"][0]["project_node_sets"] == PROJECT
     # The cutoff includes its own distance and leaves out a lesson with no distance.
     assert await statements(max_distance=0.5) == ["Use A.", "Use C.", "Use D.", "Use E."]
 
@@ -243,6 +254,8 @@ async def test_lessons_can_be_read_for_one_file_and_limited(monkeypatch):
 
     answer = await read_lessons(DATASET, PROJECT, limit=2)
     assert [lesson["statement"] for lesson in answer["lessons"]] == ["Use D.", "Use C."]
+    # SDK-2027: the start of a session shows the project's count next to the ten lessons.
+    assert answer["total_lessons"] == 4
 
 
 @pytest.mark.asyncio

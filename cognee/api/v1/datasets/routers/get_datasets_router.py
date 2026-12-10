@@ -178,6 +178,12 @@ class LessonDTO(OutDTO):
             "written from the repository's own Markdown files."
         )
     )
+    project_node_sets: list[str] = Field(
+        description=(
+            "The project the lesson belongs to: the node sets its sessions were pinned "
+            "to. Empty for a lesson of sessions with no pinned node set."
+        )
+    )
     metadata: dict[str, Any] = Field(
         description="The lesson's stored metadata, with the keys as they are stored."
     )
@@ -214,6 +220,9 @@ class LessonsResponseDTO(OutDTO):
     dataset_id: UUID
     project_node_sets: list[str]
     stamps_checked: bool = Field(description="Whether enola could read the checkout.")
+    total_lessons: int = Field(
+        description="How many lessons the answer would hold without `limit`."
+    )
     lessons: list[LessonDTO]
     todo_items: list[TodoItemDTO]
 
@@ -1063,8 +1072,10 @@ def get_datasets_router() -> APIRouter:
         keys of the stored metadata.
         - **datasetId**, **projectNodeSets**: what was read
         - **stampsChecked**: whether enola could read the checkout
-        - **lessons**: each `{"dataId", "statement", "origin", "metadata",
-          "gateStatus", "gateReason", "useCount"}`. `origin` is `session`, or
+        - **totalLessons**: how many lessons the answer would hold without `limit`
+        - **lessons**: each `{"dataId", "statement", "origin", "projectNodeSets",
+          "metadata", "gateStatus", "gateReason", "useCount"}`. `projectNodeSets` is
+          the project the lesson belongs to. `origin` is `session`, or
           `markdown` for a first lesson, which is the repository's own text.
           `gateStatus` is `passed`, `failed` or `unjudged`. With a query each has
           `"distance"` (cosine distance, lower is nearer; null for a lesson with no

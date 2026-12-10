@@ -375,6 +375,9 @@ project's lessons and open to-do items in one answer:
   `projects`, `onlyUnstampedFromOtherProjects` and `maxDistance` need a `query`;
 - `origin` is `session` for a lesson learned in a session and `markdown` for a first
   lesson, so a client can label or leave out the repository's own text;
+- each lesson has the `projectNodeSets` of its project, so a lesson of another project
+  can be shown with its project, and `totalLessons` says how many lessons the answer would
+  hold without `limit`;
 - `gateStatus` is `passed`, `failed` or `unjudged`; failed lessons are left out unless
   `includeFailed`;
 - with a `checkout` enola can read, each lesson of the project has its `stamps` with a

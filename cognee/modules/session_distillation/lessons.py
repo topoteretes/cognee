@@ -168,8 +168,11 @@ async def read_lessons(
     filter is off by default; ``projects``, ``only_unstamped_from_other_projects``
     and ``max_distance`` need a ``query``.
 
-    Each lesson is ``{"data_id", "statement", "origin", "metadata", "gate_status",
-    "gate_reason", "use_count"}`` plus ``"distance"`` with a query. ``origin`` is
+    Each lesson is ``{"data_id", "statement", "origin", "project_node_sets", "metadata",
+    "gate_status", "gate_reason", "use_count"}`` plus ``"distance"`` with a query.
+    ``project_node_sets`` is the project the lesson belongs to, so a lesson of another
+    project can be shown with its project. ``total_lessons`` is how many lessons the
+    answer would hold without ``limit``. ``origin`` is
     ``session`` or ``markdown`` (a first lesson). ``distance`` is None for a lesson
     with no chunk in the vector store, which is every failed lesson: its memory is
     deleted when it fails (``stored_lessons``). ``gate_status`` is
@@ -231,6 +234,7 @@ async def read_lessons(
                 if distances.get(str(row.id)) is not None and distances[str(row.id)] <= max_distance
             ]
         rows.sort(key=lambda row: distances.get(str(row.id), float("inf")))
+    total_lessons = len(rows)
     if limit is not None:
         rows = rows[:limit]
 
@@ -246,6 +250,7 @@ async def read_lessons(
             "data_id": str(row.id),
             "statement": statement,
             "origin": lesson_origin(metadata),
+            "project_node_sets": list(project_node_sets(row.node_set)),
             "metadata": metadata,
             "gate_status": metadata.get("gate_status") or GATE_UNJUDGED,
             "gate_reason": metadata.get("gate_reason"),
@@ -263,6 +268,7 @@ async def read_lessons(
         "dataset_id": str(dataset.id),
         "project_node_sets": scope,
         "stamps_checked": checked is not None,
+        "total_lessons": total_lessons,
         "lessons": lessons,
         "todo_items": open_todo_items(summaries, git_branch),
     }

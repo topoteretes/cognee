@@ -54,11 +54,13 @@ ANSWER = {
     "dataset_id": str(DATASET.id),
     "project_node_sets": ["repo:shop"],
     "stamps_checked": True,
+    "total_lessons": 3,
     "lessons": [
         {
             "data_id": str(LESSON_ID),
             "statement": "Call `send_batch` once, because it retries.",
             "origin": "session",
+            "project_node_sets": ["repo:shop"],
             "metadata": {"lesson_type": "convention", "session_id": "s-1"},
             "gate_status": "passed",
             "gate_reason": None,
@@ -138,11 +140,13 @@ def test_lessons_forwards_every_option_and_needs_read_access(client, monkeypatch
         "datasetId": str(DATASET.id),
         "projectNodeSets": ["repo:shop"],
         "stampsChecked": True,
+        "totalLessons": 3,
         "lessons": [
             {
                 "dataId": str(LESSON_ID),
                 "statement": "Call `send_batch` once, because it retries.",
                 "origin": "session",
+                "projectNodeSets": ["repo:shop"],
                 "metadata": {"lesson_type": "convention", "session_id": "s-1"},
                 "gateStatus": "passed",
                 "gateReason": None,
@@ -180,7 +184,15 @@ def test_lessons_defaults_and_requires_the_project(client, monkeypatch):
     seen = {}
     bare_lesson = {
         key: ANSWER["lessons"][0][key]
-        for key in ("data_id", "statement", "origin", "metadata", "gate_status", "gate_reason")
+        for key in (
+            "data_id",
+            "statement",
+            "origin",
+            "project_node_sets",
+            "metadata",
+            "gate_status",
+            "gate_reason",
+        )
     }
 
     async def fake_read(dataset, project, **options):
@@ -189,6 +201,7 @@ def test_lessons_defaults_and_requires_the_project(client, monkeypatch):
             **ANSWER,
             "project_node_sets": [],
             "stamps_checked": False,
+            "total_lessons": 1,
             "lessons": [{**bare_lesson, "use_count": 0}],
             "todo_items": [],
         }
@@ -230,6 +243,7 @@ def test_lessons_defaults_and_requires_the_project(client, monkeypatch):
         "dataId",
         "statement",
         "origin",
+        "projectNodeSets",
         "metadata",
         "gateStatus",
         "gateReason",
@@ -295,6 +309,7 @@ def test_the_openapi_schema_describes_both_answers(client):
         "datasetId",
         "projectNodeSets",
         "stampsChecked",
+        "totalLessons",
         "lessons",
         "todoItems",
     }
