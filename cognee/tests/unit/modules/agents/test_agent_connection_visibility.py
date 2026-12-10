@@ -222,22 +222,39 @@ def world(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "request_fields",
+    "request_fields, expected_reason",
     [
         # Each list starts with a readable entry, so only checking the first one fails.
-        lambda world: {"dataset_ids": [str(world.readable.id), str(uuid4())]},
-        lambda world: {"dataset_ids": [str(world.readable.id), "not-a-uuid"]},
-        lambda world: {"dataset_names": ["mine", "theirs"]},
-        lambda world: {"dataset_names": ["mine", "mine_without_read"]},
+        (
+            lambda world: {"dataset_ids": [str(world.readable.id), str(uuid4())]},
+            "dataset_id_unreadable",
+        ),
+        (
+            lambda world: {"dataset_ids": [str(world.readable.id), "not-a-uuid"]},
+            "dataset_id_invalid",
+        ),
+        (
+            lambda world: {"dataset_names": ["mine", "theirs"]},
+            "dataset_name_unresolved",
+        ),
+        (
+            lambda world: {"dataset_names": ["mine", "mine_without_read"]},
+            "dataset_name_unreadable",
+        ),
     ],
     ids=["unreadable id", "malformed id", "name the caller does not own", "owned without read"],
 )
-async def test_register_rejects_a_dataset_the_caller_cannot_read(world, request_fields):
-    with pytest.raises(PermissionDeniedError):
+async def test_register_rejects_a_dataset_the_caller_cannot_read(
+    world, request_fields, expected_reason
+):
+    with pytest.raises(PermissionDeniedError) as excinfo:
         await operations.register_agent_from_request(
             world.user, RegisterAgentRequest(agent_session_name="agent", **request_fields(world))
         )
 
+    assert excinfo.value.reason == expected_reason
+    assert excinfo.value.status_code == 403
+    assert "not accessible" in str(excinfo.value)
     assert world.registered == []
 
 
