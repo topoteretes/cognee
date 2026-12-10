@@ -57,15 +57,17 @@
   <a href="https://www.readme-i18n.com/topoteretes/cognee?lang=zh">中文</a>
   </p>
 
+<p><sub>The Cognee plugin gives Claude Code a memory. Auto-ontology is how that memory stays organised, so the plugin can see where the agent goes wrong and correct it.</sub></p>
+
 <table align="center" width="100%">
   <tr>
     <td width="50%" valign="top" align="center">
-      <img src="assets/cognee-demo.gif" alt="Claude alone next to Claude with Cognee memory, answering the same prompt" width="100%" />
-      <br /><sub><b>Claude alone vs. Claude with Cognee memory</b></sub>
+      <img src="assets/cognee-demo.gif" alt="Claude Code alone next to Claude Code with the Cognee plugin, answering the same prompt" width="100%" />
+      <br /><sub><b>1. With the Cognee plugin, Claude Code answers from memory instead of starting over</b></sub>
     </td>
     <td width="50%" valign="top" align="center">
       <img src="assets/auto-ontology-demo.gif" alt="The Cognee graph before and after an auto-ontology change proposed in the ontology editor" width="100%" />
-      <br /><sub><b>Auto-ontology informs your agent about its behaviour</b></sub>
+      <br /><sub><b>2. Auto-ontology maps that memory, and the plugin uses the map to fix the agent's behaviour</b></sub>
     </td>
   </tr>
 </table>
