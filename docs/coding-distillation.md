@@ -317,13 +317,15 @@ session id as its source.
   a lesson that failed for one of them is judged again when the checkout or its commit is
   another one. Every other verdict is final.
 - A failed lesson does not reach an agent: the lessons request leaves it out, and its
-  memory (graph nodes and vector chunks) is deleted as
-  `forget(data_id=..., memory_only=True)` does, so recall and search do not find it. Its
-  row and text stay, for `includeFailed`. When a later judgement passes it, it is cognified
-  again.
+  memory (graph nodes, vector chunks, routing rows and index bucket) is deleted, so recall
+  and search do not find it. Its row and text stay, for `includeFailed`, and so does its
+  cognify status, so a later cognify of the dataset does not bring the memory back. The
+  delete is not `forget()`: it leaves the cached session turns that used the lesson, since
+  a verdict that depends on the checkout can be reversed. When a later judgement passes
+  it, only that lesson is cognified again, and it is marked `passed` once that succeeded.
 
-**First lessons.** When a repository is indexed (the cognify task of its `code_repo` row),
-it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
+**First lessons.** When a repository is indexed, by the cognify task of its `code_repo` row
+or by `remember(content_type="code")` (the route the plugins use), it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
 first 20 per repository, in the writer's order, that pass the gate. The copy test does not
 apply to them.
 
@@ -339,8 +341,10 @@ apply to them.
   `code_repo` row), `source_file` and `source_hash` (cognee's content hash of that file), and
   the lessons request returns it with `origin: "markdown"`.
 - A run is recorded as a `first_lessons` operation of the dataset. Its `run_info` holds the
-  repository, the project and the hash of every file it read, or `skipped` with the reason
-  it wrote nothing: `cloned_from_url`, `no_llm_configured` or `enola_unavailable`. A failed
+  repository, the project, the hash of every file it read and the lessons it stored and
+  rejected, or `skipped` with the reason it wrote nothing: `cloned_from_url`,
+  `no_llm_configured` or `enola_unavailable`. `GET /api/v1/activity/pipeline-runs` returns
+  the lessons as `lessons` on the run's row, as it does for an improve run. A failed
   run is recorded as failed and done again the next time the repository is indexed.
 - The record and the lessons are kept per repository, so two repositories of one dataset
   keep their own lessons, also without a node set. With every hash unchanged a later run
@@ -358,11 +362,17 @@ apply to them.
 (`cognee.datasets.lessons(...)`, capability `coding_lessons_v1` on `/health`) returns a
 project's lessons and open to-do items in one answer:
 
-- without `query`, the project's lessons, most used first; with `query`, every lesson of
-  the dataset nearest first, each with its `distance`, and `onlyStampedFromOtherProjects`
-  leaves out the lessons of other projects that have no stamp. `distance` is null for a
-  lesson with no chunk in the vector store, which is every failed lesson, because its
-  memory is deleted when it fails;
+- without `query`, the project's lessons, most used first; with `query`, the lessons
+  nearest first, each with its `distance`: of every project (`projects: "all"`, the
+  default), of this project only (`"own"`) or of the other projects only (`"others"`).
+  `onlyUnstampedFromOtherProjects` leaves out the lessons of other projects that have a
+  stamp, since they are about code this project does not have, and `maxDistance` leaves
+  out the lessons farther from the query. `distance` is null for a lesson with no chunk in
+  the vector store, which is every failed lesson, because its memory is deleted when it
+  fails;
+- `file` returns only the lessons with a stamp on that file (its path in the repository),
+  and `limit` at most that many lessons, after ordering. Every option is off by default;
+  `projects`, `onlyUnstampedFromOtherProjects` and `maxDistance` need a `query`;
 - `origin` is `session` for a lesson learned in a session and `markdown` for a first
   lesson, so a client can label or leave out the repository's own text;
 - `gateStatus` is `passed`, `failed` or `unjudged`; failed lessons are left out unless

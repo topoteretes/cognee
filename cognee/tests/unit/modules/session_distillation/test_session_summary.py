@@ -330,7 +330,7 @@ async def test_what_a_session_closed_stays_closed_when_it_is_published_again(env
     # The second excerpt no longer shows the turn that finished the item.
     env.cache.turns.append(_turn("Something else"))
     env.llm.return_value = module.SessionSummaryWithListedItems(
-        **SUMMARY.model_dump(exclude={"open_items"}), still_open_items=[1]
+        **SUMMARY.model_dump(exclude={"open_items"})
     )
     await _publish(env)
 
@@ -350,8 +350,9 @@ async def test_what_a_session_closed_stays_closed_when_it_is_published_again(env
 
 async def test_an_item_keeps_its_id_when_its_summary_is_published_again(env, monkeypatch):
     """Session ``s`` opens an item, session ``later`` closes it, and ``s`` is published
-    again. The model names the item by its number, so it keeps its id and text, and
-    the closure the later session recorded still matches."""
+    again. The model names no listed item, as when the new turns do not touch it: the
+    item stays open with its id and text (only a finished item is dropped), and the
+    closure the later session recorded still matches."""
     stored = _coding(env, monkeypatch)
     await _publish(env)
     first = _published_metadata(env)
@@ -363,7 +364,7 @@ async def test_an_item_keeps_its_id_when_its_summary_is_published_again(env, mon
 
     env.cache.turns.append(_turn("Check the outbox again"))
     env.llm.return_value = module.SessionSummaryWithListedItems(
-        **SUMMARY.model_dump(exclude={"open_items"}), still_open_items=[1]
+        **SUMMARY.model_dump(exclude={"open_items"})
     )
     await _publish(env)
 
@@ -386,7 +387,6 @@ async def test_a_session_never_closes_its_own_items(env, monkeypatch):
         **SUMMARY.model_dump(exclude={"open_items"}),
         open_items=["Write the release note"],
         finished_items=[1],
-        still_open_items=[1],
     )
     await _publish(env)
 
@@ -400,7 +400,7 @@ async def test_a_session_that_goes_on_with_an_earlier_item_opens_no_second_one(e
     earlier = _earlier_summary("earlier", ["Add a retry test"])
     _coding(env, monkeypatch, [earlier])
     env.llm.return_value = module.SessionSummaryWithListedItems(
-        **SUMMARY.model_dump(exclude={"open_items"}), still_open_items=[1]
+        **SUMMARY.model_dump(exclude={"open_items"})
     )
 
     await _publish(env)

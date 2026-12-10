@@ -63,7 +63,9 @@ class _Stage:
         self.judged = dict(judged or {})
         self.judge_calls: list[str] = []
         self.forgotten: list = []
-        self.cognified = 0
+        self.reset: list = []
+        self.cognified: list = []
+        self.cognify_error: Exception | None = None
 
         async def fake_rows(dataset_id):
             return list(self.rows)
@@ -96,14 +98,19 @@ class _Stage:
         async def of_project(dataset_id, project, root):
             return True
 
-        async def fake_forget(*, dataset_id, data_id, memory_only, user):
-            assert memory_only and dataset_id == DATASET.id and user is USER
+        async def fake_delete(dataset_id, data_id, user):
+            assert dataset_id == DATASET.id and user is USER
             self.forgotten.append(data_id)
-            return {}
 
-        async def fake_cognify(*, datasets, user):
+        async def fake_reset(dataset_id, data_id):
+            assert dataset_id == DATASET.id
+            self.reset.append(data_id)
+
+        async def fake_cognify(*, datasets, data, user):
             assert datasets == [DATASET.id] and user is USER
-            self.cognified += 1
+            if self.cognify_error is not None:
+                raise self.cognify_error
+            self.cognified.append(list(data))
 
         for module in (lessons, stored_lessons):
             monkeypatch.setattr(module, "lesson_rows", fake_rows)
@@ -115,7 +122,9 @@ class _Stage:
         monkeypatch.setattr(stored_lessons, "sessions_project", fake_project)
         monkeypatch.setattr(stored_lessons, "checkout_is_of_project", of_project)
         monkeypatch.setattr(stored_lessons, "_git_answer", lambda root, *args: COMMIT)
-        monkeypatch.setattr(importlib.import_module("cognee.api.v1.forget"), "forget", fake_forget)
+        forget_module = importlib.import_module("cognee.api.v1.forget.forget")
+        monkeypatch.setattr(forget_module, "delete_data_memory", fake_delete)
+        monkeypatch.setattr(forget_module, "reset_memory_status", fake_reset)
         monkeypatch.setattr(
             importlib.import_module("cognee.api.v1.cognify"), "cognify", fake_cognify
         )
@@ -181,7 +190,9 @@ async def test_a_failed_lesson_loses_its_memory_and_keeps_its_row(monkeypatch):
 
     await stage.run()
 
-    assert stage.forgotten == [labelled.id] and stage.cognified == 0
+    # The failed lesson's memory is deleted but its cognify status is kept, so no later
+    # cognify of the dataset brings it back.
+    assert stage.forgotten == [labelled.id] and stage.reset == [] and stage.cognified == []
     default = await read_lessons(DATASET, PROJECT)
     assert [lesson["statement"] for lesson in default["lessons"]] == [good.statement]
     with_failed = await read_lessons(DATASET, PROJECT, include_failed=True)
@@ -226,9 +237,30 @@ async def test_a_verdict_that_depends_on_the_checkout_is_judged_again_on_another
     assert still_missing.system_metadata["gate_commit"] == COMMIT
     assert not_an_instruction.system_metadata["gate_commit"] == "old"
     assert same_commit.system_metadata["gate_status"] == GATE_FAILED
-    # The lesson that passes now is cognified again, once for the run. The one that
-    # failed before has no memory left to delete.
-    assert stage.cognified == 1 and stage.forgotten == []
+    # Only the lesson that passes now has its status cleared and is cognified again,
+    # once for the run. The one that failed before has no memory left to delete.
+    assert stage.reset == [now_found.id] and stage.cognified == [[now_found.id]]
+    assert stage.forgotten == []
+
+
+@pytest.mark.asyncio
+async def test_a_lesson_that_passes_again_stays_failed_when_its_memory_is_not_back(
+    monkeypatch,
+):
+    """Its ``passed`` verdict is written only once the cognify that brings its memory
+    back succeeded, so it is never a passed lesson with no memory."""
+    earlier = {"gate_status": GATE_FAILED, "gate_checkout": str(CHECKOUT), "gate_commit": "old"}
+    now_found = _lesson(
+        "Call `send_batch` once, because it retries.", gate_reason=REASON_NAMES_NOTHING, **earlier
+    )
+    stage = _Stage(monkeypatch, [now_found])
+    stage.cognify_error = RuntimeError("cognify failed")
+
+    with pytest.raises(RuntimeError, match="cognify failed"):
+        await stage.run()
+
+    assert now_found.system_metadata["gate_status"] == GATE_FAILED
+    assert now_found.system_metadata["gate_commit"] == "old"
 
 
 def test_which_stored_lessons_are_judged():

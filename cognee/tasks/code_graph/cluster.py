@@ -319,9 +319,13 @@ async def refresh_dataset_code_graph(
     A repository whose run fails is reported on its MemberRun and does not
     stop the others. A repository whose directory is gone is left out with a
     warning, never run. An enola failure on the cluster itself raises.
+
+    Each repository whose graph was built gets its first lessons started in the
+    background, as the cognify CODE_REPO route does (coding distillation only).
     """
     from cognee.modules.data.methods import mark_data_processed
     from cognee.modules.run_custom_pipeline import run_custom_pipeline
+    from cognee.modules.session_distillation.first_lessons import start_first_lessons
     from cognee.tasks.code_graph.extract_code_graph import get_code_graph_tasks
 
     known = list(known_repos or [])
@@ -400,6 +404,7 @@ async def refresh_dataset_code_graph(
                     dataset.id,
                     pipeline_names=("cognify_pipeline", "code_graph_pipeline"),
                 )
+                start_first_lessons(run.data, dataset, user)
         except Exception as error:
             logger.exception("Code-graph run failed for '%s'", run.repo_path)
             run.error = error

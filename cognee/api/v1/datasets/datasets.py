@@ -436,7 +436,11 @@ class datasets:
         checkout: str | None = None,
         git_branch: str | None = None,
         include_failed: bool = False,
-        only_stamped_from_other_projects: bool = False,
+        projects: str = "all",
+        only_unstamped_from_other_projects: bool = False,
+        file: str | None = None,
+        max_distance: float | None = None,
+        limit: int | None = None,
         user: User | None = None,
     ) -> dict:
         """The coding lessons and open to-do items of one project of a dataset.
@@ -445,7 +449,10 @@ class datasets:
         ``project_node_sets`` is the project the sessions were pinned to (``[]`` for
         none). Without ``query`` the project's lessons come back most used first; with
         ``query`` every lesson of the dataset comes back nearest first, each with its
-        ``distance``. ``checkout`` is the folder of the project's checkout on this
+        ``distance``; ``projects`` (``all``, ``own`` or ``others``),
+        ``only_unstamped_from_other_projects`` and ``max_distance`` narrow a query.
+        ``file`` keeps the lessons with a stamp on that file and ``limit`` returns at
+        most that many. ``checkout`` is the folder of the project's checkout on this
         machine: when enola can read it, each lesson of the project says whether the
         code it names changed. Requires read access and always runs locally; a
         dataset that does not exist or that the user may not read raises
@@ -466,7 +473,11 @@ class datasets:
             checkout=checkout,
             git_branch=git_branch,
             include_failed=include_failed,
-            only_stamped_from_other_projects=only_stamped_from_other_projects,
+            projects=projects,
+            only_unstamped_from_other_projects=only_unstamped_from_other_projects,
+            file=file,
+            max_distance=max_distance,
+            limit=limit,
         )
 
     @staticmethod

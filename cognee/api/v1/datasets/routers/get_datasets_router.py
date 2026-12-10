@@ -1,13 +1,13 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cognee import __version__ as cognee_version
 from cognee import datasets
@@ -96,10 +96,54 @@ class LessonsPayloadDTO(InDTO):
     include_failed: bool = Field(
         default=False, description="Also return the lessons that failed the quality gate."
     )
-    only_stamped_from_other_projects: bool = Field(
-        default=False,
-        description=("With a query: leave out the lessons of other projects that have no stamp."),
+    projects: Literal["all", "own", "others"] = Field(
+        default="all",
+        description=(
+            "With a query: read the lessons of every project (all), of this project only "
+            "(own) or of the other projects only (others)."
+        ),
     )
+    only_unstamped_from_other_projects: bool = Field(
+        default=False,
+        description=(
+            "With a query: leave out the lessons of other projects that have a stamp, "
+            "since they are about code this project does not have."
+        ),
+    )
+    file: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Return only the lessons with a stamp on this file: its path in the "
+            "repository, as the stamps record it."
+        ),
+    )
+    max_distance: float | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "With a query: leave out the lessons farther from the query than this "
+            "distance, and those with no distance."
+        ),
+    )
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        examples=[None],
+        description="Return at most this many lessons, after ordering them. Omit for all.",
+    )
+
+    @model_validator(mode="after")
+    def _query_options_need_a_query(self):
+        if self.query is None and (
+            self.projects != "all"
+            or self.only_unstamped_from_other_projects
+            or self.max_distance is not None
+        ):
+            raise ValueError(
+                "projects, onlyUnstampedFromOtherProjects and maxDistance need a query"
+            )
+        return self
 
 
 class LessonUsePayloadDTO(InDTO):
@@ -1003,8 +1047,16 @@ def get_datasets_router() -> APIRouter:
           server, for the stamp status.
         - **gitBranch** (Optional[str]): Return only the to-do items of this branch.
         - **includeFailed** (bool): Also return lessons that failed the quality gate.
-        - **onlyStampedFromOtherProjects** (bool): With a query, leave out the lessons
-          of other projects that have no stamp.
+        - **projects** (str): With a query, read the lessons of every project (`all`,
+          the default), of this project only (`own`) or of the other projects only
+          (`others`).
+        - **onlyUnstampedFromOtherProjects** (bool): With a query, leave out the
+          lessons of other projects that have a stamp.
+        - **file** (Optional[str]): Return only the lessons with a stamp on this file,
+          its path in the repository.
+        - **maxDistance** (Optional[float]): With a query, leave out the lessons
+          farther from the query than this distance, and those with no distance.
+        - **limit** (Optional[int]): Return at most this many lessons, after ordering.
 
         ## Response
         Keys are camelCase, as in the rest of the API. Only `metadata` keeps the
@@ -1045,7 +1097,11 @@ def get_datasets_router() -> APIRouter:
                 checkout=payload.checkout,
                 git_branch=payload.git_branch,
                 include_failed=payload.include_failed,
-                only_stamped_from_other_projects=payload.only_stamped_from_other_projects,
+                projects=payload.projects,
+                only_unstamped_from_other_projects=payload.only_unstamped_from_other_projects,
+                file=payload.file,
+                max_distance=payload.max_distance,
+                limit=payload.limit,
                 user=user,
             )
         )

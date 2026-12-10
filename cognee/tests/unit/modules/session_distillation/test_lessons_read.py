@@ -178,10 +178,89 @@ async def test_a_query_returns_a_distance_for_every_lesson_nearest_first(monkeyp
         ("Use D.", 0.4),
     ]
 
+    # SDK-2023: the filter for lessons of other projects that have no stamp; a stamped
+    # lesson of another project is about code this project does not have.
     filtered = await read_lessons(
-        DATASET, PROJECT, query="how do I send a batch?", only_stamped_from_other_projects=True
+        DATASET, PROJECT, query="how do I send a batch?", only_unstamped_from_other_projects=True
     )
-    assert [lesson["statement"] for lesson in filtered["lessons"]] == ["Use A.", "Use C.", "Use B."]
+    assert [lesson["statement"] for lesson in filtered["lessons"]] == ["Use A.", "Use B.", "Use D."]
+
+
+@pytest.mark.asyncio
+async def test_a_query_can_read_one_side_cut_at_a_distance_and_limited(monkeypatch):
+    """SDK-2027: at most 5 lessons of the user's other projects without a stamp and
+    within the cutoff, and a query over the project's own lessons only."""
+    own_near = _lesson("Use A.")
+    own_far = _lesson("Use B.")
+    other_near = _lesson("Use C.", project=OTHER_PROJECT)
+    other_stamped = _lesson("Use D.", project=OTHER_PROJECT, stamps=[{"kind": "file"}])
+    other_mid = _lesson("Use E.", project=OTHER_PROJECT)
+    other_far = _lesson("Use F.", project=OTHER_PROJECT)
+    no_chunk = _lesson("Use G.", project=OTHER_PROJECT)
+    rows = [own_near, own_far, other_near, other_stamped, other_mid, other_far, no_chunk]
+    _patch_rows(monkeypatch, rows)
+    scores = {
+        own_near.id: 0.1,
+        other_near.id: 0.2,
+        other_stamped.id: 0.3,
+        other_mid.id: 0.5,
+        own_far.id: 0.6,
+        other_far.id: 0.9,
+    }
+
+    async def fake_distances(dataset, query):
+        return {str(row_id): score for row_id, score in scores.items()}
+
+    monkeypatch.setattr(lessons, "lesson_distances", fake_distances)
+
+    async def statements(**options):
+        answer = await read_lessons(DATASET, PROJECT, query="q", **options)
+        return [lesson["statement"] for lesson in answer["lessons"]]
+
+    assert await statements(projects="own") == ["Use A.", "Use B."]
+    assert await statements(projects="others") == ["Use C.", "Use D.", "Use E.", "Use F.", "Use G."]
+    assert await statements(
+        projects="others", only_unstamped_from_other_projects=True, max_distance=0.8
+    ) == ["Use C.", "Use E."]
+    assert await statements(projects="others", limit=2) == ["Use C.", "Use D."]
+    # The cutoff includes its own distance and leaves out a lesson with no distance.
+    assert await statements(max_distance=0.5) == ["Use A.", "Use C.", "Use D.", "Use E."]
+
+
+@pytest.mark.asyncio
+async def test_lessons_can_be_read_for_one_file_and_limited(monkeypatch):
+    """SDK-2027: on the first read of a file, the lessons stamped on that file."""
+    on_queue = _lesson(
+        "Use A.", use_count=2, stamps=[{"kind": "symbol", "name": "send_batch", "file": "queue.py"}]
+    )
+    also_queue = _lesson("Use B.", use_count=1, stamps=[{"kind": "file", "file": "queue.py"}])
+    on_worker = _lesson("Use C.", use_count=5, stamps=[{"kind": "file", "file": "worker.py"}])
+    unstamped = _lesson("Use D.", use_count=9)
+    _patch_rows(monkeypatch, [on_queue, also_queue, on_worker, unstamped])
+
+    answer = await read_lessons(DATASET, PROJECT, file="queue.py")
+    assert [lesson["statement"] for lesson in answer["lessons"]] == ["Use A.", "Use B."]
+
+    answer = await read_lessons(DATASET, PROJECT, limit=2)
+    assert [lesson["statement"] for lesson in answer["lessons"]] == ["Use D.", "Use C."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"projects": "own"},
+        {"only_unstamped_from_other_projects": True},
+        {"max_distance": 0.8},
+        {"projects": "mine", "query": "q"},
+        {"limit": 0},
+    ],
+)
+async def test_query_options_without_a_query_or_out_of_range_are_refused(monkeypatch, options):
+    _patch_rows(monkeypatch, [_lesson("Use A.")])
+
+    with pytest.raises(ValueError):
+        await read_lessons(DATASET, PROJECT, **options)
 
 
 @pytest.mark.asyncio

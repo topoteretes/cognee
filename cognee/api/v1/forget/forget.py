@@ -578,6 +578,78 @@ async def _forget_dataset_memory(dataset_ref: str | UUID, user: Any) -> dict:
     }
 
 
+async def delete_data_memory(dataset_id: UUID, data_id: UUID, user: Any):
+    """Delete the memory one data item wrote in a dataset: its graph nodes and edges,
+    vector embeddings, edge evidence, routing rows and index bucket. The row, its raw
+    file and its pipeline status stay.
+
+    Holds the dataset's lock (re-entrant) and database context. Checks no
+    permission: the caller has. Returns the deleted graph elements
+    (``node_ids``, ``edge_ids``).
+    """
+    from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
+        delete_data_nodes_and_edges,
+    )
+    from cognee.modules.provenance.edge_evidence import delete_edge_evidence
+    from cognee.modules.search.dataset_routing import remove_dataset_routes
+    from cognee.tasks.memify.global_context_index import (
+        rebuild_document_index_root,
+        remove_document_index,
+    )
+
+    async with (
+        dataset_lock(dataset_id),
+        set_database_global_context_variables(dataset_id, user.id),
+    ):
+        # The routing rows that mirrored the item's bucket and the dataset's root
+        # (its text names the item) go first: they live in the default store, which
+        # can be unreachable, and a failure there must leave the memory in place
+        # for a retry.
+        await remove_dataset_routes(dataset_id, [data_id])
+
+        deleted_elements = await delete_data_nodes_and_edges(dataset_id, data_id, user.id)
+
+        # The item's edge evidence goes with its edges.
+        await delete_edge_evidence(dataset_id, data_id)
+
+        # The index: the item's bucket and the dataset's root, which names the
+        # item, go by their derived ids (the memory delete above does not reach
+        # them). The root is then written again from what remains, so broad
+        # queries keep routing to the dataset; a failure there leaves it to the
+        # next improve. A dataset that had no index gets none.
+        if await remove_document_index(dataset_id, [data_id]):
+            await rebuild_document_index_root(dataset_id, user)
+    return deleted_elements
+
+
+async def reset_memory_status(dataset_id: UUID, data_id: UUID) -> None:
+    """Clear a data item's indexing and cognify status in a dataset, so the next
+    cognify of the dataset processes it again. Its add status stays."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import attributes as orm_attributes
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+
+    async with get_relational_engine().get_async_session() as session:
+        data_record = (
+            (await session.execute(select(Data).where(Data.id == data_id))).scalars().first()
+        )
+        if not data_record or not data_record.pipeline_status:
+            return
+        dataset_id_str = str(dataset_id)
+        updated = False
+        # The indexing stamp goes too: a kept one would skip the document's early
+        # indexing.
+        for pipeline_name in (INDEXING_PIPELINE_NAME, COGNIFY_PIPELINE_NAME):
+            if dataset_id_str in data_record.pipeline_status.get(pipeline_name, {}):
+                del data_record.pipeline_status[pipeline_name][dataset_id_str]
+                updated = True
+        if updated:
+            orm_attributes.flag_modified(data_record, "pipeline_status")
+        await session.commit()
+
+
 async def _forget_data_memory(data_id: UUID, dataset_ref: str | UUID, user: Any) -> dict:
     """Delete only memory (graph + vector) for a single data item, preserving the raw file.
 
@@ -595,15 +667,6 @@ async def _forget_data_memory(data_id: UUID, dataset_ref: str | UUID, user: Any)
     - Search history: untouched — the document stays, and history is
       attributed per dataset, not per document (see _forget_data_item)
     """
-    from sqlalchemy import select
-    from sqlalchemy.orm import attributes as orm_attributes
-
-    from cognee.infrastructure.databases.relational import get_relational_engine
-    from cognee.modules.data.models import Data
-    from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
-        delete_data_nodes_and_edges,
-    )
-
     dataset_id = await _resolve_dataset_id(dataset_ref, user)
 
     # Same per-dataset lock as pipeline runs: wait for any in-flight pipeline
@@ -613,19 +676,10 @@ async def _forget_data_memory(data_id: UUID, dataset_ref: str | UUID, user: Any)
         dataset_lock(dataset_id),
         set_database_global_context_variables(dataset_id, user.id),
     ):
-        # 0. The routing rows that mirrored the item's bucket and the dataset's
-        # root (its text names the item) go first: they live in the default
-        # store, which can be unreachable, and a failure there must leave the
-        # memory in place for a retry.
-        from cognee.modules.search.dataset_routing import remove_dataset_routes
+        deleted_elements = await delete_data_memory(dataset_id, data_id, user)
 
-        await remove_dataset_routes(dataset_id, [data_id])
-
-        # 1. Delete graph nodes/edges and vector embeddings for this data item
-        deleted_elements = await delete_data_nodes_and_edges(dataset_id, data_id, user.id)
-
-        # 1b. Remove session entries whose answers used the deleted graph
-        # elements, so completions stop asserting the removed content (non-fatal).
+        # Remove session entries whose answers used the deleted graph elements,
+        # so completions stop asserting the removed content (non-fatal).
         try:
             from cognee.modules.session_lifecycle.invalidate_sessions import (
                 invalidate_sessions_for_deleted_data,
@@ -646,46 +700,7 @@ async def _forget_data_memory(data_id: UUID, dataset_ref: str | UUID, user: Any)
                 exc_info=True,
             )
 
-        # 1c. Drop this item's edge evidence with its edges (non-fatal).
-        from cognee.modules.provenance.edge_evidence import delete_edge_evidence
-
-        await delete_edge_evidence(dataset_id, data_id)
-
-        # 1d. The index: the item's bucket and the dataset's root, which names
-        # the item, go by their derived ids (the memory delete above does not
-        # reach them). Same stores as that delete, so it belongs with it. The
-        # root is then written again from what remains, so broad queries keep
-        # routing to the dataset; a failure there leaves it to the next improve.
-        # A dataset that had no index gets none.
-        from cognee.tasks.memify.global_context_index import (
-            rebuild_document_index_root,
-            remove_document_index,
-        )
-
-        if await remove_document_index(dataset_id, [data_id]):
-            await rebuild_document_index_root(dataset_id, user)
-
-        # 2. Reset pipeline_status for this data record
-        db_engine = get_relational_engine()
-        async with db_engine.get_async_session() as session:
-            data_record = (
-                (await session.execute(select(Data).where(Data.id == data_id))).scalars().first()
-            )
-
-            if data_record and data_record.pipeline_status:
-                dataset_id_str = str(dataset_id)
-                updated = False
-                # Memory-only forget removes the chunks, graph and vectors the
-                # indexing and cognify pipelines wrote, so both stamps are reset
-                # (a kept indexing stamp would skip the document's early
-                # indexing). Keep add status intact.
-                for pipeline_name in (INDEXING_PIPELINE_NAME, COGNIFY_PIPELINE_NAME):
-                    if dataset_id_str in data_record.pipeline_status.get(pipeline_name, {}):
-                        del data_record.pipeline_status[pipeline_name][dataset_id_str]
-                        updated = True
-                if updated:
-                    orm_attributes.flag_modified(data_record, "pipeline_status")
-                await session.commit()
+        await reset_memory_status(dataset_id, data_id)
 
     logger.info(
         "forget: cleared memory for data_id=%s in dataset=%s, user=%s",

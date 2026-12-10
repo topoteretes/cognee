@@ -204,11 +204,13 @@ async def propose_first_lessons(files: dict[str, str]) -> list[FirstLesson]:
 
 async def passed_first_lessons(
     gate: LessonGate, proposals: list[FirstLesson], files: set[str], room: int
-) -> list[tuple[FirstLesson, list[dict]]]:
+) -> tuple[list[tuple[FirstLesson, list[dict]]], list[dict]]:
     """The first ``room`` proposals, in the writer's order, that pass both parts of
-    the gate, each with its stamps. A proposal that names a file it was not given is
-    left out: it has no recorded source."""
+    the gate, each with its stamps, and the ones judged before them that did not, each
+    as ``{"statement", "reason"}``. A proposal that names a file it was not given is
+    rejected: it has no recorded source."""
     passed: list[tuple[FirstLesson, list[dict]]] = []
+    rejected: list[dict] = []
     for proposal in proposals:
         if len(passed) >= room:
             break
@@ -219,9 +221,10 @@ async def passed_first_lessons(
         reason = check.reason or await judge_statement(statement)
         if reason:
             logger.info("First lesson rejected (%s): %s", reason, statement)
+            rejected.append({"statement": statement, "reason": reason})
             continue
         passed.append((proposal, check.stamps))
-    return passed
+    return passed, rejected
 
 
 async def write_first_lessons(repo_row, dataset, user) -> dict | None:
@@ -233,7 +236,10 @@ async def write_first_lessons(repo_row, dataset, user) -> dict | None:
 
     Returns ``{"stored", "deleted", "kept"}`` (numbers of lessons), ``{"skipped":
     reason}`` when the run wrote nothing, or None when nothing was to be done: coding
-    distillation is off, or no file changed since the repository's last run.
+    distillation is off, or no file changed since the repository's last run. The run's
+    record also lists the lessons it stored (``{"data_id", "statement", "lesson_type",
+    "source_file"}``) and the ones it rejected (``{"statement", "reason"}``), as a
+    learning run's record does.
     """
     from cognee.modules.improve.stages import REASON_NO_LLM_CONFIGURED
     from cognee.modules.operations import record_operation
@@ -303,25 +309,38 @@ async def write_first_lessons(repo_row, dataset, user) -> dict | None:
                 dataset_id=dataset.id, data_id=row.id, user=user, delete_dataset_if_empty=False
             )
         passed: list[tuple[FirstLesson, list[dict]]] = []
+        rejected: list[dict] = []
+        stored: list[dict] = []
         room = MAX_FIRST_LESSONS - kept
         if changed and room > 0:
             proposals = await propose_first_lessons({file: files[file] for file in sorted(changed)})
-            passed = await passed_first_lessons(gate, proposals, changed, room)
+            passed, rejected = await passed_first_lessons(gate, proposals, changed, room)
         if passed:
-            await _store_first_lessons(dataset, user, repo_id, scope, passed, hashes)
-        operation.merge_run_info({FIRST_LESSONS_OPERATION: {**record, "markdown_hashes": hashes}})
+            stored = await _store_first_lessons(dataset, user, repo_id, scope, passed, hashes)
+        operation.merge_run_info(
+            {
+                FIRST_LESSONS_OPERATION: {
+                    **record,
+                    "markdown_hashes": hashes,
+                    "lessons": {"stored": stored, "rejected": rejected},
+                }
+            }
+        )
     return {"stored": len(passed), "deleted": len(stale), "kept": kept}
 
 
 async def _store_first_lessons(
     dataset, user, repo_id: str, scope: list[str], passed: list, hashes: dict[str, str]
-) -> None:
+) -> list[dict]:
+    """Add and cognify the passed lessons; returns each as ``{"data_id", "statement",
+    "lesson_type", "source_file"}``."""
     # Imported lazily to avoid a circular import through the cognee package root.
     from cognee.api.v1.add import add
     from cognee.api.v1.cognify import cognify
     from cognee.tasks.ingestion.data_item import DataItem
 
     items = []
+    stored = []
     for proposal, stamps in passed:
         statement = proposal.statement.strip()
         text = render_first_lesson_document(statement, proposal.lesson_type, proposal.source_file)
@@ -337,21 +356,31 @@ async def _store_first_lessons(
             "gate_status": GATE_PASSED,
             "stamps": stamps,
         }
+        data_id = lesson_data_id(dataset.id, text)
         items.append(
             DataItem(
                 data=text,
                 external_metadata=metadata,
                 # The copy the lesson store trusts: users cannot write system_metadata.
                 system_metadata=dict(metadata),
-                data_id=lesson_data_id(dataset.id, text),
+                data_id=data_id,
                 literal_text=True,
             )
+        )
+        stored.append(
+            {
+                "data_id": str(data_id),
+                "statement": statement,
+                "lesson_type": proposal.lesson_type,
+                "source_file": proposal.source_file,
+            }
         )
     node_set = [SESSION_LEARNINGS_NODE_SET, *scope]
     await add(items, dataset_id=dataset.id, user=user, node_set=node_set)
     # The repository's row is already indexed, so this run does not reach the code
     # task again and starts no further first lessons.
     await cognify(datasets=[dataset.id], user=user)
+    return stored
 
 
 # -- Start, from the task that indexes a repository -----------------------------------
@@ -371,13 +400,13 @@ async def _first_lessons_in_background(repo_row, dataset, user) -> None:
         logger.info("First lessons of repository %s: %s", repo_row.id, result)
 
 
-def start_first_lessons(repo_row, ctx) -> asyncio.Task | None:
+def start_first_lessons(repo_row, dataset, user) -> asyncio.Task | None:
     """Start the first lessons of a repository that was just indexed, in the background.
 
-    ``ctx`` is the pipeline context of the task that indexed it, with the dataset and
-    the user. Returns the task, or None when coding distillation is off.
+    Both routes that index a repository call it: the cognify CODE_REPO task and
+    ``remember(content_type="code")`` (``refresh_dataset_code_graph``). Returns the
+    task, or None when there is no dataset or coding distillation is off.
     """
-    dataset = getattr(ctx, "dataset", None)
     if dataset is None or not coding_distillation_enabled():
         return None
-    return start_detached_background_task(_first_lessons_in_background(repo_row, dataset, ctx.user))
+    return start_detached_background_task(_first_lessons_in_background(repo_row, dataset, user))

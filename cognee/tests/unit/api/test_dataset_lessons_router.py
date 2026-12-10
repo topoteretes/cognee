@@ -109,7 +109,11 @@ def test_lessons_forwards_every_option_and_needs_read_access(client, monkeypatch
             "checkout": "/work/shop",
             "gitBranch": "feature/queue",
             "includeFailed": True,
-            "onlyStampedFromOtherProjects": True,
+            "projects": "others",
+            "onlyUnstampedFromOtherProjects": True,
+            "file": "queue.py",
+            "maxDistance": 0.8,
+            "limit": 5,
         },
     )
 
@@ -122,7 +126,11 @@ def test_lessons_forwards_every_option_and_needs_read_access(client, monkeypatch
         "checkout": "/work/shop",
         "git_branch": "feature/queue",
         "include_failed": True,
-        "only_stamped_from_other_projects": True,
+        "projects": "others",
+        "only_unstamped_from_other_projects": True,
+        "file": "queue.py",
+        "max_distance": 0.8,
+        "limit": 5,
     }
     # The answer has camelCase keys, like the rest of the API. Only the stored
     # metadata keeps its own keys.
@@ -188,6 +196,19 @@ def test_lessons_defaults_and_requires_the_project(client, monkeypatch):
     monkeypatch.setattr(lessons_module, "read_lessons", fake_read)
 
     assert client.post(f"/api/v1/datasets/{DATASET.id}/lessons", json={}).status_code == 422
+    # Options that narrow a query need one, and a limit is at least 1.
+    for refused in (
+        {"projects": "own"},
+        {"onlyUnstampedFromOtherProjects": True},
+        {"maxDistance": 0.8},
+        {"query": "q", "projects": "mine"},
+        {"limit": 0},
+    ):
+        response = client.post(
+            f"/api/v1/datasets/{DATASET.id}/lessons", json={"projectNodeSets": [], **refused}
+        )
+        assert response.status_code == 422, refused
+    assert seen == {}
     response = client.post(f"/api/v1/datasets/{DATASET.id}/lessons", json={"projectNodeSets": []})
     assert response.status_code == 200
     assert seen == {
@@ -196,7 +217,11 @@ def test_lessons_defaults_and_requires_the_project(client, monkeypatch):
         "checkout": None,
         "git_branch": None,
         "include_failed": False,
-        "only_stamped_from_other_projects": False,
+        "projects": "all",
+        "only_unstamped_from_other_projects": False,
+        "file": None,
+        "max_distance": None,
+        "limit": None,
     }
     # Without a query a lesson has no distance, and without a checked checkout no
     # stamp keys: a key the answer does not hold stays out.

@@ -535,7 +535,7 @@ async def extract_code_repo_graph(
             )
             logger.info("Code repo graph extracted for %s (%s).", repo_path, data_item.id)
 
-        start_first_lessons(data_item, ctx)
+        start_first_lessons(data_item, getattr(ctx, "dataset", None), getattr(ctx, "user", None))
 
     return data_documents
 

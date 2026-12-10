@@ -13,10 +13,15 @@ the run's checkout or its commit is another one, so a verdict made against the w
 branch does not stay. Every other verdict is final.
 
 A failed lesson must not reach an agent. The lessons request
-(``lessons.read_lessons``) leaves it out, and its memory (graph nodes and vector
-chunks) is deleted as ``forget(data_id=..., memory_only=True)`` does, so recall and
-search do not find it either. Its row and its text stay, for
-``include_failed=true``. When a later judgement passes it, it is cognified again.
+(``lessons.read_lessons``) leaves it out, and its memory (graph nodes, vector chunks,
+routing rows and index bucket) is deleted, so recall and search do not find it
+either. Its row and its text stay, for ``include_failed=true``, and so does its
+cognify status: a later cognify of the dataset skips it and does not bring the memory
+back. The delete is not ``forget()``, which would also clear that status and remove
+the cached session turns that used the lesson, although a verdict that depends on the
+checkout can be reversed. When a later judgement passes it, only that lesson's status
+is cleared and only it is cognified again; its ``passed`` verdict is written once
+that cognify succeeded.
 
 The gate checks names against one checkout, so only the lessons of the project that
 checkout belongs to are judged: the project the run's sessions are pinned to. When the
@@ -161,7 +166,7 @@ async def judge_stored_lessons(
     """
     # Imported lazily to avoid a circular import through the cognee package root.
     from cognee.api.v1.cognify import cognify
-    from cognee.api.v1.forget import forget
+    from cognee.api.v1.forget.forget import delete_data_memory, reset_memory_status
 
     project = await sessions_project(str(user.id), session_ids)
     if project is None:
@@ -181,12 +186,14 @@ async def judge_stored_lessons(
         if needs_judgement(row.system_metadata, judged_against)
     ]
     budget_exhausted = False
-    passed_again = False
+    # Lessons that failed before and pass now: their verdict is written after their
+    # memory is back.
+    passed_again: dict[UUID, dict] = {}
     # One memory deletion at a time: each one rewrites the dataset's graph.
     memory_lock = asyncio.Lock()
 
     async def judge(row) -> dict | None:
-        nonlocal budget_exhausted, passed_again
+        nonlocal budget_exhausted
         if budget_exhausted:
             return None
         had_failed = row.system_metadata.get("gate_status") == GATE_FAILED
@@ -196,25 +203,31 @@ async def judge_stored_lessons(
                 # Before the verdict is written: a run that stops in between judges
                 # the lesson again, and never leaves a failed lesson in memory.
                 async with memory_lock:
-                    await forget(dataset_id=dataset_id, data_id=row.id, memory_only=True, user=user)
+                    await delete_data_memory(dataset_id, row.id, user)
         except LLMPaymentRequiredError:
             budget_exhausted = True
             return None
         except Exception as error:
             logger.warning("Stored lesson %s was not judged: %s", row.id, error, exc_info=True)
             return None
+        if verdict["gate_status"] == GATE_PASSED and had_failed:
+            passed_again[row.id] = {**verdict, **judged_against}
+            return verdict
         # Written lesson by lesson, so a run that stops keeps what it judged.
         await update_lesson_metadata(dataset_id, {row.id: {**verdict, **judged_against}})
-        if verdict["gate_status"] == GATE_PASSED and had_failed:
-            passed_again = True
         return verdict
 
     verdicts = await gather_with_concurrency_limit(
         [lambda row=row: judge(row) for row in to_judge], WRITER_CONCURRENCY
     )
     if passed_again:
-        # Their memory was deleted when they failed, which left them to be cognified.
-        await cognify(datasets=[dataset_id], user=user)
+        # Their memory was deleted when they failed and their cognify status kept, so
+        # only these rows are cognified again. Should that fail, they stay failed and
+        # are judged again with the next checkout or commit.
+        for lesson_id in passed_again:
+            await reset_memory_status(dataset_id, lesson_id)
+        await cognify(datasets=[dataset_id], data=list(passed_again), user=user)
+        await update_lesson_metadata(dataset_id, passed_again)
     if budget_exhausted:
         raise LLMPaymentRequiredError(
             f"dataset {dataset_id}: LLM budget exhausted while judging stored lessons"

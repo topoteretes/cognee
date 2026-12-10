@@ -14,6 +14,7 @@ and ``increase_use_counts`` adds one under a row lock, so two increases at the s
 moment are both kept.
 """
 
+from typing import Literal, get_args
 from uuid import UUID
 
 from cognee.context_global_variables import set_database_global_context_variables
@@ -42,6 +43,10 @@ logger = get_logger("session_distillation.lessons")
 # How many lesson files are read at once. Every lesson is read; this only keeps a
 # request from opening one file or one storage connection per lesson at a time.
 LESSON_READ_CONCURRENCY = 20
+# Which projects' lessons a query reads: every project, this project only, or the
+# other projects only.
+LessonProjects = Literal["all", "own", "others"]
+LESSON_PROJECTS = get_args(LessonProjects)
 
 
 async def lesson_rows(dataset_id: UUID) -> list[Data]:
@@ -139,7 +144,11 @@ async def read_lessons(
     checkout: str | None = None,
     git_branch: str | None = None,
     include_failed: bool = False,
-    only_stamped_from_other_projects: bool = False,
+    projects: LessonProjects = "all",
+    only_unstamped_from_other_projects: bool = False,
+    file: str | None = None,
+    max_distance: float | None = None,
+    limit: int | None = None,
 ) -> dict:
     """The coding lessons and open to-do items of one project of a dataset.
 
@@ -148,9 +157,16 @@ async def read_lessons(
     checked read permission on ``dataset``.
 
     Without ``query`` the answer holds the project's lessons, most used first. With
-    ``query`` it holds every lesson of the dataset, also of other projects, nearest
-    first, each with its ``distance`` from the query; ``only_stamped_from_other_projects``
-    then leaves out the lessons of other projects that have no stamp.
+    ``query`` it holds the lessons nearest first, each with its ``distance`` from the
+    query: of every project (``projects="all"``), of this project only (``"own"``) or
+    of the other projects only (``"others"``). ``only_unstamped_from_other_projects``
+    then leaves out the lessons of other projects that have a stamp, since they are
+    about code this project does not have, and ``max_distance`` leaves out the
+    lessons farther from the query (and those with no distance). ``file`` keeps only
+    the lessons with a stamp on that file (its path in the repository, as the stamps
+    record it). ``limit`` returns at most that many, after the order above. Every
+    filter is off by default; ``projects``, ``only_unstamped_from_other_projects``
+    and ``max_distance`` need a ``query``.
 
     Each lesson is ``{"data_id", "statement", "origin", "metadata", "gate_status",
     "gate_reason", "use_count"}`` plus ``"distance"`` with a query. ``origin`` is
@@ -169,21 +185,54 @@ async def read_lessons(
     The empty project (sessions with no pinned node set) has no shared to-do list,
     because such sessions can belong to unrelated repositories.
     """
+    if projects not in LESSON_PROJECTS:
+        raise ValueError(f"projects must be one of {', '.join(LESSON_PROJECTS)}, not {projects!r}")
+    if query is None and (
+        projects != "all" or only_unstamped_from_other_projects or max_distance is not None
+    ):
+        raise ValueError(
+            "projects, only_unstamped_from_other_projects and max_distance need a query"
+        )
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, not {limit}")
+
     scope = list(project_node_sets(project))
     rows = await lesson_rows(dataset.id)
     in_project = {row.id for row in lessons_in_scope(rows, scope)}
+    if not include_failed:
+        rows = [row for row in rows if row.system_metadata.get("gate_status") != GATE_FAILED]
+    if file is not None:
+        rows = [
+            row
+            for row in rows
+            if any(stamp.get("file") == file for stamp in row.system_metadata.get("stamps") or [])
+        ]
 
     distances: dict[str, float] | None = None
     if query is None:
         rows = [row for row in rows if row.id in in_project]
+        # Most used first; among equally used lessons, the newest session first.
+        rows.sort(key=lambda row: str(row.system_metadata.get("session_date") or ""), reverse=True)
+        rows.sort(key=lambda row: int(row.system_metadata.get("use_count") or 0), reverse=True)
     else:
-        distances = await lesson_distances(dataset, query)
-        if only_stamped_from_other_projects:
+        if projects == "own":
+            rows = [row for row in rows if row.id in in_project]
+        elif projects == "others":
+            rows = [row for row in rows if row.id not in in_project]
+        if only_unstamped_from_other_projects:
             rows = [
-                row for row in rows if row.id in in_project or row.system_metadata.get("stamps")
+                row for row in rows if row.id in in_project or not row.system_metadata.get("stamps")
             ]
-    if not include_failed:
-        rows = [row for row in rows if row.system_metadata.get("gate_status") != GATE_FAILED]
+        distances = await lesson_distances(dataset, query)
+        if max_distance is not None:
+            rows = [
+                row
+                for row in rows
+                if distances.get(str(row.id)) is not None and distances[str(row.id)] <= max_distance
+            ]
+        rows.sort(key=lambda row: distances.get(str(row.id), float("inf")))
+    if limit is not None:
+        rows = rows[:limit]
 
     checked = await _checked_stamps(checkout, [row for row in rows if row.id in in_project])
     statements = await gather_with_concurrency_limit(
@@ -208,19 +257,6 @@ async def read_lessons(
             lesson["stamps"] = checked[row.id]
             lesson.update(lesson_status(checked[row.id]))
         lessons.append(lesson)
-
-    if distances is None:
-        # Most used first; among equally used lessons, the newest session first.
-        lessons.sort(
-            key=lambda lesson: str(lesson["metadata"].get("session_date") or ""), reverse=True
-        )
-        lessons.sort(key=lambda lesson: lesson["use_count"], reverse=True)
-    else:
-        lessons.sort(
-            key=lambda lesson: (
-                lesson["distance"] if lesson["distance"] is not None else float("inf")
-            )
-        )
 
     summaries = summaries_in_scope(await summary_rows(dataset.id), scope) if scope else []
     return {

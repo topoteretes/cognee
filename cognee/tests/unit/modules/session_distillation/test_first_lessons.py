@@ -149,10 +149,20 @@ class _Run:
             return (judged or {}).get(statement)
 
         async def fake_store(dataset, user, repo_id, scope, passed, hashes):
+            stored = []
             for proposal, stamps in passed:
+                row_id = uuid4()
+                stored.append(
+                    {
+                        "data_id": str(row_id),
+                        "statement": proposal.statement,
+                        "lesson_type": proposal.lesson_type,
+                        "source_file": proposal.source_file,
+                    }
+                )
                 self.rows.append(
                     SimpleNamespace(
-                        id=uuid4(),
+                        id=row_id,
                         statement=proposal.statement,
                         node_set=[SESSION_LEARNINGS_NODE_SET, *scope],
                         system_metadata={
@@ -164,6 +174,7 @@ class _Run:
                         },
                     )
                 )
+            return stored
 
         async def fake_delete(*, dataset_id, data_id, user, delete_dataset_if_empty):
             self.deleted.append(data_id)
@@ -260,11 +271,24 @@ async def test_an_indexed_repository_gets_at_most_twenty_first_lessons_that_pass
     assert run.statements_of(repo_row) == [_lesson_for(n) for n in range(MAX_FIRST_LESSONS)]
     # The gate is opened for the path the repository's own row records.
     assert run.opened == [(repo_row.system_metadata["repo_path"], True)]
-    assert await _records(engine) == [
-        (
-            "succeeded",
-            {"repo": str(repo_row.id), "project": PROJECT, "markdown_hashes": _hashes(repo_row)},
-        )
+    [(outcome, record)] = await _records(engine)
+    assert outcome == "succeeded"
+    assert {key: record[key] for key in ("repo", "project", "markdown_hashes")} == {
+        "repo": str(repo_row.id),
+        "project": PROJECT,
+        "markdown_hashes": _hashes(repo_row),
+    }
+    # The run lists its lessons, as a learning run does (the inspector shows them).
+    stored = record["lessons"]["stored"]
+    assert [lesson["statement"] for lesson in stored] == run.statements_of(repo_row)
+    assert {lesson["data_id"] for lesson in stored} == {str(row.id) for row in run.rows}
+    assert stored[0]["source_file"] == "CLAUDE.md"
+    assert stored[0]["lesson_type"] == "convention"
+    assert record["lessons"]["rejected"] == [
+        {"statement": "Note: read the README first.", "reason": "starts_with_label"},
+        {"statement": "The shop sells things.", "reason": "names_nothing"},
+        {"statement": "Run `make lint` first, because the notes say so.", "reason": "no_source"},
+        {"statement": "Run `make docs` after an edit.", "reason": "no_reason_or_situation"},
     ]
     assert await last_markdown_hashes(DATASET.id, str(repo_row.id)) == _hashes(repo_row)
 
@@ -462,12 +486,11 @@ async def test_first_lessons_start_in_the_background_outside_the_callers_lock_an
 
     monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: True)
     monkeypatch.setattr(first_lessons, "write_first_lessons", fake_write)
-    ctx = SimpleNamespace(dataset=DATASET, user=USER)
 
     lock_token = held_datasets.set(frozenset({DATASET.id}))
     try:
         async with stored_file_claims.holding_stored_files():
-            task = start_first_lessons(repo_row, ctx)
+            task = start_first_lessons(repo_row, DATASET, USER)
             # The caller does not wait: the task is still running when it goes on.
             await asyncio.sleep(0)
             assert not task.done()
@@ -479,7 +502,7 @@ async def test_first_lessons_start_in_the_background_outside_the_callers_lock_an
     assert seen == {"held": frozenset(), "claims": None, "arguments": (repo_row, DATASET, USER)}
 
     monkeypatch.setattr(first_lessons, "coding_distillation_enabled", lambda: False)
-    assert start_first_lessons(repo_row, ctx) is None
+    assert start_first_lessons(repo_row, DATASET, USER) is None
 
 
 @pytest.mark.asyncio
