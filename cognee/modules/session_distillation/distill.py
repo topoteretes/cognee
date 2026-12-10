@@ -79,7 +79,7 @@ from cognee.modules.users.models import User
 from cognee.shared.async_utils import gather_with_concurrency_limit
 from cognee.shared.logging_utils import get_logger
 
-from .lesson_gate import GATE_PASSED, LessonGate, open_gate
+from .lesson_gate import GATE_PASSED, LessonGate, judge_statement
 from .lesson_store import (
     LessonDocument,
     find_lessons_by_state_key,
@@ -955,14 +955,23 @@ def lesson_turn_context(members: list[SessionContextEntry], qa_rows: list[dict])
 
 
 def lesson_qa_ids(members: list[SessionContextEntry], qa_rows: list[dict]) -> list[str]:
-    """The ids of the turns the lesson's members were learned in, oldest first, each
-    once (the newest turn of the session when they name none)."""
-    rows = [row for member in members for row in entry_turns(member, qa_rows)]
-    if not rows:
-        newest = newest_qa_row(qa_rows)
-        rows = [newest] if newest else []
+    """The ids of the turns the lesson's members name as their source, oldest first,
+    each once.
+
+    Only the turns the members name count (``source_qa_ids``): a lesson whose members
+    name none has no recorded source, and the list is empty. ``entry_turns`` is not
+    used here, because it falls back to the session's newest turn, which is right for
+    the writer's context and wrong for a source.
+    """
+    rows_by_id = {str(row.get("qa_id") or ""): row for row in qa_rows}
+    rows = [
+        rows_by_id[qa_id]
+        for member in members
+        for qa_id in member.source_qa_ids
+        if qa_id and qa_id in rows_by_id
+    ]
     rows.sort(key=lambda row: row.get("time") or "")
-    return list(dict.fromkeys(str(row["qa_id"]) for row in rows if row.get("qa_id")))
+    return list(dict.fromkeys(str(row["qa_id"]) for row in rows))
 
 
 async def evaluate_proposed_lesson(
@@ -979,7 +988,10 @@ async def evaluate_proposed_lesson(
 
     In coding mode the lesson gets the context and ids of its turns. Under the quality
     gate an accepted lesson is also put through the gate's first part, with the
-    session and its turns as its source.
+    session and its turns as its source. A statement the writer did not write (the
+    curator's working statement that ``keep_state_key_update`` restores) is put
+    through the gate's second part too (``judge_statement``), which the writer call
+    covers for every other lesson.
     """
     members = [
         entries_by_id[entry_id] for entry_id in lesson.member_entry_ids if entry_id in entries_by_id
@@ -1003,14 +1015,19 @@ async def evaluate_proposed_lesson(
         lesson, members, prior_lessons, glossary, coding=coding, gate=gate is not None
     )
     if coding and isinstance(written, CodingWrittenLesson):
-        written = apply_evidence_rules(keep_state_key_update(lesson, written, members), members)
+        kept = keep_state_key_update(lesson, written, members)
+        restored = kept is not written
+        written = apply_evidence_rules(kept, members)
         qa_ids = lesson_qa_ids(members, qa_rows or [])
         written = written.with_turn_context(lesson_turn_context(members, qa_rows or []), qa_ids)
         if gate is not None and written.accept and written.statement.strip():
             check = await gate.check_statement(
                 written.statement, has_source=bool(session_id and qa_ids)
             )
-            written = written.with_gate_check(check.reason, check.stamps)
+            reason = check.reason
+            if reason is None and restored:
+                reason = await judge_statement(written.statement)
+            written = written.with_gate_check(reason, check.stamps)
     return written
 
 
@@ -1321,7 +1338,7 @@ async def distill_session(
     dataset: str | UUID,
     user: User | None = None,
     max_batches: int | None = None,
-    checkout: str | None = None,
+    gate: LessonGate | None = None,
 ) -> DistillationResult:
     """Distill one finished session's distillable learnings into its dataset's knowledge graph.
 
@@ -1339,11 +1356,11 @@ async def distill_session(
     ``rejected`` list the lessons the run stored and rejected, each rejection with its
     reason.
 
-    ``checkout`` is the folder of the project's checkout on this machine. In coding
-    mode, when enola can read it, the run is held to the quality gate
-    (``lesson_gate``): the curator and the writer ask for instructions, each lesson
-    must pass the gate's tests, and it is stored with the stamps of the code it names.
-    Without a checkout, or when enola cannot read it, the run is as before. Raises ``DistillationCallsFailedError``
+    ``gate`` is the quality gate of the project's checkout (``lesson_gate.open_gate``),
+    which a run over several sessions opens once. In coding mode the run is then held
+    to it: the curator and the writer ask for instructions, each lesson must pass the
+    gate's tests, and it is stored with the stamps of the code it names. Without a
+    gate the run is as before. Raises ``DistillationCallsFailedError``
     when curator or writer calls failed (after publishing what survived) and
     ``LLMPaymentRequiredError`` when the LLM budget ran out, sealing nothing.
 
@@ -1394,7 +1411,7 @@ async def distill_session(
             max_batches,
             uncurated,
         )
-    gate = await open_gate(checkout) if coding else None
+    gate = gate if coding else None
     run = await propose_lessons(qa_rows, curated_entries, coding=coding, gate=gate is not None)
     if run.budget_exhausted:
         # Nothing was written for the completed batches either, and every later

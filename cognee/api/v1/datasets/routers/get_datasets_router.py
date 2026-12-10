@@ -108,6 +108,77 @@ class LessonUsePayloadDTO(InDTO):
     )
 
 
+class StampDTO(OutDTO):
+    """One stamp of a lesson with its status in the caller's checkout."""
+
+    kind: str = Field(description="`symbol` (a function or class) or `file`.")
+    status: str = Field(
+        description="`unchanged`, `changed`, `moved`, `removed` or `several_matches`."
+    )
+    id: str | None = Field(default=None, description="enola's id of the symbol.")
+    name: str | None = Field(default=None, description="The symbol's name.")
+    file: str | None = Field(default=None, description="The file, inside the checkout.")
+    body_hash: str | None = Field(default=None, description="enola's fingerprint of the symbol.")
+    content_hash: str | None = Field(default=None, description="The content hash of the file.")
+    moved_to: str | None = Field(
+        default=None, description="With status `moved`: the file the code is in now."
+    )
+
+
+class LessonDTO(OutDTO):
+    data_id: UUID
+    statement: str
+    origin: str = Field(
+        description=(
+            "`session` for a lesson learned in a session, `markdown` for a first lesson "
+            "written from the repository's own Markdown files."
+        )
+    )
+    metadata: dict[str, Any] = Field(
+        description="The lesson's stored metadata, with the keys as they are stored."
+    )
+    gate_status: str = Field(description="`passed`, `failed` or `unjudged`.")
+    gate_reason: str | None = Field(
+        default=None, description="Why the lesson failed the quality gate."
+    )
+    use_count: int
+    distance: float | None = Field(
+        default=None,
+        description=(
+            "With a query: the cosine distance from the query, lower is nearer. Null for "
+            "a lesson with no chunk in the vector store, which is every failed lesson."
+        ),
+    )
+    stamps: list[StampDTO] | None = Field(
+        default=None, description="With `stampsChecked`, for a lesson of the project."
+    )
+    stamp_status: str | None = Field(
+        default=None, description="The one status of a lesson that has stamps."
+    )
+    moved_to: str | None = None
+
+
+class TodoItemDTO(OutDTO):
+    id: str
+    text: str
+    git_branch: str
+    session_id: str
+    updated_at: str
+
+
+class LessonsResponseDTO(OutDTO):
+    dataset_id: UUID
+    project_node_sets: list[str]
+    stamps_checked: bool = Field(description="Whether enola could read the checkout.")
+    lessons: list[LessonDTO]
+    todo_items: list[TodoItemDTO]
+
+
+class LessonUseResponseDTO(OutDTO):
+    increased: list[UUID] = Field(description="The ids whose count went up by one.")
+    unknown: list[UUID] = Field(description="The ids that are not lessons of the dataset.")
+
+
 # Shared by GET /status and GET /status/progress — both accept the same
 # dataset/pipeline selection, so the query param definitions (alias,
 # description, examples) live here once instead of twice.
@@ -899,8 +970,11 @@ def get_datasets_router() -> APIRouter:
 
     @router.post(
         "/{dataset_id}/lessons",
-        response_model=dict,
-        responses={404: {"model": ErrorResponseDTO}},
+        response_model=LessonsResponseDTO,
+        # A key the answer does not hold stays out: `distance` without a query,
+        # the stamp keys without a checked checkout.
+        response_model_exclude_unset=True,
+        responses={403: {"model": ErrorResponseDTO}},
     )
     async def read_dataset_lessons(
         payload: LessonsPayloadDTO,
@@ -933,21 +1007,25 @@ def get_datasets_router() -> APIRouter:
           of other projects that have no stamp.
 
         ## Response
-        Keys are snake_case, as in the stored metadata.
-        - **dataset_id**, **project_node_sets**: what was read
-        - **stamps_checked**: whether enola could read the checkout
-        - **lessons**: each `{"data_id", "statement", "metadata", "gate_status",
-          "gate_reason", "use_count"}`. `gate_status` is `passed`, `failed` or
-          `unjudged`. With a query each has `"distance"` (cosine distance, lower is
-          nearer; null for a lesson that is not in the vector store). When
-          `stamps_checked`, a lesson of the project has `"stamps"`, each with its
-          `status`, and one `"stamp_status"`: `unchanged`, `changed`, `moved` (with
-          `"moved_to"`), `removed` or `several_matches`.
-        - **todo_items**: the items the project's sessions left unfinished, each
-          `{"id", "text", "git_branch", "session_id", "updated_at"}`
+        Keys are camelCase, as in the rest of the API. Only `metadata` keeps the
+        keys of the stored metadata.
+        - **datasetId**, **projectNodeSets**: what was read
+        - **stampsChecked**: whether enola could read the checkout
+        - **lessons**: each `{"dataId", "statement", "origin", "metadata",
+          "gateStatus", "gateReason", "useCount"}`. `origin` is `session`, or
+          `markdown` for a first lesson, which is the repository's own text.
+          `gateStatus` is `passed`, `failed` or `unjudged`. With a query each has
+          `"distance"` (cosine distance, lower is nearer; null for a lesson with no
+          chunk in the vector store, which is every failed lesson). When
+          `stampsChecked`, a lesson of the project has `"stamps"`, each with its
+          `status`, and one `"stampStatus"`: `unchanged`, `changed`, `moved` (with
+          `"movedTo"`), `removed` or `several_matches`.
+        - **todoItems**: the items the project's sessions left unfinished, each
+          `{"id", "text", "gitBranch", "sessionId", "updatedAt"}`. Empty for an
+          empty `projectNodeSets`.
 
         ## Error Codes
-        - **404 Not Found**: Dataset doesn't exist or user doesn't have read access
+        - **403 Forbidden**: Dataset doesn't exist or user doesn't have read access
         """
         send_telemetry(
             "Datasets API Endpoint Invoked",
@@ -959,10 +1037,8 @@ def get_datasets_router() -> APIRouter:
             },
         )
 
-        from cognee.modules.data.exceptions import DatasetNotFoundError
-
-        try:
-            return await datasets.lessons(
+        return LessonsResponseDTO.model_validate(
+            await datasets.lessons(
                 dataset_id,
                 payload.project_node_sets,
                 query=payload.query,
@@ -972,15 +1048,12 @@ def get_datasets_router() -> APIRouter:
                 only_stamped_from_other_projects=payload.only_stamped_from_other_projects,
                 user=user,
             )
-        except DatasetNotFoundError as error:
-            return JSONResponse(
-                status_code=404, content=ErrorResponseDTO(message=error.message).model_dump()
-            )
+        )
 
     @router.post(
         "/{dataset_id}/lessons/use",
-        response_model=dict,
-        responses={404: {"model": ErrorResponseDTO}},
+        response_model=LessonUseResponseDTO,
+        responses={403: {"model": ErrorResponseDTO}},
     )
     async def increase_dataset_lesson_use(
         payload: LessonUsePayloadDTO,
@@ -1000,14 +1073,14 @@ def get_datasets_router() -> APIRouter:
         - **dataset_id** (UUID): The unique identifier of the dataset
 
         ## Request Parameters
-        - **lessonIds** (List[UUID]): The `data_id` of each lesson that was used.
+        - **lessonIds** (List[UUID]): The `dataId` of each lesson that was used.
 
         ## Response
         - **increased**: the ids whose count went up by one
         - **unknown**: the ids that are not lessons of the dataset
 
         ## Error Codes
-        - **404 Not Found**: Dataset doesn't exist or user doesn't have write access
+        - **403 Forbidden**: Dataset doesn't exist or user doesn't have write access
         """
         send_telemetry(
             "Datasets API Endpoint Invoked",
@@ -1019,14 +1092,9 @@ def get_datasets_router() -> APIRouter:
             },
         )
 
-        from cognee.modules.data.exceptions import DatasetNotFoundError
-
-        try:
-            return await datasets.increase_lesson_use(dataset_id, payload.lesson_ids, user=user)
-        except DatasetNotFoundError as error:
-            return JSONResponse(
-                status_code=404, content=ErrorResponseDTO(message=error.message).model_dump()
-            )
+        return LessonUseResponseDTO.model_validate(
+            await datasets.increase_lesson_use(dataset_id, payload.lesson_ids, user=user)
+        )
 
     @router.get(
         "/status",

@@ -10,7 +10,11 @@ import pytest_asyncio
 
 from cognee.base_config import get_base_config
 from cognee.infrastructure.files.utils.local_path_safety import ALLOWED_LOCAL_FILE_ROOTS_ENV
-from cognee.modules.session_distillation.lesson_gate import REASON_NAMES_NOTHING, open_gate
+from cognee.modules.session_distillation.lesson_gate import (
+    REASON_NAMES_NOTHING,
+    is_copied,
+    open_gate,
+)
 from cognee.modules.session_distillation.lesson_stamps import (
     STATUS_CHANGED,
     STATUS_MOVED,
@@ -81,7 +85,7 @@ async def test_a_lesson_gets_a_stamp_for_the_function_and_the_file_it_names(repo
         ("file", "queue.py"),
     ]
     assert stamps[0]["name"] == "queue.send_batch" and stamps[0]["body_hash"]
-    checked = await stamp_statuses(str(repo), stamps)
+    checked = await stamp_statuses(repo, stamps)
     assert [stamp["status"] for stamp in checked] == [STATUS_UNCHANGED, STATUS_UNCHANGED]
     assert lesson_status(checked) == {"stamp_status": STATUS_UNCHANGED}
 
@@ -95,9 +99,44 @@ async def test_an_edited_body_makes_the_lesson_changed_after_a_refresh(repo):
         "    return len(items)\n"
     )
     await _refresh(repo)
-    checked = await stamp_statuses(str(repo), stamps)
+    checked = await stamp_statuses(repo, stamps)
     assert [stamp["status"] for stamp in checked] == [STATUS_CHANGED, STATUS_CHANGED]
     assert lesson_status(checked) == {"stamp_status": STATUS_CHANGED}
+
+
+@pytest.mark.asyncio
+async def test_an_edit_without_a_refresh_is_seen_by_the_gate_and_by_the_stamps(repo):
+    """Nobody asked enola for a new index after the edit (the plugin's hooks do, an SDK
+    caller does not). The gate and the stamp check wait for one themselves, so a new
+    function is known and a changed one reads ``changed``, like its file."""
+    stamps = await _stamps(repo)
+    (repo / "queue.py").write_text(
+        "def send_batch(items):\n    for item in items:\n        print(item, flush=True)\n"
+        "    return len(items)\n\n\ndef send_one(item):\n    return send_batch([item])\n"
+    )
+
+    gate = await open_gate(str(repo))
+    check = await gate.check_statement(
+        "Call `send_one` for a single item, because it wraps the batch call.", has_source=True
+    )
+    assert check.reason is None
+    assert [stamp["name"] for stamp in check.stamps] == ["queue.send_one"]
+
+    await enola_serve.ensure_index_current(repo)
+    checked = await stamp_statuses(repo, stamps)
+    assert [stamp["status"] for stamp in checked] == [STATUS_CHANGED, STATUS_CHANGED]
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_checkout_is_not_indexed_again(repo, monkeypatch):
+    await open_gate(str(repo))
+
+    async def no_snapshot(record):
+        raise AssertionError("the files did not change, so the index is current")
+
+    monkeypatch.setattr(enola_serve, "_generate_snapshot", no_snapshot)
+    await enola_serve.ensure_index_current(repo)
+    assert await open_gate(str(repo)) is not None
 
 
 @pytest.mark.asyncio
@@ -105,7 +144,7 @@ async def test_a_moved_function_is_moved_with_its_new_file(repo):
     stamps = await _stamps(repo)
     (repo / "queue.py").rename(repo / "jobs.py")
     await _refresh(repo)
-    checked = await stamp_statuses(str(repo), stamps)
+    checked = await stamp_statuses(repo, stamps)
     assert checked[0]["status"] == STATUS_MOVED and checked[0]["moved_to"] == "jobs.py"
     # A file has no stamp of enola's, so a moved file reads as removed.
     assert checked[1]["status"] == STATUS_REMOVED
@@ -117,7 +156,7 @@ async def test_a_deleted_function_is_removed(repo):
     stamps = await _stamps(repo)
     (repo / "queue.py").unlink()
     await _refresh(repo)
-    checked = await stamp_statuses(str(repo), stamps)
+    checked = await stamp_statuses(repo, stamps)
     assert [stamp["status"] for stamp in checked] == [STATUS_REMOVED, STATUS_REMOVED]
 
 
@@ -134,7 +173,7 @@ async def test_a_name_with_several_declarations_is_narrowed_by_the_named_file(re
         "Call `send_batch` once per upload, because it retries on its own.", has_source=True
     )
     assert several.reason is None and several.stamps == [{"kind": "symbol", "name": "send_batch"}]
-    checked = await stamp_statuses(str(repo), several.stamps)
+    checked = await stamp_statuses(repo, several.stamps)
     assert lesson_status(checked) == {"stamp_status": STATUS_SEVERAL_MATCHES}
 
 
@@ -154,8 +193,12 @@ async def test_the_gate_reads_the_projects_markdown_files(repo):
     (repo / "docs" / "guide.md").write_text("# Guide\n\nNot an agent file.\n")
     (repo / "CLAUDE.md").write_text("# Rules\n\nRun the tests before a commit.\n")
     gate = await open_gate(str(repo))
-    assert sorted(gate.markdown) == ["CLAUDE.md", "README.md"]
-    assert ("tests", "before") in gate.markdown_pairs
+    # CLAUDE.md is read for the copy test; a Markdown file that is no agent file or
+    # README is not.
+    assert is_copied("Run the tests before a commit.", gate.markdown_index)
+    assert not is_copied("Not an agent file.", gate.markdown_index)
+    # The gate knows the names the project's code writes.
+    assert "send_batch" in gate.known_words
 
 
 @pytest.mark.asyncio

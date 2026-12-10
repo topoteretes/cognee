@@ -14,6 +14,9 @@ are not registered here, so the drain below does not wait for them.
   finishes. The event loop keeps only a weak reference (#4312), so this keeps
   the task from being garbage-collected mid-run. Launchers that keep their own
   set (``remember``, the integrations) call it in addition to that set.
+* :func:`start_detached_background_task` starts and registers work that a
+  pipeline task leaves behind, without the dataset locks and file claims of
+  the run that started it.
 * :func:`wait_for_background_tasks` awaits every registered task on the
   current event loop, including tasks they start while it waits. The FastAPI
   lifespan calls it on shutdown, bounded by ``BACKGROUND_DRAIN_TIMEOUT_SECONDS``
@@ -31,7 +34,10 @@ running.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import time
+from collections.abc import Coroutine
+from typing import Any
 
 from cognee.shared.logging_utils import get_logger
 
@@ -50,6 +56,28 @@ def register_background_task(task: asyncio.Task) -> asyncio.Task:
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
     return task
+
+
+def start_detached_background_task(work: Coroutine[Any, Any, Any]) -> asyncio.Task:
+    """Start ``work`` as a registered background task that is no part of the caller's run.
+
+    For work a pipeline task starts and does not wait for. A task normally
+    inherits the caller's context, and with it the dataset locks the caller
+    holds and its claims on stored files. The work would then skip the lock of
+    a dataset its caller is still writing to, and claim files in a scope that
+    ends before it does. Here it starts without both, so it waits for the lock
+    like any other operation.
+    """
+    from cognee.infrastructure.files.stored_file_claims import leave_claim_scope
+    from cognee.infrastructure.locks.dataset_lock import held_datasets
+
+    def leave_caller_scopes() -> None:
+        held_datasets.set(frozenset())
+        leave_claim_scope()
+
+    context = contextvars.copy_context()
+    context.run(leave_caller_scopes)
+    return register_background_task(context.run(asyncio.create_task, work))
 
 
 def _pending_on_current_loop() -> set[asyncio.Task]:

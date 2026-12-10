@@ -375,6 +375,20 @@ class ExtractAgentContextStage(BaseStage):
         return StageResult.completed(self.name, **counts)
 
 
+async def run_lesson_gate(inputs: ImproveRunInputs):
+    """The quality gate of the run's checkout, or None (``lesson_gate.open_gate``).
+
+    Opening it reads the whole checkout, so the first stage that asks opens it and
+    every later session and stage of the run gets the same one.
+    """
+    from cognee.modules.session_distillation.lesson_gate import open_gate
+
+    cache = inputs.lesson_gate_cache
+    if "gate" not in cache:
+        cache["gate"] = await open_gate(inputs.checkout)
+    return cache["gate"]
+
+
 class DistillSessionsStage(BaseStage):
     """Stage 5: distill each session's gated guidance into lessons (``session_learnings``).
 
@@ -418,7 +432,9 @@ class DistillSessionsStage(BaseStage):
                     dataset=inputs.dataset_id,
                     user=inputs.user,
                     max_batches=inputs.config.distill_max_batches_per_run,
-                    checkout=inputs.checkout,
+                    gate=(
+                        await run_lesson_gate(inputs) if inputs.config.coding_distillation else None
+                    ),
                 )
                 report(session_id, result.stored, result.rejected)
                 distilled += len(result.documents)
@@ -598,7 +614,8 @@ class JudgeStoredLessonsStage(BaseStage):
     """Stage 8: judge the project's stored coding lessons by the quality gate.
 
     Delegates to ``session_distillation.stored_lessons.judge_stored_lessons``, which
-    marks each lesson that has no verdict yet as passed or failed. It needs coding
+    marks each lesson that has no verdict yet as passed or failed, and judges again
+    the ones that failed against another checkout or commit. It needs coding
     distillation, an LLM and the run's ``checkout``; the project is the one the run's
     sessions are pinned to.
     """
@@ -620,7 +637,10 @@ class JudgeStoredLessonsStage(BaseStage):
 
         try:
             counts = await judge_stored_lessons(
-                inputs.dataset_id, str(inputs.user.id), inputs.session_id_list, inputs.checkout
+                inputs.dataset_id,
+                inputs.user,
+                inputs.session_id_list,
+                await run_lesson_gate(inputs),
             )
         except Exception as error:
             logger.warning("improve: judging stored lessons failed: %s", error, exc_info=True)
@@ -631,7 +651,7 @@ class JudgeStoredLessonsStage(BaseStage):
 
 
 class ReviewConflictsStage(BaseStage):
-    """Review changed facts and repair conflicts with missing citations or pending writes."""
+    """Stage 9: review changed facts and repair conflicts with missing citations or pending writes."""
 
     name = "review_conflicts"
 
@@ -703,7 +723,7 @@ class LegacyCustomTasksStage(BaseStage):
 
 
 class GlobalContextIndexStage(BaseStage):
-    """Stage 9: build retrieval-ready bucket and root summaries (opt-in).
+    """Stage 10: build retrieval-ready bucket and root summaries (opt-in).
 
     The pipeline's default method counts entities instead of prompting, so this
     stage runs on the keyless path too. ``already_completed`` when only reads

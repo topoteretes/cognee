@@ -49,7 +49,7 @@ Requirements: `CACHING=true` (default). The cache backend is
 `CACHE_BACKEND`, one of `sqlite` (default), `postgres`, `redis`,
 `tapes`. Sessions expire after `SESSION_TTL_SECONDS` (default 7 days).
 
-### What improve() does: nine stages, in order
+### What improve() does: ten stages, in order
 
 Every run goes through the same ordered stages
 (`cognee/modules/improve/registry.py`). Each stage checks a gate before it
@@ -64,11 +64,12 @@ spends any LLM or embedding cost, and reports one `StageResult`.
 | 5 | `distill_sessions` | Distills session learnings into the graph | `session_ids`, an LLM |
 | 6 | `update_user_preferences` | Folds rated turns into per-user preferences | `session_ids`, `PERSONALIZATION_ENABLED=true` (default false) |
 | 7 | `build_truth_subspace` | Builds the truth subspace from distilled learnings | `session_ids`, `build_truth_subspace=True`, a Ladybug graph |
-| 8 | `review_conflicts` | Reviews dated source facts and stores conflicts | on by default (`review_conflicts=False` or `IMPROVE_REVIEW_CONFLICTS=false` turns it off), an LLM, edge evidence |
-| 9 | `global_context_index` | Bucket and root summaries for global questions; also the rows dataset routing scores an unscoped search on | on by default (`build_global_context_index=False` or `IMPROVE_GLOBAL_CONTEXT_INDEX=false` turns it off) |
+| 8 | `judge_stored_lessons` | Marks the project's stored coding lessons as passed or failed by the quality gate | `session_ids`, `DISTILLATION_MODE=coding`, a `checkout` (SDK and HTTP API only), an LLM |
+| 9 | `review_conflicts` | Reviews dated source facts and stores conflicts | on by default (`review_conflicts=False` or `IMPROVE_REVIEW_CONFLICTS=false` turns it off), an LLM, edge evidence |
+| 10 | `global_context_index` | Bucket and root summaries for global questions; also the rows dataset routing scores an unscoped search on | on by default (`build_global_context_index=False` or `IMPROVE_GLOBAL_CONTEXT_INDEX=false` turns it off) |
 
-Stages 1–7 need `session_ids`; 8–9 work on the graph alone. The order
-matters: 4 feeds 5, 5 feeds 7, and 7 runs before 8.
+Stages 1–8 need `session_ids`; 9–10 work on the graph alone. The order
+matters: 4 feeds 5, 5 feeds 7, and 7 runs before 9.
 
 `extraction_tasks` / `enrichment_tasks` are deprecated and removed in the next
 release: they still run, as a `custom_tasks` stage after the others, scoped by
@@ -143,7 +144,7 @@ There is no debounce timer: held-back entries wait for the next
 ## Pitfalls
 
 - **A plain `improve(dataset)` often does nothing.** Without `session_ids`,
-  only stages 8–9 can run, and both are off by default. Result: every
+  only stages 9–10 can run, and both are off by default. Result: every
   stage `skipped`. That is expected, not an error.
 - **A session's node set is pinned once.** The first write carrying
   `node_set` fixes it for the session; a different set is a 409, start a

@@ -1,6 +1,7 @@
 """Unit tests for a coding distillation run under the quality gate (SDK-2023): the
 gate's prompts, the lesson's turn ids, stamps and gate status, and the run report."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ import pytest
 from cognee.infrastructure.llm.prompts import read_query_prompt
 from cognee.infrastructure.session.session_context_models import SessionContextEntry
 from cognee.modules.session_distillation import distill as distill_module
+from cognee.modules.session_distillation import lesson_gate
 from cognee.modules.session_distillation.distill import (
     CURATOR_PROMPT_FILE,
     WRITER_PROMPT_FILE,
@@ -22,9 +24,11 @@ from cognee.modules.session_distillation.lesson_gate import (
     GATE_PASSED,
     REASON_COPIED_FROM_MARKDOWN,
     REASON_NAMES_NOTHING,
+    REASON_NO_REASON_OR_SITUATION,
+    REASON_NO_SOURCE,
     REASON_STARTS_WITH_LABEL,
-    GateCheck,
-    starts_with_label,
+    LessonGate,
+    build_markdown_index,
 )
 from cognee.modules.session_distillation.models import (
     CODING_WRITER_STYLE_LINE,
@@ -65,19 +69,24 @@ QA_ROWS = [
 ]
 
 
-class _FakeGate:
-    def __init__(self):
-        self.checked = []
+def _gate(monkeypatch) -> LessonGate:
+    """A real gate over a ``CLAUDE.md`` that holds ``COPIED``. Only enola's lookups
+    are faked: it finds the function ``send_batch`` and no file."""
 
-    async def check_statement(self, statement, *, has_source, from_markdown=False):
-        self.checked.append((statement, has_source))
-        if starts_with_label(statement):
-            return GateCheck(REASON_STARTS_WITH_LABEL)
-        if statement == COPIED:
-            return GateCheck(REASON_COPIED_FROM_MARKDOWN)
-        if "`" not in statement:
-            return GateCheck(REASON_NAMES_NOTHING)
-        return GateCheck(None, [STAMP])
+    async def fake_symbols(root, names, files):
+        return [STAMP for name in names if name == "send_batch"]
+
+    async def fake_files(root, files):
+        return []
+
+    monkeypatch.setattr(lesson_gate, "stamp_symbols", fake_symbols)
+    monkeypatch.setattr(lesson_gate, "stamp_files", fake_files)
+    return LessonGate(
+        root=Path("/repo"),
+        markdown_index=build_markdown_index({"CLAUDE.md": f"# Project rules\n\n- {COPIED}\n"}),
+        known_words=frozenset({"pytest"}),
+        command_words=frozenset({"pytest"}),
+    )
 
 
 def _patch_writer(monkeypatch, decisions):
@@ -138,8 +147,12 @@ def test_the_writer_input_ends_with_the_style_of_its_path():
 def test_a_lessons_turns_are_all_the_turns_of_its_members_oldest_first():
     members = [_entry("c1", ["q3", "q1"]), _entry("c2", ["q1"])]
     assert lesson_qa_ids(members, QA_ROWS) == ["q1", "q3"]
-    # A member that names no turn was learned in the newest one.
-    assert lesson_qa_ids([_entry("c3")], QA_ROWS) == ["q3"]
+    # A member that names no turn has no recorded source: the newest turn of the
+    # session is not put in its place.
+    assert lesson_qa_ids([_entry("c3")], QA_ROWS) == []
+    assert lesson_qa_ids([_entry("c1", ["q2"]), _entry("c3")], QA_ROWS) == ["q2"]
+    # A turn that left the session is not a source either.
+    assert lesson_qa_ids([_entry("c4", ["gone"])], QA_ROWS) == []
     assert lesson_qa_ids([], []) == []
 
 
@@ -167,7 +180,7 @@ async def test_under_the_gate_a_run_stores_what_passes_and_reports_each_rejectio
         ),
     }
     prompts = _patch_writer(monkeypatch, decisions)
-    gate = _FakeGate()
+    gate = _gate(monkeypatch)
     rejected = []
 
     accepted, failed_calls = await accept_proposed_lessons(
@@ -190,9 +203,6 @@ async def test_under_the_gate_a_run_stores_what_passes_and_reports_each_rejectio
         {"statement": generic, "reason": REASON_NAMES_NOTHING},
         {"statement": fact, "reason": "not_an_instruction"},
     ]
-    # Every accepted lesson has the session and its turns as its source; the one the
-    # writer rejected never reaches the first part.
-    assert gate.checked == [(statement, True) for statement in (good, labelled, COPIED, generic)]
     gate_writer = read_query_prompt(distillation_prompt_file(WRITER_PROMPT_FILE, True, gate=True))
     assert set(prompts) == {gate_writer}
 
@@ -227,14 +237,102 @@ async def test_without_a_gate_a_run_is_as_before_and_its_lessons_are_unjudged(mo
 
 
 @pytest.mark.asyncio
-async def test_distill_session_opens_the_gate_for_the_checkout_and_reports_the_lessons(monkeypatch):
-    entries = [_entry("c1", ["q1"])]
-    opened, seen = [], {}
-    gate = _FakeGate()
+async def test_a_lesson_whose_entries_name_no_turn_is_rejected_for_having_no_source(monkeypatch):
+    """SDK-2023: a lesson has a recorded source. The newest turn of the session is not
+    taken for the source of an entry that names none."""
+    good = "Call `send_batch` in queue.py once per upload, because it retries on its own."
+    decisions = {good: CodingWrittenLesson(accept=True, statement=good, lesson_type="convention")}
+    _patch_writer(monkeypatch, decisions)
+    rejected = []
 
-    async def fake_open(checkout):
-        opened.append(checkout)
-        return gate if checkout else None
+    accepted, _failed = await accept_proposed_lessons(
+        SCOPE,
+        [CodingProposedLesson(working_statement=good, member_entry_ids=["c1"])],
+        [_entry("c1")],
+        coding=True,
+        qa_rows=QA_ROWS,
+        gate=_gate(monkeypatch),
+        rejected=rejected,
+    )
+
+    assert accepted == []
+    assert rejected == [{"statement": good, "reason": REASON_NO_SOURCE}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("judged_reason", [None, REASON_NO_REASON_OR_SITUATION])
+async def test_a_keyed_statement_the_writer_did_not_write_is_judged_before_it_passes(
+    monkeypatch, judged_reason
+):
+    """The writer calls a keyed update known, and the curator's working statement is
+    kept under its key. The writer never judged that statement, so under the gate the
+    LLM judge does, and it is stored as passed only when the judge passes it."""
+    working = "Run `pytest` before pushing, because the baseline is 12 passed."
+    proposal = CodingProposedLesson(
+        working_statement=working, member_entry_ids=["c1"], state_key="test-baseline"
+    )
+    decisions = {
+        working: CodingWrittenLesson(accept=False, reason="already_known", lesson_type="state")
+    }
+    _patch_writer(monkeypatch, decisions)
+    judged = []
+
+    async def fake_judge(statement):
+        judged.append(statement)
+        return judged_reason
+
+    monkeypatch.setattr(distill_module, "judge_statement", fake_judge)
+    rejected = []
+
+    accepted, _failed = await accept_proposed_lessons(
+        SCOPE,
+        [proposal],
+        [_entry("c1", ["q1"])],
+        coding=True,
+        qa_rows=QA_ROWS,
+        gate=_gate(monkeypatch),
+        rejected=rejected,
+    )
+
+    assert judged == [working]
+    if judged_reason is None:
+        assert [lesson.statement for lesson in accepted] == [working] and rejected == []
+        assert lesson_metadata(accepted[0], SCOPE, {}, None, [])["gate_status"] == GATE_PASSED
+    else:
+        assert accepted == []
+        assert rejected == [{"statement": working, "reason": REASON_NO_REASON_OR_SITUATION}]
+
+
+@pytest.mark.asyncio
+async def test_a_statement_the_writer_wrote_is_not_judged_a_second_time(monkeypatch):
+    good = "Call `send_batch` in queue.py once per upload, because it retries on its own."
+    decisions = {good: CodingWrittenLesson(accept=True, statement=good, lesson_type="convention")}
+    _patch_writer(monkeypatch, decisions)
+
+    async def no_judge(statement):
+        raise AssertionError("the writer call already judged this statement")
+
+    monkeypatch.setattr(distill_module, "judge_statement", no_judge)
+
+    accepted, _failed = await accept_proposed_lessons(
+        SCOPE,
+        [CodingProposedLesson(working_statement=good, member_entry_ids=["c1"])],
+        [_entry("c1", ["q1"])],
+        coding=True,
+        qa_rows=QA_ROWS,
+        gate=_gate(monkeypatch),
+        rejected=[],
+    )
+    assert [lesson.statement for lesson in accepted] == [good]
+
+
+@pytest.mark.asyncio
+async def test_distill_session_holds_the_run_to_the_gate_it_is_given_and_reports_the_lessons(
+    monkeypatch,
+):
+    entries = [_entry("c1", ["q1"])]
+    seen = {}
+    gate = _gate(monkeypatch)
 
     async def fake_scope(**kwargs):
         return SCOPE
@@ -260,9 +358,10 @@ async def test_distill_session_opens_the_gate_for_the_checkout_and_reports_the_l
         scope, proposed, context_entries, *, coding=False, qa_rows=None, gate=None, rejected=None
     ):
         seen["accept_gate"] = gate
-        rejected.append(
-            {"statement": "verify database credentials", "reason": REASON_NAMES_NOTHING}
-        )
+        if rejected is not None:
+            rejected.append(
+                {"statement": "verify database credentials", "reason": REASON_NAMES_NOTHING}
+            )
         return [CodingWrittenLesson(accept=True, statement="Use `x`.")], 0
 
     async def fake_publish(scope, accepted, *, coding=False, stored=None):
@@ -273,7 +372,6 @@ async def test_distill_session_opens_the_gate_for_the_checkout_and_reports_the_l
         return None
 
     monkeypatch.setattr(distill_module, "coding_distillation_enabled", lambda: True)
-    monkeypatch.setattr(distill_module, "open_gate", fake_open)
     monkeypatch.setattr(distill_module, "resolve_distillation_scope", fake_scope)
     monkeypatch.setattr(distill_module, "load_distillable_context_entries", fake_entries)
     monkeypatch.setattr(distill_module, "select_undistilled_entries", fake_undistilled)
@@ -283,11 +381,8 @@ async def test_distill_session_opens_the_gate_for_the_checkout_and_reports_the_l
     monkeypatch.setattr(distill_module, "publish_distilled_lessons", fake_publish)
     monkeypatch.setattr(distill_module, "advance_distillation_watermark", fake_watermark)
 
-    result = await distill_module.distill_session(
-        "s-1", dataset="repo", user=USER, checkout="/work/shop"
-    )
+    result = await distill_module.distill_session("s-1", dataset="repo", user=USER, gate=gate)
 
-    assert opened == ["/work/shop"]
     assert seen == {"propose_gate": True, "accept_gate": gate}
     assert result.stored == [{"data_id": "d-1", "statement": "Use `x`.", "lesson_type": "other"}]
     assert result.rejected == [
@@ -295,5 +390,9 @@ async def test_distill_session_opens_the_gate_for_the_checkout_and_reports_the_l
     ]
 
     await distill_module.distill_session("s-1", dataset="repo", user=USER)
-    assert opened == ["/work/shop", None]
+    assert seen == {"propose_gate": False, "accept_gate": None}
+
+    # Outside coding distillation a gate is not used.
+    monkeypatch.setattr(distill_module, "coding_distillation_enabled", lambda: False)
+    await distill_module.distill_session("s-1", dataset="repo", user=USER, gate=gate)
     assert seen == {"propose_gate": False, "accept_gate": None}

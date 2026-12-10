@@ -111,7 +111,7 @@ async def test_increases_at_the_same_moment_are_all_counted(engine):
 
 
 @pytest.mark.asyncio
-async def test_the_markdown_hashes_of_a_projects_newest_completed_run_are_read_back(engine):
+async def test_the_markdown_hashes_of_a_repositorys_newest_completed_run_are_read_back(engine):
     from datetime import datetime, timedelta, timezone
 
     from cognee.modules.pipelines.models import PipelineRun
@@ -122,7 +122,7 @@ async def test_the_markdown_hashes_of_a_projects_newest_completed_run_are_read_b
 
     start = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
-    async def record(day, project, hashes, outcome="succeeded", dataset_id=DATASET):
+    async def record(day, repo, record, outcome="succeeded", dataset_id=DATASET):
         async with engine.get_async_session() as session:
             await session.execute(
                 insert(PipelineRun).values(
@@ -131,21 +131,24 @@ async def test_the_markdown_hashes_of_a_projects_newest_completed_run_are_read_b
                     operation_name=FIRST_LESSONS_OPERATION,
                     outcome=outcome,
                     ended_at=start + timedelta(days=day),
-                    run_info={
-                        FIRST_LESSONS_OPERATION: {"project": project, "markdown_hashes": hashes}
-                    },
+                    run_info={FIRST_LESSONS_OPERATION: {"repo": repo, "project": [], **record}},
                 )
             )
             await session.commit()
 
-    assert await last_markdown_hashes(DATASET, ["repo:shop"]) is None
-    await record(1, ["repo:shop"], {"README.md": "old"})
-    await record(2, ["repo:shop"], {"README.md": "new"})
-    await record(3, ["repo:shop"], {"README.md": "failed"}, outcome="failed")
-    await record(4, ["repo:docs"], {})
-    await record(5, ["repo:shop"], {"README.md": "elsewhere"}, dataset_id=OTHER_DATASET)
+    assert await last_markdown_hashes(DATASET, "shop") is None
+    await record(1, "shop", {"markdown_hashes": {"README.md": "old"}})
+    await record(2, "shop", {"markdown_hashes": {"README.md": "new"}})
+    await record(3, "shop", {"markdown_hashes": {"README.md": "failed"}}, outcome="failed")
+    # A run that wrote nothing read no file, so the record before it still counts.
+    await record(4, "shop", {"skipped": "no_llm_configured"})
+    # Two repositories of one project (here: of no project) keep their own record.
+    await record(5, "docs", {"markdown_hashes": {}})
+    await record(
+        6, "shop", {"markdown_hashes": {"README.md": "elsewhere"}}, dataset_id=OTHER_DATASET
+    )
 
-    assert await last_markdown_hashes(DATASET, ["repo:shop"]) == {"README.md": "new"}
+    assert await last_markdown_hashes(DATASET, "shop") == {"README.md": "new"}
     # A run that read no Markdown file is a record too.
-    assert await last_markdown_hashes(DATASET, ["repo:docs"]) == {}
-    assert await last_markdown_hashes(DATASET, ["repo:other"]) is None
+    assert await last_markdown_hashes(DATASET, "docs") == {}
+    assert await last_markdown_hashes(DATASET, "other") is None

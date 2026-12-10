@@ -230,7 +230,14 @@ runs the stages. When enola can read it (`cognee.tasks.code_graph.enola_serve`; 
 reads a caller's path only with `ACCEPT_LOCAL_FILE_PATH=true`), the run is held to the
 quality gate in `cognee/modules/session_distillation/lesson_gate.py`. Without a checkout,
 or when enola cannot read it, everything in this section is off and the run is as
-described above.
+described above. A caller's checkout inside cognee's own storage folders is refused.
+
+Opening the gate reads the whole checkout (its Markdown files and the words of its code,
+configuration and script files), so one `improve()` run opens it once, for every session
+and for the `judge_stored_lessons` stage. Before the gate is used, and before stamps are
+checked for the lessons request, cognee compares the files with the ones enola's index was
+built from (path, size and change time) and waits for a new index when they differ, so a
+function added a moment ago is known.
 
 **Two parts.** The first is plain code (`LessonGate.check_statement`), run on every lesson
 the writer accepted:
@@ -239,21 +246,45 @@ the writer accepted:
 |---|---|
 | One sentence | `not_one_sentence` |
 | Does not start with one capitalised word and a colon ("Solution:") | `starts_with_label` |
-| Has a recorded source (the session and at least one turn) | `no_source` |
-| Under 0.20 of its neighbouring word pairs are in the project's `CLAUDE.md`, `AGENTS.md` and READMEs | `copied_from_markdown` |
-| Names a file or function enola finds, or a command, test or setting | `names_nothing` |
+| Has a recorded source (the session and at least one turn its entries name) | `no_source` |
+| Is not copied from the project's `CLAUDE.md`, `AGENTS.md` and READMEs | `copied_from_markdown` |
+| Names a file or function enola finds, a name the project writes, a command, a test or a setting | `names_nothing` |
 
-A file or function enola does not find is ignored; the lesson fails only when nothing it
-names is left. enola resolves functions, classes and files, not module names: a lesson that
-names only a dotted module such as `cognee.shared.logging_utils` has nothing enola finds
-and fails with `names_nothing`. The second part is judged by the writer call, which reads the gate's copy of
+**The copy test** has two measures, and either one marks a lesson as copied. Stop words are
+dropped first. (1) A stretch of one Markdown file, twice as long as the lesson (at least 10
+words), holds 0.60 or more of the lesson's words by weight. A word weighs less the more
+Markdown paragraphs hold it, so the project's name counts little. (2) The lesson repeats 7
+words in a row from one file, outside code spans. The measure does not grow with the amount
+of Markdown in the checkout. On this repository (73 Markdown files), 15 lessons learned
+elsewhere score 0.16 to 0.38, 60 of 60 sentences copied from a file are caught, and 55 of 60
+with every fifth word replaced.
+
+**What counts as named.** A file or function enola finds gets a stamp. A name in backticks
+that enola does not find still counts when the project writes it: the gate collects every
+word of the checkout's code, configuration, script and CI files (not its Markdown), so
+`pytest`, `ruff`, `DEBUG` and a dotted module such as `cognee.shared.logging_utils` count,
+and a function that was deleted does not. A phrase in backticks with spaces counts when its
+first word is in the files that say which commands the project runs (`pyproject.toml`,
+`package.json`, `Makefile`, Dockerfiles, shell scripts, CI files), or when it holds a flag
+or a path, so "`double check`" names nothing. A setting such as `ACCEPT_LOCAL_FILE_PATH`,
+a flag, a path and a test id count by their form. A code-like word outside backticks
+(snake_case, CamelCase) counts only when enola finds it, so "GitHub" names nothing. Known
+misses: a tool the project's files never mention fails, and a name that lives on only in a
+test or a comment passes.
+
+The second part is judged by the writer call, which reads the gate's copy of
 the prompts (`session_distillation_curator_gate_system.txt`,
 `session_distillation_writer_gate_system.txt`): every lesson, state and pitfall lessons
 included, is one instruction with a reason or the situation it applies to, and the writer
-can reject with `not_an_instruction` or `no_reason_or_situation`.
+can reject with `not_an_instruction` or `no_reason_or_situation`. One statement is not
+written by the writer: when the writer calls a keyed lesson `already_known`, the curator's
+working statement is kept under its key (see above). Under the gate that statement gets one
+more LLM call, the same judgement the `judge_stored_lessons` stage uses, and is stored only
+when it passes.
 
-**What a lesson carries.** `qa_ids`, the ids of all the turns it came from, oldest first
-(always, also without the gate). Under the gate also `gate_status: "passed"` and `stamps`:
+**What a lesson carries.** `qa_ids`, the ids of the turns its entries name, oldest first
+(always, also without the gate). An entry that names no turn adds none, so a lesson whose
+entries name no turn has no recorded source and fails the gate with `no_source`. Under the gate also `gate_status: "passed"` and `stamps`:
 
 - a function or class enola found once: `{"kind": "symbol", "id", "name", "file",
   "body_hash"}`, enola's own stamp;
@@ -269,21 +300,59 @@ gathers them in `StageResult.lessons` and on the improve row's `run_info`, and
 the caller can read. The report holds lesson text, and `forget()` does not remove it from
 that row.
 
-**Stored lessons.** The `judge_stored_lessons` stage of `improve()` puts each lesson of the
+**Stored lessons.** The `judge_stored_lessons` stage of `improve()` (stage 8 of 10; it
+needs `session_ids`, coding distillation, a `checkout` and an LLM) puts each lesson of the
 project that has no `gate_status` through both parts and marks its row `passed` or `failed`
 with `gate_reason`. The project is the one the run's sessions are pinned to; a run whose
-sessions are pinned to different projects skips the stage. A lesson stored before turns
-were recorded has its session id as its source.
+sessions are pinned to different projects skips the stage
+(`sessions_of_several_projects`). A lesson stored before turns were recorded has its
+session id as its source.
 
-**First lessons.** Once a `cognify()` run of a dataset completes, each repository it holds
-gets lessons written by an LLM from its `CLAUDE.md`, `AGENTS.md` and README files
-(`first_lessons.py`): the first 20, in the writer's order, that pass the gate. The copy test
-does not apply to them. Each records `source: "markdown_file"`, `source_file` and
-`source_hash` (cognee's content hash of that file). A run is recorded as a `first_lessons`
-operation of the dataset, with the project and the hash of every Markdown file it read, so a
-later run makes no LLM call when nothing changed, also when the first run stored no lesson,
-and replaces only the lessons of a changed or removed file. They need coding distillation,
-an LLM and a checkout enola can read.
+- The checkout must be the project's. When the dataset holds repositories that were added
+  under the project's node sets, the checkout must be one of them, by its folder or by its
+  git remote; otherwise the stage is skipped with `checkout_of_another_project`. A project
+  with no repository in the dataset cannot be compared, and its checkout is taken as given.
+- A verdict records what it was made against: `gate_checkout` and `gate_commit` (the
+  checkout's `HEAD`). `names_nothing` and `copied_from_markdown` depend on the checkout, so
+  a lesson that failed for one of them is judged again when the checkout or its commit is
+  another one. Every other verdict is final.
+- A failed lesson does not reach an agent: the lessons request leaves it out, and its
+  memory (graph nodes and vector chunks) is deleted as
+  `forget(data_id=..., memory_only=True)` does, so recall and search do not find it. Its
+  row and text stay, for `includeFailed`. When a later judgement passes it, it is cognified
+  again.
+
+**First lessons.** When a repository is indexed (the cognify task of its `code_repo` row),
+it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
+first 20 per repository, in the writer's order, that pass the gate. The copy test does not
+apply to them.
+
+- They are an operation of their own. The indexing starts them in the background and does
+  not wait, so they can neither fail nor slow `cognify()`. A script that ends right after
+  `cognify()` awaits `cognee.wait_for_background_tasks()`. They run with the server's own
+  LLM configuration, not with an `llm_config` passed to that `cognify()` call.
+- The files are the root `CLAUDE.md`, `AGENTS.md` and README, and the `CLAUDE.md` and
+  `AGENTS.md` of the repository's own sub-folders. `vendor/` and `third_party/` folders, git
+  submodules and files git ignores are not read. A repository the server cloned from a URL
+  gets no first lessons, because even its root README is someone else's text.
+- Each lesson records `source: "markdown_file"`, `source_repo` (the id of the repository's
+  `code_repo` row), `source_file` and `source_hash` (cognee's content hash of that file), and
+  the lessons request returns it with `origin: "markdown"`.
+- A run is recorded as a `first_lessons` operation of the dataset. Its `run_info` holds the
+  repository, the project and the hash of every file it read, or `skipped` with the reason
+  it wrote nothing: `cloned_from_url`, `no_llm_configured` or `enola_unavailable`. A failed
+  run is recorded as failed and done again the next time the repository is indexed.
+- The record and the lessons are kept per repository, so two repositories of one dataset
+  keep their own lessons, also without a node set. With every hash unchanged a later run
+  makes no LLM call and records nothing, also when the first run stored no lesson;
+  otherwise only the lessons of a changed or removed file are replaced.
+- The path of the repository comes from its own `code_repo` row, which was checked when the
+  repository was added, so first lessons also run on a server that does not accept local
+  paths from callers (`ACCEPT_LOCAL_FILE_PATH` unset or `false`).
+- They run when the repository is indexed, so a change to a Markdown file alone is picked
+  up the next time its code changes and it is added and cognified again.
+- They need coding distillation, an LLM, a `code_repo` row and write permission on the
+  dataset (the indexing run has it).
 
 **Reading lessons.** `POST /api/v1/datasets/{dataset_id}/lessons`
 (`cognee.datasets.lessons(...)`, capability `coding_lessons_v1` on `/health`) returns a
@@ -291,13 +360,23 @@ project's lessons and open to-do items in one answer:
 
 - without `query`, the project's lessons, most used first; with `query`, every lesson of
   the dataset nearest first, each with its `distance`, and `onlyStampedFromOtherProjects`
-  leaves out the lessons of other projects that have no stamp;
-- `gate_status` is `passed`, `failed` or `unjudged`; failed lessons are left out unless
+  leaves out the lessons of other projects that have no stamp. `distance` is null for a
+  lesson with no chunk in the vector store, which is every failed lesson, because its
+  memory is deleted when it fails;
+- `origin` is `session` for a lesson learned in a session and `markdown` for a first
+  lesson, so a client can label or leave out the repository's own text;
+- `gateStatus` is `passed`, `failed` or `unjudged`; failed lessons are left out unless
   `includeFailed`;
 - with a `checkout` enola can read, each lesson of the project has its `stamps` with a
-  `status` each, and one `stamp_status`: `unchanged` when every stamp is, otherwise the
-  status of the first stamp that is not: `changed`, `moved` (with `moved_to`), `removed` or
-  `several_matches`. The status is worked out on each request.
+  `status` each, and one `stampStatus`: `unchanged` when every stamp is, otherwise the
+  status of the first stamp that is not: `changed`, `moved` (with `movedTo`), `removed` or
+  `several_matches`. The status is worked out on each request, from an index of the files
+  as they are now.
+
+The HTTP answer has camelCase keys and a schema in OpenAPI (`LessonsResponseDTO`); only
+`metadata` keeps the keys of the stored metadata. `cognee.datasets.lessons(...)` returns the
+same answer as a dict with snake_case keys. A dataset that does not exist or that the caller
+may not read answers 403.
 
 `POST /api/v1/datasets/{dataset_id}/lessons/use` (`cognee.datasets.increase_lesson_use`)
 adds one use to each named lesson, under a row lock.
@@ -308,6 +387,15 @@ summarised, the items other sessions left open are shown to the model and the on
 finished are recorded under `closed_items` on that session's row, which is the record of who
 closed an item and when. The lessons request returns the open items, of `gitBranch` when
 given.
+
+An item keeps its id while it is open. When a summary is published again, the model is
+shown the items the session opened before and names the ones still open by number, so they
+keep their id and text and a closure another session recorded still matches. A session that
+works on an earlier session's item names it the same way and opens no second item for it.
+
+Sessions with no pinned node set share the empty project, although they can belong to
+unrelated repositories. Such a session is shown no items of other sessions, and the lessons
+request returns no to-do items for an empty `projectNodeSets`.
 
 ## Not in this mode
 

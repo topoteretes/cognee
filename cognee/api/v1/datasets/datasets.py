@@ -447,19 +447,17 @@ class datasets:
         ``query`` every lesson of the dataset comes back nearest first, each with its
         ``distance``. ``checkout`` is the folder of the project's checkout on this
         machine: when enola can read it, each lesson of the project says whether the
-        code it names changed. Requires read access and always runs locally; the
-        answer is described on
+        code it names changed. Requires read access and always runs locally; a
+        dataset that does not exist or that the user may not read raises
+        ``PermissionDeniedError``. The answer is described on
         ``cognee.modules.session_distillation.lessons.read_lessons``.
         """
-        from cognee.modules.data.exceptions import DatasetNotFoundError
         from cognee.modules.session_distillation.lessons import read_lessons
 
         if not user:
             user = await get_default_user()
 
         dataset = await get_authorized_dataset(user, dataset_id)
-        if dataset is None:
-            raise DatasetNotFoundError(message=f"Dataset ({dataset_id}) not found.")
 
         return await read_lessons(
             dataset,
@@ -479,18 +477,16 @@ class datasets:
 
         A client calls it when it showed the lessons to its agent; ``lessons()``
         returns a project's lessons most used first. Requires write access and always
-        runs locally. Returns ``{"increased": [ids], "unknown": [ids]}``, where
-        ``unknown`` are the ids that are not lessons of the dataset.
+        runs locally; a dataset that does not exist or that the user may not write to
+        raises ``PermissionDeniedError``. Returns ``{"increased": [ids], "unknown":
+        [ids]}``, where ``unknown`` are the ids that are not lessons of the dataset.
         """
-        from cognee.modules.data.exceptions import DatasetNotFoundError
         from cognee.modules.session_distillation.lessons import increase_use_counts
 
         if not user:
             user = await get_default_user()
 
         dataset = await get_authorized_dataset(user, dataset_id, "write")
-        if dataset is None:
-            raise DatasetNotFoundError(message=f"Dataset ({dataset_id}) not found.")
 
         return await increase_use_counts(dataset.id, lesson_ids)
 

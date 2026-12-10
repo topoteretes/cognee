@@ -10,7 +10,6 @@ failed, because one failing item must not freeze the rest.
 
 import ast
 import asyncio
-import importlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -143,24 +142,8 @@ async def test_cognify_reconciles_structure_and_compacts_after_its_run():
         )
 
     (call,) = calls
+    assert call["after_run_completed"] is compact_vector_store
     assert call["after_items_ran"] is cognify_module.reconcile_document_structure
-    # After the run: compact the vector store, then write the first lessons of the
-    # repositories the dataset holds (SDK-2023).
-    order = []
-    first_lessons = importlib.import_module("cognee.modules.session_distillation.first_lessons")
-
-    async def fake_compact():
-        order.append("compact")
-
-    async def fake_first_lessons(user):
-        order.append("first_lessons")
-
-    with (
-        patch.object(cognify_module, "compact_vector_store", fake_compact),
-        patch.object(first_lessons, "write_first_lessons_of_current_dataset", fake_first_lessons),
-    ):
-        await call["after_run_completed"]()
-    assert order == ["compact", "first_lessons"]
 
 
 async def _reported_failure_item(*args, **kwargs):

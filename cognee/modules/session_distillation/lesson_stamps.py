@@ -11,7 +11,9 @@ lesson is about changed since. There are three shapes:
   file, so the fingerprint is cognee's content hash of the file in the checkout.
 
 Every lookup goes through the ``enola serve`` process of
-``cognee.tasks.code_graph.enola_serve``, for the checkout the caller names.
+``cognee.tasks.code_graph.enola_serve``. ``root`` is always the folder of the
+checkout as that module returned it (``resolve_checkout_path`` for a path a caller
+named, ``recorded_checkout_path`` for one cognee recorded).
 """
 
 import asyncio
@@ -48,25 +50,24 @@ class EnolaAnswerError(RuntimeError):
     """enola answered a ``locate`` call with an error."""
 
 
-async def locate(checkout: str, arguments: dict) -> dict:
+async def locate(root: Path, arguments: dict) -> dict:
     """One ``locate`` call to enola for the checkout; its JSON answer."""
-    answer = await enola_serve.call_tool(checkout, "locate", arguments)
+    answer = await enola_serve.call_tool_at(root, "locate", arguments)
     if answer["is_error"]:
         raise EnolaAnswerError(answer["text"])
     return json.loads(answer["text"])
 
 
-def _file_in_checkout(checkout: str, file: str) -> Path | None:
+def _file_in_checkout(root: Path, file: str) -> Path | None:
     """The file's path inside the checkout; None when it is missing, a link or outside."""
-    root = enola_serve.resolve_checkout_path(checkout)
     path = root / file
     if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
         return None
     return path
 
 
-def _file_content_hash(checkout: str, file: str) -> str | None:
-    path = _file_in_checkout(checkout, file)
+def _file_content_hash(root: Path, file: str) -> str | None:
+    path = _file_in_checkout(root, file)
     return compute_content_hash(path.read_bytes()) if path else None
 
 
@@ -76,7 +77,7 @@ def _names_file(named: str, file: str) -> bool:
     return file == named or file.endswith("/" + named)
 
 
-async def stamp_files(checkout: str, files: list[str]) -> list[dict]:
+async def stamp_files(root: Path, files: list[str]) -> list[dict]:
     """The stamps of the files enola finds in the checkout, in the order given.
 
     enola resolves a name as the path the graph holds or any path ending in it; a file
@@ -84,19 +85,19 @@ async def stamp_files(checkout: str, files: list[str]) -> list[dict]:
     """
     if not files:
         return []
-    answer = await locate(checkout, {"locations": [f"{file}:1" for file in files]})
+    answer = await locate(root, {"locations": [f"{file}:1" for file in files]})
     stamps: list[dict] = []
     for location in answer["locations"]:
         file = location.get("file")
         if not file or any(stamp["file"] == file for stamp in stamps):
             continue
-        content_hash = await asyncio.to_thread(_file_content_hash, checkout, file)
+        content_hash = await asyncio.to_thread(_file_content_hash, root, file)
         if content_hash:
             stamps.append({"kind": "file", "file": file, "content_hash": content_hash})
     return stamps
 
 
-async def stamp_symbols(checkout: str, names: list[str], files: list[str]) -> list[dict]:
+async def stamp_symbols(root: Path, names: list[str], files: list[str]) -> list[dict]:
     """The stamps of the names enola finds in the checkout, in the order given.
 
     A name with several declarations is narrowed to the files the lesson names
@@ -105,7 +106,7 @@ async def stamp_symbols(checkout: str, names: list[str], files: list[str]) -> li
     """
     if not names:
         return []
-    answer = await locate(checkout, {"names": names})
+    answer = await locate(root, {"names": names})
     stamps: list[dict] = []
     for found in answer["names"]:
         symbols = found.get("symbols") or []
@@ -134,7 +135,7 @@ async def stamp_symbols(checkout: str, names: list[str], files: list[str]) -> li
     return stamps
 
 
-async def stamp_statuses(checkout: str, stamps: list[dict]) -> list[dict]:
+async def stamp_statuses(root: Path, stamps: list[dict]) -> list[dict]:
     """The stamps with their status now, in the order given.
 
     Each stamp comes back with ``status``: ``unchanged``, ``changed``, ``moved`` (with
@@ -147,7 +148,7 @@ async def stamp_statuses(checkout: str, stamps: list[dict]) -> list[dict]:
     by_name = [stamp for stamp in statuses if stamp["kind"] == "symbol" and "id" not in stamp]
     if with_id:
         answer = await locate(
-            checkout,
+            root,
             {
                 "stamps": [
                     {"id": stamp["id"], "body_hash": stamp["body_hash"], "name": stamp["name"]}
@@ -161,12 +162,12 @@ async def stamp_statuses(checkout: str, stamps: list[dict]) -> list[dict]:
             if stamp["status"] == STATUS_MOVED:
                 stamp["moved_to"] = checked["symbol"]["file"]
     if by_name:
-        answer = await locate(checkout, {"names": [stamp["name"] for stamp in by_name]})
+        answer = await locate(root, {"names": [stamp["name"] for stamp in by_name]})
         for stamp, found in zip(by_name, answer["names"], strict=True):
             stamp["status"] = _NAME_MATCHES[found["match"]]
     for stamp in statuses:
         if stamp["kind"] == "file":
-            content_hash = await asyncio.to_thread(_file_content_hash, checkout, stamp["file"])
+            content_hash = await asyncio.to_thread(_file_content_hash, root, stamp["file"])
             if content_hash is None:
                 stamp["status"] = STATUS_REMOVED
             elif content_hash == stamp["content_hash"]:

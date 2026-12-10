@@ -44,8 +44,10 @@ async def main():
 
     print(f"Indexing {repo_path}")
     await cognee.add(repo_path, dataset_name=DATASET, node_set=PROJECT)
-    # The first lessons are written once this run completes.
     await cognee.cognify(datasets=[DATASET])
+    # Indexing the repository starts its first lessons in the background, as an
+    # operation of their own. A script waits for them before it reads them.
+    await cognee.wait_for_background_tasks()
 
     dataset = next(d for d in await cognee.datasets.list_datasets() if d.name == DATASET)
 

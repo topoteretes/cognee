@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -250,6 +251,34 @@ _LFS_OFF_ARGS = (
     "filter.lfs.required=false",
 )
 _LFS_OFF_ENV = {"GIT_LFS_SKIP_SMUDGE": "1"}
+
+
+def read_git(repo_path: Path, *args: str, stdin: str | None = None) -> tuple[int, str] | None:
+    """Run one read-only git command in a folder: ``(exit code, stdout)``.
+
+    None when git is not installed. For questions about a checkout (its commit, its
+    remote, the files it ignores); it blocks, so call it from a thread.
+    """
+    git_binary = shutil.which("git")
+    if git_binary is None:
+        return None
+    answer = subprocess.run(
+        [git_binary, "-C", str(repo_path), *args],
+        input=stdin.encode() if stdin is not None else None,
+        capture_output=True,
+        check=False,
+    )
+    return answer.returncode, answer.stdout.decode(errors="replace")
+
+
+def repository_key(url: str) -> str:
+    """What two spellings of one remote share: ``host/owner/repo``, lower-cased.
+
+    ``https://github.com/org/repo.git`` and ``git@github.com:org/repo`` name the
+    same repository and get the same key.
+    """
+    tail = url.strip().split("://")[-1].rsplit("@", 1)[-1].replace(":", "/")
+    return tail.rstrip("/").removesuffix(".git").lower()
 
 
 async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tuple:

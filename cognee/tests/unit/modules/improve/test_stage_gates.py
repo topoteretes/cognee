@@ -166,17 +166,28 @@ async def test_distill_passes_the_checkout_and_reports_the_lessons_in_coding_mod
         checkout="/work/shop",
     )
 
+    gate_mod = importlib.import_module("cognee.modules.session_distillation.lesson_gate")
+    gate = object()
+    open_gate = AsyncMock(return_value=gate)
+    monkeypatch.setattr(gate_mod, "open_gate", open_gate)
+
     result = await DistillSessionsStage().run(inputs)
 
-    assert [call.kwargs["checkout"] for call in distill.await_args_list] == ["/work/shop"] * 2
+    # The gate reads the whole checkout, so one run opens it once for all its sessions.
+    open_gate.assert_awaited_once_with("/work/shop")
+    assert [call.kwargs["gate"] for call in distill.await_args_list] == [gate, gate]
     assert result.lessons == {
         "stored": [{"session_id": "a", **stored}],
         "rejected": [{"session_id": "b", **rejected}],
     }
     assert result.run_info_stamp == {LESSONS_RUN_INFO_KEY: result.lessons}
 
-    plain = await DistillSessionsStage().run(_inputs())
+    # Outside coding distillation no gate is opened, also when a checkout is given.
+    distill.side_effect = [first]
+    plain = await DistillSessionsStage().run(_inputs(checkout="/work/shop"))
     assert plain.lessons is None and plain.run_info_stamp is None
+    assert distill.await_args.kwargs["gate"] is None
+    open_gate.assert_awaited_once()
 
 
 # --- judge stored lessons (SDK-2023) ---------------------------------------
@@ -212,9 +223,27 @@ async def test_judging_stored_lessons_reports_its_counts_or_why_it_skipped(monke
         session_ids=("a",), config=ImproveConfig(distillation_mode="coding"), checkout="/work/shop"
     )
 
+    gate_mod = importlib.import_module("cognee.modules.session_distillation.lesson_gate")
+    gate = object()
+    open_gate = AsyncMock(return_value=gate)
+    monkeypatch.setattr(gate_mod, "open_gate", open_gate)
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    distill = AsyncMock(
+        return_value=types.SimpleNamespace(
+            status="no_new_entries", documents=[], uncurated_entries=0, stored=[], rejected=[]
+        )
+    )
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+    summary_mod = importlib.import_module("cognee.modules.session_distillation.summary")
+    monkeypatch.setattr(summary_mod, "publish_session_summary", AsyncMock(return_value=False))
+
+    await DistillSessionsStage().run(inputs)
     result = await JudgeStoredLessonsStage().run(inputs)
 
-    assert judge.await_args.args == (inputs.dataset_id, str(inputs.user.id), ["a"], "/work/shop")
+    assert judge.await_args.args == (inputs.dataset_id, inputs.user, ["a"], gate)
+    # The stage uses the gate the distillation stage of the same run opened.
+    open_gate.assert_awaited_once_with("/work/shop")
+    assert distill.await_args.kwargs["gate"] is gate
     assert result.status == "completed"
     assert result.counts == {"passed": 2, "failed": 1, "errors": 0}
 

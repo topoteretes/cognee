@@ -6,13 +6,14 @@ selects the lesson rows of a dataset by the metadata cognee wrote
 gate's verdict, the status of its stamps in the caller's checkout, how often it
 was used, and, with a query text, its distance from the query. The to-do items the
 project's sessions left unfinished (``summary``) come back in the same answer.
+Each lesson says where it comes from (``origin``): ``session`` for a lesson learned in
+a session, ``markdown`` for a first lesson, which is the repository's own text.
 
 A lesson's use count lives in its row's metadata, next to the other lesson facts,
 and ``increase_use_counts`` adds one under a row lock, so two increases at the same
 moment are both kept.
 """
 
-import asyncio
 from uuid import UUID
 
 from cognee.context_global_variables import set_database_global_context_variables
@@ -21,6 +22,7 @@ from cognee.infrastructure.files.utils.open_data_file import open_data_file
 from cognee.infrastructure.utils.run_async import run_async
 from cognee.modules.data.models import Data
 from cognee.modules.improve.constants import SESSION_LEARNINGS_NODE_SET
+from cognee.shared.async_utils import gather_with_concurrency_limit
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.code_graph import enola_serve
 
@@ -29,12 +31,17 @@ from .lesson_stamps import lesson_status, stamp_statuses
 from .lesson_store import (
     LESSON_TYPE_HEADER,
     STATE_KEY_HEADER,
+    lesson_origin,
     lessons_in_scope,
     project_node_sets,
 )
 from .summary import open_todo_items, summaries_in_scope, summary_rows
 
 logger = get_logger("session_distillation.lessons")
+
+# How many lesson files are read at once. Every lesson is read; this only keeps a
+# request from opening one file or one storage connection per lesson at a time.
+LESSON_READ_CONCURRENCY = 20
 
 
 async def lesson_rows(dataset_id: UUID) -> list[Data]:
@@ -101,15 +108,21 @@ async def lesson_distances(dataset, query: str) -> dict[str, float]:
 
 async def _checked_stamps(checkout: str | None, rows: list) -> dict[UUID, list[dict]] | None:
     """The stamps of ``rows`` with their status in the checkout, by lesson id; None
-    when there is no checkout or enola cannot read it."""
+    when there is no checkout or enola cannot read it.
+
+    The status is read from an index of the files as they are now: when a file
+    changed since enola built its index, the request waits for a new one.
+    """
     if not checkout:
         return None
     stamps = [stamp for row in rows for stamp in row.system_metadata.get("stamps") or []]
     try:
         # Also without stamps to check, the answer says whether the server may read
         # the checkout.
-        enola_serve.resolve_checkout_path(checkout)
-        checked = iter(await stamp_statuses(checkout, stamps))
+        root = enola_serve.resolve_checkout_path(checkout)
+        if stamps:
+            await enola_serve.ensure_index_current(root)
+        checked = iter(await stamp_statuses(root, stamps))
     except enola_serve.EnolaUnavailableError as error:
         logger.info("No stamp status, enola is not available for %s: %s", checkout, error)
         return None
@@ -139,8 +152,11 @@ async def read_lessons(
     first, each with its ``distance`` from the query; ``only_stamped_from_other_projects``
     then leaves out the lessons of other projects that have no stamp.
 
-    Each lesson is ``{"data_id", "statement", "metadata", "gate_status",
-    "gate_reason", "use_count"}`` plus ``"distance"`` with a query. ``gate_status`` is
+    Each lesson is ``{"data_id", "statement", "origin", "metadata", "gate_status",
+    "gate_reason", "use_count"}`` plus ``"distance"`` with a query. ``origin`` is
+    ``session`` or ``markdown`` (a first lesson). ``distance`` is None for a lesson
+    with no chunk in the vector store, which is every failed lesson: its memory is
+    deleted when it fails (``stored_lessons``). ``gate_status`` is
     ``passed``, ``failed`` or ``unjudged`` (never put through the quality gate); failed
     lessons are left out unless ``include_failed``. With a ``checkout`` that enola can
     read, each lesson of the project also has ``"stamps"`` (each stamp with its
@@ -150,6 +166,8 @@ async def read_lessons(
 
     ``todo_items`` are the items the project's sessions left unfinished, of
     ``git_branch`` when given: ``{"id", "text", "git_branch", "session_id", "updated_at"}``.
+    The empty project (sessions with no pinned node set) has no shared to-do list,
+    because such sessions can belong to unrelated repositories.
     """
     scope = list(project_node_sets(project))
     rows = await lesson_rows(dataset.id)
@@ -168,7 +186,9 @@ async def read_lessons(
         rows = [row for row in rows if row.system_metadata.get("gate_status") != GATE_FAILED]
 
     checked = await _checked_stamps(checkout, [row for row in rows if row.id in in_project])
-    statements = await asyncio.gather(*(read_statement(row) for row in rows))
+    statements = await gather_with_concurrency_limit(
+        [lambda row=row: read_statement(row) for row in rows], LESSON_READ_CONCURRENCY
+    )
 
     lessons = []
     for row, statement in zip(rows, statements, strict=True):
@@ -176,6 +196,7 @@ async def read_lessons(
         lesson = {
             "data_id": str(row.id),
             "statement": statement,
+            "origin": lesson_origin(metadata),
             "metadata": metadata,
             "gate_status": metadata.get("gate_status") or GATE_UNJUDGED,
             "gate_reason": metadata.get("gate_reason"),
@@ -201,7 +222,7 @@ async def read_lessons(
             )
         )
 
-    summaries = summaries_in_scope(await summary_rows(dataset.id), scope)
+    summaries = summaries_in_scope(await summary_rows(dataset.id), scope) if scope else []
     return {
         "dataset_id": str(dataset.id),
         "project_node_sets": scope,
