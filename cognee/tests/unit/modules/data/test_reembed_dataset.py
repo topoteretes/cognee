@@ -37,6 +37,8 @@ from cognee.infrastructure.databases.utils.ensure_embedding_model_matches import
     STAGED_COLLECTIONS_KEY,
 )
 from cognee.infrastructure.databases.vector import get_vector_engine_async
+from cognee.infrastructure.databases.vector.collection_vector_length import shorten_vector
+from cognee.infrastructure.databases.vector.config import get_vectordb_config
 from cognee.infrastructure.databases.vector.embeddings.config import (
     EmbeddingConfig,
     get_embedding_context_config,
@@ -46,12 +48,16 @@ from cognee.infrastructure.databases.vector.exceptions import (
     DatasetReembedIncompleteError,
     EmbeddingDimensionMismatchError,
 )
+from cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter import LanceDBAdapter
 from cognee.infrastructure.engine import DataPoint
 from cognee.modules.data.methods import create_dataset, delete_dataset, reembed_dataset
+from cognee.modules.search.dataset_routing import index as routing_index
 from cognee.modules.truth_subspace.constants import TRUTH_CENTROID_COLLECTION
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import DatasetDatabase
+from cognee.tasks.memify.global_context_index.constants import GLOBAL_CONTEXT_SUMMARY_COLLECTION
 from cognee.tasks.storage.reembed_collections import STAGING_PREFIX
+from cognee.tasks.summarization.models import GlobalContextSummary
 
 context_module = importlib.import_module("cognee.context_global_variables")
 routing = importlib.import_module("cognee.modules.search.dataset_routing")
@@ -234,6 +240,68 @@ async def test_a_dataset_is_rebuilt_and_recorded_with_the_new_model(dataset):
     # store once the record says so (the copy itself decides whether the models match).
     assert dataset.routing.removed == [dataset.id]
     assert dataset.routing.copied == [dataset.id]
+
+
+@pytest.mark.asyncio
+async def test_reembed_shortens_shared_routes_and_refreshes_only_its_own(
+    dataset, tmp_path, monkeypatch
+):
+    shared = LanceDBAdapter(str(tmp_path / "routing"), None, _Model(OLD))
+    try:
+        with monkeypatch.context() as route_patch:
+            root_id, other_id = await _seed_shared_routes(dataset.id, shared, route_patch)
+            await reembed_dataset(dataset.id, OLD)
+            await _assert_refreshed_routes(shared, root_id, other_id)
+    finally:
+        await shared.close()
+
+
+async def _seed_shared_routes(dataset_id, shared, route_patch):
+    (root_id,) = routing_index.dataset_route_ids(dataset_id, [])
+    (other_id,) = routing_index.dataset_route_ids(uuid4(), [])
+    summary = GlobalContextSummary(
+        id=root_id, text="rebuilt summary", dataset_id=str(dataset_id), level=0, is_root=True
+    )
+    async with set_database_global_context_variables(dataset_id, embedding_config=OLD):
+        store = await get_vector_engine_async()
+        await store.index_data_points("GlobalContextSummary", "text", [summary])
+    await _seed_and_shorten_routes(shared, route_patch, root_id, other_id)
+    return root_id, other_id
+
+
+async def _seed_and_shorten_routes(shared, route_patch, root_id, other_id):
+    name = routing_index.DATASET_ROUTE_COLLECTION
+    await shared.upsert_raw_vectors(
+        name,
+        [
+            {"id": row_id, "vector": [3.0, 4.0, 0.0], "payload": {"id": row_id, "text": label}}
+            for row_id, label in ((root_id, "stale"), (other_id, "other dataset"))
+        ],
+    )
+    _configure_short_routes(shared, route_patch)
+
+
+def _configure_short_routes(shared, route_patch):
+    async def route_engine():
+        return shared
+
+    widths = {routing_index.DATASET_ROUTE_COLLECTION: 2, GLOBAL_CONTEXT_SUMMARY_COLLECTION: 2}
+    route_patch.setattr(get_vectordb_config(), "vector_collection_dimensions", widths)
+    route_patch.setattr(routing_index, "get_dataset_route_engine", route_engine)
+    route_patch.setattr(routing, "remove_dataset_routes", routing_index.remove_dataset_routes)
+    route_patch.setattr(routing, "copy_dataset_routes", routing_index.copy_dataset_routes)
+
+
+async def _assert_refreshed_routes(shared, root_id, other_id):
+    name = routing_index.DATASET_ROUTE_COLLECTION
+    assert await shared.get_collection_vector_size(name) == 2
+    rows = await shared.retrieve(name, [root_id, other_id], include_vector=True)
+    payloads = {str(row.id): row.payload for row in rows}
+    assert payloads[other_id]["text"] == "other dataset"
+    assert payloads[other_id]["vector"] == pytest.approx([0.6, 0.8], abs=1e-3)
+    assert payloads[root_id]["text"] == "rebuilt summary"
+    rebuilt = shorten_vector(_Model(OLD).vector("rebuilt summary"), 2)
+    assert payloads[root_id]["vector"] == pytest.approx(rebuilt, abs=1e-3)
 
 
 @pytest.mark.asyncio

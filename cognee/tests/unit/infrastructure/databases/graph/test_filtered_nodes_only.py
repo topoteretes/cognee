@@ -41,7 +41,8 @@ async def test_cypher_adapters_skip_edge_queries(module_name, class_name, row):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "module_name,class_name", [("postgres_demo", "PostgresDemoAdapter"), ("turso", "TursoAdapter")]
+    "module_name,class_name",
+    [("postgres_demo.previous_layout", "PostgresPreviousLayoutAdapter"), ("turso", "TursoAdapter")],
 )
 @pytest.mark.parametrize("filters", [[], [{"type": ["FactConflict"]}]])
 async def test_sql_adapters_skip_edge_queries(module_name, class_name, filters):

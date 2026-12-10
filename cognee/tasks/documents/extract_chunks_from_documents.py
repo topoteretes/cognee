@@ -6,10 +6,14 @@ from sqlalchemy import select
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.utils.run_cpu_bound import run_cpu_bound
 from cognee.modules.chunking.Chunker import Chunker
-from cognee.modules.chunking.chunker_registry import resolve_chunker, stamp_chunk
+from cognee.modules.chunking.chunker_registry import (
+    chunker_for_document,
+    resolve_chunker,
+    stamp_chunk,
+)
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
-from cognee.modules.engine.utils.temporal_hints import hint_lines
+from cognee.modules.engine.utils.temporal_hints import DocumentHintState, next_chunk_hints
 from cognee.modules.pipelines.tasks.task import task_summary
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.documents.exceptions import InvalidChunkerError, InvalidChunkSizeError
@@ -58,22 +62,25 @@ async def extract_chunks_from_documents(
     for document in documents:
         document_token_count = 0
         # This is the one place that sees a document's chunks in order, so the
-        # date hints are computed here and travel with each chunk: the rolling
-        # base is local to this loop and never crosses into another document
-        # (the same pass ``document_temporal_hints`` runs over a text list).
-        temporal_base = None
+        # date hints are computed here and travel with each chunk: the hint state
+        # (language, recent years) is local to this loop and never crosses into
+        # another document (the same pass ``document_temporal_hints`` runs over a
+        # text list).
+        hint_state = DocumentHintState()
 
+        # A per-type rule may cut this document with another chunker than the run's.
+        document_chunker = chunker_for_document(document, chunker)
         async for document_chunk in document.read(
-            max_chunk_size=max_chunk_size, chunker_cls=chunker
+            max_chunk_size=max_chunk_size, chunker_cls=document_chunker
         ):
-            stamp_chunk(chunker, document_chunk)
+            stamp_chunk(document_chunker, document_chunk)
             document_token_count += document_chunk.chunk_size
             document_chunk.belongs_to_set = document.belongs_to_set
             if temporal_hints:
                 # dateparser's search is CPU-bound and costs more than cutting the chunks
                 # did, so like the chunker it runs on the shared CPU worker.
-                document_chunk._temporal_hints, temporal_base = await run_cpu_bound(
-                    hint_lines, document_chunk.text, temporal_base
+                document_chunk._temporal_hints, hint_state = await run_cpu_bound(
+                    next_chunk_hints, document_chunk.text, hint_state
                 )
             yield document_chunk
 

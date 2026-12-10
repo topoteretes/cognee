@@ -5,6 +5,7 @@ only retrieved copies, and never relies on a later re-embedding or improve run.
 """
 
 import asyncio
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -180,6 +181,27 @@ def apply_graph_resolutions(edges: list, resolutions: list[dict]) -> list:
     return result
 
 
+def drop_rejected_facts(bullets: Iterable[dict], resolutions: Sequence[dict]) -> Iterator[dict]:
+    """The fact bullets minus those a user decision rejected, by edge or by text, in order.
+
+    Lazy: a bullet is read from ``bullets`` only when the result is. The accepted fact
+    reaches the context through the entities and the accepted-facts section, not as a
+    fact of its own.
+    """
+    rejected_ids = {fid for resolution in resolutions for fid in resolution["rejected_fact_ids"]}
+    rejected_texts = {
+        str(EdgeType.id_for(text))
+        for resolution in resolutions
+        for text in resolution["rejected_fact_texts"]
+    }
+    return (
+        bullet
+        for bullet in bullets
+        if str(bullet.get("edge_object_id")) not in rejected_ids
+        and bullet.get("edge_type_id") not in rejected_texts
+    )
+
+
 def _with_payload(hit, props: dict):
     """The hit carrying ``props`` as its payload; the original stays untouched."""
     if isinstance(hit, dict):
@@ -189,33 +211,13 @@ def _with_payload(hit, props: dict):
     return item
 
 
-def apply_fact_hit_resolutions(hits: list, resolutions: list[dict]) -> list:
-    """Replace standalone obsolete EdgeType hits, which otherwise bypass graph marks."""
-    replacements: dict[str, set[str]] = {}
-    for resolution in resolutions:
-        for text in resolution["rejected_fact_texts"]:
-            replacements.setdefault(str(EdgeType.id_for(text)), set()).add(
-                resolution["selected_fact"]
-            )
-    updated = []
-    for hit in hits:
-        texts = replacements.get(result_id(hit))
-        if not texts:
-            updated.append(hit)
-            continue
-        text = "\n".join(sorted(texts))
-        updated.append(
-            _with_payload(hit, {**payload(hit), "text": text, "relationship_name": text})
-        )
-    return updated
-
-
 def attach_fact_hit_explanations(hits: list, explanations: list[dict]) -> list:
-    """Carry an explanation to the standalone EdgeType hits of the facts it covers.
+    """Carry an explanation to the fact candidates of the facts it covers.
 
-    A hit found by its text alone has no subject, chunk or conflict beside it, so nothing
-    else would state the explanation. It travels as the ``conflicts`` of the hit's payload,
-    where entity and chunk results carry theirs.
+    A fact no shown entity lists has no subject, chunk or conflict beside it, so nothing
+    else would state the explanation. A candidate is matched by the id of its retrieval
+    text (``fact_candidates``), and the explanation travels as its ``conflicts``, where
+    entity and chunk results carry theirs.
     """
     covering: dict[str, set[str]] = {}
     for item in explanations:

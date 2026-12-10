@@ -231,10 +231,11 @@ def test_a_fact_hit_no_explanation_covers_is_left_as_it_is():
 async def test_hybrid_retrieval_hands_the_stored_explanation_to_a_fact_hit_nothing_else_retrieved(
     monkeypatch,
 ):
-    """The retriever itself reads the stored explanations and joins them to the fact hits.
+    """The retriever itself reads the stored explanations and joins them to the facts.
 
-    No entity, chunk or conflict hit survived the other lanes: only the vector row of one
-    covered claim did. The helpers are tested apart; this pins that the retriever calls them.
+    No entity, chunk or conflict was retrieved beside it: one covered claim is the only fact
+    bullet of the neighbourhood. The helpers are tested apart; this pins that the retriever
+    calls them.
     """
     import cognee.modules.retrieval.hybrid_retriever as module
 
@@ -248,10 +249,9 @@ async def test_hybrid_retrieval_hands_the_stored_explanation_to_a_fact_hit_nothi
     graph = SimpleNamespace(
         get_filtered_graph_data=AsyncMock(return_value=([("c1", explanation)], []))
     )
-    hit = {"id": str(EdgeType.id_for(claim)), "text": claim}
+    bullet = {"edge_type_id": str(EdgeType.id_for(claim)), "edge_object_id": "f1", "text": claim}
     monkeypatch.setattr(module, "search_entities", AsyncMock(return_value=[]))
-    monkeypatch.setattr(module, "search_collection", AsyncMock(return_value=[hit]))
-    monkeypatch.setattr(module, "build_entities", AsyncMock(return_value=([], set())))
+    monkeypatch.setattr(module, "build_entities", AsyncMock(return_value=([], [bullet])))
     retriever = HybridRetriever()
     retriever._unified_engine = SimpleNamespace(graph=graph, vector=SimpleNamespace())
 
@@ -260,7 +260,7 @@ async def test_hybrid_retrieval_hands_the_stored_explanation_to_a_fact_hit_nothi
     )
 
     assert entities == []
-    facts = select_facts(candidates.edge_hits, set(), 5)
+    facts = select_facts(candidates.facts, set(), 5)
     context = format_hybrid_context("", {"facts": facts})
     assert f"- {claim}" in context
     assert context.endswith(f"## Fact conflicts\n- {explanation['text']}")

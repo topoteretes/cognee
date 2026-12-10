@@ -10,11 +10,14 @@ from .models.PayloadSchema import PayloadSchema
 from .models.ScoredResult import ScoredResult
 
 
-def validate_raw_vector_points(points: list[dict], vector_size: int) -> dict[str, dict]:
+def validate_raw_vector_points(
+    points: list[dict], vector_size: int, collection_length: int | None = None
+) -> dict[str, dict]:
     """Check ``upsert_raw_vectors`` points before anything is written; collapse them by id.
 
-    Every point needs an ``id``, a ``vector`` list of ``vector_size`` floats and a dict
-    ``payload``; the first bad point raises ``ValueError``, so an adapter that calls this
+    Every point needs an ``id``, a ``vector`` list of ``vector_size`` floats (or of
+    ``collection_length``, the destination collection's shorter length, for a vector
+    copied from a collection cut the same way) and a dict ``payload``; the first bad point raises ``ValueError``, so an adapter that calls this
     before creating the collection leaves nothing behind on a rejected call. The same id
     twice is written once: the last point wins and the two ``belongs_to_set`` lists are
     unioned, as ``create_data_points`` does with duplicate ids in one batch.
@@ -28,9 +31,12 @@ def validate_raw_vector_points(points: list[dict], vector_size: int) -> dict[str
             raise ValueError("Raw vector point is missing id")
         if not isinstance(vector, list):
             raise ValueError("Raw vector point vector must be a list")
-        if len(vector) != vector_size:
+        if len(vector) not in (vector_size, collection_length):
+            expected = f"{vector_size}" + (
+                f" or {collection_length}" if collection_length not in (None, vector_size) else ""
+            )
             raise ValueError(
-                f"Raw vector size {len(vector)} does not match expected size {vector_size}"
+                f"Raw vector size {len(vector)} does not match expected size {expected}"
             )
         if not isinstance(payload, dict):
             raise ValueError("Raw vector point payload must be a dict")
@@ -431,9 +437,10 @@ class VectorDBInterface(Protocol):
     async def compact(self, collection_name: str | None = None):
         """
         Reclaim storage the adapter's own writes left behind (merge small
-        fragments, prune superseded versions). Called once at the end of every
-        cognify run; must be cheap when there is nothing to do, bounded in
-        work, and must never raise. Default implementation is a no-op.
+        fragments, prune superseded versions). Called at the end of every
+        cognify run and after every dataset routing sync that writes; must be
+        cheap when there is nothing to do and bounded in work. Default
+        implementation is a no-op.
         """
         return
 
