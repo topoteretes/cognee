@@ -4,6 +4,7 @@ indexes a repository. enola and the LLM are faked; the gate itself is real."""
 
 import asyncio
 import importlib
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -211,7 +212,8 @@ def test_first_lessons_read_the_projects_own_guidance_files_only(tmp_path):
     (repo / ".gitignore").write_text("scratch/\n")
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
 
-    assert [str(path.relative_to(repo)) for path in first_lesson_files(repo)] == [
+    # Path order is the platform's (case-insensitive on Windows), so compare sorted.
+    assert sorted(path.relative_to(repo).as_posix() for path in first_lesson_files(repo)) == [
         "AGENTS.md",
         "CLAUDE.md",
         "README.md",
@@ -493,7 +495,7 @@ async def test_failing_first_lessons_do_not_fail_the_indexing_of_the_repository(
     repo_row = _repo(tmp_path, "shop")
     repo_row.raw_data_location = str(tmp_path / "manifest.json")
     Path(repo_row.raw_data_location).write_text(
-        '{{"repo_path": "{}"}}'.format(repo_row.system_metadata["repo_path"])
+        json.dumps({"repo_path": repo_row.system_metadata["repo_path"]})
     )
     _Run(monkeypatch)
 

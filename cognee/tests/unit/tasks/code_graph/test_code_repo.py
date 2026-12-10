@@ -96,12 +96,12 @@ def test_skipped_folders_are_not_walked_and_the_files_are_the_same(tmp_path, mon
 
     covered, documents, skipped = partition_repo_files(repo)
 
-    assert [path.relative_to(repo).as_posix() for path in covered] == [
+    assert sorted(path.relative_to(repo).as_posix() for path in covered) == [
         "app.py",
         "lib/util.py",
         "pyproject.toml",
     ]
-    assert [path.relative_to(repo).as_posix() for path in documents] == [
+    assert sorted(path.relative_to(repo).as_posix() for path in documents) == [
         "README.md",
         "lib/notes.md",
         "notes.txt",
