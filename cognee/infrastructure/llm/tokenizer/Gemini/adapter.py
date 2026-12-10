@@ -32,8 +32,16 @@ class GeminiTokenizer(TokenizerInterface):
         llm_config = get_llm_config()
 
         from google import genai  # ty:ignore[unresolved-import]
+        from google.genai import types  # ty:ignore[unresolved-import]
 
-        self.client = genai.Client(api_key=llm_config.llm_api_key)
+        from cognee.version import get_cognee_version
+
+        self.client = genai.Client(
+            api_key=llm_config.llm_api_key,
+            http_options=types.HttpOptions(
+                headers={"x-goog-api-client": f"cognee/{get_cognee_version()}"}
+            ),
+        )
 
     def extract_tokens(self, text: str) -> list[Any]:
         """

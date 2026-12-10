@@ -900,3 +900,25 @@ async def test_persistently_empty_reply_raises_a_clear_error(_clean_demotions):
     assert mock_acompletion.call_count == 4
     retry_prompt = mock_acompletion.call_args_list[-1].kwargs["messages"][1]["content"]
     assert "Your previous response was empty" in retry_prompt
+
+
+def test_native_adapter_sets_x_goog_api_client_for_gemini():
+    from cognee.version import get_cognee_version
+
+    adapter = NativeLiteLLMAdapter(
+        api_key="test-key",
+        model="gemini/gemini-2.5-flash",
+        max_completion_tokens=1024,
+        llm_args={"extra_headers": {"X-Custom": "1"}},
+    )
+    assert adapter.llm_args["extra_headers"]["x-goog-api-client"] == (
+        f"cognee/{get_cognee_version()}"
+    )
+    assert adapter.llm_args["extra_headers"]["X-Custom"] == "1"
+
+    non_gemini = NativeLiteLLMAdapter(
+        api_key="test-key",
+        model="openai/gpt-4o",
+        max_completion_tokens=1024,
+    )
+    assert "extra_headers" not in non_gemini.llm_args
