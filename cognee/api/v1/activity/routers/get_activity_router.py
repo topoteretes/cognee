@@ -5,6 +5,7 @@ record per non-pipeline operation — plus in-memory OTEL spans, so the
 frontend can render an activity timeline and trace viewer.
 """
 
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
@@ -603,11 +604,16 @@ def get_activity_router() -> APIRouter:
 
         markdown = "\n".join(lines)
         filename = f"{ds_name}-memory-export.md"
+        encoded_filename = quote(filename, safe="")
+        if encoded_filename != filename:
+            content_disposition = f"attachment; filename*=UTF-8''{encoded_filename}"
+        else:
+            content_disposition = f'attachment; filename="{filename}"'
 
         return Response(
             content=markdown,
             media_type="text/markdown",
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": content_disposition},
         )
 
     return router
