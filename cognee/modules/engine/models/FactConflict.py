@@ -21,9 +21,6 @@ class FactConflict(DataPoint):
     # An explanation names no selected fact and rejects none. It covers the facts the user
     # weighed, and the node holds them because fact marks do not survive a document rebuild.
     kept_fact_ids: list[str] = []
-    # Their retrieval texts, as rejected_fact_texts holds a choice's: a fact hit found by its
-    # text alone is matched to the explanation covering it.
-    kept_fact_texts: list[str] = []
     resolved_by: str | None = None
     resolved_at: str | None = None
     resolution_reason: str | None = None

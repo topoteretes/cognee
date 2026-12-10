@@ -114,7 +114,6 @@ def _to_conflict_record(node_id, properties: dict) -> dict:
         "rejected_fact_ids",
         "rejected_fact_texts",
         "kept_fact_ids",
-        "kept_fact_texts",
     ):
         record[name] = [str(value) for value in read_list_property(properties, name)]
         record.pop(f"{name}_json", None)

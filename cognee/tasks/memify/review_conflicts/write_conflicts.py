@@ -22,7 +22,6 @@ from cognee.modules.graph.utils.fact_conflicts import (
     CONFLICT_CITES,
     CONFLICT_VALUE,
     STATUS_PRECEDENCE,
-    fact_retrieval_text,
     is_user_decision_live,
     read_conflict_marks,
 )
@@ -108,9 +107,6 @@ def _preserve_user_resolutions(to_write: ConflictsToWrite) -> None:
             stored,
             rejected_fact_ids=rejected,
             kept_fact_ids=live_kept,
-            kept_fact_texts=sorted(
-                {fact_retrieval_text(to_write.scope.facts[fid]) for fid in live_kept}
-            ),
             rejected_fact_texts=sorted(
                 {to_write.scope.facts[fid]["properties"].get("edge_text", "") for fid in rejected}
                 - {""}

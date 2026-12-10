@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from cognee.context_global_variables import current_dataset_id
+from cognee.modules.engine.utils.generate_edge_object_id import generate_edge_object_id
 from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge, Node
 from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.retrieval.graph_completion_context_extension_retriever import (
@@ -16,10 +17,10 @@ from cognee.modules.retrieval.graph_completion_context_extension_retriever impor
 from cognee.modules.retrieval.graph_completion_cot_retriever import GraphCompletionCotRetriever
 from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
 from cognee.modules.retrieval.hybrid.context import format_hybrid_context
-from cognee.modules.retrieval.hybrid.facts import select_facts
+from cognee.modules.retrieval.hybrid.facts import fact_candidates, select_facts
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.utils.resolved_context import (
-    attach_fact_hit_explanations,
+    attach_fact_explanations,
     read_user_explanations,
     read_user_resolutions,
     user_resolution_scope,
@@ -201,19 +202,34 @@ async def test_a_failed_chunk_conflict_read_still_states_the_explanation(monkeyp
     assert rendered.endswith("## Fact conflicts\n- Both held")
 
 
-@pytest.mark.parametrize("as_object", [False, True])
-def test_a_standalone_fact_hit_carries_the_explanation_of_the_fact_it_names(as_object):
+@pytest.mark.asyncio
+async def test_edges_of_another_shape_are_not_read_when_the_dataset_has_no_explanation():
+    """A subclass may render shapes other than a flat list of ``Edge``; with nothing to
+    match, the explanation block leaves them alone and the search answers."""
+
+    class GroupedEdges(GraphCompletionRetriever):
+        async def render_edges(self, retrieved_edges):
+            return "rendered groups"
+
+    graph = SimpleNamespace(get_filtered_graph_data=AsyncMock(return_value=([], [])))
+    retriever = GroupedEdges()
+    retriever._unified_engine = SimpleNamespace(graph=graph)
+    assert await retriever.resolve_edges_to_text([["not", "an", "edge"]]) == "rendered groups"
+
+
+def _bullet(text, **ids):
+    return {"edge_type_id": str(EdgeType.id_for(text)), "text": text, **ids}
+
+
+def test_a_fact_bullet_carries_the_explanation_of_the_fact_it_is():
     """The claim and its explanation reach the context when no entity or chunk was retrieved."""
     failed, passed = "Pull request check failed", "Pull request check passed"
     explanation = "Explained by user: the check failed first and passed later"
-
-    def hit(text):
-        payload = {"id": str(EdgeType.id_for(text)), "text": text}
-        return SimpleNamespace(id=payload["id"], payload=payload) if as_object else payload
-
-    covering = {"text": explanation, "kept_fact_texts": [failed]}
-    hits = attach_fact_hit_explanations([hit(failed), hit(passed)], [covering])
-    facts = select_facts(hits, set(), 5)
+    covering = {"text": explanation, "kept_fact_ids": ["f1"]}
+    bullets = [_bullet(failed, edge_object_id="f1"), _bullet(passed, edge_object_id="f2")]
+    attached = attach_fact_explanations(bullets, [covering])
+    assert "conflicts" not in bullets[0]  # The retrieved bullet is not changed in place.
+    facts = select_facts(fact_candidates(attached), set(), 5)
     assert [fact.get("conflicts") for fact in facts] == [[explanation], None]
     context = format_hybrid_context("", {"facts": facts})
     assert f"- {failed}" in context and f"- {passed}" in context
@@ -221,10 +237,29 @@ def test_a_standalone_fact_hit_carries_the_explanation_of_the_fact_it_names(as_o
     assert context.count(explanation) == 1
 
 
-def test_a_fact_hit_no_explanation_covers_is_left_as_it_is():
-    hit = {"id": str(EdgeType.id_for("Alice is CEO")), "text": "Alice is CEO"}
-    other = {"text": "Both held", "kept_fact_texts": ["Bob is CEO"]}
-    assert attach_fact_hit_explanations([hit], [other]) == [hit]
+def test_a_fact_sharing_only_its_text_with_a_covered_fact_carries_no_explanation():
+    """Facts with no text of their own share their relationship name; the match is by fact."""
+    covered = _bullet("works_at", edge_object_id="f1")
+    other = _bullet("works_at", edge_object_id="f2")
+    covering = {"text": "Both held", "kept_fact_ids": ["f1"]}
+    assert attach_fact_explanations([other, covered], [covering]) == [
+        other,
+        {**covered, "conflicts": ["Both held"]},
+    ]
+
+
+def test_a_fact_the_graph_stamped_no_id_on_is_matched_by_the_id_made_from_its_ends():
+    source, target = str(uuid4()), str(uuid4())
+    fact_id = str(generate_edge_object_id(source, target, "has_result"))
+    bullet = _bullet(
+        "Pull request check failed",
+        edge_object_id=None,
+        source_id=source,
+        target_id=target,
+        relationship="has_result",
+    )
+    covering = {"text": "Both held", "kept_fact_ids": [fact_id]}
+    assert attach_fact_explanations([bullet], [covering])[0]["conflicts"] == ["Both held"]
 
 
 @pytest.mark.asyncio
@@ -244,7 +279,6 @@ async def test_hybrid_retrieval_hands_the_stored_explanation_to_a_fact_hit_nothi
         "resolution_source": "user",
         "text": "Explained by user: the check failed first and passed later",
         "kept_fact_ids": ["f1"],
-        "kept_fact_texts": [claim, "Pull request check passed"],
     }
     graph = SimpleNamespace(
         get_filtered_graph_data=AsyncMock(return_value=([("c1", explanation)], []))

@@ -3,7 +3,6 @@
 import json
 
 from cognee.context_global_variables import current_dataset_id
-from cognee.modules.graph.utils.prepare_edges_for_storage import get_edge_retrieval_text
 
 CONFLICT_ABOUT = "conflict_about"
 CONFLICT_VALUE = "conflict_value"
@@ -88,11 +87,6 @@ def is_user_selected_fact(properties: dict) -> bool:
         _is_user_resolution_in_scope(mark) and mark.get("status") == "current"
         for mark in read_conflict_marks(properties)
     )
-
-
-def fact_retrieval_text(fact: dict) -> str:
-    """The text the fact's EdgeType row is indexed under, to match a standalone vector hit."""
-    return get_edge_retrieval_text(fact["properties"].get("edge_text"), fact["relationship"])
 
 
 def is_user_decision_live(decision: dict, fact_ids) -> bool:

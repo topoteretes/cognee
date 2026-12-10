@@ -33,7 +33,7 @@ from cognee.modules.retrieval.hybrid.facts import fact_candidates, select_facts
 from cognee.modules.retrieval.utils.conflict_context import attach_chunk_conflicts
 from cognee.modules.retrieval.utils.resolved_context import (
     apply_graph_resolutions,
-    attach_fact_hit_explanations,
+    attach_fact_explanations,
     drop_rejected_facts,
     read_user_explanations,
     read_user_resolutions,
@@ -594,13 +594,17 @@ async def test_hybrid_context_states_the_explanation_when_only_the_covered_claim
     """No entity, chunk or conflict beside it: one covered claim is the only fact candidate."""
     explanations = await read_user_explanations(explained.graph)
     assert [item["text"] for item in explanations] == [explained.result.text]
-    assert explanations[0]["kept_fact_texts"] == [
-        "Pull request check failed",
-        "Pull request check passed",
-    ]
     claim = "Pull request check failed"
-    candidates = fact_candidates([{"edge_type_id": str(EdgeType.id_for(claim)), "text": claim}])
-    facts = select_facts(attach_fact_hit_explanations(candidates, explanations), set(), 5)
+    fact_id = next(
+        edge[3]["edge_object_id"]
+        for edge in await explained.fact_edges()
+        if edge[3]["edge_text"] == claim
+    )
+    assert fact_id in explanations[0]["kept_fact_ids"]
+    bullet = {"edge_type_id": str(EdgeType.id_for(claim)), "edge_object_id": fact_id, "text": claim}
+    facts = select_facts(
+        fact_candidates(attach_fact_explanations([bullet], explanations)), set(), 5
+    )
     context = format_hybrid_context("", {"facts": facts})
     assert f"- {claim}" in context and explained.explanation in context
     assert context.count("## Fact conflicts") == 1

@@ -554,8 +554,6 @@ async def test_an_explanation_closes_the_conflict_and_rejects_no_fact(lane):
     assert (saved["selected_fact_id"], saved["rejected_fact_ids"]) == (None, [])
     assert saved["rejected_fact_texts"] == []
     assert sorted(saved["kept_fact_ids"]) == sorted(facts)
-    # The covered facts' retrieval texts, so a standalone fact hit is matched to the explanation.
-    assert saved["kept_fact_texts"] == ["Company has CEO Alice", "Company has CEO Bob"]
     assert EXPLANATION in saved["text"] and not saved["write_pending"]
     for fact_id in facts:
         assert not is_rejected_fact(facts[fact_id]["properties"])
@@ -822,7 +820,6 @@ async def test_a_review_forgetting_part_of_an_explanation_keeps_only_the_facts_t
     await _review(lane, {bob: "current"}, {bob})
     saved = lane.store.nodes[lane.store.cid]
     assert saved["resolution_source"] == "user" and saved["kept_fact_ids"] == [bob]
-    assert saved["kept_fact_texts"] == ["Company has CEO Bob"]
 
 
 def test_a_conflict_stored_before_kept_fact_ids_existed_covers_no_facts():

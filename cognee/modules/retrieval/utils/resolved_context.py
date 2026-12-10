@@ -14,7 +14,6 @@ from cognee.context_global_variables import current_dataset_id
 from cognee.modules.engine.utils.generate_edge_object_id import generate_edge_object_id
 from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.graph.utils.fact_conflicts import read_conflict_marks, read_list_property
-from cognee.modules.retrieval.utils.results import payload, result_id
 
 _resolution_reads: ContextVar[dict | None] = ContextVar("resolution_reads", default=None)
 
@@ -86,7 +85,6 @@ async def _read_user_decisions(graph) -> list[dict]:
                         "rejected_fact_ids",
                         "rejected_fact_texts",
                         "kept_fact_ids",
-                        "kept_fact_texts",
                     )
                 },
             }
@@ -108,7 +106,13 @@ def _fact_id(edge) -> str:
 
 
 def explanation_texts(explanations: list[dict], edges: list) -> list[str]:
-    """The text of every explanation that covers one of the retrieved fact edges."""
+    """The text of every explanation that covers one of the retrieved fact edges.
+
+    With no explanation the edges are not read: a subclass may hand graph completion a
+    shape other than a flat list of ``Edge``.
+    """
+    if not explanations:
+        return []
     retrieved = {_fact_id(edge) for edge in edges}
     return [item["text"] for item in explanations if retrieved.intersection(item["kept_fact_ids"])]
 
@@ -202,33 +206,35 @@ def drop_rejected_facts(bullets: Iterable[dict], resolutions: Sequence[dict]) ->
     )
 
 
-def _with_payload(hit, props: dict):
-    """The hit carrying ``props`` as its payload; the original stays untouched."""
-    if isinstance(hit, dict):
-        return props
-    item = copy(hit)
-    item.payload = props
-    return item
+def _bullet_fact_id(bullet: dict) -> str:
+    """The fact id of a fact bullet, by the rule ``_fact_id`` applies to a retrieved edge."""
+    return str(
+        bullet.get("edge_object_id")
+        or generate_edge_object_id(
+            bullet.get("source_id"), bullet.get("target_id"), bullet.get("relationship") or ""
+        )
+    )
 
 
-def attach_fact_hit_explanations(hits: list, explanations: list[dict]) -> list:
-    """Carry an explanation to the fact candidates of the facts it covers.
+def attach_fact_explanations(bullets: list[dict], explanations: list[dict]) -> list[dict]:
+    """Carry an explanation to the fact bullets of the facts it covers.
 
     A fact no shown entity lists has no subject, chunk or conflict beside it, so nothing
-    else would state the explanation. A candidate is matched by the id of its retrieval
-    text (``fact_candidates``), and the explanation travels as its ``conflicts``, where
-    entity and chunk results carry theirs.
+    else would state the explanation. A bullet is matched by the id of its fact, never by
+    its text: facts with no text of their own share their relationship name. The
+    explanation travels as the bullet's ``conflicts``, where entity and chunk results
+    carry theirs; the original bullet stays untouched.
     """
+    if not explanations:
+        return bullets
     covering: dict[str, set[str]] = {}
     for item in explanations:
-        for text in item["kept_fact_texts"]:
-            covering.setdefault(str(EdgeType.id_for(text)), set()).add(item["text"])
+        for fact_id in item["kept_fact_ids"]:
+            covering.setdefault(str(fact_id), set()).add(item["text"])
     updated = []
-    for hit in hits:
-        texts = covering.get(result_id(hit))
-        updated.append(
-            _with_payload(hit, {**payload(hit), "conflicts": sorted(texts)}) if texts else hit
-        )
+    for bullet in bullets:
+        texts = covering.get(_bullet_fact_id(bullet))
+        updated.append({**bullet, "conflicts": sorted(texts)} if texts else bullet)
     return updated
 
 

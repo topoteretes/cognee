@@ -17,7 +17,6 @@ from cognee.infrastructure.locks.dataset_lock import dataset_lock
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.graph.exceptions.exceptions import EntityNotFoundError
 from cognee.modules.graph.utils.fact_conflicts import (
-    fact_retrieval_text,
     is_user_decision_live,
     read_conflict_marks,
 )
@@ -269,7 +268,6 @@ async def resolve_conflict(
                 # names the subject and attribute: an indexed text shared by two conflicts
                 # would lose its vector row when either one is rewritten.
                 kept_fact_ids, rejected_fact_ids = sorted(statuses), []
-                kept_fact_texts = sorted({fact_retrieval_text(scope.facts[f]) for f in statuses})
                 fact_statuses = dict.fromkeys(statuses, "current")
                 selected_text = None
                 subject = scope.nodes[stored["about_id"]]["name"]
@@ -279,7 +277,7 @@ async def resolve_conflict(
                     f"explanation): {explanation}"
                 )
             else:
-                kept_fact_ids, kept_fact_texts = [], []
+                kept_fact_ids = []
                 rejected_fact_ids = sorted(fid for fid in statuses if fid != selected_fact_id)
                 fact_statuses = {
                     fid: "current" if fid == selected_fact_id else "superseded" for fid in statuses
@@ -309,7 +307,6 @@ async def resolve_conflict(
                     {_fact_text(scope.facts[fid], scope.nodes) for fid in rejected_fact_ids}
                 ),
                 kept_fact_ids=kept_fact_ids,
-                kept_fact_texts=kept_fact_texts,
                 # Its links are rebuilt from the facts, so the node must agree with them.
                 sources=sorted(_collect_cited_sources(statuses, scope.facts)),
                 values=sorted(_collect_conflict_values(stored["about_id"], statuses, scope)),
