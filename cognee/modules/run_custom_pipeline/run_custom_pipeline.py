@@ -54,6 +54,9 @@ async def run_custom_pipeline(
               their current values; rows deleted since are dropped (a selection left empty runs
               over no data, not the whole dataset), and a row of another dataset raises
               CogneeValidationError.
+              A ``UUID`` is read as the id of a Data row and replaced by that row; one that
+              names no row of the dataset raises CogneeValidationError. A row selected more
+              than once, as a row or by id, runs once.
         dataset: Dataset name or dataset uuid to process.
         user: User whose permissions and data the run uses. Uses the default user if None.
         vector_db_config: Custom vector database configuration for embeddings storage.

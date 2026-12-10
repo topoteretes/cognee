@@ -70,3 +70,10 @@ def test_unavailable_is_an_answer_and_not_an_error(
     assert response.status_code == 200
     assert response.json() == {"available": False, "reason": "not a folder"}
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+
+@pytest.mark.parametrize("route", ["/enola/call", "/enola/refresh"])
+def test_api_schema_describes_both_answers_of_a_route(client, route):
+    answers = client.app.openapi()["paths"][route]["post"]["responses"]["200"]["content"]
+
+    assert len(answers["application/json"]["schema"]["anyOf"]) == 2

@@ -3,9 +3,9 @@
 Rationale (COG-6475): a LiteLLM spend cap cannot clear inside a retry window,
 but the embedding engines classified terminal errors by exception class only, so
 a budget rejection ran the full ``stop_after_delay(128)`` ladder -- 7 attempts,
-~130s -- for every doomed batch. Embedding batches are gated by a semaphore of
-``embedding_max_concurrent_data_points // batch_size`` (4 by default), so each
-doomed batch also holds a slot for that whole time.
+~130s -- for every doomed batch. Each indexing batch holds one of the
+process-wide batch slots (``EMBEDDING_MAX_CONCURRENT_REQUESTS``) until its rows
+are stored, so each doomed batch also holds a slot for that whole time.
 
 Class-based exclusion cannot fix this, which is why these tests exercise the
 engines rather than a type tuple:
@@ -358,10 +358,12 @@ async def test_openai_compatible_transient_rate_limit_is_still_retried():
 
 
 class _FakeAiohttpResponse:
-    """Minimal stand-in for the aiohttp response ``_get_embedding`` reads."""
+    """Minimal stand-in for the aiohttp response ``_get_embeddings`` reads."""
 
-    def __init__(self, payload: dict):
+    def __init__(self, payload: dict, status: int = 400, headers: dict | None = None):
         self._payload = payload
+        self.status = status
+        self.headers = headers or {}
 
     async def json(self) -> dict:
         return self._payload
@@ -418,10 +420,108 @@ async def test_ollama_engine_budget_rejection_bypasses_retry(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_ollama_queue_full_keeps_its_status_and_starts_embedding_throttling(monkeypatch):
+    """A 503 error body keeps its status, so it counts as overload evidence."""
+    from tenacity import stop_after_attempt
+
+    import cognee.infrastructure.databases.vector.embeddings.config as embedding_config_module
+    from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
+        OllamaEmbeddingAPIError,
+        OllamaEmbeddingEngine,
+    )
+    from cognee.shared.overload_policy import OverloadPolicy
+
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    policy = OverloadPolicy(embedding_config_module.embedding_pacing_budget)
+    monkeypatch.setattr(embedding_config_module, "embedding_overload_policy", policy)
+    with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=Mock()):
+        engine = OllamaEmbeddingEngine(model="test-model", dimensions=4)
+
+    def _fake_post(self, *args, **kwargs):
+        return _FakeAiohttpResponse({"error": "server busy"}, status=503)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", _fake_post)
+    single_attempt = OllamaEmbeddingEngine._get_embeddings.retry_with(stop=stop_after_attempt(1))
+
+    with pytest.raises(OllamaEmbeddingAPIError) as raised:
+        await single_attempt(engine, ["hello world"])
+
+    assert raised.value.status_code == 503
+    assert policy.is_paced() is True
+
+
+@pytest.mark.asyncio
+async def test_ollama_non_json_overload_reply_keeps_its_status(monkeypatch):
+    """A proxy's plain-text or HTML 503 fails JSON parsing; the status still reaches
+    overload detection, which reads status_code."""
+    from tenacity import stop_after_attempt
+
+    import cognee.infrastructure.databases.vector.embeddings.config as embedding_config_module
+    from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
+        OllamaEmbeddingAPIError,
+        OllamaEmbeddingEngine,
+    )
+    from cognee.shared.overload_policy import OverloadPolicy
+
+    class _PlainTextResponse(_FakeAiohttpResponse):
+        async def json(self) -> dict:
+            raise aiohttp.ContentTypeError(None, (), status=self.status)
+
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    policy = OverloadPolicy(embedding_config_module.embedding_pacing_budget)
+    monkeypatch.setattr(embedding_config_module, "embedding_overload_policy", policy)
+    with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=Mock()):
+        engine = OllamaEmbeddingEngine(model="test-model", dimensions=4)
+
+    def _fake_post(self, *args, **kwargs):
+        return _PlainTextResponse({}, status=503)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", _fake_post)
+    single_attempt = OllamaEmbeddingEngine._get_embeddings.retry_with(stop=stop_after_attempt(1))
+
+    with pytest.raises(OllamaEmbeddingAPIError) as raised:
+        await single_attempt(engine, ["hello world"])
+
+    assert raised.value.status_code == 503
+    assert policy.is_paced() is True
+
+
+@pytest.mark.asyncio
+async def test_ollama_malformed_success_reply_is_not_retried(monkeypatch):
+    """A 200 whose body is broken JSON points at a misconfigured endpoint; the same
+    request gets the same answer, so it fails on the first attempt."""
+    import json
+
+    from cognee.infrastructure.databases.vector.embeddings.OllamaEmbeddingEngine import (
+        OllamaEmbeddingEngine,
+    )
+
+    class _BrokenJsonResponse(_FakeAiohttpResponse):
+        async def json(self) -> dict:
+            raise json.JSONDecodeError("Expecting value", "<html>", 0)
+
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=Mock()):
+        engine = OllamaEmbeddingEngine(model="test-model", dimensions=4)
+    calls = {"count": 0}
+
+    def _fake_post(self, *args, **kwargs):
+        calls["count"] += 1
+        return _BrokenJsonResponse({}, status=200)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", _fake_post)
+
+    with pytest.raises(json.JSONDecodeError):
+        await engine._get_embeddings(["hello world"])
+
+    assert calls["count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_ollama_engine_object_shaped_context_window_error_is_terminal(monkeypatch):
     """An over-length error in an object-shaped body must not be retried.
 
-    The membership tests in ``_get_embedding`` read the error body directly, so
+    The membership tests in ``_get_embeddings`` read the error body directly, so
     an OpenAI-compatible proxy's object body used to test dict keys, always
     False, and a terminal over-length error became a retryable RuntimeError that
     burned the full ladder before ``embed_text`` could split. Reachable through
