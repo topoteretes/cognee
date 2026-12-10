@@ -158,29 +158,18 @@ async def _resolve_host_ips(host: str) -> list:
     return ips
 
 
-async def validate_outbound_url(url: str) -> None:
-    """Validate a user-supplied URL before Cognee fetches it server-side.
+async def validate_outbound_host(host: str | None) -> None:
+    """Validate that ``host`` is a resolvable, public (non-internal) address.
 
     Raises:
-        SSRFProtectionError: if outbound HTTP is disabled, the scheme is not
-            ``http``/``https``, the URL has no host, the host cannot be
-            resolved, or the host resolves to an internal / reserved address.
+        SSRFProtectionError: if ``host`` is empty, cannot be resolved, or is /
+            resolves to an internal, loopback, link-local, or reserved address.
     """
-    require_http_requests_allowed()
-
-    parsed = urlparse(url)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ALLOWED_SCHEMES:
-        raise SSRFProtectionError(
-            f"URL scheme '{scheme or '(none)'}' is not allowed; only http/https are permitted."
-        )
-
-    host = parsed.hostname
     if not host:
         raise SSRFProtectionError("URL does not contain a valid host.")
 
     # If the host is an IP literal, validate it directly. This covers cases like
-    # http://169.254.169.254 and http://[::1] without a DNS lookup.
+    # 169.254.169.254 and [::1] without a DNS lookup.
     try:
         literal_ip = ipaddress.ip_address(host)
     except ValueError:
@@ -206,3 +195,23 @@ async def validate_outbound_url(url: str) -> None:
             raise SSRFProtectionError(
                 f"URL host '{host}' resolves to a non-public address ({ip}) and is blocked."
             )
+
+
+async def validate_outbound_url(url: str) -> None:
+    """Validate a user-supplied URL before Cognee fetches it server-side.
+
+    Raises:
+        SSRFProtectionError: if outbound HTTP is disabled, the scheme is not
+            ``http``/``https``, the URL has no host, the host cannot be
+            resolved, or the host resolves to an internal / reserved address.
+    """
+    require_http_requests_allowed()
+
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise SSRFProtectionError(
+            f"URL scheme '{scheme or '(none)'}' is not allowed; only http/https are permitted."
+        )
+
+    await validate_outbound_host(parsed.hostname)
