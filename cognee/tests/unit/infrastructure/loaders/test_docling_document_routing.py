@@ -83,3 +83,24 @@ async def test_an_opendocument_text_file_is_read(tmp_path):
     text = await DoclingLoader().load(str(path), persist=False)
 
     assert "The payments team owns the on-call rota." in text
+
+
+def test_a_failed_conversion_names_its_reason(monkeypatch, tmp_path):
+    from cognee.infrastructure.loaders.external import docling_loader
+
+    class _Converter:
+        def convert(self, source):
+            try:
+                raise RuntimeError("LibreOffice is required to convert a .doc file to .docx.")
+            except RuntimeError as reason:
+                raise RuntimeError(
+                    "Conversion failed for: old.doc with status: failure."
+                ) from reason
+
+    monkeypatch.setattr(docling_loader, "_get_docling_converter", lambda: _Converter())
+
+    with pytest.raises(RuntimeError) as raised:
+        docling_loader.docling_text(str(tmp_path / "old.doc"))
+
+    assert "Conversion failed for: old.doc" in str(raised.value)
+    assert "LibreOffice is required to convert a .doc file" in str(raised.value)

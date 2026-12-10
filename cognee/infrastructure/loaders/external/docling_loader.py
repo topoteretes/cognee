@@ -146,6 +146,13 @@ def docling_text(file_path: str, content: bytes | None = None) -> str:
             "which are not part of the slim docling install. "
             "Install with: pip install 'cognee[docling-full]'"
         ) from e
+    except RuntimeError as e:
+        # docling reports a failed conversion as "An unexpected error occurred while opening
+        # the document". The reason is the error it was raised from, for example that a
+        # legacy Office file (.doc, .xls, .ppt, .rtf) needs LibreOffice.
+        if e.__cause__ is None:
+            raise
+        raise RuntimeError(f"{e} Reason: {e.__cause__}") from e
     return conv_result.document.export_to_text()
 
 
