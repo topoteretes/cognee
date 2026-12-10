@@ -773,9 +773,15 @@ DOCUMENT_ID_COLUMN = "id"
 # Data rows, which would need a write for every re-sent unchanged row, and not on the
 # add's operation row, which does not know the pipeline. A dataset-keyed state table
 # (the one cognee/modules/improve/watermarks.py asks for) would be its lasting home.
-# It is a cache: dropped or unreadable, the next sync reads every staged row once. Change
-# its shape by dropping it; there is no migration to write.
+# It is a cache: dropped, the next sync reads every staged row once. Change its shape by
+# dropping it; there is no migration to write.
 _DOCUMENT_LOADS_TABLE = "_cognee_document_loads"
+# How cognee turns a staged row into a document: its Data id (``_dlt_row_identifier``), its
+# text and metadata (``_build_document_data_item``) and its content hash
+# (``_row_content_hash``). Rows of a committed load are not read again, so bump this with
+# any change to that mapping: pairs recorded under another version count as not committed,
+# and the next sync reads every staged row once and sweeps the documents it replaces.
+DOCUMENT_MAPPING_VERSION = 1
 _DLT_LOAD_ID_COLUMN = "_dlt_load_id"
 
 
@@ -878,7 +884,8 @@ def _document_loads_table(staged: StagedSource) -> str:
 
 
 async def committed_document_loads(staged: StagedSource, dataset_id: UUID) -> set[tuple[str, str]]:
-    """The (table, dlt load) pairs of this pipeline whose rows cognee committed into the dataset."""
+    """The (table, dlt load) pairs of this pipeline whose rows cognee committed into the dataset
+    under the current ``DOCUMENT_MAPPING_VERSION``."""
     schema_name = _document_loads_schema(staged)
     async with _staging_connection(staged) as conn:
         exists = await conn.run_sync(
@@ -891,9 +898,14 @@ async def committed_document_loads(staged: StagedSource, dataset_id: UUID) -> se
         result = await conn.execute(
             text(
                 f"SELECT table_name, load_id FROM {_document_loads_table(staged)} "
-                "WHERE pipeline_name = :name AND dataset_id = :dataset"
+                "WHERE pipeline_name = :name AND dataset_id = :dataset "
+                "AND mapping_version = :version"
             ),
-            {"name": staged.pipeline_name, "dataset": str(dataset_id)},
+            {
+                "name": staged.pipeline_name,
+                "dataset": str(dataset_id),
+                "version": DOCUMENT_MAPPING_VERSION,
+            },
         )
         return {(row[0], row[1]) for row in result}
 
@@ -903,8 +915,9 @@ async def record_committed_document_loads(
 ) -> None:
     """Record the (table, dlt load) pairs the staged rows of this sync's tables carry.
 
-    They replace the previous pairs of those tables only: one dlt load writes several
-    tables, and a sync reads just the tables of its selected resources. Every pair was
+    They replace the previous pairs of those tables only, whatever mapping version those
+    were recorded under: one dlt load writes several tables, and a sync reads just the
+    tables of its selected resources. Every pair was
     read and committed by this sync or an earlier one; a load that lands after this sync
     read the keys is not among them, so the next sync reads it, whatever its id's order.
     """
@@ -915,8 +928,8 @@ async def record_committed_document_loads(
             text(
                 f"CREATE TABLE IF NOT EXISTS {table} (pipeline_name VARCHAR NOT NULL, "
                 "dataset_id VARCHAR NOT NULL, table_name VARCHAR NOT NULL, "
-                "load_id VARCHAR NOT NULL, "
-                "PRIMARY KEY (pipeline_name, dataset_id, table_name, load_id))"
+                "load_id VARCHAR NOT NULL, mapping_version INTEGER NOT NULL, "
+                "PRIMARY KEY (pipeline_name, dataset_id, table_name, load_id, mapping_version))"
             )
         )
         await conn.execute(
@@ -928,9 +941,18 @@ async def record_committed_document_loads(
         )
         if loads:
             await conn.execute(
-                text(f"INSERT INTO {table} VALUES (:name, :dataset, :table_name, :load_id)"),
+                text(
+                    f"INSERT INTO {table} "
+                    "(pipeline_name, dataset_id, table_name, load_id, mapping_version) "
+                    "VALUES (:name, :dataset, :table_name, :load_id, :version)"
+                ),
                 [
-                    {**params, "table_name": table_name, "load_id": load_id}
+                    {
+                        **params,
+                        "table_name": table_name,
+                        "load_id": load_id,
+                        "version": DOCUMENT_MAPPING_VERSION,
+                    }
                     for table_name, load_id in sorted(loads)
                 ],
             )

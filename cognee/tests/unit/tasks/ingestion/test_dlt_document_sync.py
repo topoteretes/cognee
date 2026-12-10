@@ -276,6 +276,21 @@ async def test_a_load_is_read_whatever_its_order_against_committed_loads(sync, m
 
 
 @pytest.mark.asyncio
+async def test_a_new_mapping_version_reads_every_staged_row_once(sync, monkeypatch):
+    """A release that changes how a row becomes a document must not leave the old documents:
+    loads committed under the earlier mapping count as not committed."""
+    await sync([_row("a"), _row("b")])
+    assert (await sync([])).ids == []
+    monkeypatch.setattr(ingest, "DOCUMENT_MAPPING_VERSION", ingest.DOCUMENT_MAPPING_VERSION + 1)
+
+    upgraded = await sync([])
+    settled = await sync([])
+
+    assert sorted(upgraded.ids) == ["a", "b"]
+    assert settled.ids == []
+
+
+@pytest.mark.asyncio
 async def test_a_load_is_not_committed_while_its_document_is_missing(sync):
     """Two syncs resolve before either add commits, and the source reverts an edit between them.
 
