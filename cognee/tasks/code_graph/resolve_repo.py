@@ -28,6 +28,7 @@ from cognee.shared.logging_utils import get_logger
 logger = get_logger("code_graph")
 
 _REMOTE_PREFIXES = ("https://", "http://", "git@", "ssh://")
+_ALLOWED_GIT_SSH_HOSTS_ENV = "COGNEE_ALLOWED_GIT_SSH_HOSTS"
 
 _GIT_TIMEOUT_SECONDS = 600
 
@@ -93,6 +94,55 @@ class CodeRepositoryError(CogneeSystemError):
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
     ):
         super().__init__(message, name, status_code)
+
+
+def _extract_ssh_host(url: str) -> str | None:
+    """Extract the target hostname or IP literal from an ``ssh://`` or ``git@host:path`` spec."""
+    if url.lower().startswith("ssh://"):
+        return urlsplit(url).hostname
+    if url.startswith("git@"):
+        rest = url[len("git@") :]
+        if rest.startswith("["):
+            end = rest.find("]")
+            if end == -1 or end + 1 >= len(rest) or rest[end + 1] != ":":
+                return None
+            return rest[1:end] or None
+        host, sep, _ = rest.partition(":")
+        return host or None if sep else None
+    return None
+
+
+def _is_allowlisted_ssh_host(host: str | None) -> bool:
+    """Whether ``host`` is explicitly permitted by ``COGNEE_ALLOWED_GIT_SSH_HOSTS``."""
+    if not host:
+        return False
+    raw = os.getenv(_ALLOWED_GIT_SSH_HOSTS_ENV, "")
+    allowed = {
+        entry.strip().lower().strip("[]") for entry in raw.split(",") if entry.strip()
+    }
+    return host.lower().strip("[]") in allowed
+
+
+async def _validate_remote_repo_url(url: str) -> None:
+    """Enforce outbound SSRF validation for http(s) and ssh/scp git repository specs."""
+    from cognee.tasks.web_scraper.ssrf_protection import (
+        SSRFProtectionError,
+        validate_outbound_host,
+        validate_outbound_url,
+    )
+
+    try:
+        if url.lower().startswith(("http://", "https://")):
+            await validate_outbound_url(url)
+        else:
+            host = _extract_ssh_host(url)
+            if not _is_allowlisted_ssh_host(host):
+                await validate_outbound_host(host)
+    except SSRFProtectionError as error:
+        raise CodeRepositoryError(
+            message=f"Refusing to clone '{redact_repo_spec(url)}': {error.message}",
+            status_code=error.status_code,
+        ) from error
 
 
 def is_remote_repo(spec) -> bool:
@@ -355,28 +405,14 @@ async def resolve_repo_source(
 
     url = str(spec)
 
-    # SSRF: the URL is caller-supplied and git runs server-side, so an http(s)
-    # remote must clear the same outbound check add()'s http items already clear --
-    # resolve the host and refuse internal/reserved addresses. Without it,
-    # repositories=['http://169.254.169.254/...'] issues the request from inside the
-    # VPC and git's stderr (returned to the caller below) distinguishes open ports,
-    # live hosts and auth failures: an authenticated internal port scanner.
-    #
-    # ssh:// and git@host: are deliberately not routed through it: that helper only
-    # understands http/https, and internal git servers over SSH are a legitimate and
-    # common setup. Non-http, non-ssh transports (file://, ext::, which git would
-    # execute) never reach here -- they do not match _REMOTE_PREFIXES and are handled
-    # as local paths above.
-    if url.lower().startswith(("http://", "https://")):
-        from cognee.tasks.web_scraper.ssrf_protection import validate_outbound_url
-
-        try:
-            await validate_outbound_url(url)
-        except SSRFProtectionError as error:
-            raise CodeRepositoryError(
-                message=f"Refusing to clone '{redact_repo_spec(url)}': {error.message}",
-                status_code=error.status_code,
-            ) from error
+    # SSRF: the URL is caller-supplied and git runs server-side, so every remote
+    # transport (http(s), ssh://, and git@host:) must clear outbound host
+    # validation -- resolve the host and refuse internal/reserved addresses.
+    # Operators who need an internal git server over SSH can opt in specific
+    # hostnames/IPs via COGNEE_ALLOWED_GIT_SSH_HOSTS. Non-http, non-ssh
+    # transports (file://, ext::, which git would execute) never reach here --
+    # they do not match _REMOTE_PREFIXES and are handled as local paths above.
+    await _validate_remote_repo_url(url)
 
     # Slug, remote, logs, and errors all use the credential-free URL: tokens
     # in the userinfo are short-lived, so persisting one anywhere would both
