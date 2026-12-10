@@ -41,6 +41,7 @@ from cognee.tasks.ingestion.exceptions.exceptions import (
     UnsupportedDBProviderError,
 )
 from cognee.tasks.ingestion.get_dlt_destination import get_dlt_destination
+from cognee.tasks.ingestion.postgres_tls import asyncpg_connect_args
 
 try:
     import dlt
@@ -704,6 +705,7 @@ async def _read_rows_from_tables(
     max_rows_per_table: int = 0,
 ) -> list[DltRowData]:
     """Read rows from the dlt database tables and return DltRowData objects."""
+    engine_kwargs: dict[str, Any] = {}
     if relational_config.db_provider == "sqlite":
         # DLT creates a separate SQLite file: {db_name}__{dataset_name}
         dlt_sqlite_db_name = f"{dlt_db_name}__{dataset_name}"
@@ -718,8 +720,11 @@ async def _read_rows_from_tables(
             port=int(relational_config.db_port),
             database=dlt_db_name,
         )
+        connect_args = asyncpg_connect_args(relational_config.database_connect_args)
+        if connect_args:
+            engine_kwargs["connect_args"] = connect_args
 
-    async_engine = create_async_engine(async_url)
+    async_engine = create_async_engine(async_url, **engine_kwargs)
     row_data_list = []
 
     try:

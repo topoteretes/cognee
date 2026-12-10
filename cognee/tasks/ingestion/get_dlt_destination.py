@@ -8,6 +8,7 @@ except ImportError:
 from typing import Any
 
 from cognee.infrastructure.databases.relational import get_relational_config
+from cognee.tasks.ingestion.postgres_tls import dlt_postgres_query_args
 
 
 @lru_cache
@@ -40,16 +41,18 @@ def get_dlt_destination(dlt_db_name: str) -> Any | None:
         )
     elif relational_config.db_provider == "postgres":
         # The dlt library doesn't accept postgres as the drivername, it only accepts postgresql
-        destination = dlt.destinations.sqlalchemy(
-            credentials={
-                "host": relational_config.db_host,
-                "port": relational_config.db_port,
-                "username": relational_config.db_username,
-                "password": relational_config.db_password,
-                "database": dlt_db_name,
-                "drivername": "postgresql",
-            },
-        )
+        credentials: dict[str, Any] = {
+            "host": relational_config.db_host,
+            "port": relational_config.db_port,
+            "username": relational_config.db_username,
+            "password": relational_config.db_password,
+            "database": dlt_db_name,
+            "drivername": "postgresql",
+        }
+        query = dlt_postgres_query_args(relational_config.database_connect_args)
+        if query:
+            credentials["query"] = query
+        destination = dlt.destinations.sqlalchemy(credentials=credentials)
     else:
         destination = None
 
