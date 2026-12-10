@@ -4,29 +4,28 @@ from io import StringIO
 from typing import Any
 
 from cognee.infrastructure.files.utils.open_data_file import open_data_file
+from cognee.infrastructure.loaders.external.docling_loader import docling_text
 from cognee.modules.chunking.Chunker import Chunker
-from cognee.modules.data.exceptions import UnstructuredLibraryImportError
 
 from .Document import Document
 
 
 class UnstructuredDocument(Document):
+    """An Office or similar file stored as it was added, read with docling.
+
+    The class and its ``type`` keep the names they have in existing graphs.
+    """
+
     type: str = "unstructured"
 
     async def read(
         self, chunker_cls: builtins.type[Chunker], max_chunk_size: int
     ) -> AsyncGenerator[Any, Any]:
         async def get_text():
-            try:
-                from unstructured.partition.auto import partition
-            except ModuleNotFoundError:
-                raise UnstructuredLibraryImportError
-
             async with open_data_file(self.raw_data_location, mode="rb") as f:
-                elements = partition(file=f, content_type=self.mime_type)
+                content = f.read()
 
-            in_memory_file = StringIO("\n\n".join([str(el) for el in elements]))
-            in_memory_file.seek(0)
+            in_memory_file = StringIO(docling_text(self.raw_data_location, content))
 
             while True:
                 text = in_memory_file.read(1024)

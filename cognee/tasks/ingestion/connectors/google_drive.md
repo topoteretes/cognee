@@ -22,7 +22,7 @@ uv sync --extra google-drive
 ```
 
 Office files need a document loader, the `docling` extra (`pip install "cognee[docling]"`,
-Docling 2.116 or newer) or `unstructured`. The legacy binary formats `.doc`, `.xls` and `.ppt`
+Docling 2.116 or newer). The legacy binary formats `.doc`, `.xls` and `.ppt`
 are first converted to Open XML by LibreOffice, so they also need `soffice` or `libreoffice`
 on PATH, or the macOS application in `/Applications` (on Debian or Ubuntu:
 `libreoffice-writer libreoffice-calc libreoffice-impress`).
@@ -93,7 +93,7 @@ one by exception type. It holds the cursor and the upgrade marker, so while that
 the folder is listed in full on every sync and that file is downloaded again. Healthy files
 still load and existing content is retained. Docling converts legacy files with an isolated
 temporary LibreOffice profile per conversion, so concurrent workers do not share a profile
-lock; with `unstructured` that is not the case. LibreOffice rewrites legacy files as Open XML
+lock. LibreOffice rewrites legacy files as Open XML
 before parsing, which can change formatting and formula values: the connector ingests
 extracted text, not a formula-preserving copy.
 
@@ -161,7 +161,7 @@ Formats read: Google Docs (text), Sheets (CSV, first sheet only) and Slides (tex
 `text/*` file plus JSON and XML, and Office and document files (`.docx`, `.xlsx`, `.pptx`, `.odt`,
 `.ods`, `.odp`, `.rtf`, `.html`, `.epub`, and the legacy `.doc`, `.xls`, `.ppt`). They go through
 cognee's loader engine, the same loaders `add()` uses. Office files, `.rtf` and `.epub` need the
-`docling` (or `unstructured`) extra, and the legacy binary formats also LibreOffice; `.html` is
+`docling` extra, and the legacy binary formats also LibreOffice; `.html` is
 read as plain text without it. Images, audio and video are not read.
 
 Other files are counted in `cognee_sync_stats`. The log names a file that fails or is over your

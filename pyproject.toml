@@ -100,8 +100,8 @@ dependencies = [
     # (no cp314 wheel below 1.24.1), so macOS 13 gets no usable wheel there, as on
     # dev before this change. Intel Macs need no clause: lancedb has shipped no
     # x86_64 macOS wheel since 0.25.3, so cognee does not install there anyway.
-    # Everywhere else the resolver takes the newest release; fastembed and
-    # unstructured carry their own onnxruntime floors. 1.23 is the first release
+    # Everywhere else the resolver takes the newest release; fastembed carries
+    # its own onnxruntime floor. 1.23 is the first release
     # that loads the default local embedding model (pplx-embed-v1-0.6b, 8-bit
     # weights): 1.20-1.22 reject its quantized embedding table, older ones lack the op.
     "onnxruntime<=1.23.2 ; python_version < '3.11' or (python_version < '3.14' and sys_platform == 'darwin' and 'Darwin Kernel Version 22.' in platform_version)",
@@ -201,19 +201,12 @@ groq = ["groq>=0.8.0,<1.0.0"]
 # The llama.cpp adapter lives on the legacy instructor path (STRUCTURED_OUTPUT_FRAMEWORK=instructor),
 # so the extra carries instructor with it.
 llama-cpp = ["llama-cpp-python[server]>=0.3.0,<1.0.0", "instructor>=1.9.1,<1.15.3"]
+# Office, OpenDocument, HTML, e-mail and EPUB files are read with docling. `docs` is
+# the older name of the `docling` extra.
 docs = [
     # GHSA-vfmq-68hx-4jfw is fixed in lxml 6.1.0 (see the scraping extra).
     "lxml>=6.1.0,<7",
-    # GHSA-4mvj-m6j5-pmf7 (critical) and GHSA-v5mq-3xhg-98m9 are fixed in 0.24.1.
-    # The resolver takes 0.24.1+ wherever it can install (GHSA-4mvj-m6j5-pmf7, critical).
-    # Its pdf extra needs unstructured-inference>=1.6.12 -> onnxruntime>=1.25, and
-    # 0.24+ itself is 3.11-3.13 only, so Python 3.10, 3.14 and macOS 13 fall back to
-    # the 0.18 line (see onnxruntime above) and stay exposed to those advisories.
-    "unstructured[csv, doc, docx, epub, md, odt, org, ppt, pptx, rst, rtf, tsv, xlsx, pdf]>=0.18.1,<1",
-    # unstructured 0.24+ caps pandas<3 on its csv/tsv/xlsx extras. Without this cap a
-    # resolver can take pandas 3 and fall back to the unpatched unstructured 0.18 line.
-    "pandas>=2.2.2,<3.0.0",
-    "nltk>=3.9.3,<4", # TODO: Remove when unstructured is above v0.21.0 as it won't use nltk anymore
+    "cognee[docling]",
 ]
 # enola-cli is a core dependency. The empty extra keeps `cognee[codegraph]` installable.
 codegraph = []
@@ -293,13 +286,14 @@ tracing = [
 # window on the last series that works with rdflib 7.1.x.
 ontology = ["owlrl>=7.1.4,<7.2"]
 
-# Slim docling profile: converts office/HTML/email/markdown/LaTeX documents
+# Slim docling profile: converts office/OpenDocument/HTML/email/markdown/LaTeX documents
 # without torch or the ML layout models (~280MB installed vs multiple GB).
 # PDF/image conversion through docling needs the ML pipeline: install the
-# `docling-full` extra for that (cognee's default PDF path uses pypdf either way).
+# `docling-full` extra for that. `advanced_pdf_loader` needs it; cognee's default
+# PDF path uses pypdf either way.
 # 2.116 converts legacy .doc/.xls/.ppt through LibreOffice in an isolated profile per conversion.
 docling = [
-    "docling-slim[convert-core,format-pdf,format-office,format-html,format-email,format-markdown,format-latex]>=2.116,<3",
+    "docling-slim[convert-core,format-pdf,format-office,format-opendocument,format-html,format-email,format-markdown,format-latex]>=2.116,<3",
 ]
 docling-full = ["docling>=2.116,<3", "transformers>=4.55"]
 # GLiNER demo: LLM-free graph extraction and summaries (cognee/tasks/graph/gliner_demo).
@@ -368,19 +362,11 @@ exclude-newer = "2 days"
 # Enola releases are deliberately pinned and validated against the code-graph
 # known answers. Allow a newly pinned release to resolve during that 2-day window.
 exclude-newer-package = { enola-cli = "0 days" }
-# The unstructured releases the docs extra resolves to require pypdf<7. Lock pypdf 7
-# anyway, so that taking it does not move unstructured back to the 0.18 line.
-# Remove once unstructured allows pypdf 7.
-override-dependencies = ["pypdf>=7.0.0,<8.0.0"]
 constraint-dependencies = [
     "protobuf>=5.29.6, !=6.30.*, !=6.31.*, !=6.32.*, !=6.33.1, !=6.33.2, !=6.33.3, !=6.33.4", # protobuf 6.33.5 and higher versions + version 5.29.6
     "pyasn1>=0.6.2",
     "wheel>=0.46.2",
     "nltk>=3.9.3",
-    # spacy 3.8.14 dropped cp314 wheels (3.8.10-3.8.13 had them); pin so the
-    # Python 3.14 release path keeps a wheel available. Pulled transitively
-    # via unstructured.
-    "spacy<3.8.14 ; python_version >= '3.14'",
     # scipy cp314 wheels start at 1.16.1; 1.16+ also dropped cp310, so the
     # resolver collapses <3.11 and >=3.14 onto the latest cp310-compatible
     # version (1.15.3) by default — which has no cp314 wheel. Force 3.14 to

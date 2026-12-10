@@ -95,10 +95,10 @@ error. Over HTTP, upload the ontology to `/api/v1/ontologies` and pass its
 ### Loaders
 
 Each file is claimed by the first loader that accepts it. Default order:
-code, text, pypdf, image, audio, video, dlt_csv, csv, unstructured,
+code, text, pypdf, image, audio, video, dlt_csv, csv,
 advanced_pdf, docling. Names: `text_loader`, `code_loader`, `csv_loader`,
 `dlt_csv_loader`, `pypdf_loader`, `image_loader`, `audio_loader`,
-`video_loader`, `unstructured_loader`, `advanced_pdf_loader`,
+`video_loader`, `advanced_pdf_loader`,
 `docling_loader`, `beautiful_soup_loader`.
 
 ```python
@@ -106,8 +106,9 @@ advanced_pdf, docling. Names: `text_loader`, `code_loader`, `csv_loader`,
 await cognee.remember("./script.py", preferred_loaders={"text_loader": {}})
 ```
 
-Office formats (DOCX, PPTX, …) need the `docs` (unstructured) or `docling`
-extra. A preferred loader that is not installed is skipped with only an info
+Office formats (DOCX, PPTX, …) need the `docs` or `docling` extra; both install
+docling. `advanced_pdf_loader` needs the `docling-full` extra and raises without
+it. A preferred loader that is not installed is skipped with only an info
 log, so check the extra is installed when a file comes out wrong.
 
 ### Check the cost first

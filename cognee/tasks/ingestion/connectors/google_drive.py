@@ -456,7 +456,7 @@ def _download_file(
 def _no_loader_error(extension: str) -> LoaderUnavailableError:
     return LoaderUnavailableError(
         f"No cognee loader for '{extension}' files; they need the docling "
-        'or unstructured extra (pip install "cognee[docling]").'
+        'extra (pip install "cognee[docling]").'
     )
 
 

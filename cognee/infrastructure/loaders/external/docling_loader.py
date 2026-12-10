@@ -2,6 +2,7 @@ import os
 import sys
 import types
 from functools import lru_cache
+from io import BytesIO
 from threading import Lock
 from typing import Any
 
@@ -117,6 +118,37 @@ def _get_docling_supported_extensions() -> set[str]:
     return ext_set
 
 
+def docling_text(file_path: str, content: bytes | None = None) -> str:
+    """Return the text of one document, converted with docling.
+
+    With ``content``, the document is read from those bytes and ``file_path`` only
+    names it: docling picks the format from the extension.
+
+    Raises ImportError when docling is not installed, and when the conversion needs
+    the torch-based models the slim profile leaves out (PDFs and images).
+    """
+    with _DOCLING_CONVERTER_LOCK:
+        converter = _get_docling_converter()
+
+    source: Any = file_path
+    if content is not None:
+        from docling.datamodel.base_models import DocumentStream  # ty:ignore[unresolved-import]
+
+        source = DocumentStream(name=os.path.basename(file_path), stream=BytesIO(content))
+
+    try:
+        conv_result = converter.convert(source)
+    except ModuleNotFoundError as e:
+        if not _is_slim_omitted_module(e):
+            raise
+        raise ImportError(
+            f"Converting '{file_path}' with docling requires its torch-based models, "
+            "which are not part of the slim docling install. "
+            "Install with: pip install 'cognee[docling-full]'"
+        ) from e
+    return conv_result.document.export_to_text()
+
+
 class DoclingLoader(LoaderInterface):
     loader_name = "docling_loader"
 
@@ -142,19 +174,7 @@ class DoclingLoader(LoaderInterface):
 
             storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
 
-            with _DOCLING_CONVERTER_LOCK:
-                converter = _get_docling_converter()
-            try:
-                conv_result = converter.convert(file_path)
-            except ModuleNotFoundError as e:
-                if not _is_slim_omitted_module(e):
-                    raise
-                raise ImportError(
-                    f"Converting '{file_path}' with docling requires its torch-based models, "
-                    "which are not part of the slim docling install. "
-                    "Install with: pip install 'cognee[docling-full]'"
-                ) from e
-            text = conv_result.document.export_to_text()
+            text = docling_text(file_path)
 
             if not kwargs.get("persist", True):
                 return text

@@ -342,7 +342,7 @@ def test_a_file_the_listed_loader_cannot_claim_is_a_named_error_after_the_downlo
 
 
 def test_a_loader_failure_is_transient_not_a_verdict_on_the_file(loader_engine):
-    # unstructured re-raises everything, a model download included, as one RuntimeError.
+    # A loader can re-raise anything, a model download included, as one RuntimeError.
     async def broken(*_args, **_kwargs):
         raise RuntimeError("Document processing failed: HTTP 503 fetching a model")
 
