@@ -59,12 +59,11 @@
 
 <table align="center" width="100%">
   <tr>
-    <!-- Column widths match the GIF shapes (3:1 and 16:9) so both render at the same height. -->
-    <td width="63%" valign="top" align="center">
-      <img src="assets/cognee-demo.gif" alt="Claude Code alone next to Claude Code with the Cognee plugin, answering the same prompt" width="100%" />
-      <br /><sub><b>1. With the Cognee plugin, Claude Code answers from memory instead of starting over</b></sub>
+    <td width="50%" valign="top" align="center">
+      <img src="assets/cognee-plugin-demo.gif" alt="A Claude Code session where the Cognee plugin surfaces a colleague's conflicting edit and a team rule before a contract is sent" width="100%" />
+      <br /><sub><b>1. With the Cognee plugin, Claude Code knows what changed, who changed it, and the rules your team set</b></sub>
     </td>
-    <td width="37%" valign="top" align="center">
+    <td width="50%" valign="top" align="center">
       <img src="assets/auto-ontology-demo.gif" alt="The Cognee graph before and after an auto-ontology change proposed in the ontology editor" width="100%" />
       <br /><sub><b>2. Auto-ontology maps that memory; the plugin uses the map to fix the agent's behaviour</b></sub>
     </td>
