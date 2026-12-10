@@ -28,10 +28,24 @@ async def test_every_fact_of_a_large_entity_gets_its_values_status(monkeypatch):
     calls = record_review_calls(monkeypatch)
     accepted, skipped = await run_review(scope)
     assert skipped == []
-    statuses = statuses_about_acme(accepted)
-    assert set(statuses) == set(scope.facts)
-    current = {scope.facts[fact_id]["target"] for fact_id, s in statuses.items() if s == "current"}
-    assert current == {"paris"}
+    assert_only_paris_is_current(scope, accepted)
+    print_call_sizes(calls)
+
+
+# Even merged, each fact adds its dated source to its line: this section is larger than a
+# packed call's whole input.
+OVERSIZED_BERLIN_FACTS = 500
+OVERSIZED_PARIS_FACTS = 100
+
+
+@pytest.mark.asyncio
+async def test_entity_too_large_for_a_packed_call_is_reviewed_alone(monkeypatch):
+    scope = build_located_in_scope(OVERSIZED_BERLIN_FACTS, OVERSIZED_PARIS_FACTS)
+    calls = record_review_calls(monkeypatch)
+    accepted, skipped = await run_review(scope)
+    assert skipped == []
+    assert_reviewed_in_a_call_of_its_own(calls)
+    assert_only_paris_is_current(scope, accepted)
     print_call_sizes(calls)
 
 
@@ -57,6 +71,21 @@ async def run_review(scope) -> tuple[list[AcceptedConflict], list[str]]:
             accepted.extend(item.accepted_conflicts)
     assert not failed, f"Review failed for {failed}"
     return accepted, skipped
+
+
+def assert_reviewed_in_a_call_of_its_own(calls: list[tuple[ReviewPrompt, ReviewResponse]]) -> None:
+    """One call, larger than a packed call's whole input: the section was not packed."""
+    assert len(calls) == 1
+    prompt_tokens = get_llm_tokenizer().count_tokens(calls[0][0].text)
+    assert prompt_tokens > review_entities.REVIEW_INPUT_TOKENS
+
+
+def assert_only_paris_is_current(scope, accepted: list[AcceptedConflict]) -> None:
+    """Every fact about Acme gets a status, and only the Paris facts are current."""
+    statuses = statuses_about_acme(accepted)
+    assert set(statuses) == set(scope.facts)
+    current = {scope.facts[fact_id]["target"] for fact_id, s in statuses.items() if s == "current"}
+    assert current == {"paris"}
 
 
 def statuses_about_acme(accepted: list[AcceptedConflict]) -> dict[str, str]:
