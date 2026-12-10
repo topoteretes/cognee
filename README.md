@@ -72,7 +72,7 @@
 </table>
 </div>
 
-📄 Read the research paper: [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) — Markovic et al., 2025
+📄 Read the research: [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410) — Santi et al., 2026 · [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) — Markovic et al., 2025
 
 ## When to use Cognee
 
@@ -157,33 +157,7 @@ No LLM key? Cognee still builds and searches memory, using small models that run
 uv pip install "cognee[gliner]"
 ```
 
-With no `LLM_API_KEY` set, the same `remember` and `recall` calls extract the graph with the local GLiNER model and embed with a local embedding model. Both download on first use.
-
-```python
-import asyncio
-
-import cognee
-
-
-async def main():
-    # Extract a knowledge graph and embed the text with local models.
-    await cognee.remember(
-        "Marie Curie was born in Warsaw and worked at the University of Paris.",
-        dataset_name="local_quickstart",
-    )
-
-    # Retrieve the matching source text; no LLM generates an answer.
-    results = await cognee.recall(
-        "Where was Marie Curie born?",
-        datasets=["local_quickstart"],
-    )
-    for result in results:
-        print(result)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
+Then skip Step 2 and run the Step 3 code as it is. With no `LLM_API_KEY` set, the same `remember` and `recall` calls extract the graph with the local GLiNER model and embed with a local embedding model; both download on first use. The one visible difference: `recall` returns the matching passages instead of a generated answer.
 
 What you get without a key: text ingestion, graph extraction, retrieval of the matching passages, and session storage. LLM-dependent improvement stages skip automatically. What needs a key: generated answers, and media that requires a vision or transcription model. Add `LLM_API_KEY` at any time to switch to the full pipeline.
 
@@ -323,7 +297,7 @@ The [BEAM evaluation](cognee/eval_framework/beam/REPORT.md) measures conversatio
 
 The two settings use different conversations, ingestion models, and retrieval-selection procedures. Read the [methodology, models, limitations, and reproduction instructions](cognee/eval_framework/beam/REPORT.md) before comparing these scores with other systems. The report also documents the remaining reproduction gap for the distributed 10M ingestion.
 
-For the research behind Cognee's graph/LLM interface, see [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) (Markovic et al., 2025).
+For the research behind Cognee's retrieval, see [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410) (Santi et al., 2026), which folds graph structure into the embeddings offline so vector search recovers evidence linked through intermediate entities without touching the graph at query time, and [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) (Markovic et al., 2025) on the graph/LLM interface.
 
 ## Latest News
 
@@ -346,7 +320,21 @@ We're committed to fostering an inclusive and respectful community. Read our [Co
 
 ## Research & Citation
 
-We recently published a research paper on optimizing knowledge graphs for LLM reasoning:
+Two papers describe the research behind Cognee. The first folds graph structure into embeddings so plain vector search finds evidence linked through intermediate entities:
+
+```bibtex
+@misc{santi2026graphfreeretrieval,
+      title={Graph-free Retrieval with Graph-Modified Embeddings},
+      author={Federica Santi and Vasilije Markovic and Daniel Scott and Lazar Obradovic},
+      year={2026},
+      eprint={2610.18410},
+      archivePrefix={arXiv},
+      primaryClass={cs.IR},
+      url={https://arxiv.org/abs/2610.18410},
+}
+```
+
+The second is on optimizing knowledge graphs for LLM reasoning:
 
 ```bibtex
 @misc{markovic2025optimizinginterfaceknowledgegraphs,
