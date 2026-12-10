@@ -20,6 +20,7 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import regex
 
@@ -133,12 +134,50 @@ def norm(value: object) -> str | None:
     return " ".join("".join(c for c in decomposed if not unicodedata.combining(c)).split())
 
 
+# What joins two words into one term: "long-term", "long term", "and/or", "snake_case".
+_SEPARATORS = r"\s\-‐-―−/_"
+_BETWEEN_WORDS = re.compile(rf"(?<=[^\W_])[{_SEPARATORS}]+(?=[^\W_])")
+
+
+def _separators_interchangeable(text: str) -> str:
+    """``text`` as a regular expression in which a space, hyphen, dash, slash or underscore
+    between two letters or digits matches any run of them, so that "long term" finds
+    "long-term" and the other way round. A separator anywhere else stays itself: the
+    hyphen of "A-" or "-5" carries meaning."""
+    pieces, end = [], 0
+    for found in _BETWEEN_WORDS.finditer(text):
+        pieces += [re.escape(text[end : found.start()]), f"[{_SEPARATORS}]+"]
+        end = found.end()
+    return "".join([*pieces, re.escape(text[end:])])
+
+
 def _words(text: str | None, term: str | None) -> int:
-    """How many times ``term`` appears in ``text`` as whole words, compared by norm()."""
+    """How many times ``term`` appears in ``text`` as whole words, compared by norm() and
+    with interchangeable separators."""
     if not text or not term:
         return 0
-    words = [re.escape(w) for w in (norm(term) or "").split()]
-    return len(re.findall(r"(?<!\w)" + r"\s+".join(words) + r"(?!\w)", norm(text) or ""))
+    pattern = _separators_interchangeable(norm(term) or "")
+    return len(re.findall(r"(?<!\w)" + pattern + r"(?!\w)", norm(text) or ""))
+
+
+@lru_cache(maxsize=256)
+def _like_match(pattern: str):
+    """A LIKE pattern as a match over a whole value: ``%`` is any text, ``_`` any one
+    character, and the rest is compared without case and with interchangeable separators."""
+    pieces = [
+        ".*" if piece == "%" else "." if piece == "_" else _separators_interchangeable(piece)
+        for piece in re.split(r"([%_])", pattern)
+    ]
+    return re.compile("".join(pieces), re.IGNORECASE | re.DOTALL).fullmatch
+
+
+def _like(pattern: object, value: object) -> bool | None:
+    """SQL ``value LIKE pattern`` for the store. SQLite's own LIKE compares character by
+    character, so a query for '%long term%' misses a text that writes "long-term". A LIKE
+    with an ESCAPE clause is a different SQL function and keeps SQLite's comparison."""
+    if pattern is None or value is None:
+        return None
+    return _like_match(str(pattern))(str(value)) is not None
 
 
 # --- recognising records -----------------------------------------------------------------
@@ -311,6 +350,7 @@ class RecordStore:
         self.connection.execute("PRAGMA temp_store = MEMORY")
         self.connection.create_function("words", 2, _words, deterministic=True)
         self.connection.create_function("norm", 1, norm, deterministic=True)
+        self.connection.create_function("like", 2, _like, deterministic=True)
         self.tables: dict[str, _Built] = {}
         self.by_columns: dict[tuple[str, ...], str] = {}
         self.names: set[str] = {"lines"}

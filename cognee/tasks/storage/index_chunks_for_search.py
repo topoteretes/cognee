@@ -10,9 +10,8 @@ re-chunks the same text (chunk ids are content-derived, so it cuts the very
 same chunks), asks the vector store which of them already have an embedding
 (``find_indexed_chunks``) and upserts those without embedding them again.
 
-The structural edges written here (``is_part_of``, ``belongs_to_set``) are not
-indexed; the cognify pipeline's final write indexes them as it always did. The
-vector written here is the one that stays, so a task that rewrites chunk text
+The structural edges written here (``is_part_of``, ``belongs_to_set``) have no
+vectors, like every edge. The vector written here is the one that stays, so a task that rewrites chunk text
 (translation, redaction) belongs in both pipelines, before this task.
 
 The ids embedded here are also recorded on ``ctx.extras[SEARCH_INDEXED_IDS]``,
@@ -46,7 +45,7 @@ async def index_chunks_for_search(
     if not data_chunks:
         return data_chunks
 
-    await add_data_points(list(data_chunks), ctx=ctx, index_edges=False)
+    await add_data_points(list(data_chunks), ctx=ctx)
 
     if ctx is not None:
         indexed = ctx.extras.setdefault(SEARCH_INDEXED_IDS, set())

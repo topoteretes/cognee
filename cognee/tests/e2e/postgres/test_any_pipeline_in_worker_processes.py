@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 DRIVER = Path(__file__).resolve().parent / "worker_processes" / "driver_any_pipeline.py"
-NOTHING_WITHOUT_A_SOURCE = {"graph_edge": 0, "graph_node": 0}
+NOTHING_WITHOUT_A_SOURCE = {"kg_edge": 0, "kg_node": 0}
 NOTES, DOCUMENTS, CSV_FILES, ROWS_PER_FILE = 60, 25, 12, 30
 
 

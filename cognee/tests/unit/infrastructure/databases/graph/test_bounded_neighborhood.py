@@ -283,7 +283,7 @@ _NO_NATIVE_YET = "no native iter_bounded_neighborhood yet; follow-up to SDK-786"
 @pytest.mark.parametrize(
     "adapter_module",
     [
-        "cognee.infrastructure.databases.graph.postgres_demo.adapter",
+        "cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter",
         pytest.param(
             "cognee.infrastructure.databases.graph.neo4j_driver.adapter",
             marks=pytest.mark.xfail(strict=True, reason=_NO_NATIVE_YET),
@@ -294,10 +294,6 @@ _NO_NATIVE_YET = "no native iter_bounded_neighborhood yet; follow-up to SDK-786"
         ),
         pytest.param(
             "cognee.infrastructure.databases.graph.turso.adapter",
-            marks=pytest.mark.xfail(strict=True, reason=_NO_NATIVE_YET),
-        ),
-        pytest.param(
-            "cognee.infrastructure.databases.graph.neptune_driver.adapter",
             marks=pytest.mark.xfail(strict=True, reason=_NO_NATIVE_YET),
         ),
     ],
@@ -327,10 +323,12 @@ def test_in_tree_adapters_bound_the_neighbourhood_read(adapter_module):
 
 
 def _postgres_adapter_with_session(results):
-    """A PostgresDemoAdapter whose sessions record every statement they run."""
-    from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
+    """A PostgresPreviousLayoutAdapter whose sessions record every statement they run."""
+    from cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter import (
+        PostgresPreviousLayoutAdapter,
+    )
 
-    adapter = object.__new__(PostgresDemoAdapter)
+    adapter = object.__new__(PostgresPreviousLayoutAdapter)
     sessions = []
     pending = iter(results)
 

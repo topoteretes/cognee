@@ -40,7 +40,7 @@ def format_hybrid_context_batch(global_contexts, retrieved_objects_list) -> list
 
 
 def extract_context_object_ids(retrieved_objects: Any) -> dict[str, list[str]] | None:
-    # Facts are EdgeType vector rows, not graph nodes, so they stay excluded.
+    # Facts carry only the id of their text, no node or edge id, so they add nothing here.
     # Rendered entity edges contribute edge_object_id when the graph stamped one.
     if not isinstance(retrieved_objects, dict):
         return None
