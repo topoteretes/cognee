@@ -152,6 +152,7 @@ def create_embedding_engine(
             dimensions=embedding_dimensions,
             max_completion_tokens=embedding_max_completion_tokens,
             endpoint=embedding_endpoint,
+            api_key=embedding_api_key or llm_api_key,
             huggingface_tokenizer=huggingface_tokenizer,
             batch_size=embedding_batch_size,
         )

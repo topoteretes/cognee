@@ -73,6 +73,7 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
     - dimensions
     - max_completion_tokens
     - endpoint
+    - api_key
     - mock
     - huggingface_tokenizer_name
     - tokenizer
@@ -82,6 +83,7 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
     dimensions: int
     max_completion_tokens: int
     endpoint: str
+    api_key: str | None = None
     mock: bool
     huggingface_tokenizer_name: str
 
@@ -93,10 +95,12 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
         endpoint: str | None = "http://localhost:11434/api/embed",
         huggingface_tokenizer: str = "Salesforce/SFR-Embedding-Mistral",
         batch_size: int = 100,
+        api_key: str | None = None,
     ):
         self.model = model
         self.dimensions = dimensions
         self.endpoint = endpoint
+        self.api_key = api_key or None
         self.huggingface_tokenizer_name = huggingface_tokenizer
         self.batch_size = batch_size
         self.tokenizer = self.get_tokenizer()
@@ -260,9 +264,8 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
             payload["truncate"] = False
 
         headers = {}
-        api_key = os.getenv("LLM_API_KEY")
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
 
         ssl_context = create_secure_ssl_context()
         connector = aiohttp.TCPConnector(ssl=ssl_context)
@@ -369,8 +372,7 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
         import httpx
 
         show_url = f"{self.endpoint.split('/api/', 1)[0]}/api/show"
-        api_key = os.getenv("LLM_API_KEY")
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         try:
             async with httpx.AsyncClient() as client:
                 response = await client.post(show_url, json={"model": self.model}, headers=headers)
