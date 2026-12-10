@@ -201,17 +201,18 @@ This works with the base `pip install cognee` package. It loads bundled sample d
 
 ## How Cognee works
 
-Cognee builds connected memory from different sources. Text becomes entities, relationships, and searchable chunks; code becomes a graph of symbols and dependencies. Session distillation curates accepted lessons into permanent memory.
-
 <p align="center">
-  <img src="assets/remember.svg" alt="Text, code, and session guidance follow their ingestion paths into persistent Cognee memory" width="100%">
+  <img src="assets/how-cognee-works.gif" alt="Data sources are ingested into permanent memory, agents retrieve from it, and each session's memory is distilled back into permanent memory when the session ends" width="100%">
 </p>
 
-At query time, retrieval selects relevant graph, vector, or code context. Your application can inspect the retrieved evidence and use it to answer a question or continue an agent task.
+Your agent stores what it learns in Cognee; Cognee processes it, distils it, and hands back what the agent needs next.
 
-<p align="center">
-  <img src="assets/recall.svg" alt="Recall retrieves a document fact, a code symbol, and a learned release rule for an agent's next task" width="100%">
-</p>
+1. **Store.** `remember` takes documents, conversations, code and database records, and whatever an agent picks up while it works. With a `session_id`, the write goes to fast session memory first.
+2. **Process.** Ingestion turns text into entities, relationships and searchable chunks, and code into a graph of symbols and dependencies, in one permanent memory per dataset.
+3. **Distil.** When a session ends, `improve` reads what happened in it, the questions, answers and corrections, and writes the lessons into permanent memory, so the next session starts from what the last one learned.
+4. **Understand.** `recall` picks a retrieval strategy for the question, pulls the relevant graph, vector or code context, and returns it, or a generated answer, to the agent.
+
+The Claude Code and Codex plugins run this loop for you: each turn goes into session memory, lessons are distilled from it, and they come back at the start of the next session and on the prompts they match.
 
 | Operation | What it does | Learn more |
 | --- | --- | --- |
