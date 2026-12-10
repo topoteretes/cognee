@@ -621,23 +621,14 @@ class SqlCacheAdapter(CacheDBInterface):
 
     async def get_all_qa_entries(self, user_id: str, session_id: str) -> list[SessionQAEntry]:
         """Return all QA entries stored for the given session, oldest first."""
-        await self._ensure_initialized()
-        try:
-            async with self.sessionmaker() as session:
-                result = await session.execute(
-                    select(cache_qa_entries.c.payload)
-                    .where(
-                        self._session_filter(cache_qa_entries, user_id, session_id),
-                        self._not_expired(cache_qa_entries),
-                    )
-                    .order_by(cache_qa_entries.c.seq.asc())
-                )
-                rows = result.scalars().all()
-            return [SessionQAEntry.model_validate(payload) for payload in rows]
-        except Exception as error:
-            error_msg = f"Unexpected error while reading Q&A from SQL cache: {error}"
-            logger.error(error_msg)
-            raise CacheConnectionError(error_msg) from error
+        return await self._read_qa_query(
+            select(cache_qa_entries.c.payload)
+            .where(
+                self._session_filter(cache_qa_entries, user_id, session_id),
+                self._not_expired(cache_qa_entries),
+            )
+            .order_by(cache_qa_entries.c.seq.asc())
+        )
 
     async def get_qa_count(self, user_id: str, session_id: str) -> int:
         await self._ensure_initialized()
@@ -716,9 +707,12 @@ class SqlCacheAdapter(CacheDBInterface):
         try:
             async with self.sessionmaker() as session:
                 result = await session.execute(query)
-                return [SessionQAEntry.model_validate(row) for row in result.scalars().all()]
+                rows = result.scalars().all()
+            return [SessionQAEntry.model_validate(payload) for payload in rows]
         except Exception as error:
-            raise CacheConnectionError(f"Could not read session QAs: {error}") from error
+            error_msg = f"Unexpected error while reading Q&A from SQL cache: {error}"
+            logger.error(error_msg)
+            raise CacheConnectionError(error_msg) from error
 
     async def get_qa_entries_since(
         self, user_id: str, session_id: str, since: datetime, lead_in: int = 0
