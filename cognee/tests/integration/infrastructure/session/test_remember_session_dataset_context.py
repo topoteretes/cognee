@@ -243,9 +243,9 @@ def _fail_migrations_for(monkeypatch, dataset_id) -> None:
     """Report ``dataset_id``'s databases as failed by the startup migrations."""
 
     async def failed_run():
-        return [str(dataset_id)]
+        return {str(dataset_id): "RuntimeError: migration failed"}
 
-    monkeypatch.setattr(migrations_startup, "run_migrations", failed_run)
+    monkeypatch.setattr(migrations_startup, "_run_migrations", failed_run)
 
 
 @pytest.mark.asyncio

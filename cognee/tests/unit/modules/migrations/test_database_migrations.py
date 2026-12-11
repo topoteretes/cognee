@@ -554,6 +554,91 @@ def test_adapter_storage_sync_runs_on_version_change_even_at_chain_head(monkeypa
     asyncio.run(scenario())
 
 
+def test_failed_global_migration_summary_carries_the_cause(monkeypatch, tmp_path):
+    """A failed global migration is returned with its cause, the text recorded for
+    ``cognee-cli current``, so the error that blocks a write can name it. Drives the
+    real global runner path against a real SQLite engine."""
+    from cognee.infrastructure.databases.relational.create_relational_engine import (
+        create_relational_engine,
+    )
+    from cognee.modules.migrations import runner
+    from cognee.modules.migrations.models import (
+        GLOBAL_DATABASE_VERSION_ROW_ID,
+        GlobalDatabaseVersion,
+    )
+
+    async def scenario():
+        eng = create_relational_engine(str(tmp_path), "ver.db", "", "", "", "", "sqlite")
+        await eng.create_database()
+        # A version change is pending, so the runner opens the graph and vector engines.
+        async with eng.get_async_session() as session:
+            session.add(
+                GlobalDatabaseVersion(
+                    id=GLOBAL_DATABASE_VERSION_ROW_ID,
+                    cognee_version="0.0.0-old",
+                    global_migration_revision=head_revision(MIGRATIONS),
+                )
+            )
+            await session.commit()
+
+        monkeypatch.setattr(runner, "backend_access_control_enabled", lambda: False)
+        monkeypatch.setattr(runner, "get_relational_engine", lambda: eng)
+        monkeypatch.setattr(runner, "get_cognee_version", lambda: "9.9.9-new")
+
+        async def _unsupported_provider():
+            raise OSError("Unsupported graph database provider: neptune")
+
+        monkeypatch.setattr(runner, "get_graph_engine", _unsupported_provider)
+
+        cause = "OSError: Unsupported graph database provider: neptune"
+        assert await runner.run_database_migrations() == [
+            {"database": "global", "result": "failed", "error": cause}
+        ]
+        async with eng.get_async_session() as session:
+            record = await session.get(GlobalDatabaseVersion, GLOBAL_DATABASE_VERSION_ROW_ID)
+        assert record.global_migration_last_error == cause
+
+        await eng.engine.dispose(close=True)
+
+    asyncio.run(scenario())
+
+
+def test_failed_dataset_migration_summary_carries_the_cause(monkeypatch):
+    """With access control on, each failed dataset is returned with its own cause and
+    the datasets after it are still migrated. The cause is scrubbed: it ends up in an
+    error the API returns to its client, and an exception message can echo a key."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from cognee.modules.migrations import runner
+
+    broken = SimpleNamespace(dataset_id=uuid4(), migration_revision=None)
+    healthy = SimpleNamespace(dataset_id=uuid4(), migration_revision=None)
+
+    async def _migrate(db_engine, row, current_version, version_changed, target):
+        if row is broken:
+            raise OSError("store rejected the token sk-live-abcdefgh12345678")
+        return {"dataset_id": str(row.dataset_id), "migrations_applied": []}
+
+    monkeypatch.setattr(runner, "backend_access_control_enabled", lambda: True)
+    monkeypatch.setattr(runner, "_read_deployment_version", AsyncMock(return_value=None))
+    monkeypatch.setattr(runner, "_record_deployment_version", AsyncMock())
+    monkeypatch.setattr(runner, "get_dataset_databases", AsyncMock(return_value=[broken, healthy]))
+    monkeypatch.setattr(runner, "get_relational_engine", lambda: object())
+    monkeypatch.setattr(runner, "_migrate_dataset", _migrate)
+    monkeypatch.setattr(runner, "_record_dataset_failure", AsyncMock())
+
+    assert asyncio.run(runner.run_database_migrations()) == [
+        {
+            "dataset_id": str(broken.dataset_id),
+            "result": "failed",
+            "error": "OSError: store rejected the token [secret]",
+        },
+        {"dataset_id": str(healthy.dataset_id), "migrations_applied": []},
+    ]
+
+
 class _AsyncCounter:
     def __init__(self):
         self.calls = 0
