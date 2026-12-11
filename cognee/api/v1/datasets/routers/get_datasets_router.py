@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -12,10 +12,11 @@ from pydantic import BaseModel, Field, ValidationError
 from cognee import __version__ as cognee_version
 from cognee import datasets
 from cognee.api.DTO import InDTO, OutDTO
-from cognee.api.v1.datasets.dto import DataDTO, DeleteDataReceiptDTO
+from cognee.api.v1.datasets.dto import DataDTO, DatasetDTO, DeleteDataReceiptDTO
 from cognee.api.v1.exceptions import DataNotFoundError
 from cognee.exceptions import CogneeApiError
 from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.infrastructure.files.storage.remote_storage import is_remote_path
 from cognee.infrastructure.locks import dataset_schema_lock
 from cognee.modules.data.content_hash import normalize_content_hash
 from cognee.modules.data.methods import (
@@ -143,14 +144,6 @@ class DatasetProcessingStatusDTO(OutDTO):
     items: list[DataItemProcessingStatusDTO] = Field(
         description="One entry per data item, in the same order as GET /datasets/{id}/data"
     )
-
-
-class DatasetDTO(OutDTO):
-    id: UUID
-    name: str
-    created_at: datetime
-    updated_at: datetime | None = None
-    owner_id: UUID
 
 
 class DatasetGraphSummaryDTO(OutDTO):
@@ -1258,13 +1251,14 @@ def get_datasets_router() -> APIRouter:
                             break
                         yield chunk
 
+            encoded_name = quote(download_name, safe="")
             return StreamingResponse(
                 file_iterator(),
                 media_type=media_type,
-                headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
             )
 
-        if parsed_uri.scheme == "s3":
+        if is_remote_path(raw_location):
             return stream_through_storage(Path(parsed_uri.path).name or data.name)
 
         if parsed_uri.scheme in ("file", "") or (

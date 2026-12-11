@@ -43,7 +43,7 @@ import hmac
 import logging
 import secrets
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
@@ -63,11 +63,14 @@ from cognee.modules.agents.registry import (
     deactivate_agent_connection,
     register_agent_connection,
 )
+from cognee.modules.integrations.agent_identity import agent_email, plugin_agent_email
 from cognee.modules.integrations.background import spawn_background
 from cognee.modules.integrations.base import (
+    SYNC_OPTIONS_KEY,
     OAuthIntegration,
     ResourceParentError,
     ResourceParentNotFoundError,
+    validated_sync_options,
 )
 from cognee.modules.integrations.connect import complete_installation
 from cognee.modules.integrations.credentials import (
@@ -104,10 +107,19 @@ from cognee.modules.integrations.plugin_status import (
     coerce_provisioned_at,
     identity_plugin_statuses,
     legacy_plugin_statuses,
+    load_plugin_agents,
     merge_plugin_statuses,
     registry_plugin_statuses,
 )
-from cognee.modules.integrations.plugins import KNOWN_PLUGINS, get_plugin
+from cognee.modules.integrations.plugins import (
+    BUILTIN_PLUGINS,
+    CONNECTION_TYPE_PATTERN,
+    PLUGIN_KEY_MAX_LENGTH,
+    PLUGIN_KEY_PATTERN,
+    PLUGIN_LABEL_MAX_LENGTH,
+    default_connection_type,
+    is_plugin_key,
+)
 from cognee.modules.integrations.registry import get_integration, supported_integrations
 from cognee.modules.integrations.scheduled_sync import sync_scheduler_lifespan
 from cognee.modules.integrations.sync_policy import (
@@ -152,16 +164,6 @@ def _as_set(selection: list[str] | None) -> frozenset[str] | None:
 # holds, which another connection's backfill can keep for minutes; a drop that fails within
 # the wait is reported to the owner.
 STAGING_DROP_WAIT_SECONDS = 10
-
-
-# Plugin keys with a native AgentConnectionType; anything else registers as
-# a generic "sdk" connection in the agent-connection registry.
-_PLUGIN_CONNECTION_TYPES: dict[str, str] = {
-    "claude-code": "claude_code",
-    "opencode": "opencode",
-    "mcp": "mcp",
-    "api": "api",
-}
 
 
 class AuthorizeUrlDTO(OutDTO):
@@ -226,14 +228,17 @@ class IntegrationResourceDTO(OutDTO):
 class IntegrationResourceListDTO(OutDTO):
     resources: list[IntegrationResourceDTO]
     selected: list[str] | None = None
+    options: dict | None = None
 
 
 class IntegrationResourceSelectionPayload(InDTO):
     resource_ids: list[str] | None = None
+    options: dict[str, Any] | None = None
 
 
 class IntegrationResourceSelectionResultDTO(OutDTO):
     selected: list[str] | None = None
+    options: dict | None = None
 
 
 class IntegrationSyncResultDTO(OutDTO):
@@ -283,6 +288,18 @@ async def _connection_policy_dto(row: IntegrationSyncPolicy, credential) -> Sync
     return _sync_policy_dto(row, held_by=held_by)
 
 
+class PluginProvisionRequestDTO(InDTO):
+    """The plugin's self-description (SDK-646). Optional: older plugins send nothing.
+
+    ``connection_type`` defaults to the key with its ``-`` and ``.``
+    turned into ``_`` (a connection type is one ``[a-z0-9_]`` word), which
+    is what every integration declares.
+    """
+
+    label: str | None = Field(default=None, max_length=PLUGIN_LABEL_MAX_LENGTH)
+    connection_type: str | None = Field(default=None, pattern=CONNECTION_TYPE_PATTERN.pattern)
+
+
 class PluginProvisionDTO(OutDTO):
     plugin_key: str
     agent_id: UUID
@@ -326,6 +343,10 @@ class PluginStatusItemDTO(OutDTO):
     last_active_at: datetime | None = None
     session_count: int = 0
     source: str | None = None
+    # Display name the plugin declared when it provisioned, else the built-in
+    # card's, else none; and the connection type it declared, if any.
+    label: str | None = None
+    connection_type: str | None = None
 
 
 class IntegrationsStatusDTO(OutDTO):
@@ -387,11 +408,17 @@ async def _connected_credential_or_404(
     return credential
 
 
-def _plugin_or_404(plugin_key: str) -> dict:
-    try:
-        return get_plugin(plugin_key)
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"Unknown plugin: {plugin_key!r}")
+def _validate_plugin_key(plugin_key: str) -> None:
+    """A plugin names itself; the only check is the key grammar (SDK-646)."""
+    if not is_plugin_key(plugin_key):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Invalid plugin key {plugin_key!r}: a lowercase slug of letters and digits "
+                f"joined by '-', '.' or '_', at most {PLUGIN_KEY_MAX_LENGTH} characters "
+                f"({PLUGIN_KEY_PATTERN.pattern})."
+            ),
+        )
 
 
 def _plugin_session_name(plugin_key: str) -> str:
@@ -401,18 +428,33 @@ def _plugin_session_name(plugin_key: str) -> str:
 async def _find_plugin_agent(user: User, plugin_key: str) -> User | None:
     """Resolve the agent sub-user provisioned for ``(user, plugin_key)``.
 
-    ``create_agent`` derives the agent's internal email deterministically
-    (``<plugin_key>+<parent_id>@cognee.agent``), so matching on it among the
-    user's child agents is the lookup — no extra mapping table needed.
+    ``create_agent`` derives the agent's internal email deterministically, so
+    matching on it among the user's child agents is the lookup — no extra
+    mapping table needed. The tagged form this route mints
+    (``<plugin_key>+plugin.<parent_id>@cognee.agent``) wins. The plain form
+    (``<plugin_key>+<parent_id>@cognee.agent``) is what agents provisioned
+    before the tag carry, but also what a custom agent the user named after
+    a plugin carries, so it resolves only under a :data:`BUILTIN_PLUGINS`
+    key — the only keys that could provision back then — exactly as
+    :func:`cognee.modules.integrations.agent_identity.plugin_key_from_agent_email`
+    reads it. A custom agent named ``hermes-agent`` is never the plugin.
     """
-    internal_email = f"{plugin_key}+{user.id}@cognee.agent"
-    for agent in await list_agents(user.id):
-        if agent.user.email == internal_email:
+    agents = await list_agents(user.id)
+    tagged = plugin_agent_email(plugin_key, user.id)
+    for agent in agents:
+        if agent.user.email == tagged:
             return agent.user
+    if plugin_key in BUILTIN_PLUGINS:
+        legacy = agent_email(plugin_key, user.id)
+        for agent in agents:
+            if agent.user.email == legacy:
+                return agent.user
     return None
 
 
-async def _record_plugin_on_agent(agent_user_id: UUID, plugin_key: str) -> None:
+async def _record_plugin_on_agent(
+    agent_user_id: UUID, plugin_key: str, label: str | None, connection_type: str
+) -> None:
     """Mark the agent as a plugin identity in its principal configuration.
 
     Stored under the same ``AGENT_CONFIG_NAME`` blob the agent-connection
@@ -420,7 +462,9 @@ async def _record_plugin_on_agent(agent_user_id: UUID, plugin_key: str) -> None:
     ``provisioned_at`` sticks across re-provisions (another machine's key isn't a new
     install) — but only if it still parses as a datetime: the blob is
     agent-writable, so a tampered value is repaired here rather than
-    preserved.
+    preserved. The plugin's self-description (``label``, ``connection_type``)
+    is what the status page shows for it; each provision rewrites it, so an
+    updated plugin can rename itself.
     """
     all_configs = await get_principal_all_configuration(agent_user_id)
     existing_config = {}
@@ -440,7 +484,12 @@ async def _record_plugin_on_agent(agent_user_id: UUID, plugin_key: str) -> None:
         name=AGENT_CONFIG_NAME,
         configuration={
             **existing_config,
-            "plugin": {"key": plugin_key, "provisioned_at": provisioned_at},
+            "plugin": {
+                "key": plugin_key,
+                "provisioned_at": provisioned_at,
+                "label": label,
+                "connection_type": connection_type,
+            },
         },
     )
 
@@ -670,11 +719,14 @@ def get_integrations_router():
     async def integrations_status(
         user: User = Depends(get_authenticated_user),
     ) -> IntegrationsStatusDTO:
-        """Aggregate connection status: every OAuth provider + every known plugin.
+        """Aggregate connection status: every OAuth provider + every plugin.
 
         One call powers the whole integrations page. Every registered
-        provider and every known plugin appears, connected or not, with
-        display fields only — never token material. Each status source
+        provider and every built-in plugin card appears, connected or not,
+        followed by every other plugin that has provisioned an identity or
+        registered a connection for this user (a plugin names itself, so a
+        new integration needs no server change, SDK-646). Display fields
+        only — never token material. Each status source
         (credentials, identity plugins, legacy prefixes, agent registry) is
         fetched independently and degrades to its empty default on failure:
         a broken source logs server-side and blanks its section rather than
@@ -709,9 +761,20 @@ def get_integrations_router():
                     )
                 )
 
+            # The identity and registry sources share one read of the
+            # caller's plugin agents; if it fails, both degrade to "no child
+            # agents" and the registry still reports the caller's own blob.
+            plugin_agents = []
+            try:
+                plugin_agents = await load_plugin_agents(user.id)
+            except Exception:
+                logger.exception(
+                    "integrations status: plugin agent lookup failed for user %s", user.id
+                )
+
             plugin_rows: dict[str, PluginStatusRow] = {}
             try:
-                plugin_rows = await identity_plugin_statuses(user.id)
+                plugin_rows = await identity_plugin_statuses(user.id, plugin_agents)
             except Exception:
                 logger.exception(
                     "integrations status: identity plugin lookup failed for user %s", user.id
@@ -739,7 +802,7 @@ def get_integrations_router():
                 # Takes the caller's id, not visible_ids: the registry source
                 # resolves child agents itself so it can distrust their
                 # agent-writable connection blobs (see registry_plugin_statuses).
-                registry_rows = await registry_plugin_statuses(user.id)
+                registry_rows = await registry_plugin_statuses(user.id, plugin_agents)
                 plugin_rows = merge_plugin_statuses(plugin_rows, registry_rows)
             except Exception:
                 logger.exception(
@@ -747,8 +810,10 @@ def get_integrations_router():
                 )
 
             plugins = []
-            for plugin_key in KNOWN_PLUGINS:
+            discovered = sorted(key for key in plugin_rows if key not in BUILTIN_PLUGINS)
+            for plugin_key in [*BUILTIN_PLUGINS, *discovered]:
                 row = plugin_rows.get(plugin_key) or PluginStatusRow(key=plugin_key)
+                builtin = BUILTIN_PLUGINS.get(plugin_key)
                 plugins.append(
                     PluginStatusItemDTO(
                         key=plugin_key,
@@ -758,6 +823,8 @@ def get_integrations_router():
                         last_active_at=row.last_active_at,
                         session_count=row.session_count,
                         source=row.source,
+                        label=row.label or (builtin["label"] if builtin else None),
+                        connection_type=row.connection_type,
                     )
                 )
 
@@ -774,9 +841,16 @@ def get_integrations_router():
         openapi_extra={"x-cognee-additive-plugin-keys": True},
     )
     async def provision_plugin(
-        plugin_key: str, user: User = Depends(get_authenticated_user)
+        plugin_key: str,
+        body: PluginProvisionRequestDTO | None = None,
+        user: User = Depends(get_authenticated_user),
     ) -> PluginProvisionDTO:
         """Provision a dedicated agent identity for a plugin, and add a key for it.
+
+        Any well-formed plugin key may provision: the plugin names itself
+        and describes itself in the body (its display ``label`` and
+        ``connection_type``), so the server keeps no list of plugins
+        (SDK-646). A malformed key is a 422.
 
         Idempotent get-or-create: the first call creates an agent sub-user
         for ``(user, plugin_key)``; every later call returns the same agent.
@@ -790,43 +864,63 @@ def get_integrations_router():
         way, or every key through ``DELETE /plugins/{plugin_key}``.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key, a lowercase slug such as
+          ``claude-code`` or ``hermes-agent`` (see GET /api/v1/integrations/status).
+
+        ## Request Body (optional)
+        - **label** (str): Display name of the plugin, at most 64 characters.
+        - **connection_type** (str): Connection type the plugin registers with
+          (``claude_code``, ``hermes_agent``); defaults to the key with its
+          ``-`` and ``.`` turned into ``_``.
         """
         with new_span("cognee.integrations.plugins.provision") as span:
             span.set_attribute("cognee.integrations.plugin", plugin_key)
-            _plugin_or_404(plugin_key)
+            _validate_plugin_key(plugin_key)
+            body = body or PluginProvisionRequestDTO()
+            label = (body.label or "").strip() or None
+            connection_type = body.connection_type or default_connection_type(plugin_key)
 
-            created = True
-            try:
-                # Every key goes through add_plugin_agent_key below.
-                agent_user, _ = await create_agent(plugin_key, user, issue_api_key=False)
-            except (UserAlreadyExists, IntegrityError):
-                # Already provisioned — same agent, one more key.
-                # IntegrityError covers the concurrent-first-provision race:
-                # fastapi-users' create is check-then-insert, so two
-                # simultaneous calls can both pass the email check and the
-                # loser hits the unique-email constraint instead of
-                # UserAlreadyExists. Same recovery: resolve the agent and add.
-                created = False
-                agent_user = await _find_plugin_agent(user, plugin_key)
-                if agent_user is None:
-                    # The deterministic agent email exists but isn't among
-                    # this user's child agents — a state we can't repair
-                    # here without risking a key handout to the wrong owner.
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Plugin agent for {plugin_key!r} exists but could not be resolved.",
+            # Resolve before creating: an agent provisioned before this route
+            # tagged its emails carries the plain form, which never collides
+            # with the tagged one, so creating first would mint a second
+            # agent for the plugin and split its keys, sessions and grants.
+            agent_user = await _find_plugin_agent(user, plugin_key)
+            created = agent_user is None
+            if created:
+                try:
+                    # Every key goes through add_plugin_agent_key below.
+                    agent_user, _ = await create_agent(
+                        plugin_key, user, issue_api_key=False, plugin_identity=True
                     )
+                except (UserAlreadyExists, IntegrityError):
+                    # The concurrent-first-provision race: fastapi-users'
+                    # create is check-then-insert, so two simultaneous calls
+                    # can both pass the lookup and the email check, and the
+                    # loser hits UserAlreadyExists or the unique-email
+                    # constraint. Same recovery: resolve the winner's agent
+                    # and add a key to it.
+                    created = False
+                    agent_user = await _find_plugin_agent(user, plugin_key)
+                    if agent_user is None:
+                        # The deterministic agent email exists but isn't among
+                        # this user's child agents — a state we can't repair
+                        # here without risking a key handout to the wrong owner.
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Plugin agent for {plugin_key!r} exists but could not be resolved."
+                            ),
+                        )
 
             new_key = await _add_plugin_key(agent_user.id, plugin_key)
 
-            await _record_plugin_on_agent(agent_user.id, plugin_key)
+            await _record_plugin_on_agent(agent_user.id, plugin_key, label, connection_type)
 
             # Register in the agent-connection registry so /agents/connections
             # (and the status endpoint) see the plugin before its first traffic.
             await register_agent_connection(
                 agent_session_name=_plugin_session_name(plugin_key),
-                connection_type=_PLUGIN_CONNECTION_TYPES.get(plugin_key, "sdk"),
+                connection_type=connection_type,
                 source="api",
                 user_id=agent_user.id,
                 # The parent's tenant, not the agent object's: create_agent
@@ -858,9 +952,9 @@ def get_integrations_router():
         An agent caller is a 403: only the agent's owner manages its keys.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key (see GET /api/v1/integrations/status).
         """
-        _plugin_or_404(plugin_key)
+        _validate_plugin_key(plugin_key)
         _reject_agent_caller(user)
         agent_user = await _find_plugin_agent(user, plugin_key)
         if agent_user is None:
@@ -890,12 +984,12 @@ def get_integrations_router():
         agent caller is a 403.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key (see GET /api/v1/integrations/status).
         - **key_id** (UUID): Id of the key (see GET /plugins/{plugin_key}/keys).
         """
         with new_span("cognee.integrations.plugins.revoke_key") as span:
             span.set_attribute("cognee.integrations.plugin", plugin_key)
-            _plugin_or_404(plugin_key)
+            _validate_plugin_key(plugin_key)
             _reject_agent_caller(user)
             agent_user = await _find_plugin_agent(user, plugin_key)
             if agent_user is None:
@@ -918,11 +1012,11 @@ def get_integrations_router():
         the same identity with a fresh key.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key (see GET /api/v1/integrations/status).
         """
         with new_span("cognee.integrations.plugins.disconnect") as span:
             span.set_attribute("cognee.integrations.plugin", plugin_key)
-            _plugin_or_404(plugin_key)
+            _validate_plugin_key(plugin_key)
 
             agent_user = await _find_plugin_agent(user, plugin_key)
             if agent_user is None:
@@ -1258,12 +1352,7 @@ def get_integrations_router():
         except ResourceParentError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
         except RateLimitedError as error:
-            # Never waited out inside the request: the client is told when to try again.
-            raise HTTPException(
-                status_code=429,
-                detail=f"{provider} is limiting requests; try again shortly",
-                headers={"Retry-After": str(error.retry_after)} if error.retry_after else None,
-            )
+            raise _rate_limited_http_error(provider, error)
         except Exception:
             logger.exception("Could not list %s resources for user %s", provider, user.id)
             raise HTTPException(status_code=502, detail=f"Could not list {provider} resources")
@@ -1281,6 +1370,7 @@ def get_integrations_router():
         )
         selected_set = set(selected or []) if selected is not None else None
         return IntegrationResourceListDTO(
+            options=metadata.get(SYNC_OPTIONS_KEY),
             resources=[
                 IntegrationResourceDTO(
                     id=str(resource["id"]),
@@ -1294,19 +1384,32 @@ def get_integrations_router():
             selected=selected,
         )
 
+    def _rate_limited_http_error(provider: str, error) -> HTTPException:
+        """Never waited out inside the request: the client is told when to try again."""
+        return HTTPException(
+            status_code=429,
+            detail=f"{provider} is limiting requests; try again shortly",
+            headers={"Retry-After": str(error.retry_after)} if error.retry_after else None,
+        )
+
     async def _validate_selection_or_http_error(integration, credential, resource_ids):
         """Ask the provider to check a selection, mapped like the listing route's errors.
 
-        A refused selection is 422 with the provider's message. A connection that is no
-        longer active is 404, as on the progress route; outbound HTTP switched off is 503;
-        any other provider failure (a refused token, the network, a 5xx) is 502 as when
-        listing resources, with a fixed message and the cause in the server log only.
+        A refused selection is 422 with the provider's message. A rate limit is 429 with the
+        provider's ``Retry-After``. A connection that is no longer active is 404, as on the
+        progress route; outbound HTTP switched off is 503; any other provider failure (a
+        refused token, the network, a 5xx) is 502 as when listing resources, with a fixed
+        message and the cause in the server log only.
         """
+        from cognee.modules.integrations.ingestion import RateLimitedError
+
         provider = integration.provider
         try:
             await integration.validate_resource_selection(credential, resource_ids)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
+        except RateLimitedError as error:
+            raise _rate_limited_http_error(provider, error) from None
         except CredentialInactiveError:
             raise HTTPException(status_code=404, detail=f"{provider} is not connected") from None
         except OutboundHttpDisabledError as error:
@@ -1343,10 +1446,20 @@ def get_integrations_router():
           ids; duplicates are dropped, blank or whitespace-only ids give 422. Null (also the
           value when omitted) means every resource and is a 422 for providers that do not
           allow it.
+        - **options** (Optional[Dict]): The connection's sync options, a full replacement
+          validated against the provider's `sync_options_model`: a provider without one,
+          an unknown key or a value its model refuses gives 422 (an unknown key names the
+          supported ones). Omitted or null leaves the stored options as they are; `{}`
+          clears them, and so does any key left out of a non-empty dict. Because the call
+          replaces the selection too, a call that only changes options must send
+          `resourceIds` again: omitted, they mean every resource.
+          Moving `history_since` later forgets the older messages from memory when the next
+          sync completes. A preset is resolved to a day on every save, so send `options`
+          only when the owner changed them, or send back the stored day that GET returns.
 
-        A changed selection starts a sync at once, or one more run of the sync already
-        running, so added resources arrive and removed ones leave memory without waiting
-        for the schedule. An unchanged selection starts nothing.
+        A changed selection or changed options start a sync at once, or one more run of the
+        sync already running, so added resources arrive and removed ones leave memory without
+        waiting for the schedule. An unchanged request starts nothing.
         """
         integration = _integration_or_404(provider)
         selection_key = integration.resource_selection_key
@@ -1360,6 +1473,14 @@ def get_integrations_router():
                 status_code=422,
                 detail=f"{provider} needs an explicit list of resource ids; null is not supported",
             )
+        options = None
+        if payload.options is not None:
+            # Stored as ``None`` when empty, so a connection that never set options and one
+            # whose options were cleared read the same.
+            try:
+                options = validated_sync_options(integration, payload.options) or None
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
         resource_ids = None
         if payload.resource_ids is not None:
             # A stored blank id fails every later sync of the providers that check the
@@ -1383,7 +1504,11 @@ def get_integrations_router():
             # read above: of two saves at once, the second must see the first's selection.
             nonlocal changed
             changed = _as_set(current.get(selection_key)) != _as_set(resource_ids)
-            return {selection_key: resource_ids}
+            patch = {selection_key: resource_ids}
+            if payload.options is not None:
+                changed = changed or current.get(SYNC_OPTIONS_KEY) != options
+                patch[SYNC_OPTIONS_KEY] = options
+            return patch
 
         updated = await change_provider_metadata(provider, credential.provider_account_id, select)
         if changed:
@@ -1399,8 +1524,9 @@ def get_integrations_router():
                     integration.sync_now(updated),
                     description=f"{provider} sync after a selection change",
                 )
+        stored = updated.provider_metadata or {}
         return IntegrationResourceSelectionResultDTO(
-            selected=(updated.provider_metadata or {}).get(selection_key)
+            selected=stored.get(selection_key), options=stored.get(SYNC_OPTIONS_KEY)
         )
 
     @integrations_router.post("/{provider}/sync")

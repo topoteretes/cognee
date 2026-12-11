@@ -108,10 +108,11 @@ async def extract_feedback_qas(data, session_ids: list[str] | None = None):
         )
         implicit_ratings = build_implicit_rating_map(context_rows)
 
-        entries = await session_manager.get_session(
+        entries = await session_manager.get_unapplied_feedback_entries(
             user_id=user_id,
             session_id=session_id,
-            formatted=False,
+            applied_key=MEMIFY_METADATA_FEEDBACK_WEIGHTS_APPLIED_KEY,
+            implicit_qa_ids=list(implicit_ratings),
         )
         if not isinstance(entries, list):
             continue

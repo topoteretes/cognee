@@ -29,7 +29,6 @@ def _wire_rule_module(monkeypatch, graph, edge, provenance_kwargs):
     )
     upsert_edges = AsyncMock()
     monkeypatch.setattr(rule_module, "upsert_edges", upsert_edges)
-    monkeypatch.setattr(rule_module, "index_graph_edges", AsyncMock())
     return add_data_points, upsert_edges
 
 
