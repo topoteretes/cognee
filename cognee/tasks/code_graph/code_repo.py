@@ -527,57 +527,6 @@ async def resolve_declared_repositories(
     return resolved
 
 
-async def add_code_repository(
-    repo_path: Path,
-    user,
-    dataset,
-    source_url: str | None = None,
-    skip_connection_test: bool = False,
-):
-    """Store a resolved repository as its one code_repo Data row, without cognifying it.
-
-    ``remember(content_type="code")`` builds the graph itself (the
-    code_graph_pipeline over this row) and needs the row only for its id and
-    its dataset listing. It is the same manifest item ``add(<repo>)`` ingests,
-    pinned to the same identity, so both routes keep one record per repository.
-    The repository's documents are not ingested. Returns the stored Data row.
-    """
-    from cognee.api.v1.add import add
-    from cognee.modules.data.methods import get_data
-    from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
-
-    manifest_item, _documents, _skipped = await resolve_code_repository(
-        repo_path,
-        user=user,
-        dataset_id=dataset.id,
-        source_url=source_url,
-        include_documents=False,
-    )
-    add_result = await add(
-        manifest_item,
-        dataset_name=dataset.name,
-        dataset_id=dataset.id,
-        user=user,
-        skip_connection_test=skip_connection_test,
-    )
-    # With RAISE_INCREMENTAL_LOADING_ERRORS=false a failed ingest returns an
-    # errored run instead of raising; surface its cause, not a missing row.
-    errored = get_errored_run_info(add_result)
-    if errored is not None:
-        raise CodeRepositoryError(
-            message=f"Could not store code repository '{repo_path}': "
-            f"{errored.error_message or errored.error_class or 'ingestion failed'}"
-        )
-
-    data = await get_data(user.id, manifest_item.data_id, dataset.id)
-    if data is None:
-        raise ValueError(
-            f"Code repository '{repo_path}' was added but its data record "
-            f"{manifest_item.data_id} is missing from dataset {dataset.id}."
-        )
-    return data
-
-
 async def extract_code_repo_graph(
     data_documents: list,
     ctx: Optional["PipelineContext"] = None,

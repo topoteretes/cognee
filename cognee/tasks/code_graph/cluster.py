@@ -48,9 +48,10 @@ logger = get_logger("code_graph")
 # dataset of many repositories must not hold its lock for hours on one run.
 CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS = 3600.0
 
-# A run that builds some repositories of a dataset (remember(content_type="code"),
-# cognify(data=...)) rebuilds the ones already in the dataset together with
-# them, so the new ones get their edges to the rest. Beyond this many other
+# A run that builds some repositories of a dataset (cognify(data=...), as
+# remember() runs for a call's declared repositories and the GitHub sync for the
+# ones it added) rebuilds the ones already in the dataset together with them, so
+# the new ones get their edges to the rest. Beyond this many other
 # repositories the run builds only its own and marks the rest for the next
 # cognify() of the whole dataset, as a delete does, so one such run stays bounded
 # however large the dataset is.
@@ -82,18 +83,6 @@ class DatasetCodeSnapshot:
     snapshot_dir: Path
     members: list[ClusterMember]
     parsed: ParsedSnapshot | None = None
-
-
-@dataclass
-class MemberRun:
-    """What refreshing one repository of a dataset produced."""
-
-    data: Any
-    repo_path: Path
-    label: str | None = None
-    index_vectors: bool = False
-    pipeline_result: Any = None
-    error: Exception | None = field(default=None, repr=False)
 
 
 def code_repo_path(data_item: Any) -> Path | None:
@@ -233,190 +222,6 @@ async def snapshot_dataset_code_repos(
         ],
         parsed=ParsedSnapshot(snapshot_dir=snapshot_dir, facts=facts, receipt=receipt, edges=edges),
     )
-
-
-@dataclass
-class RefreshPlan:
-    """What rebuilding a dataset's code graph for new repositories will do.
-
-    Decided — and the enola run taken — under the dataset lock, before the
-    new repositories' rows are stored, from their directories and the
-    dataset's other ``code_repo`` rows. ``snapshot`` members for the new repositories carry no Data
-    row yet (``data`` is None); :func:`refresh_dataset_code_graph` binds
-    them to the rows the caller stored, by directory. ``existing`` are the
-    dataset's other rows rebuilt inline; ``deferred`` are the ones left to
-    the next ``cognify()`` because the dataset is large.
-    """
-
-    snapshot: DatasetCodeSnapshot | None
-    existing: list[tuple[Any, Path]] = field(default_factory=list)
-    deferred: list = field(default_factory=list)
-
-
-async def plan_dataset_refresh(
-    dataset: Any,
-    new_repo_paths: list[Path],
-    timeout: float = 600.0,
-) -> RefreshPlan:
-    """Take the cluster snapshot for adding ``new_repo_paths`` to a dataset.
-
-    The dataset's other ``code_repo`` rows join the run (so the new
-    repositories get their edges to them) up to CLUSTER_INLINE_REBUILD_LIMIT;
-    beyond it they are deferred to the next ``cognify()`` of the dataset (as
-    a delete defers them), which rebuilds the whole cluster. A row whose
-    directory is one of the new paths is the same repository remembered
-    again, and counts as new. An enola failure on the cluster raises.
-    """
-    new_paths = set(new_repo_paths)
-    existing = [
-        (row, repo_path)
-        for row in await dataset_code_repo_rows(dataset.id)
-        if (repo_path := code_repo_path(row)) is not None and repo_path not in new_paths
-    ]
-    deferred: list = []
-    if new_paths and len(existing) > CLUSTER_INLINE_REBUILD_LIMIT:
-        logger.info(
-            "Dataset %s holds %d other code repositories (limit %d for an inline rebuild): "
-            "building the %d new one(s) now and marking the rest for the next cognify().",
-            dataset.id,
-            len(existing),
-            CLUSTER_INLINE_REBUILD_LIMIT,
-            len(new_paths),
-        )
-        deferred = [row for row, _repo_path in existing]
-        existing = []
-
-    repos = [(None, repo_path) for repo_path in new_repo_paths] + existing
-    snapshot = await snapshot_dataset_code_repos(dataset.id, repos, timeout=timeout)
-    return RefreshPlan(snapshot=snapshot, existing=existing, deferred=deferred)
-
-
-async def refresh_dataset_code_graph(
-    dataset: Any,
-    user: Any,
-    known_repos: list[tuple[Any, Path]] | None = None,
-    index_vectors: bool = False,
-    timeout: float = 600.0,
-    plan: RefreshPlan | None = None,
-) -> list[MemberRun]:
-    """Rebuild the code graph of every repository in a dataset.
-
-    One ``code_graph_pipeline`` run per repository, over that repository's
-    Data row, so each row owns the nodes of its own repository. With several
-    repositories they all read one cluster snapshot. ``known_repos`` are rows
-    the caller just stored, with their resolved directories; ``plan`` is the
-    snapshot already taken for them (see :func:`plan_dataset_refresh`; taken
-    here when the caller did not), whose members are bound to these rows by
-    directory. The dataset's other ``code_repo`` rows come from the plan.
-
-    ``index_vectors`` is this call's setting and applies to ``known_repos``
-    only. The dataset's other repositories are rebuilt graph-only, as the
-    cognify CODE_REPO route rebuilds them: a rebuild never embeds on behalf
-    of an earlier call, nor demands an embedding key the caller did not opt
-    into.
-
-    The rebuild is bounded: with more than CLUSTER_INLINE_REBUILD_LIMIT other
-    repositories in the dataset, only ``known_repos`` are built here and the
-    others are marked for re-extraction by the next ``cognify()`` of the
-    dataset (as a delete marks them), which then rebuilds the whole cluster —
-    the new repositories' edges to the rest arrive with that run.
-
-    A repository whose run fails is reported on its MemberRun and does not
-    stop the others. A repository whose directory is gone is left out with a
-    warning, never run. An enola failure on the cluster itself raises.
-    """
-    from cognee.modules.data.methods import mark_data_processed
-    from cognee.modules.run_custom_pipeline import run_custom_pipeline
-    from cognee.tasks.code_graph.extract_code_graph import get_code_graph_tasks
-
-    known = list(known_repos or [])
-    known_ids = {getattr(data, "id", None) for data, _repo_path in known}
-    rows_by_path = {repo_path: data for data, repo_path in known}
-    if plan is None:
-        plan = await plan_dataset_refresh(
-            dataset, [repo_path for _data, repo_path in known], timeout=timeout
-        )
-    if plan.deferred:
-        await _mark_rows_for_rebuild(dataset.id, plan.deferred)
-
-    def _member_index_vectors(data: Any) -> bool:
-        return bool(index_vectors) and getattr(data, "id", None) in known_ids
-
-    snapshot = plan.snapshot
-    runs: list[MemberRun] = []
-    if snapshot is not None:
-        for member in snapshot.members:
-            data = member.data if member.data is not None else rows_by_path.get(member.repo_path)
-            if data is None:
-                # Planned as new, but the caller stored no row for it (its
-                # add failed): nothing to own its nodes, so it is not loaded.
-                logger.warning(
-                    "Code repository '%s' has no Data row in dataset %s; not loading it.",
-                    member.repo_path,
-                    dataset.id,
-                )
-                continue
-            runs.append(
-                MemberRun(
-                    data=data,
-                    repo_path=member.repo_path,
-                    label=member.label,
-                    index_vectors=_member_index_vectors(data),
-                )
-            )
-    else:
-        # Not a cluster: each repository on its own. Rows whose directory is
-        # gone are left out here as the snapshot leaves them out of a cluster
-        # — one stale row must not fail every later remember() into the dataset.
-        for data, repo_path in known + plan.existing:
-            if not repo_path.is_dir():
-                logger.warning(
-                    "Code repository '%s' no longer exists; not rebuilding it.", repo_path
-                )
-                continue
-            runs.append(
-                MemberRun(data=data, repo_path=repo_path, index_vectors=_member_index_vectors(data))
-            )
-
-    for run in runs:
-        try:
-            run.pipeline_result = await run_custom_pipeline(
-                tasks=get_code_graph_tasks(
-                    str(run.repo_path),
-                    snapshot_dir=snapshot.snapshot_dir if snapshot is not None else None,
-                    timeout=timeout,
-                    index_vectors=run.index_vectors,
-                    repo_scope=run.label,
-                    snapshot=snapshot.parsed if snapshot is not None else None,
-                ),
-                data=[run.data],
-                dataset=dataset.id,
-                user=user,
-                pipeline_name="code_graph_pipeline",
-                skip_connection_test=not run.index_vectors,
-            )
-            if not pipeline_errored(run.pipeline_result):
-                # The row's graph is built, exactly as the cognify CODE_REPO
-                # route would build it: stamp cognify completion so a later
-                # cognify() of the dataset does not rerun enola for it, and the
-                # code graph pipeline's own slot for per-item status.
-                await mark_data_processed(
-                    run.data.id,
-                    dataset.id,
-                    pipeline_names=("cognify_pipeline", "code_graph_pipeline"),
-                )
-        except Exception as error:
-            logger.exception("Code-graph run failed for '%s'", run.repo_path)
-            run.error = error
-    return runs
-
-
-def pipeline_errored(pipeline_result: Any) -> bool:
-    """Whether a blocking run_custom_pipeline result reports an errored run."""
-    if not isinstance(pipeline_result, dict) or not pipeline_result:
-        return False
-    run_info = next(iter(pipeline_result.values()))
-    return "Errored" in getattr(run_info, "status", "")
 
 
 async def _mark_rows_for_rebuild(dataset_id: UUID, rows: list) -> None:
