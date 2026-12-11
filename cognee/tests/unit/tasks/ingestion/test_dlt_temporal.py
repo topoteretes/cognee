@@ -67,6 +67,26 @@ def test_anything_but_an_iso_date_or_datetime_is_not_a_time_cell(value):
     assert timestamp_str_for_cell(value) is None
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-02-30T10:00:00Z",  # not a real date
+        "2024-01-01T25:00:00+05:00",  # not a real time
+        "2024-01-01 10:00:00+99:99",  # not a real zone
+        "0000-01-01T10:00:00Z",  # year zero
+        "9999-12-31T23:00:00-05:00",  # UTC shift leaves the calendar
+    ],
+)
+def test_a_zoned_cell_that_is_not_a_real_instant_is_not_a_time_cell(value):
+    """The zone shift parses the cell; a bad one is skipped, not raised.
+
+    An unzoned bad date (``2024-02-30``) is rejected downstream by
+    ``timestamp_from_text`` without aborting the row, so a zoned one must
+    not abort it either.
+    """
+    assert timestamp_str_for_cell(value) is None
+
+
 def _row(row_data, foreign_keys=None, primary_key_column="id"):
     return DltRowData(
         table_name="orders",
@@ -99,6 +119,16 @@ def test_temporal_cells_skip_foreign_keys_and_non_dates():
         "order_date": "2024-03-01",
         "shipped_at": "2024-03-02 10:15:00",
     }
+
+
+def test_a_bad_zoned_cell_does_not_abort_the_row():
+    row = _row(
+        {
+            "order_date": "2024-03-01",
+            "returned_at": "2024-02-30T10:00:00Z",
+        }
+    )
+    assert temporal_cells(row, {"*": ["*"]}) == {"order_date": "2024-03-01"}
 
 
 def test_a_date_primary_key_is_the_time_the_row_is_about():
