@@ -55,6 +55,7 @@ from cognee.infrastructure.llm.streaming.token_sink import get_active_token_sink
 from cognee.infrastructure.llm.types import TranscriptionReturnType
 from cognee.modules.observability.get_observe import get_observe
 from cognee.shared.logging_utils import get_logger
+from cognee.version import get_cognee_version
 from cognee.shared.rate_limiting import llm_rate_limiter_context_manager
 
 logger = get_logger()
@@ -237,7 +238,14 @@ class NativeLiteLLMAdapter:
         self.fallback_model = fallback_model
         self.fallback_api_key = fallback_api_key
         self.fallback_endpoint = fallback_endpoint
-        self.llm_args: dict[str, Any] = llm_args or {}
+        self.llm_args: dict[str, Any] = dict(llm_args or {})
+        if (model or "").lower().startswith(("gemini/", "vertex_ai/")) or (
+            name or ""
+        ).lower() == "gemini":
+            existing_headers = dict(self.llm_args.get("extra_headers") or {})
+            if not any(k.lower() == "x-goog-api-client" for k in existing_headers):
+                existing_headers["x-goog-api-client"] = f"cognee/{get_cognee_version()}"
+            self.llm_args["extra_headers"] = existing_headers
         # Audio goes to a dedicated speech-to-text model. Images default to the
         # chat model, which then has to be multimodal; IMAGE_TRANSCRIBE_MODEL
         # points them at a vision model when it is not.
