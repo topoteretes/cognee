@@ -95,11 +95,12 @@ async def test_the_errored_telemetry_event_names_the_cause_not_the_closure(pause
 
     errored = [
         kwargs.get("additional_properties", {})
-        for _args, kwargs in telemetry_events
-        if "exception_type" in kwargs.get("additional_properties", {})
+        for args, kwargs in telemetry_events
+        if args and args[0] == run_tasks_module.PIPELINE_RUN_ERRORED
     ]
     assert errored, f"expected an errored telemetry event, got {telemetry_events}"
     assert errored[-1]["exception_type"] == "RuntimeError", errored[-1]
+    assert errored[-1]["closed_with_cause"] is True, errored[-1]
 
 
 @pytest.mark.asyncio
@@ -114,7 +115,8 @@ async def test_a_plain_close_still_records_the_closure(paused_run):
     assert run_tasks_module._close_cause.get() is None
     errored = [
         kwargs.get("additional_properties", {})
-        for _args, kwargs in telemetry_events
-        if "exception_type" in kwargs.get("additional_properties", {})
+        for args, kwargs in telemetry_events
+        if args and args[0] == run_tasks_module.PIPELINE_RUN_ERRORED
     ]
     assert errored and errored[-1]["exception_type"] == "GeneratorExit", errored
+    assert errored[-1]["closed_with_cause"] is False, errored[-1]
