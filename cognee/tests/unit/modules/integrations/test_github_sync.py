@@ -3,7 +3,7 @@
 Token minting, repo listing, add() and cognify() are mocked. What is under test is
 the orchestration: one dataset per installation, each repository added by its
 credential-free clone URL with the token in ``codegraph_config`` and built in its
-own ``cognify(data_ids=...)`` run, a failing repository logged without stopping the
+own ``cognify(data=...)`` run, a failing repository logged without stopping the
 others, a fresh token before each clone, and the full-installation default when no
 explicit repo list is given.
 """
@@ -139,7 +139,7 @@ async def test_each_repository_is_built_in_its_own_scoped_run(mocks):
     for run, call in zip(added, mocks.cognify.await_args_list):
         assert call.kwargs == {
             "datasets": [run.dataset_id],
-            "data_ids": run.data_ids,
+            "data": run.data_ids,
             "user": mocks.owner,
         }
 
@@ -264,7 +264,7 @@ async def test_a_failed_add_keeps_its_cause_and_the_token_never_reaches_the_log(
 async def test_an_add_without_rows_fails_that_repository_and_builds_nothing(
     mocks, caplog, data_ids
 ):
-    """cognify(data_ids=None) would build the whole dataset."""
+    """cognify(data=None) would build the whole dataset."""
     mocks.add.side_effect = [SimpleNamespace(dataset_id=uuid4(), data_ids=data_ids), _added()]
 
     with caplog.at_level(logging.ERROR):

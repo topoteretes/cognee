@@ -19,6 +19,8 @@ from cognee.modules.retrieval.utils.query_decomposition import (
 def _make_unified_mock(graph_engine=None):
     if graph_engine is None:
         graph_engine = AsyncMock()
+    # No user decision is stored; reading decisions needs the (nodes, edges) pair.
+    graph_engine.get_filtered_graph_data = AsyncMock(return_value=([], []))
     unified = AsyncMock()
     unified.graph = graph_engine
     unified.vector = MagicMock()

@@ -23,7 +23,11 @@ def run(monkeypatch):
     dataset = SimpleNamespace(id=uuid4(), name="docs")
     events = []
     selected = AsyncMock(side_effect=lambda dataset_id, data: events.append("selected") or data)
-    whole = AsyncMock(side_effect=lambda dataset_id: events.append("whole") or ["every row"])
+    whole = AsyncMock(
+        side_effect=lambda dataset_id, pending_pipeline=None: (
+            events.append("whole") or ["every row"]
+        )
+    )
 
     async def run_tasks(tasks, dataset_id, body_data, *args, **kwargs):
         events.append(("tasks", list(body_data)))

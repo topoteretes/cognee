@@ -24,6 +24,7 @@ from cognee.modules.cognify.config import (
 from cognee.modules.cognify.memory_pipelines import run_memory_pipelines
 from cognee.modules.cognify.rollback import cognify_rollback_handler
 from cognee.modules.cognify.routing import CODE_ROUTES, CognifyRoute, cognify_route_for
+from cognee.modules.data.models import Data
 from cognee.modules.observability import (
     COGNEE_PIPELINE_NAME,
     COGNEE_RESULT_SUMMARY,
@@ -158,42 +159,6 @@ def _pending_items_are_code_only(items, dataset_id, incremental_loading) -> bool
         if cognify_route_for(item) not in CODE_ROUTES:
             return False
     return True
-
-
-async def _resolve_scoped_data(datasets, user: User | None, data_ids) -> tuple:
-    """The one dataset ``datasets`` names and the rows of ``data_ids`` in it.
-
-    A ``data_ids`` run builds those items only, so its pipeline run (and the
-    rollback scoped to that run) cannot reach the rest of the dataset. Read with
-    the same write check the pipeline applies; the pipeline still takes the
-    dataset lock and checks permissions itself. Only the requested rows are
-    read. An id that is not a row of that dataset raises, naming it: a selection
-    must not be narrowed without a word. A dataset name that does not resolve
-    raises ``DatasetNotFoundError``.
-    """
-    from cognee.modules.data.methods import (
-        get_authorized_existing_datasets,
-        get_dataset_data,
-    )
-    from cognee.modules.users.methods import get_default_user
-
-    if user is None:
-        user = await get_default_user()
-    requested = _as_dataset_list(datasets)
-    if not requested or len(requested) != 1:
-        raise CogneeValidationError(
-            "cognify(data_ids=...) requires exactly one dataset in datasets."
-        )
-    target_datasets = await get_authorized_existing_datasets(requested, "write", user, strict=True)
-    wanted = {UUID(str(data_id)) for data_id in data_ids}
-    rows = await get_dataset_data(dataset_id=target_datasets[0].id, data_ids=wanted)
-    missing = wanted - {row.id for row in rows}
-    if missing:
-        raise CogneeValidationError(
-            "These data_ids are not data items of the requested dataset: "
-            + ", ".join(sorted(str(data_id) for data_id in missing))
-        )
-    return target_datasets[0], rows
 
 
 PORTABLE_COGNIFY_RESOLVER = "cognify"
@@ -469,9 +434,9 @@ async def cognify(
     ontology_file_path: str | None = None,
     codegraph_config: CodeGraphConfig | None = None,
     summary_method: Literal["llm", "from_extraction"] | None = None,
-    data_ids: list[UUID] | None = None,
     early_chunk_indexing: bool | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    data: list[Data | UUID] | None = None,
     **kwargs,
 ):
     """
@@ -629,14 +594,6 @@ async def cognify(
                  with no relations gets no summary. The explicit argument wins over
                  the SUMMARY_METHOD setting ("from_extraction" by default). Raises while
                  connected to a remote instance.
-        data_ids: Build only these data items of the one dataset in ``datasets``
-                 in their own pipeline run,
-                 still recorded as ``cognify_pipeline`` under the dataset lock. A
-                 failure then rolls back that run only, and other pending items of
-                 the dataset are left for a later cognify. An id that is not a data
-                 item of the dataset, or an empty list, raises CogneeValidationError.
-                 Not supported with ``dry_run`` or while connected to a remote
-                 instance.
         early_chunk_indexing: Whether to run the indexing pipeline before the cognify
                  pipeline: a separate ``indexing_pipeline`` run per dataset that
                  chunks the documents and stores + embeds the chunks (no LLM call),
@@ -653,6 +610,16 @@ async def cognify(
                  this process. Each process applies ``data_per_batch`` to the items
                  it runs, so more of the call's items run at a time than in one
                  process. Raises while connected to a remote instance.
+        data: Data rows of one dataset, or their ids, to process instead of every row
+                 in it. ``add()`` returns the ids as ``data_ingestion_info[...]["data_id"]``.
+                 Pass that dataset alone in `datasets`. A row selected more than once is
+                 processed once, and incremental loading still skips rows that are already
+                 processed. An id that names no row of the dataset raises
+                 ``CogneeValidationError``. An empty list raises. Raises with dry_run=True
+                 or while connected to a remote instance. The provider checks follow
+                 the selected rows: a selection of code files and code repositories
+                 only runs no LLM or embedding connection test and, with the
+                 ``gliner_demo`` extractor, installs no runtime.
         **kwargs: Extra arguments forwarded to the extraction step of the standard route
                  (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 
@@ -662,8 +629,11 @@ async def cognify(
               PipelineRunInfo with:
                 * ``status`` (``PipelineRunCompleted`` or ``PipelineRunErrored``),
                   ``pipeline_run_id``, ``dataset_id`` and ``dataset_name``
-                * ``data_ingestion_info``: one entry per data item, including items
-                  skipped as ``PipelineRunAlreadyCompleted``; ``data_ids`` lists their ids
+                * ``data_ingestion_info``: one entry per data item the run covered, and
+                  ``data_ids`` lists their ids. Without ``data``, an incremental run
+                  covers only the rows not yet processed, so a fully processed dataset
+                  returns empty lists. Rows passed in ``data`` that were already
+                  processed are listed as ``PipelineRunAlreadyCompleted``
                 * ``error_class`` and ``error_message`` on an errored run
                   (with ``raise_on_error=False``)
                 * ``after_run_error`` on a completed run whose step after the run
@@ -763,15 +733,22 @@ async def cognify(
     # form is kept in graph_model: a remote instance is sent what the caller gave.
     graph_model_class = resolve_graph_model(graph_model)
 
+    if data is not None:
+        if isinstance(datasets, (str, UUID)):
+            datasets = [datasets]
+        if datasets is None or len(datasets) != 1:
+            raise ValueError("data requires exactly one dataset in datasets.")
+        if not data:
+            raise ValueError("data must contain at least one Data row.")
+        if dry_run:
+            raise ValueError("dry_run estimates whole datasets; it does not accept data.")
+
     cognify_config = get_cognify_config()
     # The extractor decision is made once, here, before any branch. Branches
     # that cannot honour it raise below instead of silently running something
     # other than what the caller selected.
     resolved_extractor = resolve_extractor(extractor, cognify_config)
     resolved_summary_method = resolve_summary_method(summary_method, cognify_config)
-
-    if data_ids is not None and dry_run:
-        raise CogneeValidationError("data_ids is not supported with dry_run.")
 
     if dry_run and resolved_extractor == GLINER_DEMO_EXTRACTOR:
         raise ValueError(
@@ -797,10 +774,10 @@ async def cognify(
 
     client = get_remote_client()
     if client is not None:
-        if data_ids is not None:
-            raise CogneeValidationError(
-                "data_ids is not supported while connected to a remote Cognee instance. "
-                "Call cognee.disconnect() to cognify locally."
+        if data is not None:
+            raise ValueError(
+                "data is not supported while connected to a remote Cognee instance. "
+                "Call cognee.disconnect() to process selected data locally."
             )
         if chunk_attachment is not None:
             raise ValueError(
@@ -878,12 +855,6 @@ async def cognify(
 
         await run_migrations_and_block(datasets, user)
 
-        scoped_dataset = scoped_data = None
-        if data_ids is not None:
-            scoped_dataset, scoped_data = await _resolve_scoped_data(datasets, user, data_ids)
-            if not scoped_data:
-                raise CogneeValidationError("data_ids is empty: select data items to build.")
-
         # Whether the caller passed its own ontology configuration decides if
         # another process can rebuild this call's tasks (see portable_args below).
         caller_config = config
@@ -913,20 +884,22 @@ async def cognify(
             from cognee.modules.data.methods import (
                 get_authorized_existing_datasets,
                 get_dataset_data,
+                get_selected_dataset_data,
             )
             from cognee.modules.users.methods import get_default_user
 
-            if scoped_dataset is not None:
-                preflight_datasets = [scoped_dataset]
-            else:
-                preflight_user = user if user is not None else await get_default_user()
-                requested = _as_dataset_list(datasets)
-                preflight_datasets = await get_authorized_existing_datasets(
-                    requested, "write", preflight_user
-                )
+            preflight_user = user if user is not None else await get_default_user()
+            requested = _as_dataset_list(datasets)
+            preflight_datasets = await get_authorized_existing_datasets(
+                requested, "write", preflight_user
+            )
             for dataset in preflight_datasets:
+                # A selection decides for its own rows: a pending document outside it
+                # must not install the runtime for a run that will not process it.
                 items = (
-                    scoped_data if scoped_data is not None else await get_dataset_data(dataset.id)
+                    await get_selected_dataset_data(dataset.id, data)
+                    if data is not None
+                    else await get_dataset_data(dataset.id)
                 )
                 if not _pending_items_are_code_only(items, dataset.id, incremental_loading):
                     await ensure_extractor_runtime(resolved_extractor, cognify_config)
@@ -1068,7 +1041,7 @@ async def cognify(
         )
 
         async def prepare_cognify_run(items, dataset):
-            # For the GLiNER extractor and for a run scoped by data_ids. run_pipeline
+            # For the GLiNER extractor and for a run over selected data. run_pipeline
             # invokes this under its dataset lock, with the same rows it will process,
             # revalidating the earlier GLiNER preflight scan.
             from cognee.modules.pipelines.layers.setup_and_check_environment import (
@@ -1099,10 +1072,10 @@ async def cognify(
                 needs_llm=needs_llm,
             )
 
-        if resolved_extractor == GLINER_DEMO_EXTRACTOR or scoped_data is not None:
+        if resolved_extractor == GLINER_DEMO_EXTRACTOR or data is not None:
             # A run whose pending items all take the code routes runs enola only: it never
             # calls the graph extractor, the LLM or the embeddings, so a keyless code-only
-            # run must not pull in torch (SDK-795), and a code-only run scoped by data_ids
+            # run must not pull in torch (SDK-795), and a code-only run over selected data
             # (GitHub sync) must not probe providers whichever extractor is configured.
             # That is only known from the rows, so it is decided under the dataset lock.
             run_environment = {
@@ -1127,7 +1100,7 @@ async def cognify(
                 pipeline=run_memory_pipelines,
                 indexing_tasks=resolve_indexing_tasks,
                 datasets=datasets,
-                data=scoped_data,
+                data=data,
                 tasks=resolve_cognify_tasks,
                 pipeline_name=COGNIFY_PIPELINE_NAME,
                 user=user,

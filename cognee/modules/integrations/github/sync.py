@@ -2,7 +2,7 @@
 
 Thin orchestration over add() and cognify(): mint a fresh installation token,
 resolve which repositories to index, and for each repository ``add()`` its clone
-URL, then ``cognify(data_ids=...)`` exactly the rows that add returned. A build
+URL, then ``cognify(data=...)`` exactly the rows that add returned. A build
 scoped to its own repository means one that fails cannot be retried, or rolled
 back, together with another. Clone reuse and the snapshot-identity skip on
 unchanged repositories live in ``resolve_repo_source`` and the code graph tasks,
@@ -163,12 +163,12 @@ async def _add_and_build(full_name: str, dataset_name: str, owner, token: str) -
             )
         )
     if not added.data_ids:
-        # cognify(data_ids=None) would build the whole dataset, and an empty list is
+        # cognify(data=None) would build the whole dataset, and an empty list is
         # refused there: this repository fails, the others go on.
         raise PipelineRunFailedError(message="GitHub repository add returned no data to build.")
     # cognify() wraps a failure of the pipeline run in a cognee error (raise_on_error
     # is on), so the loop in sync_repositories sees one repository's failure.
-    await cognify(datasets=[added.dataset_id], data_ids=added.data_ids, user=owner)
+    await cognify(datasets=[added.dataset_id], data=added.data_ids, user=owner)
 
 
 async def sync_repositories(
