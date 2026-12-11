@@ -63,7 +63,9 @@ def get_add_router() -> APIRouter:
                 "connection string (postgresql://, mysql://, sqlite:///, ...), refused "
                 "over the API with 422 DatabaseIngestionDisabled unless the server sets "
                 "ALLOW_DATABASE_INGESTION=true, and then only for a database on a "
-                "public server (422 DatabaseSourceRefused otherwise). Combined with "
+                "public server, or on a private address when the server also sets "
+                "ALLOW_PRIVATE_DATABASE_HOSTS=true (422 DatabaseSourceRefused "
+                "otherwise). Combined with "
                 "'data': uploads come first, then these entries; labels and "
                 "external_metadata pair with that combined order. Empty entries are "
                 "ignored."
@@ -150,7 +152,9 @@ def get_add_router() -> APIRouter:
             ingest databases without the setting). With the setting on, the API admits
             only a database on a public server: a host that is, or resolves to, a
             loopback, private or otherwise non-public address fails with 422
-            DatabaseSourceRefused. Cognee's own databases are refused either way, and a
+            DatabaseSourceRefused, unless the server also sets
+            ALLOW_PRIVATE_DATABASE_HOSTS=true, which admits loopback and private
+            addresses. Cognee's own databases are refused either way, and a
             sqlite:/// path must be an existing file.
           At least one of data or raw_data is required. Uploads come first, then
           raw_data entries; labels and external_metadata pair with that combined order.

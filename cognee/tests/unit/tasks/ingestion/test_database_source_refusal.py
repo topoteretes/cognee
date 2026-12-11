@@ -24,6 +24,7 @@ from cognee.modules.operations import (
 from cognee.tasks.ingestion import create_dlt_source
 from cognee.tasks.ingestion.create_dlt_source import (
     ALLOW_DATABASE_INGESTION_ENV,
+    ALLOW_PRIVATE_DATABASE_HOSTS_ENV,
     _pin_to_addresses,
     _require_database_ingestion_allowed,
     _require_foreign_database_server,
@@ -43,6 +44,7 @@ def servers(monkeypatch):
     pgvector on 127.0.0.2:5433 (by URL, as vec/vecpass), session cache on
     127.0.0.3 (default port, as c/c); graph with a user but no password."""
     monkeypatch.delenv(ALLOW_DATABASE_INGESTION_ENV, raising=False)
+    monkeypatch.delenv(ALLOW_PRIVATE_DATABASE_HOSTS_ENV, raising=False)
     # Resolving the runner's own hostname takes 35 seconds on macOS CI.
     monkeypatch.setattr(create_dlt_source, "_this_machine_addresses", frozenset)
     monkeypatch.setattr(
@@ -349,6 +351,107 @@ def test_network_callers_are_admitted_public_hosts(network_caller, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    "host, address",
+    [
+        ("127.0.0.9", "127.0.0.9"),
+        ("10.0.4.17", "10.0.4.17"),
+        ("172.16.0.5", "172.16.0.5"),
+        ("192.168.1.20", "192.168.1.20"),
+        ("100.64.0.1", "100.64.0.1"),
+        ("[::1]", "::1"),
+        ("[fd00::5]", "fd00::5"),
+        ("[::ffff:10.0.4.17]", "::ffff:10.0.4.17"),
+        (PUBLIC, PUBLIC),
+    ],
+)
+def test_private_hosts_setting_admits_private_addresses(network_caller, monkeypatch, host, address):
+    monkeypatch.setenv(ALLOW_PRIVATE_DATABASE_HOSTS_ENV, "true")
+
+    dsn = f"postgresql://u:p@{host}:6543/shop"
+    assert _require_foreign_database_server(dsn) == [address]
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["169.254.169.254", "[fe80::1]", FOREIGN, "0.0.0.0", "224.0.0.1", "no-such-host.invalid"],
+    ids=["cloud-metadata", "ipv6-link-local", "reserved", "unspecified", "multicast", "unresolved"],
+)
+def test_private_hosts_setting_keeps_other_non_public_addresses_refused(
+    network_caller, monkeypatch, host
+):
+    monkeypatch.setenv(ALLOW_PRIVATE_DATABASE_HOSTS_ENV, "true")
+
+    with pytest.raises(CogneeValidationError, match="public or private-network servers"):
+        _require_foreign_database_server(f"postgresql://u:p@{host}:6543/shop")
+
+
+def test_private_hosts_setting_refuses_a_host_with_any_address_it_does_not_admit(
+    network_caller, monkeypatch
+):
+    monkeypatch.setenv(ALLOW_PRIVATE_DATABASE_HOSTS_ENV, "true")
+    _resolve_example_host_to(monkeypatch, ["10.0.4.17", "169.254.169.254"])
+
+    with pytest.raises(CogneeValidationError, match="public or private-network servers"):
+        _require_foreign_database_server("postgresql://u:p@db.example.com/shop")
+
+
+@pytest.mark.parametrize(
+    "dsn, refusal",
+    [
+        ("postgresql://u:p@localhost:5432/other_db", "cognee's own storage"),
+        ("postgres://u:p@127.0.0.2:5433/dataset_db", "cognee's own storage"),
+        ("postgresql://cognee:cognee@10.0.4.17:6543/shop", "cognee's own database credentials"),
+    ],
+    ids=["relational", "pgvector-url", "credentials"],
+)
+def test_private_hosts_setting_keeps_cognee_databases_refused(
+    network_caller, monkeypatch, dsn, refusal
+):
+    monkeypatch.setenv(ALLOW_PRIVATE_DATABASE_HOSTS_ENV, "true")
+
+    with pytest.raises(CogneeValidationError, match=refusal):
+        _require_foreign_database_server(dsn)
+
+
+@pytest.mark.parametrize("value", ["false", "0", "ture", " "])
+def test_private_hosts_setting_is_off_unless_a_true_value(network_caller, monkeypatch, value):
+    monkeypatch.setenv(ALLOW_PRIVATE_DATABASE_HOSTS_ENV, value)
+
+    with pytest.raises(CogneeValidationError, match="only databases on public servers"):
+        _require_foreign_database_server("postgresql://u:p@10.0.4.17:6543/shop")
+
+
+@pytest.mark.parametrize(
+    "ingestion, private, warns",
+    [
+        ("true", "true", True),
+        ("true", None, False),
+        (None, "true", False),
+        ("false", "true", False),
+    ],
+)
+def test_startup_warns_when_private_hosts_are_open_to_network_callers(
+    monkeypatch, ingestion, private, warns
+):
+    for name, value in (
+        (ALLOW_DATABASE_INGESTION_ENV, ingestion),
+        (ALLOW_PRIVATE_DATABASE_HOSTS_ENV, private),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    warnings = []
+    monkeypatch.setattr(
+        create_dlt_source.logger, "warning", lambda *args, **kwargs: warnings.append(args)
+    )
+
+    create_dlt_source.warn_if_private_database_hosts_allowed()
+
+    assert bool(warnings) is warns
+
+
 @pytest.mark.parametrize("host", ["127.0.0.9", "10.0.4.17", "192.168.1.20", FOREIGN])
 def test_local_callers_keep_non_public_hosts(servers, host):
     """The SDK, CLI and MCP over stdio: the caller already owns the machine."""
@@ -393,7 +496,24 @@ def test_other_drivers_are_pinned_by_the_url_host(address, pinned):
     assert _pin_to_addresses(dsn, [address, "8.8.4.4"]) == (pinned, {})
 
 
-def test_the_source_connects_to_the_checked_address(servers, monkeypatch):
+def test_a_local_callers_connection_string_reaches_the_driver_as_written(servers, monkeypatch):
+    """No pin for the SDK, CLI or MCP over stdio: ``localhost`` stays the MySQL
+    client's Unix socket, and the driver keeps its fallback across addresses."""
+    import dlt.sources.sql_database as dlt_sql_database
+
+    received = []
+    monkeypatch.setattr(
+        dlt_sql_database,
+        "sql_database",
+        lambda **kwargs: received.append(kwargs) or SimpleNamespace(),
+    )
+
+    create_dlt_source_from_connection_string("mysql://u:p@localhost/shop")
+
+    assert received[0]["credentials"] == "mysql://u:p@localhost/shop"
+
+
+def test_the_source_connects_to_the_checked_address(network_caller, monkeypatch):
     """The name is resolved once: what was checked is what the driver is handed.
     Real dlt and a real engine, stopped at the driver's connect."""
     psycopg2 = pytest.importorskip("psycopg2")

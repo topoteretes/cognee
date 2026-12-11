@@ -171,6 +171,10 @@ async def lifespan(app: FastAPI):
             "(set ACCEPT_LOCAL_FILE_PATH=true to allow them)"
         )
 
+    from cognee.tasks.ingestion.create_dlt_source import warn_if_private_database_hosts_allowed
+
+    warn_if_private_database_hosts_allowed()
+
     # Emit a clear startup message for docker logs
     logger.info("Backend server has started")
 

@@ -1,4 +1,5 @@
 import csv
+import ipaddress
 import os
 import re
 
@@ -57,8 +58,9 @@ def create_dlt_source_from_connection_string(
     the staging tables dlt creates carry no key constraints to reflect them from.
 
     The connection is opened here: ``sql_database`` connects and reflects the schema
-    when it is built, to the address :func:`_require_foreign_database_server`
-    checked (see :func:`_pin_to_addresses`). Driver errors are reported by class only — the driver message
+    when it is built. For a network caller it connects to the address
+    :func:`_require_foreign_database_server` checked (see :func:`_pin_to_addresses`);
+    a local caller's connection string reaches the driver as written. Driver errors are reported by class only — the driver message
     names the target and says whether it refused, timed out or rejected the
     credentials, which would make this call a scanner for every server it can reach.
     The full error is logged.
@@ -67,6 +69,7 @@ def create_dlt_source_from_connection_string(
     from dlt.sources.sql_database import sql_database
 
     from cognee.exceptions import CogneeValidationError
+    from cognee.modules.operations import is_remote_caller
 
     _require_database_ingestion_allowed()
     apply_dlt_runtime_defaults()
@@ -75,7 +78,8 @@ def create_dlt_source_from_connection_string(
         connection_string = _allowed_sqlite_connection_string(connection_string)
     else:
         addresses = _require_foreign_database_server(connection_string)
-        connection_string, engine_kwargs = _pin_to_addresses(connection_string, addresses)
+        if is_remote_caller():
+            connection_string, engine_kwargs = _pin_to_addresses(connection_string, addresses)
 
     try:
         return _build_sql_source(sql_database, sqlalchemy, connection_string, query, engine_kwargs)
@@ -200,6 +204,24 @@ def _allowed_sqlite_connection_string(connection_string: str) -> str:
 
 
 ALLOW_DATABASE_INGESTION_ENV = "ALLOW_DATABASE_INGESTION"
+ALLOW_PRIVATE_DATABASE_HOSTS_ENV = "ALLOW_PRIVATE_DATABASE_HOSTS"
+
+# What ``ALLOW_PRIVATE_DATABASE_HOSTS`` admits for network callers: loopback, the
+# private IPv4 ranges, carrier-grade NAT (Tailscale) and IPv6 unique-local.
+# Link-local (the cloud metadata address), reserved, multicast and unspecified
+# addresses stay refused whatever the setting: no database lives there.
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "::1/128",
+        "fc00::/7",
+    )
+)
 
 # Default ports of the network schemes ``DB_CONNECTION_PATTERNS`` accepts, for
 # comparing a connection string that omits its port with cognee's own servers.
@@ -255,6 +277,30 @@ def _require_database_ingestion_allowed() -> None:
         )
 
 
+def _private_database_hosts_allowed() -> bool:
+    """Whether network callers may ingest databases on this server's own network.
+
+    Off unless ``ALLOW_PRIVATE_DATABASE_HOSTS`` is a recognised true value. It
+    only matters where ``ALLOW_DATABASE_INGESTION`` already admits network callers.
+    """
+    from cognee.tasks.web_scraper.ssrf_protection import opt_in_setting
+
+    return opt_in_setting(ALLOW_PRIVATE_DATABASE_HOSTS_ENV) is True
+
+
+def warn_if_private_database_hosts_allowed() -> None:
+    """Say at startup that network callers can reach databases on private addresses."""
+    from cognee.tasks.web_scraper.ssrf_protection import opt_in_setting
+
+    if _private_database_hosts_allowed() and opt_in_setting(ALLOW_DATABASE_INGESTION_ENV):
+        logger.warning(
+            "%s is on: network callers can ingest databases on this server's own "
+            "network (loopback, private and carrier-grade NAT addresses). Anyone who "
+            "can call this server can connect to any database it reaches.",
+            ALLOW_PRIVATE_DATABASE_HOSTS_ENV,
+        )
+
+
 def _parse_connection_string(connection_string: str):
     """``make_url`` with a 422 instead of a parser error for a malformed string."""
     from sqlalchemy.engine import make_url
@@ -298,21 +344,34 @@ def _require_foreign_database_server(connection_string: str) -> list[str]:
     caller already owns the machine. The refusal names neither the address nor
     whether the host resolved, so it cannot be used to map internal DNS names.
 
+    ``ALLOW_PRIVATE_DATABASE_HOSTS`` widens that for network callers to the
+    addresses in ``_PRIVATE_NETWORKS``, for a deployment whose source databases
+    sit on its own network. Cognee's own servers are refused before this rule is
+    reached, so the setting does not open them.
+
     ``ALLOW_DATABASE_INGESTION`` and network egress rules are the controls; these
     checks are the layer underneath for the deployments they do cover.
     """
-    import ipaddress
-
     from cognee.exceptions import CogneeValidationError
     from cognee.modules.operations import is_remote_caller
     from cognee.tasks.web_scraper.ssrf_protection import is_blocked_ip
 
+    private_allowed = _private_database_hosts_allowed()
+
     def not_public() -> CogneeValidationError:
         # Built when raised: a cognee error logs itself on construction.
+        admitted = "public or private-network servers" if private_allowed else "public servers"
         return CogneeValidationError(
-            message="Network callers can ingest only databases on public servers; this "
+            message=f"Network callers can ingest only databases on {admitted}; this "
             "connection string's host is not one. Ingest it with the SDK or CLI instead.",
             name="DatabaseSourceRefused",
+        )
+
+    def admitted_to_network_callers(address: str) -> bool:
+        # A scoped address ("fe80::1%eth0") is parsed without its zone.
+        ip = _canonical_address(ipaddress.ip_address(address.split("%", 1)[0]))
+        return not is_blocked_ip(ip) or (
+            private_allowed and any(ip in network for network in _PRIVATE_NETWORKS)
         )
 
     url = _parse_connection_string(connection_string)
@@ -346,11 +405,7 @@ def _require_foreign_database_server(connection_string: str) -> list[str]:
             "ingested as a source.",
             name="DatabaseSourceRefused",
         )
-    if is_remote_caller() and any(
-        # A scoped address ("fe80::1%eth0") is parsed without its zone.
-        is_blocked_ip(ipaddress.ip_address(address.split("%", 1)[0]))
-        for address in addresses
-    ):
+    if is_remote_caller() and not all(map(admitted_to_network_callers, addresses)):
         raise not_public()
     return addresses
 
@@ -484,8 +539,6 @@ def _same_machine(first: str, second: str, local: frozenset) -> bool:
     which connect to the local machine) and the addresses in ``local`` are one
     machine, this one. An address that does not parse is compared as text.
     """
-    import ipaddress
-
     try:
         a = _canonical_address(ipaddress.ip_address(first))
         b = _canonical_address(ipaddress.ip_address(second))
@@ -515,7 +568,6 @@ def _this_machine_addresses() -> frozenset:
     Linux, and no interface at all on Debian-family hosts, whose ``/etc/hosts``
     maps the hostname to the loopback alias ``127.0.1.1``.
     """
-    import ipaddress
     import socket
 
     try:
