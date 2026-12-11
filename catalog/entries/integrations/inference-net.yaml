@@ -1,0 +1,31 @@
+id: inference-net
+title: Inference.net OpenAI-compatible LLM provider
+kind: integration
+stack: llm-provider
+tags:
+  - inference-net
+  - llm-provider
+  - openai-compatible
+  - deepseek
+  - python
+summary: Connect Cognee to Inference.net's OpenAI-compatible serverless API for knowledge graph extraction and recall.
+what_youll_build: A Cognee remember and recall pipeline powered by open-weight models served on Inference.net via LLM_PROVIDER=custom.
+quickstart: |
+  git clone https://github.com/topoteretes/cognee.git
+  cd cognee
+  uv pip install cognee
+  export LLM_PROVIDER=custom
+  export LLM_MODEL=openai/deepseek-v4.1-flash-1017
+  export LLM_ENDPOINT=https://api.inference.net/v1
+  export LLM_API_KEY=your_inference_net_api_key
+  uv run python examples/guides/inference_net_example.py
+expected_output: |
+  The script prints the configured custom provider, model, and endpoint, ingests
+  three sample documents into an isolated knowledge graph, and outputs a
+  graph-completion recall answer describing how Inference.net integrates with
+  Cognee.
+difficulty: easy
+repo: topoteretes/cognee
+path: examples/guides/inference_net_example.py
+example_path: examples/guides/inference_net_example.py
+docs_url: https://inference.net/docs/getting-started/
