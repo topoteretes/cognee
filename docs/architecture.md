@@ -105,7 +105,7 @@ Support for PDF, CSV, images, audio, video, code files (DOCX/PPTX and other offi
 4. **New Document Processor**: Implement `LoaderInterface` in `cognee/infrastructure/loaders/` and register it in `supported_loaders.py` there
 5. **New Search Type**: Add to `SearchType` enum and implement retriever in `cognee/modules/retrieval/`
 6. **Custom Graph Models**: Define Pydantic models extending `DataPoint` in your code
-7. **Custom Chunker**: Subclass `Chunker` with its own `chunker_id`, add it with `register_chunker(name, cls)` (`cognee/modules/chunking/chunker_registry.py`) and name it in `DEFAULT_CHUNKER`; every call that names no chunker (SDK, CLI, API, cognee's own pipelines) then cuts with it. Register it in every process that reads the setting
+7. **Custom Chunker**: Subclass `Chunker` with its own `chunker_id`, add it with `register_chunker(name, cls)` (`cognee/modules/chunking/chunker_registry.py`) and name it in `DEFAULT_CHUNKER`; every call that names no chunker (SDK, CLI, API, cognee's own pipelines) then cuts with it. To use it for some file types only, register it with `for_types=["text/markdown"]` or map the types in `CHUNKER_BY_TYPE`; other documents keep the default. Register it in every process that reads the setting
 
 ## API Structure
 

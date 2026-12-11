@@ -360,8 +360,11 @@ class _CoveredSessionManager:
     def __init__(self):
         self.entry = types.SimpleNamespace(question="q", answer="a")
 
-    async def get_session(self, *, user_id, session_id=None, formatted=False):
-        return [self.entry]
+    async def get_session(self, **kwargs):
+        raise AssertionError("the no-op precheck must not load QA payloads")
+
+    async def get_qa_count(self, *, user_id, session_id=None):
+        return 1
 
     async def get_agent_trace_count(self, *, user_id, session_id=None):
         return 1
@@ -435,7 +438,7 @@ async def test_persist_precheck_fails_open_to_running_the_pipeline(monkeypatch):
     class BrokenManager:
         is_available = True
 
-        async def get_session(self, **kwargs):
+        async def get_qa_count(self, **kwargs):
             raise RuntimeError("cache down")
 
     sm_module = importlib.import_module("cognee.infrastructure.session.get_session_manager")

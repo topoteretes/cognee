@@ -706,7 +706,6 @@ async def test_public_code_graph_pipeline_accepts_repo_path_payload_with_access_
         AsyncMock(return_value=unified_engine),
     )
     monkeypatch.setattr(add_data_points_module, "index_data_points", AsyncMock())
-    monkeypatch.setattr(add_data_points_module, "index_graph_edges", AsyncMock())
 
     storage_upsert_nodes = AsyncMock()
     storage_upsert_edges = AsyncMock()
@@ -758,7 +757,6 @@ async def test_public_code_graph_pipeline_accepts_repo_path_payload_with_access_
     assert graph_engine.add_edges.await_count == 1
     add_data_points_module.get_unified_engine.assert_not_awaited()
     add_data_points_module.index_data_points.assert_not_awaited()
-    add_data_points_module.index_graph_edges.assert_not_awaited()
     storage_upsert_nodes.assert_not_awaited()
     storage_upsert_edges.assert_not_awaited()
     code_graph_upsert_edges.assert_not_awaited()

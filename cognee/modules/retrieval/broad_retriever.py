@@ -15,6 +15,7 @@ A query runs read-only in SQLite, and the model phrases its result. Code appends
 answer was reached, and the full result when it has more than one row.
 """
 
+import asyncio
 import json
 import math
 import re
@@ -32,6 +33,7 @@ from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.databases.unified import get_unified_engine
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+from cognee.infrastructure.llm.config import get_llm_context_config
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import read_query_prompt
 from cognee.infrastructure.llm.tokenizer.TikToken import TikTokenTokenizer
@@ -49,8 +51,14 @@ logger = get_logger("BroadRetriever")
 # A dataset up to this many tokens is shown to the model whole; a larger one is answered
 # through the record store.
 BROAD_CONTEXT_TOKENS = 30_000
-# The size of the prompt the reading route fills with the parts most similar to the question.
+# The size of the prompt the reading route fills with the parts most similar to the question,
+# when litellm lists no input limit for the configured model.
 BROAD_READING_TOKENS = 12_000
+# The share of the model's input limit the reading route fills when litellm lists one. The
+# rest holds the instructions and the question, and absorbs the difference between this
+# tokenizer's count and the model's own, which for some providers runs more than half as
+# high again.
+BROAD_READING_SHARE = 0.5
 # Megabytes of text held in memory at once while the store is built.
 BROAD_BATCH_MB = 256
 # A dataset holding up to this many megabytes (million characters) of text is loaded into
@@ -347,6 +355,31 @@ def _result_table(columns: list[str], rows: list[tuple], limit: int) -> str:
     return "\n".join(lines)
 
 
+def model_reading_tokens() -> int:
+    """The tokens of text the reading route fills for the configured model:
+    BROAD_READING_SHARE of the input limit litellm lists for it, or BROAD_READING_TOKENS when
+    litellm does not know the model (a self-hosted one, a deployment name) or lists no input
+    limit for it. Blocking: for a provider such as Ollama litellm asks the model's server."""
+    # Imported here, not at module scope: this module is on the ``import cognee`` path and
+    # litellm is half of that import.
+    import litellm
+
+    from cognee.infrastructure.databases.vector.embeddings.input_limit import sane_limit
+
+    config = get_llm_context_config()
+    try:
+        info = litellm.get_model_info(
+            config.llm_model,
+            custom_llm_provider=config.llm_provider or None,
+            api_base=config.llm_endpoint or None,
+        )
+    except Exception:  # litellm raises its own error for a model it has no entry for
+        logger.debug("litellm has no entry for the model %s", config.llm_model, exc_info=True)
+        return BROAD_READING_TOKENS
+    limit = sane_limit(info.get("max_input_tokens"))
+    return int(limit * BROAD_READING_SHARE) if limit else BROAD_READING_TOKENS
+
+
 class BroadRetriever(CompletionRetriever):
     """Answers questions over a whole dataset (counts, totals, lists, lookups).
 
@@ -355,7 +388,10 @@ class BroadRetriever(CompletionRetriever):
     - ``context_tokens``: a dataset up to this size is shown to the model whole; above it,
       the question is answered through the record store.
     - ``reading_tokens``: the size of the prompt the reading route fills with the parts of
-      the text most similar to the question.
+      the text most similar to the question. Unset, it is half of the input limit
+      litellm lists for the configured model, so a model that can read more is given more;
+      12,000 when litellm lists none. Set it when the model's server runs with a smaller
+      context than the model's own (Ollama's ``num_ctx``), which litellm does not see.
     - ``batch_mb``: megabytes of text held in memory at once while the store is built.
     - ``store_mb``: megabytes (million characters) of text the in-memory SQLite store holds
       (default 512). A dataset with up to this much text is loaded whole. A larger one is
@@ -368,18 +404,15 @@ class BroadRetriever(CompletionRetriever):
     def __init__(
         self,
         context_tokens: int = BROAD_CONTEXT_TOKENS,
-        reading_tokens: int = BROAD_READING_TOKENS,
+        reading_tokens: int | None = None,
         batch_mb: float = BROAD_BATCH_MB,
         store_mb: float = BROAD_STORE_MB,
         **kwargs,
     ):
         super().__init__(**kwargs)
-        settings = {
-            "context_tokens": context_tokens,
-            "reading_tokens": reading_tokens,
-            "batch_mb": batch_mb,
-            "store_mb": store_mb,
-        }
+        settings = {"context_tokens": context_tokens, "batch_mb": batch_mb, "store_mb": store_mb}
+        if reading_tokens is not None:  # unset: sized from the model when the text is read
+            settings["reading_tokens"] = reading_tokens
         for name, value in settings.items():
             # bool is an int subclass; True must not pass as 1.
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -604,7 +637,9 @@ class BroadRetriever(CompletionRetriever):
     ) -> BroadContext:
         """Fill one prompt with the chunks most similar to the question: one bounded vector
         search per phrasing, their results merged rank by rank."""
-        limit = max(1, self.reading_tokens // _MIN_CHUNK_TOKENS)
+        # Off the event loop: litellm may ask the model's server for its limit.
+        reading_tokens = self.reading_tokens or await asyncio.to_thread(model_reading_tokens)
+        limit = max(1, reading_tokens // _MIN_CHUNK_TOKENS)
         vector = (await get_unified_engine()).vector
         try:
             ranked = [
@@ -619,13 +654,13 @@ class BroadRetriever(CompletionRetriever):
                 "context_tokens, and it has no chunk embeddings to choose the most relevant "
                 "parts. Raise context_tokens in retriever_specific_config."
             ) from error
-        parts = await store.run(_reading_parts, ranked, self.tokenizer, self.reading_tokens)
+        parts = await store.run(_reading_parts, ranked, self.tokenizer, reading_tokens)
         logger.warning(
             "BROAD cannot read the whole dataset: only the %d chunks most similar to the "
             "question fit reading_tokens (%d). To read more, raise reading_tokens in "
             "retriever_specific_config.",
             len(parts),
-            self.reading_tokens,
+            reading_tokens,
         )
         note = (
             f"(Answered from the {len(parts)} parts of the dataset most similar to the "

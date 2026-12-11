@@ -7,10 +7,11 @@ improve lock, then run in the foreground or detach as one background task.
 
 Two contracts shape everything here. First, the row contract: stages may
 stamp durable facts onto the ``record_operation`` row
-(``StageResult.run_info_stamp``), and stamp readers trust only rows whose
-outcome describes a finished, honest run — so a run with an errored stage
-records ``failed``, a run in which nothing executed records ``noop``, and a
-background run defers the row close to the detached task. Second, the run
+(``StageResult.run_info_stamp``), each only once its own work is done, and the
+row's outcome describes the run honestly — a run with an errored stage records
+``failed`` and keeps the stamps of the stages that completed, a run in which
+nothing executed records ``noop``, and a background run defers the row close
+to the detached task. Second, the run
 fails open: every stage failure is recorded and the next stage still runs —
 except the one ``fatal`` stage, ``persist_session_qa``, where losing session
 Q&A would be data loss: it stops the run and raises, carrying the partial
@@ -72,6 +73,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import send_telemetry
 
 logger = get_logger("improve")
@@ -314,8 +316,8 @@ async def improve(
 
             if result.status == "errored":
                 # A non-fatal errored stage exits this block cleanly; the row
-                # must still say "failed" — conservative: it invalidates any
-                # stamp this run wrote (row contract, module docstring).
+                # must still say "failed". The stamps of the stages that
+                # completed stay valid (row contract, module docstring).
                 operation.set_outcome(OperationOutcome.FAILED)
             elif result.status == "skipped":
                 # Nothing ran: record that truthfully, and keep the stamp-less
@@ -324,7 +326,8 @@ async def improve(
             await release_improve_lock_many(lock_keys)
 
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
-    session_ids = [session_id for session_id in (session_ids or []) if session_id]
+    session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
+
     # The remote path forwards the raw values: a server applies its own env.
     resolved_global_context_index = _resolve_global_context_index(build_global_context_index)
     resolved_review_conflicts = _resolve_review_conflicts(review_conflicts)

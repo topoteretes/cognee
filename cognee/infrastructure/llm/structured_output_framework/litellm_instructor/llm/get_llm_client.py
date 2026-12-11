@@ -291,6 +291,7 @@ def _get_llm_client_cached(cache_key: _LLMClientCacheKey) -> LLMInterface:
             llm_api_key,
             cache_key.model,
             max_completion_tokens,
+            endpoint=cache_key.endpoint,
             instructor_mode=cache_key.instructor_mode,
             transcription_model=cache_key.transcription_model,
             image_transcribe_model=cache_key.image_transcribe_model or None,

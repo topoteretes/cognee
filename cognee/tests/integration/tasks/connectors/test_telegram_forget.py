@@ -115,7 +115,6 @@ async def _environment(tmp_path, monkeypatch, *, index: bool):
             return EmbeddingResult(vectors=[[0.0] * self.get_vector_size() for _ in text], tokens=0)
 
         monkeypatch.setattr(add_data_points_module, "index_data_points", _noop_index)
-        monkeypatch.setattr(add_data_points_module, "index_graph_edges", _noop_index)
         monkeypatch.setattr(LiteLLMEmbeddingEngine, "embed_text", _zero_embed_text)
 
     await cognee.prune.prune_data()

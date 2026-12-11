@@ -2,12 +2,11 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 from cognee.context_global_variables import set_database_global_context_variables
-from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
@@ -46,7 +45,7 @@ from cognee.shared.utils import send_telemetry, telemetry_exception_properties, 
 from cognee.tasks.ingestion import resolve_data_directories
 
 from ..tasks.task import Task
-from .run_tasks_data_item import _source_fields, run_tasks_data_item
+from .run_tasks_data_item import _source_fields, find_pinned_data, run_tasks_data_item
 from .run_tasks_with_telemetry import (
     PIPELINE_RUN_COMPLETED,
     PIPELINE_RUN_ERRORED,
@@ -72,18 +71,6 @@ async def close_run_with_cause(run: AsyncGenerator, cause: Exception) -> None:
         await run.aclose()
     finally:
         _close_cause.reset(token)
-
-
-def writes_durable_before_push(*engines: Any) -> bool:
-    """Whether a run's writes are durable as soon as they are written.
-
-    An engine with ``push_to_s3`` (Ladybug, SQLite) may keep its writes in a
-    local copy of an S3 database until the push after the item loop, so until
-    then they exist in this process alone; its ``needs_push_to_s3`` says so,
-    the same check its ``push_to_s3`` makes. Every such engine must define it:
-    a missing one raises rather than passing writes off as durable.
-    """
-    return not any(engine.needs_push_to_s3() for engine in engines if hasattr(engine, "push_to_s3"))
 
 
 def validated_once(resolve_tasks: Callable[[Any], list[Task]]) -> Callable[[Any], list[Task]]:
@@ -128,6 +115,10 @@ class DataItemRunner:
     progress_state: dict[str, Any] | None = None
     # Awaited when an item ends, however it ended.
     on_item_done: Callable[[], Awaitable[None]] | None = None
+    # The row each pinned DataItem of the run names, read once by ``run_tasks``
+    # (``find_pinned_data``). A shard's items are rows it read itself, judged as
+    # given, or values with no pin, so it has none.
+    pinned_data: dict[UUID, Data] = field(default_factory=dict)
 
     def __post_init__(self):
         self._semaphore = asyncio.Semaphore(self.settings.data_per_batch)
@@ -156,6 +147,7 @@ class DataItemRunner:
                     self.user,
                     run.incremental_loading,
                     run.data_cache,
+                    self.pinned_data,
                     self.progress_state,
                 )
         finally:
@@ -227,6 +219,14 @@ async def run_tasks(
     resolved to different lists still share this run's lifecycle — one run
     record, one database context, one rollback, one terminal status.
 
+    With ``incremental_loading`` or ``data_cache`` an item this pipeline already
+    completed is skipped. A ``Data`` row or a pinned ``DataItem`` is judged by its
+    state when the run starts: the row as given (``run_pipeline_per_dataset``
+    reads them under the dataset lock), a pin as ``find_pinned_data`` read it
+    with all the run's pins. So such an item listed twice is processed once per
+    copy, as copies running at the same time always were, and a change another
+    process makes during the run is not seen.
+
     ``after_run_completed`` is awaited once the run is recorded and reported
     complete, still inside this dataset's database context (cognify uses it
     to compact the vector store, see ``compact_vector_store``). It sits
@@ -280,11 +280,6 @@ async def run_tasks(
         database_ready = False
         run_finished = False
         items_failed = False
-        # Whether this run's writes are durable: the rollback keeps the items the
-        # run completed only then, since a kept item must still be there for the
-        # next process. Set once the dataset's engines are known; becomes true
-        # after the S3 push below where one is needed.
-        writes_durable = False
         async with AsyncExitStack() as stack:
             try:
                 yield PipelineRunStarted(
@@ -307,12 +302,10 @@ async def run_tasks(
                     )
                 )
                 database_ready = True
-                writes_durable = writes_durable_before_push(
-                    await get_graph_engine(), get_relational_engine()
-                )
                 if not isinstance(data, list):
                     data = [data]
 
+                pinned_data = {}
                 if data_cache or incremental_loading:
                     data = await resolve_data_directories(
                         data,
@@ -320,6 +313,7 @@ async def run_tasks(
                         dataset_id=dataset.id,
                         branch=(extras or {}).get("repo_branch"),
                     )
+                    pinned_data = await find_pinned_data(data, dataset.id)
 
                 # Build (item, item_tasks) work pairs: a resolver picks each
                 # item's task list; a plain list applies uniformly. Validate each
@@ -410,6 +404,7 @@ async def run_tasks(
                     user,
                     progress_state=progress_state,
                     on_item_done=_record_item_progress,
+                    pinned_data=pinned_data,
                 )
 
                 # A data item executor may run the items in other processes,
@@ -514,22 +509,6 @@ async def run_tasks(
                     failure.first_error = first_item_error
                     raise failure
 
-                # Flush durable storage BEFORE marking the run complete. If a push
-                # fails it must be treated as a failure of this run (rollback +
-                # PipelineRunErrored), not raised after the run has already been
-                # reported as completed — which would both roll back already-completed
-                # data and emit two contradictory terminal events for one run. Until
-                # the push succeeds the writes are not durable (``writes_durable``),
-                # so a failure up to here rolls back the whole run, stamps included.
-                graph_engine = await get_graph_engine()
-                if hasattr(graph_engine, "push_to_s3"):
-                    await graph_engine.push_to_s3()
-
-                relational_engine = get_relational_engine()
-                if hasattr(relational_engine, "push_to_s3"):
-                    await relational_engine.push_to_s3()
-                writes_durable = True
-
                 await log_pipeline_run_complete(
                     pipeline_run_id,
                     pipeline_id,
@@ -571,7 +550,6 @@ async def run_tasks(
                             data=data,
                             data_ingestion_info=locals().get("results"),
                             error=error,
-                            writes_durable=writes_durable,
                         )
                     except Exception:
                         logger.exception("Rollback errored")

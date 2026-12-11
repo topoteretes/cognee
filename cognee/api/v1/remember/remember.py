@@ -48,6 +48,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 )
 from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.save_data_item_to_storage import (
     local_file_paths_accepted,
@@ -814,9 +815,12 @@ class RememberResult:
         error: Error message if the pipeline failed.
         elapsed_seconds: Wall-clock time from start to completion.
         content_hash: Content hash of the processed data (first item).
-        items_processed: Number of data items processed.
+        items_processed: Number of data items processed in this run. Dataset-wide
+            incremental cognify counts pending rows only; re-remembering fully
+            processed content returns 0.
         items: List of dicts with per-item info (name, content_hash,
-            token_count) for each data item in the pipeline run.
+            token_count) for each data item in the pipeline run. Already-completed
+            rows excluded by incremental cognify are absent; a no-op returns [].
         raw_result: The original cognify() return value (dict of
             dataset_id -> PipelineRunInfo) for advanced inspection.
         improve: The ``ImproveResult`` of the automatic ``improve()`` that
@@ -1176,8 +1180,10 @@ async def remember(
             checked before anything is cached, and the session is bound to
             that dataset. Not supported for ``MemorySource`` imports, which are
             dataset-name based.
-        session_id: Optional session ID. When set, stores data in the
-            session cache instead of the permanent graph.
+        session_id: Optional session ID. When set to a non-blank id, stores data in
+            the session cache instead of the permanent graph. An empty or blank value
+            means no session, the same as ``None``; surrounding spaces are removed. A
+            value that is not a string raises ``CogneeValidationError``.
         chunk_size: Max tokens per chunk. Auto-calculated when *None*.
         chunker: Text chunking strategy. None uses the chunker DEFAULT_CHUNKER
                  names (TextChunker when unset).
@@ -1260,8 +1266,12 @@ async def remember(
         ``{dataset_name: RememberResult}`` when a presort report is applied.
         Print a ``RememberResult`` for a summary, await it to block until
         background processing finishes, or inspect ``.status``,
-        ``.dataset_id``, ``.items`` (per-item ids for ``forget(data_id=...)``),
-        ``.improve``, etc.
+        ``.dataset_id``, ``.items`` (ids of this run's items, usable with
+        ``forget(data_id=...)``), ``.improve``, etc. Dataset-wide incremental
+        processing omits already-completed content: re-remembering it can return
+        ``items == []`` and ``items_processed == 0`` on a successful run. Retain
+        earlier item ids or query the dataset when addressing existing content.
+        Background start payloads and progress totals also cover pending rows only.
 
     Example::
 
@@ -1283,6 +1293,8 @@ async def remember(
     from cognee.shared.graph_model_utils import resolve_graph_model
     from cognee.shared.utils import send_telemetry
 
+    # Before any branch reads it: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     drop_deprecated_temporal_cognify(kwargs)
     # A graph_model schema is checked here, before add() stores anything: in background
     # mode add() and cognify() run after this call returns. cognify() still receives the

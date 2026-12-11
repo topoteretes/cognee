@@ -135,6 +135,17 @@ def _record_task_error(dataset: str, error: str) -> None:
     bucket.append((datetime.now(timezone.utc).isoformat(), error))
 
 
+def _with_task_errors(text: str, dataset: str) -> str:
+    """Append the dataset's recorded background task errors, newest first."""
+    dataset_errors = _task_errors.get(dataset, [])
+    if not dataset_errors:
+        return text
+    error_lines = ["\n\nBackground task errors:"]
+    for ts, err in sorted(dataset_errors, reverse=True):
+        error_lines.append(f"  [{ts}] {err}")
+    return text + "\n".join(error_lines)
+
+
 def _transport_security_kwargs(host: str) -> dict:
     """Build the Host/Origin guard kwargs for mcp.http_app() from env and bind host.
 
@@ -628,7 +639,10 @@ async def recall(
         query_facts, explore, traverse, find_path, impact_analysis, insights,
         architecture, delta, capabilities, search, neighbors, subgraph, flows,
         hubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the
-        query text. Most operations take exact node names/IDs or structured
+        query text. If an 'explore' name matches several nodes, the result
+        lists them as candidates (id, name, kind, file, repo; the 10 most
+        referenced, or every one with "all_candidates": true); call again with
+        {"operation": "explore", "id": <the id you meant>}. Most operations take exact node names/IDs or structured
         filters; search and ask take natural-language text.
     include_references : bool
         Show the ids `forget` needs to delete one stored item. Use it when
@@ -697,7 +711,9 @@ async def recall(
                 not task.done() and (not dataset_list or dataset in dataset_list)
                 for task, dataset in _background_task_datasets.items()
             )
-            if not items and queued:
+            # An ambiguous name is answered: no indexing hint, no diagnostics.
+            ambiguous = empty_state is not None and empty_state.state == "ambiguous"
+            if not items and queued and not ambiguous:
                 empty_state = RecallState("indexing")
             elif not items and empty_state is None:
                 try:
@@ -766,7 +782,11 @@ async def code_search(
     memory. Choose an operation and pass its operation-specific fields in
     ``arguments``. For example, use operation="query_facts" with
     arguments={"kinds": ["module", "symbol"], "limit": 100}, or
-    operation="impact_analysis" with arguments={"seeds": ["UserService"]}.
+    operation="impact_analysis" with arguments={"targets": ["UserService"]}.
+    If an "explore" name matches several nodes, the result lists them as
+    candidates (id, name, kind, file, repo; the 10 most referenced, or every
+    one with "all_candidates": true); call again with
+    operation="explore" and arguments={"id": <the id you meant>}.
     For a question in plain words ("how does checkout work?"), use
     operation="ask" with the question as ``query``: it returns matching
     symbols, entry-point flows, their neighbourhood and file:line citations.
@@ -1064,32 +1084,25 @@ async def cognify_status(
     - Use `pipelines` to restrict to specific pipeline names
     - Status information includes job progress, execution time, and completion status
     - The status is returned in string format for easy reading
-    - In API mode the dataset id is resolved over HTTP and status is read
-      from the server's `GET /api/v1/datasets/status` endpoint
+    - The dataset name is resolved among the datasets the caller can read.
+      In API mode, and in Cloud mode (serve URL), status is read from the
+      server's `GET /api/v1/datasets/status` endpoint
     """
     dataset_name = dataset_name or _agent_scoped_default_dataset()
     with redirect_stdout(sys.stderr):
         try:
-            if cognee_client.use_api:
-                # API mode: resolve the dataset id over HTTP (no local cognee
-                # instance exists in this process) before querying status.
-                datasets = await cognee_client.list_datasets()
-                dataset_id = next(
-                    (d["id"] for d in datasets if d.get("name") == dataset_name), None
-                )
-                if dataset_id is None:
-                    return [
-                        types.TextContent(
-                            type="text",
-                            text=f"❌ Dataset '{dataset_name}' not found via API",
-                        )
-                    ]
-            else:
-                from cognee.modules.data.methods.get_unique_dataset_id import get_unique_dataset_id
-                from cognee.modules.users.methods import get_default_user
-
-                user = await get_default_user()
-                dataset_id = await get_unique_dataset_id(dataset_name, user)
+            # Resolve the name among the datasets the caller can read. Every
+            # mode does it this way: in API and Cloud (serve URL) mode there is
+            # no local database to derive the id from.
+            datasets = await cognee_client.list_datasets()
+            dataset_id = next((d["id"] for d in datasets if d.get("name") == dataset_name), None)
+            if dataset_id is None:
+                # A background remember creates the dataset only when it runs.
+                if dataset_name in _background_task_datasets.values():
+                    text = f"⏳ Dataset '{dataset_name}' has no status yet: its remember is queued"
+                else:
+                    text = f"❌ Dataset '{dataset_name}' not found"
+                return [types.TextContent(type="text", text=_with_task_errors(text, dataset_name))]
 
             requested_pipelines = list(dict.fromkeys(pipelines or ["cognify_pipeline"]))
 
@@ -1106,29 +1119,16 @@ async def cognify_status(
                     if str(dataset_id) in pipeline_status:
                         status[str(dataset_id)][pipeline_name] = pipeline_status[str(dataset_id)]
 
-            # Append any background task errors
-            status_text = str(status)
-            dataset_errors = _task_errors.get(dataset_name, [])
-            if dataset_errors:
-                error_lines = ["\n\nBackground task errors:"]
-                for ts, err in sorted(dataset_errors, reverse=True):
-                    error_lines.append(f"  [{ts}] {err}")
-                status_text += "\n".join(error_lines)
-
-            return [types.TextContent(type="text", text=status_text)]
+            return [
+                types.TextContent(type="text", text=_with_task_errors(str(status), dataset_name))
+            ]
         except NotImplementedError:
             error_msg = "❌ Pipeline status is not available in API mode"
             logger.error(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
         except Exception as e:
-            error_msg = f"❌ Failed to get cognify status: {e!s}"
             # Still report background errors even if pipeline status fails
-            dataset_errors = _task_errors.get(dataset_name, [])
-            if dataset_errors:
-                error_lines = ["\n\nBackground task errors:"]
-                for ts, err in sorted(dataset_errors, reverse=True):
-                    error_lines.append(f"  [{ts}] {err}")
-                error_msg += "\n".join(error_lines)
+            error_msg = _with_task_errors(f"❌ Failed to get cognify status: {e!s}", dataset_name)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
 
