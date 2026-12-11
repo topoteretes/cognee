@@ -310,8 +310,7 @@ async def apply_all_migrations(
     Relational goes first because it owns the tables the data chain (and its own
     bookkeeping) live in. The single place the full upgrade sequence lives, so
     startup AND the CLI ``upgrade`` share identical behavior and one lock
-    (run_database_migrations does not lock itself — see ``migration_lock``). Last,
-    dlt staging written before it was keyed by dataset id is deleted. Returns the
+    (run_database_migrations does not lock itself — see ``migration_lock``). Returns the
     runner's per-database summaries. Does NOT apply the ENABLE_AUTO_MIGRATIONS
     gate or the once-per-process guard — those belong to ``run_migrations``;
     the CLI must migrate even when automatic migrations are disabled.
@@ -334,25 +333,7 @@ async def apply_all_migrations(
             await get_relational_engine().create_database(script_location)
 
         summaries = await run_database_migrations(data_target)
-        await _drop_name_keyed_dlt_staging()
         return summaries
-
-
-async def _drop_name_keyed_dlt_staging() -> None:
-    """Delete dlt staging written before it was keyed by dataset id (it mixed the rows of
-    same-named datasets of different owners). Under the migration lock, so no process of
-    this release is staging yet. A failure is logged and the next upgrade tries again: a
-    leftover that cannot be deleted now (a session of the previous release still holds
-    the database) must not keep the databases from being used."""
-    from cognee.tasks.ingestion.ingest_dlt_source import drop_name_keyed_dlt_staging
-
-    try:
-        await drop_name_keyed_dlt_staging()
-    except Exception:
-        logger.exception(
-            "Could not delete dlt staging written before staging was keyed by dataset id; "
-            "the next start or `cognee-cli upgrade` tries again."
-        )
 
 
 async def revert_all_migrations(

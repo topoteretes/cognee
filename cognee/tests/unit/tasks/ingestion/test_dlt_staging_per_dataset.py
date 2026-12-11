@@ -159,8 +159,8 @@ async def test_a_drop_queued_behind_its_datasets_run_holds_no_pipeline(
 
 @pytest.mark.asyncio
 async def test_staging_written_under_the_dataset_name_is_never_read(staging, tmp_path):
-    """After the upgrade the name-keyed staging stays on disk, untouched and unread: a sync
-    stages under the id and reads back only what it staged there."""
+    """Name-keyed staging still on disk is untouched and unread: a sync stages under the id
+    and reads back only what it staged there."""
     import sqlite3
 
     legacy = tmp_path / "dlt_database_main_dataset__main_dataset"
@@ -191,61 +191,3 @@ async def test_staging_without_a_dataset_id_is_refused(staging, tmp_path, datase
             _customers([{"id": 1, "name": "Alice"}]), "main_dataset", dataset_id
         )
     assert not list(tmp_path.glob("dlt_database_*"))
-
-
-@pytest.mark.asyncio
-async def test_the_upgrade_deletes_name_keyed_staging_and_keeps_id_keyed(
-    staging, tmp_path, monkeypatch
-):
-    """Staging keyed by dataset name mixed owners, so the upgrade deletes all of it, with
-    the pipelines that loaded into it. Staging keyed by id keeps its rows and its cursor."""
-    dlt = pytest.importorskip("dlt")
-    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
-    emitted: list = []
-
-    async def sync():
-        rows = await ingest.ingest_dlt_source(
-            _cursor_source(dlt, emitted),
-            "main_dataset",
-            ALICE,
-            primary_key="id",
-            write_disposition="merge",
-            max_rows_per_table=0,
-        )
-        return [row.row_data["id"] for row in rows]
-
-    assert await sync() == ["1"]
-    kept_files = {path.name for path in tmp_path.glob("dlt_database_*")}
-    assert kept_files, "the id-keyed staging files"
-    name_keyed = [
-        "dlt_database_main_dataset",
-        "dlt_database_main_dataset__main_dataset",
-        "dlt_database_main_dataset__main_dataset_staging",
-        "dlt_database_team_a__b__team_a_b",
-        f"dlt_database_{ALICE.hex}_more",  # a dataset name that starts like an id
-    ]
-    for name in name_keyed + ["cognee_db", "notes_dlt_database_x"]:
-        (tmp_path / name).write_bytes(b"")
-    pipelines = tmp_path / "pipelines"
-    states = {
-        "ingest_dlt_source": b'{"pipeline_name": "ingest_dlt_source", "destination_name": null}',
-        "ingest_dlt_0123": b'{"pipeline_name": "ingest_dlt_0123", "dataset_name": "main_dataset"}',
-        "ingest_dlt_not_a_state": b"[]",
-        "host_pipeline": b'{"pipeline_name": "host_pipeline", "destination_name": null}',
-    }
-    for name, state in states.items():
-        (pipelines / name).mkdir(parents=True)
-        (pipelines / name / "state.json").write_bytes(state)
-
-    deleted = await ingest.drop_name_keyed_dlt_staging()
-
-    assert sorted(deleted) == sorted(name_keyed + ["ingest_dlt_source", "ingest_dlt_0123"])
-    assert {path.name for path in tmp_path.glob("dlt_database_*")} == kept_files
-    assert (tmp_path / "cognee_db").exists() and (tmp_path / "notes_dlt_database_x").exists()
-    assert sorted(path.name for path in pipelines.iterdir()) == sorted(
-        ["host_pipeline", "ingest_dlt_not_a_state", pipeline_name_for_scope("pages", ALICE)]
-    )
-    # The id-keyed dataset still has its rows and its cursor, and a second run finds nothing.
-    assert await sync() == ["1"]
-    assert emitted == ["full"]
-    assert await ingest.drop_name_keyed_dlt_staging() == []
