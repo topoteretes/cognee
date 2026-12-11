@@ -50,6 +50,7 @@ from cognee.modules.users.models import User
 from cognee.shared.data_models import KnowledgeGraph
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+from cognee.tasks.code_graph.cluster import SCOPED_DATA_IDS
 from cognee.tasks.code_graph.code_files import get_code_file_tasks
 from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
 from cognee.tasks.code_graph.config import (
@@ -620,6 +621,12 @@ async def cognify(
                  the selected rows: a selection of code files and code repositories
                  only runs no LLM or embedding connection test and, with the
                  ``gliner_demo`` extractor, installs no runtime.
+                 Code repositories of one dataset are extracted together: a run over
+                 some of them rebuilds up to five others with them, so the links
+                 between them stay current. With more than five others it builds
+                 only its own and, once they are built, marks the rest as pending;
+                 the links between repositories are then refreshed by the next
+                 cognify() of the whole dataset.
         **kwargs: Extra arguments forwarded to the extraction step of the standard route
                  (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 
@@ -1091,6 +1098,15 @@ async def cognify(
                 )
             }
 
+        run_extras = {"graph_extractor": resolved_extractor}
+        if data is not None:
+            # The CODE_REPO route bounds what a run over selected data rebuilds of the
+            # dataset's other repositories (see cluster.load_dataset_cluster). As text:
+            # a run's extras go to its workers as JSON.
+            run_extras[SCOPED_DATA_IDS] = [
+                str(item.id if isinstance(item, Data) else item) for item in data
+            ]
+
         try:
             # One executor call drives both runs (see
             # cognee.modules.cognify.memory_pipelines): blocking mode still
@@ -1114,7 +1130,7 @@ async def cognify(
                 embedding_config=embedding_config,
                 data_cache=data_cache,
                 data_item_executor=data_item_executor,
-                extras={"graph_extractor": resolved_extractor},
+                extras=run_extras,
                 # Reconcile the structure document sources describe, also when an
                 # item failed: one bad page must not freeze the tree of the rest.
                 after_items_ran=reconcile_document_structure,

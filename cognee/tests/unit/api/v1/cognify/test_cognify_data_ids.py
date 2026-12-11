@@ -71,6 +71,24 @@ async def test_selected_data_is_one_cognify_run_over_those_rows():
 
 
 @pytest.mark.asyncio
+async def test_only_a_run_over_selected_data_names_its_rows_to_the_code_repo_route():
+    """The route bounds what such a run rebuilds of the dataset's other repositories."""
+    from cognee.modules.data.models import Data
+
+    async def run_only(**_kwargs):
+        return {}
+
+    row = Data(id=uuid4(), name="repo")
+    _result, by_row, _runtime = await _cognify(data=[row], extractor="llm", execute_run=run_only)
+    _result, by_id, _runtime = await _cognify(data=[row.id], extractor="llm", execute_run=run_only)
+    _result, whole, _runtime = await _cognify(extractor="llm")
+
+    assert by_row.await_args.kwargs["extras"]["scoped_data_ids"] == [str(row.id)]
+    assert by_id.await_args.kwargs["extras"]["scoped_data_ids"] == [str(row.id)]
+    assert "scoped_data_ids" not in whole.await_args.kwargs["extras"]
+
+
+@pytest.mark.asyncio
 async def test_a_raw_error_of_the_run_is_wrapped_unless_raw_errors_are_asked_for():
     """GitHub sync relies on this: its per-repository catch sees a cognee error."""
     from cognee.modules.pipelines.exceptions import CognifyFailedError
