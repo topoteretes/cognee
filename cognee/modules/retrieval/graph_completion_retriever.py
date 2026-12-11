@@ -36,7 +36,11 @@ from cognee.modules.retrieval.utils.merge_results import (
     edge_identity,
     merge_ranked,
 )
-from cognee.modules.retrieval.utils.resolved_context import user_resolution_scope
+from cognee.modules.retrieval.utils.resolved_context import (
+    explanation_texts,
+    read_user_explanations,
+    user_resolution_scope,
+)
 from cognee.modules.retrieval.utils.used_graph_elements import (
     extract_from_edges,
     is_edge_list,
@@ -205,7 +209,7 @@ class GraphCompletionRetriever(BaseRetriever):
         Converts retrieved graph edges into a human-readable string format.
 
         Renders the triplets, then appends the conflicts stored for the chunks
-        behind them. Subclasses override ``render_edges``, never this method, so
+        behind them and the user explanations covering them. Subclasses override ``render_edges``, never this method, so
         the conflict block is appended exactly once however the edges are rendered.
 
         Parameters:
@@ -219,32 +223,31 @@ class GraphCompletionRetriever(BaseRetriever):
             - str: A formatted string representation of the nodes and their connections.
         """
         rendered = await self.render_edges(retrieved_edges)
-        conflicts = await self._chunk_conflicts_block(retrieved_edges)
+        conflicts = await self._conflicts_block(retrieved_edges)
         return "\n\n".join(section for section in (rendered, conflicts) if section)
 
     async def render_edges(self, retrieved_edges: list) -> str:
         """The triplet rendering itself: the one step a subclass may replace."""
         return await resolve_edges_to_text(retrieved_edges)
 
-    async def _chunk_conflicts_block(self, edges: list[Edge]) -> str:
-        """Conflicts stored for the chunks behind these triplets, as a trailing block.
+    async def _conflicts_block(self, edges: list[Edge]) -> str:
+        """Conflicts stored for the chunks behind these triplets, and the user explanations
+        covering their facts, as a trailing block.
 
-        The guard covers the id collection too, not just the I/O: subclasses in
-        this family hand ``resolve_edges_to_text`` shapes other than a flat list
-        of ``Edge``, and an additive block must never fail the search.
+        An explanation is a user decision, so reading it fails the search as reading a
+        choice does. Only the chunk conflicts are additive: their guard covers the id
+        collection too, not just the I/O, and they must never fail the search.
         """
+        engine = self._unified_engine or await get_unified_engine()
+        explanations = explanation_texts(await read_user_explanations(engine.graph), edges)
         try:
             chunk_ids = _document_chunk_ids(edges)
-            if not chunk_ids:
-                return ""
-            engine = self._unified_engine or await get_unified_engine()
-            chunks = await get_chunk_conflicts(engine.graph, chunk_ids)
-            return format_conflicts(
-                text for chunk in chunks.values() for text in chunk.conflicts.values()
-            )
+            chunks = await get_chunk_conflicts(engine.graph, chunk_ids) if chunk_ids else {}
+            texts = [text for chunk in chunks.values() for text in chunk.conflicts.values()]
         except Exception:
-            logger.warning("Could not read graph context conflicts", exc_info=True)
-            return ""
+            logger.warning("Could not read chunk conflicts for graph context", exc_info=True)
+            texts = []
+        return format_conflicts([*texts, *explanations])
 
     async def get_triplets(
         self,

@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -668,3 +669,156 @@ async def test_each_chunk_extraction_call_sees_only_its_own_chunk_id(mock_integr
 
     assert seen == {chunk.text: chunk.id for chunk in chunks}
     assert current_chunk_id.get() is None
+
+
+async def _sent_kwargs(effort, model="openai/gpt-5-mini", **call_kwargs):
+    """The kwargs extract_content_graph passes to the LLM with the setting at ``effort``."""
+    from cognee.infrastructure.llm.config import get_llm_config
+
+    ecg = importlib.import_module(
+        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
+    )
+    config = get_llm_config().model_copy(
+        update={"graph_extraction_reasoning_effort": effort, "llm_model": model}
+    )
+    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
+    with (
+        patch.object(ecg, "get_llm_context_config", return_value=config),
+        patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
+    ):
+        await ecg.extract_content_graph("text", KnowledgeGraph, **call_kwargs)
+    return llm.call_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_prompt", [None, "MINE"])
+async def test_graph_extraction_reasoning_effort_is_sent_when_set(custom_prompt):
+    sent = await _sent_kwargs("low", custom_prompt=custom_prompt)
+    assert sent["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_graph_extraction_reasoning_effort_unset_sends_nothing():
+    assert "reasoning_effort" not in await _sent_kwargs("")
+
+
+@pytest.mark.asyncio
+async def test_graph_extraction_reasoning_effort_call_kwarg_wins():
+    sent = await _sent_kwargs("low", reasoning_effort="high")
+    assert sent["reasoning_effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_graph_extraction_reasoning_effort_is_sent_whatever_the_model():
+    # Not dropped for a model that rejects it: the call fails loudly instead.
+    sent = await _sent_kwargs("low", model="openai/gpt-4o-mini")
+    assert sent["reasoning_effort"] == "low"
+
+
+async def _extract_on_rejecting_model(effort, **call_kwargs):
+    """Run a real (never sent) extraction call on gpt-4o-mini, which takes no reasoning_effort."""
+    from cognee.context_global_variables import llm_config as llm_config_ctx
+    from cognee.infrastructure.llm.config import LLMConfig
+    from cognee.infrastructure.llm.extraction import extract_content_graph
+
+    config = LLMConfig(
+        llm_provider="openai",
+        llm_model="openai/gpt-4o-mini",
+        llm_api_key="test-key",
+        llm_endpoint="",
+        llm_extraction_model="",
+        fallback_model="",
+        llm_args={},
+        structured_output_framework="litellm_native",
+        graph_extraction_reasoning_effort=effort,
+    )
+    token = llm_config_ctx.set(config)
+    try:
+        # A retried call would wait at least 8 seconds: the timeout proves it fails at once.
+        await asyncio.wait_for(
+            extract_content_graph("text", KnowledgeGraph, **call_kwargs), timeout=5
+        )
+    finally:
+        llm_config_ctx.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_graph_extraction_reasoning_effort_rejected_by_model_names_the_setting():
+    from cognee.infrastructure.llm.exceptions import GraphExtractionReasoningEffortError
+
+    with pytest.raises(GraphExtractionReasoningEffortError) as raised:
+        await _extract_on_rejecting_model("low")
+
+    message = str(raised.value)
+    assert "GRAPH_EXTRACTION_REASONING_EFFORT='low'" in message
+    assert "openai/gpt-4o-mini" in message
+    assert "Unset GRAPH_EXTRACTION_REASONING_EFFORT" in message
+
+
+@pytest.mark.asyncio
+async def test_reasoning_effort_kwarg_rejected_by_model_keeps_litellm_error():
+    # The setting is not the cause, so its error must not be blamed.
+    import litellm
+
+    with pytest.raises(litellm.exceptions.UnsupportedParamsError):
+        await _extract_on_rejecting_model("", reasoning_effort="low")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort, raises", [("low", True), ("", False)])
+async def test_graph_extraction_reasoning_effort_is_rejected_under_baml(effort, raises):
+    # BAML takes no per-call arguments: the setting would be dropped without a word.
+    from cognee.infrastructure.llm.config import get_llm_config
+    from cognee.infrastructure.llm.exceptions import GraphExtractionReasoningEffortBamlError
+
+    ecg = importlib.import_module(
+        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
+    )
+    # model_copy skips model_post_init, which needs the baml extra installed.
+    config = get_llm_config().model_copy(
+        update={"graph_extraction_reasoning_effort": effort, "structured_output_framework": "baml"}
+    )
+    llm = AsyncMock(return_value=KnowledgeGraph(nodes=[], edges=[]))
+    with (
+        patch.object(ecg, "get_llm_context_config", return_value=config),
+        patch.object(ecg, "get_llm_config", return_value=config),
+        patch.object(ecg.LLMGateway, "acreate_structured_output", llm),
+    ):
+        if raises:
+            with pytest.raises(GraphExtractionReasoningEffortBamlError) as raised:
+                await ecg.extract_content_graph("text", KnowledgeGraph)
+            assert "GRAPH_EXTRACTION_REASONING_EFFORT='low'" in str(raised.value)
+            assert 'STRUCTURED_OUTPUT_FRAMEWORK="baml"' in str(raised.value)
+            llm.assert_not_called()
+        else:
+            await ecg.extract_content_graph("text", KnowledgeGraph)
+            llm.assert_called_once()
+
+
+def test_graph_extraction_reasoning_effort_rejects_unknown_value(monkeypatch):
+    from pydantic import ValidationError
+
+    from cognee.infrastructure.llm.config import LLMConfig
+
+    monkeypatch.setenv("GRAPH_EXTRACTION_REASONING_EFFORT", "lwo")
+    with pytest.raises(ValidationError):
+        LLMConfig()
+
+
+def test_graph_extraction_reasoning_effort_reads_env(monkeypatch):
+    from cognee.infrastructure.llm.config import LLMConfig
+
+    monkeypatch.setenv("GRAPH_EXTRACTION_REASONING_EFFORT", "low")
+    assert LLMConfig().graph_extraction_reasoning_effort == "low"
+    monkeypatch.delenv("GRAPH_EXTRACTION_REASONING_EFFORT")
+    assert LLMConfig().graph_extraction_reasoning_effort == ""
+
+
+@pytest.mark.parametrize("value, expected", [(" Low ", "low"), ("HIGH", "high"), ("  ", "")])
+def test_graph_extraction_reasoning_effort_ignores_case_and_whitespace(
+    monkeypatch, value, expected
+):
+    from cognee.infrastructure.llm.config import LLMConfig
+
+    monkeypatch.setenv("GRAPH_EXTRACTION_REASONING_EFFORT", value)
+    assert LLMConfig().graph_extraction_reasoning_effort == expected

@@ -52,6 +52,17 @@ logger = get_logger()
 READ_TIMEOUT_SECONDS = 30.0
 
 
+def _status_values(tree: Any) -> Any:
+    """Replace the SDK's ``PipelineRunStatus`` members with their string values.
+
+    API mode receives these values as strings over HTTP. Direct mode returns the
+    same form, so callers such as ``classify_recall_state`` see one shape.
+    """
+    if isinstance(tree, dict):
+        return {key: _status_values(value) for key, value in tree.items()}
+    return getattr(tree, "value", tree)
+
+
 def _default_recall_system_prompt() -> str | None:
     """Return the server-side default synthesis prompt for recall, if configured.
 
@@ -624,15 +635,17 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: the lookup the status endpoint uses, so the deprecated
-            # code_graph_pipeline alias and the cognify_pipeline default for an
-            # empty name behave as in API mode.
-            from cognee.api.v1.datasets.datasets import datasets
-
+            # Direct mode: the SDK reads the local store, or the remote
+            # instance when the server was started with a serve URL. It is the
+            # lookup the status endpoint uses, so the deprecated
+            # code_graph_pipeline alias behaves as in API mode. No name
+            # means the SDK default, as API mode leaves it to the server.
+            # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
-                return await datasets.get_status(
-                    dataset_ids, [pipeline_name] if pipeline_name else None
+                status = await self.cognee.datasets.get_status(
+                    [UUID(str(d)) for d in dataset_ids], [pipeline_name] if pipeline_name else None
                 )
+            return _status_values(status)
 
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """
@@ -664,13 +677,10 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.data.methods import get_datasets
-            from cognee.modules.users.methods import get_default_user
-
+            # Direct mode: every dataset the default user can read, as in API
+            # mode. The SDK routes to the remote instance under a serve URL.
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
-                datasets = await get_datasets(user.id)
+                datasets = await self.cognee.datasets.list_datasets()
                 return [
                     {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
                     for d in datasets
@@ -934,18 +944,17 @@ class CogneeClient:
         # cognify_pipeline, and the server answers that deprecated name with the
         # same cognify run, so asking for both would count one build twice.
         pipelines = ["add_pipeline", "cognify_pipeline"]
+        hop = remaining()
+        visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
+        selected = (
+            visible
+            if not datasets
+            else [d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets]
+        )
+        if not selected:
+            return RecallState("none")
+
         if self.use_api:
-            hop = remaining()
-            visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
-            selected = (
-                visible
-                if not datasets
-                else [
-                    d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
-                ]
-            )
-            if not selected:
-                return RecallState("none")
             params = [("dataset", str(d["id"])) for d in selected]
             params.extend(("pipeline", pipeline) for pipeline in pipelines)
             response = await self.client.get(
@@ -957,20 +966,12 @@ class CogneeClient:
             response.raise_for_status()
             return classify_recall_state(response.json())
 
-        from cognee.modules.data.methods import get_authorized_existing_datasets
-        from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_progress
-        from cognee.modules.users.methods import get_default_user
-
-        user = await get_default_user()
-        selected = await get_authorized_existing_datasets(datasets, "read", user)
-        if not selected:
-            return RecallState("none")
-        ids = [dataset.id for dataset in selected]
-        progress = {str(dataset.id): {} for dataset in selected}
-        for pipeline in pipelines:
-            for dataset_id, run in (await get_pipeline_progress(ids, pipeline)).items():
-                progress[str(dataset_id)][pipeline] = run
-        return classify_recall_state(progress)
+        # Direct mode: the SDK reads the local store, or the remote instance
+        # when the server was started with a serve URL.
+        progress = await self.cognee.datasets.get_progress(
+            [UUID(d["id"]) for d in selected], pipelines
+        )
+        return classify_recall_state(_status_values(progress))
 
     async def recall(
         self,
