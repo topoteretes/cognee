@@ -54,7 +54,7 @@ class RecallPayloadDTO(InDTO):
     query: str = Field(
         ...,
         examples=["What is in the document?"],
-        description="The question to answer. Required; there is no default query.",
+        description="The question to answer. Required and must contain non-whitespace text.",
     )
     system_prompt: str | None = Field(
         default="Answer the question using the provided context. Be as brief as possible."
@@ -306,11 +306,18 @@ def get_recall_router() -> APIRouter:
           'always'.
 
         ## Error Codes
+        - **400 Bad Request**: Query is empty or contains only whitespace
         - **402/403/404/409/422**: Cognee errors (payment required, permission
           denied, missing user, session-dataset conflict, prerequisites not met) return their own
           status code and message via the global error handler
         - **409 Conflict**: Unexpected non-Cognee error during recall
         """
+        if not payload.query.strip():
+            return JSONResponse(
+                status_code=400,
+                content={"error": "Query must contain non-whitespace text."},
+            )
+
         send_telemetry(
             "Recall API Endpoint Invoked",
             user,
