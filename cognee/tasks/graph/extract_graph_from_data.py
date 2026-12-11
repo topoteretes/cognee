@@ -10,6 +10,7 @@ from cognee.infrastructure.llm.extraction import extract_content_graph
 from cognee.infrastructure.llm.pipeline_stage import pipeline_stage
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.engine.utils.temporal_hints import (
+    TemporalHints,
     chunk_temporal_hints,
     document_temporal_hints,
 )
@@ -63,7 +64,7 @@ def _remove_duplicate_extracted_nodes_by_id(
             extracted_graph.nodes = list(nodes_by_id.values())
 
 
-def _temporal_hints_for(data_chunks: list) -> list[list[str]]:
+def _temporal_hints_for(data_chunks: list) -> list[TemporalHints]:
     """The date hints extraction renders for each chunk of ``data_chunks``.
 
     The pipeline's chunker attaches them per document (``attach_temporal_hints``),
@@ -81,9 +82,9 @@ def _temporal_hints_for(data_chunks: list) -> list[list[str]]:
     computed: list = list(attached)
     for indexes in by_document.values():
         hints = document_temporal_hints([data_chunks[index].text for index in indexes])
-        for index, lines in zip(indexes, hints):
+        for index, chunk_hints in zip(indexes, hints):
             if computed[index] is None:
-                computed[index] = lines
+                computed[index] = chunk_hints
     return computed
 
 
