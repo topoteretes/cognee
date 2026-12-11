@@ -683,7 +683,7 @@ def _scoped_ctx(env, rows):
 
 @pytest.mark.asyncio
 async def test_a_scoped_run_in_a_large_dataset_extracts_only_its_own_rows(large_dataset):
-    """Past CLUSTER_INLINE_REBUILD_LIMIT other repositories, cognify(data_ids=...)
+    """Past CLUSTER_INLINE_REBUILD_LIMIT other repositories, cognify(data=...)
     builds its rows now and leaves the rest to the next cognify() of the dataset."""
     env = large_dataset
     env.snapshot_mock.return_value = None  # one selected repository: no cluster to snapshot

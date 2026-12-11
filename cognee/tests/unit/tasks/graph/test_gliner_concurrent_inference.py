@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cognee.shared import container_limits
 from cognee.tasks.graph.gliner_demo import extractor as extractor_module
 
 # Captured at import, before the directory's autouse fixture pins one thread.
@@ -123,8 +124,8 @@ def cgroup(tmp_path, monkeypatch):
     """
     root = tmp_path / "sys_fs_cgroup"
     proc = tmp_path / "proc_self_cgroup"
-    monkeypatch.setattr(extractor_module, "CGROUP_ROOT", root)
-    monkeypatch.setattr(extractor_module, "PROC_SELF_CGROUP", proc)
+    monkeypatch.setattr(container_limits, "CGROUP_ROOT", root)
+    monkeypatch.setattr(container_limits, "PROC_SELF_CGROUP", proc)
     proc.write_text("0::/\n")
 
     def write(name: str, value: str):
@@ -256,17 +257,17 @@ def test_several_threads_share_one_pool(monkeypatch):
 
 def test_no_cgroup_files_means_no_container_limits(cgroup):
     """Linux outside a container: the files exist but hold no limit, or are absent."""
-    assert extractor_module.container_cpu_limit() is None
-    assert extractor_module.container_memory_free() is None
+    assert container_limits.container_cpu_limit() is None
+    assert container_limits.container_memory_free() is None
 
 
 def test_no_proc_self_cgroup_means_no_container_limits(cgroup):
     """macOS and Windows have no /proc/self/cgroup, so there is nothing to read."""
-    extractor_module.PROC_SELF_CGROUP.unlink()
+    container_limits.PROC_SELF_CGROUP.unlink()
     cgroup("cpu.max", "200000 100000")  # never consulted without a cgroup path
-    assert extractor_module._cgroup_dirs("cpu") == []
-    assert extractor_module.container_cpu_limit() is None
-    assert extractor_module.container_memory_free() is None
+    assert container_limits._cgroup_dirs("cpu") == []
+    assert container_limits.container_cpu_limit() is None
+    assert container_limits.container_memory_free() is None
 
 
 @pytest.mark.parametrize(
@@ -284,7 +285,7 @@ def test_container_cpu_quota(cgroup, files, expected):
         cgroup.process("3:cpu:/")
     for name, value in files.items():
         cgroup(name, value)
-    assert extractor_module.container_cpu_limit() == expected
+    assert container_limits.container_cpu_limit() == expected
 
 
 @pytest.mark.parametrize(
@@ -314,7 +315,7 @@ def test_container_memory_left(cgroup, files, expected_gib):
         cgroup.process("5:memory:/")
     for name, value in files.items():
         cgroup(name, value)
-    free = extractor_module.container_memory_free()
+    free = container_limits.container_memory_free()
     assert free == (None if expected_gib is None else expected_gib * GIB)
 
 
@@ -325,13 +326,13 @@ def test_process_cgroup_path_is_resolved_from_proc_self_cgroup(cgroup):
     cgroup("docker/80e6330e3f72/cpu.max", "200000 100000")
     cgroup("docker/80e6330e3f72/memory.max", str(4 * GIB))
     cgroup("docker/80e6330e3f72/memory.current", str(1 * GIB))
-    assert extractor_module._cgroup_dirs("cpu") == [
-        extractor_module.CGROUP_ROOT / "docker/80e6330e3f72",
-        extractor_module.CGROUP_ROOT / "docker",
-        extractor_module.CGROUP_ROOT,
+    assert container_limits._cgroup_dirs("cpu") == [
+        container_limits.CGROUP_ROOT / "docker/80e6330e3f72",
+        container_limits.CGROUP_ROOT / "docker",
+        container_limits.CGROUP_ROOT,
     ]
-    assert extractor_module.container_cpu_limit() == 2.0
-    assert extractor_module.container_memory_free() == 3 * GIB
+    assert container_limits.container_cpu_limit() == 2.0
+    assert container_limits.container_memory_free() == 3 * GIB
 
 
 def test_a_limit_on_an_ancestor_cgroup_binds_the_process(cgroup):
@@ -347,8 +348,8 @@ def test_a_limit_on_an_ancestor_cgroup_binds_the_process(cgroup):
     cgroup(f"{pod}/cpu.max", "200000 100000")
     cgroup(f"{pod}/memory.max", str(4 * GIB))
     cgroup(f"{pod}/memory.current", str(2 * GIB))  # includes a sibling container
-    assert extractor_module.container_cpu_limit() == 2.0
-    assert extractor_module.container_memory_free() == 2 * GIB
+    assert container_limits.container_cpu_limit() == 2.0
+    assert container_limits.container_memory_free() == 2 * GIB
 
 
 def test_cgroup_v1_files_are_read_under_the_controller_mount(cgroup):
@@ -368,8 +369,8 @@ def test_cgroup_v1_files_are_read_under_the_controller_mount(cgroup):
     cgroup("memory/kubepods/pod1/ctr/memory.usage_in_bytes", str(2 * GIB))
     cgroup("memory/memory.limit_in_bytes", "9223372036854771712")  # root: no limit
     cgroup("memory/memory.usage_in_bytes", str(40 * GIB))
-    assert extractor_module.container_cpu_limit() == 1.5
-    assert extractor_module.container_memory_free() == 4 * GIB
+    assert container_limits.container_cpu_limit() == 1.5
+    assert container_limits.container_memory_free() == 4 * GIB
 
 
 def test_a_small_container_on_a_big_host_is_sized_to_the_container(machine, cgroup):
