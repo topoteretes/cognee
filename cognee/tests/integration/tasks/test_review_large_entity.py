@@ -28,13 +28,32 @@ async def test_large_entity_is_reviewed_with_its_newest_value(monkeypatch):
     calls = record_review_calls(monkeypatch)
     accepted, skipped = await run_review(scope)
     assert "acme" not in skipped
+    assert_reviewed_in_a_call_of_its_own(calls)
     assert current_values(scope, accepted) == {"paris"}
     print_call_sizes(calls)
 
 
-# Acme's section alone exceeds the 8,000-token packing budget with this many facts.
-BERLIN_FACTS = 300
-PARIS_FACTS = 60
+# Acme's section alone exceeds a packed call's input with this many statements of this
+# length. The statements are long and few on purpose: the answer names every fact by its
+# label, and the test is about the size of the input, not about how many labels a model
+# lists without repeating one.
+BERLIN_FACTS = 30
+PARIS_FACTS = 10
+STATEMENT = (
+    "Acme is based in {city}. The company's registered office, its management board and "
+    "its largest engineering site are all in {city}, and the annual report filed for this "
+    "period gives a {city} address for the legal entity, for the works council and for the "
+    "data protection officer. Customer contracts signed in this period name the courts of "
+    "{city} as the place of jurisdiction, invoices carry the {city} tax office's number, "
+    "and the careers page lists every open position, from finance and legal to platform "
+    "engineering and customer support, as located at the {city} headquarters. Press "
+    "releases issued in the same weeks are datelined {city}, the general meeting of "
+    "shareholders was convened there, and the commercial register entry, the imprint of "
+    "the website and the letterhead used by the executive assistants all give {city} as "
+    "the seat of the company. Suppliers were told to send deliveries, credit notes and "
+    "audit confirmations to the {city} office, and new employees were asked to come there "
+    "on their first day to collect their equipment and their access badges."
+)
 
 
 def build_large_entity_scope() -> ReviewScope:
@@ -48,11 +67,11 @@ def build_large_entity_scope() -> ReviewScope:
 
 
 def located_in_facts() -> dict[str, dict]:
-    """One claim per document, five days apart: Berlin first, then Paris."""
+    """One statement per document, five days apart: Berlin first, then Paris."""
     facts = {}
     for number, city in enumerate(["berlin"] * BERLIN_FACTS + ["paris"] * PARIS_FACTS):
         stated = (date(2020, 1, 1) + timedelta(days=5 * number)).isoformat()
-        text = f"Acme is based in {city.title()}"
+        text = STATEMENT.format(city=city.title())
         facts[f"loc-{number}"] = fact(
             f"loc-{number}", city, stated, relationship="located_in", text=text
         )
@@ -81,6 +100,13 @@ async def run_review(scope: ReviewScope) -> tuple[list[AcceptedConflict], list[s
             accepted.extend(item.accepted_conflicts)
     assert not failed, f"Review failed for {failed}"
     return accepted, skipped
+
+
+def assert_reviewed_in_a_call_of_its_own(calls: list[tuple[ReviewPrompt, ReviewResponse]]) -> None:
+    """One call, larger than a packed call's whole input: the section was not packed."""
+    assert len(calls) == 1
+    prompt_tokens = get_llm_tokenizer().count_tokens(calls[0][0].text)
+    assert prompt_tokens > review_entities.REVIEW_INPUT_TOKENS
 
 
 def current_values(scope: ReviewScope, accepted: list[AcceptedConflict]) -> set[str]:
