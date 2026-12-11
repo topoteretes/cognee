@@ -17,8 +17,8 @@ uv pip install -e .
 ```
 
 Add extras only when needed — examples: `cognee[postgres]`, `cognee[neo4j]`,
-`cognee[docling]` (office/HTML document parsing, slim), `cognee[docs]`
-(unstructured), `cognee[anthropic]`, `cognee[ollama]`, `cognee[aws]`. The full
+`cognee[docling]` (office/HTML document parsing, slim; `cognee[docs]` is the
+same set), `cognee[anthropic]`, `cognee[ollama]`, `cognee[aws]`. The full
 list is in `pyproject.toml` under `[project.optional-dependencies]`.
 
 ## Configure
