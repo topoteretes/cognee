@@ -359,6 +359,8 @@ async def test_closing_an_abandoned_run_emits_the_terminal_event_its_process_nev
     # pipeline_name is the pipeline id there too.
     assert properties["pipeline_run_id"] == str(run.pipeline_run_id)
     assert properties["pipeline_name"] == str(run.pipeline_id)
+    # ...while pipeline_kind carries the closed kind of the run row's name.
+    assert properties["pipeline_kind"] == "cognify_pipeline"
     assert properties["exception_type"] == "AbandonedPipelineRunError"
     assert properties["recovered_at_startup"] is True
     assert properties["tenant_id"] == str(run.tenant_id)
@@ -368,6 +370,20 @@ async def test_closing_an_abandoned_run_emits_the_terminal_event_its_process_nev
     assert "llm" not in properties and "embedding" not in properties
     assert user_id == run.user_id
     assert kwargs["tenant_id"] == run.tenant_id
+
+
+@pytest.mark.asyncio
+async def test_recovered_run_of_a_custom_pipeline_reports_kind_other(monkeypatch):
+    run = _run("memify_pipeline")
+    events = _capture_telemetry(monkeypatch)
+    _wire(monkeypatch, [run], {run.dataset_id: _dataset_for(run)})
+
+    await recovery_module.recover_stale_pipeline_runs_on_startup()
+
+    ((name, _user_id, properties, _kwargs),) = events
+    assert name == "Pipeline Run Errored"
+    assert properties["pipeline_kind"] == "other"
+    assert "memify_pipeline" not in str(properties)
 
 
 @pytest.mark.asyncio

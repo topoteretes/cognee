@@ -269,6 +269,7 @@ async def run_tasks(
             pipeline_id,
             pipeline_run_id,
             user.tenant_id,
+            actual_pipeline_name=pipeline_name,
             graph_extractor=(extras or {}).get("graph_extractor"),
             llm_config=llm_config,
             embedding_config=embedding_config,

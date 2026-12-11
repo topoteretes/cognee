@@ -11,7 +11,7 @@ from cognee.modules.pipelines.operations.run_tasks_with_telemetry import (
     pipeline_run_telemetry_properties,
 )
 from cognee.shared import utils
-from cognee.shared.telemetry_schema import CLOUD_REJECTIONS
+from cognee.shared.telemetry_schema import CLOUD_REJECTIONS, apply_cloud_contract
 from cognee.shared.utils import send_telemetry, telemetry_exception_properties
 
 
@@ -193,3 +193,40 @@ def test_other_origins_report_a_self_named_plugin_key(cloud_payloads, monkeypatc
 
     [payload] = cloud_payloads
     assert payload["properties"]["agent_plugin"] == "hermes-agent"
+
+
+@pytest.mark.parametrize(
+    ("actual_name", "kind"),
+    [
+        ("add_pipeline", "add_pipeline"),
+        ("indexing_pipeline", "indexing_pipeline"),
+        ("cognify_pipeline", "cognify_pipeline"),
+        ("code_graph_pipeline", "code_graph_pipeline"),
+        ("memify_pipeline", "other"),
+        (None, "other"),
+    ],
+)
+def test_run_properties_carry_the_closed_pipeline_kind(actual_name, kind):
+    properties = pipeline_run_telemetry_properties(
+        _UUID, _UUID, None, actual_pipeline_name=actual_name
+    )
+    assert properties["pipeline_kind"] == kind
+    # The pipeline_name field keeps its design: the pipeline id, not the name.
+    assert properties["pipeline_name"] == _UUID
+
+
+def test_cloud_contract_keeps_pipeline_kind(cloud_payloads):
+    properties = pipeline_run_telemetry_properties(
+        _UUID, _UUID, None, actual_pipeline_name="cognify_pipeline"
+    )
+    kept = apply_cloud_contract("Pipeline Run Started", properties)
+    assert kept["pipeline_kind"] == "cognify_pipeline"
+    assert ("Pipeline Run Started", "unknown_field:pipeline_kind") not in CLOUD_REJECTIONS
+
+
+def test_cloud_contract_rejects_a_free_form_pipeline_kind(cloud_payloads):
+    send_telemetry("Pipeline Run Started", "sdk", {"pipeline_kind": "memify_pipeline"})
+
+    [payload] = cloud_payloads
+    assert "pipeline_kind" not in payload["properties"]
+    assert set(CLOUD_REJECTIONS) == {("Pipeline Run Started", "invalid_value:pipeline_kind")}
