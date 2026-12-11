@@ -386,7 +386,7 @@ register_task_resolver_factory(PORTABLE_INDEXING_RESOLVER, build_portable_indexi
 async def cognify(
     datasets: str | list[str] | list[UUID] | None = None,
     user: User = None,
-    graph_model: type[BaseModel] | dict[str, Any] | None = KnowledgeGraph,
+    graph_model: type[BaseModel] | dict[str, Any] | None = None,
     chunker=None,
     chunk_size: int | None = None,
     chunks_per_batch: int | None = None,
@@ -477,7 +477,8 @@ async def cognify(
                 configures. ``ontology_file_path``, when given, supplies the resolver
                 instead of either.
         graph_model: Pydantic model defining the knowledge graph structure.
-                    Defaults to KnowledgeGraph for general-purpose processing (None too).
+                    Defaults to the model set with cognee.config.set_graph_model(),
+                    or KnowledgeGraph for general-purpose processing if none was set.
                     Also accepts the model as a JSON schema dict, the form
                     ``POST /cognify`` takes and ``graph_model_to_graph_schema``
                     produces; it is built into a class before anything runs, and a
