@@ -10,20 +10,20 @@ name: Architecture (enola)
 on:
   pull_request:
     branches: [main, dev]
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
 
-concurrency:
-  group: enola-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   enola:
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from != ''
     name: Architecture (enola)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    concurrency:
+      group: enola-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -61,8 +61,9 @@ jobs:
           # the annotations, once for the job summary.
           enola check --base "origin/${BASE_REF}" --format annotations --host github .
           code=$?
-          enola check --base "origin/${BASE_REF}" --summary . >> "$GITHUB_STEP_SUMMARY"
+          report="$(enola check --base "origin/${BASE_REF}" --detail .)"
           summary_code=$?
+          printf '```text\n%s\n```\n' "$report" | tee -a "$GITHUB_STEP_SUMMARY" || exit 1
           # With no --fail-on, enola reports every finding and exits 0, or 3 when
           # the base cannot be compared (not a statement about the change). Any
           # other code (2, a crash, a kill, a missing binary) means no report was
