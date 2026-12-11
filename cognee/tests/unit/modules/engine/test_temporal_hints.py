@@ -27,6 +27,11 @@ from cognee.modules.engine.utils.temporal_hints import (
         ("23 March 1947", "1947-03-23"),
         ("March 1947", "1947-03"),
         ("April 27, 1791", "1791-04-27"),
+        # years below 1000 keep four digits: timestamp_from_text accepts
+        # nothing else, and strftime("%Y") drops the leading zero on Linux
+        ("23 March 0947", "0947-03-23"),
+        ("March 0947", "0947-03"),
+        ("1 January 0001", "0001-01-01"),
         ("05:32 on 27 April 1986", "1986-04-27 05:32:00"),
         ("the 1950s", None),
         ("spring of 1943", None),

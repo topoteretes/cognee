@@ -42,7 +42,6 @@ _ABSOLUTE_SETTINGS = {
     "PREFER_DAY_OF_MONTH": "first",
     "RETURN_TIME_AS_PERIOD": True,
 }
-_FORMATS = {"time": "%Y-%m-%d %H:%M:%S", "day": "%Y-%m-%d", "month": "%Y-%m", "year": "%Y"}
 # langdetect codes that dateparser names differently; every other langdetect code is
 # also a dateparser language code.
 _DATEPARSER_LANGUAGES = {"zh-cn": "zh-Hans", "zh-tw": "zh-Hant", "no": "nb"}
@@ -209,7 +208,17 @@ def _store_year_mentions(
 
 
 def _format_date(value, period: str) -> str:
-    return value.strftime(_FORMATS.get(period, "%Y-%m-%d"))
+    # Built by hand rather than strftime("%Y-..."): %Y does not zero-pad years
+    # below 1000 on Linux, so "23 March 0947" normalized to "947-03-23" — a
+    # shape timestamp_from_text, which only accepts four-digit years, rejects.
+    date = f"{value.year:04d}-{value.month:02d}-{value.day:02d}"
+    if period == "time":
+        return f"{date} {value:%H:%M:%S}"
+    if period == "month":
+        return date[:7]
+    if period == "year":
+        return date[:4]
+    return date
 
 
 def normalize_absolute_date(text: str) -> str | None:
