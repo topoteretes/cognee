@@ -56,7 +56,10 @@ from cognee.modules.improve import (
     stage_names,
     validate_stages_disabled,
 )
-from cognee.modules.improve.result import LEGACY_CUSTOM_TASKS_STAGE_NAME
+from cognee.modules.improve.result import (
+    LEGACY_CUSTOM_TASKS_STAGE_NAME,
+    STAGE_RESULTS_RUN_INFO_KEY,
+)
 from cognee.modules.improve.stages import LegacyCustomTasksStage
 from cognee.modules.migrations.startup import run_migrations_and_block
 from cognee.modules.observability import (
@@ -323,6 +326,7 @@ async def improve(
                 # Nothing ran: record that truthfully, and keep the stamp-less
                 # row out of the stage watermark queries.
                 operation.set_outcome(OperationOutcome.NOOP)
+            _store_stage_results(operation, result)
             await release_improve_lock_many(lock_keys)
 
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
@@ -569,6 +573,19 @@ def _pre_stage_error_text(exc: BaseException) -> str:
         f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     )
     return scrub_error_message(message) or type(exc).__name__
+
+
+def _store_stage_results(operation: Any, result: ImproveResult) -> None:
+    """Put the run's stage results on its operation row, so a finished run can
+    be read back (``GET /api/v1/activity/pipeline-runs``). Never raises: the
+    row is a record of the run, not part of it.
+    """
+    try:
+        operation.merge_run_info({STAGE_RESULTS_RUN_INFO_KEY: result.stages_for_operation_row()})
+    except Exception as error:
+        logger.warning(
+            "improve: stage results not stored on the operation row (%s)", error, exc_info=True
+        )
 
 
 def _skip_stages(result: ImproveResult, stages: Sequence[BaseStage], reason: str) -> None:

@@ -132,6 +132,15 @@ def get_activity_router() -> APIRouter:
           improve or remember given several sessions, `[]` for most rows.
           Never null. Replaces the former single `session_id` field.
         - **parent_operation_id** (str|null): Parent's `pipeline_run_id`.
+        - **stages** (list|null): On `improve` operation rows only (the key is
+          absent on every other row): what each stage of the run did, in order,
+          as `{stage, status, reason, error, counts, duration_ms}` (`status` is
+          `completed` / `already_completed` / `skipped` / `errored`, `reason`
+          is set when skipped, `error` is scrubbed like `error_message`). NULL
+          for a run that ended before its stages and for rows written before
+          stage results were stored. A background improve writes its row when
+          it finishes. Find one session's or dataset's improves with
+          `session_id` / `dataset_id` and `operation_name == "improve"`.
 
         ## Aggregation caveats (append-only table)
         Rows are append-only, so totals must not be summed naively:
@@ -147,6 +156,8 @@ def get_activity_router() -> APIRouter:
 
         from cognee.infrastructure.databases.relational import get_relational_engine
         from cognee.modules.data.models.Dataset import Dataset
+        from cognee.modules.improve.result import STAGE_RESULTS_RUN_INFO_KEY
+        from cognee.modules.improve.watermarks import IMPROVE_OPERATION_NAME
         from cognee.modules.pipelines.models import PipelineRun
         from cognee.modules.pipelines.operations.run_sessions import (
             get_run_session_ids,
@@ -261,6 +272,12 @@ def get_activity_router() -> APIRouter:
                 "parent_operation_id": str(run.parent_operation_id)
                 if run.parent_operation_id
                 else None,
+                **(
+                    {"stages": (run.run_info or {}).get(STAGE_RESULTS_RUN_INFO_KEY)}
+                    # pipeline_name is NULL on operation records only.
+                    if run.operation_name == IMPROVE_OPERATION_NAME and run.pipeline_name is None
+                    else {}
+                ),
             }
             for run, ds_name, owner_id, owner_email in rows
         ]

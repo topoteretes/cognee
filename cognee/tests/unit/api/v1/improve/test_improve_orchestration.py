@@ -16,7 +16,7 @@ from cognee.modules.improve import (
     REASON_NO_SESSION_IDS,
     ImproveResult,
 )
-from cognee.modules.improve.result import StageResult
+from cognee.modules.improve.result import STAGE_RESULTS_RUN_INFO_KEY, StageResult
 from cognee.modules.observability import COGNEE_IMPROVE_STAGES
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.models.PipelineRunInfo import (
@@ -999,6 +999,15 @@ async def test_cancelled_session_claim_wait_releases_only_its_partial_claim(harn
     assert retry.status == "completed"
 
 
+def _stamps(operation) -> dict:
+    """The stage stamps on the operation row: its run_info less the stage results."""
+    return {
+        key: value
+        for key, value in (operation.run_info or {}).items()
+        if key != STAGE_RESULTS_RUN_INFO_KEY
+    }
+
+
 def _stamped_stage(name: str, stamp: dict) -> FakeStage:
     def run(_inputs):
         result = StageResult.completed(name)
@@ -1023,7 +1032,7 @@ async def test_stage_stamps_are_merged_onto_the_operation_row(harness):
 
     await harness.improve()
 
-    assert harness.operations[-1].run_info == {
+    assert _stamps(harness.operations[-1]) == {
         "s1": {"status": "completed"},
         "s3": {"status": "already_completed"},
     }
@@ -1042,7 +1051,7 @@ async def test_stamp_merge_is_append_style(harness):
 
     await harness.improve()
 
-    assert harness.operations[-1].run_info == {
+    assert _stamps(harness.operations[-1]) == {
         "s1": {"ok": True},
         "shared": {"by": "s2"},
     }
@@ -1050,13 +1059,131 @@ async def test_stamp_merge_is_append_style(harness):
 
 @pytest.mark.asyncio
 async def test_stages_without_a_stamp_leave_the_row_unstamped(harness):
-    """No stage stamped, so the row must carry no run_info: a leftover stamp
+    """No stage stamped, so the row must carry no stamp: a leftover one
     would stand in as the enrichment watermark for work that never ran."""
     harness.use_stages([FakeStage("s1"), FakeStage("s2")])
 
     await harness.improve()
 
-    assert not harness.operations[-1].run_info
+    assert _stamps(harness.operations[-1]) == {}
+
+
+def _returned_stages(result: ImproveResult) -> list[dict]:
+    """The stages as ``improve()`` returned them, serialized as the API does,
+    less ``run`` (never stored on the row)."""
+    stages = result.model_dump(mode="json")["stages"]
+    return [{key: value for key, value in stage.items() if key != "run"} for stage in stages]
+
+
+@pytest.mark.asyncio
+async def test_operation_row_stores_the_stage_results_the_run_returned(harness):
+    """Completed, skipped and errored stages land on the row as returned, next
+    to a stage's stamp."""
+    harness.use_stages(
+        [
+            _stamped_stage("stamped", {"stamped": {"status": "completed"}}),
+            FakeStage("counted"),
+            FakeStage("gated", gate_reason="opt_in_disabled"),
+            FakeStage("flaky", run=lambda _i: ValueError("nope")),
+        ]
+    )
+
+    result = await harness.improve()
+
+    stored = harness.operations[-1].run_info[STAGE_RESULTS_RUN_INFO_KEY]
+    assert stored == _returned_stages(result)
+    assert [(s["stage"], s["status"], s["reason"], s["error"], s["counts"]) for s in stored] == [
+        ("stamped", "completed", None, None, {}),
+        ("counted", "completed", None, None, {"items": 1}),
+        ("gated", "skipped", "opt_in_disabled", None, {}),
+        ("flaky", "errored", None, "ValueError: nope", {}),
+    ]
+    assert _stamps(harness.operations[-1]) == {"stamped": {"status": "completed"}}
+
+
+@pytest.mark.asyncio
+async def test_stored_stage_results_leave_out_the_pipeline_run_and_scrub_the_error(harness):
+    """A stage's pipeline run can hold the content it processed, and an error
+    can echo user data; neither belongs in pipeline_runs."""
+    run = _run_info(PipelineRunCompleted, harness.dataset.id, payload="the document text")
+    harness.use_stages(
+        [
+            FakeStage("piped", run=lambda _i: StageResult.from_pipeline_run("piped", run)),
+            FakeStage("flaky", run=lambda _i: ValueError("no row for someone@example.com")),
+        ]
+    )
+
+    result = await harness.improve()
+
+    assert result.stages[0].run is run
+    stored = harness.operations[-1].run_info[STAGE_RESULTS_RUN_INFO_KEY]
+    assert set(stored[0]) == {"stage", "status", "reason", "error", "counts", "duration_ms"}
+    assert stored[1]["error"] == "ValueError: no row for [email]"
+
+
+@pytest.mark.asyncio
+async def test_fatal_stage_stores_the_partial_stage_results(harness):
+    harness.use_stages(
+        [
+            FakeStage("fatal", fatal=True, run=lambda _i: RuntimeError("lost")),
+            FakeStage("never"),
+        ]
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        await harness.improve()
+
+    stored = harness.operations[-1].run_info[STAGE_RESULTS_RUN_INFO_KEY]
+    assert stored == _returned_stages(raised.value.improve_result)
+    assert [(s["stage"], s["status"], s["reason"]) for s in stored] == [
+        ("fatal", "errored", None),
+        ("never", "skipped", REASON_ABORTED_BY_FATAL_STAGE),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_background_run_stores_its_stage_results_when_it_finishes(harness):
+    release = asyncio.Event()
+
+    async def slow_stage(_inputs):
+        await release.wait()
+        return StageResult.completed("slow", items=2)
+
+    harness.use_stages([FakeStage("slow", run=slow_stage), FakeStage("gated", gate_reason="off")])
+
+    result = await harness.improve(run_in_background=True)
+    await asyncio.sleep(0)
+
+    operation = harness.operations[-1]
+    assert not operation.run_info  # still running: nothing to store yet
+    assert harness.finish_calls == []
+
+    release.set()
+    await result.wait()
+
+    # Stored before the deferred row is written from this same context.
+    assert harness.finish_calls[-1]["context"] is operation
+    assert operation.run_info[STAGE_RESULTS_RUN_INFO_KEY] == _returned_stages(result)
+    assert [s["status"] for s in operation.run_info[STAGE_RESULTS_RUN_INFO_KEY]] == [
+        "completed",
+        "skipped",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failing_to_store_the_stage_results_does_not_fail_the_improve(harness, monkeypatch):
+    def broken(self):
+        raise RuntimeError("cannot serialize")
+
+    monkeypatch.setattr(ImproveResult, "stages_for_operation_row", broken)
+    harness.use_stages([_stamped_stage("s1", {"s1": {"status": "completed"}}), FakeStage("s2")])
+
+    result = await harness.improve()
+
+    assert result.status == "completed"
+    assert [stage.status for stage in result.stages] == ["completed", "completed"]
+    assert harness.operations[-1].run_info == {"s1": {"status": "completed"}}
+    assert await _claim_is_free(session_lock.improve_lock_keys([], harness.user.id))
 
 
 @pytest.mark.asyncio
@@ -1068,7 +1195,7 @@ async def test_background_run_carries_the_stamp_on_the_deferred_row(harness):
     result = await harness.improve(run_in_background=True)
     await result.wait()
 
-    assert harness.operations[-1].run_info == {"s1": {"status": "completed"}}
+    assert _stamps(harness.operations[-1]) == {"s1": {"status": "completed"}}
     assert harness.finish_calls[-1]["context"] is harness.operations[-1]
 
 
