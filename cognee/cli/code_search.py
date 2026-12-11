@@ -38,6 +38,7 @@ CODE_OPERATIONS = (
     "insights",
     "architecture",
     "delta",
+    "review",
     "capabilities",
     "search",
     "neighbors",

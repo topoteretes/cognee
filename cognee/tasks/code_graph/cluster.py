@@ -136,6 +136,15 @@ def cluster_snapshot_dir(dataset_id: UUID) -> Path:
     return default_clones_dir() / ".enola-clusters" / str(dataset_id)
 
 
+def cluster_timeout(timeout: float, member_count: int) -> float:
+    """The budget of one enola run over a cluster, from the per-repository ``timeout``.
+
+    The run covers every member, so the budget scales with them, capped at
+    CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS (never below one repository's budget).
+    """
+    return max(timeout, min(timeout * member_count, CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS))
+
+
 def resolve_member_labels(repo_paths: list[Path], receipt: dict | None) -> list[str] | None:
     """The enola label of each member, or None when they cannot be told apart.
 
@@ -197,13 +206,15 @@ async def snapshot_dataset_code_repos(
         return None
 
     repo_paths = [repo_path for _data, repo_path in members]
-    cluster_timeout = max(timeout, min(timeout * len(members), CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS))
     output_dir = cluster_output_dir(dataset_id)
     # The members' load_code_graph checks too, but only after this enola run:
     # an adapter without the lookups must fail before it.
     await _require_code_graph_lookups()
     snapshot_dir = await run_enola_cluster(
-        repo_paths, output_dir, cluster_snapshot_dir(dataset_id), timeout=cluster_timeout
+        repo_paths,
+        output_dir,
+        cluster_snapshot_dir(dataset_id),
+        timeout=cluster_timeout(timeout, len(members)),
     )
 
     facts, receipt = await asyncio.to_thread(parse_enola_snapshot, snapshot_dir)

@@ -78,6 +78,7 @@ _KIND_BY_TYPE = {
 }
 _TYPE_BY_KIND = {kind: node_type for node_type, kind in _KIND_BY_TYPE.items()}
 _FLOW_TYPE = "CodeFlow"
+_REVIEW_TYPE = "CodeReview"
 # The kinds node_types/kinds filters accept: flows are not facts, so no
 # fact-shaped operation can select them.
 _FACT_TYPE_BY_KIND = {
@@ -96,6 +97,7 @@ _OPERATIONS = {
     "insights",
     "architecture",
     "delta",
+    "review",
     "capabilities",
     "search",
     "neighbors",
@@ -105,7 +107,7 @@ _OPERATIONS = {
     "ask",
 }
 # Results with no node/edge graph to draw: asking them for a diagram is an error.
-_UNDRAWABLE_OPERATIONS = {"capabilities", "search", "flows", "hubs", "ask"}
+_UNDRAWABLE_OPERATIONS = {"capabilities", "search", "flows", "hubs", "ask", "review"}
 # Edges that say where a fact lives rather than what it does. hubs and ask's
 # neighbourhood skip them unless relation_types names them (has_method stays:
 # a type's methods are its behaviour).
@@ -508,6 +510,9 @@ class _CodeGraphSnapshot:
         # fact operation sees them; flows, search, ask and capabilities read
         # them through the flow indexes built below.
         self.flows: dict[str, dict[str, Any]] = {}
+        # The stored `enola check` verdicts (CodeReview nodes), one per
+        # repository: no fact either, read only by the review operation.
+        self.reviews: dict[str, dict[str, Any]] = {}
         for item in raw_nodes or []:
             if not isinstance(item, (tuple, list)) or len(item) != 2:
                 continue
@@ -529,6 +534,10 @@ class _CodeGraphSnapshot:
             if node_type == _FLOW_TYPE:
                 properties["id"] = node_id
                 self.flows[node_id] = properties
+                continue
+            if node_type == _REVIEW_TYPE:
+                properties["id"] = node_id
+                self.reviews[node_id] = properties
                 continue
             if node_type not in CODE_NODE_TYPES:
                 continue
@@ -1485,7 +1494,7 @@ class CodeRetriever(BaseRetriever):
         async def load() -> _CodeGraphSnapshot:
             graph_engine = await get_graph_engine()
             nodes, edges = await graph_engine.get_filtered_graph_data(
-                [{"type": [*CODE_NODE_TYPES, "CodeRepository"]}]
+                [{"type": [*CODE_NODE_TYPES, "CodeRepository", _REVIEW_TYPE]}]
             )
             return _CodeGraphSnapshot(nodes, edges)
 
@@ -2444,6 +2453,45 @@ class CodeRetriever(BaseRetriever):
             hit["summary"] = graph.flow_summary_text(key)
             hit["enola_id"] = entity.get("enola_id")
         return hit
+
+    def _review(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
+        """The stored `enola check` verdict of each repository.
+
+        Reads the CodeReview nodes analyze_code_repo's check writes; enola is
+        never run here. ``graph_snapshot_id`` is the code graph the repository
+        had when it was reviewed, ``current_graph_snapshot_id`` the one it has
+        now: when they differ the graph was reloaded since. A non-empty
+        ``rule_files_changed`` means the reviewed change touched the files
+        that decide its own grade. A repository never checked has no entry.
+        """
+        repo_filter = self.config.get("repo") or self.config.get("name") or query or ""
+        repo_filter = str(repo_filter).strip().casefold()
+        current_snapshots = {
+            str(node.get("name") or ""): node.get("last_snapshot_id")
+            for node in graph.repositories.values()
+        }
+        reviews = []
+        for node_id in sorted(graph.reviews, key=lambda key: str(graph.reviews[key].get("repo"))):
+            node = graph.reviews[node_id]
+            repo_name = str(node.get("repo") or "")
+            if repo_filter and repo_filter not in repo_name.casefold():
+                continue
+            reviews.append(
+                {
+                    "id": node_id,
+                    "repo": repo_name,
+                    "base": node.get("base"),
+                    "base_commit": node.get("base_commit"),
+                    "reviewed_at": node.get("reviewed_at"),
+                    "enola_version": node.get("enola_version"),
+                    "exit_code": node.get("exit_code"),
+                    "graph_snapshot_id": node.get("graph_snapshot_id"),
+                    "current_graph_snapshot_id": current_snapshots.get(repo_name),
+                    "rule_files_changed": _normalize_value(node.get("rule_files_changed")) or [],
+                    "verdict": _normalize_value(node.get("verdict")),
+                }
+            )
+        return {"operation": "review", "reviews": reviews}
 
     def _capabilities(self, graph: _CodeGraphSnapshot, query: str) -> dict[str, Any]:
         """What this server can do and what this dataset's code graph holds.

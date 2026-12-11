@@ -762,6 +762,7 @@ async def code_search(
         "insights",
         "architecture",
         "delta",
+        "review",
         "capabilities",
         "search",
         "neighbors",
@@ -795,8 +796,8 @@ async def code_search(
     ----------
     operation : str
         Code-graph operation: query_facts, explore, traverse, find_path,
-        impact_analysis, insights, architecture, delta, capabilities, search,
-        neighbors, subgraph, flows, hubs, or ask.
+        impact_analysis, insights, architecture, delta, review, capabilities,
+        search, neighbors, subgraph, flows, hubs, or ask.
     arguments : dict, optional
         Operation-specific structured arguments. Do not include an "operation"
         key here; select it with the operation parameter.
