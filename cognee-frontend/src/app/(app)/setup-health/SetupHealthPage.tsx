@@ -41,6 +41,25 @@ function fmtTime(v?: string | null) {
   return d.toLocaleString();
 }
 
+// The report leaves LLM/embedding connectivity "degraded" because it does not
+// call the provider on page load. Once "Test connection" has run, that result is
+// the live connectivity: show it instead of the stale "not checked" state.
+function liveState(
+  connectivity: { status?: string; details?: string } | null | undefined,
+  result: ComponentTestResult | undefined,
+) {
+  if (result) {
+    return {
+      status: result.passed ? "healthy" : "unhealthy",
+      details: result.details || (result.passed ? "Test passed." : "Test failed."),
+    };
+  }
+  return {
+    status: connectivity?.status || "not checked",
+    details: connectivity?.details || "Not checked yet",
+  };
+}
+
 function Card({ title, subtitle, children }: { title: string; subtitle?: string; children: React.ReactNode }) {
   return (
     <section className={styles.card} aria-labelledby={title.replace(/\s+/g, "-").toLowerCase()}>
@@ -118,6 +137,9 @@ export default function SetupHealthPage() {
     componentResults["embedding_service"]?.dimension_agreement ??
     report?.embedding.dimension_agreement;
 
+  const llmLive = liveState(report?.llm.connectivity, componentResults["llm_provider"]);
+  const embeddingLive = liveState(report?.embedding.connectivity, componentResults["embedding_service"]);
+
   const componentCards = useMemo(() => {
     if (!report) return [];
     return [
@@ -162,7 +184,7 @@ export default function SetupHealthPage() {
           <Row label="Endpoint configured" value={<StatusPill value={!!report?.llm.endpoint_configured} />} />
           <Row label="API key configured" value={<StatusPill value={!!report?.llm.api_key_configured} />} />
           <Row label="Config valid" value={<StatusPill value={!!report?.llm.config.valid} />} />
-          <Row label="Live connectivity" value={<StatusPill value={report?.llm.connectivity?.status || "not checked"} />} />
+          <Row label="Live connectivity" value={<StatusPill value={llmLive.status} />} />
           <p className={styles.subtitle} style={{ marginTop: 8 }}>{report?.llm.config.details}</p>
         </Card>
 
@@ -174,7 +196,7 @@ export default function SetupHealthPage() {
           <Row label="Endpoint configured" value={<StatusPill value={!!report?.embedding.endpoint_configured} />} />
           <Row label="API key configured" value={<StatusPill value={!!report?.embedding.api_key_configured} />} />
           <Row label="Config valid" value={<StatusPill value={!!report?.embedding.config.valid} />} />
-          <Row label="Live connectivity" value={<StatusPill value={report?.embedding.connectivity?.status || "not checked"} />} />
+          <Row label="Live connectivity" value={<StatusPill value={embeddingLive.status} />} />
           <Row label="Dimension agreement" value={<StatusPill value={embeddingAgreement?.status || "not checked"} />} />
           <Row
             label="Configured / probe"
@@ -241,22 +263,16 @@ export default function SetupHealthPage() {
       <div className={styles.grid}>
         {componentCards.map((c) => {
           const r = componentResults[c.key];
-          const conn = c.connectivity;
+          const live = liveState(c.connectivity, r);
           return (
             <Card key={c.key} title={c.title} subtitle={`Provider: ${c.provider || "unknown"}`}>
               <Row label="Configured" value={<StatusPill value={c.configured} />} />
-              <Row label="Live connectivity" value={<StatusPill value={conn?.status || "not checked"} />} />
-              <Row label="Details" value={conn?.details || "Not checked yet"} />
+              <Row label="Live connectivity" value={<StatusPill value={live.status} />} />
+              <Row label="Details" value={live.details} />
               <button onClick={() => void runTest(c.key)} disabled={!!testing[c.key]} style={{ marginTop: 8, padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(255,255,255,0.18)", background: "rgba(255,255,255,0.06)", color: "#edecea", cursor: "pointer" }}>
                 {testing[c.key] ? "Testing..." : "Test connection"}
               </button>
-              {r ? (
-                <div style={{ marginTop: 10 }}>
-                  <Row label="Test result" value={<StatusPill value={r.passed ? "pass" : "fail"} />} />
-                  <Row label="Response" value={r.details} />
-                  {r.remediation ? <p className={styles.subtitle} style={{ marginTop: 8 }}><strong>Remediation:</strong> {r.remediation}</p> : null}
-                </div>
-              ) : null}
+              {r?.remediation ? <p className={styles.subtitle} style={{ marginTop: 8 }}><strong>Remediation:</strong> {r.remediation}</p> : null}
             </Card>
           );
         })}
