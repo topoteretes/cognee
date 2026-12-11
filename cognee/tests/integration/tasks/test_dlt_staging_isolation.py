@@ -124,3 +124,107 @@ async def test_the_migration_drops_the_name_keyed_postgres_staging_of_its_datase
         for name in (legacy, other):
             await _pg_admin(f'drop database if exists "{name}" with (force)')
         await drop_dlt_dataset(dataset_id)
+
+
+FORGOTTEN_DATASET = "forgotten_dlt_dataset"
+
+
+def _pages(rows: list[dict]):
+    """A document source of ``rows``; with no rows it is a sync that found no change."""
+    import dlt
+
+    from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR, PIPELINE_SCOPE_ATTR
+
+    @dlt.resource(name="pages", primary_key="id", write_disposition="merge")
+    def pages():
+        yield from rows
+
+    resource = pages()
+    setattr(resource, DOCUMENT_SOURCE_ATTR, "notion")
+    setattr(resource, PIPELINE_SCOPE_ATTR, "pages")
+    return resource
+
+
+async def _sync_pages(rows: list[dict]) -> None:
+    import cognee
+
+    await cognee.add(
+        _pages(rows),
+        dataset_name=FORGOTTEN_DATASET,
+        primary_key="id",
+        write_disposition="merge",
+        max_rows_per_table=0,
+    )
+
+
+async def _dataset() -> "Dataset | None":  # noqa: F821
+    from cognee.modules.data.methods import get_datasets_by_name
+    from cognee.modules.users.methods import get_default_user
+
+    datasets = await get_datasets_by_name(FORGOTTEN_DATASET, (await get_default_user()).id)
+    return datasets[0] if datasets else None
+
+
+def _pipeline_dirs(dlt_data_dir) -> list[str]:
+    return sorted(path.name for path in (dlt_data_dir / "pipelines").glob("ingest_dlt_*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("everything", [False, True])
+async def test_forgetting_a_dataset_leaves_no_dlt_staging_to_read_back(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    everything,
+):
+    """``forget`` removed the documents, graph and vectors but left the staged rows, the
+    sync cursors and the pipeline directories. A dataset created again under the same name
+    gets the same id, so a sync that found no change read the deleted rows back."""
+    import cognee
+    from cognee.modules.data.methods import get_dataset_data
+
+    kind, system_root, _ = backend
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    await _sync_pages([{"id": "1", "title": "Plan", "content": "Deleted on request."}])
+    dataset = await _dataset()
+    assert len(await get_dataset_data(dataset.id)) == 1
+    assert await _staging_exists(kind, system_root, dataset.id)
+    assert _pipeline_dirs(tmp_path / "dlt")
+
+    if everything:
+        await cognee.forget(everything=True)
+    else:
+        await cognee.forget(dataset=FORGOTTEN_DATASET)
+
+    assert not await _staging_exists(kind, system_root, dataset.id)
+    assert _pipeline_dirs(tmp_path / "dlt") == []
+
+    await _sync_pages([])  # the next sync finds no change at the source
+
+    again = await _dataset()
+    assert again is None or await get_dataset_data(again.id) == []
+    if again is not None:
+        await cognee.forget(dataset=FORGOTTEN_DATASET)
+
+
+@pytest.mark.asyncio
+async def test_forgetting_a_dataset_without_dlt_sources_deletes_no_staging(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Another dataset's staging and pipeline directory stay when a plain-text dataset goes."""
+    import cognee
+
+    kind, system_root, _ = backend
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    await _sync_pages([{"id": "1", "title": "Plan", "content": "Kept."}])
+    dataset = await _dataset()
+    pipelines = _pipeline_dirs(tmp_path / "dlt")
+    await cognee.add("A note that no dlt source staged.", dataset_name="plain_notes")
+
+    await cognee.forget(dataset="plain_notes")
+
+    assert await _staging_exists(kind, system_root, dataset.id)
+    assert _pipeline_dirs(tmp_path / "dlt") == pipelines
+    await cognee.forget(dataset=FORGOTTEN_DATASET)

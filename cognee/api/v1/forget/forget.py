@@ -298,6 +298,7 @@ async def _forget_everything(user: Any) -> dict:
     - Relational DB (datasets, data records): yes
     - Graph DB (nodes, edges): yes
     - Vector DB (embeddings): yes
+    - dlt staging of each deleted dataset: yes (see ``_forget_dataset``)
     - Sessions: the same rule as datasets. Every session the user owns, plus
       every session attributed to a dataset the user may delete, whoever ran
       it, goes entirely (cache content, Q&A vectors, dashboard and usage
@@ -392,6 +393,9 @@ async def _forget_dataset(dataset_ref: str | UUID, user: Any) -> dict:
     - Relational DB (datasets, data records): yes
     - Graph DB (nodes, edges): yes
     - Vector DB (embeddings): yes
+    - dlt staging (the staged rows, sync cursors and pipeline directories of the
+      CSV, database and connector sources that filled the dataset): yes, inside
+      ``delete_dataset``
     - Session cache: yes — sessions attributed to the dataset (via
       session_records.dataset_id or the per-dataset default session id)
       are deleted inside datasets.empty_dataset (non-fatal, best-effort)

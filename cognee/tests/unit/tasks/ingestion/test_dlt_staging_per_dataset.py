@@ -6,6 +6,7 @@ read-back after a load returned all of them, and a drop removed the staging of b
 tests run the real pipeline on SQLite with two datasets that share a name.
 """
 
+import asyncio
 import importlib
 from uuid import UUID
 
@@ -14,9 +15,13 @@ import pytest
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_SOURCE_ATTR,
     PIPELINE_SCOPE_ATTR,
+    UNSCOPED_PIPELINE_NAME,
     pipeline_name_for_scope,
 )
-from cognee.tasks.ingestion.exceptions.exceptions import InvalidDLTArgumentError
+from cognee.tasks.ingestion.exceptions.exceptions import (
+    DLTSyncInProgressError,
+    InvalidDLTArgumentError,
+)
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
 
@@ -106,6 +111,136 @@ async def test_dropping_a_dataset_keeps_a_same_named_datasets_staging_and_cursor
     assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert await sync(BOB) == ["1"]
     assert emitted == ["full", "full"]
+
+
+@pytest.mark.asyncio
+async def test_a_drop_never_waits_for_another_datasets_csv_or_database_load(
+    staging, tmp_path, monkeypatch
+):
+    """Every CSV and database load holds the unscoped pipeline's lock for its whole run,
+    whatever its dataset. A drop leaves that pipeline's directory to the load running in
+    it, and removes it once it is free and its last load was into the dropped dataset."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    await ingest.ingest_dlt_source(
+        _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+    )
+    unscoped_dir = tmp_path / "pipelines" / UNSCOPED_PIPELINE_NAME
+    assert unscoped_dir.exists()
+
+    async with ingest._staging(UNSCOPED_PIPELINE_NAME, f"dlt_database_{BOB.hex}"):  # Bob's load
+        await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+
+    assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+    assert unscoped_dir.exists()
+
+    await ingest.drop_dlt_dataset(ALICE)
+
+    assert not unscoped_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_drop_during_a_run_on_its_dataset_is_refused_at_once(
+    staging, tmp_path, monkeypatch
+):
+    """A connector run holds its dataset's staging lock for the whole walk, and a delete
+    holds the dataset's lock and queue slot: the drop does not queue behind the run. It
+    deletes nothing, and goes through once the run is over."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    await ingest.ingest_dlt_source(
+        _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+    )
+    staged = sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+    assert staged
+
+    async with ingest._staging("ingest_dlt_a", f"dlt_database_{ALICE.hex}"):  # a connector run
+        with pytest.raises(DLTSyncInProgressError) as refused:
+            await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+        # Another dataset's drop is not held up by this run.
+        await asyncio.wait_for(ingest.drop_dlt_dataset(BOB), timeout=5)
+
+    assert refused.value.status_code == 409
+    assert sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*")) == staged
+
+    await ingest.drop_dlt_dataset(ALICE)
+
+    assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+    assert not ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}").locked()
+
+
+@pytest.fixture
+def postgres_drop(tmp_path, monkeypatch):
+    """``drop_dlt_dataset`` on a Postgres relational database; the databases it dropped."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    pytest.importorskip("dlt")
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    config = SimpleNamespace(
+        db_provider="postgres", db_host="db", db_port=5432, db_username="u", db_password="p"
+    )
+    monkeypatch.setattr(ingest, "get_relational_config", lambda: config)
+    drop = AsyncMock()
+    monkeypatch.setattr(ingest, "drop_pg_database_if_exists", drop)
+    return drop
+
+
+@pytest.mark.asyncio
+async def test_a_dataset_without_staging_opens_no_maintenance_connection(
+    postgres_drop, monkeypatch
+):
+    """Dropping a database connects to the server's ``postgres`` database, which a role or
+    pooler limited to cognee's own database cannot: a dataset no dlt source wrote into
+    must still be deletable there."""
+    from unittest.mock import AsyncMock
+
+    exists = AsyncMock(return_value=False)
+    monkeypatch.setattr(ingest, "_pg_staging_exists", exists)
+
+    await ingest.drop_dlt_dataset(ALICE)
+
+    exists.assert_awaited_once_with(f"dlt_database_{ALICE.hex}")
+    postgres_drop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_staging_database_that_exists_is_dropped(postgres_drop, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(ingest, "_pg_staging_exists", AsyncMock(return_value=True))
+
+    await ingest.drop_dlt_dataset(ALICE)
+
+    postgres_drop.assert_awaited_once_with(
+        db_name=f"dlt_database_{ALICE.hex}", host="db", port=5432, username="u", password="p"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found", [1, None])
+async def test_the_staging_database_is_looked_up_on_the_relational_connection(monkeypatch, found):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    asked = []
+
+    class Connection:
+        async def scalar(self, statement, parameters):
+            asked.append((str(statement), parameters))
+            return found
+
+    @asynccontextmanager
+    async def connect():
+        yield Connection()
+
+    monkeypatch.setattr(
+        "cognee.infrastructure.databases.relational.get_relational_engine",
+        lambda: SimpleNamespace(engine=SimpleNamespace(connect=connect)),
+    )
+
+    assert await ingest._pg_staging_exists("dlt_database_x") is bool(found)
+    assert asked == [
+        ("SELECT 1 FROM pg_database WHERE datname = :name", {"name": "dlt_database_x"})
+    ]
 
 
 @pytest.mark.asyncio
