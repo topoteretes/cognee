@@ -24,8 +24,9 @@ async def test_ollama_embedding_splits_batch_on_context_window_error():
 
         engine = OllamaEmbeddingEngine(model="test-model", dimensions=2)
 
-    async def fake_get_embedding(prompt):
-        if prompt == "too long":
+    async def fake_get_embeddings(prompts):
+        # Ollama rejects the whole request when one of its texts is too long.
+        if "too long" in prompts:
             raise ValueError("input length exceeds context length")
         # "too long" (8 chars) splits into third=8//3=2 → left="too " (s[:4]), right="o long" (s[2:])
         mapping = {
@@ -34,10 +35,9 @@ async def test_ollama_embedding_splits_batch_on_context_window_error():
             "ok 1": [1.0, 1.0],
             "ok 2": [2.0, 2.0],
         }
-        # _get_embedding returns the prompt's one vector with its token count.
-        return EmbeddingResult([mapping[prompt]], tokens=1)
+        return EmbeddingResult([mapping[prompt] for prompt in prompts], tokens=len(prompts))
 
-    with patch.object(engine, "_get_embedding", side_effect=fake_get_embedding):
+    with patch.object(engine, "_get_embeddings", side_effect=fake_get_embeddings):
         result = await engine.embed_text(["too long", "ok 1", "ok 2"])
 
     # "too long" → pooled([1.0,1.0], [2.0,2.0]) = [1.5,1.5]; others pass through
@@ -57,11 +57,11 @@ async def test_ollama_embedding_raises_when_short_text_still_exceeds_context_win
 
         engine = OllamaEmbeddingEngine(model="test-model", dimensions=2)
 
-    async def always_fail(_prompt):
+    async def always_fail(_prompts):
         raise ValueError("maximum context length exceeded")
 
     with (
-        patch.object(engine, "_get_embedding", side_effect=always_fail),
+        patch.object(engine, "_get_embeddings", side_effect=always_fail),
         pytest.raises(EmbeddingException, match="too short to split further"),
     ):
         await engine.embed_text(["ab"])

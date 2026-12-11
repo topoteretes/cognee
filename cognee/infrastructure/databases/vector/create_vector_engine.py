@@ -2,12 +2,17 @@ import inspect
 import os
 from numbers import Number
 
+from cognee.infrastructure.databases.check_database_location import (
+    ensure_database_location_allowed,
+)
 from cognee.infrastructure.databases.dataset_queue.pinning import dataset_queue_pin_predicate
 from cognee.infrastructure.databases.utils.closing_lru_cache import closing_lru_cache
 from cognee.infrastructure.databases.utils.engine_cache_ops import EngineCacheOps
+from cognee.infrastructure.files.storage.remote_storage import normalize_remote_url
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.lru_cache import DATABASE_MAX_LRU_CACHE_SIZE
 
+from .collection_vector_length import require_collection_lengths_apply
 from .embeddings import EmbeddingGateway, get_embedding_engine
 from .supported_databases import supported_databases
 
@@ -69,32 +74,7 @@ def create_vector_engine(
     For a detailed description, see _create_vector_engine.
     """
 
-    normalized_optional_params = _normalize_optional_create_vector_engine_params(locals())
-    vector_db_port = normalized_optional_params["vector_db_port"]
-    vector_db_key = normalized_optional_params["vector_db_key"]
-    vector_dataset_database_handler = normalized_optional_params["vector_dataset_database_handler"]
-    vector_db_username = normalized_optional_params["vector_db_username"]
-    vector_db_password = normalized_optional_params["vector_db_password"]
-    vector_db_host = normalized_optional_params["vector_db_host"]
-    # ``vector_db_subprocess_enabled`` also went through normalization;
-    # reassign so callers passing ``None`` see the function-default applied
-    # instead of having ``None`` flow into the cache key + factory.
-    vector_db_subprocess_enabled = normalized_optional_params["vector_db_subprocess_enabled"]
-    vector_db_schema = normalized_optional_params["vector_db_schema"]
-
-    return _create_vector_engine(
-        vector_db_provider,
-        vector_db_url,
-        vector_db_name,
-        vector_db_port,
-        vector_db_key,
-        vector_dataset_database_handler,
-        vector_db_username,
-        vector_db_password,
-        vector_db_host,
-        vector_db_subprocess_enabled,
-        vector_db_schema,
-    )
+    return _create_vector_engine(*_vector_engine_key_args(locals()))
 
 
 def _vector_engine_key_args(kwargs) -> tuple:
@@ -103,9 +83,12 @@ def _vector_engine_key_args(kwargs) -> tuple:
     matches. The single place this knowledge lives — every cache operation
     on ``vector_engine_cache`` routes through it."""
     normalized = _normalize_optional_create_vector_engine_params(kwargs)
+    url = kwargs.get("vector_db_url", "")
+    if url:
+        url = normalize_remote_url(url) or url
     return (
         kwargs.get("vector_db_provider", ""),
-        kwargs.get("vector_db_url", ""),
+        url,
         kwargs.get("vector_db_name", ""),
         normalized["vector_db_port"],
         normalized["vector_db_key"],
@@ -143,7 +126,7 @@ def _create_vector_engine(
     for each provider, raising an EnvironmentError if any are missing, or ImportError if the
     provider's package is not installed.
 
-    Built-in providers include: pgvector, LanceDB, and neptune_analytics. Additional
+    Built-in providers include: pgvector, LanceDB, and Turso. Additional
     providers (e.g. ChromaDB, Qdrant, Weaviate, Milvus) are available as community
     adapters that register themselves via ``use_vector_adapter`` — see
     https://github.com/topoteretes/cognee-community.
@@ -164,7 +147,20 @@ def _create_vector_engine(
 
         An instance of the corresponding database adapter class for the specified provider.
     """
+    location_check_provider = (
+        vector_db_provider
+        if vector_db_provider in supported_databases
+        else vector_db_provider.lower()
+    )
+    ensure_database_location_allowed(location_check_provider, vector_db_url)
+
     embedding_engine = EmbeddingGateway(get_embedding_engine())
+    require_collection_lengths_apply(
+        vector_db_provider,
+        in_tree=vector_db_provider not in supported_databases,
+        # Asked only when the setting names a collection.
+        model_length=lambda: embedding_engine.get_vector_size(),
+    )
 
     if vector_db_provider in supported_databases:
         adapter = supported_databases[vector_db_provider]
@@ -260,34 +256,6 @@ def _create_vector_engine(
             schema=vector_db_schema,
         )
 
-    elif vector_db_provider.lower() == "neptune_analytics":
-        try:
-            from langchain_aws import NeptuneAnalyticsGraph
-        except ImportError:
-            raise ImportError(
-                "langchain_aws is not installed. Please install it with 'pip install langchain_aws'"
-            )
-
-        if not vector_db_url:
-            raise OSError("Missing Neptune endpoint.")
-
-        from cognee.infrastructure.databases.hybrid.neptune_analytics.NeptuneAnalyticsAdapter import (
-            NEPTUNE_ANALYTICS_ENDPOINT_URL,
-            NeptuneAnalyticsAdapter,
-        )
-
-        if not vector_db_url.startswith(NEPTUNE_ANALYTICS_ENDPOINT_URL):
-            raise ValueError(
-                f"Neptune endpoint must have the format '{NEPTUNE_ANALYTICS_ENDPOINT_URL}<GRAPH_ID>'"
-            )
-
-        graph_identifier = vector_db_url.replace(NEPTUNE_ANALYTICS_ENDPOINT_URL, "")
-
-        return NeptuneAnalyticsAdapter(
-            graph_id=graph_identifier,
-            embedding_engine=embedding_engine,
-        )
-
     elif vector_db_provider.lower() == "lancedb":
         from .lancedb.LanceDBAdapter import LanceDBAdapter
 
@@ -323,7 +291,8 @@ def _create_vector_engine(
     else:
         raise OSError(
             f"Unsupported vector database provider: {vector_db_provider}. "
-            f"Supported providers are: {', '.join(list(supported_databases.keys()) + ['LanceDB', 'PGVector', 'neptune_analytics', 'Turso'])}"
+            f"Supported providers are: {', '.join(list(supported_databases.keys()) + ['LanceDB', 'PGVector', 'Turso'])}. "
+            "Other providers are community adapters that must be installed and registered first: https://github.com/topoteretes/cognee-community"
         )
 
 

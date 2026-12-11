@@ -251,6 +251,14 @@ jobs:
           DB_PORT: 5432
           DB_USERNAME: cognee
           DB_PASSWORD: cognee
+          # On an S3 system root only LanceDB may keep its files in the bucket, so the
+          # graph goes to Postgres instead of the default Ladybug.
+          GRAPH_DATABASE_PROVIDER: 'postgres'
+          GRAPH_DATABASE_NAME: 'cognee_db'
+          GRAPH_DATABASE_HOST: ${{ inputs.ci-image != '' && 'postgres' || '127.0.0.1' }}
+          GRAPH_DATABASE_PORT: 5432
+          GRAPH_DATABASE_USERNAME: cognee
+          GRAPH_DATABASE_PASSWORD: cognee
           # The default sqlite cache.db cannot live on the S3 system root.
           CACHE_BACKEND: 'postgres'
         run: uv run python cognee/tests/utils/run_mocked.py ./examples/demos/permissions/user_permissions_and_access_control_example.py

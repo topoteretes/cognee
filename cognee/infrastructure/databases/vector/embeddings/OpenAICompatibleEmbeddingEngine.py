@@ -24,7 +24,6 @@ from openai import AsyncOpenAI
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
@@ -51,6 +50,7 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
+    embedding_retry_stop_condition,
 )
 from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
@@ -138,7 +138,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
 
     @observe(as_type="embeddings")
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(2, 128),
         # Budget exhaustion is terminal too: this engine talks to any
         # OpenAI-compatible base URL, a LiteLLM proxy included. It is classified
@@ -213,9 +213,11 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                 create_kwargs["extra_body"] = {"input_type": self.input_type}
 
             async with embedding_rate_limiter_context_manager():
+                # TOTAL per attempt, client-side queueing included (matches the
+                # LiteLLM engine's deadline).
                 response = await asyncio.wait_for(
                     self._client.embeddings.create(**create_kwargs),
-                    timeout=300.0,
+                    timeout=600.0,
                 )
             embeddings = [
                 decode_embedding(item.embedding, self.encoding_format) for item in response.data

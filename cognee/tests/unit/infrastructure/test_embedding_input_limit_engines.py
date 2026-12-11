@@ -194,12 +194,39 @@ async def test_fastembed_batch_with_one_over_length_item_returns_one_vector_per_
 
 
 @pytest.mark.asyncio
-async def test_fastembed_length_check_failure_does_not_break_embedding(monkeypatch):
+async def test_fastembed_gives_the_model_windows_a_batch_size_at_a_time(monkeypatch):
+    """One call still, but the model's batches stay at the engine's batch size
+    however many windows a long text adds."""
+    engine, _ = _windowed_engine(monkeypatch)  # limit: 6 tokens
+    engine.batch_size = 2
+    calls = []
+
+    def embed(texts, **kwargs):
+        calls.append((list(texts), kwargs))
+        return [np.ones(4) for _ in texts]
+
+    engine.embedding_model.embed = embed
+
+    await engine.embed_text([" ".join(["alpha"] * 30)])
+
+    ((windows, kwargs),) = calls
+    assert len(windows) == 5
+    assert kwargs["batch_size"] == 2
+
+
+@pytest.mark.asyncio
+async def test_fastembed_length_check_failure_warns_once_and_still_embeds(monkeypatch, caplog):
     engine = _fastembed_engine(monkeypatch, None, {"max_length": 512})
     engine.embedding_model.model.tokenizer.encode_batch = MagicMock(side_effect=RuntimeError("no"))
     engine.embedding_model.embed = lambda texts, **kwargs: [np.ones(4) for _ in texts]
 
-    assert len(await engine.embed_text(["hello"])) == 1
+    with caplog.at_level(logging.WARNING):
+        assert len(await engine.embed_text(["hello"])) == 1
+        assert len(await engine.embed_text(["hello again"])) == 1
+
+    warnings = [r for r in caplog.records if "Cannot check the length" in r.getMessage()]
+    assert len(warnings) == 1, "said once per engine, not for every batch"
+    assert "could not encode" in warnings[0].getMessage()
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +439,7 @@ async def test_ollama_over_length_rejection_is_embedded_in_parts_without_an_erro
     rejected = {"count": 0}
 
     def _fake_post(self, url, *, json, **kwargs):
-        if len(json["input"]) > 2500:
+        if max(len(text) for text in json["input"]) > 2500:
             rejected["count"] += 1
             return _FakeAiohttpResponse({"error": "the input length exceeds the context length"})
         return _FakeAiohttpResponse({"embeddings": [[1.0, 1.0, 1.0, 1.0]]})

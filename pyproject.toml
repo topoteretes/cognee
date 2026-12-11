@@ -1,7 +1,7 @@
 [project]
 name = "cognee"
 
-version = "1.6.11"
+version = "1.6.12"
 description = "Cognee - is a library for enriching LLM context with a semantic layer for better understanding and reasoning."
 authors = [
     { name = "Vasilije Markovic" },
@@ -56,6 +56,9 @@ dependencies = [
     # our lockfile need the floor.
     "certifi>=2026.10.19",
     "aiofiles>=23.2.1",
+    # Free memory for sizing work (cognee/shared/container_limits.py), used by the
+    # embedding batch bound as well as the GLiNER extractor.
+    "psutil>=5.9",
     # AES-256-GCM encryption for stored OAuth integration credentials
     # (cognee/modules/integrations/crypto.py) — unconditionally imported via
     # client.py's Slack router registration, so this is a core dependency,
@@ -166,7 +169,6 @@ scraping = [
 fastembed = []
 
 neo4j = ["neo4j>=5.28.0,<6"]
-neptune = ["langchain_aws>=0.2.22"]
 postgres = [
     "psycopg2>=2.9.10,<3",
     "pgvector>=0.3.5,<0.4",
@@ -190,7 +192,9 @@ huggingface = ["transformers>=4.46.3,<6"]
 ollama = ["transformers>=4.46.3,<6"]
 mistral = ["mistral-common>=1.5.2,<2", "mistralai>=1.9.10,<2"]
 anthropic = ["anthropic>=0.27"]
-azure = ["azure-identity>=1.15.0,<2"]
+# azure-identity: managed identity for Azure OpenAI. adlfs: Azure Blob Storage
+# (STORAGE_BACKEND=azure).
+azure = ["azure-identity>=1.15.0,<2", "adlfs>=2026.8.0,<2027"]
 deepeval = ["deepeval>=3.0.1,<4"]
 posthog = ["posthog>=3.5.0,<4"]
 groq = ["groq>=0.8.0,<1.0.0"]
@@ -256,6 +260,8 @@ instructor = ["instructor>=1.9.1,<1.15.3"]
 dev = [
     # The legacy LLM adapters' unit tests build the instructor client.
     "instructor>=1.9.1,<1.15.3",
+    # The Azure Blob Storage unit tests and type checks import adlfs and azure-core.
+    "cognee[azure]",
     "pytest>=7.4.0,<8",
     "pytest-cov>=6.1.1,<7.0.0",
     "pytest-asyncio>=0.21.1,<0.22",
@@ -302,7 +308,7 @@ docling-full = ["docling>=2.116,<3", "transformers>=4.55"]
 # cognee's metadata), taking torch from the PyTorch CPU index. torch is listed explicitly
 # for that (gliner2[local] requires the same range). protobuf + sentencepiece are needed
 # by the DeBERTa tokenizer fallback.
-gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<3", "protobuf>=5.29.6", "sentencepiece>=0.2.0", "psutil>=5.9"]
+gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<3", "protobuf>=5.29.6", "sentencepiece>=0.2.0"]
 # Remote GLiNER worker transports (COGNEE_GLINER_TRANSPORT, gliner_demo/remote). HTTP needs
 # no extra (httpx is a core dependency); neither needs torch or gliner2.
 gliner-remote-grpc = ["grpcio>=1.60,<2", "protobuf>=5.29.6"]

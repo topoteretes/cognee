@@ -41,7 +41,7 @@ from cognee.modules.recall.types.RecallResponse import (
     ResponseSkillEntry,
     ResponseToolEntry,
 )
-from cognee.modules.recall.types.SearchResultItem import SearchResultItem
+from cognee.modules.recall.types.SearchResultItem import SearchResultItem, SearchResultKind
 from cognee.modules.retrieval.broad_retriever import BroadLimitError, BroadNoTextError
 from cognee.modules.retrieval.broad_store import BroadQueryError
 from cognee.modules.retrieval.code_retriever import CodeSeedNotFoundError
@@ -56,6 +56,7 @@ from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.exceptions.exceptions import UserNotFoundError
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import telemetry_on_error
 
 logger = get_logger("recall")
@@ -81,6 +82,81 @@ def _code_hits(payloads: list[SearchResultPayload]) -> list[SearchResultPayload]
     return [
         p for p in payloads if isinstance(p.result_object, dict) and p.result_object.get("seeds")
     ]
+
+
+def _ambiguous_code_entry(
+    marker: dict,
+    *,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+) -> ResponseCodeEntry:
+    """The code entry for a name the graph has in several places (SDK-1894).
+
+    ``marker`` is ``CodeSeedNotFoundError.marker()`` of an ambiguous explore
+    name: ``code`` ``"ambiguous"``, ``operation``, ``seed``, ``candidates``
+    (``id``, ``name``, ``kind``, ``file``, ``repo``) and
+    ``candidates_total``. The entry carries it as ``raw``, so a caller can tell
+    an ambiguous name from one the graph does not have and ask again by a
+    candidate's ``id``. Its ``text`` lists the same candidates, for callers
+    that read only ``text`` (the MCP tools); ``raw["error"]`` keeps the error
+    message.
+    """
+    return ResponseCodeEntry(
+        kind=SearchResultKind.CODE,
+        search_type=SearchType.CODE,
+        text=_ambiguous_code_text(marker),
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        raw=dict(marker),
+        source="code",
+    )
+
+
+def _ambiguous_code_text(marker: dict) -> str:
+    """The candidates of an ambiguous code name as text, in ``raw``'s order.
+
+    Example::
+
+        CODE explore name 'remember' matches 12 nodes; showing 10, most referenced
+        first. Set "all_candidates": true to list every one.
+        Call explore again with {"id": <id>}:
+        1. pkg/api.remember (symbol, pkg/api.py, repo=r, id=n1)
+    """
+    candidates = marker.get("candidates") or []
+    total = marker.get("candidates_total", len(candidates))
+    lines = [
+        (
+            f"CODE {marker.get('operation') or 'explore'} name {marker.get('seed')!r} "
+            f"matches {total} nodes; showing {len(candidates)}, most referenced first."
+        )
+    ]
+    if len(candidates) < total:
+        lines.append('Set "all_candidates": true to list every one.')
+    lines.append('Call explore again with {"id": <id>}:')
+    for position, candidate in enumerate(candidates, start=1):
+        details = ", ".join(
+            str(value)
+            for value in (
+                candidate.get("kind"),
+                candidate.get("file"),
+                f"repo={candidate['repo']}" if candidate.get("repo") else None,
+                f"id={candidate.get('id')}",
+            )
+            if value
+        )
+        lines.append(f"{position}. {candidate.get('name')} ({details})")
+    return "\n".join(lines)
+
+
+def _is_ambiguous_code_entry(entry: RecallResponse) -> bool:
+    """An ambiguous code name's entry: a request to pick a node, not data."""
+    raw = getattr(entry, "raw", None)
+    return (
+        isinstance(entry, ResponseCodeEntry)
+        and isinstance(raw, dict)
+        and bool(raw.get("seed_not_found"))
+        and raw.get("code") == "ambiguous"
+    )
 
 
 # The searches that answer from chunks alone, before the graph exists (SDK-397).
@@ -496,30 +572,86 @@ async def recall(
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
 ) -> list[RecallResponse]:
-    """Search the knowledge graph for relevant information.
+    """Search Cognee's memory, the memory API's default read path.
 
-    When ``session_id`` is provided without ``datasets`` or
-    ``query_type``, searches session cache entries directly by keyword
-    matching. This returns matching QA entries from the session without
-    hitting the permanent graph. If no session entries match, falls
-    through to the permanent graph search.
+    Without ``session_id``, recall searches the permanent knowledge graph built by
+    ``remember()``/``cognify()``. When ``session_id`` is provided without ``query_type``,
+    it first searches the session's Q&A entries by keyword matching. Without
+    ``datasets``/``dataset_ids`` a session hit is the answer and the graph is searched
+    only when no entry matches; with them, both contribute. ``scope`` picks the sources
+    explicitly, including the opt-in external SQL databases (``"tools"``) and code
+    graph (``"code"``).
 
-    Each result includes a ``source`` field (``"session"`` or
-    ``"graph"``) so callers can tell where the result came from.
+    Each result includes a ``source`` field (``"graph"``, ``"session"``, ...) so callers
+    can tell where it came from.
 
-    When ``query_type`` is omitted and ``auto_route`` is True (default),
-    a lightweight rule-based classifier picks the best search strategy.
-    Set ``auto_route=False`` to skip the classifier and use
-    HYBRID_COMPLETION as the default, or pass ``query_type`` explicitly.
+    When ``query_type`` is omitted and ``auto_route`` is True (default), a rule-based
+    classifier (no LLM call) picks the search type, limited to what the deployment can
+    run: without an LLM it picks only types that work without one, and completion types
+    return context only. Set ``auto_route=False`` to use HYBRID_COMPLETION, or pass
+    ``query_type`` explicitly; a pinned type is never rerouted or retried. A routed type
+    that the backend rejects or whose lane cannot answer (no code symbol, a BROAD query
+    error or limit), or a routed lexical, coding-rules, code or BROAD search that
+    returns nothing, is retried once as HYBRID_COMPLETION.
+
+    The graph lane runs through the same ``authorized_search()`` as ``search()``, so
+    dataset read permissions, per-dataset database routing and retriever selection are
+    handled there, and each answered graph query is written to search history.
+
+    Memory that is not fully built is reported instead of answered from. If a dataset's
+    graph is still cold or its last build failed, a graph-only recall returns one
+    ``source="system"`` marker that names the state. If chunks are indexed but the graph
+    is not yet built, a marker saying so is appended to the graph results, and an
+    unpinned recall that picked a graph-based type answers from the chunks with
+    RAG_COMPLETION. ``RECALL_WARMUP_*`` settings control this; it is skipped when
+    ``only_context=True``.
+
+    When ``"graph"`` is among the sources and one dataset is targeted, a
+    procedural-looking query also starts a metadata-only SKILLS lookup alongside the
+    other lanes. It adds ``source="skills"`` entries and never fails the recall. It is
+    skipped with ``only_context`` or a pinned SKILLS/AGENTIC_COMPLETION type, and
+    ``SKILL_GATE_ENABLED=false`` turns it off.
+
+    When ``cognee.serve()`` has connected a remote Cognee server, the call goes to that
+    server and returns its results. Only the query, ``query_type``, dataset, ``top_k``,
+    ``scope``, ``system_prompt``, node filter, session, ``only_context``, ``verbose``,
+    ``include_references``, ``response_model`` and tool/code arguments are sent;
+    ``llm_config``, ``embedding_config``, ``auto_route``, ``user``,
+    ``system_prompt_path``, ``node_name_filter_operator``, the graph tuning arguments
+    and the rest of ``retriever_specific_config`` are dropped, and the server applies
+    its own settings.
 
     Args:
         query_text: Natural-language query.
         query_type: Search strategy. When provided, the router is bypassed.
-        datasets: Dataset names to search within.
+        datasets: Dataset names to search within. Names resolve only among the
+            datasets the current user owns in the current tenant; pass
+            ``dataset_ids`` for datasets shared with you. When the graph or code
+            lane runs, a name that resolves to nothing raises
+            ``DatasetNotFoundError``.
         dataset_ids: Dataset UUIDs to search within. Takes precedence over datasets.
-        top_k: Maximum results to return (default *15*).
+        top_k: Maximum results per session or trace lane, and the ``top_k`` passed
+            to the graph and code searches (default *15*).
         auto_route: If True and query_type is None, classify the query
-            automatically. If False, fall back to HYBRID_COMPLETION.
+            automatically. If False, use HYBRID_COMPLETION.
+        scope: Which sources to read, as one name or a list. ``"auto"`` (the default,
+            also ``None``) reads only the graph unless ``session_id`` is given and
+            ``query_type`` is not. In that case it reads session QA entries, then the
+            graph. Without ``datasets`` or ``dataset_ids``, a session hit skips the
+            graph; with them, both contribute. Explicit values are ``"graph"``,
+            ``"session"`` (keyword-ranked QA entries of the session),
+            ``"trace"`` (keyword-ranked agent trace steps), ``"session_context"``
+            (distilled session guidance plus the latest session summary),
+            ``"session_first"`` (session first; a session hit ends the recall there,
+            skipping the graph and any source listed after it),
+            ``"all"`` (graph, session, trace and session_context), ``"tools"`` and
+            ``"code"``. ``"tools"`` and ``"code"`` are never implied by ``"auto"`` or
+            ``"all"``. Unknown names raise ``ValueError``.
+        session_id: Session whose short-term memory the session lanes read. You can
+            read another user's session when you have read access to its dataset.
+            When set, model and embedding usage for the whole recall is attributed
+            to this session. An empty or blank value means no session, the same as
+            ``None``; surrounding spaces are removed.
         node_type: What the names in ``node_name`` are, as in ``search()``:
             ``NodeSet`` (the default) means node-set tags; any other graph node
             type (``SchemaColumn``, ``TextDocument``, ``Entity``, ...) means the
@@ -539,6 +671,18 @@ async def recall(
             AGENTIC completion). With a remote Cognee server the model's JSON
             Schema is sent (``model_json_schema()``); the server validates
             structure only — Python-side validators do not travel.
+        context_profile: Which session-context lessons ``"session_context"`` renders:
+            ``"qa"`` (default) for question answering, or ``"agent"`` for tool-loop
+            agents.
+        record_context_usage: Stamp ``last_served_at`` on the returned session
+            guidance, which later context ranking reads as recency. Off by default, so
+            recall is read-only. It writes only to the caller's own session; a read
+            grant on another user's session never writes to it.
+        include_references: Attach structured evidence references (edge evidence,
+            source chunks) to graph completions that support them.
+        llm_config, embedding_config: Per-call provider overrides for the graph
+            lane; ``llm_config`` also decides which search types the router can use.
+            Local only: not sent under ``serve()``.
         tool_connections: Names of authorized external database connections
             for the ``"tools"`` scope. ``None`` uses every connection visible
             to the user. Only consulted when ``scope`` includes ``"tools"``
@@ -547,22 +691,49 @@ async def recall(
         tools_trigger: When to run the ``"tools"`` scope: ``"always"``
             (default) or ``"on_empty"`` — go back to the original data source
             only when every other requested source returned nothing, i.e. when
-            cognee lacks the context to answer.
+            cognee lacks the context to answer. An ambiguous code name's entry
+            counts as nothing.
         code_query: Structured operation and arguments for the ``"code"``
             scope (same dict format and operations as ``search(code_query=...)``,
-            e.g. ``{"operation": "impact_analysis", "seeds": ["UserService"]}`` or
+            e.g. ``{"operation": "impact_analysis", "targets": ["UserService"]}`` or
             ``{"operation": "ask", "question": "where are tokens validated?"}``).
             ``None`` runs the default ``explore`` operation with the query
             text as seed. Only valid when ``scope`` includes ``"code"``
             (which is never implied by ``"auto"`` or ``"all"``); results are
-            tagged ``source="code"``. A seed the code graph cannot resolve, a
+            tagged ``source="code"``. A name the code graph does not have, a
             dataset without a code graph, or flows on a graph without them
-            contribute nothing rather than failing the recall.
+            contribute nothing rather than failing the recall. An ``explore``
+            name (also the default without ``code_query``) that matches
+            several nodes returns one ``source="code"`` entry whose ``text``
+            lists the candidates and whose ``raw`` has ``code="ambiguous"``, ``operation``, ``seed`` (the ambiguous
+            name), ``candidates`` (``id``, ``name``, ``kind``, ``file``,
+            ``repo``; the 10 most referenced, every one with
+            ``"all_candidates": True`` in ``code_query``) and
+            ``candidates_total``; ask again with
+            ``{"operation": "explore", "id": <candidate id>}``. Other
+            operations contribute nothing for an ambiguous name.
 
     Returns:
-        Search results. When searching session-only, returns a list of
-        matching QA entries with ``source="session"``.
+        One merged list, lane by lane in the resolved source order (``"session_first"``
+        puts session and graph first; ``"tools"`` with ``tools_trigger="on_empty"`` runs
+        last), with ``"skills"`` entries last, each entry tagged with ``source``:
+        ``"graph"``, ``"session"``, ``"trace"``, ``"session_context"``,
+        ``"tools"``, ``"code"``, ``"skills"``, or ``"system"`` for memory-state
+        markers. Lanes with nothing to contribute add nothing.
+
+    Raises:
+        CogneeValidationError: Cognee has no database or default user yet when the
+            graph or code lane runs; the two
+            ``response_model`` values conflict; ``tools_trigger`` is invalid;
+            ``code_query`` was given without the ``"code"`` scope; the ``"tools"`` lane
+            runs while tool calls are disabled; or ``session_id`` is not a string.
+        DatasetNotFoundError: When the graph or code lane runs, a name in
+            ``datasets`` did not resolve to a dataset the user owns.
+        PermissionDeniedError: When the graph or code lane runs, the user cannot
+            read one of the ``dataset_ids``.
     """
+    # Before any lane or the remote branch: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
     from cognee import __version__ as cognee_version
@@ -1165,12 +1336,21 @@ async def recall(
                         top_k=top_k,
                         retriever_specific_config=code_query,
                     )
-                except CodeSeedNotFoundError:
+                except CodeSeedNotFoundError as error:
                     # A seed the code graph cannot resolve means "no code facts
                     # for this prompt", not an error — the lane contributes
-                    # nothing, like an empty session lane. Invalid operations or
+                    # nothing, like an empty session lane. An ambiguous explore
+                    # name is the exception: the nodes it may mean come back,
+                    # so the caller can ask again by id. Invalid operations or
                     # arguments still raise: those are caller bugs.
-                    return []
+                    if not error.lists_candidates:
+                        return []
+                    single_id = (
+                        str(search_dataset_ids[0])
+                        if search_dataset_ids and len(search_dataset_ids) == 1
+                        else None
+                    )
+                    return [_ambiguous_code_entry(error.marker(), dataset_id=single_id)]
 
                 tagged: list[RecallResponse] = []
                 for payload in code_results:
@@ -1180,7 +1360,18 @@ async def recall(
                     ):
                         # Multi-dataset searches soften per-dataset seed misses
                         # into marker payloads; they carry no facts, so drop
-                        # them here for the same reason as the except above.
+                        # them here for the same reason as the except above,
+                        # except an ambiguous explore name's candidates.
+                        if isinstance(completion, dict) and "candidates" in completion:
+                            tagged.append(
+                                _ambiguous_code_entry(
+                                    completion,
+                                    dataset_id=(
+                                        str(payload.dataset_id) if payload.dataset_id else None
+                                    ),
+                                    dataset_name=payload.dataset_name,
+                                )
+                            )
                         continue
                     items: list[SearchResultItem] = normalize_search_payload(payload)
                     tagged.extend(
@@ -1281,7 +1472,12 @@ async def recall(
                         break
                     # on_empty: the other sources gave cognee enough context — don't
                     # go back to the external database.
-                    if src == "tools" and tools_trigger == "on_empty" and merged:
+                    # An ambiguous code name is no data: it still counts as empty.
+                    if (
+                        src == "tools"
+                        and tools_trigger == "on_empty"
+                        and not all(_is_ambiguous_code_entry(entry) for entry in merged)
+                    ):
                         continue
                     part = await runner()
                     if src == "session":

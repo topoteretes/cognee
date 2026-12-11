@@ -12,7 +12,6 @@ import numpy as np
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
@@ -39,6 +38,7 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
+    embedding_retry_stop_condition,
 )
 from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
@@ -221,7 +221,7 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
 
     @observe(as_type="embeddings")
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(2, 128),
         # Skip the retry chain for terminal error classes. Authentication /
         # authorization / not-found / bad-request / unprocessable errors will
@@ -345,16 +345,17 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                     if self.input_type:
                         embedding_kwargs["input_type"] = self.input_type
 
-                    # Ensure each attempt does not hang indefinitely
                     # Ensure each attempt does not hang indefinitely. The
                     # deadline is TOTAL per attempt and starts before any
-                    # network I/O, so under large loads a request can spend
-                    # most of it queued client-side; 300s absorbs that while
-                    # still catching a genuinely hung request (matches the
-                    # OpenAI-compatible engine's deadline).
+                    # network I/O. LiteLLM's HTTP client keeps at most 500
+                    # connections per host, so under large loads a request
+                    # can spend most of the deadline waiting client-side for
+                    # one; 600s absorbs that while still catching a genuinely
+                    # hung request (matches the OpenAI-compatible engine's
+                    # deadline).
                     response = await asyncio.wait_for(
                         litellm.aembedding(**embedding_kwargs),
-                        timeout=300.0,
+                        timeout=600.0,
                     )
 
                 embedding_response = [

@@ -61,6 +61,23 @@ def _operation_origin_starts_as_the_sdk():
 
 
 @pytest.fixture(autouse=True)
+def _no_throttling_carries_over(monkeypatch):
+    """Each test starts with no LLM or embedding throttling.
+
+    The two overload policies are process-wide and throttling lasts 900 s (LLM) or
+    60 s (embeddings), so a test that sends a 429 through a real engine would
+    otherwise throttle the tests after it.
+    """
+    from cognee.infrastructure.databases.vector.embeddings.config import (
+        embedding_overload_policy,
+    )
+    from cognee.infrastructure.llm.config import llm_overload_policy
+
+    for policy in (llm_overload_policy, embedding_overload_policy):
+        monkeypatch.setattr(policy, "_paced_until", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _keyless_gates_see_a_usable_llm():
     """Unit tests mock the LLM call itself; the keyless gates must not skip it.
 
@@ -72,3 +89,25 @@ def _keyless_gates_see_a_usable_llm():
         for target in KEYLESS_GATE_PATCH_TARGETS:
             stack.enter_context(patch(target, return_value=True))
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_background_task_outlives_its_test():
+    """Fail a test that leaves a registered background task unfinished.
+
+    The registry is process-wide and each test gets its own event loop, so a task the
+    test leaves behind can never finish once that loop closes: it stays counted by
+    ``pending_background_tasks()`` and breaks whichever test later counts it, on
+    whatever CI shard the split happens to put them together. Fail where it starts,
+    and drop the task so it does not reach the next test. Drain the task in the test
+    (``wait_for_background_tasks()``) or cancel it.
+    """
+    from cognee.infrastructure.background_tasks import _BACKGROUND_TASKS
+
+    before = {task for task in _BACKGROUND_TASKS if not task.done()}
+    yield
+    leaked = {task for task in _BACKGROUND_TASKS if not task.done()} - before
+    if leaked:
+        _BACKGROUND_TASKS.difference_update(leaked)
+        names = ", ".join(sorted(task.get_coro().__qualname__ for task in leaked))
+        pytest.fail(f"Test left registered background task(s) unfinished: {names}")

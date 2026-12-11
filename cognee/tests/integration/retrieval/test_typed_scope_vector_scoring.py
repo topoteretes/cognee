@@ -18,7 +18,6 @@ from sqlalchemy import text
 from cognee.infrastructure.databases.graph.ladybug.adapter import LadybugAdapter
 from cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter import LanceDBAdapter
 from cognee.infrastructure.engine import DataPoint
-from cognee.modules.graph.models.EdgeType import EdgeType
 from cognee.modules.retrieval.utils.brute_force_triplet_search import (
     _get_top_triplet_importances,
     brute_force_triplet_search,
@@ -110,7 +109,7 @@ async def test_graph_first_scoring_matches_exhaustive_scoring(stores, batch):
             for value in values[:3]
         ]
     )
-    collections = ["ScopeValue_name", "EdgeType_relationship_name"]
+    collections = ["ScopeValue_name"]
     vectors = [
         {"id": str(value.id), "vector": vector, "payload": {"text": value.name}}
         for value, vector in zip(
@@ -118,16 +117,7 @@ async def test_graph_first_scoring_matches_exhaustive_scoring(stores, batch):
             [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
         )
     ]
-    edge_vectors = [
-        {
-            "id": str(EdgeType.id_for(f"contains {value.name}")),
-            "vector": [0.0, 1.0, 0.0],
-            "payload": {"text": value.name},
-        }
-        for value in values[:2]
-    ]
     await engine.vector.upsert_raw_vectors(collections[0], vectors, payload_schema=_Payload)
-    await engine.vector.upsert_raw_vectors(collections[1], edge_vectors, payload_schema=_Payload)
 
     query_args = {"query_batch": ["first", "second"]} if batch else {"query": "first"}
     full_search = NodeEdgeVectorSearch(vector_engine=engine.vector)
@@ -140,6 +130,7 @@ async def test_graph_first_scoring_matches_exhaustive_scoring(stores, batch):
     expected = await _get_top_triplet_importances(
         fragment,
         full_search,
+        query_args.get("query_batch") or [query_args.get("query")],
         None,
         ScopeAnchor,
         [anchor.name],

@@ -7,10 +7,11 @@ improve lock, then run in the foreground or detach as one background task.
 
 Two contracts shape everything here. First, the row contract: stages may
 stamp durable facts onto the ``record_operation`` row
-(``StageResult.run_info_stamp``), and stamp readers trust only rows whose
-outcome describes a finished, honest run — so a run with an errored stage
-records ``failed``, a run in which nothing executed records ``noop``, and a
-background run defers the row close to the detached task. Second, the run
+(``StageResult.run_info_stamp``), each only once its own work is done, and the
+row's outcome describes the run honestly — a run with an errored stage records
+``failed`` and keeps the stamps of the stages that completed, a run in which
+nothing executed records ``noop``, and a background run defers the row close
+to the detached task. Second, the run
 fails open: every stage failure is recorded and the next stage still runs —
 except the one ``fatal`` stage, ``persist_session_qa``, where losing session
 Q&A would be data loss: it stops the run and raises, carrying the partial
@@ -72,6 +73,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import send_telemetry
 
 logger = get_logger("improve")
@@ -86,7 +88,13 @@ LEGACY_SCOPE_OPTIONS = ("data", "node_type", "vector_db_config", "graph_db_confi
 
 
 class ImproveKwargs(TypedDict, total=False):
-    """Power-user overrides for improve(). Most users never need these."""
+    """Power-user overrides for improve(). Most users never need these.
+
+    ``user`` runs the call as that user instead of the default user; it must be
+    allowed to write the dataset. ``feedback_alpha`` overrides
+    ``IMPROVE_FEEDBACK_ALPHA``, the learning rate of the ``feedback_weights``
+    stage, for this call.
+    """
 
     user: object
     feedback_alpha: float
@@ -152,6 +160,24 @@ async def improve(
 ) -> ImproveResult:
     """Run the self-improvement loop over a dataset and report what each stage did.
 
+    This is how short-lived session memory and usage signals become durable,
+    searchable knowledge. Given ``session_ids``, it cognifies the sessions' Q&A
+    and agent traces into the dataset's graph, distills them into lessons and,
+    with ``PERSONALIZATION_ENABLED``, user preferences, and moves
+    ``feedback_weight`` on the graph elements that rated answers used, which
+    ``recall()`` / ``search()`` use for ranking when their
+    ``feedback_influence`` is above 0 (the default is 0). Without sessions it still reviews changed
+    dated facts for conflicts (with an LLM) and refreshes the global context
+    index that dataset routing reads. ``remember()`` calls it automatically by
+    default (``self_improvement=True``); ``IMPROVE_AUTO_ENABLED=false`` turns that
+    off, and the host's admission check or the session debounce can skip a
+    call. Call it directly to bridge sessions on your own schedule or to refresh
+    a dataset after other writes. The caller
+    supplies only the dataset and, optionally, session ids: dataset
+    resolution and write authorization, locking against concurrent writes in
+    this process, watermarks that keep already-bridged content from being bridged again,
+    and per-stage gating are handled here.
+
     The stages are ``cognee.modules.improve.DEFAULT_STAGES``, in order:
     ``feedback_weights``, ``persist_session_qa``, ``persist_agent_traces``,
     ``extract_agent_context``, ``distill_sessions``, ``update_user_preferences``,
@@ -208,7 +234,17 @@ async def improve(
         **kwargs: Additional options — see ``ImproveKwargs``.
 
     Returns:
-        ``ImproveResult`` with one ``StageResult`` per stage, in order.
+        ``ImproveResult`` with one ``StageResult`` per stage, in order. The
+        same type is returned when a configured remote server runs the call.
+
+    Raises:
+        When ``persist_session_qa`` fails: its error, or a synthetic one when
+        its pipeline reported failure without raising
+        (``LLMPaymentRequiredError`` for an exhausted budget), carrying the
+        partial ``ImproveResult`` as ``improve_result``. In background mode
+        this lands on ``result.error`` instead. A missing or unauthorized
+        dataset UUID, and an ``IMPROVE_STAGES_DISABLED`` naming an unknown
+        stage or ``persist_session_qa``, raise before any stage runs.
 
     Example::
 
@@ -280,8 +316,8 @@ async def improve(
 
             if result.status == "errored":
                 # A non-fatal errored stage exits this block cleanly; the row
-                # must still say "failed" — conservative: it invalidates any
-                # stamp this run wrote (row contract, module docstring).
+                # must still say "failed". The stamps of the stages that
+                # completed stay valid (row contract, module docstring).
                 operation.set_outcome(OperationOutcome.FAILED)
             elif result.status == "skipped":
                 # Nothing ran: record that truthfully, and keep the stamp-less
@@ -290,7 +326,8 @@ async def improve(
             await release_improve_lock_many(lock_keys)
 
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
-    session_ids = [session_id for session_id in (session_ids or []) if session_id]
+    session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
+
     # The remote path forwards the raw values: a server applies its own env.
     resolved_global_context_index = _resolve_global_context_index(build_global_context_index)
     resolved_review_conflicts = _resolve_review_conflicts(review_conflicts)

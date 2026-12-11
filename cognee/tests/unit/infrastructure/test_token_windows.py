@@ -226,11 +226,14 @@ async def test_ollama_embeds_each_window_and_pools_them(monkeypatch):
     use_limit(engine)
     prompts: list[str] = []
 
-    async def fake_get_embedding(prompt):
-        prompts.append(prompt)
-        return EmbeddingResult(vectors=[vector_for(prompt)], tokens=count(prompt))
+    async def fake_get_embeddings(batch):
+        prompts.extend(batch)
+        return EmbeddingResult(
+            vectors=[vector_for(prompt) for prompt in batch],
+            tokens=sum(count(prompt) for prompt in batch),
+        )
 
-    monkeypatch.setattr(engine, "_get_embedding", fake_get_embedding)
+    monkeypatch.setattr(engine, "_get_embeddings", fake_get_embeddings)
     long_text = words(12)
 
     result = await engine.embed_text(["short", long_text])
