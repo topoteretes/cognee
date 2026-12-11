@@ -94,3 +94,18 @@ def test_export_dataset_markdown_ascii_dataset_name(monkeypatch):
         'attachment; filename="my_dataset-memory-export.md"'
     )
     assert "# Dataset: my_dataset" in response.text
+
+
+def test_export_dataset_markdown_quoted_ascii_name_uses_rfc5987(monkeypatch):
+    # check_dataset_name allows quotes. A raw filename="a"b-..." header is malformed;
+    # quote(safe="") must send filename* so a later "encode only non-ASCII" change cannot regress.
+    client, dataset_id = _make_client(monkeypatch, 'a"b')
+
+    response = client.get(f"/activity/export/{dataset_id}")
+
+    assert response.status_code == 200
+    expected_filename = quote('a"b-memory-export.md', safe="")
+    assert response.headers["content-disposition"] == (
+        f"attachment; filename*=UTF-8''{expected_filename}"
+    )
+    assert '# Dataset: a"b' in response.text
