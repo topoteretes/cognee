@@ -1340,13 +1340,6 @@ async def main():
     elif not is_remote:
         logger.info("Skipping DB migrations")
 
-    if args.transport.lower() in ("sse", "http") and not is_remote:
-        from cognee.tasks.ingestion.create_dlt_source import (
-            warn_if_private_database_hosts_allowed,
-        )
-
-        warn_if_private_database_hosts_allowed()
-
     try:
         match args.transport.lower():
             case "sse":
