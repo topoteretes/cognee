@@ -87,6 +87,10 @@ _FACT_TYPE_BY_KIND = {
 # (an ORM model's storage, a relation method's association), as node types;
 # extract_code_graph._DECLARATION_VIEW_KINDS holds the same kinds.
 _DECLARATION_VIEW_TYPES = frozenset({_TYPE_BY_KIND["storage"], _TYPE_BY_KIND["association"]})
+# Enola findings (insights, lints) can carry the exact name of the symbol
+# they report on. They annotate a seed candidate; they are not one themselves
+# (issue #7001: a unique symbol plus its finding looked ambiguous).
+_FINDING_VIEW_TYPES = frozenset({_TYPE_BY_KIND["insight"], _TYPE_BY_KIND["lint"]})
 _OPERATIONS = {
     "query_facts",
     "explore",
@@ -963,6 +967,10 @@ class _CodeGraphSnapshot:
         lowered = term.strip().casefold()
         ranked: list[tuple[int, str]] = []
         for candidate_id, node in self.nodes.items():
+            if node.get("type") in _FINDING_VIEW_TYPES:
+                # A finding Enola names after the symbol it reports on
+                # annotates the seed; it is never a seed itself (issue #7001).
+                continue
             candidate_name = str(node.get("name") or "")
             if repo and node.get("repo") != repo:
                 continue
