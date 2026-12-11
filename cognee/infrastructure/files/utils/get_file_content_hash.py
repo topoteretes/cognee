@@ -15,9 +15,15 @@ from .local_path_safety import resolve_local_path
 HASH_CHUNK_SIZE = 1024 * 1024
 
 
-async def get_file_content_hash(file_obj: str | BinaryIO) -> str:
+def hash_binary_stream(file_obj: BinaryIO) -> str:
+    """Compute the MD5 hex digest of an open binary stream."""
     h = hashlib.md5()
+    while chunk := file_obj.read(HASH_CHUNK_SIZE):
+        h.update(chunk)
+    return h.hexdigest()
 
+
+async def get_file_content_hash(file_obj: str | BinaryIO) -> str:
     try:
         if isinstance(file_obj, str):
             # Normalize path separators (mixed separators on Windows) and go
@@ -35,12 +41,7 @@ async def get_file_content_hash(file_obj: str | BinaryIO) -> str:
             file_storage = get_file_storage(file_dir_path)
 
             async with file_storage.open(file_name, "rb") as file:
-                while chunk := file.read(HASH_CHUNK_SIZE):
-                    h.update(chunk)
-        else:
-            while chunk := file_obj.read(HASH_CHUNK_SIZE):
-                h.update(chunk)
-
-        return h.hexdigest()
+                return hash_binary_stream(file)
+        return hash_binary_stream(file_obj)
     except OSError as e:
         raise FileContentHashingError(message=f"Failed to hash data from {file_obj}: {e}")

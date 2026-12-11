@@ -1,9 +1,10 @@
+import asyncio
 import os
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
 from cognee.infrastructure.files.utils.decode_text_sample import bom_encoding
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.loaders.exceptions import UnreadableFileContentError
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
@@ -52,32 +53,12 @@ class TextLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
-    async def load(
-        self, file_path: str, encoding: str | None = None, **kwargs: Any
-    ) -> "str | LoaderResult":
-        """
-        Load and process the text file.
-
-        Args:
-            file_path: Path to the file to load
-            encoding: Text encoding to use. When omitted, a file starting with a
-                UTF-16 or UTF-32 byte-order mark is read in the encoding the mark
-                names, without the mark; any other file is read as UTF-8.
-            **kwargs: Additional configuration (unused)
-
-        Returns:
-            LoaderResult containing the file content and metadata
-
-        Raises:
-            FileNotFoundError: If file doesn't exist
-            UnreadableFileContentError: If the bytes are not text in this encoding
-            OSError: If file cannot be read
-        """
+    def _parse(self, file_path: str, encoding: str | None) -> tuple[str, str]:
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
 
         with open(file_path, "rb") as f:
-            file_metadata = await get_file_metadata(f)
+            file_metadata = get_file_metadata_sync(f)
             f.seek(0)
             bom_codec = bom_encoding(f.read(4)) if encoding is None else None
         # Backward compatibility: a UTF-8 BOM keeps the plain UTF-8 read, so the text still
@@ -107,6 +88,31 @@ class TextLoader(LoaderInterface):
                 f"read this file. Supported text extensions: {', '.join(self.supported_extensions)}; "
                 "PDFs and office documents need their own loader (the `docling` extra)."
             ) from error
+
+        return storage_file_name, content
+
+    async def load(
+        self, file_path: str, encoding: str | None = None, **kwargs: Any
+    ) -> "str | LoaderResult":
+        """
+        Load and process the text file.
+
+        Args:
+            file_path: Path to the file to load
+            encoding: Text encoding to use. When omitted, a file starting with a
+                UTF-16 or UTF-32 byte-order mark is read in the encoding the mark
+                names, without the mark; any other file is read as UTF-8.
+            **kwargs: Additional configuration (unused)
+
+        Returns:
+            LoaderResult containing the file content and metadata
+
+        Raises:
+            FileNotFoundError: If file doesn't exist
+            UnreadableFileContentError: If the bytes are not text in this encoding
+            OSError: If file cannot be read
+        """
+        storage_file_name, content = await asyncio.to_thread(self._parse, file_path, encoding)
 
         if not kwargs.get("persist", True):
             return content

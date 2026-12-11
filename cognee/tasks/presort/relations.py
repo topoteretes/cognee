@@ -168,12 +168,15 @@ async def _llm_detect(ctx: RelationContext) -> list[RelationInstance]:
 
     async def extract(record: FileRecord) -> list[RelationInstance]:
         async with semaphore:
-            try:
+            def _read_sample() -> str:
                 with open(record.path, "rb") as file:
                     # BOM-aware: is_text_content now admits UTF-16/UTF-32 files,
                     # so a raw utf-8 decode would feed the LLM interleaved null
                     # bytes. Decode by the BOM so the extraction sees the text.
-                    sample = decode_text_sample(file.read(ctx.max_sample_bytes))
+                    return decode_text_sample(file.read(ctx.max_sample_bytes))
+
+            try:
+                sample = await asyncio.to_thread(_read_sample)
                 extraction = await LLMGateway.acreate_structured_output(
                     f"File name: {record.name}\n\n{sample}", system_prompt, RelationExtraction
                 )

@@ -78,8 +78,11 @@ async def modal_run_eval(eval_params=None):
     await run_question_answering(eval_params)
     answers = await run_evaluation(eval_params)
 
-    with open("/data/" + answers_filename, "w") as f:
-        json.dump(answers, f, ensure_ascii=False, indent=4)
+    def _write_answers() -> None:
+        with open("/data/" + answers_filename, "w") as f:
+            json.dump(answers, f, ensure_ascii=False, indent=4)
+
+    await asyncio.to_thread(_write_answers)
     vol.commit()
 
     if eval_params.get("dashboard"):
@@ -91,8 +94,11 @@ async def modal_run_eval(eval_params=None):
             benchmark=eval_params["benchmark"],
         )
 
-    with open("/data/" + html_filename, "w") as f:
-        f.write(html_output)
+    def _write_html() -> None:
+        with open("/data/" + html_filename, "w") as f:
+            f.write(html_output)
+
+    await asyncio.to_thread(_write_html)
     vol.commit()
 
     logger.info("Evaluation set finished...")

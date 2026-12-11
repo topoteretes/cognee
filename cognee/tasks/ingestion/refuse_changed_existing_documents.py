@@ -21,6 +21,7 @@ so another user's same-named file is never a conflict.
 Not covered: s3:// objects and repository URLs, whose bytes are not local.
 """
 
+import asyncio
 import os
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -28,7 +29,10 @@ from typing import Any
 from sqlalchemy import or_, select
 
 from cognee.infrastructure.databases.relational import get_relational_engine
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import (
+    get_file_metadata,
+    get_file_metadata_sync,
+)
 from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
 from cognee.modules.data.models.Data import Data
 from cognee.modules.users.models import User
@@ -77,8 +81,11 @@ async def _origins(data: Any) -> tuple[dict[str, str], dict[tuple[str, str], str
                 continue
             item = item.data
         for path in _local_files(item):
-            with open(path, "rb") as file:
-                metadata = await get_file_metadata(file, name=path.name)
+            def _read_metadata(local_path=path):
+                with open(local_path, "rb") as file:
+                    return get_file_metadata_sync(file, name=local_path.name)
+
+            metadata = await asyncio.to_thread(_read_metadata)
             by_location[path.as_uri()] = metadata["content_hash"]
         stream = getattr(item, "file", None)
         filename = getattr(item, "filename", None)

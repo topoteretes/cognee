@@ -335,10 +335,13 @@ re-chained since the last anchor. Exit code 2 means the ledger failed.
         rows = self._manager().export(dataset_id=dataset_id, include_archived=not args.current_only)
         count = 0
         if args.output:
-            with open(args.output, "w", encoding="utf-8") as handle:
+            handle = await asyncio.to_thread(open, args.output, "w", encoding="utf-8")
+            try:
                 async for row in rows:
-                    handle.write(json.dumps(row, default=str) + "\n")
+                    await asyncio.to_thread(handle.write, json.dumps(row, default=str) + "\n")
                     count += 1
+            finally:
+                await asyncio.to_thread(handle.close)
             fmt.success(f"Exported {count} rows to {args.output}")
         else:
             async for row in rows:

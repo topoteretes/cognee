@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 from cognee.eval_framework.corpus_builder.corpus_builder_executor import CorpusBuilderExecutor
@@ -66,8 +67,11 @@ async def run_corpus_builder(
             instance_filter=instance_filter,
             seed=params.get("seed", 42),
         )
-        with open(params["questions_path"], "w", encoding="utf-8") as f:
-            json.dump(questions, f, ensure_ascii=False, indent=4)
+        def _write_questions() -> None:
+            with open(params["questions_path"], "w", encoding="utf-8") as f:
+                json.dump(questions, f, ensure_ascii=False, indent=4)
+
+        await asyncio.to_thread(_write_questions)
 
         await create_and_insert_questions_table(questions_payload=questions)
 

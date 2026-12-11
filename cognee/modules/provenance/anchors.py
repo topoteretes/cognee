@@ -20,6 +20,7 @@ somewhere the database host cannot write; keeping it next to the SQLite file
 protects against SQL-level tampering only.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -117,9 +118,13 @@ async def anchor_chain_head() -> dict[str, Any] | None:
     anchor = build_anchor(sequence_id, checksum, stats["total_entries"])
 
     path = anchor_path()
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(anchor, sort_keys=True) + "\n")
+
+    def _append_anchor() -> None:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(anchor, sort_keys=True) + "\n")
+
+    await asyncio.to_thread(_append_anchor)
     logger.info("Anchored provenance chain head #%s to %s", sequence_id, path)
     return anchor
 

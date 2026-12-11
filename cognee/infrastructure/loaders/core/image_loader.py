@@ -1,10 +1,11 @@
 import asyncio
 import os
+import threading
 from functools import lru_cache
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.llm.config import get_llm_config
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import render_prompt
@@ -84,6 +85,11 @@ class ImageLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
+    def _prepare(self, file_path: str) -> str:
+        with open(file_path, "rb") as f:
+            file_metadata = get_file_metadata_sync(f)
+        return "text_" + file_metadata["content_hash"] + ".txt"
+
     async def load(self, file_path: str, **kwargs: Any) -> "str | LoaderResult":
         """
         Transcribe the image and return the extracted text.
@@ -114,12 +120,7 @@ class ImageLoader(LoaderInterface):
             "Image", "cognee describes images with a vision model before indexing them"
         )
 
-        # Read file for metadata
-        with open(file_path, "rb") as f:
-            file_metadata = await get_file_metadata(f)
-
-        # Name ingested file of current loader based on original file content hash
-        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+        storage_file_name = await asyncio.to_thread(self._prepare, file_path)
         content_parts = []
 
         # --- Step 1: Vision-LLM transcription ---
@@ -146,13 +147,14 @@ class ImageLoader(LoaderInterface):
 
         # --- Step 2: Optional EXIF metadata extraction ---
         if os.environ.get("IMAGE_EXIF_ENABLED", "false").lower() == "true":
-            exif_text = self._extract_exif_metadata(file_path)
+            exif_text = await asyncio.to_thread(self._extract_exif_metadata, file_path)
             if exif_text:
                 content_parts.append(f"\n\n[EXIF Metadata]\n{exif_text}")
 
         # --- Step 3: Optional perceptual-hash dedup ---
+        image_hash: str | None = None
         if os.environ.get("IMAGE_PERCEPTUAL_HASH_ENABLED", "false").lower() == "true":
-            image_hash = self._compute_perceptual_hash(file_path)
+            image_hash = await asyncio.to_thread(self._compute_perceptual_hash, file_path)
             if image_hash is not None:
                 content_parts.append(f"\n[Perceptual Hash: {image_hash}]")
                 # Basic in-memory dedup check
@@ -312,6 +314,7 @@ class ImageLoader(LoaderInterface):
     # ------------------------------------------------------------------
 
     _seen_hashes: set[str] = set()
+    _seen_hashes_lock: threading.Lock = threading.Lock()
 
     @staticmethod
     def _compute_perceptual_hash(file_path: str) -> str | None:
@@ -339,17 +342,20 @@ class ImageLoader(LoaderInterface):
     @classmethod
     def _is_duplicate(cls, image_hash: str) -> bool:
         """Check whether this hash has been seen before (in-session)."""
-        return image_hash in cls._seen_hashes
+        with cls._seen_hashes_lock:
+            return image_hash in cls._seen_hashes
 
     @classmethod
     def _store_hash(cls, image_hash: str) -> None:
         """Record a hash value for future duplicate checks."""
-        cls._seen_hashes.add(image_hash)
+        with cls._seen_hashes_lock:
+            cls._seen_hashes.add(image_hash)
 
     @classmethod
     def reset_hashes(cls) -> None:
         """Clear the seen-hash set (mainly for testing)."""
-        cls._seen_hashes.clear()
+        with cls._seen_hashes_lock:
+            cls._seen_hashes.clear()
 
 
 # ------------------------------------------------------------------

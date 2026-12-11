@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from cognee.infrastructure.files.storage import get_file_storage, get_storage_config
-from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata
+from cognee.infrastructure.files.utils.get_file_metadata import get_file_metadata_sync
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.loaders.LoaderInterface import LoaderInterface, LoaderResult
 from cognee.infrastructure.loaders.store_derived_text import store_derived_text
@@ -116,6 +116,13 @@ class VideoLoader(LoaderInterface):
             extension in self.supported_extensions and mime_type in self.supported_mime_types
         )
 
+    def _prepare(self, file_path: str) -> tuple[str, str]:
+        with open(file_path, "rb") as f:
+            file_metadata = get_file_metadata_sync(f)
+        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
+        extension = (file_metadata.get("extension") or "").lower()
+        return storage_file_name, extension
+
     async def load(self, file_path: str, **kwargs: Any) -> "str | LoaderResult":
         """
         Load and process the video file.
@@ -141,11 +148,7 @@ class VideoLoader(LoaderInterface):
             "Video", "cognee transcribes the video's audio track with the LLM before indexing it"
         )
 
-        with open(file_path, "rb") as f:
-            file_metadata = await get_file_metadata(f)
-        # Name ingested file of current loader based on original file content hash
-        storage_file_name = "text_" + file_metadata["content_hash"] + ".txt"
-        extension = (file_metadata.get("extension") or "").lower()
+        storage_file_name, extension = await asyncio.to_thread(self._prepare, file_path)
 
         async with self._audio_source(file_path, extension) as audio_path:
             transcript = await self._transcribe(audio_path)
