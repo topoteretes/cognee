@@ -38,8 +38,16 @@ All cognee functions are async. Without `dataset_name` data goes to
   on PATH).
 - **Code files** (`.py`, `.ts`, `.go`, …) go down the code-graph route: a
   deterministic graph, no LLM calls, searchable only with
-  `SearchType.CODE`. To index a whole repository explicitly, pass
-  `content_type="code"`.
+  `SearchType.CODE`. Options for repositories go in `codegraph_config`:
+  `{"include_documents": False}` indexes the code graph only (no README or
+  docs), `{"treat_as_repository": True}` takes every item
+  as a repository where none is detected (an ssh remote, a forge URL without
+  `.git`, a tree with no build manifest), `{"repo_credentials": token}`
+  clones private URLs, `{"index_vectors": True}` also embeds the code.
+  `remember()` needs no LLM key only with the first two together
+  (`{"treat_as_repository": True, "include_documents": False}`): without the
+  declaration it checks the LLM provider before it knows the data is a
+  repository.
 - **Databases and dlt sources**: a SQL connection string, a dlt
   `DltResource` / `DltSource`, or a CSV. dlt is a core dependency, so no
   extra is needed (`cognee[dlt]` is an empty compatibility extra). Options: `primary_key` (default `"id"`),
@@ -156,8 +164,10 @@ or a remote instance.
   only the changed chunks and keeps the document's id. Identical content is
   a no-op.
 - **`content_type` is strict.** Only `None`, `"skills"`, or `"code"`.
-  `"code"` rejects `session_id` and needs repository paths or git URLs;
-  `"skills"` ingests into the target dataset like any other call (default
+  `"code"` is deprecated: it is a spelling of
+  `codegraph_config={"treat_as_repository": True, "include_documents": False}`,
+  raises a `FutureWarning`, rejects `session_id` and needs repository paths
+  or git URLs; `"skills"` ingests into the target dataset like any other call (default
   `main_dataset`); pass `dataset_name` to keep skills in their own dataset.
 - **Session mode needs `CACHING=true`**, and `extractor` cannot be combined
   with `session_id`.

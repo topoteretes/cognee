@@ -26,8 +26,8 @@ pipeline's incremental check sees it; re-adding a changed repo then resets
 pipeline status through the normal content-change detection. The clear is
 unconditional, so an unchanged repo's small manifest is stored again on every
 add; its cognify stamps are kept and nothing is rebuilt. The
-repository itself is read from its original location at cognify time — like
-``remember(content_type="code")``, the enola run happens in place.
+repository itself is read from its original location at cognify time: the
+enola run happens in place.
 
 A GitHub/GitLab repository URL passed to ``add()`` takes the same path after a
 shallow clone (``resolve_code_repository_url``): the clone directory is the
@@ -296,7 +296,8 @@ async def resolve_code_repository(
     time, text is LLM-chunked at cognify), so they would only fail later. The
     code graph itself never needs one — a key-less repo add still works fully.
     ``include_documents=False`` returns no document paths at all, for callers
-    that index the code graph only (``remember(content_type="code")``).
+    that index the code graph only
+    (``codegraph_config={"include_documents": False}``).
     """
     from cognee.infrastructure.llm.config import get_llm_config
     from cognee.tasks.ingestion.data_item import DataItem
@@ -377,7 +378,7 @@ async def resolve_code_repository_url(
 ):
     """Clone a hosted repository URL and build its repo-level DataItem.
 
-    ``add()``'s implicit counterpart of ``remember(content_type="code")``: a
+    The repository ``add()`` detects on its own: a
     GitHub/GitLab repository URL (see ``resolve_repo.code_repo_clone_url``) is
     shallow-cloned into the shared clones directory and then partitioned
     exactly like a local code project -- one ``code_repo`` manifest for the
@@ -541,7 +542,7 @@ async def extract_code_repo_graph(
 
     Reads the stored manifest for the repo path and runs the standard code
     graph tasks on the ORIGINAL directory (enola writes its .enola snapshot
-    there, exactly like remember(content_type="code")). One repository node,
+    there). One repository node,
     cross-file edges, one graph read per repo. No LLM; embeddings only with
     ``index_vectors`` (``cognify(codegraph_config={"index_vectors": True})``),
     for every repository the run loads.
