@@ -191,7 +191,10 @@ def parse_records(name: str, text: str) -> Table | None:
 def _flatten(record: dict, prefix: str = "") -> dict[str, str]:
     flat: dict[str, str] = {}
     for key, value in record.items():
-        column = f"{prefix}{key}"
+        # A dot inside a key is escaped, so {"a.b": 1} and {"a": {"b": 2}}
+        # stay two columns instead of one overwriting the other.
+        segment = str(key).replace("\\", "\\\\").replace(".", "\\.")
+        column = f"{prefix}{segment}"
         if isinstance(value, dict):
             flat.update(_flatten(value, f"{column}."))
         elif isinstance(value, list):
