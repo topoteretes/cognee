@@ -6,13 +6,14 @@ and optional end-to-end verification. Never exposes secrets.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 
 from cognee.api.v1.health.health import ComponentHealth, HealthStatus, health_checker
 from cognee.infrastructure.databases.graph import get_graph_config
@@ -68,6 +69,23 @@ class LLMSetupInfo(BaseModel):
     connectivity: ComponentCheck | None = None
 
 
+class DatasetDimensionMismatch(BaseModel):
+    dataset_id: str
+    dataset_name: str | None = None
+    stored_model: str | None = None
+    stored_dimension: int | None = None
+
+
+class EmbeddingDimensionAgreement(BaseModel):
+    status: HealthStatus
+    configured_dimension: int | None = None
+    probe_dimension: int | None = None
+    datasets_checked: int = 0
+    mismatched_datasets: list[DatasetDimensionMismatch] = Field(default_factory=list)
+    details: str
+    remediation: str | None = None
+
+
 class EmbeddingSetupInfo(BaseModel):
     provider: str | None
     model: str | None
@@ -77,6 +95,7 @@ class EmbeddingSetupInfo(BaseModel):
     api_key_configured: bool
     config: ConfigStatus
     connectivity: ComponentCheck | None = None
+    dimension_agreement: EmbeddingDimensionAgreement | None = None
 
 
 class StorageSetupInfo(BaseModel):
@@ -254,6 +273,114 @@ async def _llm_config_info() -> tuple[LLMSetupInfo, list[RecentErrorInfo]]:
     return info, errors
 
 
+def _dimension_agreement(
+    configured_dimension: int | None,
+    probe_dimension: int | None,
+    dataset_records: list[dict[str, Any]],
+) -> EmbeddingDimensionAgreement:
+    """Compare the configured width with the live probe and recorded datasets.
+
+    Three numbers can each look healthy while ingestion still fails: the width
+    cognee is configured to expect, the width the embedding service actually
+    returns, and the width each dataset's vectors were built with. ``dataset_records``
+    carries the recorded ``embedding_model``/``embedding_dimensions`` per dataset.
+    """
+    # With no configured width (an embedding_worker that learns it from the worker),
+    # the probe is the only width known, so compare datasets against it.
+    effective = configured_dimension if configured_dimension is not None else probe_dimension
+    mismatches = [
+        DatasetDimensionMismatch(**record)
+        for record in dataset_records
+        if effective is not None and record.get("stored_dimension") != effective
+    ]
+    checked = len(dataset_records)
+
+    if effective is None:
+        return EmbeddingDimensionAgreement(
+            status=HealthStatus.DEGRADED,
+            configured_dimension=configured_dimension,
+            probe_dimension=probe_dimension,
+            datasets_checked=checked,
+            details="Embedding dimension is not resolved, so it cannot be compared.",
+            remediation=_remediation_for("embedding_service", "dimension"),
+        )
+
+    if (
+        configured_dimension is not None
+        and probe_dimension is not None
+        and probe_dimension != configured_dimension
+    ):
+        return EmbeddingDimensionAgreement(
+            status=HealthStatus.UNHEALTHY,
+            configured_dimension=configured_dimension,
+            probe_dimension=probe_dimension,
+            datasets_checked=checked,
+            details=(
+                f"Configured dimension is {configured_dimension}, but the embedding service "
+                f"returned {probe_dimension}. Writes will fail with a vector-size error."
+            ),
+            remediation=(
+                f"Set EMBEDDING_DIMENSIONS (or EMBEDDING_MODEL) so the active model returns "
+                f"{configured_dimension}, or change the setting to match the {probe_dimension} "
+                "the provider actually returns."
+            ),
+        )
+
+    if mismatches:
+        first = mismatches[0]
+        affected = ", ".join(item.dataset_name or item.dataset_id for item in mismatches)
+        return EmbeddingDimensionAgreement(
+            status=HealthStatus.UNHEALTHY,
+            configured_dimension=configured_dimension,
+            probe_dimension=probe_dimension,
+            datasets_checked=checked,
+            mismatched_datasets=mismatches,
+            details=(
+                f"{len(mismatches)} of {checked} dataset(s) were built with a different embedding "
+                f"width (for example {first.dataset_name or first.dataset_id}: "
+                f"{first.stored_dimension}). This dataset cannot be used until it matches."
+            ),
+            remediation=(
+                f"Set EMBEDDING_MODEL back to the model that built {affected} "
+                f"({first.stored_dimension} dimensions), delete and re-ingest the affected "
+                "dataset(s), or call reembed_dataset for them."
+            ),
+        )
+
+    if probe_dimension is None:
+        if checked:
+            details = (
+                f"Configured dimension {configured_dimension} matches {checked} recorded "
+                "dataset(s); live probe not run yet."
+            )
+        else:
+            details = (
+                f"Configured dimension is {configured_dimension}; no recorded dataset to "
+                "compare. Live probe not run yet."
+            )
+        return EmbeddingDimensionAgreement(
+            status=HealthStatus.DEGRADED,
+            configured_dimension=configured_dimension,
+            probe_dimension=None,
+            datasets_checked=checked,
+            details=details,
+            remediation="Run the embedding 'Test connection' to probe the live embedding width.",
+        )
+
+    if configured_dimension is None:
+        details = f"Live probe returned {probe_dimension} dimensions"
+    else:
+        details = f"Configured dimension {configured_dimension} matches the live probe"
+    details += f" and {checked} recorded dataset(s)." if checked else "; no recorded datasets."
+    return EmbeddingDimensionAgreement(
+        status=HealthStatus.HEALTHY,
+        configured_dimension=configured_dimension,
+        probe_dimension=probe_dimension,
+        datasets_checked=checked,
+        details=details,
+    )
+
+
 async def _embedding_config_info() -> tuple[EmbeddingSetupInfo, list[RecentErrorInfo]]:
     errors: list[RecentErrorInfo] = []
     # Match the engine: it resolves (provider, model, dimension) from the context
@@ -307,29 +434,102 @@ async def _embedding_config_info() -> tuple[EmbeddingSetupInfo, list[RecentError
     )
 
 
+async def _embedding_dimension_agreement(
+    user: User,
+    configured_dimension: int | None,
+    probe_dimension: int | None = None,
+) -> EmbeddingDimensionAgreement:
+    """Read each dataset's recorded embedding width and compare it with the config.
+
+    The record is the same one ``ensure_embedding_model_matches`` checks before
+    entering a dataset context, so a mismatch reported here is a real 409 on the
+    next add/cognify/search — not a guess made from the vector store.
+    """
+    try:
+        from cognee.infrastructure.databases.utils.ensure_embedding_model_matches import (
+            DIMENSIONS_KEY,
+            MODEL_KEY,
+        )
+        from cognee.modules.data.methods import get_datasets
+        from cognee.modules.users.models import DatasetDatabase
+
+        datasets = await get_datasets(user.id)
+        dataset_names = {dataset.id: dataset.name for dataset in datasets}
+        records: list[dict[str, Any]] = []
+        if datasets:
+            db_engine = get_relational_engine()
+            async with db_engine.get_async_session() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(DatasetDatabase).where(
+                                DatasetDatabase.dataset_id.in_([dataset.id for dataset in datasets])
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            for row in rows:
+                info = row.vector_database_connection_info or {}
+                stored_dimension = info.get(DIMENSIONS_KEY)
+                if stored_dimension is None:
+                    # A dataset whose store predates the record: the store's own
+                    # width is the authority, and reading it needs that dataset's
+                    # context, so leave it out rather than guess.
+                    continue
+                records.append(
+                    {
+                        "dataset_id": str(row.dataset_id),
+                        "dataset_name": dataset_names.get(row.dataset_id),
+                        "stored_model": info.get(MODEL_KEY),
+                        "stored_dimension": stored_dimension,
+                    }
+                )
+        return _dimension_agreement(configured_dimension, probe_dimension, records)
+    except Exception:
+        logger.debug("Could not check dataset embedding dimensions", exc_info=True)
+        return EmbeddingDimensionAgreement(
+            status=HealthStatus.DEGRADED,
+            configured_dimension=configured_dimension,
+            probe_dimension=probe_dimension,
+            details="Could not read the recorded dataset embedding dimensions.",
+            remediation="Refresh the report; if it persists, check the relational database.",
+        )
+
+
 async def _dataset_status(user: User) -> DatasetStatusInfo:
     from cognee.modules.data.methods import get_datasets
 
-    dataset_count = 0
+    datasets = []
     last_ingestion = None
     last_cognify = None
     last_search = None
     try:
-        dataset_count = len(await get_datasets(user.id))
+        datasets = await get_datasets(user.id)
     except Exception:
         logger.debug("Could not load datasets for the setup report", exc_info=True)
+
+    dataset_count = len(datasets)
+    dataset_ids = [dataset.id for dataset in datasets]
 
     try:
         db_engine = get_relational_engine()
         async with db_engine.get_async_session() as session:
 
             async def _last_pipeline(name: str) -> dict[str, Any] | None:
+                # Only runs whose dataset still exists count. A deleted dataset's
+                # history (for example, the end-to-end probe) must not be reported
+                # as the last successful operation.
+                if not dataset_ids:
+                    return None
                 q = (
                     select(PipelineRun)
                     .filter(
                         PipelineRun.user_id == user.id,
                         PipelineRun.pipeline_name == name,
                         PipelineRun.status == PipelineRunStatus.DATASET_PROCESSING_COMPLETED,
+                        PipelineRun.dataset_id.in_(dataset_ids),
                     )
                     .order_by(desc(PipelineRun.created_at))
                     .limit(1)
@@ -347,12 +547,12 @@ async def _dataset_status(user: User) -> DatasetStatusInfo:
             last_ingestion = await _last_pipeline(ADD_PIPELINE_NAME)
             last_cognify = await _last_pipeline(COGNIFY_PIPELINE_NAME)
 
-            q = (
-                select(Query)
-                .filter(Query.user_id == user.id)
-                .order_by(desc(Query.created_at))
-                .limit(1)
-            )
+            q = select(Query).filter(Query.user_id == user.id)
+            if dataset_ids:
+                q = q.filter(or_(Query.dataset_id.is_(None), Query.dataset_id.in_(dataset_ids)))
+            else:
+                q = q.filter(Query.dataset_id.is_(None))
+            q = q.order_by(desc(Query.created_at)).limit(1)
             last_query = (await session.execute(q)).scalars().first()
             if last_query:
                 last_search = {
@@ -414,6 +614,9 @@ async def get_setup_health_report(
 
     llm_info, config_errors = await _llm_config_info()
     embedding_info, embedding_errors = await _embedding_config_info()
+    embedding_info.dimension_agreement = await _embedding_dimension_agreement(
+        user, embedding_info.vector_dimension
+    )
     datasets = await _dataset_status(user)
     recent_errors = (config_errors + embedding_errors + await _recent_errors(user, limit=8))[:10]
 
@@ -486,6 +689,10 @@ async def get_setup_health_report(
         any(c.connectivity and c.connectivity.status == HealthStatus.DEGRADED for c in critical)
         or not llm_info.config.valid
         or not embedding_info.config.valid
+        or (
+            embedding_info.dimension_agreement is not None
+            and embedding_info.dimension_agreement.status == HealthStatus.UNHEALTHY
+        )
     ):
         overall = HealthStatus.DEGRADED
 
@@ -514,7 +721,43 @@ async def get_setup_health_report(
     )
 
 
-async def run_component_test(component: str) -> dict[str, Any]:
+async def _run_embedding_component_test(user: User) -> dict[str, Any]:
+    """Run one real embedding and compare its width with config and datasets.
+
+    A single probe answers both the connectivity question and the dimension
+    agreement, so the button costs one embedding call.
+    """
+    from cognee.infrastructure.llm.utils import test_embedding_connection
+
+    started = time.time()
+    try:
+        probe_dimension = await test_embedding_connection()
+    except Exception as e:  # noqa: BLE001  # report the failure, never raise from a health test
+        msg = _safe_error(e)
+        return {
+            "component": "embedding_service",
+            "status": "unhealthy",
+            "passed": False,
+            "details": msg,
+            "remediation": _remediation_for("embedding_service", msg),
+        }
+
+    info, _ = await _embedding_config_info()
+    agreement = await _embedding_dimension_agreement(user, info.vector_dimension, probe_dimension)
+    passed = agreement.status == HealthStatus.HEALTHY
+    return {
+        "component": "embedding_service",
+        "status": agreement.status,
+        "passed": passed,
+        "provider": info.provider,
+        "response_time_ms": int((time.time() - started) * 1000),
+        "details": agreement.details,
+        "remediation": None if passed else agreement.remediation,
+        "dimension_agreement": agreement.model_dump(mode="json"),
+    }
+
+
+async def run_component_test(component: str, user: User) -> dict[str, Any]:
     checks = {
         "relational_db": health_checker.check_relational_db,
         "vector_db": health_checker.check_vector_db,
@@ -531,6 +774,8 @@ async def run_component_test(component: str) -> dict[str, Any]:
             "details": "Unknown component. Allowed: " + ", ".join(sorted(checks.keys())),
             "remediation": "Choose a supported component.",
         }
+    if component == "embedding_service":
+        return await _run_embedding_component_test(user)
     try:
         result = await checks[component]()
         passed = result.status == HealthStatus.HEALTHY

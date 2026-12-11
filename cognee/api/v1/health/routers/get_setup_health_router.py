@@ -59,7 +59,7 @@ def get_setup_health_router():
         llm_provider, embedding_service. Returns redacted pass/fail details and
         remediation.
         """
-        result = await run_component_test(component)
+        result = await run_component_test(component, user)
         status_code = 200 if result.get("passed") else 503
         if result.get("status") == "error":
             status_code = 400

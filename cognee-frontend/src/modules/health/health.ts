@@ -9,6 +9,23 @@ export type ComponentState = {
   connected?: boolean | null;
 };
 
+export type DatasetDimensionMismatch = {
+  dataset_id: string;
+  dataset_name?: string | null;
+  stored_model?: string | null;
+  stored_dimension?: number | null;
+};
+
+export type DimensionAgreement = {
+  status: string;
+  configured_dimension?: number | null;
+  probe_dimension?: number | null;
+  datasets_checked: number;
+  mismatched_datasets: DatasetDimensionMismatch[];
+  details: string;
+  remediation?: string | null;
+};
+
 export type SetupHealthReport = {
   status: string;
   timestamp: string;
@@ -37,6 +54,7 @@ export type SetupHealthReport = {
     api_key_configured: boolean;
     config: { valid: boolean; details: string };
     connectivity?: ComponentState | null;
+    dimension_agreement?: DimensionAgreement | null;
   };
   relational_db: { name: string; provider?: string | null; configured: boolean; connectivity?: ComponentState | null };
   vector_db: { name: string; provider?: string | null; configured: boolean; connectivity?: ComponentState | null };
@@ -61,6 +79,7 @@ export type ComponentTestResult = {
   response_time_ms?: number;
   details: string;
   remediation?: string | null;
+  dimension_agreement?: DimensionAgreement | null;
 };
 
 export type EndToEndResult = {

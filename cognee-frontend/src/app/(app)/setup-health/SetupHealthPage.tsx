@@ -112,6 +112,12 @@ export default function SetupHealthPage() {
 
   const overall = report?.status || (error ? "unhealthy" : "unknown");
 
+  // The report compares config with the recorded datasets; clicking "Test
+  // connection" on embedding adds the live probe result, so prefer that.
+  const embeddingAgreement =
+    componentResults["embedding_service"]?.dimension_agreement ??
+    report?.embedding.dimension_agreement;
+
   const componentCards = useMemo(() => {
     if (!report) return [];
     return [
@@ -169,7 +175,33 @@ export default function SetupHealthPage() {
           <Row label="API key configured" value={<StatusPill value={!!report?.embedding.api_key_configured} />} />
           <Row label="Config valid" value={<StatusPill value={!!report?.embedding.config.valid} />} />
           <Row label="Live connectivity" value={<StatusPill value={report?.embedding.connectivity?.status || "not checked"} />} />
+          <Row label="Dimension agreement" value={<StatusPill value={embeddingAgreement?.status || "not checked"} />} />
+          <Row
+            label="Configured / probe"
+            value={`${embeddingAgreement?.configured_dimension ?? "unknown"} / ${embeddingAgreement?.probe_dimension ?? "not run"}`}
+          />
+          <Row
+            label="Datasets checked"
+            value={`${embeddingAgreement?.datasets_checked ?? 0} (${embeddingAgreement?.mismatched_datasets?.length ?? 0} mismatch)`}
+          />
           <p className={styles.subtitle} style={{ marginTop: 8 }}>{report?.embedding.config.details}</p>
+          {embeddingAgreement?.details ? (
+            <p className={styles.subtitle} style={{ marginTop: 8 }}>{embeddingAgreement.details}</p>
+          ) : null}
+          {embeddingAgreement?.mismatched_datasets?.length ? (
+            <div style={{ marginTop: 6 }}>
+              {embeddingAgreement.mismatched_datasets.map((dataset) => (
+                <p key={dataset.dataset_id} className={styles.subtitle} style={{ margin: 0 }}>
+                  {dataset.dataset_name || dataset.dataset_id}: built with {dataset.stored_model || "an earlier model"} ({dataset.stored_dimension ?? "unknown"} dimensions)
+                </p>
+              ))}
+            </div>
+          ) : null}
+          {embeddingAgreement?.remediation ? (
+            <p className={styles.subtitle} style={{ marginTop: 8 }}>
+              <strong>Remediation:</strong> {embeddingAgreement.remediation}
+            </p>
+          ) : null}
         </Card>
 
         <Card title="Structured Output" subtitle="Capability/config status used by local cognify/memory flows.">
