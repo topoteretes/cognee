@@ -33,4 +33,6 @@ class ConflictDetail(OutDTO):
     resolved_by: UUID | None = None
     resolved_at: str | None = None
     resolution_reason: str | None = None
+    # The facts an explanation covers; a fact a later review lists is not among them.
+    kept_fact_ids: list[UUID] = Field(default_factory=list)
     write_pending: bool = False

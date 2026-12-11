@@ -1,0 +1,112 @@
+"""cognify_status without an API URL: local mode and Cloud mode (serve URL).
+
+Cloud mode starts the server with ``COGNEE_SERVICE_URL`` and no API URL, so the
+client runs in direct mode while no local database exists. The tool used to
+derive the dataset id from the local tables and failed there with
+DatabaseNotCreatedError. It now asks ``cognee.datasets`` for both the id and the
+status, which the SDK routes to the remote instance under ``serve()``.
+"""
+
+import asyncio
+import importlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from src import server
+from src.cognee_client import CogneeClient
+
+from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
+
+
+@pytest.fixture
+def direct_client(monkeypatch):
+    """A direct-mode client whose SDK dataset calls are fakes.
+
+    Any read of the local user table fails the test: in Cloud mode there is no
+    local database, so the tool must not depend on one.
+    """
+    users = importlib.import_module("cognee.modules.users.methods")
+    monkeypatch.setattr(
+        users, "get_default_user", AsyncMock(side_effect=AssertionError("local database read"))
+    )
+    client = CogneeClient()
+    dataset_id = uuid4()
+    sdk_datasets = SimpleNamespace(
+        list_datasets=AsyncMock(
+            return_value=[SimpleNamespace(id=dataset_id, name="project", created_at=None)]
+        ),
+        # The SDK returns enum members; the tool prints their string values, as
+        # in API mode.
+        get_status=AsyncMock(
+            return_value={str(dataset_id): PipelineRunStatus.DATASET_PROCESSING_COMPLETED}
+        ),
+    )
+    monkeypatch.setattr(client, "cognee", SimpleNamespace(datasets=sdk_datasets))
+    monkeypatch.setattr(server, "cognee_client", client)
+    return SimpleNamespace(dataset_id=dataset_id, sdk=sdk_datasets)
+
+
+@pytest.mark.asyncio
+async def test_status_resolves_the_name_and_reads_status_through_the_sdk(direct_client):
+    result = await server.cognify_status(dataset_name="project")
+
+    assert result[0].text == str({str(direct_client.dataset_id): "DATASET_PROCESSING_COMPLETED"})
+    # list_datasets() hands the id over as a string; the SDK gets it as a UUID.
+    direct_client.sdk.get_status.assert_awaited_once_with(
+        [direct_client.dataset_id], ["cognify_pipeline"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_reports_each_requested_pipeline(direct_client):
+    result = await server.cognify_status(
+        dataset_name="project", pipelines=["add_pipeline", "cognify_pipeline"]
+    )
+
+    dataset_key = str(direct_client.dataset_id)
+    assert result[0].text == str(
+        {
+            dataset_key: {
+                "add_pipeline": "DATASET_PROCESSING_COMPLETED",
+                "cognify_pipeline": "DATASET_PROCESSING_COMPLETED",
+            }
+        }
+    )
+    requested = [call.args[1] for call in direct_client.sdk.get_status.await_args_list]
+    assert requested == [["add_pipeline"], ["cognify_pipeline"]]
+
+
+@pytest.mark.asyncio
+async def test_unknown_dataset_is_not_found(direct_client):
+    result = await server.cognify_status(dataset_name="missing")
+
+    assert result[0].text == "❌ Dataset 'missing' not found"
+    direct_client.sdk.get_status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dataset_of_a_queued_remember_is_reported_as_queued(direct_client):
+    """remember(background=True) points here before its dataset exists."""
+    gate = asyncio.Event()
+    task = server._track_background(gate.wait(), dataset="pending")
+    try:
+        result = await server.cognify_status(dataset_name="pending")
+    finally:
+        gate.set()
+        await task
+
+    assert result[0].text == "⏳ Dataset 'pending' has no status yet: its remember is queued"
+
+
+@pytest.mark.asyncio
+async def test_missing_dataset_still_shows_background_errors(direct_client, monkeypatch):
+    """A remember that failed before creating its dataset must stay visible."""
+    monkeypatch.setattr(server, "_task_errors", {})
+    server._record_task_error("broken", "LLM key rejected")
+
+    result = await server.cognify_status(dataset_name="broken")
+
+    assert result[0].text.startswith("❌ Dataset 'broken' not found\n\nBackground task errors:")
+    assert "LLM key rejected" in result[0].text

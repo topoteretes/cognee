@@ -64,6 +64,7 @@ from cognee.infrastructure.files.utils.open_data_file import open_data_file
 from cognee.infrastructure.llm.utils import get_max_chunk_tokens
 from cognee.infrastructure.loaders.LoaderInterface import LoaderResult
 from cognee.infrastructure.locks import dataset_lock
+from cognee.infrastructure.utils.run_cpu_bound import run_cpu_bound
 from cognee.modules.chunking.chunk_id import chunk_content_hash
 from cognee.modules.chunking.chunk_policy import (
     DEFAULT_CHUNK_POLICY,
@@ -73,7 +74,7 @@ from cognee.modules.chunking.chunk_policy import (
     IncrementalPlanError,
 )
 from cognee.modules.chunking.Chunker import Chunker
-from cognee.modules.chunking.chunker_registry import stamps_every_chunk
+from cognee.modules.chunking.chunker_registry import chunker_for_document, stamps_every_chunk
 from cognee.modules.chunking.external_metadata import normalize_external_metadata
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.cognify.config import GLINER_DEMO_EXTRACTOR, LLM_EXTRACTOR, get_cognify_config
@@ -93,7 +94,7 @@ from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.data.methods.remove_unreferenced_files import remove_unreferenced_files
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
-from cognee.modules.engine.utils.temporal_hints import document_temporal_hints
+from cognee.modules.engine.utils.temporal_hints import TemporalHints, document_temporal_hints
 from cognee.modules.graph.methods.delete_chunks_incremental import (
     delete_chunks_incremental,
     edge_endpoints,
@@ -373,6 +374,7 @@ def _build_document(
         raw_data_location=staged.raw_data_location if staged else data.raw_data_location,
         name=name,
         mime_type=staged.mime_type if staged else data.mime_type,
+        source_mime_type=staged.original_mime_type if staged else data.original_mime_type,
         external_metadata=json.dumps(merged_external_metadata(data, node_set), indent=4),
         importance_weight=data.importance_weight if data.importance_weight is not None else 0.5,
     )
@@ -707,9 +709,10 @@ async def incremental_update(
 
     ``policy`` decides which chunks exist afterwards and what happens to the
     old ones; it is replaceable without touching storage or this orchestration.
-    ``chunker`` is the one ``update()`` resolved (``resolve_chunker``). It must match
-    the one that built the document's stored chunks — a mismatch is refused rather
-    than discovered as a tiling failure.
+    ``chunker`` is the one ``update()`` resolved (``resolve_chunker``); a per-type rule
+    can pick another for this document (``chunker_for_document``), as cognify does.
+    That one must match the one that built the document's stored chunks — a
+    mismatch is refused rather than discovered as a tiling failure.
     ``extractor`` is the resolved cognify extractor (``resolve_extractor``)
     that fills the extract-and-summarize step for the fresh chunks.
     """
@@ -1011,6 +1014,9 @@ async def _stage_and_plan(
             )
 
         document = _build_document(old_data, staged, node_set)
+        # The chunker cognify cut this document with: a per-type rule can pick
+        # another one than the call's. Compared, planned and extracted with it below.
+        chunker = chunker_for_document(document, chunker)
 
         if content_unchanged:
             # Same content re-submitted. One thing can still be stale, and it is
@@ -1145,15 +1151,15 @@ def _final_positions(plan: ChunkPlan, stored_chunks: list[dict]) -> dict[str, in
 
 def _replan_temporal_hints(
     plan: ChunkPlan, stored_chunks: list[dict]
-) -> tuple[dict[int, list[str]], list[str]]:
+) -> tuple[dict[int, TemporalHints], list[str]]:
     """Date hints for the new document, and the surviving chunks they re-date.
 
     ``document_temporal_hints`` is a pure function of a document's chunk texts
     in order, so the hints every stored chunk was extracted with are
     recomputed from the stored text, never persisted. Running the same function
     over the new text gives, per final position, the hints a chunk needs now.
-    A surviving chunk whose text is unchanged but whose hints differ inferred a
-    date ("27 April" → 1947-04-27) from text the edit changed; keeping its
+    A surviving chunk whose text is unchanged but whose hints differ may have
+    taken a year ("27 April" in 1947) from text the edit changed; keeping its
     subgraph would keep the old date, so it is reported for re-extraction.
     Returns ``(new hints by final position, re-dated stored chunk ids)``.
     """
@@ -1177,7 +1183,7 @@ def _replan_temporal_hints(
     redated = [
         chunk_id
         for chunk_id, index in positions.items()
-        if new_hints.get(index, []) != old_hints.get(chunk_id, [])
+        if new_hints.get(index, TemporalHints()) != old_hints.get(chunk_id, TemporalHints())
     ]
     return new_hints, redated
 
@@ -1207,6 +1213,8 @@ async def _write_and_publish(
     dataset_id = dataset.id
     staged: StagedContent = bundle["staged"]
     document = bundle["document"]
+    # The chunker planning compared and re-cut with: a per-type rule's, not the call's.
+    chunker = chunker_for_document(document, chunker)
     stored_chunks = bundle["stored_chunks"]
     plan: ChunkPlan = bundle["plan"]
     stored_by_id = {str(node["id"]): node for node in stored_chunks}
@@ -1233,7 +1241,7 @@ async def _write_and_publish(
     # Only the LLM prompt reads the hints; GLiNER extracts a chunk the same
     # way whatever surrounds it, so there is nothing to re-date under it.
     if extractor == LLM_EXTRACTOR:
-        new_hints, redated_ids = _replan_temporal_hints(plan, stored_chunks)
+        new_hints, redated_ids = await run_cpu_bound(_replan_temporal_hints, plan, stored_chunks)
     else:
         new_hints, redated_ids = {}, []
     redated = set(redated_ids)
@@ -1244,7 +1252,7 @@ async def _write_and_publish(
     ]
     to_extract = list(plan.fresh) + redated_chunks
     for chunk in to_extract:
-        chunk._temporal_hints = new_hints.get(chunk.chunk_index, [])
+        chunk._temporal_hints = new_hints.get(chunk.chunk_index, TemporalHints())
     reused_chunks = [
         _rehydrate_chunk(document, stored_by_id[chunk_id], index)
         for chunk_id, index in plan.reused.items()

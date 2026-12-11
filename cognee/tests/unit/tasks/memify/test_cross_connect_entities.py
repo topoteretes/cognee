@@ -52,7 +52,6 @@ def _patches(fake_graph, fake_vector, relation):
             f"{MODULE}.LLMGateway.acreate_structured_output",
             new=AsyncMock(return_value=relation),
         ),
-        patch(f"{MODULE}.index_graph_edges", new=AsyncMock()),
     )
 
 
@@ -73,8 +72,8 @@ async def test_overlap_candidate_gets_inferred_edge():
     fake_vector = FakeVector(has_collection=False)
     relation = InferredRelation(related=True, relationship_name="runs_on", confidence=0.9)
 
-    graph_p, vector_p, llm_p, index_p = _patches(fake_graph, fake_vector, relation)
-    with graph_p, vector_p, llm_p, index_p as index_mock:
+    graph_p, vector_p, llm_p = _patches(fake_graph, fake_vector, relation)
+    with graph_p, vector_p, llm_p:
         result = await cross_connect_entities(entities)
 
     assert result["written"] == 1
@@ -86,7 +85,6 @@ async def test_overlap_candidate_gets_inferred_edge():
     assert (source, target, relationship) == ("e1", "e2", "runs_on")
     assert props["inferred"] is True
     assert props["feedback_weight"] == INFERRED_EDGE_FEEDBACK_WEIGHT
-    index_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -102,8 +100,8 @@ async def test_dry_run_lists_candidates_without_writing():
     fake_vector = FakeVector(has_collection=False)
     relation = InferredRelation(related=True, relationship_name="runs_on", confidence=0.9)
 
-    graph_p, vector_p, llm_p, index_p = _patches(fake_graph, fake_vector, relation)
-    with graph_p, vector_p, llm_p, index_p:
+    graph_p, vector_p, llm_p = _patches(fake_graph, fake_vector, relation)
+    with graph_p, vector_p, llm_p:
         result = await cross_connect_entities(entities, dry_run=True)
 
     assert result["dry_run"] is True
@@ -130,8 +128,8 @@ async def test_already_linked_pairs_are_skipped():
     fake_vector = FakeVector(has_collection=False)
     relation = InferredRelation(related=True, relationship_name="runs_on", confidence=0.9)
 
-    graph_p, vector_p, llm_p, index_p = _patches(fake_graph, fake_vector, relation)
-    with graph_p, vector_p, llm_p, index_p:
+    graph_p, vector_p, llm_p = _patches(fake_graph, fake_vector, relation)
+    with graph_p, vector_p, llm_p:
         result = await cross_connect_entities(entities)
 
     assert result["proposed"] == []
@@ -153,8 +151,8 @@ async def test_has_edge_guard_drops_edge_with_stale_neighbors():
     fake_vector = FakeVector(has_collection=False)
     relation = InferredRelation(related=True, relationship_name="runs_on", confidence=0.9)
 
-    graph_p, vector_p, llm_p, index_p = _patches(fake_graph, fake_vector, relation)
-    with graph_p, vector_p, llm_p, index_p:
+    graph_p, vector_p, llm_p = _patches(fake_graph, fake_vector, relation)
+    with graph_p, vector_p, llm_p:
         result = await cross_connect_entities(entities)
 
     assert result["written"] == 0
@@ -174,8 +172,8 @@ async def test_low_confidence_relations_are_dropped():
     fake_vector = FakeVector(has_collection=False)
     relation = InferredRelation(related=True, relationship_name="runs_on", confidence=0.4)
 
-    graph_p, vector_p, llm_p, index_p = _patches(fake_graph, fake_vector, relation)
-    with graph_p, vector_p, llm_p, index_p:
+    graph_p, vector_p, llm_p = _patches(fake_graph, fake_vector, relation)
+    with graph_p, vector_p, llm_p:
         result = await cross_connect_entities(entities, confidence_threshold=0.7)
 
     assert result["proposed"] == []
@@ -198,8 +196,8 @@ async def test_vector_similarity_candidate_is_linked():
     )
     relation = InferredRelation(related=True, relationship_name="same_as", confidence=0.95)
 
-    graph_p, vector_p, llm_p, index_p = _patches(fake_graph, fake_vector, relation)
-    with graph_p, vector_p, llm_p, index_p:
+    graph_p, vector_p, llm_p = _patches(fake_graph, fake_vector, relation)
+    with graph_p, vector_p, llm_p:
         result = await cross_connect_entities(entities, similarity_threshold=0.5)
 
     assert result["written"] == 1
@@ -223,8 +221,8 @@ async def test_max_new_edges_per_node_caps_growth():
     )
     relation = InferredRelation(related=True, relationship_name="linked_to", confidence=0.9)
 
-    graph_p, vector_p, llm_p, index_p = _patches(fake_graph, fake_vector, relation)
-    with graph_p, vector_p, llm_p, index_p:
+    graph_p, vector_p, llm_p = _patches(fake_graph, fake_vector, relation)
+    with graph_p, vector_p, llm_p:
         result = await cross_connect_entities(entities, max_new_edges_per_node=1)
 
     assert result["written"] == 1
