@@ -1,7 +1,6 @@
 import inspect
 import os
 from numbers import Number
-from urllib.parse import quote
 
 from cognee.infrastructure.databases.check_database_location import (
     ensure_database_location_allowed,
@@ -100,6 +99,25 @@ def _vector_engine_key_args(kwargs) -> tuple:
         normalized["vector_db_subprocess_enabled"],
         normalized["vector_db_schema"],
     )
+
+
+def _postgres_asyncpg_url(username: str, password: str, host: str, port: str, database: str) -> str:
+    """Build a postgresql+asyncpg URL the adapter can parse.
+
+    SQLAlchemy brackets an IPv6 host and percent-encodes the username and
+    password. ``str(URL)`` replaces the password with ``***``, so this returns
+    ``render_as_string(hide_password=False)``.
+    """
+    from sqlalchemy.engine import URL
+
+    return URL.create(
+        "postgresql+asyncpg",
+        username=username,
+        password=password,
+        host=host,
+        port=int(port),
+        database=database,
+    ).render_as_string(hide_password=False)
 
 
 @closing_lru_cache(
@@ -201,10 +219,12 @@ def _create_vector_engine(
 
                 vector_db_name = get_relational_config().db_name
 
-            connection_string: str = (
-                f"postgresql+asyncpg://{quote(vector_db_username, safe='')}"
-                f":{quote(vector_db_password, safe='')}"
-                f"@{vector_db_host}:{vector_db_port}/{vector_db_name}"
+            connection_string = _postgres_asyncpg_url(
+                vector_db_username,
+                vector_db_password,
+                vector_db_host,
+                vector_db_port,
+                vector_db_name,
             )
         else:
             if (
@@ -214,10 +234,12 @@ def _create_vector_engine(
                 and vector_db_host
                 and vector_db_name
             ):
-                connection_string: str = (
-                    f"postgresql+asyncpg://{quote(vector_db_username, safe='')}"
-                    f":{quote(vector_db_password, safe='')}"
-                    f"@{vector_db_host}:{vector_db_port}/{vector_db_name}"
+                connection_string = _postgres_asyncpg_url(
+                    vector_db_username,
+                    vector_db_password,
+                    vector_db_host,
+                    vector_db_port,
+                    vector_db_name,
                 )
             else:
                 from cognee.infrastructure.databases.relational import get_relational_config
@@ -240,10 +262,12 @@ def _create_vector_engine(
                 if not (db_host and db_port and db_name and db_username and db_password):
                     raise OSError("Missing required pgvector credentials!")
 
-                connection_string: str = (
-                    f"postgresql+asyncpg://{quote(db_username, safe='')}"
-                    f":{quote(db_password, safe='')}"
-                    f"@{db_host}:{db_port}/{db_name}"
+                connection_string = _postgres_asyncpg_url(
+                    db_username,
+                    db_password,
+                    db_host,
+                    db_port,
+                    db_name,
                 )
 
         try:
