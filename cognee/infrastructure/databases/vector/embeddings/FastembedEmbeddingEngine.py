@@ -23,10 +23,7 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-from cognee.infrastructure.databases.exceptions import (
-    EmbeddingContextWindowTooSmallError,
-    EmbeddingException,
-)
+from cognee.infrastructure.databases.exceptions import EmbeddingException
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
     EmbeddingResult,
@@ -211,11 +208,7 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
         stop=stop_after_delay(128),
         wait=wait_exponential_jitter(8, 128),
         retry=retry_if_not_exception_type(
-            (
-                EmbeddingContextWindowTooSmallError,
-                litellm.exceptions.NotFoundError,
-                asyncio.CancelledError,
-            )
+            (litellm.exceptions.NotFoundError, asyncio.CancelledError)
         ),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
@@ -270,15 +263,19 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
         )
 
     def _run_model(self, texts: list[str]) -> list[list[float]]:
-        """Embed ``texts`` with the loaded model, as one batch.
+        """Embed ``texts`` with the loaded model, in one call.
+
+        The model takes them :meth:`get_batch_size` at a time: an over-length text
+        adds a window per ``input_limit()`` tokens, so one batch of everything would
+        grow the model's memory with the length of the text.
 
         Blocks for as long as the model runs (a second for a batch of chunks on a
         small model, more than ten on a large one), so it is called through
-        ``run_cpu_bound`` and never on the event loop. Batches take turns there: the
+        ``run_cpu_bound`` and never on the event loop. Calls take turns there: the
         model already uses every core, so two at once would be no faster and would
         hold twice the memory.
         """
-        vectors = self.embedding_model.embed(texts, batch_size=len(texts), parallel=None)
+        vectors = self.embedding_model.embed(texts, batch_size=self.get_batch_size(), parallel=None)
         return [vector.tolist() for vector in vectors]
 
     input_limit_source = "fastembed model tokenizer"
@@ -305,16 +302,21 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
         cut-off part as ``overflowing`` pieces, so the verdict is the model's own,
         not an estimate. A tokenizer that cannot answer (an unexpected fastembed
         internals layout, no readable limit, an encode failure) means the texts
-        are embedded as they are, which keeps the pre-fix behaviour rather than
-        raising.
+        are embedded as they are, with a warning: the model may then drop text
+        beyond its limit.
         """
         tokenizer = getattr(getattr(self.embedding_model, "model", None), "tokenizer", None)
-        if tokenizer is None or limit is None:
+        if tokenizer is None:
+            self._warn_length_unchecked("fastembed does not expose its tokenizer")
+            return [[(text, 1)] for text in texts]
+        if limit is None:
+            self._warn_length_unchecked("its tokenizer states no truncation length")
             return [[(text, 1)] for text in texts]
         try:
             encodings = tokenizer.encode_batch(texts)
-        except Exception:
+        except Exception as error:
             logger.debug("Could not check input length with the fastembed tokenizer", exc_info=True)
+            self._warn_length_unchecked(f"its tokenizer could not encode the texts: {error!r}")
             return [[(text, 1)] for text in texts]
         windows = [self._pack(text, encoding, limit) for text, encoding in zip(texts, encodings)]
         for text, text_windows in zip(texts, windows):
@@ -328,6 +330,20 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
                     len(text_windows),
                 )
         return windows
+
+    _length_unchecked_warned = False
+
+    def _warn_length_unchecked(self, reason: str) -> None:
+        """Warn, once per engine, that texts are embedded without the length check."""
+        if self._length_unchecked_warned:
+            return
+        self._length_unchecked_warned = True
+        logger.warning(
+            "Cannot check the length of texts for fastembed model %s (%s). They are embedded "
+            "as they are, and text beyond the model's limit may be dropped without an error.",
+            self.model,
+            reason,
+        )
 
     @staticmethod
     def _pack(text: str, encoding, limit: int) -> list[tuple[str, int]]:
