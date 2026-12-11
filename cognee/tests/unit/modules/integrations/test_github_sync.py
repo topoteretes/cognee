@@ -3,7 +3,7 @@
 Token minting, repo listing, add() and cognify() are mocked. What is under test is
 the orchestration: one dataset per installation, each repository added by its
 credential-free clone URL with the token in ``codegraph_config``, the added ones
-built in one ``cognify(data_ids=...)`` run, a repository that cannot be added logged
+built in one ``cognify(data=...)`` run, a repository that cannot be added logged
 without stopping the others, a fresh token before each clone, and the
 full-installation default when no explicit repo list is given.
 """
@@ -143,7 +143,7 @@ async def test_the_added_repositories_are_built_in_one_scoped_run(mocks):
 
     mocks.cognify.assert_awaited_once_with(
         datasets=[_DATASET_ID],
-        data_ids=[data_id for run in added for data_id in run.data_ids],
+        data=[data_id for run in added for data_id in run.data_ids],
         user=mocks.owner,
     )
 
@@ -285,7 +285,7 @@ async def test_an_add_without_rows_fails_that_repository_and_builds_nothing(
         await sync_module.sync_repositories(_credential(), ["acme/api", "acme/web"])
 
     assert mocks.add.await_count == 2
-    assert mocks.cognify.await_args.kwargs["data_ids"] == web.data_ids
+    assert mocks.cognify.await_args.kwargs["data"] == web.data_ids
     assert "failed for acme/api" in caplog.text
     assert mocks.observations[-1].counts == {"processed": 1, "failed": 1}
 

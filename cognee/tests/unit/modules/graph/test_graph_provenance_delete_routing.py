@@ -299,3 +299,57 @@ async def test_api_delete_data_uses_ledger_delete_when_ledger_has_nodes():
     graph_delete.assert_not_called()
     legacy_delete.assert_not_called()
     delete_data_row.assert_awaited_once_with([data], dataset_id, user)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_full_dataset_delete_only_skips_confirmed_missing_storage(missing):
+    from sqlalchemy.exc import OperationalError
+
+    from cognee.infrastructure.databases.exceptions import DatasetStorageMissingError
+
+    dataset_id, user_id = uuid4(), uuid4()
+    error = (
+        DatasetStorageMissingError()
+        if missing
+        else OperationalError("SELECT", {}, Exception("offline"))
+    )
+    with (
+        patch.object(ddsne_module, "backend_access_control_enabled", return_value=True),
+        patch.object(ddsne_module, "get_user", AsyncMock(return_value=SimpleNamespace(id=user_id))),
+        patch.object(
+            ddsne_module,
+            "get_authorized_dataset",
+            AsyncMock(return_value=SimpleNamespace(id=dataset_id)),
+        ),
+        patch.object(ddsne_module, "_existing_dataset_database", AsyncMock(return_value=object())),
+        patch.object(
+            ddsne_module, "ensure_dataset_storage_exists", AsyncMock(side_effect=error)
+        ) as check,
+        patch.object(ddsne_module, "get_unified_engine", AsyncMock()) as engine,
+        patch.object(
+            ddsne_module,
+            "get_dataset_related_nodes",
+            AsyncMock(return_value=[SimpleNamespace(slug="node")]),
+        ),
+        patch.object(ddsne_module, "get_dataset_related_edges", AsyncMock(return_value=[])),
+        patch.object(ddsne_module, "delete_from_graph_and_vector", AsyncMock()) as payload_delete,
+        patch.object(ddsne_module, "delete_dataset_related_nodes", AsyncMock()) as node_ledger,
+        patch.object(ddsne_module, "delete_dataset_related_edges", AsyncMock()) as edge_ledger,
+    ):
+        if missing:
+            removed = await ddsne_module.delete_dataset_nodes_and_edges(
+                dataset_id, user_id, allow_missing_storage=True
+            )
+            assert removed.node_ids == {"node"}
+            node_ledger.assert_awaited_once_with(dataset_id)
+            edge_ledger.assert_awaited_once_with(dataset_id)
+            assert check.call_args.kwargs == {"use_cache": False}
+        else:
+            with pytest.raises(OperationalError):
+                await ddsne_module.delete_dataset_nodes_and_edges(
+                    dataset_id, user_id, allow_missing_storage=True
+                )
+            node_ledger.assert_not_awaited()
+            edge_ledger.assert_not_awaited()
+        engine.assert_not_awaited()
+        payload_delete.assert_not_awaited()

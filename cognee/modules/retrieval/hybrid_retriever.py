@@ -247,6 +247,8 @@ class HybridRetriever(BaseRetriever):
         entity_hits = pin_grounded_entities(entity_hits, concepts)
         from cognee.modules.retrieval.utils.resolved_context import (
             apply_entity_resolutions,
+            attach_fact_explanations,
+            read_user_explanations,
             read_user_resolutions,
         )
 
@@ -274,7 +276,11 @@ class HybridRetriever(BaseRetriever):
         )
         apply_entity_resolutions(entities, resolutions)
         return entities, FactCandidates(
-            facts=fact_candidates(fact_bullets),
+            facts=fact_candidates(
+                attach_fact_explanations(
+                    fact_bullets, await read_user_explanations(self._unified_engine.graph)
+                )
+            ),
             facts_top_k=self.facts_top_k,
         )
 

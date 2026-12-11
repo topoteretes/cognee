@@ -49,14 +49,14 @@ logger = get_logger("code_graph")
 CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS = 3600.0
 
 # A run that builds some repositories of a dataset (remember(content_type="code"),
-# cognify(data_ids=...)) rebuilds the ones already in the dataset together with
+# cognify(data=...)) rebuilds the ones already in the dataset together with
 # them, so the new ones get their edges to the rest. Beyond this many other
 # repositories the run builds only its own and marks the rest for the next
 # cognify() of the whole dataset, as a delete does, so one such run stays bounded
 # however large the dataset is.
 CLUSTER_INLINE_REBUILD_LIMIT = 5
 
-# PipelineContext.extras key: the ids (as text) of the rows a cognify(data_ids=...)
+# PipelineContext.extras key: the ids (as text) of the rows a cognify(data=...)
 # run was scoped to. Absent for a cognify() of the whole dataset.
 SCOPED_DATA_IDS = "scoped_data_ids"
 
@@ -572,7 +572,7 @@ async def load_dataset_cluster(
     this route in the same pipeline run, which have nothing left to do.
     Without a pipeline run id nothing is remembered between calls.
 
-    A run scoped by ``cognify(data_ids=...)`` in a dataset with more than
+    A run scoped by ``cognify(data=...)`` in a dataset with more than
     CLUSTER_INLINE_REBUILD_LIMIT other repositories extracts only its own rows
     (see ``_rows_to_rebuild``) and, once they are loaded, marks the others for
     the next cognify() of the dataset.

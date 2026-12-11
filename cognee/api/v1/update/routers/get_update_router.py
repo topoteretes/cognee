@@ -120,7 +120,7 @@ def get_update_router() -> APIRouter:
         - **error**: `error_class` and `message` when `status` is `"failed"`.
 
         ## Error Codes
-        - **422 Unprocessable Entity**: data_id or dataset_id missing or not a valid UUID
+        - **422 Unprocessable Content**: data_id or dataset_id missing or not a valid UUID
         - **403 Forbidden**: User lacks write permission on the dataset
         - **404 Not Found**: data_id resolves to no document in the dataset
         - **500 Internal Server Error**: the rebuild's cognify run errored (body is the

@@ -12,7 +12,7 @@ from starlette.status import (
 
 from cognee import __version__ as cognee_version
 from cognee.api.DTO import ErrorResponse, InDTO
-from cognee.exceptions import CogneeApiError
+from cognee.exceptions import CogneeApiError, CogneeValidationError
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.modules.data.exceptions.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_dataset
@@ -59,7 +59,10 @@ class CognifyPayloadDTO(InDTO):
     )
     data_ids: list[UUID] | None = Field(
         default=None,
-        description="Build only these data items in exactly one dataset. An empty selection, or an id that is not a data item of that dataset, is rejected with HTTP 422.",
+        description=(
+            "Build only these data items in exactly one dataset. An empty selection, or "
+            "an id that is not a data item of that dataset, is rejected with HTTP 422."
+        ),
     )
     run_in_background: bool | None = Field(
         default=False,
@@ -212,6 +215,12 @@ def get_cognify_router() -> APIRouter:
 
         try:
             datasets = payload.dataset_ids if payload.dataset_ids else payload.datasets
+            if payload.data_ids is not None and (not payload.data_ids or len(datasets) != 1):
+                # cognify() raises ValueError for both, which this route answers with the
+                # 409 of a missing ontology key: a rejected selection is a 422.
+                raise CogneeValidationError(
+                    "data_ids requires exactly one dataset and at least one data item."
+                )
             config_to_use = None
 
             if payload.ontology_key:
@@ -248,7 +257,7 @@ def get_cognify_router() -> APIRouter:
                 chunk_size=payload.chunk_size,
                 chunks_per_batch=payload.chunks_per_batch,
                 data_per_batch=payload.data_per_batch,
-                data_ids=payload.data_ids,
+                data=payload.data_ids,
                 # HTTP contract: clients poll run status from the returned run
                 # info (and /datasets/status); an errored run is a valid
                 # response body here, not an exception.

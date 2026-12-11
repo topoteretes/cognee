@@ -2,7 +2,7 @@
 
 Thin orchestration over add() and cognify(): mint a fresh installation token,
 resolve which repositories to index, ``add()`` each one by its clone URL, then
-build the rows those adds returned in one ``cognify(data_ids=...)`` run. One run
+build the rows those adds returned in one ``cognify(data=...)`` run. One run
 for the sync, not one per repository: a dataset's repositories are extracted
 together, and a run scoped to one repository of a large installation leaves the
 others to a later run (``CLUSTER_INLINE_REBUILD_LIMIT``), so per-repository runs
@@ -266,7 +266,7 @@ async def sync_repositories(
                 # between them are built. cognify() wraps a failure of the pipeline
                 # run in a cognee error (raise_on_error is on).
                 with operation_origin_scope(ORIGIN_BACKGROUND):
-                    await cognify(datasets=[dataset_id], data_ids=data_ids, user=owner)
+                    await cognify(datasets=[dataset_id], data=data_ids, user=owner)
             except handled as error:
                 message = scrub_error_message(str(error).replace(token, "[secret]"))
                 logger.error(
