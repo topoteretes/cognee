@@ -29,6 +29,12 @@ from cognee.infrastructure.llm.config import (
     get_llm_config,
 )
 
+# What the LLM is told ``Node.state`` holds; one text for both ``Node`` variants below.
+NODE_STATE_DESCRIPTION = (
+    "The value or status the text gives this node itself, in the text's own words, "
+    "such as '20 MB' or 'deprecated'. Null when the text gives none."
+)
+
 if get_llm_config().llm_provider.lower() == "gemini":
     """
     Note: Gemini doesn't allow for an empty dictionary to be a part of the data model
@@ -48,6 +54,7 @@ if get_llm_config().llm_provider.lower() == "gemini":
         type: str
         description: str
         label: str
+        state: str | None = Field(None, description=NODE_STATE_DESCRIPTION)
 
     class Edge(BaseModel):
         """One extracted relationship. Same shape and storage as the default ``Edge``."""
@@ -91,12 +98,18 @@ else:
         becomes a ``Timestamp`` node instead, which ``SearchType.TEMPORAL`` uses to
         find facts by date. ``description`` is stored on the entity and in the text of
         the chunk's ``contains`` edge to it.
+
+        ``state`` is what this chunk says the entity's value or status is ("900 seconds",
+        "removed"). It is stored on the chunk's ``contains`` edge, not on the entity, so
+        each document keeps its own, and conflict review compares the states that
+        different documents give one entity.
         """
 
         id: str
         name: str = ""
         type: str
         description: str
+        state: str | None = Field(None, description=NODE_STATE_DESCRIPTION)
 
         def __init__(self, **data: Any) -> None:
             if not data.get("name"):
