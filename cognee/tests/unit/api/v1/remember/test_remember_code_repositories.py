@@ -338,17 +338,18 @@ async def test_a_refused_local_path_resolves_no_dataset(env, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.filterwarnings("ignore::FutureWarning")
-async def test_a_remote_instance_takes_the_content_type_and_refuses_the_config(env, monkeypatch):
+async def test_a_remote_instance_is_sent_either_spelling_as_given(env, monkeypatch):
     client = SimpleNamespace(remember=AsyncMock(return_value="sent"))
     monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
 
-    # POST /remember carries content_type=code; it has no codegraph_config field yet.
+    # The deprecated spelling goes as itself: a server older than the config reads it.
     assert await _remember(env, "https://github.com/org/repo", content_type="code") == "sent"
     assert client.remember.await_args.kwargs["content_type"] == "code"
+    assert client.remember.await_args.kwargs["codegraph_config"] == {}
 
-    with pytest.raises(ValueError, match="codegraph_config is not supported while connected"):
-        await _remember(env, "https://github.com/org/repo", codegraph_config=CODE_ONLY)
-    client.remember.assert_awaited_once()
+    await _remember(env, "https://github.com/org/repo", codegraph_config=CODE_ONLY)
+    assert client.remember.await_args.kwargs["codegraph_config"] == CODE_ONLY
+    env.add.assert_not_awaited()
 
 
 # --- failures ------------------------------------------------------------------

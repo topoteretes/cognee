@@ -13,6 +13,7 @@ from cognee.modules.conflicts.models import ConflictDetail
 from cognee.modules.ingestion.data_types.TextData import create_text_data
 from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.code_graph.config import add_codegraph_options
 
 logger = get_logger("serve.cloud_client")
 
@@ -224,12 +225,19 @@ class CloudClient:
             form.add_field("content_type", str(content_type_kw))
         if kwargs.get("import_mode") is not None:
             form.add_field("import_mode", str(kwargs["import_mode"]))
+        codegraph_config = kwargs.get("codegraph_config") or {}
+        codegraph_field = await self._codegraph_config_field(codegraph_config)
+        if codegraph_field is not None:
+            form.add_field("codegraph_config", codegraph_field)
+        declares_repositories = content_type_kw == "code" or bool(
+            codegraph_config.get("treat_as_repository")
+        )
 
         # Code repos travel as spec strings in the 'raw_data' form field —
         # the server clones git URLs itself and reads local paths from its own
         # filesystem (only useful when it shares the caller's filesystem).
         # Nothing is uploaded.
-        if content_type_kw == "code":
+        if declares_repositories:
             specs = data if isinstance(data, list) else [data]
             for spec in specs:
                 form.add_field("raw_data", str(spec))
@@ -258,21 +266,11 @@ class CloudClient:
                 form.add_field("data", skill_path.open("rb"), filename=rel)
         # Handle data — string or file-like objects
         elif isinstance(data, str):
-            form.add_field(
-                "data",
-                io.BytesIO(data.encode("utf-8")),
-                filename=_text_upload_filename(data),
-                content_type="text/plain",
-            )
+            self._add_string_field(form, data, codegraph_config)
         elif isinstance(data, list):
             for item in data:
                 if isinstance(item, str):
-                    form.add_field(
-                        "data",
-                        io.BytesIO(item.encode("utf-8")),
-                        filename=_text_upload_filename(item),
-                        content_type="text/plain",
-                    )
+                    self._add_string_field(form, item, codegraph_config)
                 elif hasattr(item, "read"):
                     name = getattr(item, "name", "upload")
                     form.add_field("data", item, filename=name)
@@ -285,7 +283,7 @@ class CloudClient:
         # large repos regardless.
         timeout = (
             self.UPLOAD_TIMEOUT
-            if kwargs.get("content_type") in ("cogx-archive", "code")
+            if kwargs.get("content_type") == "cogx-archive" or declares_repositories
             else self.DEFAULT_TIMEOUT
         )
         async with session.post(
@@ -447,23 +445,23 @@ class CloudClient:
 
         form = aiohttp.FormData()
         form.add_field("datasetName", dataset_name)
+        codegraph_config = kwargs.get("codegraph_config") or {}
+        codegraph_field = await self._codegraph_config_field(codegraph_config)
+        if codegraph_field is not None:
+            form.add_field("codegraph_config", codegraph_field)
 
-        if isinstance(data, str):
-            form.add_field(
-                "data",
-                io.BytesIO(data.encode("utf-8")),
-                filename=_text_upload_filename(data),
-                content_type="text/plain",
-            )
+        if codegraph_config.get("treat_as_repository"):
+            # Declared repositories travel as spec strings: the server clones git
+            # URLs itself and reads local paths from its own filesystem. Uploaded
+            # as text they would be documents.
+            for spec in data if isinstance(data, list) else [data]:
+                form.add_field("raw_data", str(spec))
+        elif isinstance(data, str):
+            self._add_string_field(form, data, codegraph_config)
         elif isinstance(data, list):
             for item in data:
                 if isinstance(item, str):
-                    form.add_field(
-                        "data",
-                        io.BytesIO(item.encode("utf-8")),
-                        filename=_text_upload_filename(item),
-                        content_type="text/plain",
-                    )
+                    self._add_string_field(form, item, codegraph_config)
                 elif hasattr(item, "read"):
                     name = getattr(item, "name", "upload")
                     form.add_field("data", item, filename=name)
@@ -572,6 +570,13 @@ class CloudClient:
         "to use a typed node_type over serve(); node_name alone (node-set tags) still works."
     )
 
+    _CODEGRAPH_CONFIG_UNSUPPORTED = (
+        "Remote server does not take codegraph_config on POST /api/v1/add, /cognify and "
+        "/remember: it predates the field (or its schema, GET /openapi.json, could not be "
+        "read), and would ignore it and ingest the data its own way without an error. "
+        "Upgrade the server, or call cognee.disconnect() to use codegraph_config locally."
+    )
+
     _NODE_TYPE_UNKNOWN = (
         "Could not read the remote server's schema (GET /openapi.json), so whether it "
         "takes node_type on POST /api/v1/search and POST /api/v1/recall is unknown. A "
@@ -644,6 +649,47 @@ class CloudClient:
                 "lookups over serve() are refused until it is upgraded"
             )
         return self._content_hash_lookup_supported
+
+    @staticmethod
+    def _add_string_field(form: aiohttp.FormData, text: str, codegraph_config: dict) -> None:
+        """One string of the call's data: a text upload, or a repository spec.
+
+        A string is uploaded as a text document. With options for a repository's
+        add (``include_documents=False``, ``repo_credentials``) the server has to
+        see a repository URL as the caller wrote it, in ``raw_data``, to detect
+        the repository those options are for: uploaded, it would be a document
+        holding a URL.
+        """
+        from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
+
+        if add_codegraph_options(codegraph_config) and code_repo_clone_url(text) is not None:
+            form.add_field("raw_data", text)
+            return
+        form.add_field(
+            "data",
+            io.BytesIO(text.encode("utf-8")),
+            filename=_text_upload_filename(text),
+            content_type="text/plain",
+        )
+
+    async def _codegraph_config_field(self, codegraph_config: dict | None) -> str | None:
+        """The ``codegraph_config`` to send as a JSON string, or None when there is none.
+
+        A request ignores a field the server does not know, so a server older than
+        the field would drop the options without an error. One schema read decides
+        for the three routes, which take the field together: the cognify body is the
+        one of them with a named schema.
+        """
+        if not codegraph_config:
+            return None
+        schema = await self._server_openapi()
+        try:
+            properties = schema["components"]["schemas"]["CognifyPayloadDTO"]["properties"]
+        except (KeyError, TypeError):
+            properties = {}
+        if "codegraphConfig" not in properties:
+            raise ValueError(self._CODEGRAPH_CONFIG_UNSUPPORTED)
+        return json.dumps(codegraph_config)
 
     async def supports_node_type(self) -> bool | None:
         """Whether the server's search and recall request bodies take ``nodeType``.
@@ -854,6 +900,8 @@ class CloudClient:
             payload["chunk_size"] = kwargs["chunk_size"]
         if kwargs.get("chunks_per_batch") is not None:
             payload["chunks_per_batch"] = kwargs["chunks_per_batch"]
+        if await self._codegraph_config_field(kwargs.get("codegraph_config")) is not None:
+            payload["codegraph_config"] = kwargs["codegraph_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/cognify",

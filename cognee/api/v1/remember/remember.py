@@ -50,7 +50,12 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
 from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.session_id import normalize_session_id
-from cognee.tasks.code_graph.config import CodeGraphConfig, validate_codegraph_config
+from cognee.tasks.code_graph.config import (
+    CodeGraphConfig,
+    add_codegraph_options,
+    cognify_codegraph_options,
+    validate_codegraph_config,
+)
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.save_data_item_to_storage import (
     local_file_paths_accepted,
@@ -1468,8 +1473,9 @@ async def remember(
             background result's ``items`` fill in as its repositories run.
             Without their documents the run needs no LLM key and no automatic
             ``improve()`` follows. Not supported with ``session_id``,
-            ``content_type``, ``dry_run``, typed entries or while connected to
-            a remote instance.
+            ``content_type``, ``dry_run`` or typed entries. While connected to a
+            remote instance the options are sent to it, and declared
+            repositories travel as specs the server clones or reads itself.
         skill_improvement: Internal skill-improvement control dict used with
             ``SkillRunEntry`` or ``content_type="skills"``. ``apply=True``
             requires an existing ``proposal_id``.
@@ -1918,13 +1924,6 @@ async def _remember_inner(
 
     client = get_remote_client()
     if client is not None:
-        if codegraph_config:
-            # client.remember() whitelists its form fields and would silently drop
-            # the options, so the remote would ingest the data its own way.
-            raise ValueError(
-                "codegraph_config is not supported while connected to a remote Cognee "
-                "instance. Call cognee.disconnect() to use it locally."
-            )
         if kwargs.get("extractor") is not None:
             # client.remember() whitelists its form fields and would silently
             # drop the extractor choice, so an explicit one has to raise.
@@ -1976,6 +1975,14 @@ async def _remember_inner(
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
             self_improvement=self_improvement,
+            # Only what the remote would do differently: the client refuses a
+            # server that predates the field, which a config restating the
+            # defaults must not trip. content_type "code" goes as itself and is
+            # read as its config there.
+            codegraph_config={
+                **add_codegraph_options(codegraph_config),
+                **cognify_codegraph_options(codegraph_config),
+            },
             **kwargs,
         )
 

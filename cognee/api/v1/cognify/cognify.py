@@ -56,7 +56,7 @@ from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
 from cognee.tasks.code_graph.config import (
     DEFAULT_CODE_GRAPH_BATCH_SIZE,
     CodeGraphConfig,
-    requests_codegraph_options,
+    cognify_codegraph_options,
     validate_codegraph_config,
 )
 from cognee.tasks.documents import (
@@ -593,10 +593,11 @@ async def cognify(
                  are new or changed in the run are written: a repository or code
                  file that is already built and unchanged gets no vectors by
                  turning this on later, and a changed one gets them for its
-                 changed facts only. Set it on the run that first builds the code. The keys ``add()`` reads are accepted and ignored,
-                 so one dict serves both calls. A batch_size other than the default
-                 or ``index_vectors=True`` is not supported while connected to a
-                 remote instance.
+                 changed facts only. Set it on the run that first builds the code.
+                 The keys ``add()`` reads are accepted and ignored, so one dict
+                 serves both calls. While connected to a remote instance a
+                 batch_size other than the default or ``index_vectors=True`` is
+                 sent to it.
         summary_method: How the standard pipeline writes each chunk's summary. "llm"
                  makes one LLM call per chunk; "from_extraction" joins the chunk's
                  extracted types and relation texts with no LLM call, and a chunk
@@ -813,14 +814,6 @@ async def cognify(
                 "extractor is not supported while connected to a remote Cognee "
                 "instance. Call cognee.disconnect() to choose the extractor locally."
             )
-        if requests_codegraph_options(codegraph):
-            # client.cognify() has no codegraph_config field; the remote would
-            # silently use its own batch size and embed nothing, so a non-default
-            # batch size or index_vectors has to raise.
-            raise ValueError(
-                "codegraph_config is not supported by cognify() while connected to a "
-                "remote Cognee instance. Call cognee.disconnect() to cognify locally."
-            )
         if summary_method is not None:
             # Same as extractor: client.cognify() has no summary_method field.
             raise ValueError(
@@ -854,6 +847,10 @@ async def cognify(
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
             graph_model=graph_model,
+            # Only what cognify would do differently: the client refuses a server
+            # that predates the field, which a config restating the defaults (or
+            # holding only add()'s keys) must not trip. A clone token stays here.
+            codegraph_config=cognify_codegraph_options(codegraph) or None,
         )
 
     chunker = resolve_chunker(chunker)

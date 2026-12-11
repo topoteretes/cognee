@@ -2,8 +2,8 @@
 
 add() reads ``repo_credentials``, ``include_documents`` and ``treat_as_repository``. A
 call that sets one runs the repository resolver ahead of the pipeline, with the options,
-because the runner resolves with the defaults. The options need a repository to apply to and are refused
-while connected to a remote instance, where they would be dropped.
+because the runner resolves with the defaults. The options need a repository to apply to. While connected to
+a remote instance they are sent to it.
 """
 
 import importlib
@@ -196,19 +196,22 @@ async def test_a_token_for_a_local_directory_is_refused(executor):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "config",
-    [{"repo_credentials": "tok"}, {"include_documents": False}, {"treat_as_repository": True}],
-    ids=["token", "docs", "declared"],
-)
-async def test_a_remote_instance_refuses_options_it_would_drop(monkeypatch, config):
-    client = SimpleNamespace(add=AsyncMock())
+async def test_a_remote_instance_is_sent_the_options(monkeypatch):
+    """The client refuses a server that predates the field, so nothing is dropped."""
+    client = SimpleNamespace(add=AsyncMock(return_value={"status": "ok"}))
     monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
+    config = {"repo_credentials": "tok", "include_documents": False}
 
-    with pytest.raises(CogneeValidationError, match="not supported while connected to a remote"):
-        await add_module.add(_REPO, codegraph_config=config)
+    await add_module.add(_REPO, codegraph_config=config)
+    await add_module.add("a note")
 
-    client.add.assert_not_awaited()
+    # Restating a default, or a key only cognify() reads, asks the remote for
+    # nothing: a server that predates the field must not be refused for it.
+    await add_module.add("a note", codegraph_config={"include_documents": True, "batch_size": 5})
+
+    assert client.add.await_args_list[0].kwargs["codegraph_config"] == config
+    assert client.add.await_args_list[1].kwargs["codegraph_config"] == {}
+    assert client.add.await_args_list[2].kwargs["codegraph_config"] == {}
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,11 @@ from cognee.modules.pipelines.models.PipelineRunInfo import (
 )
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.code_graph.config import CodeGraphConfig, validate_codegraph_config
+from cognee.tasks.code_graph.config import (
+    CodeGraphConfig,
+    add_codegraph_options,
+    validate_codegraph_config,
+)
 from cognee.tasks.ingestion import ingest_data, resolve_data_directories
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.dlt_config import resolve_dlt_options, with_csv_loader_options
@@ -230,9 +234,10 @@ async def add(
                  for what detection cannot see: a Bitbucket or self-hosted forge URL
                  without ``.git``, an ssh remote (``git@host:owner/repo``), or a
                  source tree with no build manifest and no ``.git``. An item that is
-                 neither a directory nor a git remote raises. None of the three is
-                 supported while connected to a remote instance. The keys
-                 ``cognify()`` reads are accepted and ignored.
+                 neither a directory nor a git remote raises. While connected to a
+                 remote instance the options are sent to it, and declared
+                 repositories travel as specs the server clones or reads itself. The
+                 keys ``cognify()`` reads are accepted and ignored.
         importance_weight: The documents' importance, 0 to 1 (default 0.5). It is stored
                            on each document and carried to its chunks, and the hybrid
                            retriever (the default search type) scales a chunk's ranking
@@ -348,27 +353,6 @@ async def add(
 
     client = get_remote_client()
     if client is not None:
-        if codegraph_config.get("repo_credentials"):
-            # client.add() has no credentials field; the remote would try an
-            # unauthenticated clone, so an explicit token has to raise.
-            raise CogneeValidationError(
-                "repo_credentials is not supported while connected to a remote Cognee "
-                "instance. Call cognee.disconnect() to clone the repository locally."
-            )
-        if codegraph_config.get("include_documents", True) is False:
-            # client.add() sends only the data and the dataset name, so the remote
-            # would ingest the repository's documents.
-            raise CogneeValidationError(
-                "include_documents=False is not supported while connected to a remote "
-                "Cognee instance. Call cognee.disconnect() to ingest locally."
-            )
-        if codegraph_config.get("treat_as_repository"):
-            # client.add() sends only the data and the dataset name, so the remote
-            # would detect repositories on its own and store the rest as text.
-            raise CogneeValidationError(
-                "treat_as_repository is not supported while connected to a remote "
-                "Cognee instance. Call cognee.disconnect() to ingest locally."
-            )
         if branch is not None:
             # client.add() sends only the data and the dataset name, so the remote would
             # clone the default branch instead.
@@ -376,7 +360,12 @@ async def add(
                 "branch is not supported while connected to a remote Cognee instance. "
                 "Call cognee.disconnect() to clone the branch locally."
             )
-        result = await client.add(data, dataset_name)
+        # Only what add would do differently: the client refuses a server that
+        # predates the field, which a config restating the defaults (or holding
+        # only cognify()'s keys) must not trip.
+        result = await client.add(
+            data, dataset_name, codegraph_config=add_codegraph_options(codegraph_config)
+        )
         # Wrap in a simple namespace so callers expecting .model_dump() still work
         from types import SimpleNamespace
 
