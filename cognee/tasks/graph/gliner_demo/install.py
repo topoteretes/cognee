@@ -1,6 +1,6 @@
 """Install the GLiNER runtime (torch + ``gliner2``) the first time GLiNER is used.
 
-The recommended install for GLiNER users is ``pip install "cognee[gliner]"``. This
+The recommended install for GLiNER users is ``pip install \"cognee[gliner]\"``. This
 module is the fail-safe for users without it, so they can try GLiNER anyway: when a
 cognify resolves to the GLiNER extractor and its runtime is missing, it installs the
 ``gliner`` extra (read from cognee's own metadata, so ``pyproject.toml`` is the only
@@ -84,13 +84,22 @@ class GlinerInstallError(CogneeConfigurationError):
     def __init__(self, message: str, step: str, installer: str | None = None):
         self.step = step
         self.installer = installer
+        if step == "installer":
+            remediation = (
+                "This environment has neither pip nor uv. Bootstrap pip first with "
+                f"`{sys.executable} -m ensurepip`, or install uv; then install the "
+                f"GLiNER extra: {INSTALL_EXTRA_HINT} "
+                "(or set LLM_API_KEY to extract with an LLM)."
+            )
+        else:
+            remediation = (
+                f"Install cognee with the GLiNER extra: {INSTALL_EXTRA_HINT} "
+                "(or set LLM_API_KEY to extract with an LLM)."
+            )
         super().__init__(
             f"Could not install the GLiNER runtime automatically: {message}",
             "GlinerInstallError",
-            remediation=(
-                f"Install cognee with the GLiNER extra: {INSTALL_EXTRA_HINT} "
-                "(or set LLM_API_KEY to extract with an LLM)."
-            ),
+            remediation=remediation,
         )
 
 
