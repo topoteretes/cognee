@@ -549,11 +549,8 @@ async def main():
         assert processing["pending"] == 0, processing
 
         # --- 4. add(<project dir>) + cognify(): the CODE_REPO route -----------
-        # cognify() probes the embedding provider on a dataset's first run even
-        # when every item routes to an LLM-free task list. Skip it via the
-        # documented switch — set only NOW so the remember()/cognify() steps
-        # above still prove that the code route is keyless on its own.
-        os.environ["COGNEE_SKIP_CONNECTION_TEST"] = "true"
+        # Keyless like the steps above, with no connection test switched off: a
+        # cognify whose pending items all take the code routes probes no provider.
         cognify_repo_path = _copy_fixture(os.path.join(scratch_root, "cognify"))
         await cognee.add(str(cognify_repo_path), dataset_name=COGNIFY_DATASET)
 

@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.vector.compact_vector_store import compact_vector_store
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.engine import DataPoint
@@ -22,7 +23,7 @@ from cognee.modules.cognify.config import (
 )
 from cognee.modules.cognify.memory_pipelines import run_memory_pipelines
 from cognee.modules.cognify.rollback import cognify_rollback_handler
-from cognee.modules.cognify.routing import CognifyRoute, cognify_route_for
+from cognee.modules.cognify.routing import CODE_ROUTES, CognifyRoute, cognify_route_for
 from cognee.modules.data.models import Data
 from cognee.modules.observability import (
     COGNEE_PIPELINE_NAME,
@@ -143,6 +144,23 @@ def raise_if_cognify_errored(result) -> None:
         )
 
 
+def _as_dataset_list(datasets) -> list:
+    """``datasets`` as the list of names or ids it denotes (a bare name or id is one)."""
+    return [datasets] if isinstance(datasets, (str, UUID)) else datasets
+
+
+def _pending_items_are_code_only(items, dataset_id, incremental_loading) -> bool:
+    """Classify exactly the rows selected under the dataset lock, without another read."""
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+
+    for item in items:
+        if incremental_loading and is_item_stamped(item, COGNIFY_PIPELINE_NAME, dataset_id):
+            continue
+        if cognify_route_for(item) not in CODE_ROUTES:
+            return False
+    return True
+
+
 PORTABLE_COGNIFY_RESOLVER = "cognify"
 PORTABLE_INDEXING_RESOLVER = "cognify_indexing"
 # The routes the cognify run's rebuilt resolver knows: a file, and a DLT source
@@ -192,6 +210,25 @@ class CognifyTaskResolver:
         return cognify_route_for(data_item) in self.portable_routes
 
 
+def check_gliner_demo_arguments(graph_model: BaseModel, custom_prompt: str | None, kwargs) -> None:
+    """Refuse what ``extractor='gliner_demo'`` cannot honour.
+
+    Apart from the task list, so a run that builds none (a code-only run without
+    the GLiNER runtime) still refuses them.
+    """
+    if graph_model is not KnowledgeGraph:
+        raise ValueError(
+            "extractor='gliner_demo' builds the generic KnowledgeGraph; "
+            "a custom graph_model is only supported by the 'llm' extractor."
+        )
+    if custom_prompt:
+        logger.warning("custom_prompt is ignored when extractor='gliner_demo'.")
+    if kwargs:
+        raise ValueError(
+            f"Unsupported arguments for extractor='gliner_demo': {', '.join(sorted(kwargs))}"
+        )
+
+
 async def build_standard_cognify_tasks(
     *,
     user: User | None,
@@ -215,17 +252,7 @@ async def build_standard_cognify_tasks(
     ontology resolver.
     """
     if extractor == GLINER_DEMO_EXTRACTOR:
-        if graph_model is not KnowledgeGraph:
-            raise ValueError(
-                "extractor='gliner_demo' builds the generic KnowledgeGraph; "
-                "a custom graph_model is only supported by the 'llm' extractor."
-            )
-        if custom_prompt:
-            logger.warning("custom_prompt is ignored when extractor='gliner_demo'.")
-        if kwargs:
-            raise ValueError(
-                f"Unsupported arguments for extractor='gliner_demo': {', '.join(sorted(kwargs))}"
-            )
+        check_gliner_demo_arguments(graph_model, custom_prompt, kwargs)
 
         from cognee.tasks.graph.gliner_demo.tasks import get_gliner_demo_tasks
 
@@ -589,7 +616,10 @@ async def cognify(
                  processed once, and incremental loading still skips rows that are already
                  processed. An id that names no row of the dataset raises
                  ``CogneeValidationError``. An empty list raises. Raises with dry_run=True
-                 or while connected to a remote instance.
+                 or while connected to a remote instance. The provider checks follow
+                 the selected rows: a selection of code files and code repositories
+                 only runs no LLM or embedding connection test and, with the
+                 ``gliner_demo`` extractor, installs no runtime.
         **kwargs: Extra arguments forwarded to the extraction step of the standard route
                  (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 
@@ -810,11 +840,6 @@ async def cognify(
 
     chunker = resolve_chunker(chunker)
 
-    # After the argument checks and the remote route: a cognify that raises above,
-    # or runs remotely, must not install anything locally. Awaited, so the pipeline
-    # below never starts before the GLiNER runtime is importable.
-    await ensure_extractor_runtime(resolved_extractor, cognify_config)
-
     import time as _time
 
     _cognify_start_ns = _time.monotonic_ns()
@@ -848,9 +873,41 @@ async def cognify(
                 summary_method=resolved_summary_method,
             )
 
-        # One task list per route, each wired explicitly (see CognifyTaskResolver).
-        tasks_by_route = {
-            CognifyRoute.STANDARD: await build_standard_cognify_tasks(
+        # Runtime installation can take minutes (torch). Complete it before
+        # entering a dataset lock so writes and other runs are not held up.
+        # The locked callback revalidates with installation disabled: a document
+        # added after this scan fails clearly instead of installing under the lock.
+        # Only the GLiNER extractor has a runtime to install, so the LLM extractor
+        # reads neither the datasets nor their rows here.
+        runtime_ensured = False
+        if resolved_extractor == GLINER_DEMO_EXTRACTOR:
+            from cognee.modules.data.methods import (
+                get_authorized_existing_datasets,
+                get_dataset_data,
+                get_selected_dataset_data,
+            )
+            from cognee.modules.users.methods import get_default_user
+
+            preflight_user = user if user is not None else await get_default_user()
+            requested = _as_dataset_list(datasets)
+            preflight_datasets = await get_authorized_existing_datasets(
+                requested, "write", preflight_user
+            )
+            for dataset in preflight_datasets:
+                # A selection decides for its own rows: a pending document outside it
+                # must not install the runtime for a run that will not process it.
+                items = (
+                    await get_selected_dataset_data(dataset.id, data)
+                    if data is not None
+                    else await get_dataset_data(dataset.id)
+                )
+                if not _pending_items_are_code_only(items, dataset.id, incremental_loading):
+                    await ensure_extractor_runtime(resolved_extractor, cognify_config)
+                    runtime_ensured = True
+                    break
+
+        async def build_standard_tasks():
+            return await build_standard_cognify_tasks(
                 user=user,
                 graph_model=graph_model_class,
                 chunker=chunker,
@@ -863,7 +920,26 @@ async def cognify(
                 early_chunk_indexing=early_chunk_indexing,
                 extractor=resolved_extractor,
                 **kwargs,
-            ),
+            )
+
+        gliner_tasks_deferred = False
+        if resolved_extractor == GLINER_DEMO_EXTRACTOR and not runtime_ensured:
+            from cognee.tasks.graph.gliner_demo.install import gliner_runtime_installed
+
+            gliner_tasks_deferred = not gliner_runtime_installed()
+
+        if gliner_tasks_deferred:
+            # Building the GLiNER tasks imports gliner2, which a code-only run must not
+            # need. Without the runtime the list stays empty and prepare_cognify_run
+            # fills it under the dataset lock, once a row that needs it has appeared.
+            check_gliner_demo_arguments(graph_model_class, custom_prompt, kwargs)
+            standard_tasks = []
+        else:
+            standard_tasks = await build_standard_tasks()
+
+        # One task list per route, each wired explicitly (see CognifyTaskResolver).
+        tasks_by_route = {
+            CognifyRoute.STANDARD: standard_tasks,
             CognifyRoute.DLT_SOURCE: await get_dlt_tasks(
                 chunk_size=chunk_size, chunks_per_batch=chunks_per_batch, config=config
             ),
@@ -964,13 +1040,56 @@ async def cognify(
             stays_because=stays_because,
         )
 
-        # run_pipeline derives needs_llm itself for a task list, but this call
-        # passes a resolver — so pass the union over every wired route: the
-        # tasks that can actually run are the authority on whether the LLM
-        # connection probe is needed.
-        needs_llm = pipeline_needs_llm(
-            task for route_tasks in tasks_by_route.values() for task in route_tasks
-        )
+        async def prepare_cognify_run(items, dataset):
+            # For the GLiNER extractor and for a run over selected data. run_pipeline
+            # invokes this under its dataset lock, with the same rows it will process,
+            # revalidating the earlier GLiNER preflight scan.
+            from cognee.modules.pipelines.layers.setup_and_check_environment import (
+                setup_and_check_environment,
+            )
+
+            code_only = _pending_items_are_code_only(items, dataset.id, incremental_loading)
+            if not code_only:
+                await ensure_extractor_runtime(
+                    resolved_extractor,
+                    cognify_config.model_copy(update={"gliner_auto_install": False}),
+                )
+                if gliner_tasks_deferred and not standard_tasks:
+                    # The runtime became importable after the tasks were built empty.
+                    # The routes hold this very list, so filling it is enough.
+                    standard_tasks.extend(await build_standard_tasks())
+            # run_pipeline derives needs_llm itself for a task list, but this call
+            # passes a resolver — so use the union over every wired route: the
+            # tasks that can actually run are the authority on whether the LLM
+            # connection probe is needed.
+            needs_llm = not code_only and pipeline_needs_llm(
+                task for route_tasks in tasks_by_route.values() for task in route_tasks
+            )
+            await setup_and_check_environment(
+                vector_db_config,
+                graph_db_config,
+                skip_connection_test=code_only,
+                needs_llm=needs_llm,
+            )
+
+        if resolved_extractor == GLINER_DEMO_EXTRACTOR or data is not None:
+            # A run whose pending items all take the code routes runs enola only: it never
+            # calls the graph extractor, the LLM or the embeddings, so a keyless code-only
+            # run must not pull in torch (SDK-795), and a code-only run over selected data
+            # (GitHub sync) must not probe providers whichever extractor is configured.
+            # That is only known from the rows, so it is decided under the dataset lock.
+            run_environment = {
+                "skip_connection_test": True,
+                "before_run": prepare_cognify_run,
+            }
+        else:
+            # The union over every wired route, as above. The probes run before the
+            # dataset lock.
+            run_environment = {
+                "needs_llm": pipeline_needs_llm(
+                    task for route_tasks in tasks_by_route.values() for task in route_tasks
+                )
+            }
 
         try:
             # One executor call drives both runs (see
@@ -989,7 +1108,7 @@ async def cognify(
                 graph_db_config=graph_db_config,
                 incremental_loading=incremental_loading,
                 data_per_batch=data_per_batch,
-                needs_llm=needs_llm,
+                **run_environment,
                 rollback_handler=cognify_rollback_handler,
                 llm_config=llm_config,
                 embedding_config=embedding_config,
