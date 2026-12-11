@@ -126,8 +126,16 @@ def _init_that_raises(registry):
     raise RuntimeError("boom during init")
 
 
+def _init_that_raises_unpicklable(registry):
+    raise _UnpicklableError("init-side unpicklable")
+
+
 def _failing_init_worker(req_q, resp_q):
     run_worker_loop(DISPATCH, req_q, resp_q, init=_init_that_raises)
+
+
+def _unpicklable_init_worker(req_q, resp_q):
+    run_worker_loop(DISPATCH, req_q, resp_q, init=_init_that_raises_unpicklable)
 
 
 def _never_ready_worker(req_q, resp_q):
@@ -503,8 +511,67 @@ def test_unpicklable_worker_exception_keeps_remote_type():
     try:
         with pytest.raises(RemoteWorkerError) as excinfo:
             session.call(Request(op=OP_RAISE_UNPICKLABLE))
-        assert excinfo.value.remote_type == "_UnpicklableError"
+        assert excinfo.value.remote_type == (
+            f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+        )
         assert "worker-side unpicklable" in str(excinfo.value)
+    finally:
+        session.shutdown()
+
+
+def test_unpicklable_respawn_init_exception_keeps_remote_type():
+    ctx = mp.get_context("spawn")
+
+    def spawn(target):
+        req_q = ctx.Queue()
+        resp_q = ctx.Queue()
+        proc = ctx.Process(target=target, args=(req_q, resp_q), daemon=True)
+        with spawn_without_main():
+            proc.start()
+        return proc, req_q, resp_q
+
+    proc, req_q, resp_q = spawn(_worker_main)
+    respawns = {"count": 0}
+
+    def respawn():
+        respawns["count"] += 1
+        return spawn(_unpicklable_init_worker)
+
+    session = SubprocessSession(
+        proc, req_q, resp_q, respawn_factory=respawn, max_retries=1, init_timeout=5.0
+    )
+    try:
+        session.wait_for_ready()
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        with pytest.raises(SubprocessTransportError) as excinfo:
+            session.call(Request(op=OP_ECHO, args=("hi",)))
+
+        assert respawns["count"] == 1
+        assert excinfo.value.remote_type == (
+            f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+        )
+        assert "init-side unpicklable" in str(excinfo.value)
+    finally:
+        session.shutdown()
+
+
+def test_unpicklable_worker_init_exception_keeps_remote_type():
+    ctx = mp.get_context("spawn")
+    req_q = ctx.Queue()
+    resp_q = ctx.Queue()
+    proc = ctx.Process(target=_unpicklable_init_worker, args=(req_q, resp_q), daemon=True)
+    with spawn_without_main():
+        proc.start()
+    session = SubprocessSession(proc, req_q, resp_q, init_timeout=5.0)
+    try:
+        with pytest.raises(SubprocessTransportError) as excinfo:
+            session.wait_for_ready()
+        assert excinfo.value.remote_type == (
+            f"{_UnpicklableError.__module__}.{_UnpicklableError.__qualname__}"
+        )
+        assert "init-side unpicklable" in str(excinfo.value)
     finally:
         session.shutdown()
 
