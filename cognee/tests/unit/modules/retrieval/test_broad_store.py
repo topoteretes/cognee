@@ -58,6 +58,24 @@ def test_delimited_json_markdown_and_mail_documents_are_records():
     assert parse_records("p", "A story.\nIt has lines, some with commas.\n" * 5) is None
 
 
+def test_a_dotted_key_and_a_nested_key_do_not_overwrite_each_other(store):
+    # {"a.b": ..., "a": {"b": ...}} flattened both to column "a.b", so one
+    # value silently replaced the other in every row.
+    records = [
+        {"a.b": "literal", "a": {"b": "nested"}},
+        {"a.b": "literal2", "a": {"b": "nested2"}},
+    ]
+    table = parse_records("j", json.dumps(records))
+    assert table.columns == ["a\\.b", "a.b"]
+    assert table.rows == [["literal", "nested"], ["literal2", "nested2"]]
+
+    store.add_document("j.json", json.dumps(records))
+    assert store.run('SELECT a_b, a_b_2 FROM "j" ORDER BY a_b')[1] == [
+        ("literal", "nested"),
+        ("literal2", "nested2"),
+    ]
+
+
 def test_numbers_keep_ids_and_european_decimals_as_text():
     assert (_number("1,234"), _number("7"), _number("2.5")) == (1234, 7, 2.5)
     assert _number("00123") is None and _number("12,34") is None and _number("nan") is None
