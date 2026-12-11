@@ -6,6 +6,7 @@ read-back after a load returned all of them, and a drop removed the staging of b
 tests run the real pipeline on SQLite with two datasets that share a name.
 """
 
+import asyncio
 import importlib
 from uuid import UUID
 
@@ -14,6 +15,7 @@ import pytest
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_SOURCE_ATTR,
     PIPELINE_SCOPE_ATTR,
+    UNSCOPED_PIPELINE_NAME,
     pipeline_name_for_scope,
 )
 from cognee.tasks.ingestion.exceptions.exceptions import InvalidDLTArgumentError
@@ -106,6 +108,53 @@ async def test_dropping_a_dataset_keeps_a_same_named_datasets_staging_and_cursor
     assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert await sync(BOB) == ["1"]
     assert emitted == ["full", "full"]
+
+
+@pytest.mark.asyncio
+async def test_a_drop_never_waits_for_another_datasets_csv_or_database_load(
+    staging, tmp_path, monkeypatch
+):
+    """Every CSV and database load holds the unscoped pipeline's lock for its whole run,
+    whatever its dataset. A drop leaves that pipeline's directory to the load running in
+    it, and removes it once it is free and its last load was into the dropped dataset."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    await ingest.ingest_dlt_source(
+        _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+    )
+    unscoped_dir = tmp_path / "pipelines" / UNSCOPED_PIPELINE_NAME
+    assert unscoped_dir.exists()
+
+    async with ingest._staging(UNSCOPED_PIPELINE_NAME, f"dlt_database_{BOB.hex}"):  # Bob's load
+        await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+
+    assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+    assert unscoped_dir.exists()
+
+    await ingest.drop_dlt_dataset(ALICE)
+
+    assert not unscoped_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_drop_queued_behind_its_datasets_run_holds_no_pipeline(
+    staging, tmp_path, monkeypatch
+):
+    """Queued behind a run on its own dataset, a drop keeps no pipeline lock, so CSV and
+    database loads into other datasets go on (second review of #6683)."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+
+    async def csv_load_elsewhere():
+        async with ingest._staging(UNSCOPED_PIPELINE_NAME, f"dlt_database_{BOB.hex}"):
+            pass
+
+    async with ingest._staging("ingest_dlt_a", f"dlt_database_{ALICE.hex}"):  # a connector run
+        dropping = asyncio.create_task(ingest.drop_dlt_dataset(ALICE))
+        await asyncio.sleep(0.05)  # the drop is queued on the busy dataset
+
+        assert not dropping.done()
+        await asyncio.wait_for(csv_load_elsewhere(), timeout=1)
+
+    await dropping
 
 
 @pytest.mark.asyncio
