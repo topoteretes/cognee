@@ -6,6 +6,7 @@ KEYLESS_GATE_PATCH_TARGETS = (
     "cognee.infrastructure.session.feedback_detection.llm_available",
     "cognee.infrastructure.session.session_agent_trace.llm_available",
     "cognee.modules.improve.stages.llm_available",
+    "cognee.modules.session_distillation.first_lessons.llm_available",
 )
 
 # The telemetry settings payload must observe the real keyless configuration: it

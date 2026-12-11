@@ -20,6 +20,7 @@ nothing into a checkout.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -29,7 +30,11 @@ from pathlib import Path
 import aiohttp
 
 from cognee.base_config import get_base_config
-from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+from cognee.infrastructure.files.utils.local_path_safety import (
+    get_cognee_internal_roots,
+    is_within_roots,
+    resolve_local_path,
+)
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.code_graph.enola import (
     _SUBPROCESS_ENV_OVERRIDES,
@@ -64,6 +69,8 @@ class _Checkout:
     load_task: asyncio.Task | None = None
     refresh_requested: bool = False
     refresh_task: asyncio.Task | None = None
+    # The fingerprint of the files (``_files_fingerprint``) the index was last built from.
+    indexed_fingerprint: str | None = None
 
 
 _checkouts: dict[Path, _Checkout] = {}
@@ -201,6 +208,36 @@ async def _call_tool_in_session(record: _Checkout, tool: str, arguments: dict) -
     return {"is_error": bool(result.get("isError")), "text": text}
 
 
+def _files_fingerprint(path: Path) -> str:
+    """A fingerprint of the checkout's files: the path, size and change time of each.
+
+    It reads no file content, so it is cheap enough to compute before a question.
+    """
+    from cognee.tasks.code_graph.code_repo import walk_repo_files
+
+    files, _skipped = walk_repo_files(path)
+    fingerprint = hashlib.sha256()
+    for file in files:
+        stat = file.stat()
+        fingerprint.update(f"{file}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+    return fingerprint.hexdigest()
+
+
+async def _generate_snapshot(record: _Checkout) -> dict:
+    """Build the checkout's index from its files and remember their fingerprint.
+
+    The fingerprint is taken before enola reads the files, so an edit made while
+    the index is built still counts as a change afterwards.
+    """
+    fingerprint = await asyncio.to_thread(_files_fingerprint, record.path)
+    answer = await _call_tool_in_session(
+        record, "generate_snapshot", {"repo_path": str(record.path)}
+    )
+    if not answer["is_error"]:
+        record.indexed_fingerprint = fingerprint
+    return answer
+
+
 async def _load_checkout(record: _Checkout) -> None:
     """Build the checkout's index. Start the process and open the session if they are missing."""
     if record.process is None or record.process.subprocess.returncode is not None:
@@ -213,9 +250,7 @@ async def _load_checkout(record: _Checkout) -> None:
         params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
         await _send_rpc_message(record, "initialize", params)
         await _send_rpc_message(record, "notifications/initialized", {})
-    answer = await _call_tool_in_session(
-        record, "generate_snapshot", {"repo_path": str(record.path)}
-    )
+    answer = await _generate_snapshot(record)
     if answer["is_error"]:
         raise EnolaUnavailableError(answer["text"])
 
@@ -235,8 +270,12 @@ async def _ensure_checkout_loaded(path: Path) -> _Checkout:
     return record
 
 
-def _resolve_checkout_path(checkout: str) -> Path:
-    """Return the folder of a checkout that this server may read."""
+def resolve_checkout_path(checkout: str) -> Path:
+    """Return the folder of a checkout a caller named, when this server may read it.
+
+    cognee's own storage folders are refused, as ingestion refuses them as a source:
+    they hold the data of every user.
+    """
     if not local_file_paths_accepted():
         raise EnolaUnavailableError(
             "This server does not accept local file paths. Set ACCEPT_LOCAL_FILE_PATH=true "
@@ -246,6 +285,23 @@ def _resolve_checkout_path(checkout: str) -> Path:
         path = resolve_local_path(checkout)
     except ValueError as error:
         raise EnolaUnavailableError(str(error)) from error
+    if is_within_roots(path, get_cognee_internal_roots()):
+        raise EnolaUnavailableError(f"{path} is inside cognee's own storage.")
+    return _existing_folder(path)
+
+
+def recorded_checkout_path(path: str | Path) -> Path:
+    """Return the folder of a checkout whose path cognee recorded itself.
+
+    Only for a path read from cognee's own records (the ``code_repo`` row of a
+    repository that was added), never for a path from a request: the caller's
+    path was checked when the repository was added, so the check for caller
+    paths (``resolve_checkout_path``) does not apply again.
+    """
+    return _existing_folder(Path(os.path.realpath(path)))
+
+
+def _existing_folder(path: Path) -> Path:
     # enola does not start when its root is not a folder.
     if not path.is_dir():
         raise EnolaUnavailableError(f"{path} is not a folder.")
@@ -253,18 +309,49 @@ def _resolve_checkout_path(checkout: str) -> Path:
 
 
 async def call_tool(checkout: str, tool: str, arguments: dict) -> dict:
-    """Pass one question to enola. Return {"is_error": bool, "text": str}."""
-    record = await _ensure_checkout_loaded(_resolve_checkout_path(checkout))
+    """Pass one question a caller asks about a checkout to enola.
+
+    Return {"is_error": bool, "text": str}.
+    """
+    return await call_tool_at(resolve_checkout_path(checkout), tool, arguments)
+
+
+async def call_tool_at(path: Path, tool: str, arguments: dict) -> dict:
+    """Pass one question to enola for a folder that ``resolve_checkout_path`` or
+    ``recorded_checkout_path`` returned. Return {"is_error": bool, "text": str}."""
+    record = await _ensure_checkout_loaded(path)
     return await _call_tool_in_session(record, tool, arguments)
 
 
 def request_refresh(checkout: str) -> None:
     """Ask for a refresh of the checkout's index. Return at once."""
-    path = _resolve_checkout_path(checkout)
+    _start_refresh(resolve_checkout_path(checkout))
+
+
+def _start_refresh(path: Path) -> _Checkout:
     record = _checkouts.setdefault(path, _Checkout(path))
     record.refresh_requested = True
     if record.refresh_task is None or record.refresh_task.done():
         record.refresh_task = asyncio.create_task(_refresh_index(record))
+    return record
+
+
+async def ensure_index_current(path: Path) -> None:
+    """Wait until the index of the folder is built from the files as they are now.
+
+    ``path`` is a folder that ``resolve_checkout_path`` or ``recorded_checkout_path``
+    returned. A refresh that is running is awaited; when the files changed since
+    the index was built, a refresh is started and awaited too. Raises
+    ``EnolaUnavailableError`` when enola did not build a current index.
+    """
+    record = await _ensure_checkout_loaded(path)
+    if record.refresh_task is not None and not record.refresh_task.done():
+        await asyncio.shield(record.refresh_task)
+    if await asyncio.to_thread(_files_fingerprint, path) == record.indexed_fingerprint:
+        return
+    await asyncio.shield(_start_refresh(path).refresh_task)
+    if await asyncio.to_thread(_files_fingerprint, path) != record.indexed_fingerprint:
+        raise EnolaUnavailableError(f"enola did not refresh its index of {path}.")
 
 
 async def _refresh_index(record: _Checkout) -> None:
@@ -284,9 +371,7 @@ async def _refresh_index(record: _Checkout) -> None:
             # A load that started for this refresh has built the index from
             # the current files, so a second snapshot would repeat its work.
             if record.load_task is load:
-                answer = await _call_tool_in_session(
-                    record, "generate_snapshot", {"repo_path": str(record.path)}
-                )
+                answer = await _generate_snapshot(record)
                 if answer["is_error"]:
                     logger.warning("enola did not refresh %s: %s", record.path, answer["text"])
         except Exception:

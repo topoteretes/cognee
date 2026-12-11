@@ -67,10 +67,13 @@ class ImproveCommand(SupportsCliCommand):
     description = """
 Enrich and improve the knowledge graph.
 
-Runs the self-improvement loop over a dataset: nine stages in a fixed order,
+Runs the self-improvement loop over a dataset: ten stages in a fixed order,
 each of which first declines work it cannot do (no LLM calls) and then runs.
-Stages 1-7 (feedback weights, session Q&A / trace persistence, agent context,
-distillation, user preferences, truth subspace) need --session-ids. The truth
+Stages 1-8 (feedback weights, session Q&A / trace persistence, agent context,
+distillation, user preferences, truth subspace, judging stored coding lessons)
+need --session-ids. Judging stored coding lessons also needs the project's
+checkout, which only the SDK and the HTTP API take (improve(checkout=...)); from
+this command the stage is skipped with no_checkout. The truth
 subspace is an opt-in flag; conflict review runs by default
 (--no-review-conflicts turns it off) and is skipped without an LLM, and the
 global context index runs by default (IMPROVE_GLOBAL_CONTEXT_INDEX). The

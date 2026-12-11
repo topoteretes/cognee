@@ -156,6 +156,7 @@ async def improve(
     build_global_context_index: bool | None = None,
     build_truth_subspace: bool = False,
     review_conflicts: bool | None = None,
+    checkout: str | None = None,
     **kwargs: Unpack[ImproveKwargs],
 ) -> ImproveResult:
     """Run the self-improvement loop over a dataset and report what each stage did.
@@ -181,16 +182,17 @@ async def improve(
     The stages are ``cognee.modules.improve.DEFAULT_STAGES``, in order:
     ``feedback_weights``, ``persist_session_qa``, ``persist_agent_traces``,
     ``extract_agent_context``, ``distill_sessions``, ``update_user_preferences``,
-    ``build_truth_subspace``, ``review_conflicts``, ``global_context_index``.
+    ``build_truth_subspace``, ``judge_stored_lessons``, ``review_conflicts``,
+    ``global_context_index``.
     Each stage first *gates* — declines work it cannot do under the current
     settings, with zero LLM calls — and only then runs. That registry is the
     authoritative description of what runs.
 
-    The first seven stages are session-fed and are skipped with
+    The first eight stages are session-fed and are skipped with
     ``no_session_ids`` when no ``session_ids`` were given. Stages named in
     ``IMPROVE_STAGES_DISABLED`` are skipped with ``disabled_by_config``. The
     stages that draft text with an LLM (``extract_agent_context``,
-    ``distill_sessions``, ``review_conflicts``) are skipped with
+    ``distill_sessions``, ``judge_stored_lessons``, ``review_conflicts``) are skipped with
     ``no_llm_configured`` when no usable LLM is configured, so a keyless
     install still bridges sessions and traces into the graph. A run holds the
     dataset's lock from start to finish, like a pipeline run: improves,
@@ -231,6 +233,14 @@ async def improve(
         review_conflicts: Review dated source facts and store their conflicts.
             ``True``/``False`` override ``IMPROVE_REVIEW_CONFLICTS``; ``None``
             (default) follows it (default true). Skipped without an LLM.
+        checkout: The folder of the project's checkout on the machine that runs the
+            stages. With ``DISTILLATION_MODE=coding``, when enola can read it, the
+            lessons of this run are held to the quality gate and stored with stamps
+            of the code they name, and the project's stored lessons are judged by the
+            gate; ``distill_sessions`` then reports the stored and rejected lessons in
+            ``StageResult.lessons``. Without it, or when enola cannot read the folder
+            (a server reads a caller's path only with ``ACCEPT_LOCAL_FILE_PATH=true``),
+            the run is as without the gate.
         **kwargs: Additional options — see ``ImproveKwargs``.
 
     Returns:
@@ -352,6 +362,7 @@ async def improve(
                 build_truth_subspace=build_truth_subspace,
                 review_conflicts=review_conflicts,
                 run_in_background=run_in_background,
+                checkout=checkout,
                 overrides={**kwargs, **(legacy_memify or {})},
             )
             return report(remote_result)
@@ -368,6 +379,7 @@ async def improve(
                 build_global_context_index=resolved_global_context_index,
                 build_truth_subspace=build_truth_subspace,
                 review_conflicts=resolved_review_conflicts,
+                checkout=checkout,
                 overrides=kwargs,
                 legacy_memify=legacy_memify,
             )
@@ -491,6 +503,7 @@ async def _resolve_inputs(
     build_global_context_index: bool,
     build_truth_subspace: bool,
     review_conflicts: bool,
+    checkout: str | None,
     overrides: dict,
     legacy_memify: dict | None = None,
 ) -> ImproveRunInputs:
@@ -553,6 +566,7 @@ async def _resolve_inputs(
         build_global_context_index=build_global_context_index,
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
+        checkout=checkout,
         legacy_memify=legacy_memify,
     )
 
@@ -697,6 +711,7 @@ async def _improve_remotely(
     build_truth_subspace: bool,
     review_conflicts: bool | None,
     run_in_background: bool,
+    checkout: str | None,
     overrides: dict,
 ) -> ImproveResult:
     """Forward every option to the configured server, which runs the same
@@ -714,6 +729,7 @@ async def _improve_remotely(
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
         run_in_background=run_in_background,
+        checkout=checkout,
         **overrides,
     )
     return ImproveResult.from_remote_payload(payload, session_ids)

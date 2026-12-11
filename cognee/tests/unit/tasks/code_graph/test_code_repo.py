@@ -61,13 +61,54 @@ def test_partition_buckets(tmp_path):
     # Prose stays in the document pipeline, individually.
     assert document_names == {"README.md", "notes.txt"}
     # Dotfiles (secrets), caches, and binaries are never ingested — so one
-    # .pyc can no longer abort a directory add.
+    # .pyc can no longer abort a directory add. A cache folder is not walked at
+    # all, so its files are listed nowhere.
     assert skipped_names == {
         ".env",
-        "__pycache__/app.cpython-311.pyc",
         "model.bin",
         "logo-loop.mp4",
     }
+
+
+def test_skipped_folders_are_not_walked_and_the_files_are_the_same(tmp_path, monkeypatch):
+    """``.git``, ``.venv`` and ``node_modules`` can hold more files than the project.
+    They are left out of the walk itself; the covered files and the documents are
+    what a walk of the whole tree gave."""
+    import os
+
+    repo = _make_repo(tmp_path)
+    for folder in (".git/objects", ".venv/lib", "node_modules/pkg", "lib/__pycache__", "lib/dist"):
+        (repo / folder).mkdir(parents=True)
+        (repo / folder / "inside.py").write_text("def inside():\n    pass\n")
+        (repo / folder / "INSIDE.md").write_text("# Inside\n")
+    (repo / "lib" / "notes.md").write_text("# Notes\n")
+    (repo / "linked").symlink_to(repo / "lib", target_is_directory=True)
+    (repo / "linked.py").symlink_to(repo / "app.py")
+    walked = []
+    walk = os.walk
+
+    def watching_walk(directory):
+        for folder, folder_names, file_names in walk(directory):
+            walked.append(Path(folder).relative_to(repo).as_posix())
+            yield folder, folder_names, file_names
+
+    monkeypatch.setattr(os, "walk", watching_walk)
+
+    covered, documents, skipped = partition_repo_files(repo)
+
+    assert sorted(path.relative_to(repo).as_posix() for path in covered) == [
+        "app.py",
+        "lib/util.py",
+        "pyproject.toml",
+    ]
+    assert sorted(path.relative_to(repo).as_posix() for path in documents) == [
+        "README.md",
+        "lib/notes.md",
+        "notes.txt",
+    ]
+    assert sorted(walked) == [".", "lib"]
+    # A symlink is listed as skipped, never followed.
+    assert {"linked", "linked.py"} <= {path.relative_to(repo).as_posix() for path in skipped}
 
 
 def test_lfs_pointers_of_documents_are_skipped(tmp_path):
@@ -171,7 +212,7 @@ async def test_documents_excluded_without_llm_api_key(tmp_path, monkeypatch):
 
     assert manifest_item.system_metadata["source"] == "code_repo"
     assert documents == []
-    assert skip_count == 6  # .env, pyc, bin, mp4 + README.md + notes.txt
+    assert skip_count == 5  # .env, bin, mp4 + README.md + notes.txt
 
 
 @pytest.mark.asyncio
@@ -189,7 +230,7 @@ async def test_documents_kept_with_llm_api_key(tmp_path, monkeypatch):
     _manifest_item, documents, skip_count = await resolve_code_repository(repo)
 
     assert {path.name for path in documents} == {"README.md", "notes.txt"}
-    assert skip_count == 4
+    assert skip_count == 3
 
 
 @pytest.mark.asyncio

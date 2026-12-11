@@ -36,6 +36,7 @@ shallow clone (``resolve_code_repository_url``): the clone directory is the
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -154,10 +155,6 @@ def detect_code_project(directory: Path) -> bool:
     return any((directory / marker).exists() for marker in PROJECT_MARKERS)
 
 
-def _is_skipped_path(relative_path: Path) -> bool:
-    return any(part in SKIP_DIRS or part.startswith(".") for part in relative_path.parts)
-
-
 # Git LFS leaves a file it did not download as a small pointer (spec: under
 # 1024 bytes; a version line, optional ext lines, then oid and size). cognee runs
 # git with LFS downloads off, so a repository's LFS documents arrive as pointers;
@@ -198,38 +195,65 @@ def _document_extensions() -> frozenset:
     return frozenset(extensions - SUPPORTED_CODE_EXTENSIONS)
 
 
+def walk_repo_files(
+    directory: Path, hidden_names: frozenset[str] = frozenset()
+) -> tuple[list[Path], list[Path]]:
+    """Walk a project tree without entering the folders that are never ingested.
+
+    Returns ``(files, skipped)``, each in path order. ``files`` are the regular
+    files outside skipped folders. ``skipped`` are the symlinks and the files with
+    a hidden name. A folder in ``SKIP_DIRS`` or with a hidden name is not listed at
+    all, so ``.git``, ``.venv`` and ``node_modules`` cost nothing. ``hidden_names``
+    are the hidden folders and files a caller still wants (``.github``).
+    """
+
+    def hidden(name: str) -> bool:
+        return name.startswith(".") and name not in hidden_names
+
+    files: list[Path] = []
+    skipped: list[Path] = []
+    for folder, folder_names, file_names in os.walk(directory):
+        folder_path = Path(folder)
+        kept_folders = []
+        for name in folder_names:
+            if (folder_path / name).is_symlink():
+                skipped.append(folder_path / name)
+            elif name not in SKIP_DIRS and not hidden(name):
+                kept_folders.append(name)
+        folder_names[:] = kept_folders
+        for name in file_names:
+            file_path = folder_path / name
+            # is_file() follows symlinks, and a later read would then pull the
+            # TARGET's contents in. A repo (cloned or local) containing
+            # 'creds.py -> ~/.aws/credentials' would otherwise be indexed verbatim.
+            # Clones are written with core.symlinks=false, so this covers local paths
+            # and any pre-existing clone made before that landed.
+            if file_path.is_symlink() or hidden(name):
+                skipped.append(file_path)
+            elif file_path.is_file():
+                files.append(file_path)
+    return sorted(files), sorted(skipped)
+
+
 def partition_repo_files(directory: Path) -> tuple[list[Path], list[Path], list[Path]]:
     """Partition a project tree into (covered, documents, skipped) files.
 
     covered: source files + project manifests — represented by the single
     repo item and consumed by enola. documents: files whose extension a
     non-code loader claims — emitted individually so their content stays in
-    the document pipeline. skipped: hidden files/dirs, build junk,
-    unclaimed extensions (binaries) and Git LFS pointers of documents that were
-    not downloaded — never ingested, so one .pyc cannot abort the add.
+    the document pipeline. skipped: symlinks, hidden files, unclaimed extensions
+    (binaries) and Git LFS pointers of documents that were not downloaded — never
+    ingested, so one .pyc cannot abort the add. Hidden folders and build junk
+    (``SKIP_DIRS``) are not walked, so their files are not listed anywhere.
     """
     from cognee.infrastructure.loaders.core.code_loader import SUPPORTED_CODE_EXTENSIONS
 
     document_extensions = _document_extensions()
     covered: list[Path] = []
     documents: list[Path] = []
-    skipped: list[Path] = []
+    files, skipped = walk_repo_files(directory)
 
-    for file_path in sorted(directory.rglob("*")):
-        # is_file() follows symlinks, and read_bytes() below would then pull the
-        # TARGET's contents into the manifest. A repo (cloned or local) containing
-        # 'creds.py -> ~/.aws/credentials' would otherwise be indexed verbatim.
-        # Clones are written with core.symlinks=false, so this covers local paths
-        # and any pre-existing clone made before that landed.
-        if file_path.is_symlink():
-            skipped.append(file_path)
-            continue
-        if not file_path.is_file():
-            continue
-        relative = file_path.relative_to(directory)
-        if _is_skipped_path(relative):
-            skipped.append(file_path)
-            continue
+    for file_path in files:
         extension = file_path.suffix.lstrip(".").lower()
         if extension in SUPPORTED_CODE_EXTENSIONS or file_path.name in PROJECT_MANIFEST_FILES:
             covered.append(file_path)
@@ -240,7 +264,7 @@ def partition_repo_files(directory: Path) -> tuple[list[Path], list[Path], list[
         else:
             skipped.append(file_path)
 
-    return covered, documents, skipped
+    return covered, documents, sorted(skipped)
 
 
 def build_repo_manifest(directory: Path, covered: list[Path]) -> str:
@@ -474,8 +498,13 @@ async def extract_code_repo_graph(
     snapshot. This reads the same tag back off the manifest row's
     external_metadata (identical shape to classify_documents) and passes it
     down so every code node -- CodeRepository included -- carries it too.
+
+    Once a repository is indexed, its first lessons start as a background
+    operation of their own (``first_lessons.start_first_lessons``, coding
+    distillation only); this task does not wait for them.
     """
     from cognee.infrastructure.files.utils.open_data_file import open_data_file
+    from cognee.modules.session_distillation.first_lessons import start_first_lessons
     from cognee.tasks.code_graph.cluster import load_dataset_cluster
     from cognee.tasks.code_graph.extract_code_graph import load_code_graph
 
@@ -497,17 +526,16 @@ async def extract_code_repo_graph(
                 "its current location."
             )
 
-        if await load_dataset_cluster(ctx, batch_size=code_graph_batch_size):
-            continue
+        if not await load_dataset_cluster(ctx, batch_size=code_graph_batch_size):
+            await load_code_graph(
+                repo_path=repo_path,
+                ctx=ctx,
+                node_set=code_repo_node_set(data_item),
+                batch_size=code_graph_batch_size,
+            )
+            logger.info("Code repo graph extracted for %s (%s).", repo_path, data_item.id)
 
-        await load_code_graph(
-            repo_path=repo_path,
-            ctx=ctx,
-            node_set=code_repo_node_set(data_item),
-            batch_size=code_graph_batch_size,
-        )
-
-        logger.info("Code repo graph extracted for %s (%s).", repo_path, data_item.id)
+        start_first_lessons(data_item, getattr(ctx, "dataset", None), getattr(ctx, "user", None))
 
     return data_documents
 

@@ -189,6 +189,11 @@ _IMPROVE_STAGE_DESCRIPTORS: dict[str, dict[str, Any]] = {
             {"effect": "modifies", "target_type": "DocumentChunk", "property": "truth_alignment"},
         ],
     },
+    "judge_stored_lessons": {
+        "label": "judge stored lessons",
+        "summary": "Marks a project's stored coding lessons as passed or failed by the quality gate.",
+        "effects": [],
+    },
     "review_conflicts": {
         "label": "review conflicts",
         "summary": "Reviews dated source facts and stores conflicts.",

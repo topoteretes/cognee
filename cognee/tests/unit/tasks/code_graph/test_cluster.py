@@ -470,6 +470,27 @@ async def test_refresh_keeps_going_when_one_member_fails(refresh_env):
 
 
 @pytest.mark.asyncio
+async def test_refresh_starts_first_lessons_for_each_repository_it_built(refresh_env, monkeypatch):
+    """``remember(content_type="code")``, the plugins' route, builds the graph here, so
+    it starts first lessons as the cognify CODE_REPO route does; a repository whose
+    run failed gets none."""
+    from cognee.modules.session_distillation import first_lessons
+
+    env = refresh_env
+    env.pipeline.side_effect = [RuntimeError("enola crashed"), None]
+    started = []
+    monkeypatch.setattr(
+        first_lessons,
+        "start_first_lessons",
+        lambda row, dataset, user: started.append((row, dataset, user)),
+    )
+
+    await refresh_dataset_code_graph(env.dataset, env.user)
+
+    assert started == [(env.ui_row, env.dataset, env.user)]
+
+
+@pytest.mark.asyncio
 async def test_refresh_without_a_cluster_runs_each_repository_unscoped(refresh_env):
     env = refresh_env
     env.snapshot_mock.return_value = None

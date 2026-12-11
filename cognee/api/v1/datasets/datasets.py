@@ -428,6 +428,80 @@ class datasets:
         return await has_dataset_data(dataset.id)
 
     @staticmethod
+    async def lessons(
+        dataset_id: UUID,
+        project_node_sets: list[str],
+        *,
+        query: str | None = None,
+        checkout: str | None = None,
+        git_branch: str | None = None,
+        include_failed: bool = False,
+        projects: str = "all",
+        only_unstamped_from_other_projects: bool = False,
+        file: str | None = None,
+        max_distance: float | None = None,
+        limit: int | None = None,
+        user: User | None = None,
+    ) -> dict:
+        """The coding lessons and open to-do items of one project of a dataset.
+
+        The lessons are the ones coding distillation stored (``DISTILLATION_MODE=coding``).
+        ``project_node_sets`` is the project the sessions were pinned to (``[]`` for
+        none). Without ``query`` the project's lessons come back most used first; with
+        ``query`` every lesson of the dataset comes back nearest first, each with its
+        ``distance``; ``projects`` (``all``, ``own`` or ``others``),
+        ``only_unstamped_from_other_projects`` and ``max_distance`` narrow a query.
+        ``file`` keeps the lessons with a stamp on that file and ``limit`` returns at
+        most that many. ``checkout`` is the folder of the project's checkout on this
+        machine: when enola can read it, each lesson of the project says whether the
+        code it names changed. Requires read access and always runs locally; a
+        dataset that does not exist or that the user may not read raises
+        ``PermissionDeniedError``. The answer is described on
+        ``cognee.modules.session_distillation.lessons.read_lessons``.
+        """
+        from cognee.modules.session_distillation.lessons import read_lessons
+
+        if not user:
+            user = await get_default_user()
+
+        dataset = await get_authorized_dataset(user, dataset_id)
+
+        return await read_lessons(
+            dataset,
+            project_node_sets,
+            query=query,
+            checkout=checkout,
+            git_branch=git_branch,
+            include_failed=include_failed,
+            projects=projects,
+            only_unstamped_from_other_projects=only_unstamped_from_other_projects,
+            file=file,
+            max_distance=max_distance,
+            limit=limit,
+        )
+
+    @staticmethod
+    async def increase_lesson_use(
+        dataset_id: UUID, lesson_ids: list[UUID | str], user: User | None = None
+    ) -> dict:
+        """Add one use to each named coding lesson of a dataset.
+
+        A client calls it when it showed the lessons to its agent; ``lessons()``
+        returns a project's lessons most used first. Requires write access and always
+        runs locally; a dataset that does not exist or that the user may not write to
+        raises ``PermissionDeniedError``. Returns ``{"increased": [ids], "unknown":
+        [ids]}``, where ``unknown`` are the ids that are not lessons of the dataset.
+        """
+        from cognee.modules.session_distillation.lessons import increase_use_counts
+
+        if not user:
+            user = await get_default_user()
+
+        dataset = await get_authorized_dataset(user, dataset_id, "write")
+
+        return await increase_use_counts(dataset.id, lesson_ids)
+
+    @staticmethod
     async def get_status(dataset_ids: list[UUID], pipeline_names: list[str] | None = None) -> dict:
         """Status of each dataset's latest pipeline run, keyed by dataset id string.
 

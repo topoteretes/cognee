@@ -39,6 +39,16 @@ _removals = 0
 _scope: ContextVar[Counter[str] | None] = ContextVar("stored_file_claims", default=None)
 
 
+def leave_claim_scope() -> None:
+    """Leave the claim scope the current context inherited.
+
+    For a background task that outlives the block it was started in
+    (``background_tasks.start_detached_background_task``): a claim made in the
+    inherited scope after that block ended would never be released.
+    """
+    _scope.set(None)
+
+
 @asynccontextmanager
 async def holding_stored_files() -> AsyncIterator[None]:
     """Claim the files stored inside this block until it ends.

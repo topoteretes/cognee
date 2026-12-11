@@ -104,7 +104,9 @@ async def test_feedback_weights_passes_resolved_id_and_alpha(monkeypatch):
 
 
 def _distilled(status="completed"):
-    return types.SimpleNamespace(status=status, documents=["lesson"], uncurated_entries=0)
+    return types.SimpleNamespace(
+        status=status, documents=["lesson"], uncurated_entries=0, stored=[], rejected=[]
+    )
 
 
 @pytest.mark.asyncio
@@ -138,6 +140,120 @@ async def test_distill_continues_past_an_ordinary_session_failure(monkeypatch):
     assert result.status == "errored"
     assert not result.budget_exhausted
     assert result.counts["sessions_completed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_distill_passes_the_checkout_and_reports_the_lessons_in_coding_mode(monkeypatch):
+    """SDK-2023: the stage hands the run's checkout to each session and gathers the
+    stored and rejected lessons, also from a session whose calls partly failed."""
+    from cognee.modules.improve.result import LESSONS_RUN_INFO_KEY
+    from cognee.modules.session_distillation.distill import DistillationCallsFailedError
+
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    stored = {"data_id": "d-1", "statement": "Use `x`.", "lesson_type": "other"}
+    rejected = {"statement": "verify database credentials", "reason": "names_nothing"}
+    first = types.SimpleNamespace(
+        status="completed", documents=["doc"], uncurated_entries=0, stored=[stored], rejected=[]
+    )
+    partly_failed = DistillationCallsFailedError("one writer call failed", [], [rejected])
+    distill = AsyncMock(side_effect=[first, partly_failed])
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+    summary_mod = importlib.import_module("cognee.modules.session_distillation.summary")
+    monkeypatch.setattr(summary_mod, "publish_session_summary", AsyncMock(return_value=True))
+    inputs = _inputs(
+        session_ids=("a", "b"),
+        config=ImproveConfig(distillation_mode="coding"),
+        checkout="/work/shop",
+    )
+
+    gate_mod = importlib.import_module("cognee.modules.session_distillation.lesson_gate")
+    gate = object()
+    open_gate = AsyncMock(return_value=gate)
+    monkeypatch.setattr(gate_mod, "open_gate", open_gate)
+
+    result = await DistillSessionsStage().run(inputs)
+
+    # The gate reads the whole checkout, so one run opens it once for all its sessions.
+    open_gate.assert_awaited_once_with("/work/shop")
+    assert [call.kwargs["gate"] for call in distill.await_args_list] == [gate, gate]
+    assert result.lessons == {
+        "stored": [{"session_id": "a", **stored}],
+        "rejected": [{"session_id": "b", **rejected}],
+    }
+    assert result.run_info_stamp == {LESSONS_RUN_INFO_KEY: result.lessons}
+
+    # Outside coding distillation no gate is opened, also when a checkout is given.
+    distill.side_effect = [first]
+    plain = await DistillSessionsStage().run(_inputs(checkout="/work/shop"))
+    assert plain.lessons is None and plain.run_info_stamp is None
+    assert distill.await_args.kwargs["gate"] is None
+    open_gate.assert_awaited_once()
+
+
+# --- judge stored lessons (SDK-2023) ---------------------------------------
+
+
+def test_judging_stored_lessons_needs_coding_mode_a_checkout_and_an_llm(monkeypatch):
+    from cognee.modules.improve import stages as stages_module
+    from cognee.modules.improve.result import (
+        REASON_NO_CHECKOUT,
+        REASON_NOT_CODING_DISTILLATION,
+    )
+    from cognee.modules.improve.stages import REASON_NO_LLM_CONFIGURED, JudgeStoredLessonsStage
+
+    coding = ImproveConfig(distillation_mode="coding")
+    stage = JudgeStoredLessonsStage()
+    monkeypatch.setattr(stages_module, "llm_available", lambda: True)
+    assert stage.gate(_inputs(checkout="/work/shop")) == REASON_NOT_CODING_DISTILLATION
+    assert stage.gate(_inputs(config=coding)) == REASON_NO_CHECKOUT
+    assert stage.gate(_inputs(config=coding, checkout="/work/shop")) is None
+    monkeypatch.setattr(stages_module, "llm_available", lambda: False)
+    assert stage.gate(_inputs(config=coding, checkout="/work/shop")) == REASON_NO_LLM_CONFIGURED
+    assert evaluate_gate(stage, _inputs(session_ids=(), config=coding)) == REASON_NO_SESSION_IDS
+
+
+@pytest.mark.asyncio
+async def test_judging_stored_lessons_reports_its_counts_or_why_it_skipped(monkeypatch):
+    from cognee.modules.improve.stages import JudgeStoredLessonsStage
+
+    stored_mod = importlib.import_module("cognee.modules.session_distillation.stored_lessons")
+    judge = AsyncMock(return_value={"passed": 2, "failed": 1, "errors": 0})
+    monkeypatch.setattr(stored_mod, "judge_stored_lessons", judge)
+    inputs = _inputs(
+        session_ids=("a",), config=ImproveConfig(distillation_mode="coding"), checkout="/work/shop"
+    )
+
+    gate_mod = importlib.import_module("cognee.modules.session_distillation.lesson_gate")
+    gate = object()
+    open_gate = AsyncMock(return_value=gate)
+    monkeypatch.setattr(gate_mod, "open_gate", open_gate)
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    distill = AsyncMock(
+        return_value=types.SimpleNamespace(
+            status="no_new_entries", documents=[], uncurated_entries=0, stored=[], rejected=[]
+        )
+    )
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+    summary_mod = importlib.import_module("cognee.modules.session_distillation.summary")
+    monkeypatch.setattr(summary_mod, "publish_session_summary", AsyncMock(return_value=False))
+
+    await DistillSessionsStage().run(inputs)
+    result = await JudgeStoredLessonsStage().run(inputs)
+
+    assert judge.await_args.args == (inputs.dataset_id, inputs.user, ["a"], gate)
+    # The stage uses the gate the distillation stage of the same run opened.
+    open_gate.assert_awaited_once_with("/work/shop")
+    assert distill.await_args.kwargs["gate"] is gate
+    assert result.status == "completed"
+    assert result.counts == {"passed": 2, "failed": 1, "errors": 0}
+
+    judge.return_value = {"skipped": "enola_unavailable"}
+    skipped = await JudgeStoredLessonsStage().run(inputs)
+    assert skipped.status == "skipped" and skipped.reason == "enola_unavailable"
+
+    judge.side_effect = RuntimeError("database down")
+    errored = await JudgeStoredLessonsStage().run(inputs)
+    assert errored.status == "errored" and "database down" in errored.error
 
 
 # --- stage 6 ---------------------------------------------------------------
