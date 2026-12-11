@@ -1,6 +1,11 @@
 from fastapi import status
 
-from cognee.exceptions import CogneeConfigurationError, CogneeSystemError, CogneeValidationError
+from cognee.exceptions import (
+    CogneeConfigurationError,
+    CogneeSystemError,
+    CogneeTransientError,
+    CogneeValidationError,
+)
 
 
 class S3FileSystemNotFoundError(CogneeSystemError):
@@ -48,6 +53,24 @@ class UnsupportedDBProviderError(CogneeConfigurationError):
                 'extra: pip install "cognee[postgres]"); dlt ingestion writes to the same '
                 "relational database cognee uses."
             ),
+        )
+
+
+class DLTSyncInProgressError(CogneeTransientError):
+    """A dlt run is staging into the dataset, so its staging copy cannot be dropped now."""
+
+    def __init__(
+        self,
+        message: str = "A sync is running on this dataset.",
+        name: str = "DLTSyncInProgressError",
+        status_code: int = status.HTTP_409_CONFLICT,
+    ):
+        super().__init__(
+            message,
+            name,
+            status_code,
+            log_level="WARNING",
+            remediation="Delete the dataset again once the sync has finished.",
         )
 
 

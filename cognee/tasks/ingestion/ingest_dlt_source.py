@@ -39,6 +39,7 @@ from cognee.tasks.ingestion.dlt_utils import (
 )
 from cognee.tasks.ingestion.exceptions.exceptions import (
     DLTIngestionError,
+    DLTSyncInProgressError,
     InvalidDLTArgumentError,
     UnsupportedDBProviderError,
 )
@@ -1189,9 +1190,13 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
     directory of every pipeline that loaded into it (state, schemas and completed load
     packages, which hold the rendered text of every row). A later sync would read the
     staged rows back. Taken under the dataset's staging lock, so no dlt run is mid-write.
-    A dataset no dlt source wrote into has none of these, and nothing is deleted.
+    A dataset no dlt source wrote into has none of these, and nothing is deleted: on
+    Postgres no maintenance connection is opened for it.
 
-    Waits only for work on this dataset, never for another dataset's load.
+    Never waits. A dlt run on this dataset holds its staging lock for the whole walk, which
+    a connector's provider can stretch to many minutes, and the callers hold the dataset's
+    lock and queue slot: ``DLTSyncInProgressError`` is raised instead, and the delete can
+    be tried again. Another dataset's load is not waited for either.
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
@@ -1208,15 +1213,21 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
 
     db_name = dlt_staging_db_name(dataset_id)
     relational_config = get_relational_config()
-    async with _staging_lock(f"dataset:{db_name}"):
+    dataset_staging = _staging_lock(f"dataset:{db_name}")
+    if not dataset_staging.try_acquire():
+        raise DLTSyncInProgressError(
+            message=f"A sync is running on dataset {dataset_id}, so it cannot be deleted now."
+        )
+    try:
         if relational_config.db_provider == "postgres":
-            await drop_pg_database_if_exists(
-                db_name=db_name,
-                host=relational_config.db_host,
-                port=relational_config.db_port,
-                username=relational_config.db_username,
-                password=relational_config.db_password,
-            )
+            if await _pg_staging_exists(db_name):
+                await drop_pg_database_if_exists(
+                    db_name=db_name,
+                    host=relational_config.db_host,
+                    port=relational_config.db_port,
+                    username=relational_config.db_username,
+                    password=relational_config.db_password,
+                )
             staging_dir = None
         else:
             staging_dir = relational_config.db_path
@@ -1229,6 +1240,22 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
                 await asyncio.to_thread(_delete_pipeline_dirs, db_name, unscoped=True)
             finally:
                 unscoped_pipeline.release()
+    finally:
+        dataset_staging.release()
+
+
+async def _pg_staging_exists(db_name: str) -> bool:
+    """Whether the staging database exists, asked of the relational database cognee is
+    already connected to. Dropping needs a connection to the server's ``postgres``
+    database, which a role or pooler limited to cognee's own database cannot open."""
+    from cognee.infrastructure.databases.relational import get_relational_engine
+
+    async with get_relational_engine().engine.connect() as connection:
+        return bool(
+            await connection.scalar(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": db_name}
+            )
+        )
 
 
 def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
