@@ -38,6 +38,7 @@ from cognee.api.v1.cognify.routers import get_cognify_router
 from cognee.api.v1.conflicts.routers import get_conflicts_router
 from cognee.api.v1.datasets.routers import get_datasets_router
 from cognee.api.v1.delete.routers import get_delete_router
+from cognee.api.v1.enola.routers import get_enola_router
 from cognee.api.v1.forget.routers import get_forget_router
 from cognee.api.v1.health.routers import get_health_router
 from cognee.api.v1.improve.routers import get_improve_router
@@ -208,6 +209,12 @@ async def lifespan(app: FastAPI):
     from cognee.shared.utils import flush_telemetry
 
     await flush_telemetry()
+
+    # stop() cancels the loads and refreshes of enola_serve and terminates every enola
+    # process, which then ends at once and drops an index that it has not finished.
+    from cognee.tasks.code_graph import enola_serve
+
+    await enola_serve.stop()
 
 
 app = FastAPI(debug=app_environment != "prod", lifespan=lifespan)
@@ -455,6 +462,7 @@ app.include_router(get_provenance_router(), prefix="/api/v1/provenance", tags=["
 
 app.include_router(get_skills_router(), prefix="/api/v1/skills", tags=["skills"])
 app.include_router(get_proposals_router(), prefix="/api/v1/proposals", tags=["skills"])
+app.include_router(get_enola_router(), prefix="/api/v1/enola", tags=["enola"])
 
 app.include_router(
     get_configuration_router(),
