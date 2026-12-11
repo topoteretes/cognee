@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from cognee.api.v1.health.setup import (
     _llm_config_info,
     _remediation_for,
     _safe_error,
+    _superseded_by,
 )
 from cognee.modules.operations.scrub_error import scrub_error_message
 
@@ -41,6 +43,68 @@ def test_remediation_mentions_next_step():
 def test_remediation_distinguishes_rate_limit_and_overload_from_connection():
     assert "rate limit" in _remediation_for("llm_provider", "429 quota exceeded").lower()
     assert "overloaded" in _remediation_for("llm_provider", "503 UNAVAILABLE").lower()
+
+
+def test_superseded_by_marks_failure_after_older_success():
+    failure = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    success = failure + timedelta(hours=1)
+    dataset_id = uuid4()
+
+    superseded_at = _superseded_by(
+        failure,
+        "cognify",
+        "cognify",
+        dataset_id,
+        {("cognify", "cognify", dataset_id): success},
+    )
+
+    assert superseded_at == success
+
+
+def test_superseded_by_ignores_success_before_or_for_other_operation():
+    failure = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    dataset_id = uuid4()
+
+    assert _superseded_by(
+        failure,
+        "cognify",
+        "cognify",
+        dataset_id,
+        {("cognify", "cognify", dataset_id): failure - timedelta(hours=1)},
+    ) is None
+    assert _superseded_by(
+        failure,
+        "cognify",
+        "cognify",
+        dataset_id,
+        {("remember", "add", dataset_id): failure + timedelta(hours=1)},
+    ) is None
+
+
+def test_superseded_by_normalizes_naive_database_timestamp():
+    failure = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    success = datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    dataset_id = uuid4()
+
+    assert _superseded_by(
+        failure,
+        "cognify",
+        "cognify",
+        dataset_id,
+        {("cognify", "cognify", dataset_id): success},
+    ) == success.replace(tzinfo=timezone.utc)
+
+
+def test_superseded_by_ignores_success_for_another_dataset():
+    failure = datetime(2026, 12, 10, tzinfo=timezone.utc)
+
+    assert _superseded_by(
+        failure,
+        "cognify",
+        "cognify",
+        uuid4(),
+        {("cognify", "cognify", uuid4()): failure + timedelta(hours=1)},
+    ) is None
 
 
 def test_setup_router_registers_literal_end_to_end_before_component():

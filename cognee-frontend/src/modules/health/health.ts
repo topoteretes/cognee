@@ -75,7 +75,16 @@ export type SetupHealthReport = {
     last_cognify?: { timestamp?: string | null; dataset_id?: string | null; pipeline_name?: string; status?: string } | null;
     last_search?: { timestamp?: string | null; query_type?: string; dataset_id?: string | null } | null;
   };
-  recent_errors: Array<{ timestamp?: string | null; component: string; operation?: string | null; error: string; remediation?: string | null }>;
+  recent_errors: Array<{
+    timestamp?: string | null;
+    component: string;
+    operation?: string | null;
+    error: string;
+    remediation?: string | null;
+    superseded?: boolean;
+    superseded_at?: string | null;
+    status?: string | null;
+  }>;
   capabilities: string[];
 };
 

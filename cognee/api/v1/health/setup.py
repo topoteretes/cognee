@@ -10,10 +10,10 @@ import time
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, func, or_, select
 
 from cognee.api.v1.health.health import ComponentHealth, HealthStatus, health_checker
 from cognee.infrastructure.databases.graph import get_graph_config
@@ -119,6 +119,10 @@ class RecentErrorInfo(BaseModel):
     operation: str | None = None
     error: str
     remediation: str | None = None
+    # A later successful run of the same pipeline/operation means this failure
+    # no longer reflects the current setup; it is kept as history.
+    superseded: bool = False
+    superseded_at: str | None = None
 
 
 class SetupHealthReport(BaseModel):
@@ -584,6 +588,42 @@ async def _dataset_status(user: User) -> DatasetStatusInfo:
     )
 
 
+def _superseded_by(
+    created_at: datetime | None,
+    pipeline_name: str | None,
+    operation_name: str | None,
+    dataset_id: UUID | None,
+    latest_success: dict[tuple[str | None, str | None, UUID | None], datetime],
+) -> datetime | None:
+    """Latest successful run that came after this failure, if any.
+
+    Matched by pipeline name or operation name: success of the same pipeline is
+    the evidence that the failing path works now.
+    """
+    if created_at is None:
+        return None
+
+    def comparable(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    failure_at = comparable(created_at)
+    later = [
+        completed_at
+        for (name, operation, successful_dataset_id), completed_at in latest_success.items()
+        if successful_dataset_id == dataset_id
+        and (
+            (pipeline_name and name == pipeline_name)
+            or (operation_name and operation == operation_name)
+        )
+    ]
+    if not later:
+        return None
+    completed_at = max(comparable(value) for value in later)
+    return completed_at if completed_at > failure_at else None
+
+
 async def _recent_errors(user: User, limit: int = 10) -> list[RecentErrorInfo]:
     errors: list[RecentErrorInfo] = []
     try:
@@ -600,9 +640,47 @@ async def _recent_errors(user: User, limit: int = 10) -> list[RecentErrorInfo]:
                 .limit(limit)
             )
             rows = (await session.execute(q)).scalars().all()
+
+            latest_success: dict[tuple[str | None, str | None, UUID | None], datetime] = {}
+            names = {row.pipeline_name for row in rows if row.pipeline_name}
+            operations = {row.operation_name for row in rows if row.operation_name}
+            if names or operations:
+                q_success = (
+                    select(
+                        PipelineRun.pipeline_name,
+                        PipelineRun.operation_name,
+                        PipelineRun.dataset_id,
+                        func.max(func.coalesce(PipelineRun.ended_at, PipelineRun.created_at)),
+                    )
+                    .filter(
+                        PipelineRun.user_id == user.id,
+                        PipelineRun.status == PipelineRunStatus.DATASET_PROCESSING_COMPLETED,
+                        or_(
+                            PipelineRun.pipeline_name.in_(names),
+                            PipelineRun.operation_name.in_(operations),
+                        ),
+                    )
+                    .group_by(
+                        PipelineRun.pipeline_name,
+                        PipelineRun.operation_name,
+                        PipelineRun.dataset_id,
+                    )
+                )
+                for name, operation, dataset_id, completed_at in (
+                    await session.execute(q_success)
+                ).all():
+                    latest_success[(name, operation, dataset_id)] = completed_at
+
             for row in rows:
                 msg = scrub_error_message(row.error_message) or "Pipeline run failed."
                 component = row.pipeline_name or row.operation_name or "pipeline"
+                superseded_at = _superseded_by(
+                    row.created_at,
+                    row.pipeline_name,
+                    row.operation_name,
+                    row.dataset_id,
+                    latest_success,
+                )
                 errors.append(
                     RecentErrorInfo(
                         timestamp=row.created_at.isoformat() if row.created_at else None,
@@ -610,6 +688,8 @@ async def _recent_errors(user: User, limit: int = 10) -> list[RecentErrorInfo]:
                         operation=row.operation_name or row.pipeline_name,
                         error=msg,
                         remediation=_remediation_for(component, msg),
+                        superseded=superseded_at is not None,
+                        superseded_at=superseded_at.isoformat() if superseded_at else None,
                     )
                 )
     except Exception:

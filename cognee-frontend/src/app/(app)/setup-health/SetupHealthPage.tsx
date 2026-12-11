@@ -23,6 +23,9 @@ function badge(status?: string | boolean | null) {
   if (["degraded", "warning"].includes(v)) {
     return { label: String(s), color: "#F59E0B", bg: "rgba(245,158,11,0.14)", border: "rgba(245,158,11,0.35)" };
   }
+  if (v === "superseded") {
+    return { label: "Superseded", color: "#F59E0B", bg: "rgba(245,158,11,0.14)", border: "rgba(245,158,11,0.35)" };
+  }
   if (["unhealthy", "not ready", "fail", "error", "false"].includes(v)) {
     return { label: String(s), color: "#FF8A8A", bg: "rgba(239,68,68,0.15)", border: "rgba(239,68,68,0.35)" };
   }
@@ -39,6 +42,12 @@ function fmtTime(v?: string | null) {
   const d = new Date(v);
   if (Number.isNaN(d.getTime())) return v;
   return d.toLocaleString();
+}
+
+export function isSupersededError(error: { superseded?: boolean; superseded_at?: string | null; status?: string | null }) {
+  return error.superseded === true
+    || Boolean(error.superseded_at)
+    || error.status?.toLowerCase() === "superseded";
 }
 
 // "Endpoint configured" and "API key configured" are facts, not health checks:
@@ -304,16 +313,32 @@ export default function SetupHealthPage() {
           <p className={styles.subtitle} style={{ marginTop: 8 }}>No recent errors recorded.</p>
         ) : (
           <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }}>
-            {report.recent_errors.map((err, i) => (
-              <div key={i} style={{ border: "1px solid rgba(220,38,38,0.25)", background: "rgba(220,38,38,0.08)", borderRadius: 8, padding: 10 }}>
+            {report.recent_errors.map((err, i) => {
+              const superseded = isSupersededError(err);
+              return (
+              <div key={i} style={{
+                border: superseded ? "1px solid rgba(245,158,11,0.25)" : "1px solid rgba(220,38,38,0.25)",
+                background: superseded ? "rgba(245,158,11,0.08)" : "rgba(220,38,38,0.08)",
+                borderRadius: 8,
+                padding: 10,
+              }}>
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                   <strong style={{ fontSize: 13, color: "#edecea" }}>{err.component}{err.operation ? ` / ${err.operation}` : ""}</strong>
-                  <span style={{ fontSize: 12, color: "rgba(237,236,234,0.6)" }}>{fmtTime(err.timestamp)}</span>
+                  <span style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12, color: "rgba(237,236,234,0.6)" }}>
+                    {superseded ? <StatusPill value="superseded" /> : null}
+                    <span>{fmtTime(err.timestamp)}</span>
+                  </span>
                 </div>
-                <div style={{ fontSize: 13, marginTop: 6, color: "#fca5a5" }}>{err.error}</div>
+                <div style={{ fontSize: 13, marginTop: 6, color: superseded ? "rgba(237,236,234,0.75)" : "#fca5a5" }}>{err.error}</div>
+                {err.superseded_at ? (
+                  <div style={{ fontSize: 12, marginTop: 6, color: "rgba(237,236,234,0.6)" }}>
+                    Superseded by a successful run at {fmtTime(err.superseded_at)}
+                  </div>
+                ) : null}
                 {err.remediation ? <div style={{ fontSize: 12, marginTop: 6, color: "rgba(237,236,234,0.75)" }}><strong>Remediation:</strong> {err.remediation}</div> : null}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
