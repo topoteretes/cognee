@@ -41,6 +41,19 @@ function fmtTime(v?: string | null) {
   return d.toLocaleString();
 }
 
+// "Endpoint configured" and "API key configured" are facts, not health checks:
+// a hosted provider uses its SDK default endpoint when none is set, and a local
+// embedding model needs no key. Absence is neutral here; config validity is
+// reported by its own row, so do not turn a normal default into a red badge.
+const LOCAL_LLM_PROVIDERS = new Set(["ollama", "llama_cpp", "mcp-sampling"]);
+const LOCAL_EMBEDDING_PROVIDERS = new Set(["fastembed", "ollama", "llama_cpp"]);
+
+function ConfiguredValue({ configured, absent }: { configured?: boolean | null; absent: string }) {
+  return configured
+    ? <span style={{ color: "#22C55E" }}>Configured</span>
+    : <span style={{ color: "rgba(237,236,234,0.55)" }}>{absent}</span>;
+}
+
 // The report leaves LLM/embedding connectivity "degraded" because it does not
 // call the provider on page load. Once "Test connection" has run, that result is
 // the live connectivity: show it instead of the stale "not checked" state.
@@ -139,6 +152,12 @@ export default function SetupHealthPage() {
 
   const llmLive = liveState(report?.llm.connectivity, componentResults["llm_provider"]);
   const embeddingLive = liveState(report?.embedding.connectivity, componentResults["embedding_service"]);
+  const llmKeyAbsent = LOCAL_LLM_PROVIDERS.has((report?.llm.provider || "").toLowerCase())
+    ? "Not required (local provider)"
+    : "Not set";
+  const embeddingKeyAbsent = LOCAL_EMBEDDING_PROVIDERS.has((report?.embedding.provider || "").toLowerCase())
+    ? "Not required (local model)"
+    : "Not set";
 
   const componentCards = useMemo(() => {
     if (!report) return [];
@@ -181,8 +200,8 @@ export default function SetupHealthPage() {
           <Row label="Provider" value={report?.llm.provider || "unknown"} />
           <Row label="Model" value={report?.llm.model || "unknown"} />
           <Row label="Endpoint type" value={report?.llm.endpoint_type || "unknown"} />
-          <Row label="Endpoint configured" value={<StatusPill value={!!report?.llm.endpoint_configured} />} />
-          <Row label="API key configured" value={<StatusPill value={!!report?.llm.api_key_configured} />} />
+          <Row label="Endpoint configured" value={<ConfiguredValue configured={report?.llm.endpoint_configured} absent="Using provider default" />} />
+          <Row label="API key configured" value={<ConfiguredValue configured={report?.llm.api_key_configured} absent={llmKeyAbsent} />} />
           <Row label="Config valid" value={<StatusPill value={!!report?.llm.config.valid} />} />
           <Row label="Live connectivity" value={<StatusPill value={llmLive.status} />} />
           <p className={styles.subtitle} style={{ marginTop: 8 }}>{report?.llm.config.details}</p>
@@ -193,8 +212,8 @@ export default function SetupHealthPage() {
           <Row label="Model" value={report?.embedding.model || "unknown"} />
           <Row label="Vector dimension" value={report?.embedding.vector_dimension ?? "unknown"} />
           <Row label="Endpoint type" value={report?.embedding.endpoint_type || "unknown"} />
-          <Row label="Endpoint configured" value={<StatusPill value={!!report?.embedding.endpoint_configured} />} />
-          <Row label="API key configured" value={<StatusPill value={!!report?.embedding.api_key_configured} />} />
+          <Row label="Endpoint configured" value={<ConfiguredValue configured={report?.embedding.endpoint_configured} absent="Using provider default" />} />
+          <Row label="API key configured" value={<ConfiguredValue configured={report?.embedding.api_key_configured} absent={embeddingKeyAbsent} />} />
           <Row label="Config valid" value={<StatusPill value={!!report?.embedding.config.valid} />} />
           <Row label="Live connectivity" value={<StatusPill value={embeddingLive.status} />} />
           <Row label="Dimension agreement" value={<StatusPill value={embeddingAgreement?.status || "not checked"} />} />
