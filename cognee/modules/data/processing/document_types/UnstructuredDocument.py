@@ -29,7 +29,9 @@ class UnstructuredDocument(Document):
 
             while True:
                 text = in_memory_file.read(1024)
-                if not text.strip():
+                if not text:
+                    # The end of the text only. docling pads table cells to the column
+                    # width, so a block of nothing but spaces can sit in the middle.
                     break
                 yield text
 
