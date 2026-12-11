@@ -689,7 +689,21 @@ def get_integrations_router():
     async def set_default_sync_policy(
         policy: SyncPolicy, user: User = Depends(get_authenticated_user)
     ) -> SyncPolicyDTO:
-        """Create or replace the caller's default sync policy. A pause is kept."""
+        """Create or replace the caller's default sync policy. A pause is kept.
+
+        ## Request Parameters
+        - **intervalMinutes** (int): How often the sync becomes due; must be one of 15,
+          30, 60, 120, 240, 360, 480, 1440 (daily) or 10080 (weekly), or a whole number of
+          hours from 1 to 23 (60 to 1380), otherwise the request is rejected with 400.
+          Daily and weekly run once, at 10:00 local; shorter intervals restart at local
+          midnight on each listed day. A weekly interval takes exactly one weekday, else 400.
+        - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
+          weekdays and the next due slot are interpreted; any name not in the tz database is
+          rejected with 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local days the sync may run on, 0 (Monday)
+          through 6 (Sunday); duplicates are dropped and the days sorted. An empty list or a
+          day outside that range is rejected with 400. Defaults to (0, 1, 2, 3, 4, 5, 6).
+        """
         return _sync_policy_dto(await save_sync_policy(user, user.id, policy))
 
     @integrations_router.delete("/sync/policy", status_code=204)
@@ -1598,6 +1612,20 @@ def get_integrations_router():
 
         ## Query Parameters
         - **account_id** (str, optional): As for POST /{provider}/sync.
+
+        ## Request Parameters
+        - **intervalMinutes** (int): How often this connection becomes due for sync; must be
+          one of 15, 30, 60, 120, 240, 360, 480, 1440 (daily) or 10080 (weekly), or a whole
+          number of hours from 1 to 23 (60 to 1380), otherwise the request is rejected with
+          400. Daily and weekly run once, at 10:00 local; shorter intervals restart at local
+          midnight on each listed day. A weekly interval takes exactly one weekday, else 400.
+        - **timezone** (str): IANA timezone name (e.g. Europe/Belgrade) in which the
+          weekdays and the next due slot are interpreted; any name not in the tz database is
+          rejected with 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local days this connection may sync on, 0
+          (Monday) through 6 (Sunday); duplicates are dropped and the days sorted. An empty
+          list or a day outside that range is rejected with 400. Defaults to (0, 1, 2, 3, 4,
+          5, 6).
         """
         credential = await _connected_credential_or_404(
             user, _integration_or_404(provider), account_id
