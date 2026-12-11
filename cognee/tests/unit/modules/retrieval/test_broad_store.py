@@ -63,6 +63,22 @@ def test_numbers_keep_ids_and_european_decimals_as_text():
     assert _number("00123") is None and _number("12,34") is None and _number("nan") is None
 
 
+def test_big_integers_are_exact_and_beyond_int64_stay_text(store):
+    # 2**53 + 1 is the first integer a float cannot represent: routing the
+    # parse through float stored it as 9007199254740992.
+    assert _number("9007199254740993") == 9007199254740993
+    assert _number("-9007199254740993") == -9007199254740993
+    assert _number("9,007,199,254,740,993") == 9007199254740993
+    # Past SQLite's int64 the value stays text instead of overflowing the
+    # insert, and a decimal too large for a float stays text, not inf.
+    assert _number("12345678901234567890") is None
+    assert _number("9" * 400 + ".5") is None
+
+    rows = "\n".join(f"{12345678901234567890 + i},P{i}" for i in range(12))
+    store.add_document("a.csv", f"id,name\n{rows}")
+    assert store.run("SELECT id FROM \"a\" WHERE name = 'P0'")[1] == [("12345678901234567890",)]
+
+
 def test_a_dlt_row_gives_its_table_and_fields():
     text = "Table: orders\nRow Data:\n  id: 7\n  customer_id: 3"
 
