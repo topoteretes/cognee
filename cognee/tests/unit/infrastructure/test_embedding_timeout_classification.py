@@ -33,7 +33,9 @@ from cognee.infrastructure.databases.vector.embeddings.OpenAICompatibleEmbedding
 
 def _without_retries(engine):
     """Collapse the tenacity ladder so one simulated timeout is the whole call."""
-    engine.embed_text = engine.embed_text.retry_with(stop=stop_after_attempt(1)).__get__(engine)
+    engine._embed_request = engine._embed_request.retry_with(stop=stop_after_attempt(1)).__get__(
+        engine
+    )
     return engine
 
 
@@ -147,8 +149,8 @@ async def test_openai_compatible_timeout_is_reported_as_504(monkeypatch):
 @pytest.mark.asyncio
 async def test_ollama_timeout_is_reported_as_504():
     with patch.object(OllamaEmbeddingEngine, "get_tokenizer", return_value=MagicMock()):
-        engine = OllamaEmbeddingEngine(model="test-model", dimensions=4)
-    engine._get_embedding = AsyncMock(side_effect=asyncio.TimeoutError())
+        engine = OllamaEmbeddingEngine(model="test-model", dimensions=4, max_completion_tokens=1024)
+    engine._get_embeddings = AsyncMock(side_effect=asyncio.TimeoutError())
 
     with pytest.raises(EmbeddingTimeoutError) as info:
         await engine.embed_text(["hello"])
