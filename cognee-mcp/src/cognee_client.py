@@ -636,7 +636,9 @@ class CogneeClient:
             return response.json()
         else:
             # Direct mode: the SDK reads the local store, or the remote
-            # instance when the server was started with a serve URL. No name
+            # instance when the server was started with a serve URL. It is the
+            # lookup the status endpoint uses, so the deprecated
+            # code_graph_pipeline alias behaves as in API mode. No name
             # means the SDK default, as API mode leaves it to the server.
             # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
@@ -938,7 +940,10 @@ class CogneeClient:
                 return None
             return max(minimum, deadline - asyncio.get_running_loop().time())
 
-        pipelines = ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+        # Not code_graph_pipeline: code repositories are built under
+        # cognify_pipeline, and the server answers that deprecated name with the
+        # same cognify run, so asking for both would count one build twice.
+        pipelines = ["add_pipeline", "cognify_pipeline"]
         hop = remaining()
         visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
         selected = (
