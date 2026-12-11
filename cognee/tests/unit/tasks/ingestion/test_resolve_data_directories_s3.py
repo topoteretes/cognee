@@ -2,9 +2,10 @@
 
 An ``s3://`` prefix whose root carries a project marker is a code project like a
 local directory is: it is materialized under the repos root (where git clones
-land) and resolved like one — a single repo manifest DataItem plus the repo's
-documents. Prefixes without a root marker and single objects keep the
-per-object ``s3://`` behavior.
+land) and resolved like one — a single repo manifest item plus the repo's
+documents. Without a root marker, top-level subdirectories are checked one
+level down. Prefixes with no project at either depth and single objects keep
+the per-object ``s3://`` behavior.
 """
 
 from pathlib import Path
@@ -22,14 +23,15 @@ class FakeS3FileSystem:
     """Stands in for ``s3fs.S3FileSystem`` over files staged in a temp directory.
 
     Keys are bucket-relative (``repo/pyproject.toml``); ``glob``/``ls`` return
-    them scheme-less as s3fs does, and ``get`` copies the staged bytes to the
-    requested local paths.
+    them scheme-less as s3fs does, ``get`` records and copies the staged bytes
+    to the requested local paths.
     """
 
     def __init__(self, bucket: str, source_root: Path, keys: list[str]):
         self.bucket = bucket
         self.source_root = source_root
         self.keys = keys
+        self.downloaded: list[str] = []
 
     def glob(self, pattern: str) -> list[str]:
         # pattern: "s3://bucket/prefix/**" or "s3://bucket/prefix/file.py/**"
@@ -46,6 +48,7 @@ class FakeS3FileSystem:
 
     def get(self, remote_paths, local_paths) -> None:
         assert len(remote_paths) == len(local_paths)
+        self.downloaded = list(remote_paths)
         for remote, local in zip(remote_paths, local_paths):
             source = self.source_root / remote[len(f"s3://{self.bucket}/"):]
             Path(local).parent.mkdir(parents=True, exist_ok=True)
@@ -119,7 +122,7 @@ async def test_s3_code_project_prefix_resolves_like_a_local_project(s3_pipeline,
     assert manifest.label == "code_repo:repo"
     assert manifest.system_metadata["source"] == "code_repo"
     repo_dir = Path(manifest.system_metadata["repo_path"])
-    assert repo_dir == repos_root / "s3" / "bucket" / "repo"
+    assert repo_dir == repos_root / "s3" / "_shared" / "bucket" / "repo"
     # The prefix was materialized there, with its tree structure intact.
     assert (repo_dir / "pyproject.toml").is_file()
     assert (repo_dir / "main.py").read_text() == "def main():\n    pass\n"
@@ -182,7 +185,7 @@ async def test_s3_prefix_with_project_in_a_top_level_subdirectory(s3_pipeline, t
     assert manifest.label == "code_repo:myrepo-main"
     assert manifest.system_metadata["source"] == "code_repo"
     repo_dir = Path(manifest.system_metadata["repo_path"])
-    assert repo_dir == repos_root / "s3" / "bucket" / "extract" / "myrepo-main"
+    assert repo_dir == repos_root / "s3" / "_shared" / "bucket" / "extract" / "myrepo-main"
     assert (repo_dir / "pyproject.toml").is_file()
     # The file outside the detected project keeps the flat per-item behavior.
     assert rest == ["s3://bucket/extract/NOTES.md"]
@@ -220,3 +223,82 @@ async def test_s3_prefix_with_projects_in_several_top_level_subdirectories(s3_pi
         "repo_b",
     }
 
+
+async def test_s3_code_project_working_copy_is_per_dataset(s3_pipeline, tmp_path):
+    src = tmp_path / "src"
+    repo = src / "repo"
+    repo.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    (repo / "main.py").write_text("def main():\n    pass\n")
+
+    repos_root = s3_pipeline(
+        FakeS3FileSystem(
+            bucket="bucket",
+            source_root=src,
+            keys=["repo/pyproject.toml", "repo/main.py"],
+        )
+    )
+
+    first = await resolve_data_directories(["s3://bucket/repo"], dataset_id="dataset-a")
+    second = await resolve_data_directories(["s3://bucket/repo"], dataset_id="dataset-b")
+    again = await resolve_data_directories(["s3://bucket/repo"], dataset_id="dataset-a")
+
+    first_dir = Path(first[0].system_metadata["repo_path"])
+    second_dir = Path(second[0].system_metadata["repo_path"])
+    again_dir = Path(again[0].system_metadata["repo_path"])
+    # Different datasets materialize their own working copies...
+    assert first_dir == repos_root / "s3" / "dataset-a" / "bucket" / "repo"
+    assert second_dir == repos_root / "s3" / "dataset-b" / "bucket" / "repo"
+    # ...and a re-add of the same dataset reuses (refreshes) the same one.
+    assert again_dir == first_dir
+
+
+async def test_s3_repo_root_with_traversal_bucket_is_refused(s3_pipeline):
+    s3_pipeline(
+        FakeS3FileSystem(bucket="..", source_root=Path("."), keys=["x/pyproject.toml"])
+    )
+
+    with pytest.raises(ValueError, match="bucket"):
+        await resolve_data_directories(["s3://../x"])
+
+
+async def test_s3_materialization_skips_files_the_repo_path_would_skip(s3_pipeline, tmp_path):
+    src = tmp_path / "src"
+    repo = src / "repo"
+    repo.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    (repo / "main.py").write_text("def main():\n    pass\n")
+    (repo / "README.md").write_text("# demo\n")
+    (repo / "firmware.bin").write_bytes(b"\x00\x01junk")
+    (repo / ".git" / "objects" / "pack").mkdir(parents=True)
+    (repo / ".git" / "objects" / "pack" / "pack-abc.pack").write_bytes(b"PACK")
+    (repo / "node_modules" / "leftpad").mkdir(parents=True)
+    (repo / "node_modules" / "leftpad" / "index.js").write_text("module.exports = 1\n")
+
+    fake = FakeS3FileSystem(
+        bucket="bucket",
+        source_root=src,
+        keys=[
+            "repo/pyproject.toml",
+            "repo/main.py",
+            "repo/README.md",
+            "repo/firmware.bin",
+            "repo/.git/objects/pack/pack-abc.pack",
+            "repo/node_modules/leftpad/index.js",
+        ],
+    )
+    s3_pipeline(fake)
+
+    resolved = await resolve_data_directories(["s3://bucket/repo"])
+
+    repo_dir = Path(resolved[0].system_metadata["repo_path"])
+    # Ingested files are on disk; hidden paths, caches, and binaries never
+    # transferred at all.
+    assert (repo_dir / "pyproject.toml").is_file()
+    assert (repo_dir / "main.py").is_file()
+    assert (repo_dir / "README.md").is_file()
+    assert not (repo_dir / "firmware.bin").exists()
+    assert not (repo_dir / ".git").exists()
+    assert not (repo_dir / "node_modules").exists()
+    assert "repo/firmware.bin" not in fake.downloaded
+    assert not any(key.startswith("repo/.git/") for key in fake.downloaded)

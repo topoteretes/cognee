@@ -46,19 +46,39 @@ async def _materialize_s3_code_project(
     """Download an S3 code project under the repos root (where git clones
     land, tree structure intact) and resolve it like a local code project
     directory. ``repo_root`` is the project's own prefix -- the prefix root,
-    or a top-level subdirectory of it; only keys under it are downloaded."""
+    or a top-level subdirectory of it; only the keys
+    ``repo_files_worth_downloading`` keeps are fetched.
+
+    The working copy is per dataset, ``<repos>/s3/<dataset_id>/<bucket>/<prefix>``,
+    so concurrent adds of the same prefix to different datasets cannot delete
+    each other's files, and a re-add refreshes its dataset's copy in place.
+    Adds of the same prefix to the SAME dataset must be serialized: each add
+    wipes and re-downloads that copy, racing a concurrent add or a cognify
+    still reading it (the git-clone path has the same caveat for a re-clone
+    during cognify).
+    """
     import shutil
 
     from cognee.base_config import get_base_config
+    from cognee.tasks.code_graph.code_repo import repo_files_worth_downloading
 
     bucket, _, key_prefix = repo_root[len("s3://"):].partition("/")
+    if bucket in ("", ".", ".."):
+        raise ValueError(f"Invalid S3 bucket in {repo_root!r}: refusing to materialize under it.")
+    dataset_segment = "_shared" if dataset_id is None else str(dataset_id)
+    dataset_parts = [
+        part for part in dataset_segment.split("/") if part not in ("", ".", "..")
+    ] or ["_shared"]
     prefix_parts = [part for part in key_prefix.split("/") if part not in ("", ".", "..")]
-    repo_dir = Path(get_base_config().repos_root_directory).joinpath("s3", bucket, *prefix_parts)
+    repo_dir = (
+        Path(get_base_config().repos_root_directory)
+        .joinpath("s3", *dataset_parts, bucket, *prefix_parts)
+    )
     if repo_dir.exists():
         shutil.rmtree(repo_dir)
     repo_dir.mkdir(parents=True, exist_ok=True)
-    remote_paths = []
-    local_paths = []
+    relative_paths = []
+    keys_by_relative_path = {}
     for key in keys:
         if not key.startswith(repo_root + "/"):
             continue
@@ -67,11 +87,18 @@ async def _materialize_s3_code_project(
         ]
         if not rel_parts:
             continue
-        remote_paths.append(key)
-        local_paths.append(str(repo_dir.joinpath(*rel_parts)))
+        relative_path = Path(*rel_parts)
+        relative_paths.append(relative_path)
+        keys_by_relative_path[relative_path] = key
+    remote_paths = []
+    local_paths = []
+    for relative_path in repo_files_worth_downloading(relative_paths):
+        remote_paths.append(keys_by_relative_path[relative_path])
+        local_paths.append(str(repo_dir.joinpath(relative_path)))
     for local_path in local_paths:
         Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-    fs.get(remote_paths, local_paths)
+    if remote_paths:
+        fs.get(remote_paths, local_paths)
     return await resolve_data_directories(
         [str(repo_dir)],
         include_subdirectories,
@@ -100,9 +127,11 @@ async def resolve_data_directories(
     An ``s3://`` prefix that holds a code project is one too: the prefix root
     is checked for a project marker (see ``PROJECT_MARKERS``); without one,
     top-level subdirectories are checked one level down. Each project found
-    is downloaded under the repos root (where git clones land) and resolved
-    exactly like the local code project directory below. Other ``s3://``
-    paths keep the per-object behavior.
+    is downloaded under the repos root (where git clones land) -- one working
+    copy per dataset -- and resolved exactly like the local code project
+    directory below; concurrent adds of the same prefix to the same dataset
+    must be serialized, since each add wipes and re-downloads that copy.
+    Other ``s3://`` paths keep the per-object behavior.
 
     A local directory that IS a code project (see
     ``cognee.tasks.code_graph.code_repo.PROJECT_MARKERS``) is not flattened:
