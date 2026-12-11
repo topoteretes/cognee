@@ -133,7 +133,7 @@ async def test_mcp_forwards_ontology(monkeypatch, background, keys):
     async with Client(server.mcp) as client:
         tools = await client.list_tools()
         tool = next(t for t in tools if t.name == "remember")
-        assert "ontology_key" in tool.inputSchema["properties"]
+        assert "ontology_key" in tool.input_schema["properties"]
         result = await client.call_tool(
             "remember", {"data": "hello", "ontology_key": keys, "background": background}
         )

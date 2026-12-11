@@ -86,7 +86,7 @@ async def test_recall_tool_still_validates_an_explicit_top_k():
 async def test_recall_tool_schema_exposes_retriever_specific_config():
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
-    props = tools["recall"].inputSchema.get("properties", {})
+    props = tools["recall"].input_schema.get("properties", {})
     assert "retriever_specific_config" in props
     assert "max_subqueries" in props["retriever_specific_config"].get("description", "")
     # the model picks search types from this description, so the decomposition type must be listed

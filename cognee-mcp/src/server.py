@@ -1156,7 +1156,7 @@ def _is_agent_scoping_enabled() -> bool:
 def _agent_scoped_default_dataset() -> str:
     """Return the default dataset for the current MCP request.
 
-    With agent scoping enabled (default), reads clientInfo.name from the
+    With agent scoping enabled (default), reads client_info.name from the
     active request context and returns '{sanitized}_memory' (e.g.
     'cursor_vscode_memory'). Falls back to 'main_dataset' when:
       - agent scoping is disabled via COGNEE_MCP_AGENT_SCOPED=false, or
@@ -1169,14 +1169,19 @@ def _agent_scoped_default_dataset() -> str:
     if not _is_agent_scoping_enabled():
         return "main_dataset"
 
-    from mcp.server.lowlevel.server import request_ctx
+    # FastMCP 4 / MCP SDK 2.x removed mcp.server.lowlevel.server.request_ctx
+    # and renamed InitializeRequestParams.clientInfo -> client_info. Read the
+    # active request through FastMCP's get_context(), which raises RuntimeError
+    # outside a request (LookupError kept defensively) for the default fallback.
+    from fastmcp.server.dependencies import get_context
 
     try:
-        ctx = request_ctx.get()
+        ctx = get_context()
         params = getattr(ctx.session, "client_params", None)
-        if params and params.clientInfo and params.clientInfo.name:
-            return f"{_sanitize_client_name(params.clientInfo.name)}_memory"
-    except LookupError:
+        client_info = getattr(params, "client_info", None)
+        if client_info and client_info.name:
+            return f"{_sanitize_client_name(client_info.name)}_memory"
+    except (LookupError, RuntimeError):
         pass
     return "main_dataset"
 
