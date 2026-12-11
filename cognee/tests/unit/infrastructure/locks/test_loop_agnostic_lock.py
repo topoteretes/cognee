@@ -242,3 +242,39 @@ def test_event_wakes_waiters_on_several_loops():
             await asyncio.wait_for(event.wait(), timeout=0.05)
 
     asyncio.run(blocks_after_clear())
+
+
+@pytest.mark.asyncio
+async def test_try_acquire_takes_free_lock_and_reports_busy():
+    """try_acquire is non-blocking: True on a free lock, False while held."""
+    lock = LoopAgnosticLock()
+    assert lock.try_acquire() is True
+    assert lock.locked() is True
+    # Held: cannot take again.
+    assert lock.try_acquire() is False
+    lock.release()
+    assert lock.try_acquire() is True
+    lock.release()
+
+
+@pytest.mark.asyncio
+async def test_try_acquire_does_not_barge_past_queued_waiter():
+    """FIFO under try_acquire: a parked waiter keeps its place even when the lock frees."""
+    lock = LoopAgnosticLock()
+    acquired_by_waiter = asyncio.Event()
+    await lock.acquire()
+
+    async def waiter():
+        async with lock:
+            acquired_by_waiter.set()
+
+    task = asyncio.create_task(waiter())
+    await asyncio.sleep(0.01)  # parked behind the held lock
+    lock.release()
+    # The release's wake-up to the head waiter is in flight: a try_acquire now
+    # must fail rather than jump the queue.
+    assert lock.try_acquire() is False
+    await asyncio.wait_for(acquired_by_waiter.wait(), timeout=1)
+    await task
+    assert lock.try_acquire() is True
+    lock.release()

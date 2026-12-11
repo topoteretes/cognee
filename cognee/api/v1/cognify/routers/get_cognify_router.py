@@ -66,6 +66,14 @@ class CognifyPayloadDTO(InDTO):
             "knowledge graph is fully built, which can take minutes for large datasets."
         ),
     )
+    fail_if_busy: bool = Field(
+        default=False,
+        description=(
+            "If true, fail with HTTP 503 instead of waiting when another run "
+            "(add/cognify/improve/...) already holds the dataset's pipeline lock, so "
+            "clients can back off and retry instead of blocking for the whole pass."
+        ),
+    )
     graph_model: dict | None = Field(
         default=None,
         examples=[{}],
@@ -129,6 +137,7 @@ def get_cognify_router() -> APIRouter:
             409: {"model": ErrorResponse},
             422: {"model": ErrorResponse},
             500: {"model": ErrorResponse},
+            503: {"model": ErrorResponse},
         },
     )
     @log_usage(function_name="POST /v1/cognify", log_type="api_endpoint")
@@ -152,6 +161,7 @@ def get_cognify_router() -> APIRouter:
         - **datasets** (Optional[List[str]]): List of dataset names to process. Dataset names are resolved to datasets owned by the authenticated user.
         - **dataset_ids** (Optional[List[UUID]]): List of existing dataset UUIDs to process. UUIDs allow processing of datasets not owned by the user (if permitted).
         - **run_in_background** (Optional[bool]): Whether to execute processing asynchronously. Defaults to False (blocking).
+        - **fail_if_busy** (Optional[bool]): Return HTTP 503 instead of waiting when another pipeline holds the dataset lock. Defaults to False.
         - **graph_model** (Optional[dict]): JSON schema describing a custom graph model for entity extraction. When omitted or {}, the default KnowledgeGraph model is used.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction and graph generation. If provided, this prompt will be used instead of the default prompts for knowledge graph extraction.
         - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, Cognee chooses
@@ -168,6 +178,7 @@ def get_cognify_router() -> APIRouter:
         - **400 Bad Request**: When neither datasets nor dataset_ids are provided
         - **409 Conflict**: When a referenced ontology_key does not exist
         - **500 Internal Server Error**: When the pipeline run errors (e.g. missing LLM API key, database connection failure, or a dataset that does not exist)
+        - **503 Service Unavailable**: Another pipeline holds the dataset lock and fail_if_busy=True; retry after the current run finishes.
 
         ## Example Request
         ```json
@@ -240,6 +251,7 @@ def get_cognify_router() -> APIRouter:
                 **({"graph_model": payload.graph_model} if payload.graph_model else {}),
                 config=config_to_use,
                 run_in_background=payload.run_in_background,
+                fail_if_busy=payload.fail_if_busy,
                 custom_prompt=custom_prompt,
                 chunk_size=payload.chunk_size,
                 chunks_per_batch=payload.chunks_per_batch,

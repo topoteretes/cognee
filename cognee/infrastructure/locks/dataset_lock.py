@@ -108,13 +108,44 @@ async def get_dataset_lock(dataset_id: UUID) -> DatasetLock:
 
 
 @asynccontextmanager
-async def dataset_lock(dataset_id: UUID) -> AsyncIterator[None]:
+async def acquired_dataset_lock(
+    dataset_id: UUID, fail_if_busy: bool = False
+) -> AsyncIterator[None]:
+    """Hold the per-dataset lock for the duration of the block.
+
+    With ``fail_if_busy=True``, never wait: raise
+    :class:`~cognee.modules.pipelines.exceptions.DatasetPipelineBusyError`
+    when the lock is held or already queued for, so callers can back off
+    instead of blocking on a long-running pass. Unlike ``dataset_lock`` this
+    is not re-entrant and does not set the ``held_datasets`` marker — callers
+    that need the nested-run marker manage it around the block (see
+    ``drive_marking_held``).
+    """
+    lock = await get_dataset_lock(dataset_id)
+    acquired = lock.try_acquire() if fail_if_busy else await lock.acquire()
+    if not acquired:
+        from cognee.modules.pipelines.exceptions import DatasetPipelineBusyError
+
+        raise DatasetPipelineBusyError(dataset_id)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@asynccontextmanager
+async def dataset_lock(dataset_id: UUID, fail_if_busy: bool = False) -> AsyncIterator[None]:
     """Hold the per-dataset lock for the duration of the block.
 
     Re-entrant per execution context: when the current execution already holds
     the dataset's lock (see ``held_datasets``), the block runs without
     re-acquiring — external operations stay excluded by the lock the ancestor
     holds.
+
+    With ``fail_if_busy=True``, never wait: raise
+    :class:`~cognee.modules.pipelines.exceptions.DatasetPipelineBusyError`
+    when the lock is held or already queued for, so callers can back off
+    instead of blocking on a long-running pass.
 
     Usage::
 
@@ -125,7 +156,7 @@ async def dataset_lock(dataset_id: UUID) -> AsyncIterator[None]:
         yield
         return
 
-    async with await get_dataset_lock(dataset_id):
+    async with acquired_dataset_lock(dataset_id, fail_if_busy=fail_if_busy):
         token = held_datasets.set(held_datasets.get() | {dataset_id})
         try:
             yield
