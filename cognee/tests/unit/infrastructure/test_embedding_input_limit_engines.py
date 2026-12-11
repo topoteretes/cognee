@@ -352,7 +352,7 @@ async def test_ollama_over_length_rejection_is_embedded_in_parts_without_an_erro
     rejected = {"count": 0}
 
     def _fake_post(self, url, *, json, **kwargs):
-        if len(json["input"]) > 2500:
+        if max(len(text) for text in json["input"]) > 2500:
             rejected["count"] += 1
             return _FakeAiohttpResponse({"error": "the input length exceeds the context length"})
         return _FakeAiohttpResponse({"embeddings": [[1.0, 1.0, 1.0, 1.0]]})

@@ -17,8 +17,25 @@ class ResolveConflictRequest(InDTO):
     dataset_id: UUID = Field(
         description="Dataset containing the conflict. Requires write permission."
     )
-    selected_fact_id: UUID = Field(description="Fact id from the conflict's facts list to accept.")
-    reason: str | None = Field(default=None, description="Optional explanation of the decision.")
+    selected_fact_id: UUID | None = Field(
+        default=None,
+        description="Fact id from the conflict's facts list to accept. Send this or "
+        "explanation, never both.",
+    )
+    reason: str | None = Field(
+        default=None, description="Optional note on why selectedFactId was accepted."
+    )
+    fact_ids: list[UUID] | None = Field(
+        default=None,
+        description="The ids of the facts the conflict listed when the explanation was "
+        "written. Required with explanation, refused with selectedFactId.",
+    )
+    explanation: str | None = Field(
+        default=None,
+        description="Why several of the listed facts are correct, or what is correct when "
+        "none is. Send this or selectedFactId, never both. Written from the next release; "
+        "until then it returns 422 ExplanationsNotEnabled.",
+    )
 
 
 def get_conflicts_router() -> APIRouter:
@@ -49,13 +66,20 @@ def get_conflicts_router() -> APIRouter:
         request: ResolveConflictRequest,
         user: User = Depends(get_authenticated_user),
     ):
-        """Accept one competing fact and mark the conflict resolved.
+        """Accept one competing fact, or explain why the listed facts stand, and mark the
+        conflict resolved.
 
-        Repeating a choice over the same facts is idempotent; repeated after a review
-        listed new evidence, it also rejects that evidence. Choosing another fact
-        revises the decision.
-        Automatic conflict review preserves the user decision. Rejected source facts
-        remain stored for inspection, but normal retrieval uses the selected information.
+        Send exactly one of selectedFactId and explanation; a request with neither, with
+        both, with a blank explanation, or with a reason next to an explanation returns
+        422, and an explanation whose factIds are not the facts the conflict lists now
+        returns 409. With selectedFactId the other facts are rejected: they remain stored for
+        inspection, but normal retrieval uses the selected information. With explanation
+        nothing is rejected: it closes the conflict and retrieval presents it next to
+        the listed facts.
+
+        Repeating a decision over the same facts is idempotent; a choice repeated after a
+        review listed new evidence also rejects that evidence. Deciding again revises the
+        decision. Automatic conflict review preserves the user decision.
         A caller without write permission on the dataset gets 403.
 
         ## Path Parameters
@@ -65,15 +89,23 @@ def get_conflicts_router() -> APIRouter:
 
         ## Request Parameters
         - **datasetId** (UUID): Dataset containing the conflict. Requires write permission.
-        - **reason** (Optional[str]): Optional explanation of the decision.
-        - **selectedFactId** (UUID): Fact id from the conflict's facts list to accept; any
-          other id returns 422.
+        - **factIds** (Optional[List[UUID]]): The ids of the facts the conflict listed when
+          the explanation was written; required with explanation. If the conflict lists
+          other facts now, the request returns 409: read it again and resend.
+        - **explanation** (Optional[str]): Why several of the listed facts are correct, or
+          what is correct when none is. Send it instead of selectedFactId. Written from the
+          next release; until then it returns 422 ExplanationsNotEnabled.
+        - **reason** (Optional[str]): Optional note on why selectedFactId was accepted.
+        - **selectedFactId** (Optional[UUID]): Fact id from the conflict's facts list to
+          accept; any other id returns 422. Send it instead of explanation.
         """
         return await resolve_conflict(
             conflict_id,
             dataset_id=request.dataset_id,
             selected_fact_id=request.selected_fact_id,
             reason=request.reason,
+            explanation=request.explanation,
+            fact_ids=request.fact_ids,
             user=user,
         )
 

@@ -22,7 +22,7 @@ from typing import Literal
 
 from cognee.infrastructure.llm.utils import resolve_chunk_size
 from cognee.modules.chunking.Chunker import Chunker
-from cognee.modules.chunking.chunker_registry import resolve_chunker
+from cognee.modules.chunking.chunker_registry import chunker_for_document, resolve_chunker
 from cognee.modules.chunking.models import DocumentChunk
 from cognee.modules.cognify.chunking_tasks import build_chunking_tasks, resolve_chunks_per_batch
 from cognee.modules.cognify.config import get_cognify_config
@@ -146,7 +146,7 @@ async def prepare_gliner_schema(
             sketch = ""
             async for chunk in document.read(
                 max_chunk_size=max_chunk_size,
-                chunker_cls=chunker,
+                chunker_cls=chunker_for_document(document, chunker),
             ):
                 text = f"{sketch}\n{chunk.text}" if sketch else chunk.text
                 sketch = make_document_sketch(
