@@ -19,10 +19,15 @@ def get_health_router():
             health_status = await health_checker.get_health_status(detailed=False)
             status_code = 503 if health_status.status == HealthStatus.UNHEALTHY else 200
             from cognee.infrastructure.session.capture import CAPABILITY, supported
+            from cognee.modules.improve.config import get_improve_config
 
             capabilities = ["session_summary_v1", "context_usage_v1"]
             if supported():
                 capabilities.append(CAPABILITY)
+            if get_improve_config().coding_distillation:
+                # A coding-agent plugin joining a server it did not start reads
+                # the distillation mode here (DISTILLATION_MODE is per process).
+                capabilities.append("coding_distillation_v1")
 
             return JSONResponse(
                 status_code=status_code,
