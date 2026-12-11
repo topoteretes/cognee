@@ -10,9 +10,11 @@ swap. Run standalone with ``python3 tests/test_tool_contract.py``.
 """
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -433,8 +435,10 @@ class TestResultNormalization(unittest.TestCase):
         self.assertEqual(rich["dataset_name"], "dn")
         self.assertEqual(rich["node_name"], "nn")
 
-        plain = self._first({"text": "T", "score": None})
-        self.assertEqual(set(plain), {"text", "source"})
+        for cite, extra in (("on", {"tag": "[m1 · Cognee recall]"}), ("off", {})):
+            with self.subTest(cite=cite), patch.dict(os.environ, {"COGNEE_PLUGIN_CITE_MEMORY": cite}):
+                plain = self._first({"text": "T", "score": None})
+                self.assertEqual(plain, {"text": "T", "source": "cognee", **extra})
 
 
 # --------------------------------------------------------------------------
