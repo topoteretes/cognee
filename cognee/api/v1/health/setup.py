@@ -180,6 +180,16 @@ def _remediation_for(component: str, error: str = "") -> str:
         or "403" in lowered
     ):
         return f"Authentication failed. Verify the configured API key/credentials (secrets are never shown). {component_hint}"
+    if "429" in lowered or "rate limit" in lowered or "quota" in lowered:
+        return f"Provider rate limit or quota reached. Wait for the limit to reset, lower request concurrency, or switch model/provider. {component_hint}"
+    if (
+        "503" in lowered
+        or "service unavailable" in lowered
+        or "unavailable" in lowered
+        or "overloaded" in lowered
+        or "high demand" in lowered
+    ):
+        return f"Provider temporarily overloaded. Retry later or switch model/provider. {component_hint}"
     if "dimension" in lowered or ("vector" in lowered and "size" in lowered):
         return f"Possible embedding/vector dimension mismatch. Ensure EMBEDDING_DIMENSIONS matches the embedding model and target vector collection. {component_hint}"
     if "timeout" in lowered:

@@ -38,6 +38,11 @@ def test_remediation_mentions_next_step():
     assert "dimension" in _remediation_for("embedding_service", "vector size mismatch").lower()
 
 
+def test_remediation_distinguishes_rate_limit_and_overload_from_connection():
+    assert "rate limit" in _remediation_for("llm_provider", "429 quota exceeded").lower()
+    assert "overloaded" in _remediation_for("llm_provider", "503 UNAVAILABLE").lower()
+
+
 def test_setup_router_registers_literal_end_to_end_before_component():
     paths = [route.path for route in get_setup_health_router().routes]
     assert paths.index("/test/end-to-end") < paths.index("/test/{component}")

@@ -1,4 +1,12 @@
 import localFetch from "@/modules/instances/localFetch";
+import { HttpError, isApiErrorBody, type ApiErrorBody } from "@/services/http/errors";
+
+// The test endpoints answer a failed test with 503 but still return the result
+// body (details/remediation). localFetch turns non-2xx into an HttpError, so
+// recover that body instead of showing the bare statusText ("Service Unavailable").
+function testResultBody(error: unknown): ApiErrorBody | null {
+  return error instanceof HttpError && isApiErrorBody(error.body) ? error.body : null;
+}
 
 export type ComponentState = {
   status: string;
@@ -110,19 +118,35 @@ export async function fetchSetupHealth(): Promise<SetupHealthReport> {
 }
 
 export async function testComponent(component: string): Promise<ComponentTestResult> {
-  const res = await localFetch(`/v1/health/setup/test/${encodeURIComponent(component)}`, {
-    method: "POST",
-  });
-  const data = await parseJson(res);
-  if (!res.ok && !data?.component) throw new Error(data?.detail || data?.error || "Component test failed");
-  return data;
+  try {
+    const res = await localFetch(`/v1/health/setup/test/${encodeURIComponent(component)}`, {
+      method: "POST",
+    });
+    const data = await parseJson(res);
+    if (!res.ok && !data?.component) throw new Error(data?.detail || data?.error || "Component test failed");
+    return data;
+  } catch (error) {
+    const body = testResultBody(error);
+    if (body && typeof body.component === "string") {
+      return body as ComponentTestResult;
+    }
+    throw error;
+  }
 }
 
 export async function testEndToEnd(): Promise<EndToEndResult> {
-  const res = await localFetch("/v1/health/setup/test/end-to-end", {
-    method: "POST",
-  });
-  const data = await parseJson(res);
-  if (!res.ok && !data?.steps) throw new Error(data?.detail || data?.error || "End-to-end test failed");
-  return data;
+  try {
+    const res = await localFetch("/v1/health/setup/test/end-to-end", {
+      method: "POST",
+    });
+    const data = await parseJson(res);
+    if (!res.ok && !data?.steps) throw new Error(data?.detail || data?.error || "End-to-end test failed");
+    return data;
+  } catch (error) {
+    const body = testResultBody(error);
+    if (body && Array.isArray(body.steps)) {
+      return body as EndToEndResult;
+    }
+    throw error;
+  }
 }
