@@ -72,7 +72,7 @@ class _LLMClientCacheKey:
     llama_cpp_n_ctx: int
     llama_cpp_n_gpu_layers: int
     llama_cpp_chat_format: str
-    ollama_num_ctx: int
+    ollama_num_ctx: int | None
 
 
 # Define an Enum for LLM Providers
@@ -190,7 +190,9 @@ def _build_llm_client_cache_key(llm_config, max_completion_tokens: int) -> _LLMC
         llama_cpp_n_ctx=llm_config.llama_cpp_n_ctx,
         llama_cpp_n_gpu_layers=llm_config.llama_cpp_n_gpu_layers,
         llama_cpp_chat_format=llm_config.llama_cpp_chat_format,
-        ollama_num_ctx=llm_config.ollama_num_ctx,
+        ollama_num_ctx=(
+            llm_config.ollama_num_ctx if "ollama_num_ctx" in llm_config.model_fields_set else None
+        ),
     )
 
 
