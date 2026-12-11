@@ -2,12 +2,15 @@
 
 import importlib
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR, PIPELINE_SCOPE_ATTR
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
+
+DATASET_ID = uuid4()
 
 
 @pytest.mark.asyncio
@@ -54,6 +57,7 @@ async def test_no_change_sync_replays_its_own_documents_only(tmp_path, monkeypat
         return await ingest.ingest_dlt_source(
             source(name, rows),
             "brain",
+            DATASET_ID,
             primary_key="id",
             write_disposition="merge",
             max_rows_per_table=0,

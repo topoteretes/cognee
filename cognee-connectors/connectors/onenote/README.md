@@ -255,7 +255,7 @@ This connector reads personal notes. Nothing is fetched until you construct a so
   notes there, or use local models. Anyone with read access to the target dataset can read them,
   so keep the notebook in its own dataset.
 - dlt state stores the account/notebook hash, page ids and a fingerprint per page, plus the parsed
-  text of pages that were fetched but not yet published (a cut run). dlt's staging database for the dataset (`dlt_database_<dataset>`) holds the rendered
+  text of pages that were fetched but not yet published (a cut run). dlt's staging database for the dataset (`dlt_database_<dataset id>`) holds the rendered
   text of every page.
 - Logs and `cognee_sync_stats` contain counts and statuses. The token is never logged, stored or
   put in an error.

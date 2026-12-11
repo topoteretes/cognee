@@ -264,3 +264,42 @@ async def test_dlt_config_narrows_the_csv_time_edges(clean_env, tmp_path):
     # shipped_at no longer anchors in time; its cells are plain value nodes instead.
     shipped_targets = {str(t) for _, t, rel, _ in edges if rel == "shipped_at"}
     assert shipped_targets and not shipped_targets & timestamp_ids
+
+
+@pytest.mark.asyncio
+async def test_a_same_named_csv_in_a_same_named_dataset_of_another_user_is_not_read(
+    clean_env, tmp_path
+):
+    """Dataset names are unique only per owner. Staging keyed by the name put both users'
+    ``customers`` table in one database, and the second user's manifest (their raw
+    download) held the first user's rows."""
+    from cognee.infrastructure.files.utils.open_data_file import open_data_file
+    from cognee.modules.users.methods import create_user
+
+    async def add_customers(owner: str, row: str):
+        folder = pathlib.Path(tmp_path) / owner
+        folder.mkdir()
+        (folder / "customers.csv").write_text(f"id,name\n{row}\n")
+        user = await create_user(f"{owner}@example.com", "password")
+        await cognee.add(
+            [str(folder / "customers.csv")],
+            dataset_name="main_dataset",
+            user=user,
+            preferred_loaders={"dlt_csv_loader": {"write_disposition": "append"}},
+        )
+        dataset = (
+            await get_authorized_existing_datasets(
+                user=user, permission_type="read", datasets=["main_dataset"]
+            )
+        )[0]
+        manifests = [r for r in await get_dataset_data(dataset.id) if is_dlt_source_manifest(r)]
+        location = manifests[0].raw_data_location
+        async with open_data_file(location, mode="r", encoding="utf-8") as manifest_file:
+            return dataset.id, manifest_file.read()
+
+    alice_dataset, _ = await add_customers("alice", "1,Alice secret")
+    mallory_dataset, mallory_manifest = await add_customers("mallory", "2,Mallory")
+
+    assert alice_dataset != mallory_dataset
+    assert "Mallory" in mallory_manifest
+    assert "Alice secret" not in mallory_manifest

@@ -149,7 +149,7 @@ async def test_a_failed_load_is_loaded_by_the_next_sync_and_its_tombstone_applie
 
     files = [
         str(path)
-        for path in tmp_path.rglob("dlt_database_telegram_integration_test*")
+        for path in tmp_path.rglob("dlt_database_*")
         if path.is_file() and not path.name.endswith(("-wal", "-shm", "-journal"))
     ]
     assert files, "the SQLite staging files"

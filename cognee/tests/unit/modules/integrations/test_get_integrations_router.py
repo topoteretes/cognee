@@ -26,6 +26,9 @@ from cognee.modules.integrations.registry import supported_integrations, use_int
 from cognee.modules.users.methods import get_authenticated_user
 
 USER_ID = uuid4()
+# The dataset a mocked ``forget`` reports it deleted; the staging copy is keyed by its id.
+DATASET_ID = uuid4()
+FORGOTTEN = {"dataset_id": str(DATASET_ID)}
 
 # The router package's __init__.py does `from .get_integrations_router import
 # get_integrations_router`, which rebinds that name on the package to the
@@ -404,7 +407,7 @@ def test_connection_status_of_an_unknown_named_account_is_still_a_404(client):
 
 def test_disconnect_with_delete_data_forgets_the_providers_dataset(client):
     integration = supported_integrations["fake"]
-    forget = AsyncMock()
+    forget = AsyncMock(return_value=FORGOTTEN)
     related = AsyncMock()
     credential = type("Cred", (), {"provider_account_id": "ACC1"})()
     with (
@@ -1110,8 +1113,8 @@ def test_disconnect_with_delete_data_drops_the_staging_copy_too(client):
     document again (measured on Slack, 2026-11-10). They are deleted after the dataset."""
     integration = supported_integrations["fake"]
     calls = []
-    forget = AsyncMock(side_effect=lambda **_: calls.append("forget"))
-    drop = AsyncMock(side_effect=lambda name: calls.append(("drop", name)))
+    forget = AsyncMock(side_effect=lambda **_: calls.append("forget") or FORGOTTEN)
+    drop = AsyncMock(side_effect=lambda dataset_id: calls.append(("drop", dataset_id)))
     with (
         patch.object(
             _router_module,
@@ -1130,7 +1133,7 @@ def test_disconnect_with_delete_data_drops_the_staging_copy_too(client):
         response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
 
     assert response.status_code == 200, response.text
-    assert calls == ["forget", ("drop", "fake_acme")]
+    assert calls == ["forget", ("drop", DATASET_ID)]
 
 
 def test_a_dataset_that_could_not_be_deleted_keeps_its_staging_copy(client):
@@ -1182,8 +1185,10 @@ async def test_disconnect_with_delete_data_finishes_when_the_dataset_was_never_c
     use_integration(integration)
     credential = type("Cred", (), {"provider_account_id": "ACC1"})()
     related = AsyncMock()
+    drop = AsyncMock()
     try:
         with (
+            patch.object(_ingest_dlt_module, "drop_dlt_dataset", drop),
             patch.object(
                 _router_module,
                 "get_active_credential_for_user",
@@ -1212,6 +1217,8 @@ async def test_disconnect_with_delete_data_finishes_when_the_dataset_was_never_c
     assert response.json() == {"disconnected": True, "remoteRevokeSkipped": False}
     related.assert_awaited_once()
     assert related.await_args.args[0] is credential
+    # Staging is keyed by the dataset id: with no dataset there is none to drop.
+    drop.assert_not_awaited()
 
 
 def test_disconnect_forgets_the_related_data_even_when_the_dataset_cannot_be_deleted(client):
@@ -1276,7 +1283,7 @@ def test_disconnect_reports_related_data_that_could_not_be_deleted(client):
         patch.object(
             _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
         ),
-        patch.object(_forget_module, "forget", AsyncMock()),
+        patch.object(_forget_module, "forget", AsyncMock(return_value=FORGOTTEN)),
     ):
         response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
 
@@ -1544,7 +1551,9 @@ def _disconnect_deleting_data(client, monkeypatch, drop):
             _router_module, "revoke_credential_by_account", new=AsyncMock(return_value=True)
         ),
         patch.object(
-            _forget_module, "forget", AsyncMock(side_effect=lambda **_: calls.append("forget"))
+            _forget_module,
+            "forget",
+            AsyncMock(side_effect=lambda **_: calls.append("forget") or FORGOTTEN),
         ),
     ):
         response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
@@ -1603,7 +1612,7 @@ async def test_a_disconnect_cancelled_while_its_drop_waits_still_finishes_the_dr
         await released.wait()
         dropped.append(name)
 
-    waiting = asyncio.ensure_future(_router_module._drop_staging_copy("fake", "fake_acme", drop))
+    waiting = asyncio.ensure_future(_router_module._drop_staging_copy("fake", DATASET_ID, drop))
     await asyncio.sleep(0)
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1611,7 +1620,7 @@ async def test_a_disconnect_cancelled_while_its_drop_waits_still_finishes_the_dr
 
     released.set()
     await asyncio.gather(*spawned)
-    assert dropped == ["fake_acme"]
+    assert dropped == [DATASET_ID]
     assert len(spawned) == 1
 
 

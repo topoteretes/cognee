@@ -17,6 +17,8 @@ from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR, PIPELINE_SCOP
 
 resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
 
+DATASET_ID = uuid4()
+
 
 async def _sync(rows, **kwargs) -> list[str]:
     """One sync of a merge-declared document source; the external ids read back."""
@@ -46,7 +48,7 @@ async def _sync(rows, **kwargs) -> list[str]:
             resource,
             "brain",
             SimpleNamespace(id=uuid4()),
-            dataset_id=uuid4(),
+            dataset_id=DATASET_ID,
             primary_key="id",
             **kwargs,
         )

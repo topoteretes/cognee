@@ -811,8 +811,10 @@ async def _forget_workspace(credential: IntegrationCredential) -> None:
                 dataset_id, data_id, user=owner, delete_dataset_if_empty=True
             )
     # forget leaves the staging copy, the dlt state and the load packages, which hold
-    # every message's text (G43).
-    await drop_dlt_dataset(dataset_name)
+    # every message's text (G43). Staging is keyed by dataset id, so each owner's copy has
+    # its own.
+    for dataset_id, _ in datasets:
+        await drop_dlt_dataset(dataset_id)
     await forget_workspace_remembered(team_id)
     await forget_answer_records(team_id, credential.user_id, every_owner=True)
     uninstalled = (credential.provider_metadata or {}).get(UNINSTALLED_AT_KEY)
