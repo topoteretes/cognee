@@ -214,7 +214,7 @@ class _FakeLoaderEngine:
         return ["fake"] if self.registered else []
 
     def get_loader_info(self, loader_name):
-        return {"extensions": ["docx", "doc", "xls", "ppt"]}
+        return {"extensions": ["docx", "doc", "xls", "ppt", "rtf"]}
 
     def get_loader(self, file_path, preferred_loaders):
         return object() if self.loader_available else None
@@ -269,6 +269,7 @@ def test_missing_loader_is_a_named_error_not_a_skip(loader_engine):
         ("application/msword", ".doc"),
         ("application/vnd.ms-excel", ".xls"),
         ("application/vnd.ms-powerpoint", ".ppt"),
+        ("application/rtf", ".rtf"),
     ],
 )
 def test_legacy_office_file_goes_through_the_loader_engine(
@@ -280,7 +281,9 @@ def test_legacy_office_file_goes_through_the_loader_engine(
     assert loader_engine.seen["suffix"] == suffix
 
 
-@pytest.mark.parametrize("mime", ["application/msword", "application/vnd.ms-powerpoint"])
+@pytest.mark.parametrize(
+    "mime", ["application/msword", "application/vnd.ms-powerpoint", "application/rtf"]
+)
 def test_legacy_office_without_libreoffice_is_a_named_error_before_the_download(
     loader_engine, monkeypatch, mime
 ):

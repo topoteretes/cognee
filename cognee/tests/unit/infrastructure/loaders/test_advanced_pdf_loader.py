@@ -1,7 +1,8 @@
 """The advanced PDF loader reads PDFs with docling's models and needs ``cognee[docling-full]``.
 
-docling's converter is replaced by a stand-in, so these tests need neither docling nor
-its models.
+docling's converter is replaced by a stand-in, so these tests need none of its models. The
+tests that convert a document need docling installed, for its conversion status, and skip
+without it.
 """
 
 from types import SimpleNamespace
@@ -25,7 +26,13 @@ class _Converter:
         self.sources.append(source)
         if self.error is not None:
             raise self.error
-        return SimpleNamespace(document=SimpleNamespace(export_to_text=lambda: self.text))
+        from docling.datamodel.base_models import ConversionStatus
+
+        return SimpleNamespace(
+            status=ConversionStatus.SUCCESS,
+            errors=[],
+            document=SimpleNamespace(export_to_text=lambda **_options: self.text),
+        )
 
 
 @pytest.fixture
@@ -68,6 +75,7 @@ def test_it_keeps_its_loader_name():
 
 @pytest.mark.asyncio
 async def test_it_returns_the_text_docling_extracted(monkeypatch, pdf_path):
+    pytest.importorskip("docling")
     converter = _Converter(text="Results\n\n| Region | Revenue |\n| North | 120 |")
     _use(monkeypatch, converter)
 
@@ -79,6 +87,7 @@ async def test_it_returns_the_text_docling_extracted(monkeypatch, pdf_path):
 
 @pytest.mark.asyncio
 async def test_an_option_of_the_former_loader_is_accepted(monkeypatch, pdf_path):
+    pytest.importorskip("docling")
     _use(monkeypatch, _Converter(text="text"))
 
     assert await AdvancedPdfLoader().load(pdf_path, persist=False, strategy="hi_res") == "text"

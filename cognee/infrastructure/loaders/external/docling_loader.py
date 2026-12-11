@@ -125,7 +125,8 @@ def docling_text(file_path: str, content: bytes | None = None) -> str:
     names it: docling picks the format from the extension.
 
     Raises ImportError when docling is not installed, and when the conversion needs
-    the torch-based models the slim profile leaves out (PDFs and images).
+    the torch-based models the slim profile leaves out (PDFs and images). Raises
+    RuntimeError when docling cannot convert the document, or converts only part of it.
     """
     with _DOCLING_CONVERTER_LOCK:
         converter = _get_docling_converter()
@@ -153,7 +154,19 @@ def docling_text(file_path: str, content: bytes | None = None) -> str:
         if e.__cause__ is None:
             raise
         raise RuntimeError(f"{e} Reason: {e.__cause__}") from e
-    return conv_result.document.export_to_text()
+
+    from docling.datamodel.base_models import ConversionStatus  # ty:ignore[unresolved-import]
+
+    if conv_result.status != ConversionStatus.SUCCESS:
+        # convert() raises on a failed conversion but returns a partial one, in which the
+        # pages docling could not read are missing from the document.
+        reasons = "; ".join(error.error_message for error in conv_result.errors)
+        raise RuntimeError(
+            f"docling converted only part of '{file_path}' ({conv_result.status.value}). {reasons}"
+        )
+    # docling files the text it finds inside a picture under that picture, and leaves it out
+    # of the export unless asked.
+    return conv_result.document.export_to_text(traverse_pictures=True)
 
 
 class DoclingLoader(LoaderInterface):

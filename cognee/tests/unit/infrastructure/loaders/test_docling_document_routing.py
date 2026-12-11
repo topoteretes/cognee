@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -104,3 +105,53 @@ def test_a_failed_conversion_names_its_reason(monkeypatch, tmp_path):
 
     assert "Conversion failed for: old.doc" in str(raised.value)
     assert "LibreOffice is required to convert a .doc file" in str(raised.value)
+
+
+def test_a_partial_conversion_is_refused(monkeypatch, tmp_path):
+    pytest.importorskip("docling")
+    from docling.datamodel.base_models import ConversionStatus
+
+    from cognee.infrastructure.loaders.external import docling_loader
+
+    class _Converter:
+        def convert(self, source):
+            # docling returns a conversion that read only some pages; it does not raise.
+            return SimpleNamespace(
+                status=ConversionStatus.PARTIAL_SUCCESS,
+                errors=[SimpleNamespace(error_message="Page 2 failed to parse.")],
+                document=SimpleNamespace(export_to_text=lambda **_options: "the first page"),
+            )
+
+    monkeypatch.setattr(docling_loader, "_get_docling_converter", lambda: _Converter())
+
+    with pytest.raises(RuntimeError) as raised:
+        docling_loader.docling_text(str(tmp_path / "report.pdf"))
+
+    assert "only part of" in str(raised.value)
+    assert "Page 2 failed to parse." in str(raised.value)
+
+
+def test_text_inside_a_picture_is_kept(monkeypatch, tmp_path):
+    pytest.importorskip("docling")
+    from docling.datamodel.base_models import ConversionStatus
+    from docling_core.types.doc import DocItemLabel, DoclingDocument
+
+    from cognee.infrastructure.loaders.external import docling_loader
+
+    # The shape docling's PDF pipeline gives a chart or a screenshot: its text is a child
+    # of the picture.
+    document = DoclingDocument(name="report")
+    document.add_text(label=DocItemLabel.PARAGRAPH, text="Revenue grew in the third quarter.")
+    picture = document.add_picture()
+    document.add_text(label=DocItemLabel.TEXT, text="Q3 revenue 4.2 million", parent=picture)
+
+    class _Converter:
+        def convert(self, source):
+            return SimpleNamespace(status=ConversionStatus.SUCCESS, errors=[], document=document)
+
+    monkeypatch.setattr(docling_loader, "_get_docling_converter", lambda: _Converter())
+
+    text = docling_loader.docling_text(str(tmp_path / "report.pdf"))
+
+    assert "Revenue grew in the third quarter." in text
+    assert "Q3 revenue 4.2 million" in text

@@ -22,7 +22,7 @@ uv sync --extra google-drive
 ```
 
 Office files need a document loader, the `docling` extra (`pip install "cognee[docling]"`,
-Docling 2.116 or newer). The legacy binary formats `.doc`, `.xls` and `.ppt`
+Docling 2.116 or newer). The legacy binary formats `.doc`, `.xls` and `.ppt`, and `.rtf`,
 are first converted to Open XML by LibreOffice, so they also need `soffice` or `libreoffice`
 on PATH, or the macOS application in `/Applications` (on Debian or Ubuntu:
 `libreoffice-writer libreoffice-calc libreoffice-impress`).
@@ -70,8 +70,9 @@ only when the scan completes without a transient failure. A rate limit or auth i
 retains partial progress and does not delete files absent from the incomplete listing. An
 extraction or load failure uses DLT's existing rollback/retry mechanism.
 
-A file whose format has no registered loader, or a legacy `.doc`, `.xls` or `.ppt` without
-LibreOffice, is skipped without a download and counted as `failed_loader_unavailable`; it
+A file whose format has no registered loader, or a legacy `.doc`, `.xls` or `.ppt` or an
+`.rtf` without LibreOffice, is skipped without a download and counted as
+`failed_loader_unavailable`; it
 does not hold the cursor or the upgrade marker. The folder records which of the formats above
 could be read when it was scanned. When a sync finds that one which could not be read now can,
 for instance after `cognee[docling]` or LibreOffice was installed, it scans the folder once
@@ -161,7 +162,7 @@ Formats read: Google Docs (text), Sheets (CSV, first sheet only) and Slides (tex
 `text/*` file plus JSON and XML, and Office and document files (`.docx`, `.xlsx`, `.pptx`, `.odt`,
 `.ods`, `.odp`, `.rtf`, `.html`, `.epub`, and the legacy `.doc`, `.xls`, `.ppt`). They go through
 cognee's loader engine, the same loaders `add()` uses. Office files, `.rtf` and `.epub` need the
-`docling` extra, and the legacy binary formats also LibreOffice; `.html` is
+`docling` extra, and the legacy binary formats and `.rtf` also LibreOffice; `.html` is
 read as plain text without it. Images, audio and video are not read.
 
 Other files are counted in `cognee_sync_stats`. The log names a file that fails or is over your
