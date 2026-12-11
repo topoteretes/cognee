@@ -1,6 +1,6 @@
 import io
 import os.path
-from pathlib import PureWindowsPath
+from pathlib import PureWindowsPath, PurePosixPath
 from typing import BinaryIO, TypedDict
 from urllib.parse import unquote, urlparse
 
@@ -30,14 +30,11 @@ def _derive_basename(file_path: str) -> str | None:
       semantics (the extension is stored separately in ``FileMetadata["extension"]``).
     """
     candidate = file_path
-    if candidate.startswith("file://"):
-        candidate = unquote(urlparse(candidate).path)
+    if file_path.startswith("file://"):
+     candidate = unquote(urlparse(file_path).path)
+    return PurePosixPath(candidate).stem or None
 
-    # ``PureWindowsPath`` treats both "/" and "\\" as separators regardless of host
-    # OS, so basename + stem resolution is OS-independent (a plain ``Path`` /
-    # ``PurePosixPath`` would not split "\\"). Percent-decoding above is URL work
-    # that pathlib cannot do.
-    return PureWindowsPath(candidate).stem or None
+    return PureWindowsPath(file_path).stem or None 
 
 
 class FileMetadata(TypedDict):
