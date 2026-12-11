@@ -334,11 +334,13 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
         try:
             classes: dict[str, URIRef] = {}
             individuals: dict[str, URIRef] = {}
+            uri_to_category: dict[URIRef, str] = {}
 
             if not self.graph:
-                self.lookup: dict[str, dict[str, URIRef]] = {
+                self.lookup: dict[str, dict] = {
                     "classes": classes,
                     "individuals": individuals,
+                    "uri_to_category": uri_to_category,
                 }
 
                 return
@@ -347,14 +349,21 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
                 key = self._uri_to_key(cls)
                 classes[key] = cls
 
+            class_uris = set(classes.values())
+
             for subj, _, obj in self.graph.triples((None, RDF.type, None)):
-                if obj in classes.values():
+                if obj in class_uris:
                     key = self._uri_to_key(subj)
                     individuals[key] = subj
+                    uri_to_category[subj] = "individuals"
+
+            for cls in classes.values():
+                uri_to_category[cls] = "classes"
 
             self.lookup = {
                 "classes": classes,
                 "individuals": individuals,
+                "uri_to_category": uri_to_category,
             }
             logger.info(
                 "Lookup built: %d classes, %d individuals",
@@ -382,12 +391,14 @@ class RDFLibOntologyResolver(BaseOntologyResolver):
             raise FindClosestMatchError() from e
 
     def _get_category(self, uri: URIRef) -> str:
+        uri_to_category = self.lookup.get("uri_to_category")
+        if uri_to_category is not None:
+            return uri_to_category.get(uri, "unknown")
         if uri in self.lookup.get("classes", {}).values():
             return "classes"
         if uri in self.lookup.get("individuals", {}).values():
             return "individuals"
         return "unknown"
-
     def get_subgraph(
         self, node_name: str, node_type: str = "individuals", directed: bool = True
     ) -> tuple[list[AttachedOntologyNode], list[tuple[str, str, str]], AttachedOntologyNode | None]:
