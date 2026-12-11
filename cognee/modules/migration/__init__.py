@@ -36,7 +36,9 @@ from .sources import (
     LettaSource,
     Mem0Source,
     MemorySource,
+    OMPSource,
     ZepSource,
+    open_archive_source,
 )
 
 __all__ = [
@@ -67,6 +69,7 @@ __all__ = [
     "LettaSource",
     "Mem0Source",
     "MemorySource",
+    "OMPSource",
     "TranslationResult",
     "ZepSource",
     "build_snapshot",
@@ -75,6 +78,7 @@ __all__ = [
     "export_dataset",
     "find_archive_root",
     "import_memory_source",
+    "open_archive_source",
     "pack_archive",
     "read_archive",
     "read_manifest",

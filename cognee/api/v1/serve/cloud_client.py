@@ -937,6 +937,8 @@ class CloudClient:
             payload["memory_only"] = bool(kwargs["memory_only"])
         if kwargs.get("clean_history"):
             payload["clean_history"] = True
+        if kwargs.get("reason"):
+            payload["reason"] = kwargs["reason"]
 
         async with session.post(
             f"{self.service_url}/api/v1/forget",

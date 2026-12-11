@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from cognee.modules.cognify.estimator import DryRunEstimate
     from cognee.modules.data.models import Dataset
     from cognee.modules.improve import ImproveResult
+    from cognee.modules.migration.receipt import ImportReceipt
     from cognee.tasks.presort.models import PresortReport
 
 from cognee.infrastructure.background_tasks import register_background_task
@@ -844,6 +845,9 @@ class RememberResult:
             short machine-readable reason such as ``"insufficient_credits"``.
             The data was stored as usual and ``improve`` stays ``None``; a
             later improve covers what this one would have. ``None`` otherwise.
+        receipt: The ``ImportReceipt`` of an Open Memory Protocol import
+            (``remember(OMPSource(...))``): one outcome per tombstone and
+            memory of the payload. ``None`` for every other call.
 
     Example::
 
@@ -896,6 +900,7 @@ class RememberResult:
         self.after_run_error: str | None = None
         # The reason a host admission check gave for not starting it at all.
         self.improve_skipped: str | None = None
+        self.receipt: ImportReceipt | None = None
         self._task: asyncio.Task | None = None
         self._started_at: float = time.monotonic()
 

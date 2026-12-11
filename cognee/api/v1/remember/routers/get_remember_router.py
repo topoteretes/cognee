@@ -30,6 +30,27 @@ logger = get_logger()
 EmptyExampleStr = Annotated[str, WithJsonSchema({"type": "string", "example": ""})]
 
 
+def _open_uploaded_export(upload, directory: str, mode: str):
+    """Put an uploaded export in ``directory`` and open the source that reads it.
+
+    A ``.json`` upload is an inline Open Memory Protocol payload. Anything else
+    is a packed archive (tar or zip): a COGX 0.2 archive or an OMP bundle, told
+    apart by its manifest. Blocking file I/O: call it off the event loop.
+    """
+    import shutil
+    from pathlib import Path
+
+    from cognee.modules.migration import open_archive_source
+    from cognee.modules.migration.archive import unpack_archive
+
+    if (upload.filename or "").lower().endswith(".json"):
+        payload_path = Path(directory) / "payload.json"
+        with open(payload_path, "wb") as handle:
+            shutil.copyfileobj(upload.file, handle)
+        return open_archive_source(payload_path, mode=mode)
+    return open_archive_source(unpack_archive(upload.file, directory), mode=mode)
+
+
 async def _import_cogx_archives(
     uploads,
     dataset_name,
@@ -38,12 +59,14 @@ async def _import_cogx_archives(
     user,
     run_in_background: bool = False,
 ):
-    """Import uploaded COGX archive tarballs (produced by ``cognee.push()``)."""
+    """Import uploaded exports: COGX archives (produced by ``cognee.push()``) and
+    Open Memory Protocol payloads, packed (tar, zip) or inline (``.json``)."""
+    import asyncio
     import tarfile
     import tempfile
+    import zipfile
 
-    from cognee.modules.migration import COGXArchiveSource, import_memory_source
-    from cognee.modules.migration.archive import unpack_archive
+    from cognee.modules.migration import import_memory_source
     from cognee.modules.migration.sources.base import IMPORT_MODES
     from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
         resolve_authorized_user_datasets,
@@ -65,8 +88,9 @@ async def _import_cogx_archives(
         results = []
         for upload in uploads:
             with tempfile.TemporaryDirectory() as temporary_directory:
-                archive_root = unpack_archive(upload.file, temporary_directory)
-                source = COGXArchiveSource(archive_root, mode=import_mode or "preserve")
+                source = await asyncio.to_thread(
+                    _open_uploaded_export, upload, temporary_directory, import_mode or "preserve"
+                )
                 results.append(
                     await import_memory_source(
                         source,
@@ -91,7 +115,7 @@ async def _import_cogx_archives(
         # and actionable message; the global handler in cognee/api/client.py
         # returns them.
         raise
-    except (ValueError, tarfile.TarError):
+    except (ValueError, tarfile.TarError, zipfile.BadZipFile):
         # Log the detail server-side; the response stays generic so exception
         # text / stack frames are not exposed to the caller (CodeQL py/stack-trace-exposure).
         logger.exception("COGX archive import validation error")

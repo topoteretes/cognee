@@ -1,6 +1,6 @@
-"""Round-trip tests for the real export mapping: _write_cogx -> read_archive -> translate_records.
+"""Round-trip tests for the export's graph mapping: _write_graph -> read_archive -> translate_records.
 
-These exercise the cognee -> COGX -> cognee path on synthetic (nodes, edges)
+These exercise the cognee -> COGX graph records -> cognee path on synthetic (nodes, edges)
 shaped exactly like ``get_graph_data()`` output — Entity, DocumentChunk,
 EntityType, and TextSummary nodes with contains/is_a edges — without touching
 a database. All tests are pure: no databases, no LLM calls, no network.
@@ -17,16 +17,26 @@ import pytest
 
 from cognee.modules.migration import export, loader
 from cognee.modules.migration.archive import pack_archive, unpack_archive
-from cognee.modules.migration.cogx import COGX_VERSION, read_archive, read_manifest
+from cognee.modules.migration.cogx import (
+    COGXArchiveWriter,
+    COGXEntity,
+    read_archive,
+    read_manifest,
+)
 from cognee.modules.migration.loader import translate_records
+from cognee.modules.migration.omp import OMPManifest
+from cognee.modules.migration.omp_bundle import GRAPH_DIRECTORY, write_bundle
 from cognee.modules.migration.sources.cogx_archive import COGXArchiveSource
+from cognee.modules.migration.sources.omp import OMPSource, open_archive_source
 
 
-def _write_cogx(nodes, edges, destination, dataset_name, **kwargs):
-    """The real export mapping over a graph with no recorded edge evidence and
-    no resolvable users, which is what these graph-only tests describe."""
+def _write_cogx(nodes, edges, destination, dataset_name):
+    """The real export mapping over a graph with no recorded edge evidence, no
+    resolvable users and no memories, which is what these graph-only tests
+    describe. Returns the record count per kind."""
     no_facts = export.ExportFacts(edge_support={}, actors={})
-    export._write_cogx(nodes, edges, destination, dataset_name, no_facts, **kwargs)
+    counts, _unattributed, _withheld = export._write_graph(nodes, edges, destination, no_facts)
+    return counts
 
 
 ALICE_ID = "11111111-1111-4111-8111-111111111111"
@@ -125,21 +135,19 @@ class TestPreserveRoundTrip:
             CHUNK_ID,
             SUMMARY_ID,
         }
-        # The chunk is also a document, so re-derive/cross-provider keeps its content.
-        documents = [record for record in records if record.kind == "document"]
-        assert [document.external_id for document in documents] == [CHUNK_ID]
-        assert documents[0].content == "Alice lives in Berlin."
+        # The chunk's content is a memory of the bundle, never a second record here.
+        assert not [record for record in records if record.kind == "document"]
 
         result = translate_records(records, "preserve")
         node_ids = {str(node.id) for node in _all_nodes(result)}
         assert {PERSON_TYPE_ID, CHUNK_ID, SUMMARY_ID} <= node_ids
 
-    def test_re_derive_roundtrip_keeps_chunk_content(self, tmp_path):
+    def test_re_derive_renders_the_graph_as_text(self, tmp_path):
         result = _roundtrip(tmp_path, mode="re-derive")
         assert result.cognify_data_items is True
         assert result.graph_batches == []
         contents = [item.data for item in result.data_items]
-        assert any("Alice lives in Berlin." in content for content in contents)
+        assert any("Alice lives in Berlin" in content for content in contents)
 
 
 class TestReExport:
@@ -147,23 +155,21 @@ class TestReExport:
         """H2: re-exporting into an existing destination starts from a clean slate."""
         nodes, edges = sample_graph()
         destination = tmp_path / "archive_cogx"
-        _write_cogx(nodes, edges, destination, "main_dataset")
+        first_counts = _write_cogx(nodes, edges, destination, "main_dataset")
         first_files = sorted(path.name for path in destination.iterdir())
-        first_counts = read_manifest(destination).counts
 
-        _write_cogx(nodes, edges, destination, "main_dataset")
+        counts = _write_cogx(nodes, edges, destination, "main_dataset")
 
         assert sorted(path.name for path in destination.iterdir()) == first_files
-        manifest = read_manifest(destination)
-        assert manifest.counts == first_counts
-        # JSONL line counts match the manifest: nothing was appended.
+        assert counts == first_counts == {"entity": 2, "raw_node": 3, "fact": 5}
+        # JSONL line counts match the counts: nothing was appended.
         for file_name, kind in (
             ("entities.jsonl", "entity"),
             ("facts.jsonl", "fact"),
             ("nodes.jsonl", "raw_node"),
         ):
             lines = (destination / file_name).read_text().splitlines()
-            assert len(lines) == manifest.counts[kind]
+            assert len(lines) == counts[kind]
 
         result = translate_records(read_archive(destination), "preserve")
         assert result.skipped_facts == 0
@@ -202,56 +208,26 @@ class TestBatchingBounds:
 
 
 class TestManifest:
-    def test_embedding_model_and_version_stamped(self, tmp_path):
-        nodes, edges = sample_graph()
-        destination = tmp_path / "archive_cogx"
-        _write_cogx(
-            nodes, edges, destination, "main_dataset", embedding_model="text-embedding-3-large"
-        )
-        manifest = read_manifest(destination)
-        assert manifest.cogx_version == COGX_VERSION
-        assert manifest.embedding_model == "text-embedding-3-large"
-        assert manifest.source_system == "cognee"
-        assert manifest.counts == {"entity": 2, "document": 1, "raw_node": 3, "fact": 5}
+    """The manifest of a COGX 0.x record archive, as its reader accepts it."""
 
-    def test_embedding_model_defaults_to_none(self, tmp_path):
-        nodes, edges = sample_graph()
+    def _archive(self, tmp_path):
         destination = tmp_path / "archive_cogx"
-        _write_cogx(nodes, edges, destination, "main_dataset")
-        assert read_manifest(destination).embedding_model is None
+        with COGXArchiveWriter(destination, source_system="cognee") as writer:
+            writer.write(COGXEntity(external_system="cognee", external_id=ALICE_ID, name="Alice"))
+        return destination
 
-    def test_migration_revision_roundtrips_to_source(self, tmp_path):
-        """The source store's stamped revision travels via the manifest and
-        surfaces on COGXArchiveSource, so the import can re-stamp the target
-        back to the revision the exported data actually has."""
-        nodes, edges = sample_graph()
-        destination = tmp_path / "archive_cogx"
-        _write_cogx(
-            nodes, edges, destination, "main_dataset", migration_revision="some_migration_slug"
-        )
-        assert read_manifest(destination).migration_revision == "some_migration_slug"
-        assert COGXArchiveSource(destination).migration_revision == "some_migration_slug"
+    def test_record_archive_keeps_its_own_version(self, tmp_path):
+        """The 1.0 flip is the bundle's: a record archive still says 0.2 and
+        still opens as one."""
+        destination = self._archive(tmp_path)
+        assert read_manifest(destination).cogx_version == "0.2"
+        assert isinstance(open_archive_source(destination), COGXArchiveSource)
 
-    def test_default_export_writes_no_social_layer(self, tmp_path):
-        """Without include_permissions, the archive must be knowledge-only:
-        no permissions.json (and a stale one from a previous export session
-        is removed by the writer's clean-slate init)."""
-        nodes, edges = sample_graph()
-        destination = tmp_path / "archive_cogx"
-        destination.mkdir()
-        (destination / "permissions.json").write_text("{}")
-        _write_cogx(nodes, edges, destination, "main_dataset")
-        assert not (destination / "permissions.json").exists()
-        assert COGXArchiveSource(destination).social_layer is None
-
-    def test_migration_revision_defaults_to_none(self, tmp_path):
-        """Archives without a revision (external systems, older exporters)
-        must leave the source attribute None so the import keeps its stamp."""
-        nodes, edges = sample_graph()
-        destination = tmp_path / "archive_cogx"
-        _write_cogx(nodes, edges, destination, "main_dataset")
-        assert read_manifest(destination).migration_revision is None
-        assert COGXArchiveSource(destination).migration_revision is None
+    def test_bundle_is_refused_by_the_record_archive_source(self, tmp_path):
+        destination = self._archive(tmp_path)
+        self._tamper_version(destination, "1.0")
+        with pytest.raises(ValueError, match="open_archive_source"):
+            COGXArchiveSource(destination)
 
     def _tamper_version(self, destination, version):
         manifest_path = destination / "manifest.json"
@@ -261,17 +237,13 @@ class TestManifest:
 
     def test_future_major_version_raises(self, tmp_path):
         """L7: archives from a newer major COGX version are rejected up front."""
-        nodes, edges = sample_graph()
-        destination = tmp_path / "archive_cogx"
-        _write_cogx(nodes, edges, destination, "main_dataset")
+        destination = self._archive(tmp_path)
         self._tamper_version(destination, "99.0")
         with pytest.raises(ValueError, match="99.0"):
             read_manifest(destination)
 
     def test_future_minor_version_accepted(self, tmp_path):
-        nodes, edges = sample_graph()
-        destination = tmp_path / "archive_cogx"
-        _write_cogx(nodes, edges, destination, "main_dataset")
+        destination = self._archive(tmp_path)
         self._tamper_version(destination, "0.99")
         assert read_manifest(destination).cogx_version == "0.99"
 
@@ -335,7 +307,7 @@ def _collect_records(source):
 
 class TestArchiveTransportRoundTrip:
     """End-to-end export -> pack -> unpack -> re-import through the public
-    ``COGXArchiveSource`` — the path ``cognee.push()`` and restore actually use.
+    ``open_archive_source`` — the path ``cognee.push()`` and restore actually use.
 
     Unlike the mapping tests above (which read the archive directory directly),
     this drives the real tar transport and the public re-import entry point, so
@@ -346,7 +318,21 @@ class TestArchiveTransportRoundTrip:
     def test_export_pack_unpack_reimport_preserves_graph(self, tmp_path):
         nodes, edges = sample_graph()
         archive_dir = tmp_path / "export_cogx"
-        _write_cogx(nodes, edges, archive_dir, "main_dataset")
+        write_bundle(
+            archive_dir,
+            OMPManifest.model_validate(
+                {
+                    "protocol_version": "0.6",
+                    "origin": "store:11111111-1111-4111-8111-111111111111",
+                    "exported_at": "2026-11-02T09:00:00Z",
+                    "intent": "copy",
+                    "cogx_version": "1.0",
+                }
+            ),
+            [],
+            [],
+        )
+        _write_cogx(nodes, edges, archive_dir / GRAPH_DIRECTORY, "main_dataset")
 
         # Transport: tar the archive, then unpack it into a fresh location, as a
         # restore on another instance (or after a backup) would.
@@ -355,8 +341,9 @@ class TestArchiveTransportRoundTrip:
             restore_root = unpack_archive(handle, tmp_path / "restored")
 
         # Re-import through the public source (defaults to preserve mode).
-        source = COGXArchiveSource(restore_root)
-        assert source.source_system == "cognee"
+        source = open_archive_source(restore_root)
+        assert isinstance(source, OMPSource)
+        assert source.keeps_node_ids
         result = translate_records(_collect_records(source), source.mode)
 
         # The full topology survives the round-trip with nothing skipped or
@@ -431,11 +418,11 @@ class TestExportDatasetSelfLoops:
             fake_get_authorized_existing_datasets,
         )
 
-        destination = tmp_path / "main_cogx"
+        destination = tmp_path / "main_export.json"
         result = asyncio.run(
             export_dataset(
                 "main_dataset",
-                format="cogx",
+                format="json",
                 destination=destination,
                 user=SimpleNamespace(id=uuid4()),
             )
@@ -443,12 +430,6 @@ class TestExportDatasetSelfLoops:
 
         assert result.num_nodes == 5
         assert result.num_edges == 5  # the SELF pair is excluded from the count
-        facts = [record for record in read_archive(destination) if record.kind == "fact"]
-        assert len(facts) == 5
-        assert all(fact.predicate != "SELF" for fact in facts)
-
-        # The filtered archive round-trips cleanly with no fabricated names.
-        translated = translate_records(read_archive(destination), "preserve")
-        assert translated.skipped_facts == 0
-        names = [getattr(node, "name", None) for node in _all_nodes(translated)]
-        assert not any(name and _is_uuid_string(name) for name in names)
+        exported = json.loads(destination.read_text())
+        assert len(exported["edges"]) == 5
+        assert all(edge["relationship_name"] != "SELF" for edge in exported["edges"])

@@ -103,6 +103,7 @@ def fake_import(monkeypatch):
                 "user": user,
                 "run_in_background": run_in_background,
                 "record_kinds": sorted(record.kind for record in records),
+                "memories": [memory.identifier async for memory in source.memories()],
             }
         )
         return FakeRememberResult(dataset_name=dataset_name)
@@ -323,3 +324,108 @@ class TestCogxArchiveErrorMapping:
 
         assert resp.status_code == 409
         assert "COGX archive import" in resp.json()["error"]
+
+
+OMP_MANIFEST = {
+    "protocol_version": "0.6",
+    "origin": "store:11111111-1111-4111-8111-111111111111",
+    "exported_at": "2026-11-02T09:00:00Z",
+    "intent": "copy",
+}
+OMP_MEMORY = {
+    "identifier": "9b2e7c14-3f6a-4d1e-8a5b-2c7f9e0d4b31",
+    "rev": "r1",
+    "created_at": "2026-11-01T10:00:00Z",
+    "body": "Status updates move to Friday",
+}
+
+
+def _omp_bundle(tmp_path):
+    from cognee.modules.migration.omp import OMPManifest, OMPMemory
+    from cognee.modules.migration.omp_bundle import write_bundle
+
+    bundle = tmp_path / "omp_bundle"
+    write_bundle(
+        bundle, OMPManifest.model_validate(OMP_MANIFEST), [OMPMemory.model_validate(OMP_MEMORY)], []
+    )
+    return bundle
+
+
+def _assert_omp_import(resp, fake_import, mode="preserve"):
+    from cognee.modules.migration import OMPSource
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "completed"
+    (call,) = fake_import.calls
+    assert isinstance(call["source"], OMPSource)
+    assert call["mode"] == mode
+    assert call["memories"] == [OMP_MEMORY["identifier"]]
+    assert call["record_kinds"] == []
+
+
+class TestOmpPayloadUpload:
+    def test_tar_bundle_goes_to_the_omp_source(self, client, fake_import, tmp_path):
+        tar_path = pack_archive(_omp_bundle(tmp_path), tmp_path / "export.tar.gz")
+
+        resp = client.post(
+            "/remember",
+            data={"datasetName": "test_dataset", "content_type": "cogx-archive"},
+            files=[_upload(tar_path.read_bytes(), "export.tar.gz")],
+        )
+
+        _assert_omp_import(resp, fake_import)
+
+    def test_zip_bundle_goes_to_the_omp_source(self, client, fake_import, tmp_path):
+        import zipfile
+
+        bundle = _omp_bundle(tmp_path)
+        zip_path = tmp_path / "export.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for path in sorted(bundle.iterdir()):
+                archive.write(path, arcname=f"export/{path.name}")
+
+        resp = client.post(
+            "/remember",
+            data={
+                "datasetName": "test_dataset",
+                "content_type": "cogx-archive",
+                "import_mode": "hybrid",
+            },
+            files=[("data", ("export.zip", zip_path.read_bytes(), "application/zip"))],
+        )
+
+        _assert_omp_import(resp, fake_import, mode="hybrid")
+
+    def test_json_upload_is_an_inline_payload(self, client, fake_import):
+        import json
+
+        payload = json.dumps({"manifest": OMP_MANIFEST, "memories": [OMP_MEMORY]}).encode()
+
+        resp = client.post(
+            "/remember",
+            data={"datasetName": "test_dataset", "content_type": "cogx-archive"},
+            files=[("data", ("export.JSON", payload, "application/json"))],
+        )
+
+        _assert_omp_import(resp, fake_import)
+
+    def test_malformed_json_upload_returns_400(self, client, fake_import):
+        resp = client.post(
+            "/remember",
+            data={"datasetName": "test_dataset", "content_type": "cogx-archive"},
+            files=[("data", ("export.json", b'{"memories": []}', "application/json"))],
+        )
+
+        assert resp.status_code == 400
+        assert resp.json()["error"] == "Invalid COGX archive."
+        assert fake_import.calls == []
+
+    def test_corrupt_zip_returns_400(self, client, fake_import):
+        resp = client.post(
+            "/remember",
+            data={"datasetName": "test_dataset", "content_type": "cogx-archive"},
+            files=[("data", ("export.zip", b"PK\x03\x04 not a zip", "application/zip"))],
+        )
+
+        assert resp.status_code == 400
+        assert fake_import.calls == []

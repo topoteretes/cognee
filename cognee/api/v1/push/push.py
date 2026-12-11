@@ -1,10 +1,11 @@
-"""SDK entry point: push a local dataset's knowledge graph to Cognee Cloud.
+"""SDK entry point: push a local dataset's memory to Cognee Cloud.
 
 Bridges ``cognee.export(format="cogx")`` and the remote remember endpoint:
-the dataset's graph is exported to a COGX archive, packed as a tarball, and
-uploaded via :class:`CloudClient`, where the receiving instance imports it
-through :class:`COGXArchiveSource` — preserving the local graph instead of
-re-deriving it from raw files (which is what ``sync`` does).
+the dataset is exported as a COGX 1.0 bundle (its memories, its forget
+tombstones and its graph), packed as a tarball, and uploaded via
+:class:`CloudClient`, where the receiving instance imports it through
+:class:`OMPSource` — preserving the local graph instead of re-deriving it
+from raw files (which is what ``sync`` does).
 
 Authentication reuses the ``serve`` stack: run ``cognee-cli serve`` (or
 ``await cognee.serve()``) once, and ``push`` picks up the saved credentials.
@@ -104,7 +105,9 @@ async def push(
     api_key: str | None = None,
     user=None,
 ) -> PushResult:
-    """Upload a local dataset's knowledge graph to a Cognee Cloud instance.
+    """Upload a local dataset's memories and knowledge graph to a Cognee Cloud instance.
+
+    A dataset that holds memories and no graph yet is pushed too.
 
     Args:
         dataset: Local dataset name or id. Requires read permission.
@@ -151,19 +154,20 @@ async def push(
                 archive_dir = Path(temporary_directory) / "cogx"
                 result = await export(dataset, format="cogx", destination=archive_dir, user=user)
 
-                if result.num_nodes == 0:
+                if not (result.num_nodes or result.num_memories or result.num_tombstones):
                     raise ValueError(
-                        f"Dataset {result.dataset_name!r} exported 0 nodes — nothing to push. "
-                        "Run cognee.cognify() (or cognee.remember()) on the dataset first to "
-                        "build its knowledge graph."
+                        f"Dataset {result.dataset_name!r} exported 0 nodes and 0 memories — "
+                        "nothing to push. Run cognee.remember() (or cognee.add()) on the "
+                        "dataset first."
                     )
 
                 tar_path = Path(temporary_directory) / f"{result.dataset_name}{ARCHIVE_SUFFIX}"
                 pack_archive(archive_dir, tar_path)
 
                 logger.info(
-                    "Pushing dataset %s (%d nodes, %d edges) to %s",
+                    "Pushing dataset %s (%d memories, %d nodes, %d edges) to %s",
                     result.dataset_name,
+                    result.num_memories,
                     result.num_nodes,
                     result.num_edges,
                     client.service_url,

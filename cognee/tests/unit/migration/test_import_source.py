@@ -1,8 +1,11 @@
 """Unit tests for import_memory_source and the remember() MemorySource dispatch.
 
-All tests are pure: no databases, no LLM calls, no network. The three sinks the
-import orchestration can hit (run_custom_pipeline, add, the nested remember)
-are monkeypatched so each test asserts exactly which of them fire per mode.
+All tests are pure: no databases, no LLM calls, no network. The sinks the
+import orchestration can hit (run_custom_pipeline, add, cognify) are
+monkeypatched so each test asserts exactly which of them fire per mode, and
+the revision store is a stand-in that accepts every memory. The import against
+the real revision store is covered in
+``cognee/tests/unit/modules/memory_revisions/test_import_legacy_sources.py``.
 """
 
 import asyncio
@@ -13,9 +16,11 @@ from uuid import uuid4
 
 import pytest
 
-from cognee.api.v1.remember.remember import RememberResult, remember
+from cognee.api.v1.remember.remember import remember
+from cognee.modules.memory_revisions.receive_revision import ReceivedRevision
 from cognee.modules.migration.cogx import COGXDocument, COGXEntity, COGXFact, COGXRecord
 from cognee.modules.migration.import_source import import_memory_source
+from cognee.modules.migration.receipt import RecordOutcome
 from cognee.modules.migration.sources.base import MemorySource
 
 # Module handles for monkeypatching the seams import_memory_source resolves
@@ -23,9 +28,11 @@ from cognee.modules.migration.sources.base import MemorySource
 # fails here because package __init__ files rebind submodule names to
 # same-named functions (e.g. ``cognee.api.v1.remember.remember``).
 add_module = importlib.import_module("cognee.api.v1.add")
+cognify_module = importlib.import_module("cognee.api.v1.cognify")
+import_source_module = importlib.import_module("cognee.modules.migration.import_source")
+receive_module = importlib.import_module("cognee.modules.memory_revisions.receive_revision")
 migrations_startup_module = importlib.import_module("cognee.modules.migrations.startup")
 pipeline_module = importlib.import_module("cognee.modules.run_custom_pipeline")
-remember_module = importlib.import_module("cognee.api.v1.remember.remember")
 serve_state = importlib.import_module("cognee.api.v1.serve.state")
 shared_utils = importlib.import_module("cognee.shared.utils")
 storage_module = importlib.import_module("cognee.tasks.storage.add_data_points")
@@ -80,7 +87,7 @@ def install_sinks(monkeypatch):
     sinks = SimpleNamespace(
         pipeline_calls=[],
         add_calls=[],
-        remember_calls=[],
+        cognify_calls=[],
         graph_flushes=[],
         migration_gate_calls=[],
     )
@@ -93,18 +100,41 @@ def install_sinks(monkeypatch):
                 await executable(kwargs.get("data"))
         return {"ds": SimpleNamespace(pipeline_run_id="run-123")}
 
-    async def fake_add_data_points(data_points, custom_edges=None, ctx=None, graph_only=False):
+    async def fake_add_data_points(
+        data_points, custom_edges=None, ctx=None, graph_only=False, owner_map=None
+    ):
         sinks.graph_flushes.append({"nodes": list(data_points), "edges": list(custom_edges or [])})
         return data_points
 
     async def fake_add(data, **kwargs):
         sinks.add_calls.append({"data": data, **kwargs})
 
-    async def fake_remember(data, dataset_name="main_dataset", **kwargs):
-        sinks.remember_calls.append({"data": data, "dataset_name": dataset_name, **kwargs})
-        result = RememberResult(status="completed", dataset_name=dataset_name)
-        result.items_processed = len(data)
-        return result
+    async def fake_cognify(**kwargs):
+        sinks.cognify_calls.append(kwargs)
+        return {"ds": SimpleNamespace(pipeline_run_id="cognify-run")}
+
+    async def fake_resolve_target(dataset_name, user):
+        return user, SimpleNamespace(id=uuid4(), name=dataset_name), True
+
+    async def fake_sync_local(dataset_id, identifiers, eraser):
+        return None
+
+    async def fake_receive_revision(dataset_id, memory, *, default_origin, **options):
+        """A store that holds nothing yet: every memory is accepted and must land."""
+        return ReceivedRevision(
+            RecordOutcome(
+                kind="memory",
+                origin=memory.origin or default_origin,
+                identifier=memory.identifier,
+                rev="minted",
+                outcome="accepted",
+            ),
+            revision_id=uuid4(),
+            data_id=uuid4(),
+        )
+
+    async def fake_mark_landed(revision_id):
+        return None
 
     async def fake_run_migrations_and_block(datasets, user):
         # writes_before_gate lets tests assert the gate fired before any
@@ -120,7 +150,11 @@ def install_sinks(monkeypatch):
     monkeypatch.setattr(pipeline_module, "run_custom_pipeline", fake_run_custom_pipeline)
     monkeypatch.setattr(storage_module, "add_data_points", fake_add_data_points)
     monkeypatch.setattr(add_module, "add", fake_add)
-    monkeypatch.setattr(remember_module, "remember", fake_remember)
+    monkeypatch.setattr(cognify_module, "cognify", fake_cognify)
+    monkeypatch.setattr(import_source_module, "_resolve_target", fake_resolve_target)
+    monkeypatch.setattr(import_source_module, "_sync_local", fake_sync_local)
+    monkeypatch.setattr(receive_module, "receive_revision", fake_receive_revision)
+    monkeypatch.setattr(receive_module, "mark_landed", fake_mark_landed)
     monkeypatch.setattr(
         migrations_startup_module, "run_migrations_and_block", fake_run_migrations_and_block
     )
@@ -140,22 +174,25 @@ def _summary_items(result):
 
 
 class TestImportMemorySourceModes:
-    def test_re_derive_fires_only_nested_remember(self, monkeypatch):
+    def test_re_derive_adds_then_cognifies(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
         source = FakeSource(_sample_records(), mode="re-derive")
 
         result = asyncio.run(import_memory_source(source, dataset_name="ds"))
 
-        # Re-derive: everything goes through the nested remember (add+cognify);
-        # no direct graph storage, no raw add.
-        assert len(sinks.remember_calls) == 1
+        # Re-derive: everything is stored as content and cognified; no direct
+        # graph storage.
+        assert len(sinks.add_calls) == 2  # the document, then the digests
+        assert len(sinks.cognify_calls) == 1
         assert sinks.pipeline_calls == []
-        assert sinks.add_calls == []
 
-        call = sinks.remember_calls[0]
-        assert call["dataset_name"] == "ds"
+        call = {
+            "data": [item for add_call in sinks.add_calls for item in add_call["data"]],
+            "node_set": sinks.add_calls[0]["node_set"],
+        }
+        assert sinks.add_calls[0]["dataset_name"] == "ds"
         assert call["node_set"] == ["import:fake"]
-        assert call["run_in_background"] is False
+        assert sinks.cognify_calls[0]["run_in_background"] is False
         # 1 document + 1 facts digest (entities have no description, so no
         # entity digest); the source graph becomes text, not graph batches.
         labels = [item.label for item in call["data"]]
@@ -169,7 +206,7 @@ class TestImportMemorySourceModes:
         assert summary["graph_nodes"] == 0
         assert summary["graph_edges"] == 0
         assert summary["skipped_facts"] == 0
-        # Nested remember processed 2 data items; no graph nodes to add.
+        # 2 bodies landed; no graph nodes to add.
         assert result.items_processed == 2
 
     def test_preserve_streams_graph_and_chunked_add(self, monkeypatch):
@@ -180,10 +217,10 @@ class TestImportMemorySourceModes:
 
         # Preserve + replayable: the graph imports through ONE streaming
         # pipeline task, raw content through chunked add (no cognify), and
-        # the nested remember never fires.
+        # cognify never fires.
         assert len(sinks.pipeline_calls) == 1
         assert len(sinks.add_calls) == 1
-        assert sinks.remember_calls == []
+        assert sinks.cognify_calls == []
 
         pipeline = sinks.pipeline_calls[0]
         assert pipeline["dataset"] == "ds"
@@ -240,19 +277,28 @@ class TestImportMemorySourceModes:
         (summary,) = _summary_items(result)
         assert summary["graph_nodes"] == 8
 
-    def test_preserve_non_replayable_uses_buffered_batches(self, monkeypatch):
+    def test_preserve_non_replayable_is_read_once_then_streamed(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
-        source = FakeSource(_sample_records(), mode="preserve")
-        source.replayable = False
+        reads = []
+
+        class OneShotSource(FakeSource):
+            replayable = False
+
+            async def records(self):
+                reads.append(1)
+                async for record in super().records():
+                    yield record
+
+        source = OneShotSource(_sample_records(), mode="preserve")
 
         result = asyncio.run(import_memory_source(source, dataset_name="ds"))
 
-        # One-shot sources cannot be re-streamed: the buffered path wraps
-        # bounded graph batches as pipeline data instead.
-        pipeline = sinks.pipeline_calls[0]
-        batches = [item.data for item in pipeline["data"]]
-        assert sum(len(batch["nodes"]) for batch in batches) == 2
-        assert sum(len(batch["edges"]) for batch in batches) == 1
+        # One-shot sources cannot be re-streamed: their records are read once
+        # into memory and the import passes over that copy.
+        assert len(reads) == 1
+        assert len(_flushed_nodes(sinks)) == 2
+        assert len(_flushed_edges(sinks)) == 1
+        assert len(sinks.add_calls) == 1
 
         (summary,) = _summary_items(result)
         assert summary["graph_nodes"] == 2
@@ -274,26 +320,28 @@ class TestImportMemorySourceModes:
         (summary,) = _summary_items(result)
         assert summary["graph_import"] == "running"
 
-    def test_hybrid_fires_pipeline_and_nested_remember(self, monkeypatch):
+    def test_hybrid_fires_pipeline_and_cognify(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
         source = FakeSource(_sample_records(), mode="hybrid")
 
         result = asyncio.run(import_memory_source(source, dataset_name="ds"))
 
-        # Hybrid: graph batches are preserved AND raw content is cognified.
+        # Hybrid: the graph is preserved AND raw content is cognified.
         assert len(sinks.pipeline_calls) == 1
-        assert len(sinks.remember_calls) == 1
-        assert sinks.add_calls == []
+        assert len(sinks.cognify_calls) == 1
 
-        call = sinks.remember_calls[0]
+        (call,) = sinks.add_calls
         assert call["node_set"] == ["import:fake"]
         assert len(call["data"]) == 1  # the document only; the graph is preserved
 
         (summary,) = _summary_items(result)
         assert summary["graph_nodes"] == 2
         assert summary["graph_edges"] == 1
-        # Nested remember processed 1 data item, plus 2 preserved graph nodes.
+        # 1 body landed, plus 2 preserved graph nodes.
         assert result.items_processed == 3
+        # The result polls the cognify run; the graph import's run is in the summary.
+        assert result.pipeline_run_id == "cognify-run"
+        assert summary["pipeline_run_id"] == "run-123"
 
     def test_run_in_background_threads_into_pipeline(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
@@ -302,7 +350,7 @@ class TestImportMemorySourceModes:
         asyncio.run(import_memory_source(source, dataset_name="ds", run_in_background=True))
 
         assert sinks.pipeline_calls[0]["run_in_background"] is True
-        assert sinks.remember_calls[0]["run_in_background"] is True
+        assert sinks.cognify_calls[0]["run_in_background"] is True
 
     def test_explicit_node_set_overrides_default(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
@@ -463,10 +511,10 @@ class TestResolvedEdgeDeduplication:
         assert summary["graph_edges"] == 1
         assert summary["deduped_edges"] == 1
 
-    def test_buffered_import_dedupes_resolved_edges(self, monkeypatch):
+    def test_one_shot_import_dedupes_resolved_edges(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
         source = FakeSource(self._records_with_resolved_duplicate(), mode="preserve")
-        source.replayable = False  # force the buffered path
+        source.replayable = False  # read once, then streamed from memory
 
         asyncio.run(import_memory_source(source, dataset_name="ds"))
 
@@ -495,8 +543,6 @@ class TestSocialLayerRestore:
         return source
 
     def test_import_runs_as_archived_owner_and_applies_grants(self, monkeypatch):
-        import cognee.modules.migration.import_source as import_source_module
-
         sinks = install_sinks(monkeypatch)
         owner_stub = SimpleNamespace(id=uuid4(), email="owner@example.com")
         superuser = SimpleNamespace(id=uuid4(), email="admin@example.com", is_superuser=True)
@@ -577,8 +623,6 @@ class TestSourceRevisionRestamp:
         assert _revision_to_stamp("rev_a", None, self.CHAIN) is None
 
     def test_import_runs_restamp_after_the_rows_land(self, monkeypatch):
-        import cognee.modules.migration.import_source as import_source_module
-
         sinks = install_sinks(monkeypatch)
         restamp_calls = []
 
@@ -632,7 +676,7 @@ class TestRememberDispatch:
         # The guard fires before any local work happens.
         assert sinks.pipeline_calls == []
         assert sinks.add_calls == []
-        assert sinks.remember_calls == []
+        assert sinks.cognify_calls == []
 
     def test_session_id_raises(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
@@ -641,9 +685,9 @@ class TestRememberDispatch:
         with pytest.raises(ValueError, match="session_id"):
             asyncio.run(remember(source, session_id="session-1"))
 
-        assert sinks.remember_calls == []
+        assert sinks.add_calls == []
 
-    def test_kwargs_forwarded_to_nested_remember(self, monkeypatch):
+    def test_kwargs_forwarded_to_cognify(self, monkeypatch):
         sinks = install_sinks(monkeypatch)
         source = FakeSource(_sample_records(), mode="re-derive")
 
@@ -657,13 +701,14 @@ class TestRememberDispatch:
             )
         )
 
-        call = sinks.remember_calls[0]
+        call = sinks.cognify_calls[0]
         assert call["custom_prompt"] == "extract people"
         assert call["chunk_size"] == 512
-        assert call["self_improvement"] is False
         assert call["chunker"] is None
-        assert call["dataset_name"] == "ds"
-        assert call["node_set"] == ["import:fake"]
+        # The automatic improve does not follow an import.
+        assert "self_improvement" not in call
+        assert sinks.add_calls[0]["dataset_name"] == "ds"
+        assert sinks.add_calls[0]["node_set"] == ["import:fake"]
         assert _summary_items(result)
 
     def test_dispatch_returns_import_result(self, monkeypatch):
@@ -677,4 +722,4 @@ class TestRememberDispatch:
         assert summary["mode"] == "preserve"
         assert len(sinks.pipeline_calls) == 1
         assert len(sinks.add_calls) == 1
-        assert sinks.remember_calls == []
+        assert sinks.cognify_calls == []

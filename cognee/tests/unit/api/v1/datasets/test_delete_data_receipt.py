@@ -370,8 +370,9 @@ def test_receipt_shape_is_the_dto():
 @pytest.mark.asyncio
 async def test_forget_data_item_returns_the_receipt_unchanged():
     """``forget(data_id=...)`` returns what ``delete_data`` produced, so the resolved
-    ``data_id`` is never overwritten with the caller's (legacy) value. The one key
-    it adds is ``search_history_removed`` (always False for one item)."""
+    ``data_id`` is never overwritten with the caller's (legacy) value. The keys
+    it adds are ``search_history_removed`` (always False for one item) and
+    ``tombstoned`` (False for an item that has no revision record)."""
     dataset_id, legacy_id, resolved_id = uuid4(), uuid4(), uuid4()
     user = SimpleNamespace(id=uuid4())
     receipt = {
@@ -387,13 +388,14 @@ async def test_forget_data_item_returns_the_receipt_unchanged():
 
     with (
         patch.object(forget_module, "_resolve_dataset_id", AsyncMock(return_value=dataset_id)),
+        patch.object(forget_module, "_tombstone_memory", AsyncMock(return_value=None)),
         patch.object(
             datasets_module.datasets, "delete_data", AsyncMock(return_value=receipt)
         ) as delete_data,
     ):
         result = await forget_module._forget_data_item(legacy_id, dataset_id, user)
 
-    assert result == {**receipt, "search_history_removed": False}
+    assert result == {**receipt, "search_history_removed": False, "tombstoned": False}
     assert result["data_id"] == str(resolved_id)
     delete_data.assert_awaited_once_with(
         dataset_id=dataset_id, data_id=legacy_id, user=user, delete_dataset_if_empty=False
@@ -409,12 +411,13 @@ async def test_forget_data_item_logs_not_found_instead_of_deleted():
 
     with (
         patch.object(forget_module, "_resolve_dataset_id", AsyncMock(return_value=dataset_id)),
+        patch.object(forget_module, "_tombstone_memory", AsyncMock(return_value=None)),
         patch.object(datasets_module.datasets, "delete_data", AsyncMock(return_value=receipt)),
         patch.object(forget_module, "logger") as logger,
     ):
         result = await forget_module._forget_data_item(data_id, dataset_id, user)
 
-    assert result == {**receipt, "search_history_removed": False}
+    assert result == {**receipt, "search_history_removed": False, "tombstoned": False}
     logger.info.assert_called_once()
     message = logger.info.call_args.args[0]
     assert "nothing to delete" in message and "not found" in message
