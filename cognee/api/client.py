@@ -40,7 +40,7 @@ from cognee.api.v1.datasets.routers import get_datasets_router
 from cognee.api.v1.delete.routers import get_delete_router
 from cognee.api.v1.enola.routers import get_enola_router
 from cognee.api.v1.forget.routers import get_forget_router
-from cognee.api.v1.health.routers import get_health_router
+from cognee.api.v1.health.routers import get_health_router, get_setup_health_router
 from cognee.api.v1.improve.routers import get_improve_router
 from cognee.api.v1.integrations.routers import get_integrations_router
 from cognee.api.v1.llm.routers import get_llm_router
@@ -503,6 +503,12 @@ app.include_router(
 app.include_router(
     get_health_router(),
     prefix="/health",
+    tags=["health"],
+)
+
+app.include_router(
+    get_setup_health_router(),
+    prefix="/api/v1/health/setup",
     tags=["health"],
 )
 
