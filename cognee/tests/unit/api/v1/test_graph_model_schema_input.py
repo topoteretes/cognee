@@ -18,9 +18,11 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+import cognee
 from cognee.api.v1.cognify.routers.get_cognify_router import get_cognify_router
 from cognee.api.v1.remember.routers.get_remember_router import get_remember_router
 from cognee.exceptions import CogneeApiError, CogneeValidationError
+from cognee.infrastructure.databases.graph.config import get_graph_config
 from cognee.infrastructure.engine import DataPoint, Edge, FromIdentity
 from cognee.modules.users.methods import get_authenticated_user
 from cognee.shared.data_models import KnowledgeGraph
@@ -289,6 +291,23 @@ async def test_cognify_passes_a_class_through_unchanged(local_cognify):
 @pytest.mark.asyncio
 async def test_cognify_takes_none_as_the_default_model(local_cognify):
     await cognify_mod.cognify(graph_model=None, extractor="llm")
+
+    assert local_cognify.tasks.await_args.kwargs["graph_model"] is KnowledgeGraph
+
+
+@pytest.mark.asyncio
+async def test_cognify_defaults_to_the_model_set_in_config(local_cognify):
+    with patch.object(get_graph_config(), "graph_model", KnowledgeGraph):
+        cognee.config.set_graph_model(StaffGraph)
+        await cognify_mod.cognify(extractor="llm")
+
+    assert local_cognify.tasks.await_args.kwargs["graph_model"] is StaffGraph
+
+
+@pytest.mark.asyncio
+async def test_cognify_prefers_the_callers_model_over_config(local_cognify):
+    with patch.object(get_graph_config(), "graph_model", StaffGraph):
+        await cognify_mod.cognify(graph_model=KnowledgeGraph, extractor="llm")
 
     assert local_cognify.tasks.await_args.kwargs["graph_model"] is KnowledgeGraph
 

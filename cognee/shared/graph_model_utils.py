@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from pydantic._internal._core_utils import CoreSchemaOrField, is_core_schema
 from pydantic.json_schema import GenerateJsonSchema, models_json_schema
 
+from cognee.infrastructure.databases.graph.config import get_graph_config
 from cognee.infrastructure.engine import DataPoint, Edge, FromIdentity
 from cognee.shared.data_models import KnowledgeGraph
 from cognee.shared.exceptions import (
@@ -80,8 +81,9 @@ def _reject_external_refs(node) -> None:
 def resolve_graph_model(graph_model: type[BaseModel] | dict[str, Any] | None) -> type[BaseModel]:
     """The model class a cognify run extracts into, from either form a caller may pass.
 
-    ``None`` is the default ``KnowledgeGraph``; a class is returned as it is; a dict is a
-    JSON schema (what ``POST /cognify`` and ``POST /remember`` take, and what
+    ``None`` is the model set with ``cognee.config.set_graph_model()`` (``KnowledgeGraph``
+    unless one was set); a class is returned as it is; a dict is a JSON schema (what
+    ``POST /cognify`` and ``POST /remember`` take, and what
     ``graph_model_to_graph_schema`` produces) and is built into a class here. This is the
     one place a schema becomes a class on the way into a run, so every schema passes the
     ``$ref`` guards of ``graph_schema_to_graph_model``. A bad schema (a malformed title or
@@ -89,7 +91,7 @@ def resolve_graph_model(graph_model: type[BaseModel] | dict[str, Any] | None) ->
     ``CogneeValidationError`` (HTTP 400); any other failure is a server error.
     """
     if graph_model is None:
-        return KnowledgeGraph
+        graph_model = get_graph_config().graph_model
     if isinstance(graph_model, type):
         if not issubclass(graph_model, BaseModel):
             raise InvalidGraphSchemaError(
