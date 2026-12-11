@@ -1,10 +1,12 @@
 """Sync a GitHub installation's repositories into the code graph.
 
 Thin orchestration over add() and cognify(): mint a fresh installation token,
-resolve which repositories to index, and for each repository ``add()`` its clone
-URL, then ``cognify(data_ids=...)`` exactly the rows that add returned. A build
-scoped to its own repository means one that fails cannot be retried, or rolled
-back, together with another. Clone reuse and the snapshot-identity skip on
+resolve which repositories to index, ``add()`` each one by its clone URL, then
+build the rows those adds returned in one ``cognify(data_ids=...)`` run. One run
+for the sync, not one per repository: a dataset's repositories are extracted
+together, and a run scoped to one repository of a large installation leaves the
+others to a later run (``CLUSTER_INLINE_REBUILD_LIMIT``), so per-repository runs
+would mark each other for a rebuild on every sync. Clone reuse and the skip on
 unchanged repositories live in ``resolve_repo_source`` and the code graph tasks,
 which is what makes re-running this on every webhook cheap and idempotent.
 
@@ -133,10 +135,9 @@ async def list_installation_repositories(token: str) -> list[str]:
     return full_names
 
 
-async def _add_and_build(full_name: str, dataset_name: str, owner, token: str) -> None:
-    """Add one repository, then build exactly the rows that add returned."""
+async def _add_repository(full_name: str, dataset_name: str, owner, token: str):
+    """Add one repository and return the add's run info: its dataset and the rows to build."""
     from cognee.api.v1.add import add
-    from cognee.api.v1.cognify.cognify import cognify
     from cognee.modules.pipelines.exceptions import PipelineRunFailedError
     from cognee.modules.pipelines.models import PipelineRunErrored
 
@@ -163,12 +164,10 @@ async def _add_and_build(full_name: str, dataset_name: str, owner, token: str) -
             )
         )
     if not added.data_ids:
-        # cognify(data_ids=None) would build the whole dataset, and an empty list is
-        # refused there: this repository fails, the others go on.
+        # Without rows the repository would be counted as added and never built:
+        # this repository fails, the others go on.
         raise PipelineRunFailedError(message="GitHub repository add returned no data to build.")
-    # cognify() wraps a failure of the pipeline run in a cognee error (raise_on_error
-    # is on), so the loop in sync_repositories sees one repository's failure.
-    await cognify(datasets=[added.dataset_id], data_ids=added.data_ids, user=owner)
+    return added
 
 
 async def sync_repositories(
@@ -177,13 +176,15 @@ async def sync_repositories(
 ) -> None:
     """Index ``repo_full_names`` (default: every repo the installation covers).
 
-    Builds each repository to completion in turn — callers are already off the
-    request path (the post-install hook and webhook handling both run
-    detached), so there is nothing to hand off to. A repository that cannot be
-    cloned or built (a cognee error, an I/O or network failure) is logged and the sync
-    moves on. A failed token mint (installation-wide) aborts the sync, and so does an
-    error of another type from add() or from cognify() before its pipeline runs (for
-    example a migration or database error while resolving the rows).
+    Adds each repository in turn, then builds the added ones in one cognify run —
+    callers are already off the request path (the post-install hook and webhook
+    handling both run detached), so there is nothing to hand off to. A repository
+    that cannot be cloned or stored (a cognee error, an I/O or network failure) is
+    logged and the sync moves on. The build is one run, so a build that fails is
+    logged and fails every repository added in this sync. A failed token mint
+    (installation-wide) aborts the sync, and so does an error of another type from
+    add() or from cognify() before its pipeline runs (for example a migration or
+    database error while resolving the rows).
 
     The token is renewed before a clone whenever it is close to expiring, so a very large
     installation never starts a transfer near the end of one token's hour.
@@ -191,6 +192,7 @@ async def sync_repositories(
     # Imported here, not at module top: this module is imported at API
     # startup (via the adapter registration), and cognee's package root is
     # heavyweight.
+    from cognee.api.v1.cognify.cognify import cognify
     from cognee.exceptions import CogneeApiError
     from cognee.modules.operations import scrub_error_message
     from cognee.modules.users.methods import get_user
@@ -223,7 +225,11 @@ async def sync_repositories(
             account_login,
             dataset_name,
         )
+        handled = (CogneeApiError, OSError, aiohttp.ClientError, asyncio.TimeoutError)
         processed = failed = 0
+        dataset_id = None
+        added_names: list[str] = []
+        data_ids: list = []
         for position, full_name in enumerate(repo_full_names, start=1):
             if expires_at is None or expires_at - datetime.now(timezone.utc) < _TOKEN_RENEWAL:
                 token, expires_at = await mint_installation_token(installation_id)
@@ -234,18 +240,47 @@ async def sync_repositories(
                 # runs as system work: unset clones, and a set value that disables HTTP
                 # still refuses (track_sync above already stopped that case).
                 with operation_origin_scope(ORIGIN_BACKGROUND):
-                    await _add_and_build(full_name, dataset_name, owner, token)
-            except (CogneeApiError, OSError, aiohttp.ClientError, asyncio.TimeoutError) as error:
+                    added = await _add_repository(full_name, dataset_name, owner, token)
+            except handled as error:
                 message = scrub_error_message(str(error).replace(token, "[secret]"))
                 logger.error(
                     "GitHub sync for %s failed for %s: %s", account_login, full_name, message
                 )
                 failed += 1
             else:
-                processed += 1
+                dataset_id = added.dataset_id
+                added_names.append(full_name)
+                data_ids.extend(added.data_ids)
+            # Nothing is built yet, so none is processed: the build below reports that.
             await report_sync_progress(
                 phase="processing",
                 completed=position,
+                total=len(repo_full_names),
+                unit="repositories",
+                counts={"processed": 0, "failed": failed},
+            )
+        if added_names:
+            try:
+                # One run for every repository added: each is among the run's own rows,
+                # so none is left out and marked for a later rebuild, and the edges
+                # between them are built. cognify() wraps a failure of the pipeline
+                # run in a cognee error (raise_on_error is on).
+                with operation_origin_scope(ORIGIN_BACKGROUND):
+                    await cognify(datasets=[dataset_id], data_ids=data_ids, user=owner)
+            except handled as error:
+                message = scrub_error_message(str(error).replace(token, "[secret]"))
+                logger.error(
+                    "GitHub sync for %s failed to build %s: %s",
+                    account_login,
+                    ", ".join(added_names),
+                    message,
+                )
+                failed += len(added_names)
+            else:
+                processed = len(added_names)
+            await report_sync_progress(
+                phase="processing",
+                completed=len(repo_full_names),
                 total=len(repo_full_names),
                 unit="repositories",
                 counts={"processed": processed, "failed": failed},

@@ -2,10 +2,10 @@
 
 Token minting, repo listing, add() and cognify() are mocked. What is under test is
 the orchestration: one dataset per installation, each repository added by its
-credential-free clone URL with the token in ``codegraph_config`` and built in its
-own ``cognify(data_ids=...)`` run, a failing repository logged without stopping the
-others, a fresh token before each clone, and the full-installation default when no
-explicit repo list is given.
+credential-free clone URL with the token in ``codegraph_config``, the added ones
+built in one ``cognify(data_ids=...)`` run, a repository that cannot be added logged
+without stopping the others, a fresh token before each clone, and the
+full-installation default when no explicit repo list is given.
 """
 
 import asyncio
@@ -46,10 +46,13 @@ def _credential(**overrides):
     return SimpleNamespace(**{**defaults, **overrides})
 
 
+_DATASET_ID = uuid4()
+
+
 def _added(data_ids=None):
     return PipelineRunCompleted(
         pipeline_run_id=uuid4(),
-        dataset_id=uuid4(),
+        dataset_id=_DATASET_ID,
         dataset_name="github_acme_org",
         data_ingestion_info=[
             {"data_id": data_id, "run_info": None} for data_id in (data_ids or [uuid4()])
@@ -103,7 +106,7 @@ def mocks(monkeypatch):
     )
     monkeypatch.setattr(sync_module, "mint_installation_token", mocked.mint)
     monkeypatch.setattr(sync_module, "list_installation_repositories", mocked.list_repos)
-    # Patched at their home modules: _add_and_build imports both lazily.
+    # Patched at their home modules: the sync imports both lazily.
     monkeypatch.setattr(_add_module, "add", mocked.add)
     monkeypatch.setattr(_cognify_module, "cognify", mocked.cognify)
     monkeypatch.setattr(_users_methods, "get_user", mocked.get_user)
@@ -129,19 +132,31 @@ async def test_default_sync_covers_every_installation_repo(mocks):
 
 
 @pytest.mark.asyncio
-async def test_each_repository_is_built_in_its_own_scoped_run(mocks):
-    added = [_added(), _added([uuid4(), uuid4()])]
+async def test_the_added_repositories_are_built_in_one_scoped_run(mocks):
+    """A run per repository would leave the others out of each run in an installation
+    past CLUSTER_INLINE_REBUILD_LIMIT, and each run would mark them for a rebuild."""
+    names = [f"acme/repo{number}" for number in range(8)]
+    added = [_added() for _ in names]
     mocks.add.side_effect = added
+
+    await sync_module.sync_repositories(_credential(), names)
+
+    mocks.cognify.assert_awaited_once_with(
+        datasets=[_DATASET_ID],
+        data_ids=[data_id for run in added for data_id in run.data_ids],
+        user=mocks.owner,
+    )
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_built_before_every_repository_is_added(mocks):
+    order = []
+    mocks.add.side_effect = lambda *args, **kwargs: order.append("add") or _added()
+    mocks.cognify.side_effect = lambda **kwargs: order.append("cognify") or {}
 
     await sync_module.sync_repositories(_credential(), ["acme/api", "acme/web"])
 
-    assert mocks.cognify.await_count == 2
-    for run, call in zip(added, mocks.cognify.await_args_list):
-        assert call.kwargs == {
-            "datasets": [run.dataset_id],
-            "data_ids": run.data_ids,
-            "user": mocks.owner,
-        }
+    assert order == ["add", "add", "cognify"]
 
 
 @pytest.mark.asyncio
@@ -211,10 +226,8 @@ async def test_sync_reports_live_work_without_inventing_file_progress(mocks):
     [(["acme/api", "acme/web"], "failed"), (["acme/api"], "partial")],
 )
 async def test_handled_repo_failures_are_not_reported_successful(mocks, failing, state):
-    mocks.cognify.side_effect = [
-        CognifyFailedError(error_class="RuntimeError", error_message="secret")
-        if name in failing
-        else {}
+    mocks.add.side_effect = [
+        CodeRepositoryError(message="secret") if name in failing else _added()
         for name in ("acme/api", "acme/web")
     ]
 
@@ -222,7 +235,7 @@ async def test_handled_repo_failures_are_not_reported_successful(mocks, failing,
 
     progress = mocks.observations[-1]
     assert progress.state == state
-    assert progress.counts["failed"] == len(failing)
+    assert progress.counts == {"processed": 2 - len(failing), "failed": len(failing)}
     assert progress.reason == "processing_error"
     assert "secret" not in progress.model_dump_json()
 
@@ -264,30 +277,45 @@ async def test_a_failed_add_keeps_its_cause_and_the_token_never_reaches_the_log(
 async def test_an_add_without_rows_fails_that_repository_and_builds_nothing(
     mocks, caplog, data_ids
 ):
-    """cognify(data_ids=None) would build the whole dataset."""
-    mocks.add.side_effect = [SimpleNamespace(dataset_id=uuid4(), data_ids=data_ids), _added()]
+    """It would otherwise be counted as added and never built."""
+    web = _added()
+    mocks.add.side_effect = [SimpleNamespace(dataset_id=_DATASET_ID, data_ids=data_ids), web]
 
     with caplog.at_level(logging.ERROR):
         await sync_module.sync_repositories(_credential(), ["acme/api", "acme/web"])
 
-    assert mocks.add.await_count == 2 and mocks.cognify.await_count == 1
+    assert mocks.add.await_count == 2
+    assert mocks.cognify.await_args.kwargs["data_ids"] == web.data_ids
     assert "failed for acme/api" in caplog.text
+    assert mocks.observations[-1].counts == {"processed": 1, "failed": 1}
 
 
 @pytest.mark.asyncio
-async def test_a_failed_build_fails_that_repository_alone(mocks, caplog):
-    """cognify() wraps what a build raises, so the loop sees a cognee error."""
-    mocks.cognify.side_effect = [
-        CognifyFailedError(error_class="RuntimeError", error_message="graph write failed"),
-        {},
-    ]
+async def test_a_failed_build_fails_every_repository_added(mocks, caplog):
+    """The build is one run. cognify() wraps what it raises, so the sync sees a cognee error."""
+    mocks.add.side_effect = [CodeRepositoryError(message="Failed to clone"), _added(), _added()]
+    mocks.cognify.side_effect = CognifyFailedError(
+        error_class="RuntimeError", error_message="graph write failed"
+    )
 
     with caplog.at_level(logging.ERROR):
-        await sync_module.sync_repositories(_credential(), ["acme/api", "acme/web"])
+        await sync_module.sync_repositories(_credential(), ["acme/api", "acme/web", "acme/docs"])
 
-    assert mocks.add.await_count == 2 and mocks.cognify.await_count == 2
-    assert "failed for acme/api" in caplog.text
-    assert mocks.observations[-1].state == "partial"
+    assert mocks.cognify.await_count == 1
+    assert "failed to build acme/web, acme/docs" in caplog.text
+    progress = mocks.observations[-1]
+    assert progress.state == "failed"
+    assert progress.counts == {"processed": 0, "failed": 3}
+
+
+@pytest.mark.asyncio
+async def test_a_sync_that_added_nothing_builds_nothing(mocks):
+    mocks.add.side_effect = CodeRepositoryError(message="Failed to clone")
+
+    await sync_module.sync_repositories(_credential(), ["acme/api", "acme/web"])
+
+    mocks.cognify.assert_not_awaited()
+    assert mocks.observations[-1].state == "failed"
 
 
 @pytest.mark.asyncio
