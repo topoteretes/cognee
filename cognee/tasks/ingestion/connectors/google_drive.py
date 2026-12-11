@@ -91,9 +91,9 @@ _LOADER_EXTENSIONS = {
     "application/epub+zip": ".epub",
 }
 
-# The binary formats are converted to Open XML by LibreOffice before they are parsed,
-# whichever loader reads them.
-_LEGACY_OFFICE_EXTENSIONS = {".doc", ".xls", ".ppt"}
+# Docling converts these formats to Open XML with LibreOffice before it parses them: the
+# binary Office formats and .rtf.
+_LEGACY_OFFICE_EXTENSIONS = {".doc", ".xls", ".ppt", ".rtf"}
 
 # Native Google formats we know how to export as text.  Other native types
 # (Drawings, Forms, ...) are counted as unsupported rather than failing the whole sync.
@@ -409,7 +409,7 @@ class UnreadableFileError(Exception):
 
 # Failures a rerun in the same environment cannot cure, so they must not hold the Changes
 # cursor back. A full scan retries the files of a format without a loader, or of a legacy
-# Office format without LibreOffice, once it can be read, so installing it is enough to
+# Office or .rtf format without LibreOffice, once it can be read, so installing it is enough to
 # pick up unchanged files on the next sync.
 _PERMANENT_REASONS = {
     ExportTooLargeError: "failed_export_too_large",
@@ -488,8 +488,8 @@ def _libreoffice_available() -> bool:
 def _registered_loader_extensions() -> list[str]:
     """The extensions of ``_LOADER_EXTENSIONS`` that can be read right now.
 
-    A registered loader lists the extension and, for the binary Office formats, LibreOffice
-    is on PATH, so installing LibreOffice is a change a later sync scans again for.
+    A registered loader lists the extension and, for the formats LibreOffice converts,
+    LibreOffice is on PATH, so installing LibreOffice is a change a later sync scans again for.
     """
     libreoffice = _libreoffice_available()
     return sorted(
@@ -539,7 +539,7 @@ def extract_file_content(
 
     The causes a rerun cannot cure are raised, so the caller can name them:
     :class:`ExportTooLargeError`, :class:`LoaderUnavailableError` (the format's loader needs an
-    extra, or a legacy Office file needs LibreOffice) and :class:`UnreadableFileError` (a PDF
+    extra, or a legacy Office or .rtf file needs LibreOffice) and :class:`UnreadableFileError` (a PDF
     that pypdf cannot read).
     """
     try:
