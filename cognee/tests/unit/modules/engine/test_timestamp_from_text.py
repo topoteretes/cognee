@@ -50,6 +50,24 @@ def test_surrounding_whitespace_is_ignored():
 
 
 @pytest.mark.parametrize(
+    ("text", "normalized"),
+    [
+        ("23 March 0947", "0947-03-23"),
+        ("March 0947", "0947-03"),
+        ("1 January 0001", "0001-01-01"),
+    ],
+)
+def test_a_prose_date_before_the_year_1000_parses_like_its_normalized_form(text, normalized):
+    # The prose path normalizes first; the normalized year must stay four
+    # digits or the shape check rejects a date the direct form accepts.
+    timestamp = timestamp_from_text(text)
+
+    assert timestamp is not None
+    assert timestamp.timestamp_str == normalized
+    assert timestamp.time_at == timestamp_from_text(normalized).time_at
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "1940s",
