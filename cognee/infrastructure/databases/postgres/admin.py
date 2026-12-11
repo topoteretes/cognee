@@ -8,16 +8,26 @@ credentials came from.
 """
 
 import json
+import logging
 import os
 import re
 from uuid import UUID
 
 from sqlalchemy import URL, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
 
+from cognee.infrastructure.databases.exceptions.exceptions import (
+    DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
+)
+
+logger = logging.getLogger(__name__)
+
 _MAINTENANCE_DB_NAME = "postgres"
+_confirmed_databases: set[tuple[str, int, str]] = set()
 
 # Advisory locks that make the create helpers atomic across every process in
 # the cluster: a fixed namespace hash plus the hash of the resource being
@@ -233,6 +243,43 @@ async def drop_pg_schema_if_exists(
         await engine.dispose()
 
 
+async def ensure_pg_database_exists(
+    db_name: str,
+    host: str,
+    port: int | str,
+    username: str,
+    password: str,
+    *,
+    use_cache: bool = True,
+) -> None:
+    """Confirm registered storage without recreating it or acquiring a DDL lock.
+
+    Successful checks are memoized per process and invalidated by Cognee's drop
+    helper. This is a provisioning preflight, not continuous drift detection:
+    later external deletion is reported by the normal store connection path.
+    Missing storage and connection failures are never cached. Deletion uses
+    ``use_cache=False`` to detect storage removed outside this process.
+    """
+    key = (_direct_host(host), int(port), db_name)
+    if use_cache and key in _confirmed_databases:
+        return
+    _confirmed_databases.discard(key)
+    engine = create_async_engine(
+        _build_maintenance_url(host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        async with engine.connect() as connection:
+            result = await connection.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :db"), {"db": db_name}
+            )
+            if not result.scalar():
+                raise DatasetStorageMissingError()
+        _confirmed_databases.add(key)
+    finally:
+        await engine.dispose()
+
+
 async def create_pg_database_if_not_exists(
     db_name: str,
     host: str,
@@ -268,7 +315,19 @@ async def create_pg_database_if_not_exists(
                 )
                 if result.scalar():
                     return False
-                await connection.execute(CreateDatabase(db_name))
+                try:
+                    await connection.execute(CreateDatabase(db_name))
+                except DBAPIError as error:
+                    # Neon's control-plane quota arrives through asyncpg as XX000
+                    # (HTTP 422 embedded in its message), not a Postgres quota code.
+                    # Match only this observed provider error; auth/network/SQL errors
+                    # retain their original type and are never reported as capacity.
+                    if "databases limit exceeded" in str(error.orig).lower():
+                        logger.warning(
+                            "Database provider refused CREATE DATABASE: database limit exceeded"
+                        )
+                        raise DatasetDatabaseLimitError() from error
+                    raise
                 return True
             finally:
                 await connection.execute(text(_RELEASE_PROVISIONING_LOCK), {"key": db_name})
@@ -294,6 +353,7 @@ async def drop_pg_database_if_exists(
     superuser sessions. If an unpermitted session still uses the database, DROP
     must fail visibly so cleanup can be retried once that session closes.
     """
+    _confirmed_databases.discard((_direct_host(host), int(port), db_name))
     engine = create_async_engine(
         _build_maintenance_url(host, port, username, password),
         connect_args=_admin_connect_args(),
@@ -319,4 +379,8 @@ async def drop_pg_database_if_exists(
         finally:
             await connection.close()
     finally:
-        await engine.dispose()
+        try:
+            await engine.dispose()
+        finally:
+            # A concurrent check can repopulate this while DROP/close awaits.
+            _confirmed_databases.discard((_direct_host(host), int(port), db_name))
