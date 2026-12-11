@@ -7,10 +7,10 @@ as ``test_google_drive_source.py``.
 
 import json
 import sys
-import time
 
 import httpx
 import pytest
+from fake_sleep import patch_sleep
 
 from cognee.tasks.ingestion.connectors import notion as notion_module
 from cognee.tasks.ingestion.connectors.notion import (
@@ -745,7 +745,7 @@ def test_a_status_that_never_recovers_is_retried_and_raised_as_a_notion_api_erro
     monkeypatch, status
 ):
     sleeps = []
-    monkeypatch.setattr(time, "sleep", sleeps.append)
+    patch_sleep(monkeypatch, sleeps.append)
     client, sent = _answering(httpx.Response(status, json={"message": "busy"}))
 
     with pytest.raises(NotionAPIError) as caught:
@@ -759,7 +759,7 @@ def test_a_status_that_never_recovers_is_retried_and_raised_as_a_notion_api_erro
 
 def test_a_retry_waits_what_retry_after_asks(monkeypatch):
     sleeps = []
-    monkeypatch.setattr(time, "sleep", sleeps.append)
+    patch_sleep(monkeypatch, sleeps.append)
     client, _ = _answering(
         httpx.Response(429, headers={"Retry-After": "7"}, json={}),
         httpx.Response(200, json={"object": "user"}),
@@ -771,7 +771,7 @@ def test_a_retry_waits_what_retry_after_asks(monkeypatch):
 
 def test_a_dropped_connection_is_retried_with_backoff(monkeypatch):
     sleeps = []
-    monkeypatch.setattr(time, "sleep", sleeps.append)
+    patch_sleep(monkeypatch, sleeps.append)
     client, sent = _answering(httpx.ConnectError("refused"))
 
     with pytest.raises(httpx.ConnectError):
@@ -813,7 +813,7 @@ def test_a_revoked_connection_stops_a_retry_before_it_waits(monkeypatch, answer)
     from dlt.extract.exceptions import ResourceExtractionError
 
     requests, sleeps = [], []
-    monkeypatch.setattr(time, "sleep", sleeps.append)
+    patch_sleep(monkeypatch, sleeps.append)
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
