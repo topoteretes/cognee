@@ -131,8 +131,9 @@ replaces its predecessor:
 
 **Once per trace.** The extraction holds a per-(user, session) lock, reads the watermark
 inside it and advances it past each window it extracted. A second trigger on the same
-traces, sequential or concurrent, makes no LLM call. An LLM failure propagates before the
-window's watermark moves, so the window is retried by the next `improve()`.
+traces, sequential or concurrent, makes no LLM call. An LLM failure, or a lesson the session
+cache does not store, propagates before the window's watermark moves, so the window is retried
+by the next `improve()`.
 
 **Coding prompts and typed lessons.** The `distill_sessions` stage uses the prompts under
 `cognee/infrastructure/llm/prompts/coding/` (the default files are untouched) and typed

@@ -58,6 +58,7 @@ class FakeSessionManager:
 
     async def create_session_context_entry(self, user_id, session_id, entry_dump):
         self.store.append(entry_dump)
+        return True
 
     async def update_session_context_entry(self, user_id, session_id, entry_id, merge):
         for row in self.store:
