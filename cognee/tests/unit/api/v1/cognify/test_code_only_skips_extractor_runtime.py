@@ -191,17 +191,31 @@ def test_code_only_classification_uses_selected_rows_only():
 
 
 @pytest.mark.asyncio
-async def test_the_gliner_preflight_reads_only_the_scoped_rows():
+async def test_the_gliner_preflight_reads_only_the_selected_rows():
     row = _item()
-    read_rows = AsyncMock(return_value=[row])
+    read_rows = AsyncMock()
+    selected = AsyncMock(return_value=[row])
     runtime = AsyncMock()
 
-    await _cognify([row], runtime=runtime, read_rows=read_rows, data_ids=[row.id])
+    with patch("cognee.modules.data.methods.get_selected_dataset_data", selected):
+        await _cognify([row], runtime=runtime, read_rows=read_rows, data=[row.id])
 
     # The preflight looked at the selected row (a document, so it asked for the
     # runtime) and never read the dataset whole.
     assert runtime.await_count == 2  # the preflight, then the run under the lock
-    assert all(call.kwargs.get("data_ids") for call in read_rows.await_args_list)
+    selected.assert_awaited_once_with(DATASET.id, [row.id])
+    read_rows.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_pending_document_outside_the_selection_installs_no_runtime():
+    selected = AsyncMock(return_value=[CODE_REPO])
+    runtime = AsyncMock()
+
+    with patch("cognee.modules.data.methods.get_selected_dataset_data", selected):
+        await _cognify([CODE_REPO], runtime=runtime, data=[CODE_REPO.id])
+
+    runtime.assert_not_awaited()
 
 
 @pytest.mark.asyncio

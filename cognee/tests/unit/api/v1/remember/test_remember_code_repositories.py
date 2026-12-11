@@ -1,4 +1,4 @@
-"""remember() builds declared repositories through add() and cognify(data_ids=...).
+"""remember() builds declared repositories through add() and cognify(data=...).
 
 ``codegraph_config={"treat_as_repository": True}`` adds each repository on its
 own and builds the ones stored in one pipeline run, so the call's repositories
@@ -101,7 +101,7 @@ async def test_a_declared_repository_is_added_then_built_from_the_rows_add_retur
     env.cognify.assert_awaited_once()
     cognify_call = env.cognify.await_args.kwargs
     assert cognify_call["datasets"] == [env.dataset_id]
-    assert cognify_call["data_ids"] == [row.id]
+    assert cognify_call["data"] == [row.id]
     assert cognify_call["codegraph_config"] == CODE_ONLY
 
     assert result.status == "completed"
@@ -125,7 +125,7 @@ async def test_each_repository_gets_an_add_and_all_are_built_in_one_run(env):
 
     assert [call.kwargs["data"] for call in env.add.await_args_list] == repos
     env.cognify.assert_awaited_once()
-    assert env.cognify.await_args.kwargs["data_ids"] == list(env.rows)
+    assert env.cognify.await_args.kwargs["data"] == list(env.rows)
     assert [item["source"] for item in result.items] == repos
     assert {item["pipeline_run_id"] for item in result.items} == {result.pipeline_run_id}
 
@@ -199,7 +199,7 @@ async def test_a_repository_add_detects_keeps_the_dataset_wide_path(env):
     await _remember(env, "/local/repo", codegraph_config={"include_documents": False})
 
     assert "skip_connection_test" not in env.add.await_args.kwargs
-    assert "data_ids" not in env.cognify.await_args.kwargs
+    assert "data" not in env.cognify.await_args.kwargs
     assert env.cognify.await_args.kwargs["codegraph_config"] == {"include_documents": False}
 
 
@@ -395,7 +395,7 @@ async def test_raise_on_error_false_reports_the_failed_repository_and_builds_the
     assert [item.get("status") for item in result.items] == [None, "errored", None]
     assert "id" not in result.items[1]  # nothing was stored for it
     env.cognify.assert_awaited_once()
-    assert env.cognify.await_args.kwargs["data_ids"] == list(env.rows)
+    assert env.cognify.await_args.kwargs["data"] == list(env.rows)
     assert result.status == "errored"
     assert result.items_processed == 2
     assert result.error.startswith("/local/b: ") and "clone failed" in result.error
