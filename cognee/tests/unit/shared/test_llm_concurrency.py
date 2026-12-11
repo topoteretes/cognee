@@ -31,15 +31,15 @@ pytestmark = pytest.mark.asyncio
 @pytest.fixture(autouse=True)
 def _clean_seam_state():
     """Each test gets fresh limiters/semaphores/policy; nothing leaks."""
-    rl._llm_rate_limiter = None
-    rl._embedding_rate_limiter = None
+    rl._llm_rate_limiters.clear()
+    rl._embedding_rate_limiters.clear()
     rl._concurrency_state.clear()
-    from cognee.infrastructure.llm.overload_policy import llm_overload_policy
+    from cognee.infrastructure.llm.config import llm_overload_policy
 
     llm_overload_policy._paced_until = 0.0
     yield
-    rl._llm_rate_limiter = None
-    rl._embedding_rate_limiter = None
+    rl._llm_rate_limiters.clear()
+    rl._embedding_rate_limiters.clear()
     rl._concurrency_state.clear()
     llm_overload_policy._paced_until = 0.0
     # _set_env builds the cached config from a stripped env (no LLM key);
@@ -423,3 +423,84 @@ async def test_retry_backoff_does_not_hold_a_slot(monkeypatch):
     assert await asyncio.wait_for(retried, timeout=5) == "ok"
     assert calls["n"] == 3
     assert in_flight.max_seen == 1
+
+
+async def test_each_event_loop_gets_its_own_rate_limiter(monkeypatch):
+    """aiolimiter binds a limiter to the loop that first waits on it, so a shared
+    one made a request on a second loop await a future of the first and raise.
+    Each loop gets its own limiter, and its own budget."""
+    from types import SimpleNamespace
+
+    import cognee.infrastructure.databases.vector.embeddings.config as embedding_config_module
+
+    config = SimpleNamespace(embedding_rate_limit_requests=1, embedding_rate_limit_interval=60)
+    monkeypatch.setattr(embedding_config_module, "get_embedding_config", lambda: config)
+
+    async def take_a_token():
+        limiter = rl._get_embedding_rate_limiter()
+        await asyncio.wait_for(limiter.acquire(), timeout=2)
+        return limiter
+
+    first = await take_a_token()  # this loop's only token for the next minute
+    second = await asyncio.to_thread(asyncio.run, take_a_token())
+
+    assert second is not first
+
+
+async def test_closed_event_loops_are_released(monkeypatch):
+    """A limiter keeps its loop alive, so the caches drop the entries of a loop once
+    it has closed; finished asyncio.run() calls do not pile up."""
+    import gc
+    import weakref
+    from types import SimpleNamespace
+
+    import cognee.infrastructure.databases.vector.embeddings.config as embedding_config_module
+
+    config = SimpleNamespace(embedding_rate_limit_requests=10, embedding_rate_limit_interval=60)
+    monkeypatch.setattr(embedding_config_module, "get_embedding_config", lambda: config)
+
+    async def take_a_token():
+        await asyncio.wait_for(rl._get_embedding_rate_limiter().acquire(), timeout=2)
+        return weakref.ref(asyncio.get_running_loop())
+
+    loops = [await asyncio.to_thread(asyncio.run, take_a_token()) for _ in range(3)]
+    rl._running_loop_id()  # the next use of the caches drops closed loops
+    gc.collect()
+
+    assert all(loop() is None for loop in loops)
+
+
+async def test_closed_loop_cleanup_survives_a_concurrent_cleanup(monkeypatch):
+    """Loops run in their own threads, so while one cleanup scans the caches another
+    thread may clean up the same loop or register a new one. A fake closed loop does
+    both from inside the scan, deterministically."""
+    monkeypatch.setattr(rl, "_loops", {})
+    monkeypatch.setattr(rl, "_concurrency_state", {})
+    monkeypatch.setattr(rl, "_llm_rate_limiters", {})
+    monkeypatch.setattr(rl, "_embedding_rate_limiters", {})
+
+    class FakeLoop:
+        def __init__(self, closed):
+            self.closed = closed
+
+        def is_closed(self):
+            return self.closed
+
+    class InterruptingLoop(FakeLoop):
+        newcomer = None
+
+        def is_closed(self):
+            if self.newcomer is None:
+                self.newcomer = FakeLoop(closed=False)
+                rl._drop_closed_loops()  # another thread's cleanup
+                rl._loops[id(self.newcomer)] = self.newcomer  # another thread's new loop
+            return True
+
+    closed = InterruptingLoop(closed=True)
+    rl._loops[id(closed)] = closed
+    rl._concurrency_state[("embedding_requests", id(closed), 4)] = (4, None)
+
+    rl._drop_closed_loops()
+
+    assert list(rl._loops) == [id(closed.newcomer)]
+    assert rl._concurrency_state == {}

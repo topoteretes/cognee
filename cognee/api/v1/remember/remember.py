@@ -266,7 +266,7 @@ async def _remember_repositories(
 
     What ``codegraph_config={"treat_as_repository": True}`` runs (and so
     ``content_type="code"``): ``add()`` stores each repository's manifest row,
-    then one ``cognify(data_ids=...)`` builds exactly the rows those adds
+    then one ``cognify(data=...)`` builds exactly the rows those adds
     returned, so the repositories of the call are extracted together and the
     edges between them arrive with this run. With ``isolate_failures`` (a
     background run, or ``raise_on_error=False``) a repository that cannot be
@@ -338,7 +338,7 @@ async def _remember_repositories(
                 None,
             )
             if repository is None:
-                # cognify(data_ids=[]) is refused, and no row means nothing to build.
+                # cognify(data=[]) is refused, and no row means nothing to build.
                 raise CodeRepositoryError(message="The code repository was added but not stored.")
             item["id"] = str(repository.id)
             repo_path = code_repo_path(repository)
@@ -366,7 +366,7 @@ async def _remember_repositories(
             try:
                 run = await cognify(
                     datasets=[dataset_id],
-                    data_ids=data_ids,
+                    data=data_ids,
                     run_in_background=False,
                     **cognify_kwargs,
                 )
@@ -1033,9 +1033,12 @@ class RememberResult:
         error: Error message if the pipeline failed.
         elapsed_seconds: Wall-clock time from start to completion.
         content_hash: Content hash of the processed data (first item).
-        items_processed: Number of data items processed.
+        items_processed: Number of data items processed in this run. Dataset-wide
+            incremental cognify counts pending rows only; re-remembering fully
+            processed content returns 0.
         items: List of dicts with per-item info (name, content_hash,
-            token_count) for each data item in the pipeline run.
+            token_count) for each data item in the pipeline run. Already-completed
+            rows excluded by incremental cognify are absent; a no-op returns [].
         raw_result: The original cognify() return value (dict of
             dataset_id -> PipelineRunInfo) for advanced inspection.
         improve: The ``ImproveResult`` of the automatic ``improve()`` that
@@ -1498,8 +1501,12 @@ async def remember(
         ``{dataset_name: RememberResult}`` when a presort report is applied.
         Print a ``RememberResult`` for a summary, await it to block until
         background processing finishes, or inspect ``.status``,
-        ``.dataset_id``, ``.items`` (per-item ids for ``forget(data_id=...)``),
-        ``.improve``, etc.
+        ``.dataset_id``, ``.items`` (ids of this run's items, usable with
+        ``forget(data_id=...)``), ``.improve``, etc. Dataset-wide incremental
+        processing omits already-completed content: re-remembering it can return
+        ``items == []`` and ``items_processed == 0`` on a successful run. Retain
+        earlier item ids or query the dataset when addressing existing content.
+        Background start payloads and progress totals also cover pending rows only.
 
     Example::
 

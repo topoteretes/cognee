@@ -13,7 +13,7 @@ from cognee import __version__ as cognee_version
 from cognee import datasets
 from cognee.api.DTO import InDTO, OutDTO
 from cognee.api.v1.datasets.datasets import status_pipeline_name
-from cognee.api.v1.datasets.dto import DataDTO, DeleteDataReceiptDTO
+from cognee.api.v1.datasets.dto import DataDTO, DatasetDTO, DeleteDataReceiptDTO
 from cognee.api.v1.exceptions import DataNotFoundError
 from cognee.exceptions import CogneeApiError
 from cognee.infrastructure.databases.relational import get_relational_engine
@@ -147,14 +147,6 @@ class DatasetProcessingStatusDTO(OutDTO):
     items: list[DataItemProcessingStatusDTO] = Field(
         description="One entry per data item, in the same order as GET /datasets/{id}/data"
     )
-
-
-class DatasetDTO(OutDTO):
-    id: UUID
-    name: str
-    created_at: datetime
-    updated_at: datetime | None = None
-    owner_id: UUID
 
 
 class DatasetGraphSummaryDTO(OutDTO):

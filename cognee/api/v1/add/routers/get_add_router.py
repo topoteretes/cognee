@@ -59,8 +59,9 @@ def get_add_router() -> APIRouter:
             description=(
                 "Data given as strings instead of uploads, one entry each: raw text to "
                 "ingest, a local file or directory path on the server's filesystem or an "
-                "s3:// object read with the server's AWS credentials (both require "
-                "ACCEPT_LOCAL_FILE_PATH), a web URL to fetch, a GitHub/GitLab repository URL, "
+                "s3:// object read with the server's AWS credentials (both refused "
+                "over HTTP unless the server sets ACCEPT_LOCAL_FILE_PATH=true), a web URL "
+                "to fetch, a GitHub/GitLab repository URL, "
                 "which is shallow-cloned and indexed as a code graph by cognify (both "
                 "require ALLOW_HTTP_REQUESTS=true on the server), or a database "
                 "connection string (postgresql://, mysql://, sqlite:///, ...), refused "

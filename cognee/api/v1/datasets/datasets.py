@@ -1,7 +1,7 @@
 import asyncio
 from uuid import UUID
 
-from cognee.api.v1.datasets.dto import DataDTO, DeleteDataReceiptDTO
+from cognee.api.v1.datasets.dto import DataDTO, DatasetDTO, DeleteDataReceiptDTO
 from cognee.api.v1.exceptions import DataDeletionIncompleteError
 from cognee.context_global_variables import set_database_global_context_variables
 from cognee.infrastructure.databases.graph import get_graph_engine
@@ -282,8 +282,16 @@ class datasets:
         Includes datasets reached through direct grants, the agents the user
         created, and their tenant and roles; empty when there are none. The
         returned ``Dataset`` ids are what the other methods here, and
-        ``search()``'s ``dataset_ids``, take.
+        ``search()``'s ``dataset_ids``, take. Routes to the remote instance
+        when connected via ``serve()``; rows then come back as ``DatasetDTO``,
+        with the same ``id`` / ``name`` / ``created_at`` attributes.
         """
+        from cognee.api.v1.serve.state import get_remote_client
+
+        client = get_remote_client()
+        if client is not None:
+            return [DatasetDTO.model_validate(row) for row in await client.list_datasets()]
+
         if user is None:
             user = await get_default_user()
 
@@ -474,9 +482,16 @@ class datasets:
         ``cognify_pipeline`` as ``{dataset_id: status}``; one name keeps that
         flat shape, several give ``{dataset_id: {pipeline_name: status}}``.
         A dataset with no run of a pipeline has no entry for it. Does not
-        check permissions. For a single readiness answer per dataset, see
-        ``get_memory_status``.
+        check permissions locally; under ``serve()`` the remote instance
+        answers, and requires read access. For a single readiness answer per
+        dataset, see ``get_memory_status``.
         """
+        from cognee.api.v1.serve.state import get_remote_client
+
+        client = get_remote_client()
+        if client is not None:
+            return await client.get_status(dataset_ids, pipeline_names)
+
         return await _fan_out_by_pipeline(dataset_ids, pipeline_names, get_pipeline_status)
 
     @staticmethod
@@ -489,8 +504,15 @@ class datasets:
         only while a run is in progress, and ``None`` otherwise (not started
         yet, or already finished).
         A separate method rather than a flag on get_status, so get_status's
-        response shape never depends on how it was called.
+        response shape never depends on how it was called. Routes to the
+        remote instance when connected via ``serve()``, like get_status.
         """
+        from cognee.api.v1.serve.state import get_remote_client
+
+        client = get_remote_client()
+        if client is not None:
+            return await client.get_progress(dataset_ids, pipeline_names)
+
         return await _fan_out_by_pipeline(dataset_ids, pipeline_names, get_pipeline_progress)
 
     @staticmethod
@@ -541,7 +563,9 @@ class datasets:
             # nothing is deleted yet and the same delete can be retried.
             await delete_dataset_search_history(dataset.id)
 
-            deleted_elements = await delete_dataset_nodes_and_edges(dataset_id, user.id)
+            deleted_elements = await delete_dataset_nodes_and_edges(
+                dataset_id, user.id, allow_missing_storage=True
+            )
 
             # Session memory derived from this dataset would keep asserting
             # the deleted content (stale QA replay / session-context leak),
