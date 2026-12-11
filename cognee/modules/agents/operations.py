@@ -38,6 +38,19 @@ logger = get_logger("agents")
 
 RangeLiteral = Literal["24h", "7d", "30d", "all"]
 
+# Internal reason tags for a refused agent registration. They never change the
+# public 403: the message, exception name and status stay identical so a caller
+# cannot learn whether a dataset exists but is unreadable, or does not exist.
+_DATASET_ID_INVALID = "dataset_id_invalid"
+_DATASET_ID_UNREADABLE = "dataset_id_unreadable"
+_DATASET_NAME_UNRESOLVED = "dataset_name_unresolved"
+_DATASET_NAME_UNREADABLE = "dataset_name_unreadable"
+
+
+def _denied_dataset(message: str, reason: str) -> PermissionDeniedError:
+    logger.info("Agent registration denied (%s): %s", reason, message)
+    return PermissionDeniedError(message, reason=reason)
+
 
 def _range_since(range_key: RangeLiteral) -> datetime | None:
     now = datetime.now(timezone.utc)
@@ -247,20 +260,27 @@ async def _readable_dataset_ids(user: User, request: RegisterAgentRequest) -> li
         try:
             parsed_id = UUIDType(str(dataset_id))
         except ValueError as error:
-            raise PermissionDeniedError(f"Dataset {dataset_id} not accessible.") from error
+            raise _denied_dataset(
+                f"Dataset {dataset_id} not accessible.", _DATASET_ID_INVALID
+            ) from error
         if await get_authorized_dataset(user, parsed_id, "read") is None:
-            raise PermissionDeniedError(f"Dataset {dataset_id} not accessible.")
+            raise _denied_dataset(f"Dataset {dataset_id} not accessible.", _DATASET_ID_UNREADABLE)
         dataset_ids.append(parsed_id)
 
     for dataset_name in request.dataset_names:
         matched = await get_datasets_by_name(dataset_name, user.id)
-        dataset = (
-            await get_authorized_dataset(user, UUIDType(str(matched[0].id)), "read")
-            if matched
-            else None
-        )
+        if not matched:
+            # Names resolve only among the caller's own datasets. No match may
+            # mean missing, shared, or another tenant's dataset; all three stay
+            # the same public 403 and the same internal tag.
+            raise _denied_dataset(
+                f"Dataset '{dataset_name}' not accessible.", _DATASET_NAME_UNRESOLVED
+            )
+        dataset = await get_authorized_dataset(user, UUIDType(str(matched[0].id)), "read")
         if dataset is None:
-            raise PermissionDeniedError(f"Dataset '{dataset_name}' not accessible.")
+            raise _denied_dataset(
+                f"Dataset '{dataset_name}' not accessible.", _DATASET_NAME_UNREADABLE
+            )
 
     return dataset_ids
 
