@@ -3,7 +3,6 @@
 import asyncio
 import importlib
 import re
-import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -44,20 +43,11 @@ def words(scope, subjects):
     return WordTokenizer().count_tokens(build_prompt(scope, subjects).text)
 
 
-def plan(scope, token_budget, alone_budget=None, skipped=None):
-    """The calls the planner packs, each as the facts its prompt shows per subject.
-
-    Without an alone budget a subject alone gets the packed one, as for an unknown model.
-    """
+def plan(scope, token_budget):
+    """The calls the planner packs, each as the facts its prompt shows per subject."""
     comparisons = find_fact_comparisons(scope.facts, scope.nodes, scope.since)
     calls = review_entities._plan_calls(
-        scope,
-        comparisons,
-        list(scope.entities),
-        WordTokenizer(),
-        token_budget,
-        alone_budget or token_budget,
-        [] if skipped is None else skipped,
+        scope, comparisons, list(scope.entities), WordTokenizer(), token_budget, []
     )
     return [build_review_prompt(scope, comparisons, call).shown_facts for call in calls]
 
@@ -66,8 +56,6 @@ def plan(scope, token_budget, alone_budget=None, skipped=None):
 def offline(monkeypatch):
     monkeypatch.setattr(review_entities, "get_llm_tokenizer", lambda: WordTokenizer())
     monkeypatch.setattr(review_entities, "get_llm_token_ceiling", lambda: 16_384)
-    # An unknown model: a subject alone gets the packed budget, unless a test sets a limit.
-    monkeypatch.setattr(review_entities, "get_llm_input_token_limit", lambda: None)
 
 
 @pytest.fixture
@@ -105,51 +93,6 @@ def add_facts(scope, relationship, *people, date="2021-01-01"):
         scope.nodes[person] = {"id": person, "name": person.title(), "types": ["Person"]}
         fact_id = f"e{len(scope.facts) + 1}"
         scope.facts[fact_id] = fact(fact_id, person, date, relationship=relationship)
-
-
-def lengthen_header(scope, subject):
-    """Make the subject's own header long; where it is a value, its name stays short."""
-    scope.nodes = dict(scope.nodes)
-    scope.entities[subject] = {**scope.entities[subject], "name": "Long name " * 100}
-
-
-def test_oversized_section_gets_a_call_of_its_own(scope):
-    """A section too large to share a call goes alone, after the call packed before it."""
-    alice_group_and_lone_statement(scope)
-    lengthen_header(scope, "alice")
-    packed = words(scope, ["acme"]) + words(scope, ["bob"])
-    alice = words(scope, ["alice"])
-    assert alice > packed
-    skipped = []
-    assert plan(scope, packed, alone_budget=alice, skipped=skipped) == [
-        {"acme": ["e2", "e1"]},
-        {"alice": ["e6", "e5"]},
-        {"bob": []},
-    ]
-    assert skipped == []
-
-
-def test_section_too_large_alone_is_skipped(scope):
-    """A section over the alone budget too is skipped. The call packed before it was
-    already sent, so its section could be selected after that write."""
-    alice_group_and_lone_statement(scope)
-    lengthen_header(scope, "alice")
-    packed = words(scope, ["acme"]) + words(scope, ["bob"])
-    skipped = []
-    calls = plan(scope, packed, alone_budget=words(scope, ["alice"]) - 1, skipped=skipped)
-    assert calls == [{"acme": ["e2", "e1"]}, {"bob": []}]
-    assert skipped == ["alice"]
-
-
-def test_oversized_section_without_a_larger_budget_keeps_the_call_open(scope):
-    """With no larger alone budget, as for an unknown model, the section is skipped at
-    once and the subjects around it still share a call."""
-    alice_group_and_lone_statement(scope)
-    lengthen_header(scope, "alice")
-    skipped = []
-    calls = plan(scope, words(scope, ["acme"]) + words(scope, ["bob"]), skipped=skipped)
-    assert calls == [{"acme": ["e2", "e1"], "bob": []}]
-    assert skipped == ["alice"]
 
 
 def test_oversized_section_loses_list_like_names_first(scope, monkeypatch):
@@ -232,7 +175,7 @@ async def test_section_that_only_fits_without_an_attribute_is_skipped(
     add_facts(scope, "works_with", "carol", "dave")
     budget = section_words(scope, ["e3", "e4"])
     assert words(scope, ["acme"]) > budget
-    monkeypatch.setattr(review_entities, "_compute_call_budgets", lambda *_: (budget, budget))
+    monkeypatch.setattr(review_entities, "_compute_user_prompt_token_budget", lambda *_: budget)
     llm = AsyncMock(side_effect=reviewed_only)
     monkeypatch.setattr(review_entities.LLMGateway, "acreate_structured_output", llm)
     _, failed = await review_all(scope)
@@ -269,22 +212,6 @@ async def test_generator_auto_drop_before_calls_and_no_output_cap(scope, monkeyp
     assert isinstance(batches[-1], ConflictsToFinalize)
     assert failed == []
     assert "max_completion_tokens" not in llm.call_args.kwargs
-
-
-@pytest.mark.asyncio
-async def test_budgets_are_computed_off_the_event_loop(scope, monkeypatch):
-    """litellm's model lookup may block on HTTP, so it must not run on the loop's thread."""
-    loop_thread = threading.get_ident()
-    threads = []
-
-    def budgets(system_prompt, tokenizer):
-        threads.append(threading.get_ident())
-        return 1_000, 1_000
-
-    monkeypatch.setattr(review_entities, "_compute_call_budgets", budgets)
-    monkeypatch.setattr(review_entities, "select_subject_ids", lambda *args: [])
-    await review_all(scope)
-    assert threads and threads[0] != loop_thread
 
 
 @pytest.mark.asyncio
@@ -404,28 +331,14 @@ def test_system_prompt_leaves_room_for_facts():
     assert overhead <= PROMPT_OVERHEAD_WORDS
 
 
-def test_budgets_follow_the_model_input_limit(monkeypatch):
-    """Packed calls keep min(REVIEW_INPUT_TOKENS, ceiling // 2); a subject alone gets the
-    input limit less the model's output limit, never less than a packed call; an unknown
-    model gets the packed budget for both."""
+def test_a_call_is_at_most_half_the_token_ceiling(monkeypatch):
+    """A model whose token ceiling is under twice REVIEW_INPUT_TOKENS gets half its ceiling."""
 
-    def budgets(limit, output=16_384, ceiling=16_384):
-        monkeypatch.setattr(review_entities, "get_llm_input_token_limit", lambda: limit)
-        monkeypatch.setattr(review_entities, "get_llm_output_token_limit", lambda: output)
+    def budget(ceiling):
         monkeypatch.setattr(review_entities, "get_llm_token_ceiling", lambda: ceiling)
-        return review_entities._compute_call_budgets("prompt", WordTokenizer())
+        return review_entities._compute_user_prompt_token_budget("prompt", WordTokenizer())
 
-    packed = review_entities.REVIEW_INPUT_TOKENS
-    overhead = packed - budgets(None)[0]
-    assert budgets(128_000) == (packed - overhead, 111_616 - overhead)
-    assert budgets(None) == (packed - overhead, packed - overhead)
-    assert budgets(20_000) == (packed - overhead, packed - overhead)
-    assert budgets(128_000, ceiling=4_000) == (2_000 - overhead, 111_616 - overhead)
-    assert budgets(None, ceiling=4_000) == (2_000 - overhead, 2_000 - overhead)
-    # gpt-3.5-turbo: 16,385 in, 4,096 out.
-    assert budgets(16_385, output=4_096) == (packed - overhead, 12_289 - overhead)
-    # Ollama with OLLAMA_NUM_CTX=4096: the same budget as before the single-subject call.
-    assert budgets(4_096, ceiling=4_096) == (2_048 - overhead, 2_048 - overhead)
+    assert budget(16_384) - budget(8_192) == review_entities.REVIEW_INPUT_TOKENS - 4_096
 
 
 @pytest.mark.asyncio
