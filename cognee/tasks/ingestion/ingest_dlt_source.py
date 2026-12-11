@@ -19,7 +19,6 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from cognee.infrastructure.databases.postgres.admin import (
     create_pg_database_if_not_exists,
     drop_pg_database_if_exists,
-    list_pg_databases_with_schema,
 )
 from cognee.infrastructure.databases.relational.config import get_relational_config
 from cognee.infrastructure.locks.loop_agnostic_lock import LoopAgnosticLock
@@ -171,9 +170,6 @@ VALID_WRITE_DISPOSITIONS = ("merge", "append", "replace")
 
 
 _STAGING_DB_PREFIX = "dlt_database_"
-# A staging database as ``dlt_staging_db_name`` names it. SQLite attaches its dataset
-# files as ``<name>__<dataset>`` and keeps side files as ``<name>-wal``.
-_ID_KEYED_STAGING_RE = re.compile(rf"^{_STAGING_DB_PREFIX}[0-9a-f]{{32}}($|__|-)")
 
 
 def dlt_staging_db_name(dataset_id: UUID) -> str:
@@ -1196,8 +1192,8 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
-    (``dlt_database_<dataset name>``) may hold several owners' tables; it is deleted as a
-    whole on upgrade (``drop_name_keyed_dlt_staging``), never here.
+    (``dlt_database_<dataset name>``) may hold several owners' tables; the migration
+    ``drop_name_keyed_dlt_staging`` deletes it as a whole, never this.
 
     Sources with no pipeline scope (database and CSV sources) share the one
     ``ingest_dlt_source`` directory across datasets. It is removed only when its last
@@ -1246,87 +1242,6 @@ def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
         state_path = pipeline_dir / "state.json"
         if state_path.is_file() and _pipeline_destination(state_path) == db_name:
             shutil.rmtree(pipeline_dir)
-
-
-async def drop_name_keyed_dlt_staging() -> list[str]:
-    """Delete the staging written before it was keyed by dataset id; the names deleted.
-
-    That staging was keyed by dataset name (``dlt_database_<dataset name>``), so one
-    database could hold the rows of every owner of that name. Nothing reads it any more:
-    each source stages again under its dataset id on its next sync. Deleted with it are
-    the pipeline directories that loaded into it, whose state holds their sync cursors.
-
-    On Postgres only a database that also holds a schema of the same name is dropped,
-    which is how this module laid staging out: the server is shared with databases that
-    are not cognee's. A dataset whose name is 32 hex characters is spelled like an
-    id-keyed database and keeps its old staging. Run under the migration lock, before
-    this process stages anything.
-    """
-    apply_dlt_runtime_defaults()
-
-    relational_config = get_relational_config()
-    credentials = {
-        "host": relational_config.db_host,
-        "port": relational_config.db_port,
-        "username": relational_config.db_username,
-        "password": relational_config.db_password,
-    }
-    deleted = []
-    if relational_config.db_provider == "postgres":
-        for db_name in await list_pg_databases_with_schema(_STAGING_DB_PREFIX, **credentials):
-            if not _ID_KEYED_STAGING_RE.match(db_name):
-                await drop_pg_database_if_exists(db_name=db_name, **credentials)
-                deleted.append(db_name)
-    elif relational_config.db_provider == "sqlite":
-        deleted += await asyncio.to_thread(
-            _delete_name_keyed_staging_files, relational_config.db_path
-        )
-    if dlt is not None:
-        deleted += await asyncio.to_thread(_delete_name_keyed_pipelines)
-    if deleted:
-        logger.info(
-            "Deleted %d dlt staging item(s) written before staging was keyed by dataset id: %s",
-            len(deleted),
-            ", ".join(deleted),
-        )
-    return deleted
-
-
-def _delete_name_keyed_staging_files(staging_dir: str) -> list[str]:
-    """Remove the SQLite staging files not named after a dataset id; their names."""
-    from pathlib import Path
-
-    deleted = []
-    for path in sorted(Path(staging_dir).glob(f"{_STAGING_DB_PREFIX}*")):
-        if path.is_file() and not _ID_KEYED_STAGING_RE.match(path.name):
-            path.unlink()
-            deleted.append(path.name)
-    return deleted
-
-
-def _delete_name_keyed_pipelines() -> list[str]:
-    """Remove cognee's pipeline directories whose state names no id-keyed staging database
-    (``get_dlt_destination`` names the destination after it); their names."""
-    import shutil
-    from pathlib import Path
-
-    from dlt.common.pipeline import get_dlt_pipelines_dir
-
-    deleted = []
-    for pipeline_dir in sorted(Path(get_dlt_pipelines_dir()).glob("ingest_dlt_*")):
-        state_path = pipeline_dir / "state.json"
-        if not state_path.is_file():
-            continue
-        try:
-            state = json.loads(state_path.read_text())
-        except (ValueError, OSError):
-            continue  # not a state dlt wrote: see _pipeline_destination
-        if not isinstance(state, dict) or "pipeline_name" not in state:
-            continue
-        if not _ID_KEYED_STAGING_RE.match(state.get("destination_name") or ""):
-            shutil.rmtree(pipeline_dir)
-            deleted.append(pipeline_dir.name)
-    return deleted
 
 
 def _pipeline_destination(state_path) -> str | None:

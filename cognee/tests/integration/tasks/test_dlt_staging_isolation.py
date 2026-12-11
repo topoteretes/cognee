@@ -70,20 +70,31 @@ async def test_same_named_datasets_stage_apart_and_drop_apart(backend, tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_the_upgrade_drops_name_keyed_postgres_staging_only(backend, tmp_path):  # noqa: F811
-    """A name-keyed staging database holds a schema of its own name; a database that only
-    shares the prefix is not cognee's, and id-keyed staging is the current layout."""
+async def test_the_migration_drops_the_name_keyed_postgres_staging_of_its_dataset(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """The database named after the dataset is dropped; the one named after another
+    dataset and the id-keyed one stay."""
+    import importlib
+    from unittest.mock import AsyncMock
+
     import asyncpg
 
-    from cognee.tasks.ingestion.ingest_dlt_source import drop_name_keyed_dlt_staging
+    from cognee.modules.migrations.migration import MigrationContext
     from cognee.tests.integration.tasks.connectors.test_dlt_forget_residue import _pg_admin
 
+    migration = importlib.import_module(
+        "cognee.modules.migrations.versions.drop_name_keyed_dlt_staging"
+    )
     if backend[0] != "postgres":
-        pytest.skip("the schema check is how Postgres staging is told from other databases")
+        pytest.skip("SQLite staging is covered by the unit tests of the migration")
     suffix = uuid.uuid4().hex[:8]
-    legacy, foreign = f"dlt_database_legacy_{suffix}", f"dlt_database_foreign_{suffix}"
+    legacy, other = f"dlt_database_legacy_{suffix}", f"dlt_database_other_{suffix}"
     dataset_id = uuid.uuid4()
     (tmp_path / "customers.csv").write_text("id,name\n1,Kept\n")
+    monkeypatch.setattr(migration, "_dataset_names", AsyncMock(return_value=[f"legacy_{suffix}"]))
 
     async def exists(name: str) -> bool:
         conn = await asyncpg.connect(database="postgres", **PG)
@@ -93,27 +104,23 @@ async def test_the_upgrade_drops_name_keyed_postgres_staging_only(backend, tmp_p
             await conn.close()
 
     try:
-        for name, schema in ((legacy, f"legacy_{suffix}"), (foreign, "analytics")):
+        for name in (legacy, other):
             await _pg_admin(f'create database "{name}"')
-            conn = await asyncpg.connect(database=name, **PG)
-            try:
-                await conn.execute(f'create schema "{schema}"')
-            finally:
-                await conn.close()
         await ingest_dlt_source(
             create_dlt_source_from_csv(str(tmp_path / "customers.csv"), source_name="customers"),
-            "main_dataset",
+            f"legacy_{suffix}",
             dataset_id,
             primary_key="id",
         )
 
-        deleted = await drop_name_keyed_dlt_staging()
+        await migration.migrate(
+            MigrationContext(graph_engine=None, vector_engine=None, dataset_id=dataset_id)
+        )
 
-        assert legacy in deleted and foreign not in deleted
         assert not await exists(legacy)
-        assert await exists(foreign)
+        assert await exists(other)
         assert await exists(dlt_staging_db_name(dataset_id))
     finally:
-        for name in (legacy, foreign):
+        for name in (legacy, other):
             await _pg_admin(f'drop database if exists "{name}" with (force)')
         await drop_dlt_dataset(dataset_id)
