@@ -6,6 +6,7 @@ to another commit than ``clone --branch`` had picked. The repository URL is mapp
 bare repository on disk, so nothing here touches the network.
 """
 
+import asyncio
 import importlib
 import os
 import shutil
@@ -207,3 +208,52 @@ async def test_a_missing_branch_is_reported_and_never_replaces_a_clone(origin, c
     with pytest.raises(resolve_module.CodeRepositoryError, match="Branch 'dev' was not found"):
         await _resolve(clones, "dev")
     assert _content(dev) == "dev-1"
+
+
+@pytest.mark.asyncio
+async def test_callers_refreshing_one_clone_at_once_all_get_the_new_commit(origin, clones):
+    """git fails a fetch that meets another's lock files in the same clone, so the
+    callers of one clone take turns (``repo_clone_lock``)."""
+    await _resolve(clones)
+    origin.commit("main", "main-2")
+
+    paths = await asyncio.gather(*(_resolve(clones) for _ in range(6)))
+
+    assert {path for path in paths} == {clones / _NAME}
+    assert _content(clones / _NAME) == "main-2"
+
+
+@pytest.mark.asyncio
+async def test_callers_cloning_one_repository_at_once_share_one_clone(origin, clones):
+    paths = await asyncio.gather(*(_resolve(clones) for _ in range(4)))
+
+    assert {path for path in paths} == {clones / _NAME}
+    assert _content(clones / _NAME) == "main-1"
+
+
+@pytest.mark.asyncio
+async def test_a_clone_being_refreshed_does_not_hold_up_another_clone(
+    origin, clones, tmp_path, monkeypatch
+):
+    """The lock is per clone directory: another tenant's clone of the same repository
+    is resolved while this one is held in the middle of its fetch."""
+    held = await _resolve(clones)
+    run_git = resolve_module._run_git
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held_fetch(args, cwd=None, env=None):
+        if cwd == held and args[0] == "fetch":
+            entered.set()
+            await release.wait()
+        return await run_git(args, cwd, env)
+
+    monkeypatch.setattr(resolve_module, "_run_git", held_fetch)
+    holder = asyncio.create_task(_resolve(clones))
+    await entered.wait()
+
+    other = await asyncio.wait_for(_resolve(tmp_path / "other-tenant"), timeout=30)
+
+    assert _content(other) == "main-1"
+    assert not holder.done()
+    release.set()
+    assert await holder == held

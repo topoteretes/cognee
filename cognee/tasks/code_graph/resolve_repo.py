@@ -23,6 +23,7 @@ from fastapi import status
 
 from cognee.base_config import get_base_config
 from cognee.exceptions import CogneeSystemError
+from cognee.infrastructure.locks.repo_clone_lock import repo_clone_lock
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("code_graph")
@@ -291,6 +292,14 @@ async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tu
         process.kill()
         await process.wait()
         raise CodeRepositoryError(message=f"git {args[0]} timed out after {_GIT_TIMEOUT_SECONDS}s.")
+    except asyncio.CancelledError:
+        # The caller went away (a cancelled request). git has to have stopped before
+        # the clone's lock passes to the next caller, who would otherwise meet its lock
+        # files. Terminated, not killed, so that git removes those files itself.
+        if process.returncode is None:
+            process.terminate()
+        await process.wait()
+        raise
     return process.returncode, stderr.decode(errors="replace")
 
 
@@ -320,6 +329,9 @@ async def resolve_repo_source(
     after this call fetches the repository with its own ``credentials`` and resets
     the clone to what it fetched; a fetch that fails raises, so a clone made with
     another caller's token is never served to a caller who cannot fetch it.
+    Calls for one clone directory take turns (:func:`repo_clone_lock`): git fails a
+    fetch that meets another's in the same clone, so a second caller waits for the
+    first and then fetches for itself. Other clones are never waited for.
     Remote resolution follows ``ALLOW_HTTP_REQUESTS``: API calls need an
     explicit opt-in; other surfaces allow it unless a set value disables it. The
     refusal names the setting and reports HTTP 403.
@@ -425,61 +437,65 @@ async def resolve_repo_source(
     def _branch_not_found() -> CodeRepositoryError:
         return CodeRepositoryError(message=f"Branch '{branch}' was not found in '{clean_url}'.")
 
-    if (target / ".git").is_dir():
-        # An existing clone is used only once this call has fetched the
-        # repository with its own credentials: the clone may have been made with
-        # someone else's. So a failed fetch raises; it never falls back to the
-        # clone on disk.
-        #
-        # Fetch and reset, not pull: a rebased or force-pushed branch is not a
-        # fast-forward, and a shallow clone that cannot fast-forward would
-        # otherwise never refresh again. Legacy URL-embedded credentials fetch
-        # from the explicit URL instead of the stored remote (which is
-        # deliberately credential-free); out-of-band credentials ride the
-        # environment. A branch is spelled out as a ref because git resolves a
-        # bare name itself (a tag before a branch, '+x' as a force refspec);
-        # no branch follows the remote's default.
-        remote = url if has_credentials else "origin"
-        ref = f"refs/heads/{branch}" if branch is not None else "HEAD"
-        returncode, stderr = await _run_git(
-            ["fetch", "--depth", "1", remote, ref], cwd=target, env=auth_env
-        )
-        if returncode != 0:
-            if branch is not None and await _remote_ref_missing(url, branch, auth_env):
-                raise _branch_not_found()
-            raise CodeRepositoryError(
-                message=f"Could not fetch '{clean_url}' to refresh its clone: "
-                f"{_scrub(stderr[-1000:])}"
+    # One caller at a time writes this clone: git fails a clone or a fetch that meets
+    # the lock files of another. Held for the git commands only, never while the
+    # repository is read, and only callers of this same directory wait.
+    async with repo_clone_lock(target):
+        if (target / ".git").is_dir():
+            # An existing clone is used only once this call has fetched the
+            # repository with its own credentials: the clone may have been made with
+            # someone else's. So a failed fetch raises; it never falls back to the
+            # clone on disk.
+            #
+            # Fetch and reset, not pull: a rebased or force-pushed branch is not a
+            # fast-forward, and a shallow clone that cannot fast-forward would
+            # otherwise never refresh again. Legacy URL-embedded credentials fetch
+            # from the explicit URL instead of the stored remote (which is
+            # deliberately credential-free); out-of-band credentials ride the
+            # environment. A branch is spelled out as a ref because git resolves a
+            # bare name itself (a tag before a branch, '+x' as a force refspec);
+            # no branch follows the remote's default.
+            remote = url if has_credentials else "origin"
+            ref = f"refs/heads/{branch}" if branch is not None else "HEAD"
+            returncode, stderr = await _run_git(
+                ["fetch", "--depth", "1", remote, ref], cwd=target, env=auth_env
             )
-        returncode, stderr = await _run_git(["reset", "--hard", "FETCH_HEAD"], cwd=target)
-        if returncode != 0:
-            raise CodeRepositoryError(
-                message=f"Could not update the clone of '{clean_url}': {_scrub(stderr[-1000:])}"
-            )
-        return target
+            if returncode != 0:
+                if branch is not None and await _remote_ref_missing(url, branch, auth_env):
+                    raise _branch_not_found()
+                raise CodeRepositoryError(
+                    message=f"Could not fetch '{clean_url}' to refresh its clone: "
+                    f"{_scrub(stderr[-1000:])}"
+                )
+            returncode, stderr = await _run_git(["reset", "--hard", "FETCH_HEAD"], cwd=target)
+            if returncode != 0:
+                raise CodeRepositoryError(
+                    message=f"Could not update the clone of '{clean_url}': {_scrub(stderr[-1000:])}"
+                )
+            return target
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Checked first: 'clone --branch' falls back to a tag of that name and leaves HEAD
-    # detached, which no later fetch of the branch would follow.
-    if branch is not None and await _remote_ref_missing(url, branch, auth_env):
-        raise _branch_not_found()
-    logger.info("Cloning %s into %s", clean_url, target)
-    # core.symlinks=false: git otherwise materializes symlinks committed in the
-    # remote, and nothing re-validates paths under the clone afterwards -- a repo
-    # containing '.enola -> ~/.ssh' would have the enola snapshot written through it,
-    # and 'mod.py -> /proc/self/environ' would be read into the code graph. With this
-    # set, git writes each symlink as a regular file containing its target path.
-    # Passed via -c on clone so it is persisted into the new repo's config and the
-    # later fetch and reset honour it too.
-    branch_args = ["--branch", branch] if branch is not None else []
-    returncode, stderr = await _run_git(
-        ["clone", "-c", "core.symlinks=false", "--depth", "1", *branch_args, url, str(target)],
-        env=auth_env,
-    )
-    if returncode != 0:
-        raise CodeRepositoryError(
-            message=f"Failed to clone '{clean_url}': {_scrub(stderr[-1000:])}"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Checked first: 'clone --branch' falls back to a tag of that name and leaves HEAD
+        # detached, which no later fetch of the branch would follow.
+        if branch is not None and await _remote_ref_missing(url, branch, auth_env):
+            raise _branch_not_found()
+        logger.info("Cloning %s into %s", clean_url, target)
+        # core.symlinks=false: git otherwise materializes symlinks committed in the
+        # remote, and nothing re-validates paths under the clone afterwards -- a repo
+        # containing '.enola -> ~/.ssh' would have the enola snapshot written through it,
+        # and 'mod.py -> /proc/self/environ' would be read into the code graph. With this
+        # set, git writes each symlink as a regular file containing its target path.
+        # Passed via -c on clone so it is persisted into the new repo's config and the
+        # later fetch and reset honour it too.
+        branch_args = ["--branch", branch] if branch is not None else []
+        returncode, stderr = await _run_git(
+            ["clone", "-c", "core.symlinks=false", "--depth", "1", *branch_args, url, str(target)],
+            env=auth_env,
         )
-    if has_credentials:
-        await _run_git(["remote", "set-url", "origin", clean_url], cwd=target)
-    return target
+        if returncode != 0:
+            raise CodeRepositoryError(
+                message=f"Failed to clone '{clean_url}': {_scrub(stderr[-1000:])}"
+            )
+        if has_credentials:
+            await _run_git(["remote", "set-url", "origin", clean_url], cwd=target)
+        return target
