@@ -397,3 +397,41 @@ def test_default_clones_dir_comes_from_base_config():
     from cognee.base_config import get_base_config
 
     assert resolve_module.default_clones_dir() == Path(get_base_config().repos_root_directory)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_stops_its_git_before_the_clone_passes_on(monkeypatch):
+    """git must have exited before the clone's lock is released, or the next caller
+    meets its lock files."""
+    import asyncio
+
+    class _Process:
+        returncode = None
+        terminated = False
+
+        async def communicate(self):
+            await asyncio.Event().wait()
+
+        def terminate(self):
+            self.terminated = True
+
+        async def wait(self):
+            self.returncode = -15
+            return self.returncode
+
+    process = _Process()
+
+    async def create_subprocess_exec(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(resolve_module.shutil, "which", lambda _name: "/usr/bin/git")
+    monkeypatch.setattr(resolve_module.asyncio, "create_subprocess_exec", create_subprocess_exec)
+
+    task = asyncio.create_task(resolve_module._run_git(["fetch", "origin"]))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert process.terminated
+    assert process.returncode is not None

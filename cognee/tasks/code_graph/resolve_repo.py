@@ -4,10 +4,11 @@ Used by ``add()`` to recognise a GitHub/GitLab repository URL
 (:func:`code_repo_clone_url`) and shallow-clone it for the enola code-graph
 route, and to clone every spec of a call that declares its repositories
 (``codegraph_config={"treat_as_repository": True}``). Clones live under
-``BaseConfig.repos_root_directory`` (``~/.cognee/repos`` by default) and are
-reused across calls; an existing clone is refreshed with a best-effort
-``git pull``. A ``branch`` can be chosen for a remote repository; each branch is
-cloned into a directory of its own.
+``BaseConfig.repos_root_directory`` (``~/.cognee/repos`` by default), in a
+directory per tenant (or per user outside a tenant) when a caller is known. An
+existing clone is reused only after the caller's own fetch succeeds; a failed
+fetch raises. Callers of one clone take turns. A ``branch`` can be chosen for a
+remote repository; each branch is cloned into a directory of its own.
 """
 
 import asyncio
