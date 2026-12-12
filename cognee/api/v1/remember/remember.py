@@ -2445,18 +2445,19 @@ async def _remember_inner(
         # its own start a status poll showed the dataset's previous runs as its
         # state. The rows are written for the dataset, so a dataset_id the caller
         # passed is write-checked first, as add() checks it, behind the same
-        # migration gate as add()'s and cognify()'s first write.
+        # migration gate as add()'s and cognify()'s first write. add(), cognify()
+        # and improve() are still handed the dataset as the caller named it; a
+        # reserved run refuses a pipeline over any other dataset.
         from cognee.modules.migrations.startup import run_migrations_and_block
 
         await run_migrations_and_block(dataset_id or dataset_name, user)
         _, dataset = await resolve_authorized_user_dataset(
             dataset_name=dataset_name, dataset_id=dataset_id, user=user
         )
-        dataset_id = dataset.id
         reserved_runs: list[ReservedPipelineRun] = []
         try:
             for pipeline_name in (ADD_PIPELINE_NAME, COGNIFY_PIPELINE_NAME):
-                reserved_runs.append(await reserve_pipeline_run(pipeline_name, dataset_id, user))
+                reserved_runs.append(await reserve_pipeline_run(pipeline_name, dataset.id, user))
         except BaseException as error:
             await fail_unstarted_runs(reserved_runs, error)
             raise
@@ -2465,7 +2466,7 @@ async def _remember_inner(
         result = RememberResult(
             status="running",
             dataset_name=dataset_name,
-            dataset_id=str(dataset_id),
+            dataset_id=str(dataset.id),
             session_ids=session_ids,
         )
         result.improve_skipped = improve_skipped
