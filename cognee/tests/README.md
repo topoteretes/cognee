@@ -29,12 +29,12 @@ uv run pytest cognee/tests/unit/ --splits 3 --group 1   # CI shards with pytest-
 uv run pytest cognee/tests/test_search_db.py -v --log-level=INFO   # one scenario file
 ```
 
-A bare `uv run pytest` does not currently finish: four modules fail at collection and
-pytest aborts the run. All four predate `testpaths` and none is reached by CI, which
-always passes an explicit path. `tasks/summarization/summarize_code_test.py` imports a fixture module that no
-longer exists; and three files under `integration/` share a basename with a file under
-`unit/`, which collides only when both trees are collected in one process (and hides
-56 tests when it does). Until those are fixed, run a path.
+A bare `uv run pytest` follows `testpaths` and collects the whole tree. Modules that
+need an optional extra still fail at collection in an install without that extra
+(`neo4j`, `asyncpg`, `bs4`, `plotly`, `instructor`, ...); install the extra or run the
+path you need. The default tree no longer has structural collection errors: the
+former basename collisions under `integration/` and the `summarize_code` fixture
+import are gone.
 
 Tests read `.env` through `cognee` itself, so a populated `.env` in the repo root is
 enough locally. CI supplies the same variables from secrets; the workflows under

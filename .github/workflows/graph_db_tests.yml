@@ -216,7 +216,7 @@ jobs:
         shell: bash
         run: |
           source .github/scripts/keyless_ci_env.sh mock-llm
-          uv run pytest cognee/tests/integration/tasks/test_review_conflicts.py cognee/tests/integration/tasks/test_resolve_conflict.py -k postgres -v
+          uv run pytest cognee/tests/integration/tasks/test_review_conflicts.py cognee/tests/integration/tasks/test_resolve_conflict_integration.py -k postgres -v
 
       # No model and no key: graph extraction is a stand-in and embeddings are mocked.
       - name: Run Cognify In Worker Processes Test
