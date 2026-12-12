@@ -19,6 +19,7 @@ recovery closes the run as abandoned, like any started run.
 from dataclasses import dataclass
 from uuid import UUID
 
+from cognee.modules.pipelines.exceptions import PipelineRunNotStartedError
 from cognee.modules.pipelines.models import PipelineRun
 from cognee.modules.pipelines.run_ownership import (
     RunOwnership,
@@ -109,11 +110,13 @@ async def reserve_pipeline_run(
 async def fail_unstarted_runs(
     reserved_runs: list[ReservedPipelineRun], error: BaseException
 ) -> None:
-    """Close with ``error`` every reserved run no pipeline continued.
+    """Close every reserved run no pipeline continued, as not started because of ``error``.
 
-    A continued run is its pipeline's to close and is left alone, and so is one
-    this already closed. Each row is written before its lock is released, so
-    recovery never finds a started run whose lock is free.
+    The ERRORED row carries ``PipelineRunNotStartedError`` naming ``error``, so it
+    does not read as a failure of the pipeline itself. A continued run is its
+    pipeline's to close and is left alone, and so is one this already closed. Each
+    row is written before its lock is released, so recovery never finds a started
+    run whose lock is free.
     """
     for reserved in reserved_runs:
         if reserved.continued or reserved.ownership.closed:
@@ -124,7 +127,7 @@ async def fail_unstarted_runs(
             run.pipeline_id,
             run.pipeline_name,
             run.dataset_id,
-            error,
+            PipelineRunNotStartedError(run.pipeline_name, error),
             user=reserved.user,
             started_at=run.started_at,
         )

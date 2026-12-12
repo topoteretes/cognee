@@ -159,9 +159,13 @@ async def test_a_remember_that_fails_before_its_runs_start_closes_them(
     }
     for pipeline_name in (ADD_PIPELINE_NAME, COGNIFY_PIPELINE_NAME):
         rows = await _run_rows(dataset_id, pipeline_name)
-        # Reserved, never started by a pipeline, closed with the failure.
+        # Reserved, never started by a pipeline, closed as not started, with the failure.
         assert [row.status for row in rows[-2:]] == [STARTED, ERRORED]
-        assert rows[-1].error_class == "ValueError"
+        assert rows[-1].error_class == "PipelineRunNotStartedError"
+        assert (
+            f"{pipeline_name} did not start: ValueError: refused before the add pipeline started"
+            in rows[-1].error_message
+        )
         assert rows[-1].pipeline_run_id == rows[-2].pipeline_run_id
         assert _held_markers(rows) == []
     cognify_rows = await _run_rows(dataset_id, COGNIFY_PIPELINE_NAME)

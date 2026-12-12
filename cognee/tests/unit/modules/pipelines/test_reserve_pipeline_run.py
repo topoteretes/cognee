@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from cognee.modules.pipelines import run_ownership as ownership
+from cognee.modules.pipelines.exceptions import PipelineRunNotStartedError
 from cognee.modules.pipelines.models.PipelineRunInfo import (
     PipelineRunCompleted,
     PipelineRunStarted,
@@ -102,7 +103,12 @@ async def test_a_run_no_pipeline_continued_is_closed_with_what_stopped_it(run_ro
     started, errored = run_rows
     assert errored.status == "errored"
     assert errored.pipeline_run_id == started.pipeline_run_id
-    assert errored.error is failure
+    # The row names the run as not started and carries the cause, so it does not read
+    # as a failure of the pipeline itself.
+    assert isinstance(errored.error, PipelineRunNotStartedError)
+    assert f"{PIPELINE} did not start: RuntimeError: add failed before cognify was reached" in str(
+        errored.error
+    )
     assert errored.started_at == "reserved-at"
     # Closed: the lock is released and its marker removed, so nothing is left to recover.
     assert not _marker(reserved).exists()
