@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
 from cognee.modules.search.dataset_routing import (
@@ -18,6 +19,7 @@ from cognee.modules.search.dataset_routing import (
     dataset_route_ids,
     route_datasets,
     sync_dataset_routes,
+    validate_max_routed_datasets,
 )
 from cognee.tasks.memify.global_context_index.ids import (
     create_document_bucket_id,
@@ -940,3 +942,21 @@ async def test_routing_width_check_awaits_the_engines_vector_size():
 
     assert await routing_width_matches(Store(4)) is True
     assert await routing_width_matches(Store(8)) is False
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "2"])
+def test_max_routed_datasets_must_be_a_positive_integer(value):
+    with pytest.raises(CogneeValidationError, match="positive integer"):
+        validate_max_routed_datasets(value, None)
+
+
+@pytest.mark.parametrize("scope", [["docs"], [uuid4()], uuid4(), "docs", []])
+def test_max_routed_datasets_is_refused_with_an_explicit_dataset_scope(scope):
+    """Routing never runs for a named scope, so the value could not apply."""
+    with pytest.raises(CogneeValidationError, match="no dataset"):
+        validate_max_routed_datasets(2, scope)
+
+
+@pytest.mark.parametrize("value, scope", [(None, None), (None, ["docs"]), (1, None), (5, None)])
+def test_max_routed_datasets_accepted_cases(value, scope):
+    assert validate_max_routed_datasets(value, scope) is None

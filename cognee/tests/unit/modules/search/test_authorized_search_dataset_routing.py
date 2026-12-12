@@ -160,6 +160,26 @@ async def test_top_k_cutoff_and_margin_come_from_config(lane):
 
 
 @pytest.mark.asyncio
+async def test_a_per_call_max_routed_datasets_replaces_the_config_top_k(lane):
+    lane.decision = _narrowed(lane)
+    lane.config = DatasetRoutingConfig(_env_file=None, top_k=2)
+
+    await _search(lane, max_routed_datasets=1)
+
+    assert lane.route_calls[0][2:] == (1, 0.8, 0.001)
+
+
+@pytest.mark.asyncio
+async def test_no_per_call_max_routed_datasets_keeps_the_config_top_k(lane):
+    lane.decision = _narrowed(lane)
+    lane.config = DatasetRoutingConfig(_env_file=None, top_k=2)
+
+    await _search(lane, max_routed_datasets=None)
+
+    assert lane.route_calls[0][2] == 2
+
+
+@pytest.mark.asyncio
 async def test_a_query_beyond_the_cutoff_everywhere_searches_every_dataset_once(lane):
     """Routing scored both datasets too far away: one fan-out over all, no widening pass."""
     a, b = lane.readable

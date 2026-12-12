@@ -103,6 +103,11 @@ async def test_unscoped_recall_is_routed_to_the_dataset_holding_the_answer(
         str(dataset_b),
         str(dataset_a),
     ]
+    # The same query capped at one routed dataset for this call is searched only
+    # in the best match, B.
+    results = await cognee.recall(both, max_routed_datasets=1)
+    assert results, "recall returned nothing"
+    assert {entry.dataset_id for entry in results} == {str(dataset_b)}
 
     async def stored(dataset_id, document_ids):
         rows = await engine.retrieve(
