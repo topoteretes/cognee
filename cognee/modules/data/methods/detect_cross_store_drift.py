@@ -15,7 +15,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import UUID
 
-from cognee.context_global_variables import set_database_global_context_variables
+from cognee.context_global_variables import (
+    backend_access_control_enabled,
+    set_database_global_context_variables,
+)
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.provenance.source_refs import parse_source_ref_key
 from cognee.infrastructure.databases.vector import get_vector_engine_async
@@ -49,12 +52,17 @@ class CrossStoreDriftReport:
             ``Data`` row. The node may still have other, valid refs.
         vector_rows_missing_graph: Collection -> vector row ids with no graph
             node. These are the rows no delete path can reach.
+        vector_row_scope: ``"dataset"`` when access control gives the dataset
+            its own vector store, or ``"shared"`` when all datasets share one.
+            In shared scope the orphaned rows cannot be attributed to a single
+            dataset, so the caller must treat them as store-wide findings.
     """
 
     dataset_id: UUID
     data_item_count: int
     graph_nodes_missing_data: dict[str, list[str]]
     vector_rows_missing_graph: dict[str, list[str]]
+    vector_row_scope: str
 
     @property
     def has_drift(self) -> bool:
@@ -68,6 +76,7 @@ class CrossStoreDriftReport:
             "has_drift": self.has_drift,
             "graph_nodes_missing_data": self.graph_nodes_missing_data,
             "vector_rows_missing_graph": self.vector_rows_missing_graph,
+            "vector_row_scope": self.vector_row_scope,
         }
 
 
@@ -102,6 +111,7 @@ async def detect_cross_store_drift(
 
     graph_nodes_missing_data: dict[str, list[str]] = {}
     vector_rows_missing_graph: dict[str, list[str]] = {}
+    vector_row_scope = "dataset" if backend_access_control_enabled() else "shared"
 
     async with set_database_global_context_variables(dataset.id, dataset.owner_id):
         graph_engine = await get_graph_engine()
@@ -141,4 +151,5 @@ async def detect_cross_store_drift(
         data_item_count=len(data_ids),
         graph_nodes_missing_data=graph_nodes_missing_data,
         vector_rows_missing_graph=vector_rows_missing_graph,
+        vector_row_scope=vector_row_scope,
     )

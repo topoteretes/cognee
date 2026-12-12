@@ -65,6 +65,7 @@ def world(monkeypatch):
     async def get_vector_engine_async():
         return FakeVector()
 
+    monkeypatch.setattr(drift_methods, "backend_access_control_enabled", lambda: False)
     monkeypatch.setattr(drift_methods, "get_authorized_dataset", get_authorized_dataset)
     monkeypatch.setattr(drift_methods, "get_data_ids_by_dataset", get_data_ids_by_dataset)
     monkeypatch.setattr(drift_methods, "set_database_global_context_variables", fake_context)
@@ -114,6 +115,7 @@ async def test_detects_vector_rows_without_a_graph_node(world):
         "DocumentChunk_text": ["orphan-chunk"],
         "TextDocument_name": ["orphan-document"],
     }
+    assert report.vector_row_scope == "shared"
     assert report.has_drift is True
 
 
@@ -128,6 +130,15 @@ async def test_ignores_vector_collections_that_are_not_graph_backed(world):
 
 
 @pytest.mark.asyncio
+async def test_reports_dataset_vector_scope_when_access_control_is_on(world, monkeypatch):
+    monkeypatch.setattr(drift_methods, "backend_access_control_enabled", lambda: True)
+
+    report = await detect_cross_store_drift(world.dataset_id, world.user)
+
+    assert report.vector_row_scope == "dataset"
+
+
+@pytest.mark.asyncio
 async def test_clean_dataset_reports_no_drift(world):
     report = await detect_cross_store_drift(world.dataset_id, world.user)
 
@@ -136,6 +147,7 @@ async def test_clean_dataset_reports_no_drift(world):
         data_item_count=2,
         graph_nodes_missing_data={},
         vector_rows_missing_graph={},
+        vector_row_scope="shared",
     )
 
 
