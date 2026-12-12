@@ -206,17 +206,17 @@ jobs:
       # --memories in BENCH_CMD, so --memories is never duplicated.
       #
       # Real-LLM mode: BENCH_CMD holds the bench invocation + corpus; the
-      # orchestrator adds --output and sleeps 60s between runs. LLM + embedding
-      # config comes from the same standard CI secrets as the Python perf arms
+      # orchestrator adds --output and sleeps 60s between runs. The LLM model
+      # and the embedding config are the same as the Python perf arms
       # (performance_report.yml), so all nightly benchmarks measure one model
       # fleet. Note: the mock cassette was recorded with gpt-4o-mini — mock vs
-      # real comparability now depends on the org secrets matching the cassette.
+      # real comparability depends on the model matching the cassette.
       - name: Run performance report
         id: run
         env:
           PYTHONFAULTHANDLER: 1
           COGNEE_SKIP_CONNECTION_TEST: 'true'
-          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          LLM_MODEL: gpt-6-luna
           LLM_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           LLM_ARGS: ${{ secrets.LLM_ARGS }}
           EMBEDDING_MODEL_RAW: ${{ secrets.EMBEDDING_MODEL }}
