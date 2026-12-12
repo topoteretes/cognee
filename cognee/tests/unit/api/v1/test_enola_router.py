@@ -52,11 +52,26 @@ def test_refresh_passes_the_checkout_to_the_module(client, monkeypatch):
     request_refresh.assert_called_once_with("/repo")
 
 
+def test_refresh_status_returns_the_state_of_the_index(client, monkeypatch):
+    state = {"hashes": {"a.py": "ab12", "new.py": None}, "refreshing": True, "last_error": None}
+    index_state = Mock(return_value=state)
+    monkeypatch.setattr(enola_serve, "index_state", index_state)
+
+    response = client.post(
+        "/enola/refresh/status", json={"checkout": "/repo", "files": ["a.py", "new.py"]}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"available": True, **state}
+    index_state.assert_called_once_with("/repo", ["a.py", "new.py"])
+
+
 @pytest.mark.parametrize(
     "route, function_name, mock_class, body",
     [
         ("/enola/call", "call_tool", AsyncMock, {"checkout": "/repo", "tool": "show_symbol"}),
         ("/enola/refresh", "request_refresh", Mock, {"checkout": "/repo"}),
+        ("/enola/refresh/status", "index_state", Mock, {"checkout": "/repo", "files": ["a.py"]}),
     ],
 )
 def test_unavailable_is_an_answer_and_not_an_error(
@@ -72,7 +87,7 @@ def test_unavailable_is_an_answer_and_not_an_error(
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 
-@pytest.mark.parametrize("route", ["/enola/call", "/enola/refresh"])
+@pytest.mark.parametrize("route", ["/enola/call", "/enola/refresh", "/enola/refresh/status"])
 def test_api_schema_describes_both_answers_of_a_route(client, route):
     answers = client.app.openapi()["paths"][route]["post"]["responses"]["200"]["content"]
 

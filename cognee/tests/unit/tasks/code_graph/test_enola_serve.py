@@ -4,6 +4,7 @@ The tests are skipped when the binary is not installed.
 """
 
 import asyncio
+import hashlib
 import importlib
 from types import SimpleNamespace
 
@@ -320,3 +321,133 @@ async def test_baseline_and_refresh_report_a_cycle_and_leave_no_enola_folder(rep
     assert "Cyclic dependency" in diff["text"]
     assert not (first / ".enola").exists()
     assert not (tmp_path / "home" / ".enola").exists()
+
+
+def _hash_file(file) -> str:
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_status_gives_the_hash_of_each_indexed_file_and_none_for_another(repos):
+    first, _ = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    state = enola_serve.index_state(str(first), ["billing/invoice.py", "billing/missing.py"])
+
+    assert state == {
+        "hashes": {
+            "billing/invoice.py": _hash_file(first / "billing" / "invoice.py"),
+            "billing/missing.py": None,
+        },
+        "refreshing": False,
+        "last_error": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_status_keeps_the_old_hash_of_an_edited_file_until_the_refresh_ends(
+    repos, snapshot_calls
+):
+    first, _ = repos
+    invoice = first / "billing" / "invoice.py"
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    old_hash = _hash_file(invoice)
+    with open(invoice, "a") as file:
+        file.write("\n\ndef added(amount):\n    return amount + 41\n")
+
+    before = enola_serve.index_state(str(first), ["billing/invoice.py"])
+    snapshot_calls.release.clear()
+    snapshot_calls.entered.clear()
+    enola_serve.request_refresh(str(first))
+    await snapshot_calls.entered.wait()
+    during = enola_serve.index_state(str(first), ["billing/invoice.py"])
+    snapshot_calls.release.set()
+    await enola_serve._checkouts[first].refresh_task
+    after = enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+    assert before["hashes"]["billing/invoice.py"] == old_hash
+    assert before["refreshing"] is False
+    assert during["hashes"]["billing/invoice.py"] == old_hash
+    assert during["refreshing"] is True
+    assert after["hashes"]["billing/invoice.py"] == _hash_file(invoice) != old_hash
+    assert after["refreshing"] is False
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_reports_its_error_and_keeps_the_old_hashes(repos):
+    first, _ = repos
+    invoice = first / "billing" / "invoice.py"
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    old_hash = _hash_file(invoice)
+    with open(invoice, "a") as file:
+        file.write("\n\ndef added(amount):\n    return amount + 41\n")
+    intent_file = first / "enola-intent.yaml"
+    intent_file.write_text(": : not yaml [")
+
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    failed = enola_serve.index_state(str(first), ["billing/invoice.py"])
+    intent_file.unlink()
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    fixed = enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+    assert failed["hashes"]["billing/invoice.py"] == old_hash
+    assert failed["last_error"]
+    assert fixed["hashes"]["billing/invoice.py"] == _hash_file(invoice)
+    assert fixed["last_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_new_file_has_no_hash_until_a_refresh_and_a_deleted_file_none_after_it(repos):
+    first, _ = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    (first / "billing" / "tax.py").write_text("def tax(amount):\n    return amount / 5\n")
+    (first / "orders" / "order.py").unlink()
+
+    before = enola_serve.index_state(str(first), ["billing/tax.py", "orders/order.py"])
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    after = enola_serve.index_state(str(first), ["billing/tax.py", "orders/order.py"])
+
+    assert before["hashes"]["billing/tax.py"] is None
+    assert before["hashes"]["orders/order.py"] is not None
+    assert after["hashes"]["billing/tax.py"] == _hash_file(first / "billing" / "tax.py")
+    assert after["hashes"]["orders/order.py"] is None
+
+
+@pytest.mark.asyncio
+async def test_status_of_a_checkout_without_an_index_has_no_hashes_and_starts_nothing(repos):
+    first, _ = repos
+
+    state = enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+    assert state == {
+        "hashes": {"billing/invoice.py": None},
+        "refreshing": False,
+        "last_error": None,
+    }
+    assert not enola_serve._checkouts
+
+
+@pytest.mark.asyncio
+async def test_status_after_a_restart_has_no_hashes_until_the_checkout_is_loaded(repos):
+    first, _ = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    await enola_serve.stop()
+
+    after_stop = enola_serve.index_state(str(first), ["billing/invoice.py"])
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    loaded = enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+    assert after_stop["hashes"]["billing/invoice.py"] is None
+    assert loaded["hashes"]["billing/invoice.py"] == _hash_file(first / "billing" / "invoice.py")
+
+
+@pytest.mark.asyncio
+async def test_status_raises_when_local_file_paths_are_not_accepted(repos, monkeypatch):
+    first, _ = repos
+    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", False)
+
+    with pytest.raises(enola_serve.EnolaUnavailableError):
+        enola_serve.index_state(str(first), ["billing/invoice.py"])
