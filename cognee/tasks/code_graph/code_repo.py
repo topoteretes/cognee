@@ -198,6 +198,37 @@ def _document_extensions() -> frozenset:
     return frozenset(extensions - SUPPORTED_CODE_EXTENSIONS)
 
 
+def repo_files_worth_downloading(relative_paths: list[Path]) -> list[Path]:
+    """The subset of ``relative_paths`` (relative to a repo root) that
+    ``partition_repo_files`` would ingest.
+
+    Keys the S3 materialization download to the same skip rules the local
+    code-project path applies after download: hidden and cache paths, media
+    the repo path skips, and extensions no loader claims (binaries) never
+    transfer. Project markers always transfer: ``detect_code_project`` needs
+    them on disk, and a clone always has them. Git LFS pointers are not
+    detectable before download and are left to ``partition_repo_files``.
+    """
+    from cognee.infrastructure.loaders.core.code_loader import SUPPORTED_CODE_EXTENSIONS
+
+    document_extensions = _document_extensions()
+    kept: list[Path] = []
+    for relative_path in relative_paths:
+        if _is_skipped_path(relative_path):
+            continue
+        if relative_path.name in PROJECT_MARKERS:
+            kept.append(relative_path)
+            continue
+        extension = relative_path.suffix.lstrip(".").lower()
+        if extension in SUPPORTED_CODE_EXTENSIONS or relative_path.name in PROJECT_MANIFEST_FILES:
+            kept.append(relative_path)
+        elif extension in REPO_SKIPPED_MEDIA_EXTENSIONS:
+            continue
+        elif extension in document_extensions:
+            kept.append(relative_path)
+    return kept
+
+
 def partition_repo_files(directory: Path) -> tuple[list[Path], list[Path], list[Path]]:
     """Partition a project tree into (covered, documents, skipped) files.
 
