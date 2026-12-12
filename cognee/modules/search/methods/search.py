@@ -281,6 +281,10 @@ async def authorized_search(
     routed_datasets = await _route_datasets(query_type, query_text, dataset_ids, search_datasets)
     if routed_datasets is None:
         return await _search(search_datasets)
+    if len(routed_datasets) == len(search_datasets):
+        # Every readable dataset is routed, so nothing is left to widen to:
+        # this is the one search of all of them, best match first.
+        return await _search(routed_datasets)
 
     # Routed: the best-scoring datasets only; datasets with no routing row wait
     # for the widening pass below, with the other skipped ones. Retrieving
@@ -324,6 +328,10 @@ async def _route_datasets(
     search_datasets: list[Dataset],
 ) -> list[Dataset] | None:
     """The datasets an unscoped search covers after routing, or None to cover them all.
+
+    The routed datasets come best match first, also when routing leaves none
+    out, so the caller's results are in that order. None means no dataset was
+    routed and there is no order to give.
 
     Routing applies only when the caller named no dataset, more than one is
     readable, backend access control gives each its own store, and the search
@@ -379,6 +387,8 @@ async def _route_datasets(
             len(decision.unindexed),
             f"; {distances}" if distances else "",
         )
+        if decision.routed:
+            return [by_id[dataset_id] for dataset_id in decision.routed]
         return None
 
     routed = [by_id[dataset_id] for dataset_id in decision.dataset_ids]

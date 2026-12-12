@@ -87,7 +87,8 @@ async def test_unscoped_recall_is_routed_to_the_dataset_holding_the_answer(
     assert {entry.dataset_id for entry in results} == {str(dataset_b)}
 
     # A query quoting a document of each dataset is within the cutoff of both:
-    # the default routes up to three datasets, so the recall is searched in both.
+    # the default routes up to three datasets, so the recall is searched in both,
+    # and its results come back best match first.
     both = f"{first[0].text}\n\n{second[0].text}"
     decision = await route_datasets(
         both,
@@ -96,9 +97,12 @@ async def test_unscoped_recall_is_routed_to_the_dataset_holding_the_answer(
         config.distance_cutoff,
         config.tie_margin,
     )
-    assert set(decision.routed) == {dataset_a, dataset_b}
+    assert decision.routed == (dataset_b, dataset_a)
     results = await cognee.recall(both)
-    assert {entry.dataset_id for entry in results} == {str(dataset_a), str(dataset_b)}
+    assert list(dict.fromkeys(entry.dataset_id for entry in results)) == [
+        str(dataset_b),
+        str(dataset_a),
+    ]
 
     async def stored(dataset_id, document_ids):
         rows = await engine.retrieve(

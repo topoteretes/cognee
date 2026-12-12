@@ -88,6 +88,14 @@ def _narrowed(lane):
     return DatasetRoutingDecision(candidates=(a, b), routed=(b,), unindexed=(), scores={b: 0.1})
 
 
+def _all_routed(lane):
+    """Both datasets are within the cutoff; b is the better match."""
+    a, b = (dataset.id for dataset in lane.readable)
+    return DatasetRoutingDecision(
+        candidates=(a, b), routed=(b, a), unindexed=(), scores={a: 0.6, b: 0.2}
+    )
+
+
 @pytest.mark.asyncio
 async def test_unscoped_search_covers_only_the_routed_dataset(lane):
     lane.decision = _narrowed(lane)
@@ -99,6 +107,44 @@ async def test_unscoped_search_covers_only_the_routed_dataset(lane):
     assert lane.route_calls == [("q", [a.id, b.id], 3, 0.8, 0.001)]
     assert lane.fan_out_calls == [[b.id]]
     assert [payload.dataset_id for payload in out] == [b.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_are_searched_best_match_first(lane):
+    """Routing leaves no dataset out: one search of all of them, in routing order."""
+    lane.decision = _all_routed(lane)
+    a, b = lane.readable
+    lane.responses = [[_payload(b, ["hit"]), _payload(a, ["hit"])]]
+
+    out = await _search(lane)
+
+    assert lane.fan_out_calls == [[b.id, a.id]]
+    assert lane.widening_flags == [False]
+    assert [payload.dataset_id for payload in out] == [b.id, a.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_and_find_nothing_are_searched_once(lane):
+    """Nothing is left to widen to, so there is no second pass."""
+    lane.decision = _all_routed(lane)
+    a, b = lane.readable
+    lane.responses = [[_payload(b), _payload(a)]]
+
+    out = await _search(lane)
+
+    assert lane.fan_out_calls == [[b.id, a.id]]
+    assert [payload.dataset_id for payload in out] == [b.id, a.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_without_memory_raise_after_one_search(lane):
+    lane.decision = _all_routed(lane)
+    lane.responses = [NoDataError("nothing here")]
+
+    with pytest.raises(NoDataError):
+        await _search(lane)
+
+    assert len(lane.fan_out_calls) == 1
 
 
 @pytest.mark.asyncio
