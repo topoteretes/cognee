@@ -228,3 +228,52 @@ async def test_declared_local_specs_honour_the_allowed_local_roots(monkeypatch, 
 
     with pytest.raises(CodeRepositoryError, match="outside the allowed local roots"):
         await code_repo.resolve_declared_repositories(str(outside))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "detected"])
+async def test_tenants_naming_one_url_clone_into_separate_directories(
+    monkeypatch, tmp_path, declared
+):
+    """Each tenant (or a user outside any tenant) clones into its own directory; the
+    row's identity stays the URL's, so existing rows keep their ids."""
+    import uuid
+
+    from cognee.tasks.code_graph import resolve_repo
+
+    monkeypatch.setattr(resolve_repo, "default_clones_dir", lambda: tmp_path)
+    clones_dirs = []
+
+    async def fake_resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        clones_dirs.append(clones_dir)
+        clone = tmp_path / "clone"
+        clone.mkdir(exist_ok=True)
+        return clone
+
+    async def fake_resolve_code_repository(directory, **kwargs):
+        return SimpleNamespace(system_metadata={}, kwargs=kwargs), [], 0
+
+    monkeypatch.setattr(code_repo, "resolve_repo_source", fake_resolve_repo_source)
+    monkeypatch.setattr(code_repo, "resolve_code_repository", fake_resolve_code_repository)
+
+    url = "https://github.com/acme/private"
+    tenant_a, tenant_b, loner = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    users = [
+        SimpleNamespace(id=uuid.uuid4(), tenant_id=tenant_a),
+        SimpleNamespace(id=uuid.uuid4(), tenant_id=tenant_b),
+        SimpleNamespace(id=loner, tenant_id=None),
+    ]
+    identities = []
+    for user in users:
+        if declared:
+            (item,) = await code_repo.resolve_declared_repositories(url, user=user)
+        else:
+            item, _documents, _skipped = await code_repo.resolve_code_repository_url(url, user=user)
+        identities.append(item.kwargs["identity"])
+
+    assert clones_dirs == [
+        tmp_path / str(tenant_a),
+        tmp_path / str(tenant_b),
+        tmp_path / str(loner),
+    ]
+    assert identities == [resolve_repo.clone_dir(url)] * 3

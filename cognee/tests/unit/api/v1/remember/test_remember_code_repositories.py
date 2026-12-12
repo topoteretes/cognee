@@ -11,6 +11,7 @@ runs the same path.
 import asyncio
 import importlib
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -111,7 +112,7 @@ async def test_a_declared_repository_is_added_then_built_from_the_rows_add_retur
         "kind": "code_repository",
         "source": "https://github.com/org/repo",
         "id": str(row.id),
-        "path": "/clones/0",
+        "path": str(Path("/clones/0")),
         "pipeline_run_id": result.pipeline_run_id,
     }
 

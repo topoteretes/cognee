@@ -49,6 +49,7 @@ from cognee.tasks.code_graph.resolve_repo import (
     clone_dir,
     code_repo_clone_url,
     is_remote_repo,
+    owner_clones_dir,
     redact_repo_spec,
     resolve_repo_source,
 )
@@ -368,6 +369,15 @@ async def resolve_code_repository(
     return manifest_item, documents, len(skipped)
 
 
+def _clones_dir_for(user) -> Path | None:
+    """Where a clone made for ``user`` goes: their tenant's (or their own) directory.
+
+    None (the shared default directory) only without a user, which no multi-user
+    path reaches: ``add()`` and the pipeline runner always pass the caller.
+    """
+    return owner_clones_dir(user) if user is not None else None
+
+
 async def resolve_code_repository_url(
     spec: str,
     user=None,
@@ -396,7 +406,9 @@ async def resolve_code_repository_url(
             f"'{redact_repo_spec(spec)}' is not a repository URL add() can clone; "
             "expected https://github.com/<owner>/<repo>, a gitlab.com project, or a .git URL."
         )
-    repo_path = await resolve_repo_source(clone_url, credentials=credentials, branch=branch)
+    repo_path = await resolve_repo_source(
+        clone_url, clones_dir=_clones_dir_for(user), credentials=credentials, branch=branch
+    )
     source_url = redact_repo_spec(clone_url)
     return await resolve_code_repository(
         repo_path,
@@ -511,7 +523,9 @@ async def resolve_declared_repositories(
 
     resolved = []
     for item in items:
-        repo_path = await resolve_repo_source(item, credentials=credentials, branch=branch)
+        repo_path = await resolve_repo_source(
+            item, clones_dir=_clones_dir_for(user), credentials=credentials, branch=branch
+        )
         # Redacted: a spec may carry a token in its userinfo, and this is stored
         # on the row as repo_url.
         source_url = redact_repo_spec(item) if is_remote_repo(item) else None
