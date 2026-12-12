@@ -10,7 +10,7 @@ import os
 import httpx
 
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed
+from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed, validate_outbound_url
 from cognee.tasks.web_scraper.types import UrlsToHtmls
 
 from .config import DefaultCrawlerConfig, KeenableConfig, TavilyConfig
@@ -130,6 +130,12 @@ async def fetch_with_tavily(
         ImportError: If tavily-python is not installed.
         Exception: If the Tavily API request fails.
     """
+    tavily_config = tavily_config or TavilyConfig()
+    url_list = [urls] if isinstance(urls, str) else urls
+
+    for url in url_list:
+        await validate_outbound_url(url)
+
     try:
         from tavily import AsyncTavilyClient
     except ImportError:
@@ -138,8 +144,6 @@ async def fetch_with_tavily(
         )
         raise
 
-    tavily_config = tavily_config or TavilyConfig()
-    url_list = [urls] if isinstance(urls, str) else urls
     extract_depth = tavily_config.extract_depth if tavily_config else "basic"
     timeout = tavily_config.timeout if tavily_config else 10
 
@@ -196,6 +200,9 @@ async def fetch_with_keenable(
     """
     keenable_config = keenable_config or KeenableConfig()
     url_list = [urls] if isinstance(urls, str) else urls
+
+    for url in url_list:
+        await validate_outbound_url(url)
 
     headers = {}
     if keenable_config.api_key:
