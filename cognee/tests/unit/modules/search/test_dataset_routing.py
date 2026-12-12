@@ -13,6 +13,7 @@ from cognee.infrastructure.databases.vector.exceptions import CollectionNotFound
 from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
 from cognee.modules.search.dataset_routing import (
     DATASET_ROUTE_COLLECTION,
+    DatasetRoutingConfig,
     copy_dataset_routes,
     dataset_route_ids,
     route_datasets,
@@ -29,7 +30,7 @@ route_module = import_module("cognee.modules.search.dataset_routing.route")
 store_module = import_module("cognee.modules.search.dataset_routing.store")
 
 
-async def _route(query, dataset_ids, top_k=1, distance_cutoff=0.8, tie_margin=0.001):
+async def _route(query, dataset_ids, top_k=3, distance_cutoff=0.8, tie_margin=0.001):
     """route_datasets with the config defaults; every existing score here is within the cutoff."""
     return await route_datasets(query, dataset_ids, top_k, distance_cutoff, tie_margin)
 
@@ -259,6 +260,42 @@ async def test_top_k_widens_the_routed_set(monkeypatch):
     assert decision.routed == (b, c)
     assert decision.narrowed is True
     assert (await _route("q", [a, b, c], top_k=3)).narrowed is False
+
+
+@pytest.mark.asyncio
+async def test_the_defaults_route_the_three_nearest_datasets_within_the_cutoff(monkeypatch):
+    """Four of five datasets are within the cutoff: the three nearest are routed, best first."""
+    a, b, c, d, e = (uuid4() for _ in range(5))
+    roots = {dataset_id: dataset_route_ids(dataset_id, [])[0] for dataset_id in (a, b, c, d, e)}
+    engine = FakeEngine(
+        scores={roots[a]: 0.6, roots[b]: 0.2, roots[c]: 0.9, roots[d]: 0.4, roots[e]: 0.7}
+    )
+    _patch(monkeypatch, engine, {dataset_id: [] for dataset_id in roots})
+    config = DatasetRoutingConfig(_env_file=None)
+
+    decision = await route_datasets(
+        "q", list(roots), config.top_k, config.distance_cutoff, config.tie_margin
+    )
+
+    assert decision.routed == (b, d, a)
+    assert decision.narrowed is True
+
+
+@pytest.mark.asyncio
+async def test_the_defaults_route_fewer_than_three_when_fewer_are_within_the_cutoff(monkeypatch):
+    """Two of four datasets are within the cutoff: only those two are routed, not a third."""
+    a, b, c, d = (uuid4() for _ in range(4))
+    roots = {dataset_id: dataset_route_ids(dataset_id, [])[0] for dataset_id in (a, b, c, d)}
+    engine = FakeEngine(scores={roots[a]: 0.3, roots[b]: 0.85, roots[c]: 0.5, roots[d]: 0.95})
+    _patch(monkeypatch, engine, {dataset_id: [] for dataset_id in roots})
+    config = DatasetRoutingConfig(_env_file=None)
+
+    decision = await route_datasets(
+        "q", list(roots), config.top_k, config.distance_cutoff, config.tie_margin
+    )
+
+    assert decision.routed == (a, c)
+    assert decision.narrowed is True
 
 
 @pytest.mark.asyncio

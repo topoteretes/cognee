@@ -20,7 +20,7 @@ for r in results:
 Without `datasets` it covers every dataset the user can read, but dataset
 routing (always on, no off switch) scores those datasets
 against the query on their global context index and searches only the best
-`DATASET_ROUTING_TOP_K` (default 1), plus any dataset that has no index yet.
+`DATASET_ROUTING_TOP_K` (default 3), plus any dataset that has no index yet.
 A dataset farther than `DATASET_ROUTING_DISTANCE_CUTOFF` (cosine distance,
 default 0.8) is skipped, and when none is within it all are searched; datasets
 within `DATASET_ROUTING_TIE_MARGIN` (default 0.001) of the last routed one are

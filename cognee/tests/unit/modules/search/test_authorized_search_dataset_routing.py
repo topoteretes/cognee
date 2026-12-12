@@ -96,7 +96,7 @@ async def test_unscoped_search_covers_only_the_routed_dataset(lane):
 
     out = await _search(lane)
 
-    assert lane.route_calls == [("q", [a.id, b.id], 1, 0.8, 0.001)]
+    assert lane.route_calls == [("q", [a.id, b.id], 3, 0.8, 0.001)]
     assert lane.fan_out_calls == [[b.id]]
     assert [payload.dataset_id for payload in out] == [b.id]
 
@@ -371,7 +371,7 @@ async def test_no_data_anywhere_still_raises(lane):
 def test_routing_defaults():
     config = DatasetRoutingConfig(_env_file=None)
     assert not hasattr(config, "enabled"), "routing has no off switch: it is always on"
-    assert config.top_k == 1
+    assert config.top_k == 3
     assert config.distance_cutoff == 0.8
     assert config.tie_margin == 0.001
     with pytest.raises(ValueError):

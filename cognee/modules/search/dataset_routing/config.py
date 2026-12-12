@@ -1,6 +1,6 @@
 """Settings for dataset routing (env prefix ``DATASET_ROUTING_``)::
 
-DATASET_ROUTING_TOP_K=1               # how many best-scoring datasets a routed search covers
+DATASET_ROUTING_TOP_K=3               # how many best-scoring datasets a routed search covers
 DATASET_ROUTING_DISTANCE_CUTOFF=0.8   # a dataset farther than this from the query is not searched
 DATASET_ROUTING_TIE_MARGIN=0.001      # datasets this close to the last routed one are routed too
 """
@@ -17,7 +17,7 @@ class DatasetRoutingConfig(BaseSettings):
     # on under backend access control (one store per dataset); a dataset with
     # no index rows is searched only when the routed ones retrieve nothing, or
     # when no dataset is routed at all.
-    top_k: int = 1
+    top_k: int = 3
     # Scores are cosine distances: 0 is identical text, unrelated text sits
     # near 1. A dataset whose best row is farther than the cutoff is not a
     # candidate; when no dataset is within it, every readable dataset is
