@@ -89,6 +89,16 @@ def is_user_selected_fact(properties: dict) -> bool:
     )
 
 
+def is_user_decision_live(decision: dict, fact_ids) -> bool:
+    """Whether a user decision still stands on a fact that exists.
+
+    A choice stands on its selected fact, an explanation on the facts it covers, and it
+    holds until the last of them is forgotten. ``decision`` is a stored conflict record.
+    """
+    selected = decision.get("selected_fact_id")  # None on an explanation
+    return any(fact_id in fact_ids for fact_id in [selected, *decision["kept_fact_ids"]])
+
+
 def _is_user_resolution_in_scope(mark: dict) -> bool:
     dataset_id = current_dataset_id.get()
     return mark.get("resolution_source") == "user" and (

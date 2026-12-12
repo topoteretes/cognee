@@ -11,6 +11,7 @@ from datetime import datetime
 
 from cognee.modules.engine.models.FactConflict import FactConflict
 from cognee.modules.engine.utils import generate_node_name
+from cognee.modules.graph.utils.fact_conflicts import is_user_decision_live
 from cognee.shared.logging_utils import get_logger
 
 from .build_review_prompt import ReviewPrompt
@@ -257,7 +258,7 @@ def _retire_orphaned_user_decisions(
     accepted: list[AcceptedConflict],
     drops: list[str],
 ) -> list[str]:
-    """Drop the user decisions whose chosen fact no longer exists.
+    """Drop the user decisions whose facts no longer exist.
 
     When the document behind the fact a user chose is forgotten, the decision must go
     too, or retrieval keeps presenting the forgotten fact as the accepted one. The LLM
@@ -272,7 +273,7 @@ def _retire_orphaned_user_decisions(
         and conflict_id not in drops
         and str(scope.conflicts[conflict_id]["about_id"]) in reviewed
         and scope.conflicts[conflict_id].get("resolution_source") == "user"
-        and scope.conflicts[conflict_id].get("selected_fact_id") not in scope.facts
+        and not is_user_decision_live(scope.conflicts[conflict_id], scope.facts)
     ]
 
 

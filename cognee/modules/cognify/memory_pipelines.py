@@ -217,13 +217,13 @@ async def _run_indexing(
 
 def _log_cognify_event(run_info: PipelineRunInfo, indexed: bool) -> None:
     if isinstance(run_info, PipelineRunCompleted):
-        processed, skipped = _item_counts(run_info)
+        processed, _skipped = _item_counts(run_info)
         logger.info(
             "Dataset %r memory is fully built: entities and relationships extracted for "
-            "%d item(s), %d already were. Chunk and graph searches answer.",
+            "%d item(s) in this run. Previously completed items stay searchable. "
+            "Chunk and graph searches answer.",
             run_info.dataset_name,
             processed,
-            skipped,
         )
     elif isinstance(run_info, PipelineRunErrored):
         still = (

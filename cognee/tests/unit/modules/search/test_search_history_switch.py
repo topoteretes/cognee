@@ -237,7 +237,8 @@ async def test_empty_dataset_purges_every_users_history_before_deleting(
 
     rows_left_when_graph_deleted = []
 
-    async def graph_delete(*_args):
+    async def graph_delete(*_args, allow_missing_storage=False):
+        assert allow_missing_storage is True
         rows_left_when_graph_deleted.append(await _row_counts(history_engine))
 
     dataset = SimpleNamespace(id=shared, owner_id=owner)

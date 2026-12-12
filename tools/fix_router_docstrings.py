@@ -70,7 +70,7 @@ KNOWN_DESCRIPTIONS = {
     "account_id": "Connection to use (from GET /api/v1/integrations/{provider}/connections); "
     "the newest one is used when omitted.",
     "provider": "Key of a registered OAuth provider (see GET /api/v1/integrations/status).",
-    "plugin_key": "Key of a known plugin (see GET /api/v1/integrations/status).",
+    "plugin_key": "The plugin's key (see GET /api/v1/integrations/status).",
     "skill_id": "ID of the skill (from GET /api/v1/skills/).",
     "proposal_id": "ID of the skill-improvement proposal.",
     "email": "Email address of the user.",

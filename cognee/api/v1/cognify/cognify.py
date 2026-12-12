@@ -23,6 +23,7 @@ from cognee.modules.cognify.config import (
 from cognee.modules.cognify.memory_pipelines import run_memory_pipelines
 from cognee.modules.cognify.rollback import cognify_rollback_handler
 from cognee.modules.cognify.routing import CognifyRoute, cognify_route_for
+from cognee.modules.data.models import Data
 from cognee.modules.observability import (
     COGNEE_PIPELINE_NAME,
     COGNEE_RESULT_SUMMARY,
@@ -408,6 +409,7 @@ async def cognify(
     summary_method: Literal["llm", "from_extraction"] | None = None,
     early_chunk_indexing: bool | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    data: list[Data | UUID] | None = None,
     **kwargs,
 ):
     """
@@ -581,6 +583,13 @@ async def cognify(
                  this process. Each process applies ``data_per_batch`` to the items
                  it runs, so more of the call's items run at a time than in one
                  process. Raises while connected to a remote instance.
+        data: Data rows of one dataset, or their ids, to process instead of every row
+                 in it. ``add()`` returns the ids as ``data_ingestion_info[...]["data_id"]``.
+                 Pass that dataset alone in `datasets`. A row selected more than once is
+                 processed once, and incremental loading still skips rows that are already
+                 processed. An id that names no row of the dataset raises
+                 ``CogneeValidationError``. An empty list raises. Raises with dry_run=True
+                 or while connected to a remote instance.
         **kwargs: Extra arguments forwarded to the extraction step of the standard route
                  (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 
@@ -590,8 +599,11 @@ async def cognify(
               PipelineRunInfo with:
                 * ``status`` (``PipelineRunCompleted`` or ``PipelineRunErrored``),
                   ``pipeline_run_id``, ``dataset_id`` and ``dataset_name``
-                * ``data_ingestion_info``: one entry per data item, including items
-                  skipped as ``PipelineRunAlreadyCompleted``; ``data_ids`` lists their ids
+                * ``data_ingestion_info``: one entry per data item the run covered, and
+                  ``data_ids`` lists their ids. Without ``data``, an incremental run
+                  covers only the rows not yet processed, so a fully processed dataset
+                  returns empty lists. Rows passed in ``data`` that were already
+                  processed are listed as ``PipelineRunAlreadyCompleted``
                 * ``error_class`` and ``error_message`` on an errored run
                   (with ``raise_on_error=False``)
                 * ``after_run_error`` on a completed run whose step after the run
@@ -691,6 +703,16 @@ async def cognify(
     # form is kept in graph_model: a remote instance is sent what the caller gave.
     graph_model_class = resolve_graph_model(graph_model)
 
+    if data is not None:
+        if isinstance(datasets, (str, UUID)):
+            datasets = [datasets]
+        if datasets is None or len(datasets) != 1:
+            raise ValueError("data requires exactly one dataset in datasets.")
+        if not data:
+            raise ValueError("data must contain at least one Data row.")
+        if dry_run:
+            raise ValueError("dry_run estimates whole datasets; it does not accept data.")
+
     cognify_config = get_cognify_config()
     # The extractor decision is made once, here, before any branch. Branches
     # that cannot honour it raise below instead of silently running something
@@ -722,6 +744,11 @@ async def cognify(
 
     client = get_remote_client()
     if client is not None:
+        if data is not None:
+            raise ValueError(
+                "data is not supported while connected to a remote Cognee instance. "
+                "Call cognee.disconnect() to process selected data locally."
+            )
         if chunk_attachment is not None:
             raise ValueError(
                 "chunk_attachment is not supported while connected to a remote Cognee "
@@ -954,6 +981,7 @@ async def cognify(
                 pipeline=run_memory_pipelines,
                 indexing_tasks=resolve_indexing_tasks,
                 datasets=datasets,
+                data=data,
                 tasks=resolve_cognify_tasks,
                 pipeline_name=COGNIFY_PIPELINE_NAME,
                 user=user,

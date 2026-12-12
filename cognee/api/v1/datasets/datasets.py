@@ -517,7 +517,9 @@ class datasets:
             # nothing is deleted yet and the same delete can be retried.
             await delete_dataset_search_history(dataset.id)
 
-            deleted_elements = await delete_dataset_nodes_and_edges(dataset_id, user.id)
+            deleted_elements = await delete_dataset_nodes_and_edges(
+                dataset_id, user.id, allow_missing_storage=True
+            )
 
             # Session memory derived from this dataset would keep asserting
             # the deleted content (stale QA replay / session-context leak),

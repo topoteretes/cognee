@@ -1,12 +1,12 @@
-"""Improve watermarks are read from succeeded, stamped improve rows.
+"""Improve watermarks are read from finished, stamped improve rows.
 
-Only an improve row whose ``run_info`` carries the stage's stamp counts, the
-stamp lookup filters in SQL on SQLite and Postgres, and failed, noop and other
-datasets' rows are never watermarks.
+Only an improve row whose ``run_info`` carries the stage's stamp counts, also
+when another stage failed that run; the stamp lookup filters in SQL on SQLite
+and Postgres, and noop and other datasets' rows are never watermarks.
 """
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -74,13 +74,15 @@ async def test_stamp_lookup_filters_in_sql_for_sqlite_and_postgres(monkeypatch, 
     assert "->>" in postgres_sql and key in postgres_sql
     assert "IS NOT NULL" in sqlite_sql and "IS NOT NULL" in postgres_sql
     assert "LIMIT 1" in sqlite_sql and "LIMIT 1" in postgres_sql
+    # A run another stage failed still counts; a noop run, which ran no stage, never does.
+    for sql in (sqlite_sql, postgres_sql):
+        assert "outcome IN ('succeeded', 'failed')" in sql
 
 
 @pytest.mark.parametrize("key", [watermarks.REVIEW_WATERMARK_KEY])
 @pytest.mark.asyncio
-async def test_stamp_survives_long_history_and_excludes_failed_rows(monkeypatch, tmp_path, key):
+async def test_stamp_survives_long_history_and_excludes_noop_rows(monkeypatch, tmp_path, key):
     import importlib
-    from datetime import timedelta
 
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -122,7 +124,6 @@ async def test_stamp_survives_long_history_and_excludes_failed_rows(monkeypatch,
             session.add_all(row(i) for i in range(1, 102))
             for offset, fields in enumerate(
                 [
-                    {"outcome": "failed"},
                     {"outcome": "noop"},
                     {"dataset_id": uuid4()},
                     {"pipeline_run_id": current_id},
@@ -264,6 +265,37 @@ async def test_every_run_but_a_read_a_noop_or_the_stamped_one_changes_the_datase
             )
             is changed
         )
+
+
+@pytest.mark.asyncio
+async def test_a_completed_stage_keeps_its_stamp_when_another_stage_failed_the_run(
+    monkeypatch, tmp_path
+):
+    """A stage stamps only after its own work is done, so a failure elsewhere in the run
+    must not make the next run repeat that work in full."""
+    dataset_id, failed_run = uuid4(), uuid4()
+    key = watermarks.REVIEW_WATERMARK_KEY
+    reviewed_at = STAMP_START + timedelta(hours=1)
+    rows = [
+        {
+            "pipeline_run_id": failed_run,
+            "operation_name": "improve",
+            "outcome": "failed",
+            "ended_at": reviewed_at,
+            "run_info": watermarks.watermark_stamp(key, "completed", reviewed_at),
+        },
+        # A later run that failed before its review completed carries no review stamp.
+        {
+            "operation_name": "improve",
+            "outcome": "failed",
+            "ended_at": reviewed_at + timedelta(hours=1),
+        },
+    ]
+
+    async with _pipeline_runs_on_sqlite(monkeypatch, tmp_path, dataset_id, rows):
+        watermark = await watermarks.last_improve_watermark(dataset_id, key)
+
+    assert (watermark.operation_id, watermark.started_at) == (failed_run, reviewed_at)
 
 
 @pytest.mark.asyncio

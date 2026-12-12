@@ -340,7 +340,7 @@ async def test_cognify_rollback_keeps_the_documents_the_failed_run_completed(
     outcomes = {
         entry["data_id"]: type(entry["run_info"]).__name__ for entry in run_info.data_ingestion_info
     }
-    assert outcomes == {first_id: "PipelineRunAlreadyCompleted", second_id: "PipelineRunCompleted"}
+    assert outcomes == {second_id: "PipelineRunCompleted"}
 
     nodes, _edges = await _count_nodes_edges_for_run(dataset.id, run_info.pipeline_run_id)
     assert {node.data_id for node in nodes} == {second_id}
@@ -458,10 +458,7 @@ async def test_non_incremental_cognify_rollback_clears_the_failed_documents_stal
     outcomes = {
         entry["data_id"]: type(entry["run_info"]).__name__ for entry in next_run.data_ingestion_info
     }
-    assert outcomes == {
-        completed_id: "PipelineRunAlreadyCompleted",
-        failed_id: "PipelineRunCompleted",
-    }
+    assert outcomes == {failed_id: "PipelineRunCompleted"}
     assert _rerun(names_by_id[failed_id]) <= await _graph_node_names()
 
 

@@ -29,12 +29,12 @@ def embedding_rate_limit(monkeypatch):
         monkeypatch.setenv("EMBEDDING_RATE_LIMIT_INTERVAL", str(interval))
         monkeypatch.setenv("MOCK_EMBEDDING", "true")
         get_embedding_config.cache_clear()
-        rate_limiting._embedding_rate_limiter = None
+        rate_limiting._embedding_rate_limiters.clear()
 
     yield _configure
 
     get_embedding_config.cache_clear()
-    rate_limiting._embedding_rate_limiter = None
+    rate_limiting._embedding_rate_limiters.clear()
 
 
 async def _burst(engine: MockEmbeddingEngine, size: int) -> tuple[list, float]:

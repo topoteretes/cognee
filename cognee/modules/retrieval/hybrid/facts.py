@@ -44,9 +44,14 @@ class FactCandidates:
 
 
 def fact_candidates(bullets: list[dict]) -> list[dict]:
-    """Edge bullets as fact candidates: the id their text is deduped on, and the text."""
+    """Edge bullets as fact candidates: the id their text is deduped on, the text, and
+    the user explanations covering the fact (``attach_fact_explanations``)."""
     return [
-        {"id": bullet["edge_type_id"], "text": bullet["text"]}
+        {
+            "id": bullet["edge_type_id"],
+            "text": bullet["text"],
+            **({"conflicts": bullet["conflicts"]} if bullet.get("conflicts") else {}),
+        }
         for bullet in bullets
         if bullet.get("edge_type_id")
     ]
@@ -101,7 +106,10 @@ def select_facts(edge_hits: list[Any], exclude_ids: set[str], facts_top_k: int) 
             continue
 
         used_ids.add(hit_id)
-        facts.append({"id": hit_id, "text": _fact_display_text(text)})
+        fact = {"id": hit_id, "text": _fact_display_text(text)}
+        if hit_payload.get("conflicts"):
+            fact["conflicts"] = hit_payload["conflicts"]
+        facts.append(fact)
     return facts
 
 

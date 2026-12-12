@@ -50,6 +50,10 @@ class FakeSessionManager:
         self.reads += 1
         return [SimpleNamespace(answer=a) for a in self.qa.get((user_id, session_id), [])]
 
+    async def get_qa_count(self, *, user_id, session_id):
+        self.reads += 1
+        return len(self.qa.get((user_id, session_id), []))
+
     async def get_session_context_entries(self, *, user_id, session_id=None):
         self.reads += 1
         return list(self.context.get((user_id, session_id), []))

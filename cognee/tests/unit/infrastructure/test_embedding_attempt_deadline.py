@@ -18,6 +18,9 @@ ATTEMPT_DEADLINE_SECONDS = 600.0
 
 
 class _WordTokenizer:
+    model_input_limit = None
+    special_tokens = 0
+
     def count_tokens(self, text):
         return len(text.split())
 

@@ -7,10 +7,11 @@ improve lock, then run in the foreground or detach as one background task.
 
 Two contracts shape everything here. First, the row contract: stages may
 stamp durable facts onto the ``record_operation`` row
-(``StageResult.run_info_stamp``), and stamp readers trust only rows whose
-outcome describes a finished, honest run — so a run with an errored stage
-records ``failed``, a run in which nothing executed records ``noop``, and a
-background run defers the row close to the detached task. Second, the run
+(``StageResult.run_info_stamp``), each only once its own work is done, and the
+row's outcome describes the run honestly — a run with an errored stage records
+``failed`` and keeps the stamps of the stages that completed, a run in which
+nothing executed records ``noop``, and a background run defers the row close
+to the detached task. Second, the run
 fails open: every stage failure is recorded and the next stage still runs —
 except the one ``fatal`` stage, ``persist_session_qa``, where losing session
 Q&A would be data loss: it stops the run and raises, carrying the partial
@@ -315,8 +316,8 @@ async def improve(
 
             if result.status == "errored":
                 # A non-fatal errored stage exits this block cleanly; the row
-                # must still say "failed" — conservative: it invalidates any
-                # stamp this run wrote (row contract, module docstring).
+                # must still say "failed". The stamps of the stages that
+                # completed stay valid (row contract, module docstring).
                 operation.set_outcome(OperationOutcome.FAILED)
             elif result.status == "skipped":
                 # Nothing ran: record that truthfully, and keep the stamp-less

@@ -22,6 +22,7 @@ from cognee.modules.graph.utils.fact_conflicts import (
     CONFLICT_CITES,
     CONFLICT_VALUE,
     STATUS_PRECEDENCE,
+    is_user_decision_live,
     read_conflict_marks,
 )
 from cognee.tasks.storage import add_data_points
@@ -67,12 +68,16 @@ def _preserve_user_resolutions(to_write: ConflictsToWrite) -> None:
             continue  # An explicit API resolution, including a revision of a prior choice.
         if not incoming and not dropping:
             continue
-        if stored.get("selected_fact_id") not in to_write.scope.facts:
+        if not is_user_decision_live(stored, to_write.scope.facts):
             continue  # Its evidence was forgotten; let the current review replace or drop it.
         if dropping and stored["about_id"] not in to_write.scope.entities:
             continue  # The subject itself was deleted.
-        selected_fact_id = stored.get("selected_fact_id")
-        decided = {selected_fact_id, *stored.get("rejected_fact_ids", [])}
+        # The facts the user called correct stay current, the rejected ones superseded.
+        # An explanation covers its facts whatever marks an edge rewrite left on them: a
+        # restated triple loses its conflict marks, and the decision does not depend on them.
+        kept_ids = set(stored["kept_fact_ids"])
+        accepted_ids = {stored.get("selected_fact_id"), *kept_ids}
+        rejected_ids = set(stored.get("rejected_fact_ids", []))
         statuses: dict[str, str] = {}
         for fact_id, fact in to_write.scope.facts.items():
             held = next(
@@ -84,22 +89,24 @@ def _preserve_user_resolutions(to_write: ConflictsToWrite) -> None:
                 None,
             )
             reported = incoming.fact_statuses.get(fact_id) if incoming else None
-            if held is None and reported is None:
+            if held is None and reported is None and fact_id not in kept_ids:
                 continue
-            if fact_id == selected_fact_id:
+            if fact_id in accepted_ids:
                 statuses[fact_id] = "current"
-            elif fact_id in decided:
+            elif fact_id in rejected_ids:
                 statuses[fact_id] = "superseded"
             elif reported or fact_id not in to_write.shown_fact_ids:
                 # A shown fact the review no longer labels has left the conflict.
                 statuses[fact_id] = reported or held
-        rejected = sorted(fid for fid in statuses if fid in decided and fid != selected_fact_id)
+        rejected = sorted(fid for fid in statuses if fid in rejected_ids)
+        live_kept = sorted(kept_ids & to_write.scope.facts.keys())
         # Every list describes the facts that exist now. A forgotten fact leaves no
         # trace: a stale text would keep rewriting fact hits, a stale chunk sends the
         # conflict back to review on every run, a stale value keeps a deleted node in scope.
         replacement = _rebuild_stored_conflict(
             stored,
             rejected_fact_ids=rejected,
+            kept_fact_ids=live_kept,
             rejected_fact_texts=sorted(
                 {to_write.scope.facts[fid]["properties"].get("edge_text", "") for fid in rejected}
                 - {""}
@@ -175,9 +182,9 @@ def _restate_marks(
     """
     for change in changes:
         status = change.fact_statuses.get(fact_id)
-        retired_user_choice = (
-            change.stored.get("resolution_source") == "user"
-            and change.stored.get("selected_fact_id") not in to_write.scope.facts
+        user_decision = change.stored.get("resolution_source") == "user"
+        retired_user_choice = user_decision and not is_user_decision_live(
+            change.stored, to_write.scope.facts
         )
         restated = (
             status is not None

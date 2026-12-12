@@ -543,6 +543,38 @@ async def test_a_failing_collection_raises_after_the_others_are_compacted(
 
 
 @pytest.mark.asyncio
+async def test_a_write_from_another_process_mid_rewrite_skips_the_table(
+    tmp_path, compaction_settings, monkeypatch
+):
+    """The adapter's locks are per process, so another process's commit can preempt
+    the rewrite. Lance rejects it as a retryable conflict; that is a skip, not a failure."""
+    import lancedb
+
+    compaction_settings(retention_seconds=0)
+    adapter, db_path = _adapter(tmp_path)
+    collection = "Contended_label"
+    ids = await _write_n_points(adapter, collection, 3)
+    real_compact_fragments = adapter_module.compact_fragments
+
+    def preempted(dataset, **kwargs):
+        async def update_elsewhere():
+            other = await (await lancedb.connect_async(db_path)).open_table(collection)
+            await other.update({"vector": [0.3, 0.2, 0.1]}, where=f"id = '{ids[0]}'")
+
+        asyncio.run(update_elsewhere())
+        return real_compact_fragments(dataset, **kwargs)
+
+    monkeypatch.setattr(adapter_module, "compact_fragments", preempted)
+
+    assert await adapter.compact() == {collection: {"skipped": "commit_conflict"}}
+    assert adapter._compaction_dirty == {collection}, "the skipped table lost its place"
+    assert len(await adapter.retrieve(collection, [str(i) for i in ids])) == 3
+
+    monkeypatch.setattr(adapter_module, "compact_fragments", real_compact_fragments)
+    assert (await adapter.compact())[collection]["executed_tasks"] == 1
+
+
+@pytest.mark.asyncio
 async def test_an_incompatible_pylance_raises_and_writes_still_work(
     tmp_path, compaction_settings, monkeypatch
 ):

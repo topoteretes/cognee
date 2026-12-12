@@ -13,9 +13,12 @@ def extract_data_ids(data_ingestion_info: Any) -> list[UUID]:
     ``run_tasks`` reports one ``{"run_info": ..., "data_id": ...}`` entry per
     data item. Entries whose item errored are skipped (they identify nothing
     that was stored); entries reporting ``PipelineRunAlreadyCompleted`` are
-    kept — the row exists and holds the content, which is exactly what a
-    caller re-adding known content wants back. Order follows the run's
-    results; duplicates and ids that are not UUIDs are dropped.
+    kept when supplied (for example by ``add`` with explicit data). Dataset-wide
+    incremental runs filter completed rows before execution, so those rows have
+    no per-item result or returned id. A fully completed dataset yields ``[]``;
+    callers needing ids for existing content should read the dataset or retain
+    the ids returned by ``add``. Order follows the run's results; duplicates and
+    ids that are not UUIDs are dropped.
     """
     data_ids: list[UUID] = []
     seen: set[UUID] = set()
@@ -105,6 +108,7 @@ class PipelineRunErrored(PipelineRunInfo):
 class PipelineRunProgress(PipelineRunInfo):
     status: str = "PipelineRunProgress"
     completed_items: int | None = None
+    # Dataset-wide incremental runs count only pending rows, not the whole corpus.
     total_items: int | None = None
     current_stage: str | None = None
     stage_index: int | None = None

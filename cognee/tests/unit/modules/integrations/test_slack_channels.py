@@ -33,7 +33,9 @@ def test_importing_the_rules_loads_no_credential_model_and_nothing_of_the_slack_
     """Cloud's control plane maps ``integration_credentials`` with its own model; loading
     cognee's as well fails there, and every module of ``cognee.modules.integrations.slack``
     loads it. Measured against ``import cognee``, which a host pays anyway (it already
-    loads dlt), so the module must add only itself and its package."""
+    loads dlt), so the module must add only itself. Its package is left out of the
+    comparison: ``import cognee`` loads it for agent identity today, and whether it does
+    is not what this test is about."""
     added = json.loads(
         subprocess.run(
             [sys.executable, "-c", _CLOSURE],
@@ -45,9 +47,8 @@ def test_importing_the_rules_loads_no_credential_model_and_nothing_of_the_slack_
         .splitlines()[-1]
     )
 
-    assert added == [
-        "cognee.modules.integrations",
-        "cognee.modules.integrations.slack_channels",
+    assert [name for name in added if name != "cognee.modules.integrations"] == [
+        "cognee.modules.integrations.slack_channels"
     ]
 
 

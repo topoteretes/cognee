@@ -102,8 +102,7 @@ def _parse_timestamp(value) -> datetime | None:
 
 
 async def _count_qa_entries(session_manager, user_id: str, session_id: str) -> int:
-    entries = await session_manager.get_session(user_id=user_id, session_id=session_id)
-    return len(entries) if entries else 0
+    return await session_manager.get_qa_count(user_id=user_id, session_id=session_id)
 
 
 async def should_auto_improve(

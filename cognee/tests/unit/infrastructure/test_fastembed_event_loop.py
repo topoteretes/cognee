@@ -45,6 +45,7 @@ def _engine(model: _Model) -> FastembedEmbeddingEngine:
     engine = FastembedEmbeddingEngine.__new__(FastembedEmbeddingEngine)
     engine.model = "a-model"
     engine.dimensions = 3
+    engine.batch_size = 100
     engine.mock = False
     engine.embedding_model = model
     engine.tokenizer = SimpleNamespace(count_tokens=lambda text: 1)

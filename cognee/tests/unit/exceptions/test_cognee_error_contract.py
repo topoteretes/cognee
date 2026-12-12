@@ -84,6 +84,8 @@ SAMPLE_ARGUMENTS = {
     "max_index": 2,
     "message": "contract message",
     "model": "sample-provider/sample-model",
+    # GraphExtractionReasoningEffortError: the configured value the model refused.
+    "reasoning_effort": "low",
     "name": "ContractError",
     "observer": "sample-observer",
     "provider": "sample-provider",

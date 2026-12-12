@@ -654,6 +654,36 @@ class SessionManager:
             else entries_list
         )
 
+    async def get_qa_count(self, *, user_id: str, session_id: str | None = None) -> int:
+        """Count live session QAs without loading their payloads."""
+        session_id = self.resolve_session_id(session_id)
+        self._validate_session_params(user_id=user_id, session_id=session_id)
+        if not self.is_available:
+            return 0
+        return await self._cache.get_qa_count(user_id, session_id)
+
+    async def get_qa_entries_range(
+        self, *, user_id: str, session_id: str | None = None, start: int, end: int
+    ) -> list[SessionQAEntry]:
+        """Read [start, end) live QAs, using positions rather than database sequence IDs."""
+        session_id = self.resolve_session_id(session_id)
+        self._validate_session_params(user_id=user_id, session_id=session_id)
+        if start < 0 or end < start:
+            raise SessionParameterValidationError(message="Require 0 <= start <= end")
+        if not self.is_available or start == end:
+            return []
+        return await self._cache.get_qa_entries_range(user_id, session_id, start, end)
+
+    async def get_unapplied_feedback_entries(
+        self, *, user_id: str, session_id: str, applied_key: str, implicit_qa_ids: list[str]
+    ) -> list[SessionQAEntry]:
+        self._validate_session_params(user_id=user_id, session_id=session_id)
+        if not self.is_available:
+            return []
+        return await self._cache.get_unapplied_feedback_entries(
+            user_id, session_id, applied_key, implicit_qa_ids
+        )
+
     async def get_session_entries_by_ids(
         self,
         *,

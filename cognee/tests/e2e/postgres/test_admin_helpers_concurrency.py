@@ -19,11 +19,13 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from cognee.infrastructure.databases.exceptions import DatasetStorageMissingError
 from cognee.infrastructure.databases.postgres import (
     create_pg_database_if_not_exists,
     create_pg_schema_if_not_exists,
     drop_pg_database_if_exists,
     drop_pg_schema_if_exists,
+    ensure_pg_database_exists,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,36 @@ async def test_concurrent_create_database_creates_it_once():
 
 
 @pytest.mark.asyncio
+async def test_missing_storage_stays_missing_until_explicitly_restored():
+    if not await _postgres_reachable():
+        pytest.skip("Postgres not reachable")
+    d = _db()
+    creds = {k: d[k] for k in ("host", "port", "username", "password")}
+    db_name = f"clo1871_{uuid.uuid4().hex[:12]}"
+
+    try:
+        # Repeated preflights must not create an empty store and make a retry pass.
+        for _ in range(2):
+            with pytest.raises(DatasetStorageMissingError):
+                await ensure_pg_database_exists(db_name, **creds)
+        assert (
+            await _count(
+                d["name"], "SELECT count(*) FROM pg_database WHERE datname = :n", n=db_name
+            )
+            == 0
+        )
+        await create_pg_database_if_not_exists(db_name, **creds)
+        await ensure_pg_database_exists(db_name, **creds)
+        await ensure_pg_database_exists(db_name, **creds)
+        # Cognee's delete path invalidates the process-local confirmation.
+        await drop_pg_database_if_exists(db_name, **creds)
+        with pytest.raises(DatasetStorageMissingError):
+            await ensure_pg_database_exists(db_name, **creds)
+    finally:
+        await drop_pg_database_if_exists(db_name, **creds)
+
+
+@pytest.mark.asyncio
 async def test_concurrent_create_schema_creates_it_once():
     if not await _postgres_reachable():
         pytest.skip("Postgres not reachable")
@@ -122,3 +154,111 @@ async def test_concurrent_create_schema_creates_it_once():
         )
     finally:
         await drop_pg_schema_if_exists(d["name"], schema, **creds)
+
+
+@pytest.mark.asyncio
+async def test_missing_dataset_storage_can_be_deleted_and_rebuilt(monkeypatch, tmp_path):
+    """Real registry + graph/pgvector lifecycle, including same-name recovery."""
+    if not await _postgres_reachable():
+        pytest.skip("Postgres not reachable")
+
+    import cognee
+    from cognee.base_config import get_base_config
+    from cognee.infrastructure.databases.graph.config import get_graph_config
+    from cognee.infrastructure.databases.postgres import admin
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.infrastructure.databases.relational.config import get_relational_config
+    from cognee.infrastructure.databases.utils.get_or_create_dataset_database import (
+        _existing_dataset_database,
+    )
+    from cognee.infrastructure.databases.utils.preflight_dataset_storage import (
+        preflight_dataset_storage,
+    )
+    from cognee.infrastructure.databases.vector import get_vectordb_config
+    from cognee.modules.data.methods import create_authorized_dataset, get_dataset
+    from cognee.modules.users.methods import get_default_user
+
+    d = _db()
+    creds = {k: d[k] for k in ("host", "port", "username", "password")}
+    registry_db = f"clo1871_registry_{uuid.uuid4().hex[:12]}"
+    monkeypatch.setenv("ENABLE_BACKEND_ACCESS_CONTROL", "true")
+    monkeypatch.setenv("MOCK_EMBEDDING", "true")
+    monkeypatch.setenv("COGNEE_SKIP_CONNECTION_TEST", "true")
+    monkeypatch.setenv("COGNEE_SKIP_PREFLIGHT", "true")
+    for key in ("data_root_directory", "system_root_directory"):
+        monkeypatch.setattr(get_base_config(), key, str(tmp_path / key))
+    relational = get_relational_config()
+    for key, value in {
+        "db_provider": "postgres",
+        "db_name": registry_db,
+        "db_host": d["host"],
+        "db_port": str(d["port"]),
+        "db_username": d["username"],
+        "db_password": d["password"],
+    }.items():
+        monkeypatch.setattr(relational, key, value)
+    for key, value in {
+        "graph_database_provider": "postgres",
+        "graph_database_name": registry_db,
+        "graph_dataset_database_handler": "postgres_graph",
+        "graph_database_host": d["host"],
+        "graph_database_port": int(d["port"]),
+        "graph_database_username": d["username"],
+        "graph_database_password": d["password"],
+    }.items():
+        monkeypatch.setattr(get_graph_config(), key, value)
+    for key, value in {
+        "vector_db_provider": "pgvector",
+        "vector_db_name": registry_db,
+        "vector_dataset_database_handler": "pgvector",
+        "vector_db_host": d["host"],
+        "vector_db_port": int(d["port"]),
+        "vector_db_username": d["username"],
+        "vector_db_password": d["password"],
+    }.items():
+        monkeypatch.setattr(get_vectordb_config(), key, value)
+
+    dataset = None
+    await create_pg_database_if_not_exists(registry_db, **creds)
+    engine = get_relational_engine()
+    try:
+        await engine.create_database()
+        user = await get_default_user()
+        name = f"recovery-{uuid.uuid4().hex}"
+        dataset = await create_authorized_dataset(name, user)
+        source = "Keep this source text for recovery."
+        await cognee.add(source, dataset_name=name, user=user)
+        row = await _existing_dataset_database(dataset.id)
+        assert row is not None
+        assert row.graph_database_name == row.vector_database_name
+        await drop_pg_database_if_exists(row.graph_database_name, **creds)
+        with pytest.raises(DatasetStorageMissingError) as refused:
+            await preflight_dataset_storage(dataset)
+        assert refused.value.status_code == 409
+
+        # A stale positive from another request must not hide missing storage
+        # from deletion, which makes a fresh catalogue check.
+        admin._confirmed_databases.add((d["host"], int(d["port"]), row.graph_database_name))
+        await cognee.datasets.empty_dataset(dataset.id, user)
+        assert await get_dataset(user.id, dataset.id) is None
+        assert await _existing_dataset_database(dataset.id) is None
+
+        await cognee.add(source, dataset_name=name, user=user)
+        rebuilt = await get_dataset(user.id, dataset.id)  # IDs are deterministic by name/owner.
+        assert rebuilt is not None
+        await preflight_dataset_storage(rebuilt)
+        assert await _existing_dataset_database(dataset.id) is not None
+        assert (
+            await _count(
+                d["name"],
+                "SELECT count(*) FROM pg_database WHERE datname = :n",
+                n=row.graph_database_name,
+            )
+            == 1
+        )
+        await cognee.datasets.empty_dataset(dataset.id, user)
+    finally:
+        if dataset is not None:
+            await drop_pg_database_if_exists(str(dataset.id), **creds)
+        await engine.engine.dispose()
+        await drop_pg_database_if_exists(registry_db, **creds)

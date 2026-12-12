@@ -49,19 +49,25 @@ async def run_custom_pipeline(
                registered task lists (``cognee.modules.pipelines.execution.registered_tasks``).
         data: The items to process; any type your first task accepts, and a single value
               is treated as one item. Omitted, the run covers every Data row in the
-              dataset, e.g. to process what ``add`` stored.
+              dataset, e.g. to process what ``add`` stored; with incremental_loading or
+              data_cache, only the rows this pipeline_name has not completed.
               Data rows (cognee's Data model) are read again under the dataset lock, so tasks get
               their current values; rows deleted since are dropped (a selection left empty runs
               over no data, not the whole dataset), and a row of another dataset raises
               CogneeValidationError.
+              A ``UUID`` is read as the id of a Data row and replaced by that row; one that
+              names no row of the dataset raises CogneeValidationError. A row selected more
+              than once, as a row or by id, runs once.
         dataset: Dataset name or dataset uuid to process.
         user: User whose permissions and data the run uses. Uses the default user if None.
         vector_db_config: Custom vector database configuration for embeddings storage.
         graph_db_config: Custom graph database configuration for relationship storage.
         incremental_loading: If True, an item whose Data row records this pipeline_name as
-                            completed in the dataset is skipped and reported as
-                            PipelineRunAlreadyCompleted, so re-running over a growing
-                            dataset processes only new content. Data rows are matched
+                            completed in the dataset is skipped, so re-running over a
+                            growing dataset processes only new content. A skipped item
+                            passed in ``data`` is reported as PipelineRunAlreadyCompleted;
+                            with ``data`` omitted, completed rows are left out of the run
+                            and of its results. Data rows are matched
                             directly; other items are stored and matched to a Data row by
                             content hash, so they are skipped only once such a row exists.
                             With either flag, every item that is not a Data row is first

@@ -815,9 +815,12 @@ class RememberResult:
         error: Error message if the pipeline failed.
         elapsed_seconds: Wall-clock time from start to completion.
         content_hash: Content hash of the processed data (first item).
-        items_processed: Number of data items processed.
+        items_processed: Number of data items processed in this run. Dataset-wide
+            incremental cognify counts pending rows only; re-remembering fully
+            processed content returns 0.
         items: List of dicts with per-item info (name, content_hash,
-            token_count) for each data item in the pipeline run.
+            token_count) for each data item in the pipeline run. Already-completed
+            rows excluded by incremental cognify are absent; a no-op returns [].
         raw_result: The original cognify() return value (dict of
             dataset_id -> PipelineRunInfo) for advanced inspection.
         improve: The ``ImproveResult`` of the automatic ``improve()`` that
@@ -1263,8 +1266,12 @@ async def remember(
         ``{dataset_name: RememberResult}`` when a presort report is applied.
         Print a ``RememberResult`` for a summary, await it to block until
         background processing finishes, or inspect ``.status``,
-        ``.dataset_id``, ``.items`` (per-item ids for ``forget(data_id=...)``),
-        ``.improve``, etc.
+        ``.dataset_id``, ``.items`` (ids of this run's items, usable with
+        ``forget(data_id=...)``), ``.improve``, etc. Dataset-wide incremental
+        processing omits already-completed content: re-remembering it can return
+        ``items == []`` and ``items_processed == 0`` on a successful run. Retain
+        earlier item ids or query the dataset when addressing existing content.
+        Background start payloads and progress totals also cover pending rows only.
 
     Example::
 

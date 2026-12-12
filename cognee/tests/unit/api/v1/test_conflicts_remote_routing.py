@@ -114,3 +114,19 @@ async def test_resolve_conflict_posts_the_choice_and_surfaces_server_errors(monk
     with pytest.raises(RuntimeError, match="422"):
         await client.resolve_conflict(conflict_id, dataset_id=dataset_id, selected_fact_id=fact_id)
     assert captured["json"] == {"datasetId": str(dataset_id), "selectedFactId": str(fact_id)}
+
+
+@pytest.mark.asyncio
+async def test_resolve_conflict_without_a_fact_sends_only_the_explanation(monkeypatch):
+    conflict_id, dataset_id, fact_id = uuid4(), uuid4(), uuid4()
+    client, captured = _client(
+        monkeypatch, _FakeResponse(payload=_server_conflict(conflict_id, dataset_id, fact_id))
+    )
+    await client.resolve_conflict(
+        conflict_id, dataset_id=dataset_id, explanation="Both held", fact_ids=[fact_id]
+    )
+    assert captured["json"] == {
+        "datasetId": str(dataset_id),
+        "explanation": "Both held",
+        "factIds": [str(fact_id)],
+    }

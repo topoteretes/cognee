@@ -12,7 +12,6 @@ import numpy as np
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
@@ -39,7 +38,9 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
+    embedding_retry_stop_condition,
 )
+from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
     count_input_tokens,
     handle_embedding_response,
@@ -219,8 +220,31 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                 )
 
     @observe(as_type="embeddings")
+    async def embed_text(self, text: list[str]) -> EmbeddingResult:
+        """
+        Embed a list of text strings; returns their vectors and the input-token count.
+
+        A text longer than the model's input limit is embedded as consecutive token
+        windows in the same request, and its vector is their token-weighted mean
+        (embeddings/token_windows.py). A window the provider still rejects, when the
+        tokenizer counts fewer tokens than the provider does, is recovered by
+        :meth:`_embed_request`, which also retries: each request by itself, so a
+        failure never sends again a request of the same call that already succeeded.
+
+        Parameters:
+        -----------
+
+            - text (List[str]): A list of strings to be embedded.
+
+        Returns:
+        --------
+
+            - EmbeddingResult: A vector per input text and the input tokens consumed.
+        """
+        return await embed_in_windows(self, text, self._embed_request)
+
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(2, 128),
         # Skip the retry chain for terminal error classes. Authentication /
         # authorization / not-found / bad-request / unprocessable errors will
@@ -248,12 +272,13 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
-    async def embed_text(self, text: list[str]) -> EmbeddingResult:
+    async def _embed_request(self, text: list[str]) -> EmbeddingResult:
         """
-        Embed a list of text strings; returns their vectors and the input-token count.
+        Send ``text`` (already cut into windows by :meth:`embed_text`) in one request,
+        retried on a transient failure.
 
-        If the input exceeds the model's context window, the method will recursively split the
-        input and combine the results. It handles both mock and live embedding scenarios,
+        If the provider still rejects the input as too long, the method will recursively split
+        the input and combine the results. It handles both mock and live embedding scenarios,
         logging errors for any encountered exceptions, and raising specific exceptions for
         context window issues and embedding failures.
 
