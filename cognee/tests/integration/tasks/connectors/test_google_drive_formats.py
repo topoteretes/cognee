@@ -32,8 +32,7 @@ def format_case(request, monkeypatch):
         ),
         "xlsx": (
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            # Cell text only: docling renders a markdown table, unstructured plain cells,
-            # and the Documents & Tasks job (docs extra) reads .xlsx with unstructured.
+            # Cell text only: docling renders the sheet as a table.
             ("2. e",),
         ),
         "pptx": (
