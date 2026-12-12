@@ -3,12 +3,13 @@
 Two datasets, each remembered from its own slice of the golden corpus. The
 automatic improve after each remember builds the global context index and
 mirrors it into the routing collection of the default vector store, and an
-unscoped recall is then searched in the dataset whose documents match the
-query, not in both.
+unscoped recall is then searched in the datasets whose documents match the
+query: one of them for a query that quotes one dataset, both for a query that
+quotes a document of each.
 
 Mock mode embeds a hashed bag of words, so a query that quotes a document is
 closest to that document's bucket; that is enough to prove the mechanics
-(rows written, scored by derived id, the search narrowed to the winner).
+(rows written, scored by derived id, the search narrowed to the matches).
 """
 
 from __future__ import annotations
@@ -65,8 +66,9 @@ async def test_unscoped_recall_is_routed_to_the_dataset_holding_the_answer(
             str(document_id) for document_id in documents[dataset_id]
         ]
 
-    # A query quoting one of B's documents routes to B alone.
-    target = second[0]
+    # A query quoting one of B's documents routes to B alone: A is beyond the
+    # distance cutoff, so the default top_k of 3 does not bring it in.
+    target = second[1]
     config = get_dataset_routing_config()
     decision = await route_datasets(
         target.text,
@@ -83,6 +85,20 @@ async def test_unscoped_recall_is_routed_to_the_dataset_holding_the_answer(
     results = await cognee.recall(target.text)
     assert results, "recall returned nothing"
     assert {entry.dataset_id for entry in results} == {str(dataset_b)}
+
+    # A query quoting a document of each dataset is within the cutoff of both:
+    # the default routes up to three datasets, so the recall is searched in both.
+    both = f"{first[0].text}\n\n{second[0].text}"
+    decision = await route_datasets(
+        both,
+        [dataset_a, dataset_b],
+        config.top_k,
+        config.distance_cutoff,
+        config.tie_margin,
+    )
+    assert set(decision.routed) == {dataset_a, dataset_b}
+    results = await cognee.recall(both)
+    assert {entry.dataset_id for entry in results} == {str(dataset_a), str(dataset_b)}
 
     async def stored(dataset_id, document_ids):
         rows = await engine.retrieve(
@@ -115,7 +131,9 @@ async def test_unscoped_recall_is_routed_to_the_dataset_holding_the_answer(
         config.distance_cutoff,
         config.tie_margin,
     )
-    assert decision.routed == (dataset_b,)
+    # B is the best match. A's root is built from the same summary wording, so
+    # it is within the cutoff too and routed after B.
+    assert decision.routed == (dataset_b, dataset_a)
 
     # Dropping A's memory alone (its files stay) removes every row of A.
     await cognee.forget(dataset_id=dataset_a, memory_only=True)
