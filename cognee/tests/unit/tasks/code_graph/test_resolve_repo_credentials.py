@@ -58,7 +58,7 @@ async def test_clone_slug_and_remote_never_carry_the_token(monkeypatch, tmp_path
 
 
 @pytest.mark.asyncio
-async def test_existing_clone_pulls_from_the_credentialed_url(monkeypatch, tmp_path):
+async def test_existing_clone_fetches_from_the_credentialed_url(monkeypatch, tmp_path):
     clone_dir = tmp_path / "github.com-org-repo"
     (clone_dir / ".git").mkdir(parents=True)
     git_calls = []
@@ -73,11 +73,14 @@ async def test_existing_clone_pulls_from_the_credentialed_url(monkeypatch, tmp_p
 
     assert resolved == clone_dir
     # Explicit URL argument: the stored remote is credential-free on purpose.
-    assert git_calls == [(["pull", "--ff-only", _TOKEN_URL], clone_dir)]
+    assert git_calls == [
+        (["fetch", "--depth", "1", _TOKEN_URL, "HEAD"], clone_dir),
+        (["reset", "--hard", "FETCH_HEAD"], clone_dir),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_credential_free_urls_keep_the_bare_pull(monkeypatch, tmp_path):
+async def test_credential_free_urls_fetch_from_the_stored_remote(monkeypatch, tmp_path):
     clone_dir = tmp_path / "github.com-org-repo"
     (clone_dir / ".git").mkdir(parents=True)
     git_calls = []
@@ -90,7 +93,10 @@ async def test_credential_free_urls_keep_the_bare_pull(monkeypatch, tmp_path):
 
     await resolve_module.resolve_repo_source(_CLEAN_URL, clones_dir=tmp_path)
 
-    assert git_calls == [(["pull", "--ff-only"], clone_dir)]
+    assert git_calls == [
+        (["fetch", "--depth", "1", "origin", "HEAD"], clone_dir),
+        (["reset", "--hard", "FETCH_HEAD"], clone_dir),
+    ]
 
 
 @pytest.mark.asyncio
@@ -133,7 +139,7 @@ async def test_out_of_band_credentials_ride_the_environment(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_out_of_band_credentials_apply_to_pulls_too(monkeypatch, tmp_path):
+async def test_out_of_band_credentials_apply_to_refreshes_too(monkeypatch, tmp_path):
     clone_dir = tmp_path / "github.com-org-repo"
     (clone_dir / ".git").mkdir(parents=True)
     git_calls = []
@@ -148,11 +154,12 @@ async def test_out_of_band_credentials_apply_to_pulls_too(monkeypatch, tmp_path)
         _CLEAN_URL, clones_dir=tmp_path, credentials="tok-SECRET"
     )
 
-    ((pull_args, pull_cwd, pull_env),) = git_calls
-    # Bare pull against the (clean) stored remote; auth via the environment.
-    assert pull_args == ["pull", "--ff-only"]
-    assert pull_cwd == clone_dir
-    assert pull_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraHeader"
+    (fetch_args, fetch_cwd, fetch_env), (reset_args, _cwd, _env) = git_calls
+    # Fetch from the (clean) stored remote; auth via the environment.
+    assert fetch_args == ["fetch", "--depth", "1", "origin", "HEAD"]
+    assert fetch_cwd == clone_dir
+    assert fetch_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraHeader"
+    assert reset_args == ["reset", "--hard", "FETCH_HEAD"]
 
 
 @pytest.mark.asyncio

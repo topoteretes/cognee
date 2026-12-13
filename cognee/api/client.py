@@ -325,13 +325,22 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
 
     # The rejected input is echoed back, and JSON cannot hold NaN or Infinity: those are
     # written as text so the answer stays the 400 it is.
-    return JSONResponse(
-        status_code=400,
-        content=jsonable_encoder(
-            {"detail": exc.errors(), "body": exc.body},
-            custom_encoder={float: lambda value: value if math.isfinite(value) else str(value)},
-        ),
+    content = jsonable_encoder(
+        {"detail": exc.errors(), "body": exc.body},
+        custom_encoder={float: lambda value: value if math.isfinite(value) else str(value)},
     )
+    # A codegraph_config may carry a clone token (repo_credentials), and callers
+    # log error responses: the echo names the field without the token.
+    from cognee.tasks.code_graph.config import redact_codegraph_config
+
+    # The body, and each error's "input": the whole body when a field is missing.
+    echoed = [content["body"], *(error.get("input") for error in content["detail"])]
+    for echo in echoed:
+        if isinstance(echo, dict):
+            for field in ("codegraph_config", "codegraphConfig"):
+                if field in echo:
+                    echo[field] = redact_codegraph_config(echo[field])
+    return JSONResponse(status_code=400, content=content)
 
 
 # fastapi-users rejects an unauthenticated request with a bare

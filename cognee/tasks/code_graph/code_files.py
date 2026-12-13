@@ -96,6 +96,7 @@ async def extract_code_files_graph(
     data_documents: list,
     ctx: Optional["PipelineContext"] = None,
     code_graph_batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    index_vectors: bool = False,
 ) -> list:
     """Cognify CODE-route adapter: run the enola pipeline on stored code files.
 
@@ -103,9 +104,9 @@ async def extract_code_files_graph(
     its original file name (enola detects languages by extension and only
     accepts directories), then ``load_code_graph`` runs on it, batching by
     ``code_graph_batch_size`` (named apart from a pipeline ``Task``'s own
-    ``batch_size``). graph_only always: SearchType.CODE uses graph indexes,
-    and the CODE route must stay free of embedding calls like the rest of the
-    enola pipeline.
+    ``batch_size``). Graph-only unless ``index_vectors``: SearchType.CODE uses
+    graph indexes, so embeddings are opt-in
+    (``cognify(codegraph_config={"index_vectors": True})``).
     """
     from cognee.infrastructure.files.utils.open_data_file import open_data_file
     from cognee.tasks.code_graph.extract_code_graph import load_code_graph
@@ -126,6 +127,7 @@ async def extract_code_files_graph(
             await load_code_graph(
                 repo_path=repo_dir,
                 ctx=ctx,
+                graph_only=not index_vectors,
                 batch_size=code_graph_batch_size,
             )
 
@@ -136,9 +138,19 @@ async def extract_code_files_graph(
     return data_documents
 
 
-def get_code_file_tasks(batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE) -> list[Task]:
+def get_code_file_tasks(
+    batch_size: int = DEFAULT_CODE_GRAPH_BATCH_SIZE, index_vectors: bool = False
+) -> list[Task]:
     """The cognify CODE-route task list: one adapter task, no LLM stages.
 
-    ``batch_size`` is the code graph's (see ``load_code_graph``).
+    ``batch_size`` is the code graph's (see ``load_code_graph``);
+    ``index_vectors`` also embeds the code facts.
     """
-    return [Task(extract_code_files_graph, needs_llm=False, code_graph_batch_size=batch_size)]
+    return [
+        Task(
+            extract_code_files_graph,
+            needs_llm=False,
+            code_graph_batch_size=batch_size,
+            index_vectors=index_vectors,
+        )
+    ]
