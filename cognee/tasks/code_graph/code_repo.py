@@ -524,31 +524,15 @@ def require_access_for_declared_repositories(data) -> None:
         require_server_path_access()
 
 
-async def resolve_declared_repositories(
-    data,
-    credentials: str | None = None,
-    include_documents: bool = True,
-    branch: str | None = None,
-    user=None,
-    dataset_id=None,
-):
-    """Resolve every item of ``data`` as a repository spec, detecting nothing.
+def check_declared_repositories(data, branch: str | None = None) -> list[tuple]:
+    """Check every declared repository spec before anything is cloned or stored.
 
-    What ``codegraph_config={"treat_as_repository": True}`` means: the caller
-    has said these are repositories, so the narrow detection
-    (``code_repo_clone_url``, ``detect_code_project``) is bypassed and every
-    spec goes through ``resolve_repo_source``: a local directory is used in
-    place, any git remote (ssh, Bitbucket, a self-hosted forge with no ``.git``
-    suffix) is shallow-cloned. An item that is neither raises instead of being
-    stored as its own text. Reached through
-    ``resolve_data_directories(treat_as_repository=True)``.
-
-    ``branch`` clones that branch of every remote spec; a local spec rejects
-    it. A remote's row is keyed on its default-branch clone, as on the detected
-    URL path, so a dataset holds one row per URL whatever branch is cloned.
-
-    Returns the manifest items, each followed by its repository's documents, in
-    input order.
+    Raises for a caller mistake: an item that is not a path or URL, a wrapper
+    that sets the row's identity, a local path behind a closed server-path gate,
+    a string that is neither a git remote nor a directory, or a branch for a
+    local path. Returns ``(spec, attributes)`` per item (``split_repository_spec``).
+    ``remember()`` runs it on all of a call's repositories before the first
+    ``add()``, so a bad entry stores nothing.
     """
     given = data if isinstance(data, list) else [data]
     for item in given:
@@ -586,6 +570,36 @@ async def resolve_declared_repositories(
                 message=f"branch is only supported for remote repositories, but '{local_spec}' "
                 "is a local path. Check the branch out in that directory instead."
             )
+    return wrapped
+
+
+async def resolve_declared_repositories(
+    data,
+    credentials: str | None = None,
+    include_documents: bool = True,
+    branch: str | None = None,
+    user=None,
+    dataset_id=None,
+):
+    """Resolve every item of ``data`` as a repository spec, detecting nothing.
+
+    What ``codegraph_config={"treat_as_repository": True}`` means: the caller
+    has said these are repositories, so the narrow detection
+    (``code_repo_clone_url``, ``detect_code_project``) is bypassed and every
+    spec goes through ``resolve_repo_source``: a local directory is used in
+    place, any git remote (ssh, Bitbucket, a self-hosted forge with no ``.git``
+    suffix) is shallow-cloned. An item that is neither raises instead of being
+    stored as its own text. Reached through
+    ``resolve_data_directories(treat_as_repository=True)``.
+
+    ``branch`` clones that branch of every remote spec; a local spec rejects
+    it. A remote's row is keyed on its default-branch clone, as on the detected
+    URL path, so a dataset holds one row per URL whatever branch is cloned.
+
+    Returns the manifest items, each followed by its repository's documents, in
+    input order.
+    """
+    wrapped = check_declared_repositories(data, branch=branch)
 
     resolved = []
     for item, attributes in wrapped:

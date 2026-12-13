@@ -176,3 +176,32 @@ async def test_the_code_content_type_is_sent_as_itself():
     assert fields["raw_data"] == [REPO]
     assert fields["index_vectors"] == ["true"]
     assert "codegraph_config" not in fields
+
+
+@pytest.mark.asyncio
+async def test_a_repo_credentials_keyword_reaches_the_server(monkeypatch):
+    """remember(content_type="code", repo_credentials=...) through serve(): the token
+    rides in codegraph_config, where the server reads it, instead of being dropped."""
+    import cognee
+    from cognee.api.v1.serve import state as serve_state
+
+    client, server = _client(_openapi())
+    monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
+
+    with pytest.warns(FutureWarning):
+        await cognee.remember(
+            REPO, dataset_name="repos", content_type="code", repo_credentials="tok"
+        )
+
+    fields = _fields(server.posts[0][1])
+    assert fields["content_type"] == ["code"]
+    assert json.loads(fields["codegraph_config"][0]) == {"repo_credentials": "tok"}
+
+    with pytest.raises(ValueError, match="repo_credentials given both"):
+        await cognee.remember(
+            REPO,
+            dataset_name="repos",
+            content_type="code",
+            repo_credentials="tok",
+            codegraph_config={"repo_credentials": "other"},
+        )

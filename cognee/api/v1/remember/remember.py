@@ -289,7 +289,9 @@ async def _remember_repositories(
     background run, or ``raise_on_error=False``) a repository that cannot be
     cloned or stored becomes an errored item naming it and the rest are still
     built; a build that fails is one run, so it fails every repository in it.
-    Otherwise the first failure raises.
+    Otherwise every spec is checked before the first add, so a caller mistake
+    (an entry that is neither a path nor a git URL, say) stores nothing, and the
+    first failure raises.
 
     Each repository is one item of ``result.items``: ``kind``, ``source`` (its
     credential-free URL or path), then ``id`` (the Data row, for
@@ -303,8 +305,15 @@ async def _remember_repositories(
     from cognee.modules.integrations.sync_progress import report_sync_progress
     from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
     from cognee.tasks.code_graph.cluster import code_repo_path
-    from cognee.tasks.code_graph.code_repo import is_code_repo_sourced, split_repository_spec
+    from cognee.tasks.code_graph.code_repo import (
+        check_declared_repositories,
+        is_code_repo_sourced,
+        split_repository_spec,
+    )
     from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError, redact_repo_spec
+
+    if not isolate_failures:
+        check_declared_repositories(specs, branch=add_kwargs.get("branch"))
 
     # A code-only add makes no LLM or embedding call, so it must not demand a key;
     # with index_vectors the code facts are embedded, so the checks stay on.
@@ -1995,6 +2004,14 @@ async def _remember_inner(
                 "instance. Call cognee.disconnect(), or call improve() with the "
                 "session ids after the remote remember finishes."
             )
+        if kwargs.get("content_type") == "code" and kwargs.get("repo_credentials") is not None:
+            # content_type "code" goes as itself, but client.remember() sends no
+            # repo_credentials field: the token rides in codegraph_config, where
+            # the server reads it, checked against the config as it is locally.
+            token = _code_content_type_config(
+                codegraph_config, None, kwargs.pop("repo_credentials")
+            )["repo_credentials"]
+            codegraph_config = {**codegraph_config, "repo_credentials": token}
         span.set_attribute(COGNEE_OPERATION_MODE, "cloud")
         return await client.remember(
             data,

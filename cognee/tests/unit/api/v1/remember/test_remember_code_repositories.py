@@ -22,6 +22,9 @@ from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.improve.config import ImproveConfig
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunErrored
+
+# The real check, bound here before env stubs it on its module.
+from cognee.tasks.code_graph.code_repo import check_declared_repositories
 from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
 
 pytestmark = pytest.mark.usefixtures("stub_dataset_context", "stub_run_reservation")
@@ -43,6 +46,12 @@ def env(monkeypatch):
     monkeypatch.setattr("cognee.modules.migrations.startup.run_migrations_and_block", AsyncMock())
     monkeypatch.setattr(debounce_module, "get_improve_config", lambda: ImproveConfig())
     monkeypatch.setattr(serve_state, "get_remote_client", lambda: None)
+    # add() is stubbed, so the specs here name no real repository: the check that
+    # runs before the first add is covered on its own below.
+    monkeypatch.setattr(
+        "cognee.tasks.code_graph.code_repo.check_declared_repositories",
+        lambda specs, branch=None: None,
+    )
 
     dataset_id = uuid4()
     rows = {}
@@ -378,6 +387,33 @@ async def test_a_blocking_call_raises_the_first_failure_and_stops(env):
         await _remember(env, ["/local/a", "/local/b"], codegraph_config=CODE_ONLY)
 
     assert env.add.await_count == 1
+    env.cognify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_call_checks_every_repository_before_storing_any(
+    env, monkeypatch, tmp_path
+):
+    """dev's builder checked every spec first; one add per repository must not
+    store the good ones before it meets a bad entry, which then stay unbuilt."""
+    from cognee.tasks.code_graph import code_repo
+
+    checked = []
+    monkeypatch.setattr(
+        code_repo,
+        "check_declared_repositories",
+        lambda specs, branch=None: (
+            checked.append(list(specs)) or check_declared_repositories(specs, branch)
+        ),
+    )
+    good = tmp_path / "good"
+    good.mkdir()
+
+    with pytest.raises(ValueError, match="is not a repository path or git URL"):
+        await _remember(env, [str(good), str(tmp_path / "missing")], codegraph_config=CODE_ONLY)
+
+    assert checked == [[str(good), str(tmp_path / "missing")]]
+    env.add.assert_not_awaited()
     env.cognify.assert_not_awaited()
 
 
