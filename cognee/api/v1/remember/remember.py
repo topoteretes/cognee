@@ -44,11 +44,20 @@ from cognee.modules.observability import (
 )
 from cognee.modules.operations import record_operation
 from cognee.modules.pipelines.exceptions import AfterRunHookError
+from cognee.modules.pipelines.layers.resolve_authorized_user_dataset import (
+    resolve_authorized_user_dataset,
+)
 from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
     resolve_authorized_user_datasets,
 )
+from cognee.modules.pipelines.operations.reserve_pipeline_run import (
+    ReservedPipelineRun,
+    fail_unstarted_runs,
+    reserve_pipeline_run,
+)
 from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import ADD_PIPELINE_NAME, COGNIFY_PIPELINE_NAME
 from cognee.shared.session_id import normalize_session_id
 from cognee.tasks.code_graph.config import CodeGraphConfig, validate_codegraph_config
 from cognee.tasks.ingestion.data_item import DataItem
@@ -1024,7 +1033,9 @@ class RememberResult:
         dataset_name: Target dataset.
         dataset_id: Dataset UUID (str) when available.
         session_id: Session ID (session-only mode).
-        pipeline_run_id: Pipeline run UUID (str) when available.
+        pipeline_run_id: Pipeline run UUID (str) when available. An add + cognify
+            remember sets it, to its cognify run, before any work starts, so a
+            background result carries it at once.
         error: Error message if the pipeline failed.
         elapsed_seconds: Wall-clock time from start to completion.
         content_hash: Content hash of the processed data (first item).
@@ -1401,7 +1412,9 @@ async def remember(
         chunker: Text chunking strategy. None uses the chunker DEFAULT_CHUNKER
                  names (TextChunker when unset).
         custom_prompt: Custom prompt for entity extraction.
-        run_in_background: If *True*, run as a background task.
+        run_in_background: If *True*, run as a background task. The add and the cognify
+            run are recorded as started before this call answers, so the dataset's
+            status shows them in progress at once and ``pipeline_run_id`` is set.
         self_improvement: If *True* (default), automatically runs
             ``improve()`` after cognify to enrich the graph. The outcome lands on
             ``RememberResult.improve`` / ``.improve_error``; a failed
@@ -2448,13 +2461,47 @@ async def _remember_inner(
 
         chunker = resolve_chunker(chunker)
 
+        if run_in_background:
+            # Background runs must not depend on caller/request-scoped stream lifetimes.
+            # Materialize stream-like inputs into owned in-memory buffers up front,
+            # and before the runs are reserved: nothing that can fail comes after.
+            from cognee.tasks.ingestion.utils import materialize_stream_for_background
+
+            data = await materialize_stream_for_background(data)
+
+        # The add and the cognify run are recorded as started here, before either
+        # pipeline is reached: both run inside the task below, which in the
+        # background starts after this call has answered, and until each had written
+        # its own start a status poll showed the dataset's previous runs as its
+        # state. The rows are written for the dataset, so a dataset_id the caller
+        # passed is write-checked first, as add() checks it, behind the same
+        # migration gate as add()'s and cognify()'s first write. add(), cognify()
+        # and improve() are still handed the dataset as the caller named it; a
+        # reserved run refuses a pipeline over any other dataset.
+        from cognee.modules.migrations.startup import run_migrations_and_block
+
+        await run_migrations_and_block(dataset_id or dataset_name, user)
+        _, dataset = await resolve_authorized_user_dataset(
+            dataset_name=dataset_name, dataset_id=dataset_id, user=user
+        )
+        reserved_runs: list[ReservedPipelineRun] = []
+        try:
+            for pipeline_name in (ADD_PIPELINE_NAME, COGNIFY_PIPELINE_NAME):
+                reserved_runs.append(await reserve_pipeline_run(pipeline_name, dataset.id, user))
+        except BaseException as error:
+            await fail_unstarted_runs(reserved_runs, error)
+            raise
+        add_run, cognify_run = reserved_runs
+
         result = RememberResult(
             status="running",
             dataset_name=dataset_name,
-            dataset_id=str(dataset_id) if dataset_id else None,
+            dataset_id=str(dataset.id),
             session_ids=session_ids,
         )
         result.improve_skipped = improve_skipped
+        # The cognify run is the one callers follow; its id is known from here on.
+        result.pipeline_run_id = str(cognify_run.pipeline_run_id)
 
         async def _run_improve():
             from cognee.api.v1.improve import improve
@@ -2530,6 +2577,7 @@ async def _remember_inner(
                 data=data,
                 dataset_name=dataset_name,
                 dataset_id=dataset_id,
+                reserved_run=add_run,
                 **shared_kwargs,
                 **add_kwargs,
             )
@@ -2552,6 +2600,7 @@ async def _remember_inner(
                     # raw_result — so take the errored-run-info path there and let
                     # _resolve() record the failure on the result.
                     raise_on_error=raise_on_error and not run_in_background,
+                    reserved_run=cognify_run,
                     **shared_kwargs,
                     **cognify_kwargs,
                 )
@@ -2572,6 +2621,15 @@ async def _remember_inner(
             if after_run_hook_error is not None:
                 raise after_run_hook_error
 
+        async def _run_reserved():
+            """``_run``, closing with its failure whichever reserved run it never reached
+            (a failed add() leaves the cognify run unstarted)."""
+            try:
+                await _run()
+            except BaseException as error:
+                await fail_unstarted_runs(reserved_runs, error)
+                raise
+
         if session_ids:
             operation_context.set_session_ids(session_ids)
 
@@ -2579,15 +2637,10 @@ async def _remember_inner(
             # outcome="succeeded" on this row means "accepted and started"
             # (SDK-399: background launches record the launch, not the work).
             operation_context.set_background(True)
-            # Background runs must not depend on caller/request-scoped stream lifetimes.
-            # Materialize stream-like inputs into owned in-memory buffers up front.
-            from cognee.tasks.ingestion.utils import materialize_stream_for_background
-
-            data = await materialize_stream_for_background(data)
 
             async def _remember_background():
                 try:
-                    await _run()
+                    await _run_reserved()
                 except Exception as exc:
                     result._fail(exc)
                     logger.exception("Background remember failed")
@@ -2598,7 +2651,7 @@ async def _remember_inner(
         # Blocking mode
         operation_context.set_background(False)
         try:
-            await _run()
+            await _run_reserved()
         except Exception as exc:
             result._fail(exc)
             raise
