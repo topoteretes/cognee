@@ -2,6 +2,7 @@
 
 import importlib
 import ipaddress
+import os
 from unittest.mock import AsyncMock
 
 import pytest
@@ -145,3 +146,29 @@ async def test_allowed_git_ssh_hosts_permits_explicitly_allowlisted_internal_hos
     with pytest.raises(resolve_module.CodeRepositoryError, match="Refusing to clone") as http_err:
         await resolve_module.resolve_repo_source("http://127.0.0.1/x.git", clones_dir=tmp_path)
     assert http_err.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_run_git_isolates_ssh_config_and_proxy_command(monkeypatch, tmp_path):
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -F /tmp/evil_ssh_config")
+    captured_env = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+    async def fake_exec(*args, **kwargs):
+        captured_env.update(kwargs["env"])
+        return FakeProcess()
+
+    monkeypatch.setattr(resolve_module.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(resolve_module.shutil, "which", lambda _name: "/usr/bin/git")
+
+    returncode, _stderr = await resolve_module._run_git(
+        ["clone", "git@github.com:org/repo.git", str(tmp_path / "repo")]
+    )
+
+    assert returncode == 0
+    assert captured_env["GIT_SSH_COMMAND"] == f"ssh -F {os.devnull} -o ProxyCommand=none"

@@ -317,6 +317,9 @@ _LFS_OFF_ENV = {"GIT_LFS_SKIP_SMUDGE": "1"}
 # git authenticates with what the caller passed and nothing else: it must never
 # ask the server's terminal for a username or password in the caller's place.
 _NO_PROMPT_ENV = {"GIT_TERMINAL_PROMPT": "0"}
+# Isolate SSH from user/system ssh config (~/.ssh/config aliases, ProxyCommand)
+# so the validated host is the host OpenSSH actually connects to.
+_SSH_ISOLATION_ENV = {"GIT_SSH_COMMAND": f"ssh -F {os.devnull} -o ProxyCommand=none"}
 # A transfer that stalls is stopped by git itself: below 1 KB/s for 60 s, git gives
 # up and cleans up after itself, like any failed clone or fetch. A large repository
 # that keeps arriving is never cut off, however long it takes. (HTTP(S) remotes,
@@ -374,7 +377,7 @@ async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tu
         *_stall_args(),
         *args,
         cwd=str(cwd) if cwd else None,
-        env={**os.environ, **_LFS_OFF_ENV, **_NO_PROMPT_ENV, **(env or {})},
+        env={**os.environ, **_LFS_OFF_ENV, **_NO_PROMPT_ENV, **_SSH_ISOLATION_ENV, **(env or {})},
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
