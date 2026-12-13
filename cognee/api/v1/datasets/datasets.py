@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 from cognee.api.v1.datasets.dto import DataDTO, DatasetDTO, DeleteDataReceiptDTO
@@ -188,6 +190,28 @@ async def _delete_dataset_if_empty(dataset, requested: bool, user: User) -> bool
     await delete_dataset(dataset)
     await tombstone_dataset(dataset.id, user=user)
     return True
+
+
+@asynccontextmanager
+async def _staging_claimed_if_dataset_goes(
+    dataset, requested: bool, data_id: UUID
+) -> AsyncIterator[None]:
+    """Claim the dataset's dlt staging when deleting ``data_id`` will also delete the dataset.
+
+    ``_delete_dataset_if_empty`` drops the staging with the dataset, and waits for a dlt
+    load running on the dataset to do it. Waited for here, before the item is removed, a
+    delete cancelled meanwhile leaves the item in place. A delete that keeps the dataset
+    claims nothing and waits for no load. Entered under the dataset's lock, so no other
+    item is deleted between this and the delete, and before the dataset's database
+    context, so no dataset queue slot is held while it waits.
+    """
+    if not requested or await has_dataset_data(dataset.id, except_data_id=data_id):
+        yield
+        return
+    from cognee.tasks.ingestion.ingest_dlt_source import claim_dlt_staging
+
+    async with claim_dlt_staging(dataset.id):
+        yield
 
 
 def _delete_data_receipt(
@@ -540,9 +564,14 @@ class datasets:
         stops the delete before anything else is removed, so it can be
         retried; a failed session cleanup is logged and does not fail it.
         Requires delete permission, else ``PermissionDeniedError``.
+
+        A dlt load (a CSV, database or connector source) running on the dataset
+        is waited for before anything is removed, as a pipeline run on it is: the
+        delete drops the staging that load is writing.
         """
         from cognee.modules.data.methods import delete_data, delete_dataset
         from cognee.modules.search.operations import delete_dataset_search_history
+        from cognee.tasks.ingestion.ingest_dlt_source import claim_dlt_staging
 
         if not user:
             user = await get_default_user()
@@ -553,9 +582,14 @@ class datasets:
             raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.")
 
         # Same per-dataset lock as pipeline runs: wait for any in-flight pipeline
-        # on this dataset and exclude concurrent deletes.
+        # on this dataset and exclude concurrent deletes. Then the dataset's dlt
+        # staging, which delete_dataset drops at the end: claimed before anything
+        # is removed and before a dataset queue slot is taken, so the delete waits
+        # for a running dlt load while the dataset is whole, and none can start on
+        # that staging until the delete is over.
         async with (
             dataset_lock(dataset.id),
+            claim_dlt_staging(dataset.id),
             set_database_global_context_variables(dataset.id, dataset.owner_id),
         ):
             # Every user's search history on the dataset keeps answer text that
@@ -630,6 +664,10 @@ class datasets:
           is never ``True`` on a returned receipt (that case raises).
         - ``dataset_deleted``: whether ``delete_dataset_if_empty`` removed the
           now-empty dataset.
+
+        With ``delete_dataset_if_empty``, deleting the dataset's last item while a
+        dlt load runs on the dataset waits for that load before the item is
+        removed: the dataset's delete drops the staging that load is writing.
         """
         async with record_operation(
             "delete", user=user, dataset_id=dataset_id
@@ -665,7 +703,10 @@ class datasets:
                     # reported as status "not_found", never as a success. Owned
                     # elements that other data still shares survive; their removed
                     # ownership is still a success.
-                    async with set_database_global_context_variables(dataset_id, dataset.owner_id):
+                    async with (
+                        _staging_claimed_if_dataset_goes(dataset, delete_dataset_if_empty, data_id),
+                        set_database_global_context_variables(dataset_id, dataset.owner_id),
+                    ):
                         deleted_elements = await delete_data_nodes_and_edges(
                             dataset_id, data_id, user.id
                         )
@@ -702,7 +743,10 @@ class datasets:
 
                 was_code_repo = is_code_repo_sourced(data)
 
-                async with set_database_global_context_variables(dataset_id, dataset.owner_id):
+                async with (
+                    _staging_claimed_if_dataset_goes(dataset, delete_dataset_if_empty, data_id),
+                    set_database_global_context_variables(dataset_id, dataset.owner_id),
+                ):
                     # Delete mode is exclusive: ledger rows imply the relational-ledger
                     # path; only ledger-free data probes the graph marker to distinguish
                     # graph-provenance data from legacy data without graph ownership.
