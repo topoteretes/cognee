@@ -493,10 +493,13 @@ class datasets:
         them) its items in the audit ledger. A failed search-history purge
         stops the delete before anything else is removed, so it can be
         retried; a failed session cleanup is logged and does not fail it.
+        Waits for a pipeline run and for a dlt source staging into the dataset
+        before it removes anything.
         Requires delete permission, else ``PermissionDeniedError``.
         """
         from cognee.modules.data.methods import delete_data, delete_dataset
         from cognee.modules.search.operations import delete_dataset_search_history
+        from cognee.tasks.ingestion.ingest_dlt_source import dlt_staging_idle
 
         if not user:
             user = await get_default_user()
@@ -507,9 +510,14 @@ class datasets:
             raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.")
 
         # Same per-dataset lock as pipeline runs: wait for any in-flight pipeline
-        # on this dataset and exclude concurrent deletes.
+        # on this dataset and exclude concurrent deletes. Then for a dlt source
+        # still staging into it (a connector's walk can take minutes): waited for
+        # before anything is removed and before a dataset queue slot is taken, so
+        # a delete cancelled meanwhile has deleted nothing. delete_dataset drops
+        # the staging copy under the lock held here.
         async with (
             dataset_lock(dataset.id),
+            dlt_staging_idle(dataset.id),
             set_database_global_context_variables(dataset.id, dataset.owner_id),
         ):
             # Every user's search history on the dataset keeps answer text that

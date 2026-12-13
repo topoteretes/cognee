@@ -39,7 +39,6 @@ from cognee.tasks.ingestion.dlt_utils import (
 )
 from cognee.tasks.ingestion.exceptions.exceptions import (
     DLTIngestionError,
-    DLTSyncInProgressError,
     InvalidDLTArgumentError,
     UnsupportedDBProviderError,
 )
@@ -83,6 +82,36 @@ async def _staging(pipeline_name: str, dlt_db_name: str) -> AsyncIterator[None]:
         _staging_lock(f"pipeline:{pipeline_name}"),
     ):
         yield
+
+
+# The staging databases whose lock the current execution holds through ``dlt_staging_idle``.
+_held_staging: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "held_dlt_staging", default=frozenset()
+)
+
+
+@asynccontextmanager
+async def dlt_staging_idle(dataset_id: UUID) -> AsyncIterator[None]:
+    """Wait for the dlt run staging into the dataset, then keep another from starting.
+
+    A dataset delete enters this before it removes anything: a run holds the dataset's
+    staging lock for its whole walk, which a connector's provider can stretch to many
+    minutes, and a delete that is cancelled while it waits must have deleted nothing.
+    Re-entrant per execution context, like ``dataset_lock``: ``drop_dlt_dataset`` inside
+    the block uses the lock held here. Needs no database context, so a caller can wait
+    here before it takes a dataset queue slot.
+    """
+    db_name = dlt_staging_db_name(dataset_id)
+    if db_name in _held_staging.get():
+        yield
+        return
+
+    async with _staging_lock(f"dataset:{db_name}"):
+        token = _held_staging.set(_held_staging.get() | {db_name})
+        try:
+            yield
+        finally:
+            _held_staging.reset(token)
 
 
 # The threads dlt walks run on. A walk holds a thread for its whole length and bridges back
@@ -1193,10 +1222,9 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
     A dataset no dlt source wrote into has none of these, and nothing is deleted: on
     Postgres no maintenance connection is opened for it.
 
-    Never waits. A dlt run on this dataset holds its staging lock for the whole walk, which
-    a connector's provider can stretch to many minutes, and the callers hold the dataset's
-    lock and queue slot: ``DLTSyncInProgressError`` is raised instead, and the delete can
-    be tried again. Another dataset's load is not waited for either.
+    Waits for a dlt run on this dataset to finish (``dlt_staging_idle``), as a delete waits
+    for a pipeline run on it; never for another dataset's load. ``empty_dataset`` does that
+    waiting itself, before it removes anything, and the drop then finds the lock held.
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
@@ -1213,12 +1241,7 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
 
     db_name = dlt_staging_db_name(dataset_id)
     relational_config = get_relational_config()
-    dataset_staging = _staging_lock(f"dataset:{db_name}")
-    if not dataset_staging.try_acquire():
-        raise DLTSyncInProgressError(
-            message=f"A sync is running on dataset {dataset_id}, so it cannot be deleted now."
-        )
-    try:
+    async with dlt_staging_idle(dataset_id):
         if relational_config.db_provider == "postgres":
             if await _pg_staging_exists(db_name):
                 await drop_pg_database_if_exists(
@@ -1240,8 +1263,6 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
                 await asyncio.to_thread(_delete_pipeline_dirs, db_name, unscoped=True)
             finally:
                 unscoped_pipeline.release()
-    finally:
-        dataset_staging.release()
 
 
 async def _pg_staging_exists(db_name: str) -> bool:

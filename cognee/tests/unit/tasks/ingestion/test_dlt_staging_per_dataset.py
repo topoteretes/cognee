@@ -18,10 +18,7 @@ from cognee.tasks.ingestion.dlt_utils import (
     UNSCOPED_PIPELINE_NAME,
     pipeline_name_for_scope,
 )
-from cognee.tasks.ingestion.exceptions.exceptions import (
-    DLTSyncInProgressError,
-    InvalidDLTArgumentError,
-)
+from cognee.tasks.ingestion.exceptions.exceptions import InvalidDLTArgumentError
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
 
@@ -139,12 +136,11 @@ async def test_a_drop_never_waits_for_another_datasets_csv_or_database_load(
 
 
 @pytest.mark.asyncio
-async def test_a_drop_during_a_run_on_its_dataset_is_refused_at_once(
-    staging, tmp_path, monkeypatch
-):
-    """A connector run holds its dataset's staging lock for the whole walk, and a delete
-    holds the dataset's lock and queue slot: the drop does not queue behind the run. It
-    deletes nothing, and goes through once the run is over."""
+async def test_a_drop_during_a_run_on_its_dataset_waits_for_the_run(staging, tmp_path, monkeypatch):
+    """A run holds its dataset's staging lock for the whole walk. The drop queues behind
+    it, deletes nothing meanwhile and holds no pipeline lock, so CSV and database loads
+    into other datasets go on (second review of #6683), and goes through once the run
+    is over."""
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
     await ingest.ingest_dlt_source(
         _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
@@ -152,19 +148,56 @@ async def test_a_drop_during_a_run_on_its_dataset_is_refused_at_once(
     staged = sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert staged
 
+    async def csv_load_elsewhere():
+        async with ingest._staging(UNSCOPED_PIPELINE_NAME, f"dlt_database_{BOB.hex}"):
+            pass
+
     async with ingest._staging("ingest_dlt_a", f"dlt_database_{ALICE.hex}"):  # a connector run
-        with pytest.raises(DLTSyncInProgressError) as refused:
-            await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+        dropping = asyncio.create_task(ingest.drop_dlt_dataset(ALICE))
+        await asyncio.sleep(0.05)  # the drop is queued on the busy dataset
+
+        assert not dropping.done()
+        assert sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*")) == staged
+        await asyncio.wait_for(csv_load_elsewhere(), timeout=1)
         # Another dataset's drop is not held up by this run.
         await asyncio.wait_for(ingest.drop_dlt_dataset(BOB), timeout=5)
 
-    assert refused.value.status_code == 409
-    assert sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*")) == staged
-
-    await ingest.drop_dlt_dataset(ALICE)
+    await asyncio.wait_for(dropping, timeout=5)
 
     assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert not ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}").locked()
+
+
+@pytest.mark.asyncio
+async def test_a_drop_inside_a_delete_that_already_waited_uses_its_lock(
+    staging, tmp_path, monkeypatch
+):
+    """A delete waits for the dataset's run before it removes anything
+    (``dlt_staging_idle``); the drop it then makes must not wait for that lock again, and
+    a run that arrives meanwhile queues until the delete is over."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    await ingest.ingest_dlt_source(
+        _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+    )
+    lock = ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}")
+
+    async def a_run():
+        async with ingest._staging("ingest_dlt_a", f"dlt_database_{ALICE.hex}"):
+            pass
+
+    async with ingest.dlt_staging_idle(ALICE):
+        assert lock.locked()
+        running = asyncio.create_task(a_run())
+        await asyncio.sleep(0.05)
+        assert not running.done()
+
+        await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+
+        assert lock.locked(), "the drop must leave the delete's lock held"
+        assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+
+    await asyncio.wait_for(running, timeout=5)
+    assert not lock.locked()
 
 
 @pytest.fixture
