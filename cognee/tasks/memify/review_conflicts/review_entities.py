@@ -12,7 +12,8 @@ from collections.abc import AsyncIterator, Iterator
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
 from cognee.infrastructure.llm.prompts import render_prompt
-from cognee.infrastructure.llm.utils import get_llm_token_ceiling, get_llm_tokenizer
+from cognee.infrastructure.llm.utils import get_llm_input_ceiling, get_llm_tokenizer
+from cognee.modules.improve.config import get_improve_config
 from cognee.shared.logging_utils import get_logger
 
 from .accept_review import accept_review_response
@@ -27,10 +28,10 @@ from .select_review_facts import (
     select_subject_ids,
 )
 
-# One call's input, prompt and response schema included, and at most half the LLM
-# token ceiling, as for cognify's chunks. Sections are packed into it whole; a section
-# too large for it first loses its list-like names, see _fit_section.
-REVIEW_INPUT_TOKENS = 8_000
+# One call's input, prompt and response schema included, and no more than what the
+# configured model leaves for a prompt (IMPROVE_REVIEW_INPUT_TOKENS, capped by
+# get_llm_input_ceiling). Sections are packed into it whole; a section too large for
+# it first loses its list-like names, see _fit_section.
 SUBJECTS_PER_CALL = 25
 MAX_RETRY_SPLIT_DEPTH = 1
 
@@ -39,12 +40,40 @@ PROMPT_FILE = "review_conflicts.txt"
 logger = get_logger("review_conflicts")
 
 
-def _compute_user_prompt_token_budget(system_prompt: str, tokenizer) -> int:
-    """What a call may spend on sections once it has paid the prompt and the schema."""
-    overhead = tokenizer.count_tokens(system_prompt) + tokenizer.count_tokens(
+def _review_input_token_budget() -> int:
+    """Tokens one call may send: the deployment's setting, lowered to the model's window.
+
+    Both halves are configuration. Reading the setting alone would send a prompt a
+    known model cannot take; reading the window alone would keep ignoring deployments
+    with a model the window is derived from.
+    """
+    return min(get_improve_config().review_input_tokens, get_llm_input_ceiling())
+
+
+def _prompt_overhead(system_prompt: str, tokenizer) -> int:
+    """What a call pays before its first section: the system prompt and the schema."""
+    return tokenizer.count_tokens(system_prompt) + tokenizer.count_tokens(
         json.dumps(ReviewResponse.model_json_schema(), sort_keys=True)
     )
-    return min(REVIEW_INPUT_TOKENS, get_llm_token_ceiling() // 2) - overhead
+
+
+def _compute_user_prompt_token_budget(system_prompt: str, tokenizer) -> int:
+    """What a call may spend on sections once it has paid the prompt and the schema.
+
+    A non-positive result means the prompt and schema alone fill the budget: every
+    section is skipped and the run reviews nothing. Warned, because the cure is a
+    configuration change (IMPROVE_REVIEW_INPUT_TOKENS or the model's own ceiling).
+    """
+    budget = _review_input_token_budget()
+    overhead = _prompt_overhead(system_prompt, tokenizer)
+    if budget <= overhead:
+        logger.warning(
+            "Conflict review has no room for sections: prompt and schema take %d of the "
+            "%d-token budget; raise IMPROVE_REVIEW_INPUT_TOKENS or the model's token ceiling",
+            overhead,
+            budget,
+        )
+    return budget - overhead
 
 
 # --- which sections share a call ---------------------------------------------

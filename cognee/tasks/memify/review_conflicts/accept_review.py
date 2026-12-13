@@ -1,10 +1,13 @@
 """Decide how much of the LLM's response to a review call may be written, and as what.
 
-Only validated labels of this call reach the writer. A label the call did not
-show, a repeated label or a conflict about a subject this call never asked
-about rejects the whole response: the caller discards it and retries on a
-smaller call. A subject the response simply left out is not an error — it is
-left unreviewed and selected again on the next run.
+Only validated labels of this call reach the writer. A conflict label the call did
+not show, a repeated conflict label or a conflict about a subject this call never
+asked about rejects the whole response: the caller discards it and retries on a
+smaller call. A drop label is held to a lesser standard: one that names nothing this
+call showed is skipped with a warning, because labels belong to one call and a
+section that lost facts to fit keeps its stored conflicts only. A subject the
+response simply left out is not an error either — it is left unreviewed and selected
+again on the next run.
 """
 
 from datetime import datetime
@@ -35,7 +38,7 @@ def accept_review_response(
 ) -> ConflictsToWrite:
     """Resolve a response's labels against the prompt that was sent."""
     reviewed = _resolve_reviewed_subjects(response.reviewed, prompt)
-    # Logged before the two steps below, either of which can reject the whole response:
+    # Logged before the steps below, the first of which can reject the whole response:
     # a partial response is worth its warning even when the rest of it is invalid.
     unreviewed = _find_unreviewed_subjects(prompt, reviewed)
     shown_fact_ids = set(prompt.fact_labels.values())
@@ -285,19 +288,46 @@ def _accept_drops(
     accepted: list[AcceptedConflict],
     shown_fact_ids: set[str],
 ) -> list[str]:
-    """Stored conflicts to drop, once every fact still supporting them was shown."""
+    """Stored conflicts to drop, once every fact still supporting them was shown.
+
+    A label this call did not show, a label already dropped, or a conflict of a subject
+    this call did not ask about costs that label and nothing else: the rest of the
+    answer still applies. Labels belong to one call, and a section that lost facts to
+    fit keeps its stored conflicts, so an answer can plausibly name a label this call
+    never rendered. Raising instead discarded every conflict and every other drop of
+    the answer, and left every entity of the run unreviewed on that write and the next.
+
+    A label naming a conflict this same answer replaces stays an error: the answer
+    would both keep and drop one conflict, and no write can honour both.
+    """
     replaced = {str(item.conflict.id) for item in accepted}
     drops: list[str] = []
+    skipped: list[tuple[str, str]] = []
     for label in labels:
         conflict_id = prompt.conflict_labels.get(label)
-        if conflict_id is None or conflict_id in replaced or conflict_id in drops:
-            raise ValueError("Unknown, repeated, or replaced drop")
+        if conflict_id is None:
+            skipped.append((label, "not shown in this call"))
+            continue
+        if conflict_id in replaced:
+            raise ValueError(f"A response cannot drop a conflict it replaces: {label}")
+        if conflict_id in drops:
+            skipped.append((label, "already dropped"))
+            continue
         conflict = scope.conflicts[conflict_id]
+        # Defensive: build_review_prompt labels only conflicts these subjects own.
         if str(conflict["about_id"]) not in prompt.subject_ids:
-            raise ValueError("A dropped conflict must belong to a subject of this call")
+            skipped.append((label, "belongs to a subject of another call"))
+            continue
         if str(conflict["about_id"]) not in reviewed:
             continue
         still_supporting = select_supporting_facts(scope.facts, scope.facts, [conflict])
         if still_supporting <= shown_fact_ids:
             drops.append(conflict_id)
+    if skipped:
+        logger.warning(
+            "Conflict review ignored %d drop label(s) of subjects %s: %s",
+            len(skipped),
+            prompt.subject_ids,
+            ", ".join(f"{label} ({reason})" for label, reason in skipped),
+        )
     return drops

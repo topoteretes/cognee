@@ -52,10 +52,18 @@ def plan(scope, token_budget):
     return [build_review_prompt(scope, comparisons, call).shown_facts for call in calls]
 
 
+REVIEW_INPUT_TOKENS_FOR_TESTS = 32_000
+
+
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.setattr(review_entities, "get_llm_tokenizer", lambda: WordTokenizer())
-    monkeypatch.setattr(review_entities, "get_llm_token_ceiling", lambda: 16_384)
+    monkeypatch.setattr(review_entities, "get_llm_input_ceiling", lambda: 16_384)
+    monkeypatch.setattr(
+        review_entities,
+        "get_improve_config",
+        lambda: SimpleNamespace(review_input_tokens=REVIEW_INPUT_TOKENS_FOR_TESTS),
+    )
 
 
 @pytest.fixture
@@ -294,13 +302,44 @@ async def test_budget_and_cancellation_propagate_without_retry(scope, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_one_unusable_drop_label_keeps_the_calls_answer(
+    scope, monkeypatch, every_entity_a_subject
+):
+    """A drop label this call never showed used to void the answer of every entity in it.
+
+    The run then reported the whole call as failed and left those entities unreviewed,
+    on that write and on every later one.
+    """
+    conflict_id = existing_conflict(scope)
+
+    def answer(**kwargs):
+        output = response()
+        output.conflicts = []
+        output.drop = ["f1", "f7"]
+        return output
+
+    monkeypatch.setattr(
+        review_entities.LLMGateway, "acreate_structured_output", AsyncMock(side_effect=answer)
+    )
+    batches, failed = await review_all(scope)
+    end = batches[-1]
+    assert isinstance(end, ConflictsToFinalize)
+    assert failed == []
+    assert end.dropped_conflict_ids == [conflict_id]
+
+
+@pytest.mark.asyncio
 async def test_oversized_header_skipped_without_retry_and_call_budget_enforced(
     scope, monkeypatch, every_entity_a_subject
 ):
     """A header too large for a call is skipped like any section that cannot fit, and
     reported as skipped, not failed: a retry would only skip it again."""
     scope.entities["acme"]["name"] = "very long name " * 10_000
-    monkeypatch.setattr(review_entities, "REVIEW_INPUT_TOKENS", 1_000)
+    monkeypatch.setattr(
+        review_entities,
+        "get_improve_config",
+        lambda: SimpleNamespace(review_input_tokens=1_000),
+    )
     llm = AsyncMock(side_effect=reviewed_only)
     monkeypatch.setattr(review_entities.LLMGateway, "acreate_structured_output", llm)
     failed, skipped = [], []
@@ -331,14 +370,33 @@ def test_system_prompt_leaves_room_for_facts():
     assert overhead <= PROMPT_OVERHEAD_WORDS
 
 
-def test_a_call_is_at_most_half_the_token_ceiling(monkeypatch):
-    """A model whose token ceiling is under twice REVIEW_INPUT_TOKENS gets half its ceiling."""
+def test_the_review_budget_is_the_configured_tokens_inside_the_models_window(monkeypatch):
+    """The setting caps a call, and the model's window lowers it; neither the completion
+    ceiling alone nor a constant decides it."""
 
-    def budget(ceiling):
-        monkeypatch.setattr(review_entities, "get_llm_token_ceiling", lambda: ceiling)
-        return review_entities._compute_user_prompt_token_budget("prompt", WordTokenizer())
+    def budget(window, configured):
+        monkeypatch.setattr(review_entities, "get_llm_input_ceiling", lambda: window)
+        monkeypatch.setattr(
+            review_entities,
+            "get_improve_config",
+            lambda: SimpleNamespace(review_input_tokens=configured),
+        )
+        return review_entities._review_input_token_budget()
 
-    assert budget(16_384) - budget(8_192) == review_entities.REVIEW_INPUT_TOKENS - 4_096
+    assert budget(111_616, REVIEW_INPUT_TOKENS_FOR_TESTS) == REVIEW_INPUT_TOKENS_FOR_TESTS
+    assert budget(16_384, REVIEW_INPUT_TOKENS_FOR_TESTS) == 16_384
+    assert budget(8_192, 8_000) == 8_000
+
+
+def test_the_prompt_and_schema_are_paid_out_of_the_review_budget(monkeypatch):
+    monkeypatch.setattr(review_entities, "_review_input_token_budget", lambda: 1_000)
+    overhead = WordTokenizer().count_tokens(
+        "system prompt"
+        + " "
+        + review_entities.json.dumps(schema.ReviewResponse.model_json_schema(), sort_keys=True)
+    )
+    budget = review_entities._compute_user_prompt_token_budget("system prompt", WordTokenizer())
+    assert budget == 1_000 - overhead
 
 
 @pytest.mark.asyncio
