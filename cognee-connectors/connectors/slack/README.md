@@ -513,7 +513,7 @@ is accepted (Goran, 2026-11-10): take a message out from Slack (below) or desele
 A disconnect with `delete_data=true` deletes the dlt staging copy with the dataset (the staged
 rows, the sync state and the load packages), so connecting again starts from an empty walk.
 While any other load runs into that dataset (a CSV its owner is remembering into it), the
-disconnect is refused with 409 before anything is revoked.
+deletion waits for it to finish.
 
 **Taking a message out of memory (Goran, 2026-11-10).** *Forget this* or `@cognee forget` on a
 message of a synced channel, by its author or by the cognee user who connected the workspace,

@@ -125,11 +125,11 @@ combinations return 422.
   document, or `memory_only`, keeps the dataset, and the rows a CSV, database
   or connector source staged for it stay in the staging database
   (`dlt_database_<dataset id>`) until the dataset itself is forgotten.
-- **A dataset is not deleted while a dlt load runs on it.** Forgetting a
+- **A dataset delete waits for a dlt load running on it.** Forgetting a
   dataset (or its last document with `delete_dataset_if_empty`) while a CSV,
-  database or connector source is loading into it raises
-  `DLTSyncInProgressError` (HTTP 409) before anything is removed. Run the
-  same delete again once the load has finished.
+  database or connector source is loading into it waits for that load before
+  anything is removed, as it waits for a pipeline run on the dataset. A
+  connector that waits on its provider can make that minutes.
 - **Deleted bytes can outlive the delete inside the storage engines.** Every
   mode removes the records and the memory it names; it does not scrub the
   engines' files. LanceDB keeps deleted rows in its append-only fragments until

@@ -39,7 +39,6 @@ from cognee.tasks.ingestion.dlt_utils import (
 )
 from cognee.tasks.ingestion.exceptions.exceptions import (
     DLTIngestionError,
-    DLTSyncInProgressError,
     InvalidDLTArgumentError,
     UnsupportedDBProviderError,
 )
@@ -95,15 +94,18 @@ _claimed_staging: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVa
 
 @asynccontextmanager
 async def claim_dlt_staging(dataset_id: UUID) -> AsyncIterator[None]:
-    """Hold the staging of dataset ``dataset_id`` for a delete, or refuse the delete.
+    """Hold the staging of dataset ``dataset_id`` for a delete, after any dlt run on it.
 
     A delete enters this before it removes anything and stays in it until the dataset is
-    gone. A dlt run on the dataset holds the same lock, so a delete that meets one raises
-    ``DLTSyncInProgressError`` with the dataset untouched and can be tried again; once in,
-    no run can start on the staging the delete is about to drop.
+    gone. A dlt run on the dataset holds the same lock, so the delete queues behind it, as
+    it queues behind a pipeline run on the dataset; once in, no run can start on the
+    staging the delete is about to drop.
 
-    Never waits. A run holds the lock for its whole walk, which a connector's provider can
-    stretch to many minutes, and a delete holds the dataset's lock and queue slot.
+    A run holds the lock for its whole walk, which a connector's provider can stretch to
+    many minutes. The delete has removed nothing while it waits, so one that is cancelled
+    meanwhile leaves the dataset whole. It needs no database context: a caller waits here
+    before it takes a dataset queue slot, and after the dataset's lock, the order a CSV
+    load takes the two in.
 
     Re-entrant per execution context, like ``dataset_lock``: ``drop_dlt_dataset`` under a
     delete that holds the claim runs in it.
@@ -113,17 +115,12 @@ async def claim_dlt_staging(dataset_id: UUID) -> AsyncIterator[None]:
         yield
         return
 
-    dataset_staging = _staging_lock(f"dataset:{db_name}")
-    if not dataset_staging.try_acquire():
-        raise DLTSyncInProgressError(
-            message=f"A sync is running on dataset {dataset_id}, so it cannot be deleted now."
-        )
-    token = _claimed_staging.set(_claimed_staging.get() | {db_name})
-    try:
-        yield
-    finally:
-        _claimed_staging.reset(token)
-        dataset_staging.release()
+    async with _staging_lock(f"dataset:{db_name}"):
+        token = _claimed_staging.set(_claimed_staging.get() | {db_name})
+        try:
+            yield
+        finally:
+            _claimed_staging.reset(token)
 
 
 # The threads dlt walks run on. A walk holds a thread for its whole length and bridges back
@@ -1234,11 +1231,11 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
     A dataset no dlt source wrote into has none of these, and nothing is deleted: on
     Postgres no maintenance connection is opened for it.
 
-    Runs under ``claim_dlt_staging``, which never waits: with a dlt run on this dataset
-    ``DLTSyncInProgressError`` is raised instead. A delete claims the staging before it
-    removes anything (``datasets.empty_dataset``, ``datasets.delete_data``), so the refusal
-    comes while the dataset is whole, and this drop, inside that claim, is not refused.
-    Another dataset's load is not waited for either.
+    Runs under ``claim_dlt_staging``, which waits for a dlt run on this dataset to finish.
+    A delete claims the staging before it removes anything (``datasets.empty_dataset``,
+    ``datasets.delete_data``), so that wait comes while the dataset is whole, and this
+    drop, inside that claim, does not wait again. Another dataset's load is never waited
+    for.
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id

@@ -41,7 +41,6 @@ provider name.
 import hmac
 import logging
 import secrets
-from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import quote
@@ -1660,8 +1659,7 @@ def get_integrations_router():
           from that workspace). A dataset that was never created (nothing synced yet) is
           nothing to delete, and the app's data is deleted whatever happens to the dataset. A
           provider that exposes no deletable dataset returns 400, and a sync of the connection
-          still running, or any other load running into its dataset (a CSV or database source),
-          returns 409, all before anything is revoked; a deletion that fails after
+          still running returns 409, both before anything is revoked; a deletion that fails after
           the disconnect returns 502, unless the deletion itself answered with an HTTP error,
           whose status is kept. Ignored when account_id is omitted and the caller has no
           connection. Defaults to False.
@@ -1680,7 +1678,6 @@ def get_integrations_router():
                 return ConnectionDisconnectResultDTO(disconnected=False)
 
             dataset_name = None
-            dataset = None
             if delete_data:
                 dataset_name = integration.dataset_name(credential)
                 if not dataset_name:
@@ -1697,93 +1694,68 @@ def get_integrations_router():
                         status_code=409,
                         detail=f"{provider} is syncing; disconnect once the sync has finished",
                     )
-                from cognee.modules.data.methods import get_authorized_dataset_by_name
 
-                # None when nothing was synced yet: no dataset, so no staging to hold.
-                dataset = await get_authorized_dataset_by_name(dataset_name, user, "delete")
+            # Ended locally first, so the provider's echo of this revoke (Slack's
+            # tokens_revoked, a refresh that meets the revoked token) finds it ended by
+            # its owner and records nothing over it.
+            await revoke_credential_by_account(
+                integration.provider,
+                credential.provider_account_id,
+                revoked_by=REVOKED_BY_OWNER,
+            )
 
-            async with AsyncExitStack() as held:
-                if dataset is not None:
-                    from cognee.tasks.ingestion.exceptions.exceptions import (
-                        DLTSyncInProgressError,
-                    )
-                    from cognee.tasks.ingestion.ingest_dlt_source import claim_dlt_staging
-
-                    # Deleting the dataset drops its dlt staging, which any other load
-                    # into it (a CSV its owner is remembering into it) holds while it
-                    # runs. Claimed here, so that load refuses the request before
-                    # anything is revoked, and held until the dataset is deleted, so
-                    # none can start in between and fail the deletion after the revoke.
-                    try:
-                        await held.enter_async_context(claim_dlt_staging(dataset.id))
-                    except DLTSyncInProgressError:
-                        raise HTTPException(
-                            status_code=409,
-                            detail=f"A load into the {provider} dataset is running; "
-                            "disconnect once it has finished",
-                        )
-
-                # Ended locally first, so the provider's echo of this revoke (Slack's
-                # tokens_revoked, a refresh that meets the revoked token) finds it ended by
-                # its owner and records nothing over it.
-                await revoke_credential_by_account(
-                    integration.provider,
+            remote_revoke_skipped = False
+            try:
+                require_outbound_http(provider)
+            except OutboundHttpDisabledError:
+                # Not attempted rather than attempted and swallowed: the caller is
+                # told, since the token stays live at the provider.
+                remote_revoke_skipped = True
+                logger.warning(
+                    "%s token for account %s was not revoked at the provider: "
+                    "ALLOW_HTTP_REQUESTS disables outbound HTTP",
+                    provider,
                     credential.provider_account_id,
-                    revoked_by=REVOKED_BY_OWNER,
                 )
-
-                remote_revoke_skipped = False
+            else:
                 try:
-                    require_outbound_http(provider)
-                except OutboundHttpDisabledError:
-                    # Not attempted rather than attempted and swallowed: the caller is
-                    # told, since the token stays live at the provider.
-                    remote_revoke_skipped = True
-                    logger.warning(
-                        "%s token for account %s was not revoked at the provider: "
-                        "ALLOW_HTTP_REQUESTS disables outbound HTTP",
+                    await integration.revoke_remote(credential)
+                except Exception:  # a remote-revoke failure must never block disconnect
+                    logger.exception(
+                        "%s revoke_remote raised for account %s",
                         provider,
                         credential.provider_account_id,
                     )
-                else:
-                    try:
-                        await integration.revoke_remote(credential)
-                    except Exception:  # a remote-revoke failure must never block disconnect
-                        logger.exception(
-                            "%s revoke_remote raised for account %s",
-                            provider,
-                            credential.provider_account_id,
-                        )
 
-                if delete_data:
-                    from cognee.api.v1.forget.forget import forget
-                    from cognee.modules.data.exceptions import DatasetNotFoundError
+            if delete_data:
+                from cognee.api.v1.forget.forget import forget
+                from cognee.modules.data.exceptions import DatasetNotFoundError
 
+                try:
                     try:
-                        try:
-                            # Deletes dlt's staging copy, state and load packages with the
-                            # dataset: they hold every synced row's text.
-                            await forget(dataset=dataset_name, user=user)
-                        except DatasetNotFoundError:
-                            pass  # nothing was synced yet, so there is no dataset to delete
-                        finally:
-                            # The credential is already revoked, so this is the only chance to
-                            # delete the app's own data: it runs whatever the dataset did.
-                            await integration.forget_related_data(credential, user)
-                    except HTTPException:
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "Could not delete %s dataset %s during disconnect",
-                            provider,
-                            dataset_name,
-                        )
-                        raise HTTPException(
-                            status_code=502,
-                            detail=f"{provider} disconnected, but its data could not be deleted",
-                        )
-                return ConnectionDisconnectResultDTO(
-                    disconnected=True, remote_revoke_skipped=remote_revoke_skipped
-                )
+                        # Deletes dlt's staging copy, state and load packages with the
+                        # dataset: they hold every synced row's text.
+                        await forget(dataset=dataset_name, user=user)
+                    except DatasetNotFoundError:
+                        pass  # nothing was synced yet, so there is no dataset to delete
+                    finally:
+                        # The credential is already revoked, so this is the only chance to
+                        # delete the app's own data: it runs whatever the dataset did.
+                        await integration.forget_related_data(credential, user)
+                except HTTPException:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Could not delete %s dataset %s during disconnect",
+                        provider,
+                        dataset_name,
+                    )
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"{provider} disconnected, but its data could not be deleted",
+                    )
+            return ConnectionDisconnectResultDTO(
+                disconnected=True, remote_revoke_skipped=remote_revoke_skipped
+            )
 
     return integrations_router

@@ -4,6 +4,7 @@ Two datasets that share a name (two owners' ``main_dataset``) stage a same-named
 Postgres half is skipped when none answers on localhost:5432 with cognee/cognee.
 """
 
+import asyncio
 import uuid
 
 import pytest
@@ -237,21 +238,33 @@ async def _a_running_load(dataset_id: uuid.UUID):
     return _staging("ingest_dlt_other_source", dlt_staging_db_name(dataset_id))
 
 
+async def _queued_behind_the_load(dataset_id: uuid.UUID) -> None:
+    """Return once a delete waits for the staging the running load holds."""
+    from cognee.tasks.ingestion.ingest_dlt_source import _staging_lock
+
+    staging = _staging_lock(f"dataset:{dlt_staging_db_name(dataset_id)}")
+    for _ in range(1200):
+        if staging._waiters:
+            return
+        await asyncio.sleep(0.05)
+    pytest.fail("the delete never queued behind the load")
+
+
 @pytest.mark.asyncio
-async def test_a_delete_during_a_dlt_load_is_refused_before_anything_is_removed(
+async def test_a_delete_during_a_dlt_load_waits_with_nothing_removed(
     backend,  # noqa: F811
     tmp_path,
     monkeypatch,
 ):
-    """The staging drop refuses a delete while a dlt load runs on the dataset, and it came
-    last: the 409 arrived after the search history, the graph and the vectors were gone,
-    leaving a dataset with its rows and no memory."""
+    """The staging drop comes last in a delete and waits for a dlt load running on the
+    dataset. Waited for there, the search history, the graph and the vectors were already
+    gone: a delete given up on meanwhile left a dataset with its rows and no memory. The
+    delete waits first, and removes everything once the load is over."""
     import importlib
 
     import cognee
     import cognee.modules.search.operations as search_operations
     from cognee.modules.data.methods import get_dataset_data
-    from cognee.tasks.ingestion.exceptions.exceptions import DLTSyncInProgressError
 
     kind, system_root, _ = backend
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
@@ -273,14 +286,21 @@ async def test_a_delete_during_a_dlt_load_is_refused_before_anything_is_removed(
         monkeypatch.setattr(module, step, recorded)
 
     async with await _a_running_load(dataset.id):
-        with pytest.raises(DLTSyncInProgressError):
-            await cognee.forget(dataset=FORGOTTEN_DATASET)
+        given_up = asyncio.create_task(cognee.forget(dataset=FORGOTTEN_DATASET))
+        await _queued_behind_the_load(dataset.id)
+        given_up.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await given_up
 
-    assert removed == [], "the refused delete had already removed part of the dataset"
-    assert len(await get_dataset_data(dataset.id)) == 1
-    assert await _staging_exists(kind, system_root, dataset.id)
+        assert removed == [], "the delete given up on had already removed part of the dataset"
+        assert len(await get_dataset_data(dataset.id)) == 1
+        assert await _staging_exists(kind, system_root, dataset.id)
 
-    await cognee.forget(dataset=FORGOTTEN_DATASET)  # the load is over: the same delete
+        waiting = asyncio.create_task(cognee.forget(dataset=FORGOTTEN_DATASET))
+        await _queued_behind_the_load(dataset.id)
+        assert removed == []
+
+    await asyncio.wait_for(waiting, timeout=120)  # the load is over: the delete goes through
 
     assert removed == ["delete_dataset_search_history", "delete_dataset_nodes_and_edges"]
     assert await _dataset() is None
@@ -288,16 +308,15 @@ async def test_a_delete_during_a_dlt_load_is_refused_before_anything_is_removed(
 
 
 @pytest.mark.asyncio
-async def test_deleting_the_last_item_during_a_dlt_load_is_refused_with_the_item_in_place(
+async def test_deleting_the_last_item_during_a_dlt_load_waits_with_the_item_in_place(
     backend,  # noqa: F811
     tmp_path,
     monkeypatch,
 ):
     """``delete_dataset_if_empty`` deletes the dataset with its last item, staging included:
-    refused before the item is removed, not after."""
+    the load is waited for before the item is removed, not after."""
     import cognee
     from cognee.modules.data.methods import get_dataset_data
-    from cognee.tasks.ingestion.exceptions.exceptions import DLTSyncInProgressError
 
     kind, system_root, _ = backend
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
@@ -306,19 +325,21 @@ async def test_deleting_the_last_item_during_a_dlt_load_is_refused_with_the_item
     (page,) = await get_dataset_data(dataset.id)
 
     async with await _a_running_load(dataset.id):
-        with pytest.raises(DLTSyncInProgressError):
-            await cognee.datasets.delete_data(dataset.id, page.id, delete_dataset_if_empty=True)
+        deleting = asyncio.create_task(
+            cognee.datasets.delete_data(dataset.id, page.id, delete_dataset_if_empty=True)
+        )
+        await _queued_behind_the_load(dataset.id)
 
-    assert [item.id for item in await get_dataset_data(dataset.id)] == [page.id]
+        assert [item.id for item in await get_dataset_data(dataset.id)] == [page.id]
 
-    receipt = await cognee.datasets.delete_data(dataset.id, page.id, delete_dataset_if_empty=True)
+    receipt = await asyncio.wait_for(deleting, timeout=120)
 
     assert receipt["dataset_deleted"] is True
     assert not await _staging_exists(kind, system_root, dataset.id)
 
 
 @pytest.mark.asyncio
-async def test_deleting_an_item_that_leaves_the_dataset_is_not_refused_by_a_dlt_load(
+async def test_deleting_an_item_that_leaves_the_dataset_waits_for_no_dlt_load(
     backend,  # noqa: F811
     tmp_path,
     monkeypatch,
@@ -340,8 +361,9 @@ async def test_deleting_an_item_that_leaves_the_dataset_is_not_refused_by_a_dlt_
     first, second = await get_dataset_data(dataset.id)
 
     async with await _a_running_load(dataset.id):
-        receipt = await cognee.datasets.delete_data(
-            dataset.id, first.id, delete_dataset_if_empty=True
+        receipt = await asyncio.wait_for(
+            cognee.datasets.delete_data(dataset.id, first.id, delete_dataset_if_empty=True),
+            timeout=120,
         )
 
     assert receipt["dataset_deleted"] is False
