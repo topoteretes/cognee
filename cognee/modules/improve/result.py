@@ -42,6 +42,11 @@ REASON_BACKEND_UNSUPPORTED = "backend_unsupported"
 # after it is skipped, since it would fail the same way.
 REASON_BUDGET_EXHAUSTED = "budget_exhausted"
 
+# Key of the improve operation row's ``run_info`` holding the run's stage
+# results (``ImproveResult.stages_for_operation_row``). No stage may take this
+# name: the stage stamps share the column, keyed by stage name.
+STAGE_RESULTS_RUN_INFO_KEY = "stages"
+
 
 class StageResult(BaseModel):
     """What one stage did in one run."""
@@ -294,6 +299,25 @@ class ImproveResult(BaseModel):
     def stage_summary(self) -> str:
         """``name=status`` pairs, comma-joined — the tracing attribute value."""
         return ",".join(f"{stage.stage}={stage.status}" for stage in self.stages)
+
+    def stages_for_operation_row(self) -> list[dict]:
+        """The stage results as stored on the improve operation row.
+
+        The serialization every surface returns, less ``run``: a stage's
+        pipeline run has its own ``pipeline_runs`` rows (their
+        ``parent_operation_id`` is this operation), and its payload can hold
+        the content the run processed, which no ``forget()`` removes from that
+        table. ``error`` is scrubbed like the row's own ``error_message``.
+        """
+        from cognee.modules.operations.scrub_error import scrub_error_message
+
+        return [
+            {
+                **stage.model_dump(mode="json", exclude={"run"}),
+                "error": scrub_error_message(stage.error),
+            }
+            for stage in self.stages
+        ]
 
     def attach_background_task(self, task: asyncio.Task) -> "ImproveResult":
         """Bind the detached task that is filling this result, for ``wait()``.
