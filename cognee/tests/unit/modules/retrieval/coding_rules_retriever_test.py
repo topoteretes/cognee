@@ -2,7 +2,8 @@
 
 Covers:
 - Default nodeset fallback when None or [] is passed to __init__.
-- Custom nodeset list is preserved as-is.
+- A bare string is normalised to a one-element list.
+- Custom nodeset list is copied (not stored by reference).
 - get_retrieved_objects returns a flat list when multiple nodesets are queried.
 - get_retrieved_objects returns [] (not None) when rules_nodeset_name is empty.
 - get_context_from_objects passes retrieved objects through unchanged.
@@ -34,9 +35,12 @@ def test_init_empty_list_uses_default():
     assert retriever.rules_nodeset_name == ["coding_agent_rules"]
 
 
-def test_init_custom_list_is_preserved():
-    """A non-empty list is stored verbatim."""
-    retriever = CodingRulesRetriever(rules_nodeset_name=["my_rules", "other_rules"])
+def test_init_custom_list_is_copied():
+    """A non-empty list is stored as a copy; mutating the original has no effect."""
+    original = ["my_rules", "other_rules"]
+    retriever = CodingRulesRetriever(rules_nodeset_name=original)
+    assert retriever.rules_nodeset_name == ["my_rules", "other_rules"]
+    original.append("sneaky")
     assert retriever.rules_nodeset_name == ["my_rules", "other_rules"]
 
 
@@ -44,6 +48,18 @@ def test_init_single_item_list_is_preserved():
     """A single-element list is not replaced by the default."""
     retriever = CodingRulesRetriever(rules_nodeset_name=["custom"])
     assert retriever.rules_nodeset_name == ["custom"]
+
+
+def test_init_bare_string_is_normalised_to_list():
+    """A bare string is wrapped in a list rather than iterated character by character."""
+    retriever = CodingRulesRetriever(rules_nodeset_name="my_rules")
+    assert retriever.rules_nodeset_name == ["my_rules"]
+
+
+def test_init_empty_string_uses_default():
+    """An empty string is falsy and therefore falls back to the default nodeset."""
+    retriever = CodingRulesRetriever(rules_nodeset_name="")
+    assert retriever.rules_nodeset_name == ["coding_agent_rules"]
 
 
 # ---------------------------------------------------------------------------

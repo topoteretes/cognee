@@ -12,23 +12,25 @@ logger = get_logger("CodingRulesRetriever")
 class CodingRulesRetriever(BaseRetriever):
     """Retriever for handling coding rule based searches."""
 
-    def __init__(self, rules_nodeset_name: list[str] | None = None):
+    def __init__(self, rules_nodeset_name: list[str] | str | None = None):
         """Initialize retriever with search parameters.
 
         Parameters
         ----------
         rules_nodeset_name:
             Names of the nodesets that hold the coding rules to retrieve.
+            A bare string is normalized to a one-element list.
             When *None* or an empty list is passed, defaults to
             ``["coding_agent_rules"]``.
         """
-        if (
-            isinstance(rules_nodeset_name, list) or rules_nodeset_name is None
-        ) and not rules_nodeset_name:
-            # If there is no provided nodeset set to coding_agent_rules
+        if isinstance(rules_nodeset_name, str):
+            rules_nodeset_name = [rules_nodeset_name] if rules_nodeset_name.strip() else None
+
+        if not rules_nodeset_name:
+            # None or empty list — fall back to the default nodeset.
             rules_nodeset_name = ["coding_agent_rules"]
 
-        self.rules_nodeset_name = rules_nodeset_name
+        self.rules_nodeset_name = list(rules_nodeset_name)
 
     async def get_retrieved_objects(self, query: str) -> list[str]:
         """Fetch all rules from the configured nodesets.
