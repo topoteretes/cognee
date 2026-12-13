@@ -108,7 +108,29 @@ class SubprocessTransportError(RuntimeError):
     application errors raised *inside* the worker (those come back via
     ``Response.error`` / ``Response.exception``) so the session can decide
     which kind to retry.
+
+    ``remote_type`` is set when the failure happened while starting a worker
+    and the worker reported a machine-readable exception class (for example an
+    adapter constructor that raised an unpicklable error).
     """
+
+    def __init__(self, message: str, remote_type: str | None = None):
+        self.remote_type = remote_type
+        super().__init__(message)
+
+
+class RemoteWorkerError(RuntimeError):
+    """An application error raised inside the worker whose exception could
+    not be pickled back to the parent.
+
+    ``remote_type`` carries the worker-side class name so callers and
+    telemetry can classify the failure instead of receiving a bare
+    ``RuntimeError``. The message remains the worker's formatted traceback.
+    """
+
+    def __init__(self, message: str, remote_type: str | None = None):
+        self.remote_type = remote_type
+        super().__init__(message)
 
 
 @dataclass
@@ -134,6 +156,9 @@ class Response:
     new_handle_id: int | None = None
     error: str | None = None
     exception: BaseException | None = None
+    # Worker-side class name, kept even when ``exception`` is None because
+    # the exception itself could not be pickled.
+    exception_type: str | None = None
 
 
 @dataclass
@@ -515,7 +540,13 @@ def run_worker_loop(
         resp_q.put(Response(result=_READY_SENTINEL))
     except Exception as e:
         logger.debug("Giving up after error in run_worker_loop", exc_info=True)
-        resp_q.put(Response(error=traceback.format_exc(), exception=_safe_pickle_exception(e)))
+        resp_q.put(
+            Response(
+                error=traceback.format_exc(),
+                exception=_safe_pickle_exception(e),
+                exception_type=_exception_type_name(e),
+            )
+        )
         return
 
     pending: set[asyncio.Task] = set()
@@ -534,6 +565,7 @@ def run_worker_loop(
                 request_id=rid,
                 error=traceback.format_exc(),
                 exception=_safe_pickle_exception(e),
+                exception_type=_exception_type_name(e),
             )
         )
 
@@ -590,6 +622,14 @@ def run_worker_loop(
             loop.close()
         except Exception:
             logger.debug("Ignoring exception in run_worker_loop", exc_info=True)
+
+
+def _exception_type_name(e: BaseException) -> str:
+    """The worker-side class name, qualified enough to tell same-named classes apart."""
+    error_type = type(e)
+    module = getattr(error_type, "__module__", "")
+    qualname = getattr(error_type, "__qualname__", error_type.__name__)
+    return f"{module}.{qualname}" if module and module != "builtins" else qualname
 
 
 def _safe_pickle_exception(e: BaseException) -> BaseException | None:
@@ -899,7 +939,8 @@ class SubprocessSession:
             self._terminate()
             self._closed_event.set()
             raise SubprocessTransportError(
-                f"Subprocess init failed ({self._init_diagnostics()}):\n{resp.error}"
+                f"Subprocess init failed ({self._init_diagnostics()}):\n{resp.error}",
+                remote_type=resp.exception_type,
             )
         if resp.result != _READY_SENTINEL:
             self._terminate()
@@ -1269,7 +1310,7 @@ class SubprocessSession:
                 resp.exception.add_note(f"Remote subprocess traceback:\n{resp.error}")
             raise resp.exception
         if resp.error:
-            raise RuntimeError(resp.error)
+            raise RemoteWorkerError(resp.error, resp.exception_type)
         return resp
 
     def _check_alive(self) -> None:
@@ -1363,7 +1404,10 @@ class SubprocessSession:
                 )
             if resp.error:
                 self._terminate()
-                raise SubprocessTransportError(f"Respawn init failed:\n{resp.error}")
+                raise SubprocessTransportError(
+                    f"Respawn init failed:\n{resp.error}",
+                    remote_type=resp.exception_type,
+                )
             if resp.result != _READY_SENTINEL:
                 self._terminate()
                 raise SubprocessTransportError(
