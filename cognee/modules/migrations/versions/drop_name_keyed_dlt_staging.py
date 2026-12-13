@@ -21,6 +21,11 @@ ran has no dataset to be found by, and stays.
 The deleted staging cannot be made again and the release before this one does not need
 it: it stages a source under the dataset name again on its next sync. So ``downgrade``
 changes nothing, and is there so that the entries before this one can still be reverted.
+
+The cleanup is not needed for anything to work: nothing reads the old staging. So a name
+whose staging cannot be deleted (a permission, a session that cannot be ended) is logged
+and skipped, and the entry carries on and completes. A failed entry would block every
+write to the dataset over leftovers, and what is skipped stays on disk.
 """
 
 import asyncio
@@ -154,21 +159,32 @@ async def migrate(context: MigrationContext) -> None:
             continue
         db_name = f"{_FROZEN_STAGING_DB_PREFIX}{safe_name}"
         deleted = []
-        if relational_config.db_provider == "postgres":
-            if await _staging_database_exists(db_name):
-                await drop_pg_database_if_exists(
-                    db_name=db_name,
-                    host=relational_config.db_host,
-                    port=relational_config.db_port,
-                    username=relational_config.db_username,
-                    password=relational_config.db_password,
+        try:
+            if relational_config.db_provider == "postgres":
+                if await _staging_database_exists(db_name):
+                    await drop_pg_database_if_exists(
+                        db_name=db_name,
+                        host=relational_config.db_host,
+                        port=relational_config.db_port,
+                        username=relational_config.db_username,
+                        password=relational_config.db_password,
+                    )
+                    deleted.append(db_name)
+            elif relational_config.db_provider == "sqlite":
+                deleted += await asyncio.to_thread(
+                    _delete_staging_files, relational_config.db_path, db_name, safe_name
                 )
-                deleted.append(db_name)
-        elif relational_config.db_provider == "sqlite":
-            deleted += await asyncio.to_thread(
-                _delete_staging_files, relational_config.db_path, db_name, safe_name
+            deleted += await asyncio.to_thread(_delete_pipeline_dirs, safe_name)
+        except Exception:
+            # Leftovers nothing reads: not a reason to fail the entry (module docstring).
+            logger.warning(
+                "Could not delete all of the dlt staging written under the dataset name '%s'; "
+                "it is left in place and nothing reads it. Deleted before the failure: %s",
+                safe_name,
+                ", ".join(deleted) or "nothing",
+                exc_info=True,
             )
-        deleted += await asyncio.to_thread(_delete_pipeline_dirs, safe_name)
+            continue
         if deleted:
             logger.info(
                 "Deleted the dlt staging written under the dataset name '%s': %s",
