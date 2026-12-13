@@ -356,6 +356,49 @@ async def test_the_deletion_leaves_a_dataset_the_connector_did_not_make(clean_co
     assert await _items(outsider, await _workspace_dataset_name()) == 1
 
 
+@pytest.mark.asyncio
+async def test_the_deletion_drops_only_the_staging_the_connector_wrote_into(
+    clean_cognee, monkeypatch
+):
+    """The deletion dropped the dlt staging of every dataset carrying the workspace's derived
+    name, so an outsider's own dataset of that name lost its staged rows and sync cursors.
+    Staging goes with a dataset the connector wrote into: with the dataset when its
+    documents leave it empty, on its own when the dataset keeps other data (it holds every
+    message's text, G43)."""
+    import cognee.tasks.ingestion.ingest_dlt_source as ingest_module
+
+    owner, _ = await _workspace_with_data()
+    name = await _workspace_dataset_name()
+    previous_owner, outsider = await _user(), await _user()
+    await _sync_a_document(previous_owner)
+    await cognee.add("The previous owner's own notes.", dataset_name=name, user=previous_owner)
+    await cognee.add("The outsider's own notes.", dataset_name=name, user=outsider)
+
+    async def dataset_id(user):
+        (dataset,) = await get_datasets_by_name(name, user.id)
+        return dataset.id
+
+    emptied, kept, never_synced = [
+        await dataset_id(user) for user in (owner, previous_owner, outsider)
+    ]
+    dropped = []
+    drop = ingest_module.drop_dlt_dataset
+
+    async def recorded(staging_of):
+        dropped.append(staging_of)
+        await drop(staging_of)
+
+    monkeypatch.setattr(ingest_module, "drop_dlt_dataset", recorded)
+    await handle_slack_event(_event("app_uninstalled"))
+
+    await sync_module.forget_uninstalled_workspaces(now=_days_later(15))
+
+    assert await _items(previous_owner, name) == 1, "their own notes stay"
+    assert emptied in dropped, "dropped with the dataset"
+    assert kept in dropped, "the dataset stays, the messages staged for it do not"
+    assert never_synced not in dropped
+
+
 # -- Answers recorded for rating (SDK-1502) ----------------------------------------------
 
 

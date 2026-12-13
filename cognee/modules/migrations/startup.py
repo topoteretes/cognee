@@ -310,8 +310,8 @@ async def apply_all_migrations(
     Relational goes first because it owns the tables the data chain (and its own
     bookkeeping) live in. The single place the full upgrade sequence lives, so
     startup AND the CLI ``upgrade`` share identical behavior and one lock
-    (run_database_migrations does not lock itself — see ``migration_lock``). Returns
-    the runner's per-database summaries. Does NOT apply the ENABLE_AUTO_MIGRATIONS
+    (run_database_migrations does not lock itself — see ``migration_lock``). Returns the
+    runner's per-database summaries. Does NOT apply the ENABLE_AUTO_MIGRATIONS
     gate or the once-per-process guard — those belong to ``run_migrations``;
     the CLI must migrate even when automatic migrations are disabled.
     """
@@ -332,7 +332,8 @@ async def apply_all_migrations(
             logger.info("Fresh database: building the schema from the migration chain.")
             await get_relational_engine().create_database(script_location)
 
-        return await run_database_migrations(data_target)
+        summaries = await run_database_migrations(data_target)
+        return summaries
 
 
 async def revert_all_migrations(
