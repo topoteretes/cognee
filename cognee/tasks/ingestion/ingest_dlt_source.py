@@ -85,6 +85,47 @@ async def _staging(pipeline_name: str, dlt_db_name: str) -> AsyncIterator[None]:
         yield
 
 
+# The staging databases whose lock the current execution holds for a delete
+# (``claim_dlt_staging``), so the delete's own ``drop_dlt_dataset`` does not meet it.
+# Same pattern as ``held_datasets`` of the dataset lock.
+_claimed_staging: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "claimed_dlt_staging", default=frozenset()
+)
+
+
+@asynccontextmanager
+async def claim_dlt_staging(dataset_id: UUID) -> AsyncIterator[None]:
+    """Hold the staging of dataset ``dataset_id`` for a delete, or refuse the delete.
+
+    A delete enters this before it removes anything and stays in it until the dataset is
+    gone. A dlt run on the dataset holds the same lock, so a delete that meets one raises
+    ``DLTSyncInProgressError`` with the dataset untouched and can be tried again; once in,
+    no run can start on the staging the delete is about to drop.
+
+    Never waits. A run holds the lock for its whole walk, which a connector's provider can
+    stretch to many minutes, and a delete holds the dataset's lock and queue slot.
+
+    Re-entrant per execution context, like ``dataset_lock``: ``drop_dlt_dataset`` under a
+    delete that holds the claim runs in it.
+    """
+    db_name = dlt_staging_db_name(dataset_id)
+    if db_name in _claimed_staging.get():
+        yield
+        return
+
+    dataset_staging = _staging_lock(f"dataset:{db_name}")
+    if not dataset_staging.try_acquire():
+        raise DLTSyncInProgressError(
+            message=f"A sync is running on dataset {dataset_id}, so it cannot be deleted now."
+        )
+    token = _claimed_staging.set(_claimed_staging.get() | {db_name})
+    try:
+        yield
+    finally:
+        _claimed_staging.reset(token)
+        dataset_staging.release()
+
+
 # The threads dlt walks run on. A walk holds a thread for its whole length and bridges back
 # to the event loop on every row (``extraction_checkpoint``), where the coroutine may need
 # the loop's default executor (``getaddrinfo`` for a new Postgres connection). On the
@@ -1193,10 +1234,11 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
     A dataset no dlt source wrote into has none of these, and nothing is deleted: on
     Postgres no maintenance connection is opened for it.
 
-    Never waits. A dlt run on this dataset holds its staging lock for the whole walk, which
-    a connector's provider can stretch to many minutes, and the callers hold the dataset's
-    lock and queue slot: ``DLTSyncInProgressError`` is raised instead, and the delete can
-    be tried again. Another dataset's load is not waited for either.
+    Runs under ``claim_dlt_staging``, which never waits: with a dlt run on this dataset
+    ``DLTSyncInProgressError`` is raised instead. A delete claims the staging before it
+    removes anything (``datasets.empty_dataset``, ``datasets.delete_data``), so the refusal
+    comes while the dataset is whole, and this drop, inside that claim, is not refused.
+    Another dataset's load is not waited for either.
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
@@ -1213,12 +1255,7 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
 
     db_name = dlt_staging_db_name(dataset_id)
     relational_config = get_relational_config()
-    dataset_staging = _staging_lock(f"dataset:{db_name}")
-    if not dataset_staging.try_acquire():
-        raise DLTSyncInProgressError(
-            message=f"A sync is running on dataset {dataset_id}, so it cannot be deleted now."
-        )
-    try:
+    async with claim_dlt_staging(dataset_id):
         if relational_config.db_provider == "postgres":
             if await _pg_staging_exists(db_name):
                 await drop_pg_database_if_exists(
@@ -1240,8 +1277,6 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
                 await asyncio.to_thread(_delete_pipeline_dirs, db_name, unscoped=True)
             finally:
                 unscoped_pipeline.release()
-    finally:
-        dataset_staging.release()
 
 
 async def _pg_staging_exists(db_name: str) -> bool:

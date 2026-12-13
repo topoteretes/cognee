@@ -167,6 +167,51 @@ async def test_a_drop_during_a_run_on_its_dataset_is_refused_at_once(
     assert not ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}").locked()
 
 
+@pytest.mark.asyncio
+async def test_a_claim_is_refused_during_a_run_and_holds_the_staging_until_it_ends(
+    staging, tmp_path, monkeypatch
+):
+    """A delete claims the staging before it removes anything: refused during a run, and
+    once in, the drop at the end of the delete runs in the claim and no run can start
+    until the delete is over."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    await ingest.ingest_dlt_source(
+        _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+    )
+    alice_staging = ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}")
+
+    async with ingest._staging("ingest_dlt_a", f"dlt_database_{ALICE.hex}"):  # a connector run
+        with pytest.raises(DLTSyncInProgressError):
+            async with ingest.claim_dlt_staging(ALICE):
+                pytest.fail("the claim was given during a run")
+
+    async with ingest.claim_dlt_staging(ALICE):
+        await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+        assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+        assert alice_staging.locked(), "the drop released the delete's claim"
+        async with ingest.claim_dlt_staging(BOB):  # another dataset is not held up
+            pass
+
+    assert not alice_staging.locked()
+
+
+@pytest.mark.asyncio
+async def test_a_claim_is_only_its_own_executions(staging):
+    """The claim is re-entered by the delete that holds it, never by another one: a second
+    delete of the dataset, started on its own, is refused like a run would refuse it."""
+
+    async def another_delete():
+        with pytest.raises(DLTSyncInProgressError):
+            await ingest.drop_dlt_dataset(ALICE)
+
+    other = asyncio.create_task(another_delete())  # started outside the claim
+    async with ingest.claim_dlt_staging(ALICE):
+        await other
+        async with ingest.claim_dlt_staging(ALICE):  # the same delete, further in
+            pass
+        assert ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}").locked()
+
+
 @pytest.fixture
 def postgres_drop(tmp_path, monkeypatch):
     """``drop_dlt_dataset`` on a Postgres relational database; the databases it dropped."""

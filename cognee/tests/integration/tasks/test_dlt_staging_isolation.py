@@ -228,3 +228,123 @@ async def test_forgetting_a_dataset_without_dlt_sources_deletes_no_staging(
     assert await _staging_exists(kind, system_root, dataset.id)
     assert _pipeline_dirs(tmp_path / "dlt") == pipelines
     await cognee.forget(dataset=FORGOTTEN_DATASET)
+
+
+async def _a_running_load(dataset_id: uuid.UUID):
+    """What a dlt run on the dataset holds for its whole walk."""
+    from cognee.tasks.ingestion.ingest_dlt_source import _staging
+
+    return _staging("ingest_dlt_other_source", dlt_staging_db_name(dataset_id))
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_a_dlt_load_is_refused_before_anything_is_removed(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """The staging drop refuses a delete while a dlt load runs on the dataset, and it came
+    last: the 409 arrived after the search history, the graph and the vectors were gone,
+    leaving a dataset with its rows and no memory."""
+    import importlib
+
+    import cognee
+    import cognee.modules.search.operations as search_operations
+    from cognee.modules.data.methods import get_dataset_data
+    from cognee.tasks.ingestion.exceptions.exceptions import DLTSyncInProgressError
+
+    kind, system_root, _ = backend
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    await _sync_pages([{"id": "1", "title": "Plan", "content": "Still wanted."}])
+    dataset = await _dataset()
+    # The module: the package re-exports its ``datasets`` class under the module's name.
+    datasets_api = importlib.import_module("cognee.api.v1.datasets.datasets")
+    removed = []
+    for module, step in (
+        (search_operations, "delete_dataset_search_history"),
+        (datasets_api, "delete_dataset_nodes_and_edges"),
+    ):
+        real = getattr(module, step)
+
+        async def recorded(*args, _real=real, _step=step, **kwargs):
+            removed.append(_step)
+            return await _real(*args, **kwargs)
+
+        monkeypatch.setattr(module, step, recorded)
+
+    async with await _a_running_load(dataset.id):
+        with pytest.raises(DLTSyncInProgressError):
+            await cognee.forget(dataset=FORGOTTEN_DATASET)
+
+    assert removed == [], "the refused delete had already removed part of the dataset"
+    assert len(await get_dataset_data(dataset.id)) == 1
+    assert await _staging_exists(kind, system_root, dataset.id)
+
+    await cognee.forget(dataset=FORGOTTEN_DATASET)  # the load is over: the same delete
+
+    assert removed == ["delete_dataset_search_history", "delete_dataset_nodes_and_edges"]
+    assert await _dataset() is None
+    assert not await _staging_exists(kind, system_root, dataset.id)
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_last_item_during_a_dlt_load_is_refused_with_the_item_in_place(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """``delete_dataset_if_empty`` deletes the dataset with its last item, staging included:
+    refused before the item is removed, not after."""
+    import cognee
+    from cognee.modules.data.methods import get_dataset_data
+    from cognee.tasks.ingestion.exceptions.exceptions import DLTSyncInProgressError
+
+    kind, system_root, _ = backend
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    await _sync_pages([{"id": "1", "title": "Plan", "content": "The only page."}])
+    dataset = await _dataset()
+    (page,) = await get_dataset_data(dataset.id)
+
+    async with await _a_running_load(dataset.id):
+        with pytest.raises(DLTSyncInProgressError):
+            await cognee.datasets.delete_data(dataset.id, page.id, delete_dataset_if_empty=True)
+
+    assert [item.id for item in await get_dataset_data(dataset.id)] == [page.id]
+
+    receipt = await cognee.datasets.delete_data(dataset.id, page.id, delete_dataset_if_empty=True)
+
+    assert receipt["dataset_deleted"] is True
+    assert not await _staging_exists(kind, system_root, dataset.id)
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_item_that_leaves_the_dataset_is_not_refused_by_a_dlt_load(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Only a delete that removes the dataset drops its staging. One that leaves other
+    items goes through while a load runs, with ``delete_dataset_if_empty`` set too."""
+    import cognee
+    from cognee.modules.data.methods import get_dataset_data
+
+    kind, system_root, _ = backend
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    await _sync_pages(
+        [
+            {"id": "1", "title": "Plan", "content": "Deleted."},
+            {"id": "2", "title": "Notes", "content": "Kept."},
+        ]
+    )
+    dataset = await _dataset()
+    first, second = await get_dataset_data(dataset.id)
+
+    async with await _a_running_load(dataset.id):
+        receipt = await cognee.datasets.delete_data(
+            dataset.id, first.id, delete_dataset_if_empty=True
+        )
+
+    assert receipt["dataset_deleted"] is False
+    assert [item.id for item in await get_dataset_data(dataset.id)] == [second.id]
+    assert await _staging_exists(kind, system_root, dataset.id)
+    await cognee.forget(dataset=FORGOTTEN_DATASET)
