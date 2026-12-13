@@ -334,7 +334,9 @@ apply to them.
 - They are an operation of their own. The indexing starts them in the background and does
   not wait, so they can neither fail nor slow `cognify()`. A script that ends right after
   `cognify()` awaits `cognee.wait_for_background_tasks()`. They run with the server's own
-  LLM configuration, not with an `llm_config` passed to that `cognify()` call.
+  LLM configuration, not with an `llm_config` passed to that `cognify()` call. They
+  cognify only their own lessons: another item of the dataset that is not cognified yet
+  waits for the user's own `cognify()`.
 - The files are the root `CLAUDE.md`, `AGENTS.md` and README, and the `CLAUDE.md` and
   `AGENTS.md` of the repository's own sub-folders. `vendor/` and `third_party/` folders, git
   submodules and files git ignores are not read. A repository the server cloned from a URL

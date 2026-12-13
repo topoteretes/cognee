@@ -377,9 +377,10 @@ async def _store_first_lessons(
         )
     node_set = [SESSION_LEARNINGS_NODE_SET, *scope]
     await add(items, dataset_id=dataset.id, user=user, node_set=node_set)
-    # The repository's row is already indexed, so this run does not reach the code
-    # task again and starts no further first lessons.
-    await cognify(datasets=[dataset.id], user=user)
+    # Only these rows are cognified. Another row of the dataset that is not cognified
+    # yet waits for the user's own cognify(), and the repository's row does not reach
+    # the code task again, which would start further first lessons.
+    await cognify(datasets=[dataset.id], data=[item.data_id for item in items], user=user)
     return stored
 
 

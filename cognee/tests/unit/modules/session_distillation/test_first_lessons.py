@@ -299,6 +299,34 @@ async def test_an_indexed_repository_gets_at_most_twenty_first_lessons_that_pass
 
 
 @pytest.mark.asyncio
+async def test_first_lessons_cognify_only_their_own_rows(monkeypatch):
+    """A document of the dataset that the user has not cognified yet is left for the
+    user's own cognify(), which may use another graph model."""
+    added, cognified = [], []
+
+    async def fake_add(items, **kwargs):
+        added.extend(items)
+
+    async def fake_cognify(**kwargs):
+        cognified.append(kwargs)
+
+    monkeypatch.setattr(importlib.import_module("cognee.api.v1.add"), "add", fake_add)
+    monkeypatch.setattr(importlib.import_module("cognee.api.v1.cognify"), "cognify", fake_cognify)
+    passed = [
+        (FirstLesson(statement=_lesson_for(number), source_file="CLAUDE.md"), [])
+        for number in range(2)
+    ]
+
+    stored = await first_lessons._store_first_lessons(
+        DATASET, USER, "repo-1", PROJECT, passed, {"CLAUDE.md": "hash"}
+    )
+
+    lesson_ids = [item.data_id for item in added]
+    assert [str(lesson_id) for lesson_id in lesson_ids] == [item["data_id"] for item in stored]
+    assert cognified == [{"datasets": [DATASET.id], "data": lesson_ids, "user": USER}]
+
+
+@pytest.mark.asyncio
 async def test_a_run_that_stored_no_lesson_is_recorded_and_not_repeated(
     monkeypatch, tmp_path, engine
 ):
