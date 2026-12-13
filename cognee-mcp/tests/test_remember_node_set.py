@@ -202,7 +202,7 @@ async def test_mcp_tool_forwards_node_set(monkeypatch, background):
     async with Client(server.mcp) as client:
         tools = await client.list_tools()
         tool = next(t for t in tools if t.name == "remember")
-        assert "node_set" in tool.inputSchema["properties"]
+        assert "node_set" in tool.input_schema["properties"]
         result = await client.call_tool(
             "remember", {"data": "hello", "node_set": ["project-a"], "background": background}
         )

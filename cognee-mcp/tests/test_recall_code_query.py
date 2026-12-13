@@ -55,7 +55,7 @@ async def test_recall_rejects_non_dict_code_query():
 async def test_recall_tool_schema_exposes_scope_and_code_query():
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
-    schema = tools["recall"].inputSchema
+    schema = tools["recall"].input_schema
     props = schema.get("properties", {})
     assert "scope" in props
     assert "code_query" in props

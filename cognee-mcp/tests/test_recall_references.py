@@ -220,7 +220,7 @@ async def test_recall_tool_forwards_flag_and_renders_refs(monkeypatch):
 async def test_recall_tool_schema_exposes_include_references():
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
-    props = tools["recall"].inputSchema.get("properties", {})
+    props = tools["recall"].input_schema.get("properties", {})
     assert props["include_references"]["default"] is False
 
 
