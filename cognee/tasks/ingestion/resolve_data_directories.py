@@ -166,7 +166,7 @@ async def resolve_data_directories(
             anon=False,
         )
 
-    from cognee.tasks.code_graph.code_repo import split_repository_spec
+    from cognee.tasks.code_graph.code_repo import refuse_repository_identity, split_repository_spec
 
     for item in data:
         # A repository spec may come wrapped in a DataItem that carries the caller's
@@ -184,6 +184,7 @@ async def resolve_data_directories(
                 branch=branch,
             )
             if repository is not None:
+                refuse_repository_identity(item)
                 resolved_data.extend(repository)
                 continue
 

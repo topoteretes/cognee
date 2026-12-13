@@ -125,3 +125,52 @@ async def test_without_attributes_the_manifest_keeps_its_own_label(tmp_path, llm
     assert manifest.label == "code_repo:shop"
     assert (manifest.external_metadata, manifest.node_set) == (None, None)
     assert (document.label, document.external_metadata) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_repositorys_own_document_passes_a_second_resolve_with_local_paths_refused(
+    tmp_path, monkeypatch
+):
+    """Ingestion resolves a repository's items twice. Its documents (cognee_path) are
+    files cognee produced, never caller specs, so the server-path gate must not see
+    them: an HTTP add of a repository with documents failed on that."""
+    import importlib
+
+    from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+
+    gate = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+    monkeypatch.setattr(gate.settings, "accept_local_file_path", False)
+    readme = tmp_path / "README.md"
+    readme.write_text("# Shop\n")
+    document = DataItem(data=str(readme), cognee_path=True, **ATTRIBUTES)
+
+    assert await resolve_data_directories([document]) == [document]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "identity", [{"data_id": __import__("uuid").uuid4()}, {"system_metadata": {"source": "x"}}]
+)
+async def test_a_wrapped_repository_may_not_set_its_rows_identity(tmp_path, llm_key, identity):
+    """Both would be dropped: the row takes its id and code_repo stamp from the repository."""
+    from cognee.tasks.code_graph.code_repo import resolve_declared_repositories
+    from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+
+    wrapped = DataItem(data=str(_make_project(tmp_path)), **identity)
+    with pytest.raises(ValueError, match="not data_id or system_metadata"):
+        await resolve_data_directories([wrapped])
+    with pytest.raises(ValueError, match="not data_id or system_metadata"):
+        await resolve_declared_repositories([wrapped])
+
+
+@pytest.mark.asyncio
+async def test_a_repositorys_items_resolve_again_unchanged(tmp_path, llm_key):
+    """Ingestion resolves a repository's items a second time: its manifest (with data_id
+    and system_metadata set) and its documents must pass through as they are."""
+    from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+
+    items = await resolve_data_directories(
+        [DataItem(data=str(_make_project(tmp_path)), **ATTRIBUTES)]
+    )
+
+    assert await resolve_data_directories(items) == items

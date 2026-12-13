@@ -280,11 +280,19 @@ def split_repository_spec(item) -> tuple:
     (the HTTP routes wrap each raw_data entry its label and metadata pair with).
     ``attributes`` holds the ones set, for ``resolve_code_repository`` and
     ``repository_document_items`` to put on every row the repository produces. Any
-    other item comes back unchanged with no attributes.
+    other item comes back unchanged with no attributes, among them a ``cognee_path``
+    item: a repository's own document, which ingestion resolves again and is never a
+    spec. A wrapper that turns out to name a repository may not set ``data_id`` or
+    ``system_metadata`` (see ``refuse_repository_identity``).
     """
     from cognee.tasks.ingestion.data_item import DataItem
 
-    if isinstance(item, DataItem) and isinstance(item.data, (str, Path)) and not item.literal_text:
+    if (
+        isinstance(item, DataItem)
+        and isinstance(item.data, (str, Path))
+        and not item.literal_text
+        and not item.cognee_path
+    ):
         attributes = {
             "label": item.label,
             "external_metadata": item.external_metadata,
@@ -292,6 +300,23 @@ def split_repository_spec(item) -> tuple:
         }
         return item.data, {key: value for key, value in attributes.items() if value}
     return item, {}
+
+
+def refuse_repository_identity(item) -> None:
+    """Raise when a DataItem that names a repository sets ``data_id`` or ``system_metadata``.
+
+    A repository's row takes its id and its ``code_repo`` stamp from the repository
+    itself, so either would be dropped without a word. Called once an item is known
+    to be a repository: cognee's own items (a manifest, with both set) are not specs.
+    """
+    from cognee.tasks.ingestion.data_item import DataItem
+
+    if isinstance(item, DataItem) and (item.data_id is not None or item.system_metadata):
+        raise ValueError(
+            "A repository spec's DataItem may carry a label, external_metadata and "
+            "node_set, not data_id or system_metadata: a repository's row takes its id "
+            "and metadata from the repository."
+        )
 
 
 def repository_document_items(document_paths: list, attributes: dict | None = None) -> list:
@@ -525,7 +550,10 @@ async def resolve_declared_repositories(
     Returns the manifest items, each followed by its repository's documents, in
     input order.
     """
-    wrapped = [split_repository_spec(item) for item in (data if isinstance(data, list) else [data])]
+    given = data if isinstance(data, list) else [data]
+    for item in given:
+        refuse_repository_identity(item)
+    wrapped = [split_repository_spec(item) for item in given]
     items = [spec for spec, _attributes in wrapped]
     non_specs = [item for item in items if not isinstance(item, (str, Path))]
     if non_specs or not items:
