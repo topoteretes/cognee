@@ -171,3 +171,5 @@ def test_the_processing_status_route_counts_the_cognify_stamps(monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()["pending"] == 0
     assert processing.await_args.kwargs["pipeline_name"] == "cognify_pipeline"
+    # A repository built before SDK-793 is stamped under the old name only.
+    assert processing.await_args.kwargs["legacy_pipeline_name"] == "code_graph_pipeline"

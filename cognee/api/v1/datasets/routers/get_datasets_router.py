@@ -1471,8 +1471,12 @@ def get_datasets_router() -> APIRouter:
             )
 
         try:
+            resolved = status_pipeline_name(pipeline)
+            # A repository built before SDK-793 is stamped under the old name only.
             return await get_dataset_processing_status(
-                dataset[0].id, pipeline_name=status_pipeline_name(pipeline)
+                dataset[0].id,
+                pipeline_name=resolved,
+                legacy_pipeline_name=pipeline if resolved != pipeline else None,
             )
         except CogneeApiError:
             raise
