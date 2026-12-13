@@ -369,6 +369,11 @@ async def run_memory_pipelines(
     user, datasets = await resolve_authorized_user_datasets(
         cognify_params.get("datasets"), cognify_params.get("user")
     )
+    # Before the first dataset's chain: each chain's run_pipeline sees one dataset
+    # only, and would refuse a reserved run after the datasets before it had run.
+    reserved_run = cognify_params.get("reserved_run")
+    if reserved_run is not None:
+        reserved_run.require_only_dataset(datasets)
 
     # As in run_pipeline: a failed after-run hook of a completed run lets the
     # remaining datasets run, and one AfterRunHookError names them all.

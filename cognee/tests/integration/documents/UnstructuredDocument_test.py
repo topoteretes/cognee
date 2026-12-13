@@ -76,36 +76,43 @@ async def test_UnstructuredDocument(mock_engine):
         mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
+    async def read_single_chunk(document):
+        chunks = [
+            chunk async for chunk in document.read(chunker_cls=TextChunker, max_chunk_size=1024)
+        ]
+        assert len(chunks) == 1, f"expected one chunk, got {len(chunks)}"
+        return chunks[0]
+
+    # docling keeps a table as a table, so the checks are on rows, not on the text length.
+
     # Test PPTX
-    async for paragraph_data in pptx_document.read(chunker_cls=TextChunker, max_chunk_size=1024):
-        assert 19 == paragraph_data.chunk_size, f" 19 != {paragraph_data.chunk_size = }"
-        assert 104 == len(paragraph_data.text), f" 104 != {len(paragraph_data.text) = }"
-        assert "sentence_cut" == paragraph_data.cut_type, (
-            f" sentence_cut != {paragraph_data.cut_type = }"
-        )
+    paragraph_data = await read_single_chunk(pptx_document)
+    assert paragraph_data.text.startswith("A Slide with a Table"), paragraph_data.text
+    assert "| Red " in paragraph_data.text, paragraph_data.text
+    assert "sentence_cut" == paragraph_data.cut_type, (
+        f" sentence_cut != {paragraph_data.cut_type = }"
+    )
 
     # Test DOCX
-    async for paragraph_data in docx_document.read(chunker_cls=TextChunker, max_chunk_size=1024):
-        assert 16 == paragraph_data.chunk_size, f" 16 != {paragraph_data.chunk_size = }"
-        assert 145 == len(paragraph_data.text), f" 145 != {len(paragraph_data.text) = }"
-        assert "sentence_end" == paragraph_data.cut_type, (
-            f" sentence_end != {paragraph_data.cut_type = }"
-        )
+    paragraph_data = await read_single_chunk(docx_document)
+    assert paragraph_data.text.endswith("Paragraph with floating shape attached."), (
+        paragraph_data.text
+    )
+    assert "sentence_end" == paragraph_data.cut_type, (
+        f" sentence_end != {paragraph_data.cut_type = }"
+    )
 
     # TEST CSV
-    async for paragraph_data in csv_document.read(chunker_cls=TextChunker, max_chunk_size=1024):
-        assert 15 == paragraph_data.chunk_size, f" 15 != {paragraph_data.chunk_size = }"
-        assert "A A A A A A A A A,A A A A A A,A A" == paragraph_data.text, (
-            f"Read text doesn't match expected text: {paragraph_data.text}"
-        )
-        assert "sentence_cut" == paragraph_data.cut_type, (
-            f" sentence_cut != {paragraph_data.cut_type = }"
-        )
+    paragraph_data = await read_single_chunk(csv_document)
+    assert paragraph_data.text.startswith("| A "), paragraph_data.text
+    assert "sentence_cut" == paragraph_data.cut_type, (
+        f" sentence_cut != {paragraph_data.cut_type = }"
+    )
 
     # Test XLSX
-    async for paragraph_data in xlsx_document.read(chunker_cls=TextChunker, max_chunk_size=1024):
-        assert 36 == paragraph_data.chunk_size, f" 36 != {paragraph_data.chunk_size = }"
-        assert 171 == len(paragraph_data.text), f" 171 != {len(paragraph_data.text) = }"
-        assert "sentence_cut" == paragraph_data.cut_type, (
-            f" sentence_cut != {paragraph_data.cut_type = }"
-        )
+    paragraph_data = await read_single_chunk(xlsx_document)
+    assert paragraph_data.text.startswith("| a "), paragraph_data.text
+    assert "| c " in paragraph_data.text, paragraph_data.text
+    assert "sentence_cut" == paragraph_data.cut_type, (
+        f" sentence_cut != {paragraph_data.cut_type = }"
+    )

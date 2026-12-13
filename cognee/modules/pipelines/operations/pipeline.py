@@ -36,6 +36,7 @@ from cognee.modules.pipelines.layers.setup_and_check_environment import (
     setup_and_check_environment,
 )
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.pipelines.operations.run_tasks import run_tasks
 from cognee.modules.pipelines.tasks.task import Task, pipeline_needs_llm
 from cognee.modules.users.models import User
@@ -94,6 +95,7 @@ async def run_pipeline(
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     before_run: Callable[[list, Dataset], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
 ):
     """Run ``tasks`` over each authorized dataset and yield its ``PipelineRunInfo`` events.
 
@@ -138,7 +140,12 @@ async def run_pipeline(
 
     ``data_item_executor`` may run this call's data items in other processes
     (see ``cognee.modules.pipelines.execution``). It applies to this call only
-    and comes before an executor registered for the process."""
+    and comes before an executor registered for the process.
+
+    ``reserved_run`` is a run recorded as started before this call
+    (``reserve_pipeline_run``), which the dataset's run continues instead of starting
+    its own (see ``run_tasks``). The call must cover that run's dataset and no other,
+    or it raises ``ValueError`` before any dataset runs."""
     if tasks is None:
         raise ValueError(
             "run_pipeline requires tasks: a task list or a per-item task resolver callable"
@@ -154,6 +161,8 @@ async def run_pipeline(
     )
 
     user, authorized_datasets = await resolve_authorized_user_datasets(datasets, user)
+    if reserved_run is not None:
+        reserved_run.require_only_dataset(authorized_datasets)
 
     # TODO: If multiple datasets are provided, we currently run them sequentially to avoid overwhelming the system with too many concurrent pipeline runs.
     #       In the future, we could consider adding concurrency here with proper resource management and limits.
@@ -176,6 +185,7 @@ async def run_pipeline(
             after_items_ran=after_items_ran,
             before_run=before_run,
             data_item_executor=data_item_executor,
+            reserved_run=reserved_run,
         )
         run_completed = False
         try:
@@ -214,6 +224,7 @@ async def run_pipeline_per_dataset(
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     before_run: Callable[[list, Dataset], Awaitable[None]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
 ):
     """Run one dataset's pipeline under its dataset lock and yield its run events.
 
@@ -269,6 +280,7 @@ async def run_pipeline_per_dataset(
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
             data_item_executor=data_item_executor,
+            reserved_run=reserved_run,
         )
 
         async with aclosing(pipeline_run):
