@@ -132,7 +132,8 @@ def get_add_router() -> APIRouter:
             description=(
                 CODEGRAPH_CONFIG_DESCRIPTION + " add() reads the first three. With "
                 "'treat_as_repository' the call takes repository specs in 'raw_data' and "
-                "no file uploads, labels or external_metadata."
+                "no file uploads; labels and external_metadata pair with the specs and "
+                "apply to every record a repository produces."
             ),
         ),
         user: User = Depends(get_authenticated_user),
@@ -176,6 +177,8 @@ def get_add_router() -> APIRouter:
                  `repo_credentials` (a token for private repository URLs) and
                  `treat_as_repository` (every raw_data entry is a repository path or git
                  URL, also where none is detected: an ssh remote, a forge URL without .git).
+                 A repository's label and external_metadata apply to its manifest and to
+                 each of its document records.
         - **dlt_config** (Optional[str]): JSON object of options for table sources (CSV
                  files and database connection strings), e.g. {"primary_key": "id"}.
                  An unknown key is rejected with 400.
@@ -236,14 +239,15 @@ def get_add_router() -> APIRouter:
         # empty entries — Swagger UI submits untouched array items as "".
         raw_items = [item.strip() for item in (raw_data or []) if item and item.strip()]
         code_options = parse_codegraph_config(codegraph_config)
-        if code_options.get("treat_as_repository") and (data or labels or external_metadata):
-            # Declared repositories are specs, not uploads, and each becomes one
-            # manifest record the positional labels could not be paired with.
+        if code_options.get("treat_as_repository") and data:
+            # Declared repositories are specs, not uploads. Labels and metadata pair
+            # with the specs like any other entries, and each repository gives its
+            # pair to every record it produces.
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
                     "codegraph_config 'treat_as_repository' takes repository paths or git "
-                    "URLs via 'raw_data': no file uploads, labels or external_metadata."
+                    "URLs via 'raw_data': no file uploads."
                 ),
             )
         data = [*(data or []), *raw_items]

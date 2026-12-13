@@ -107,18 +107,76 @@ def test_an_invalid_config_is_a_400_before_anything_runs(client, route, value, m
     remember.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("fields", "files"),
-    [({"raw_data": [REPO]}, [UPLOAD]), ({"raw_data": [REPO], "labels": '["code"]'}, None)],
-    ids=["upload", "labels"],
-)
-def test_add_takes_declared_repositories_as_specs_only(client, fields, files):
+def test_add_takes_declared_repositories_as_specs_not_uploads(client):
     with patch.object(add_pkg, "add", new_callable=AsyncMock) as add:
-        response = client.post("/api/v1/add", data=_form(CODE_ONLY, **fields), files=files)
+        response = client.post(
+            "/api/v1/add", data=_form(CODE_ONLY, raw_data=[REPO]), files=[UPLOAD]
+        )
 
     assert response.status_code == 400, response.text
     assert "'treat_as_repository' takes repository paths or git URLs" in response.json()["detail"]
     add.assert_not_called()
+
+
+def _labelled_specs(call) -> list:
+    return [(item.data, item.label, item.external_metadata) for item in call]
+
+
+LABELLED = {
+    "raw_data": [REPO, "https://github.com/org/other"],
+    "labels": '["payments", ""]',
+    "external_metadata": '[{"owner": "team-a"}, {"owner": "team-b"}]',
+}
+EXPECTED = [
+    (REPO, "payments", {"owner": "team-a"}),
+    ("https://github.com/org/other", None, {"owner": "team-b"}),
+]
+
+
+def test_add_pairs_labels_and_metadata_with_declared_repositories(client):
+    """Each spec carries its own pair; add() gives it to every record the repository produces."""
+    with patch.object(add_pkg, "add", new_callable=AsyncMock, return_value=_run()) as add:
+        response = client.post("/api/v1/add", data=_form(CODE_ONLY, **LABELLED))
+
+    assert response.status_code == 200, response.text
+    assert _labelled_specs(add.call_args.args[0]) == EXPECTED
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"codegraph_config": json.dumps(CODE_ONLY)},
+        {"content_type": "code"},
+    ],
+    ids=["treat_as_repository", "content_type_code"],
+)
+def test_remember_pairs_labels_and_metadata_with_declared_repositories(client, fields):
+    with patch.object(
+        remember_pkg, "remember", new_callable=AsyncMock, return_value=_remembered()
+    ) as remember:
+        response = client.post(
+            "/api/v1/remember", data={"datasetName": "repos", **fields, **LABELLED}
+        )
+
+    assert response.status_code == 200, response.text
+    assert _labelled_specs(remember.call_args.args[0]) == EXPECTED
+
+
+def test_remember_still_needs_one_label_per_declared_repository(client):
+    """A partial list is ambiguous. The error is a 400 under the app's global handler,
+    which this test app does not install."""
+    from cognee.tasks.ingestion.exceptions import LabelCountMismatchError
+
+    with (
+        patch.object(remember_pkg, "remember", new_callable=AsyncMock) as remember,
+        pytest.raises(LabelCountMismatchError),
+    ):
+        client.post(
+            "/api/v1/remember",
+            data=_form(CODE_ONLY, raw_data=[REPO, REPO + "2"], labels='["only-one"]'),
+        )
+
+    remember.assert_not_called()
 
 
 # ── remember ────────────────────────────────────────────────────────────────

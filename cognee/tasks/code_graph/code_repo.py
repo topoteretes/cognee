@@ -272,6 +272,37 @@ def build_repo_manifest(directory: Path, covered: list[Path]) -> str:
     )
 
 
+def split_repository_spec(item) -> tuple:
+    """A repository spec and the attributes its caller gave it: ``(spec, attributes)``.
+
+    A spec is a path or a URL string, given plain or wrapped in a ``DataItem``; the
+    wrapper is how a label, external_metadata or node_set is given for a repository
+    (the HTTP routes wrap each raw_data entry its label and metadata pair with).
+    ``attributes`` holds the ones set, for ``resolve_code_repository`` and
+    ``repository_document_items`` to put on every row the repository produces. Any
+    other item comes back unchanged with no attributes.
+    """
+    from cognee.tasks.ingestion.data_item import DataItem
+
+    if isinstance(item, DataItem) and isinstance(item.data, (str, Path)) and not item.literal_text:
+        attributes = {
+            "label": item.label,
+            "external_metadata": item.external_metadata,
+            "node_set": item.node_set,
+        }
+        return item.data, {key: value for key, value in attributes.items() if value}
+    return item, {}
+
+
+def repository_document_items(document_paths: list, attributes: dict | None = None) -> list:
+    """The DataItems of a repository's document files, carrying the repository's attributes."""
+    from cognee.tasks.ingestion.data_item import DataItem
+
+    return [
+        DataItem(data=str(path), cognee_path=True, **(attributes or {})) for path in document_paths
+    ]
+
+
 async def resolve_code_repository(
     directory: Path,
     user=None,
@@ -279,6 +310,7 @@ async def resolve_code_repository(
     source_url: str | None = None,
     include_documents: bool = True,
     identity: Path | None = None,
+    attributes: dict | None = None,
 ):
     """Build the repo-level DataItem (and the document file list) for a project.
 
@@ -290,7 +322,9 @@ async def resolve_code_repository(
     With a pinned id and a dataset, the stored row's add stamp is cleared so
     the re-add reaches ingestion's content comparison (see the reset below).
     ``source_url`` (credential-free) records where a cloned repository came
-    from as ``system_metadata["repo_url"]``.
+    from as ``system_metadata["repo_url"]``. ``attributes`` (``split_repository_spec``)
+    are the label, external_metadata and node_set the caller gave the repository; the
+    manifest carries them, and ``repository_document_items`` gives them to the documents.
 
     Without an LLM API key, the project's document files are excluded (logged)
     instead of emitted: their routes need an LLM (images transcribe at add
@@ -353,9 +387,12 @@ async def resolve_code_repository(
     if source_url is not None:
         system_metadata["repo_url"] = source_url
 
+    attributes = attributes or {}
     manifest_item = DataItem(
         data=manifest_text,
-        label=f"code_repo:{directory.name}",
+        label=attributes.get("label") or f"code_repo:{directory.name}",
+        external_metadata=attributes.get("external_metadata"),
+        node_set=attributes.get("node_set"),
         system_metadata=system_metadata,
         data_id=data_id,
     )
@@ -385,6 +422,7 @@ async def resolve_code_repository_url(
     credentials: str | None = None,
     include_documents: bool = True,
     branch: str | None = None,
+    attributes: dict | None = None,
 ):
     """Clone a hosted repository URL and build its repo-level DataItem.
 
@@ -420,6 +458,7 @@ async def resolve_code_repository_url(
         # existing rows keep their ids, and branches of one URL share the row, since
         # their code graphs share the repository's node ids.
         identity=clone_dir(source_url),
+        attributes=attributes,
     )
 
 
@@ -488,12 +527,13 @@ async def resolve_declared_repositories(
     """
     from cognee.tasks.ingestion.data_item import DataItem
 
-    items = data if isinstance(data, list) else [data]
+    wrapped = [split_repository_spec(item) for item in (data if isinstance(data, list) else [data])]
+    items = [spec for spec, _attributes in wrapped]
     non_specs = [item for item in items if not isinstance(item, (str, Path))]
     if non_specs or not items:
         raise ValueError(
             "codegraph_config treat_as_repository expects repository paths or git URLs as "
-            "data (one spec or a list of them); got "
+            "data (one spec or a list of them, each plain or in a DataItem); got "
             f"{', '.join(sorted({type(item).__name__ for item in non_specs})) or 'nothing'}. "
             "Drop treat_as_repository to ingest file uploads or text normally."
         )
@@ -522,7 +562,7 @@ async def resolve_declared_repositories(
             )
 
     resolved = []
-    for item in items:
+    for item, attributes in wrapped:
         repo_path = await resolve_repo_source(
             item, clones_dir=_clones_dir_for(user), credentials=credentials, branch=branch
         )
@@ -536,9 +576,10 @@ async def resolve_declared_repositories(
             source_url=source_url,
             include_documents=include_documents,
             identity=clone_dir(source_url) if source_url is not None else None,
+            attributes=attributes,
         )
         resolved.append(manifest_item)
-        resolved.extend(DataItem(data=str(path), cognee_path=True) for path in document_paths)
+        resolved.extend(repository_document_items(document_paths, attributes))
     return resolved
 
 

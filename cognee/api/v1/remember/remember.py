@@ -303,7 +303,7 @@ async def _remember_repositories(
     from cognee.modules.integrations.sync_progress import report_sync_progress
     from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
     from cognee.tasks.code_graph.cluster import code_repo_path
-    from cognee.tasks.code_graph.code_repo import is_code_repo_sourced
+    from cognee.tasks.code_graph.code_repo import is_code_repo_sourced, split_repository_spec
     from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError, redact_repo_spec
 
     # A code-only add makes no LLM or embedding call, so it must not demand a key;
@@ -326,7 +326,7 @@ async def _remember_repositories(
         # repository's row was stored still reports that row's id.
         item: dict[str, Any] = {
             "kind": CODE_REPOSITORY_ITEM_KIND,
-            "source": redact_repo_spec(spec),
+            "source": redact_repo_spec(split_repository_spec(spec)[0]),
         }
         result.items.append(item)
         try:
@@ -2131,22 +2131,30 @@ async def _remember_inner(
             "to remember() directly."
         )
     if declared_repositories:
-        repo_specs = data if isinstance(data, list) else [data]
-        if not repo_specs or not all(isinstance(spec, (str, Path)) for spec in repo_specs):
-            raise ValueError(
-                "codegraph_config treat_as_repository (content_type='code') expects a "
-                "repository path or git URL (or a list of them) as data."
-            )
-        from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
+        from cognee.tasks.code_graph.code_repo import (
+            require_access_for_declared_repositories,
+            split_repository_spec,
+        )
         from cognee.tasks.code_graph.resolve_repo import is_remote_repo
 
+        # Each spec plain, or in a DataItem carrying the label, external_metadata
+        # and node_set for that repository.
+        repo_specs = data if isinstance(data, list) else [data]
+        bare_specs = [split_repository_spec(spec)[0] for spec in repo_specs]
+        if not bare_specs or not all(isinstance(spec, (str, Path)) for spec in bare_specs):
+            raise ValueError(
+                "codegraph_config treat_as_repository (content_type='code') expects a "
+                "repository path or git URL (or a list of them, each plain or in a "
+                "DataItem) as data."
+            )
+
         # Before the dataset is resolved below, so a refused local path creates none.
-        require_access_for_declared_repositories(repo_specs)
+        require_access_for_declared_repositories(bare_specs)
 
         # Before any clone starts, and before run_in_background hands the clones to a
         # task: a refusal there would reach only the log, not the caller. ssh remotes
         # are not URLs to the check every other input takes below.
-        if any(is_remote_repo(spec) for spec in repo_specs):
+        if any(is_remote_repo(spec) for spec in bare_specs):
             from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
             from cognee.tasks.web_scraper.ssrf_protection import (
                 SSRFProtectionError,

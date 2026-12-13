@@ -154,8 +154,9 @@ def get_remember_router() -> APIRouter:
                 "equivalently (it is what Swagger UI sends when you type a JSON array "
                 "here), so labels cannot contain commas unless the client sends real "
                 "JSON. Stored on each file's data record and returned when listing "
-                "dataset data. Only supported for normal ingestion — rejected when combined "
-                "with session_id or content_type."
+                "dataset data. A declared repository (content_type='code' or "
+                "'treat_as_repository') pairs it with its raw_data entry and gives it to "
+                "every record it produces. Rejected with session_id or any other content_type."
             ),
         ),
         external_metadata: str | None = Form(
@@ -167,8 +168,8 @@ def get_remember_router() -> APIRouter:
                 "the Nth entry applies to the Nth uploaded file (null or {} skips that "
                 "file), and one entry per file is required when any is given. Merged into "
                 "the file's stored external_metadata (your keys win over loader-derived "
-                "ones; 'node_set' is reserved). Only supported for normal ingestion — "
-                "rejected when combined with session_id or content_type."
+                "ones; 'node_set' is reserved). Declared repositories pair it like labels. "
+                "Rejected with session_id or any other content_type."
             ),
         ),
         datasetName: str | None = Form(
@@ -347,12 +348,14 @@ def get_remember_router() -> APIRouter:
         - **labels** (Optional[str]): JSON array of per-file labels, e.g.
           ["finance", "people", ""], paired positionally with the uploaded files (one
           entry per file; an empty entry skips that file). Stored on each file's data
-          record. Normal ingestion only — rejected with session_id or content_type.
+          record. A declared repository (content_type='code' or `treat_as_repository`)
+          pairs it with its raw_data entry and gives it to every record it produces.
+          Rejected with session_id or any other content_type.
         - **external_metadata** (Optional[str]): JSON array of per-file metadata objects,
           e.g. [{"source": "crm"}, null], paired positionally with the uploaded files
           (one entry per file; null or {} skips that file). Merged into each file's
-          stored external_metadata. Normal ingestion only — rejected with session_id
-          or content_type.
+          stored external_metadata. Declared repositories pair it like labels.
+          Rejected with session_id or any other content_type.
         - **datasetName** (Optional[str]): Name of the target dataset.
         - **datasetId** (Optional[UUID]): UUID of an existing dataset.
         - **session_id** (Optional[str]): Session to attribute this memory to. When set,
@@ -471,18 +474,18 @@ def get_remember_router() -> APIRouter:
         parsed_labels = parse_labels(labels)
         parsed_metadata = parse_external_metadata(external_metadata)
 
-        # Labels and metadata live on the Data records that normal add+cognify
-        # ingestion creates. The session-cache, skills, and archive paths never
-        # create those records, so they would be silently dropped — reject
-        # instead.
+        # Labels and metadata live on the Data records that add+cognify ingestion
+        # creates, declared repositories included (content_type='code'). The
+        # session-cache, skills, and archive paths never create those records, so
+        # they would be silently dropped — reject instead.
         if (any(parsed_labels or []) or any(entry for entry in (parsed_metadata or []))) and (
-            session_id or content_type
+            session_id or (content_type and content_type != "code")
         ):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "labels and external_metadata are only supported for normal ingestion — "
-                    "remove session_id and content_type to use them."
+                    "labels and external_metadata are only supported for normal ingestion "
+                    "and declared repositories — remove session_id and content_type to use them."
                 ),
             )
 
@@ -503,7 +506,9 @@ def get_remember_router() -> APIRouter:
         # Labels and metadata ride on DataItems, which ingestion unwraps to
         # store them on each file's Data record. A count mismatch raises a
         # CogneeApiError (400), returned by the global handler.
-        data = pair_labels_with_data(data, parsed_labels, parsed_metadata)
+        # Declared repositories pair theirs with the specs, below.
+        if not declares_repositories:
+            data = pair_labels_with_data(data, parsed_labels, parsed_metadata)
 
         if content_type == "cogx-archive":
             if not data:
@@ -555,8 +560,7 @@ def get_remember_router() -> APIRouter:
                     ),
                 )
             # The raw_data entries are the repository specs.
-            repo_specs = raw_items
-            if not repo_specs:
+            if not raw_items:
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -575,7 +579,7 @@ def get_remember_router() -> APIRouter:
             # a server that disables local file ingestion must not hand out a
             # read-any-directory primitive through this route either.
             if not local_file_paths_accepted() and any(
-                not is_remote_repo(spec) for spec in repo_specs
+                not is_remote_repo(spec) for spec in raw_items
             ):
                 raise HTTPException(
                     status_code=400,
@@ -584,6 +588,9 @@ def get_remember_router() -> APIRouter:
                         "(set ACCEPT_LOCAL_FILE_PATH=true to allow them) — pass a git URL instead."
                     ),
                 )
+            # Each spec carries its own label and metadata, which go on every record
+            # its repository produces. A count mismatch raises a CogneeApiError (400).
+            repo_specs = pair_labels_with_data(raw_items, parsed_labels, parsed_metadata)
 
         # After the field-specific checks above, so a misused code-only field
         # is reported as such rather than as "nothing to ingest".
