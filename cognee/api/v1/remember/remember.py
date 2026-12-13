@@ -270,8 +270,16 @@ async def _remember_repositories(
     add_kwargs: dict,
     cognify_kwargs: dict,
     isolate_failures: bool,
+    add_runs: list[ReservedPipelineRun],
+    cognify_run: ReservedPipelineRun,
 ) -> None:
     """Add each declared repository, then build the ones stored in one pipeline run.
+
+    ``add_runs`` (one per spec, in order) and ``cognify_run`` are the runs
+    ``remember()`` reserved before it answered: each add and the build continue
+    theirs. A run that is never reached (a repository that failed before its add
+    ran, a build with nothing stored) is closed here as not started, so none is
+    left showing as in progress.
 
     What ``codegraph_config={"treat_as_repository": True}`` runs (and so
     ``content_type="code"``): ``add()`` stores each repository's manifest row,
@@ -327,6 +335,7 @@ async def _remember_repositories(
                 dataset_name=dataset_name,
                 dataset_id=dataset_id,
                 skip_connection_test=skip_connection_test,
+                reserved_run=add_runs[position - 1],
                 **add_kwargs,
             )
             # With RAISE_INCREMENTAL_LOADING_ERRORS=false a failed ingest returns
@@ -361,6 +370,7 @@ async def _remember_repositories(
             # Specs can embed URL credentials: never log spec-derived values.
             logger.exception("Code repository %d of %d could not be added", position, len(specs))
             fail(item, error)
+            await fail_unstarted_runs([add_runs[position - 1]], error)
         await report_sync_progress(
             phase="processing",
             completed=position,
@@ -377,6 +387,7 @@ async def _remember_repositories(
                     datasets=[dataset_id],
                     data=data_ids,
                     run_in_background=False,
+                    reserved_run=cognify_run,
                     **cognify_kwargs,
                 )
             except AfterRunHookError as error:
@@ -399,6 +410,12 @@ async def _remember_repositories(
             logger.exception("The build of %d code repositories failed", len(stored))
             for item in stored:
                 fail(item, error)
+            await fail_unstarted_runs([cognify_run], error)
+    else:
+        await fail_unstarted_runs(
+            [cognify_run],
+            CodeRepositoryError(message="No code repository was stored, so none was built."),
+        )
 
     errored_items = [entry for entry in result.items if entry.get("status") == "errored"]
     result.items_processed = len(result.items) - len(errored_items)
@@ -2491,14 +2508,17 @@ async def _remember_inner(
         _, dataset = await resolve_authorized_user_dataset(
             dataset_name=dataset_name, dataset_id=dataset_id, user=user
         )
+        # Declared repositories are added one call per repository, so each gets an
+        # add run of its own; the build that follows is one cognify run.
+        add_count = len(repo_specs) if declared_repositories else 1
         reserved_runs: list[ReservedPipelineRun] = []
         try:
-            for pipeline_name in (ADD_PIPELINE_NAME, COGNIFY_PIPELINE_NAME):
+            for pipeline_name in [ADD_PIPELINE_NAME] * add_count + [COGNIFY_PIPELINE_NAME]:
                 reserved_runs.append(await reserve_pipeline_run(pipeline_name, dataset.id, user))
         except BaseException as error:
             await fail_unstarted_runs(reserved_runs, error)
             raise
-        add_run, cognify_run = reserved_runs
+        *add_runs, cognify_run = reserved_runs
 
         result = RememberResult(
             status="running",
@@ -2569,6 +2589,8 @@ async def _remember_inner(
                 # asks for failures on the result: either way one failing
                 # repository must not stop the rest.
                 isolate_failures=run_in_background or not raise_on_error,
+                add_runs=add_runs,
+                cognify_run=cognify_run,
             )
             # Declared repositories without their documents store no chunks,
             # entities or sessions, so the improve stages have nothing to enrich.
@@ -2584,7 +2606,7 @@ async def _remember_inner(
                 data=data,
                 dataset_name=dataset_name,
                 dataset_id=dataset_id,
-                reserved_run=add_run,
+                reserved_run=add_runs[0],
                 **shared_kwargs,
                 **add_kwargs,
             )

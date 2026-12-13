@@ -24,7 +24,7 @@ from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunErrored
 from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
 
-pytestmark = pytest.mark.usefixtures("stub_dataset_context")
+pytestmark = pytest.mark.usefixtures("stub_dataset_context", "stub_run_reservation")
 
 remember_module = importlib.import_module("cognee.api.v1.remember.remember")
 debounce_module = importlib.import_module("cognee.api.v1.remember.auto_improve_debounce")
