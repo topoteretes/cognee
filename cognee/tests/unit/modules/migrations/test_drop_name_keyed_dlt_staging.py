@@ -149,9 +149,12 @@ async def test_on_postgres_the_database_of_the_datasets_name_is_dropped(staging,
     monkeypatch.setattr(relational, "get_relational_config", lambda: config)
     drop = AsyncMock()
     monkeypatch.setattr(admin, "drop_pg_database_if_exists", drop)
+    exists = AsyncMock(return_value=True)
+    monkeypatch.setattr(migration, "_staging_database_exists", exists)
 
     await _migrate(monkeypatch, ["main_dataset"])
 
+    exists.assert_awaited_once_with("dlt_database_main_dataset")
     drop.assert_awaited_once_with(
         db_name="dlt_database_main_dataset",
         host="db",
@@ -160,6 +163,26 @@ async def test_on_postgres_the_database_of_the_datasets_name_is_dropped(staging,
         password="secret",
     )
     assert _names(staging / "pipelines") == KEPT_PIPELINES
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_a_dataset_without_staging_opens_no_maintenance_connection(
+    staging, monkeypatch
+):
+    """Dropping connects to the server's ``postgres`` database, which a role or pooler
+    limited to cognee's own database cannot open. A dataset that never staged through dlt
+    failed the entry there, and a failed entry stops every write to the dataset."""
+    config = SimpleNamespace(
+        db_provider="postgres", db_host="db", db_port=5432, db_username="u", db_password="p"
+    )
+    monkeypatch.setattr(relational, "get_relational_config", lambda: config)
+    drop = AsyncMock(side_effect=PermissionError('permission denied for database "postgres"'))
+    monkeypatch.setattr(admin, "drop_pg_database_if_exists", drop)
+    monkeypatch.setattr(migration, "_staging_database_exists", AsyncMock(return_value=False))
+
+    await _migrate(monkeypatch, ["main_dataset"])
+
+    drop.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -172,6 +195,7 @@ async def test_a_database_that_cannot_be_dropped_fails_the_entry(staging, monkey
     monkeypatch.setattr(
         admin, "drop_pg_database_if_exists", AsyncMock(side_effect=OSError("database in use"))
     )
+    monkeypatch.setattr(migration, "_staging_database_exists", AsyncMock(return_value=True))
 
     with pytest.raises(OSError):
         await _migrate(monkeypatch, ["main_dataset"])

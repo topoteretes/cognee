@@ -18,10 +18,7 @@ from cognee.tasks.ingestion.dlt_utils import (
     UNSCOPED_PIPELINE_NAME,
     pipeline_name_for_scope,
 )
-from cognee.tasks.ingestion.exceptions.exceptions import (
-    DLTSyncInProgressError,
-    InvalidDLTArgumentError,
-)
+from cognee.tasks.ingestion.exceptions.exceptions import InvalidDLTArgumentError
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
 
@@ -139,12 +136,11 @@ async def test_a_drop_never_waits_for_another_datasets_csv_or_database_load(
 
 
 @pytest.mark.asyncio
-async def test_a_drop_during_a_run_on_its_dataset_is_refused_at_once(
-    staging, tmp_path, monkeypatch
-):
-    """A connector run holds its dataset's staging lock for the whole walk, and a delete
-    holds the dataset's lock and queue slot: the drop does not queue behind the run. It
-    deletes nothing, and goes through once the run is over."""
+async def test_a_drop_during_a_run_on_its_dataset_waits_for_the_run(staging, tmp_path, monkeypatch):
+    """A run holds its dataset's staging lock for the whole walk. The drop queues behind
+    it, deletes nothing meanwhile and holds no pipeline lock, so CSV and database loads
+    into other datasets go on (second review of #6683), and goes through once the run
+    is over."""
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
     await ingest.ingest_dlt_source(
         _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
@@ -152,19 +148,128 @@ async def test_a_drop_during_a_run_on_its_dataset_is_refused_at_once(
     staged = sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert staged
 
+    async def csv_load_elsewhere():
+        async with ingest._staging(UNSCOPED_PIPELINE_NAME, f"dlt_database_{BOB.hex}"):
+            pass
+
     async with ingest._staging("ingest_dlt_a", f"dlt_database_{ALICE.hex}"):  # a connector run
-        with pytest.raises(DLTSyncInProgressError) as refused:
-            await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+        dropping = asyncio.create_task(ingest.drop_dlt_dataset(ALICE))
+        await asyncio.sleep(0.05)  # the drop is queued on the busy dataset
+
+        assert not dropping.done()
+        assert sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*")) == staged
+        await asyncio.wait_for(csv_load_elsewhere(), timeout=1)
         # Another dataset's drop is not held up by this run.
         await asyncio.wait_for(ingest.drop_dlt_dataset(BOB), timeout=5)
 
-    assert refused.value.status_code == 409
-    assert sorted(path.name for path in tmp_path.glob(f"dlt_database_{ALICE.hex}*")) == staged
-
-    await ingest.drop_dlt_dataset(ALICE)
+    await asyncio.wait_for(dropping, timeout=5)
 
     assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert not ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}").locked()
+
+
+@pytest.mark.asyncio
+async def test_a_claim_waits_for_a_run_and_holds_the_staging_until_it_ends(
+    staging, tmp_path, monkeypatch
+):
+    """A delete claims the staging before it removes anything: it queues behind a run, and
+    once in, the drop at the end of the delete runs in the claim and no run can start
+    until the delete is over."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    await ingest.ingest_dlt_source(
+        _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+    )
+    alice_staging = ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}")
+    claimed = asyncio.Event()
+
+    async def a_delete():
+        async with ingest.claim_dlt_staging(ALICE):
+            claimed.set()
+            await asyncio.wait_for(ingest.drop_dlt_dataset(ALICE), timeout=5)
+            assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+            assert alice_staging.locked(), "the drop released the delete's claim"
+            async with ingest.claim_dlt_staging(BOB):  # another dataset is not held up
+                pass
+
+    async with ingest._staging("ingest_dlt_a", f"dlt_database_{ALICE.hex}"):  # a connector run
+        deleting = asyncio.create_task(a_delete())
+        await asyncio.sleep(0.05)
+        assert not claimed.is_set(), "the claim was given during a run"
+        assert list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
+
+    await asyncio.wait_for(deleting, timeout=5)
+
+    assert claimed.is_set()
+    assert not alice_staging.locked()
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_dataset_was_deleted_stages_nothing(
+    staging, tmp_path, monkeypatch, dataset_exists
+):
+    """A delete holds the dataset's staging from its first step to its last, so a run that
+    waited for it starts with the dataset gone. Staged then, its rows outlived the dataset,
+    and a dataset created again under the same name and owner (the same id) read them back."""
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    dataset_exists.side_effect = DatasetNotFoundError()
+
+    with pytest.raises(DatasetNotFoundError):
+        await ingest.ingest_dlt_source(
+            _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+        )
+
+    dataset_exists.assert_awaited_once_with(ALICE)
+    assert not list(tmp_path.glob("dlt_database_*"))
+    assert not (tmp_path / "pipelines").exists()
+    assert not ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}").locked()
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_no_staging_database_is_created_for_a_deleted_dataset(
+    monkeypatch, dataset_exists
+):
+    """The staging database is created inside the dataset's staging lock, after the check:
+    created before it, a run that waited for a delete left an empty database behind."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+
+    config = SimpleNamespace(
+        db_provider="postgres", db_host="db", db_port=5432, db_username="u", db_password="p"
+    )
+    monkeypatch.setattr(ingest, "get_relational_config", lambda: config)
+    monkeypatch.setattr(ingest, "get_dlt_destination", lambda dlt_db_name: object())
+    create_database = AsyncMock()
+    monkeypatch.setattr(ingest, "create_pg_database_if_not_exists", create_database)
+    dataset_exists.side_effect = DatasetNotFoundError()
+
+    with pytest.raises(DatasetNotFoundError):
+        await ingest.stage_dlt_source(
+            _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, "id", "replace"
+        )
+
+    create_database.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_claim_is_only_its_own_executions(staging):
+    """The claim is re-entered by the delete that holds it, never by another one: a second
+    delete of the dataset, started on its own, waits for the first like a run would."""
+    alice_staging = ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}")
+
+    other = asyncio.create_task(ingest.drop_dlt_dataset(ALICE))  # started outside the claim
+    async with ingest.claim_dlt_staging(ALICE):
+        await asyncio.sleep(0.05)
+        assert not other.done(), "another delete went through this one's claim"
+        async with ingest.claim_dlt_staging(ALICE):  # the same delete, further in
+            pass
+        assert alice_staging.locked()
+
+    await asyncio.wait_for(other, timeout=5)
+    assert not alice_staging.locked()
 
 
 @pytest.fixture

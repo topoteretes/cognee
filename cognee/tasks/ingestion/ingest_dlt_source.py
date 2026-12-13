@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import URL, bindparam, inspect, text
+from sqlalchemy import URL, bindparam, inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognee.infrastructure.databases.postgres.admin import (
@@ -39,7 +39,6 @@ from cognee.tasks.ingestion.dlt_utils import (
 )
 from cognee.tasks.ingestion.exceptions.exceptions import (
     DLTIngestionError,
-    DLTSyncInProgressError,
     InvalidDLTArgumentError,
     UnsupportedDBProviderError,
 )
@@ -83,6 +82,45 @@ async def _staging(pipeline_name: str, dlt_db_name: str) -> AsyncIterator[None]:
         _staging_lock(f"pipeline:{pipeline_name}"),
     ):
         yield
+
+
+# The staging databases whose lock the current execution holds for a delete
+# (``claim_dlt_staging``), so the delete's own ``drop_dlt_dataset`` does not meet it.
+# Same pattern as ``held_datasets`` of the dataset lock.
+_claimed_staging: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "claimed_dlt_staging", default=frozenset()
+)
+
+
+@asynccontextmanager
+async def claim_dlt_staging(dataset_id: UUID) -> AsyncIterator[None]:
+    """Hold the staging of dataset ``dataset_id`` for a delete, after any dlt run on it.
+
+    A delete enters this before it removes anything and stays in it until the dataset is
+    gone. A dlt run on the dataset holds the same lock, so the delete queues behind it, as
+    it queues behind a pipeline run on the dataset; once in, no run can start on the
+    staging the delete is about to drop.
+
+    A run holds the lock for its whole walk, which a connector's provider can stretch to
+    many minutes. The delete has removed nothing while it waits, so one that is cancelled
+    meanwhile leaves the dataset whole. It needs no database context: a caller waits here
+    before it takes a dataset queue slot, and after the dataset's lock, the order a CSV
+    load takes the two in.
+
+    Re-entrant per execution context, like ``dataset_lock``: ``drop_dlt_dataset`` under a
+    delete that holds the claim runs in it.
+    """
+    db_name = dlt_staging_db_name(dataset_id)
+    if db_name in _claimed_staging.get():
+        yield
+        return
+
+    async with _staging_lock(f"dataset:{db_name}"):
+        token = _claimed_staging.set(_claimed_staging.get() | {db_name})
+        try:
+            yield
+        finally:
+            _claimed_staging.reset(token)
 
 
 # The threads dlt walks run on. A walk holds a thread for its whole length and bridges back
@@ -257,6 +295,24 @@ async def ingest_dlt_source(
     return DltRows(row_data_list, loaded_tables=staged.schema)
 
 
+async def _require_dataset(dataset_id: UUID) -> None:
+    """Raise ``DatasetNotFoundError`` when no dataset has the id ``dataset_id``.
+
+    A load is started for a dataset that exists (``add`` resolves or creates it first),
+    so one that is missing was deleted while the load waited for its staging lock.
+    """
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+    from cognee.modules.data.models import Dataset
+
+    async with get_relational_engine().get_async_session() as session:
+        found = await session.scalar(select(Dataset.id).where(Dataset.id == dataset_id))
+    if found is None:
+        raise DatasetNotFoundError(
+            message=f"Dataset {dataset_id} was deleted while a load into it waited to start."
+        )
+
+
 @dataclass(frozen=True)
 class StagedSource:
     """Where a dlt run staged a source, and the tables it scoped the source to."""
@@ -291,15 +347,6 @@ async def stage_dlt_source(
     relational_config = get_relational_config()
     dlt_db_name = dlt_staging_db_name(dataset_id)
 
-    if relational_config.db_provider == "postgres":
-        await create_pg_database_if_not_exists(
-            db_name=dlt_db_name,
-            host=relational_config.db_host,
-            port=relational_config.db_port,
-            username=relational_config.db_username,
-            password=relational_config.db_password,
-        )
-
     destination = get_dlt_destination(dlt_db_name=dlt_db_name)
     if destination is None:
         raise UnsupportedDBProviderError(
@@ -329,6 +376,20 @@ async def stage_dlt_source(
     # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
     pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
     async with _staging(pipeline_name, dlt_db_name):
+        # A delete of the dataset holds this lock from its first step to its last
+        # (claim_dlt_staging), so a run that waited for it gets here with the dataset
+        # gone. Staged now, its rows would outlive the dataset, and a dataset created
+        # again under the same name and owner, which has the same id, would read them
+        # back. Nothing is created before this: the staging database neither.
+        await _require_dataset(dataset_id)
+        if relational_config.db_provider == "postgres":
+            await create_pg_database_if_not_exists(
+                db_name=dlt_db_name,
+                host=relational_config.db_host,
+                port=relational_config.db_port,
+                username=relational_config.db_username,
+                password=relational_config.db_password,
+            )
         pipeline = dlt.pipeline(
             pipeline_name=pipeline_name,
             destination=destination,
@@ -1193,10 +1254,11 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
     A dataset no dlt source wrote into has none of these, and nothing is deleted: on
     Postgres no maintenance connection is opened for it.
 
-    Never waits. A dlt run on this dataset holds its staging lock for the whole walk, which
-    a connector's provider can stretch to many minutes, and the callers hold the dataset's
-    lock and queue slot: ``DLTSyncInProgressError`` is raised instead, and the delete can
-    be tried again. Another dataset's load is not waited for either.
+    Runs under ``claim_dlt_staging``, which waits for a dlt run on this dataset to finish.
+    A delete claims the staging before it removes anything (``datasets.empty_dataset``,
+    ``datasets.delete_data``), so that wait comes while the dataset is whole, and this
+    drop, inside that claim, does not wait again. Another dataset's load is never waited
+    for.
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
@@ -1213,12 +1275,7 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
 
     db_name = dlt_staging_db_name(dataset_id)
     relational_config = get_relational_config()
-    dataset_staging = _staging_lock(f"dataset:{db_name}")
-    if not dataset_staging.try_acquire():
-        raise DLTSyncInProgressError(
-            message=f"A sync is running on dataset {dataset_id}, so it cannot be deleted now."
-        )
-    try:
+    async with claim_dlt_staging(dataset_id):
         if relational_config.db_provider == "postgres":
             if await _pg_staging_exists(db_name):
                 await drop_pg_database_if_exists(
@@ -1240,8 +1297,6 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
                 await asyncio.to_thread(_delete_pipeline_dirs, db_name, unscoped=True)
             finally:
                 unscoped_pipeline.release()
-    finally:
-        dataset_staging.release()
 
 
 async def _pg_staging_exists(db_name: str) -> bool:

@@ -3,6 +3,7 @@
 import importlib
 import os
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
@@ -28,6 +29,16 @@ def dlt_settings_restored():
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+
+
+@pytest.fixture(autouse=True)
+def dataset_exists(monkeypatch):
+    """A load checks that its dataset exists before it stages (``_require_dataset``).
+    These tests stage for dataset ids no dataset row exists for: no relational database
+    is set up for them. A test of the check gives the returned mock a side effect."""
+    check = AsyncMock()
+    monkeypatch.setattr(ingest, "_require_dataset", check)
+    return check
 
 
 @pytest.fixture

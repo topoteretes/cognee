@@ -68,6 +68,27 @@ async def _dataset_names(dataset_id: UUID | None) -> list[str]:
         return list((await session.scalars(query)).all())
 
 
+async def _staging_database_exists(db_name: str) -> bool:
+    """Whether Postgres has the staging database, asked of the relational database cognee
+    is already connected to.
+
+    Dropping needs a connection to the server's ``postgres`` database, which a role or
+    pooler limited to cognee's own database cannot open. A dataset that never staged
+    through dlt has no staging database, and for it that connection is never opened: the
+    entry would otherwise fail there, and a failed entry stops the dataset's writes.
+    """
+    from sqlalchemy import text
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+
+    async with get_relational_engine().engine.connect() as connection:
+        return bool(
+            await connection.scalar(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": db_name}
+            )
+        )
+
+
 def _delete_staging_files(staging_dir: str, db_name: str, safe_name: str) -> list[str]:
     """Remove a SQLite staging database and the dataset files dlt attached to it, under
     the name as staged and as dlt normalizes it; never by prefix, which would also match
@@ -134,13 +155,15 @@ async def migrate(context: MigrationContext) -> None:
         db_name = f"{_FROZEN_STAGING_DB_PREFIX}{safe_name}"
         deleted = []
         if relational_config.db_provider == "postgres":
-            await drop_pg_database_if_exists(
-                db_name=db_name,
-                host=relational_config.db_host,
-                port=relational_config.db_port,
-                username=relational_config.db_username,
-                password=relational_config.db_password,
-            )
+            if await _staging_database_exists(db_name):
+                await drop_pg_database_if_exists(
+                    db_name=db_name,
+                    host=relational_config.db_host,
+                    port=relational_config.db_port,
+                    username=relational_config.db_username,
+                    password=relational_config.db_password,
+                )
+                deleted.append(db_name)
         elif relational_config.db_provider == "sqlite":
             deleted += await asyncio.to_thread(
                 _delete_staging_files, relational_config.db_path, db_name, safe_name
