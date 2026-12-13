@@ -257,3 +257,37 @@ async def test_a_clone_being_refreshed_does_not_hold_up_another_clone(
     assert not holder.done()
     release.set()
     assert await holder == held
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_clone_is_stopped_by_git_and_leaves_nothing_behind(clones, monkeypatch):
+    """A server that stops sending is caught by git's own stall check, not by a total
+    time limit: git fails the clone and removes it, so the next call starts clean
+    instead of meeting a half-made clone's lock files."""
+    connections = []
+
+    async def silent(reader, writer):
+        connections.append(writer)  # accept the request, then never answer it
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    real_run_git = resolve_module._run_git
+
+    async def run_git(args, cwd=None, env=None):
+        remote = f"http://127.0.0.1:{port}/org/repo.git"
+        return await real_run_git([remote if arg == _URL else arg for arg in args], cwd, env)
+
+    monkeypatch.setattr(resolve_module, "_run_git", run_git)
+    monkeypatch.setattr(resolve_module, "_STALL_SECONDS", 2)
+    monkeypatch.setattr(ssrf_module, "validate_outbound_url", AsyncMock())
+
+    try:
+        with pytest.raises(resolve_module.CodeRepositoryError, match="Failed to clone"):
+            await asyncio.wait_for(_resolve(clones), timeout=60)
+    finally:
+        for writer in connections:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+    assert not (clones / _NAME).exists()

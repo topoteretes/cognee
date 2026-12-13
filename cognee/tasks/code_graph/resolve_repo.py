@@ -31,8 +31,6 @@ logger = get_logger("code_graph")
 
 _REMOTE_PREFIXES = ("https://", "http://", "git@", "ssh://")
 
-_GIT_TIMEOUT_SECONDS = 600
-
 # github.com / gitlab.com repository roots are detected by shape; any other
 # host is a repository only when the URL ends in ".git". These are the
 # two-segment forge paths that are site pages, not <owner>/<repo>.
@@ -268,6 +266,21 @@ _LFS_OFF_ENV = {"GIT_LFS_SKIP_SMUDGE": "1"}
 # git authenticates with what the caller passed and nothing else: it must never
 # ask the server's terminal for a username or password in the caller's place.
 _NO_PROMPT_ENV = {"GIT_TERMINAL_PROMPT": "0"}
+# A transfer that stalls is stopped by git itself: below 1 KB/s for 60 s, git gives
+# up and cleans up after itself, like any failed clone or fetch. A large repository
+# that keeps arriving is never cut off, however long it takes. (HTTP(S) remotes,
+# the forge URLs; an ssh remote follows the server's own ssh settings.)
+_STALL_LIMIT_BYTES_PER_SECOND = 1000
+_STALL_SECONDS = 60
+
+
+def _stall_args() -> tuple:
+    return (
+        "-c",
+        f"http.lowSpeedLimit={_STALL_LIMIT_BYTES_PER_SECOND}",
+        "-c",
+        f"http.lowSpeedTime={_STALL_SECONDS}",
+    )
 
 
 async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tuple:
@@ -279,6 +292,7 @@ async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tu
     process = await asyncio.create_subprocess_exec(
         git_binary,
         *_LFS_OFF_ARGS,
+        *_stall_args(),
         *args,
         cwd=str(cwd) if cwd else None,
         env={**os.environ, **_LFS_OFF_ENV, **_NO_PROMPT_ENV, **(env or {})},
@@ -286,13 +300,7 @@ async def _run_git(args, cwd: Path | None = None, env: dict | None = None) -> tu
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        _stdout, stderr = await asyncio.wait_for(
-            process.communicate(), timeout=_GIT_TIMEOUT_SECONDS
-        )
-    except asyncio.TimeoutError:
-        process.kill()
-        await process.wait()
-        raise CodeRepositoryError(message=f"git {args[0]} timed out after {_GIT_TIMEOUT_SECONDS}s.")
+        _stdout, stderr = await process.communicate()
     except asyncio.CancelledError:
         # The caller went away (a cancelled request). git has to have stopped before
         # the clone's lock passes to the next caller, who would otherwise meet its lock
