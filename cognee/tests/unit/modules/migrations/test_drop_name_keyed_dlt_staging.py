@@ -8,6 +8,7 @@ them, and run the entry on one dataset.
 import importlib
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -186,19 +187,51 @@ async def test_on_postgres_a_dataset_without_staging_opens_no_maintenance_connec
 
 
 @pytest.mark.asyncio
-async def test_a_database_that_cannot_be_dropped_fails_the_entry(staging, monkeypatch):
-    """The runner stamps an entry only when it returns, so the next start tries again."""
+async def test_a_database_that_cannot_be_dropped_is_left_and_the_entry_completes(
+    staging, monkeypatch
+):
+    """Nothing reads the old staging, so a failure to delete it is logged and skipped: a
+    failed entry would block every write to the dataset over leftovers. The other names'
+    staging is still deleted."""
     config = SimpleNamespace(
         db_provider="postgres", db_host="db", db_port=5432, db_username="u", db_password="p"
     )
     monkeypatch.setattr(relational, "get_relational_config", lambda: config)
-    monkeypatch.setattr(
-        admin, "drop_pg_database_if_exists", AsyncMock(side_effect=OSError("database in use"))
-    )
+
+    async def drop(db_name, **kwargs):
+        if db_name == "dlt_database_main_dataset":
+            raise OSError("database in use")
+
+    drop_mock = AsyncMock(side_effect=drop)
+    monkeypatch.setattr(admin, "drop_pg_database_if_exists", drop_mock)
     monkeypatch.setattr(migration, "_staging_database_exists", AsyncMock(return_value=True))
 
-    with pytest.raises(OSError):
-        await _migrate(monkeypatch, ["main_dataset"])
+    await _migrate(monkeypatch, ["main_dataset", "other"], dataset_id=None)
+
+    assert drop_mock.await_count == 2
+    # The failed name's pipeline directories stay; the other name's go.
+    assert "ingest_dlt_0123" in _names(staging / "pipelines")
+    assert "ingest_dlt_89ab" not in _names(staging / "pipelines")
+
+
+@pytest.mark.asyncio
+async def test_a_staging_file_that_cannot_be_deleted_is_left_and_the_entry_completes(
+    staging, monkeypatch
+):
+    """The same on SQLite: a file that cannot be removed stays, the entry completes."""
+    real_unlink = Path.unlink
+
+    def refuse_main(self, *args, **kwargs):
+        if self.name.startswith("dlt_database_main_dataset"):
+            raise PermissionError("read-only")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse_main)
+
+    await _migrate(monkeypatch, ["main_dataset", "other"], dataset_id=None)
+
+    assert "dlt_database_main_dataset" in _names(staging / "databases")
+    assert "dlt_database_other" not in _names(staging / "databases")
 
 
 @pytest.mark.asyncio
