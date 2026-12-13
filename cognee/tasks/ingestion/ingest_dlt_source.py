@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import URL, bindparam, inspect, text
+from sqlalchemy import URL, bindparam, inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognee.infrastructure.databases.postgres.admin import (
@@ -82,6 +82,45 @@ async def _staging(pipeline_name: str, dlt_db_name: str) -> AsyncIterator[None]:
         _staging_lock(f"pipeline:{pipeline_name}"),
     ):
         yield
+
+
+# The staging databases whose lock the current execution holds for a delete
+# (``claim_dlt_staging``), so the delete's own ``drop_dlt_dataset`` does not meet it.
+# Same pattern as ``held_datasets`` of the dataset lock.
+_claimed_staging: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "claimed_dlt_staging", default=frozenset()
+)
+
+
+@asynccontextmanager
+async def claim_dlt_staging(dataset_id: UUID) -> AsyncIterator[None]:
+    """Hold the staging of dataset ``dataset_id`` for a delete, after any dlt run on it.
+
+    A delete enters this before it removes anything and stays in it until the dataset is
+    gone. A dlt run on the dataset holds the same lock, so the delete queues behind it, as
+    it queues behind a pipeline run on the dataset; once in, no run can start on the
+    staging the delete is about to drop.
+
+    A run holds the lock for its whole walk, which a connector's provider can stretch to
+    many minutes. The delete has removed nothing while it waits, so one that is cancelled
+    meanwhile leaves the dataset whole. It needs no database context: a caller waits here
+    before it takes a dataset queue slot, and after the dataset's lock, the order a CSV
+    load takes the two in.
+
+    Re-entrant per execution context, like ``dataset_lock``: ``drop_dlt_dataset`` under a
+    delete that holds the claim runs in it.
+    """
+    db_name = dlt_staging_db_name(dataset_id)
+    if db_name in _claimed_staging.get():
+        yield
+        return
+
+    async with _staging_lock(f"dataset:{db_name}"):
+        token = _claimed_staging.set(_claimed_staging.get() | {db_name})
+        try:
+            yield
+        finally:
+            _claimed_staging.reset(token)
 
 
 # The threads dlt walks run on. A walk holds a thread for its whole length and bridges back
@@ -256,6 +295,24 @@ async def ingest_dlt_source(
     return DltRows(row_data_list, loaded_tables=staged.schema)
 
 
+async def _require_dataset(dataset_id: UUID) -> None:
+    """Raise ``DatasetNotFoundError`` when no dataset has the id ``dataset_id``.
+
+    A load is started for a dataset that exists (``add`` resolves or creates it first),
+    so one that is missing was deleted while the load waited for its staging lock.
+    """
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+    from cognee.modules.data.models import Dataset
+
+    async with get_relational_engine().get_async_session() as session:
+        found = await session.scalar(select(Dataset.id).where(Dataset.id == dataset_id))
+    if found is None:
+        raise DatasetNotFoundError(
+            message=f"Dataset {dataset_id} was deleted while a load into it waited to start."
+        )
+
+
 @dataclass(frozen=True)
 class StagedSource:
     """Where a dlt run staged a source, and the tables it scoped the source to."""
@@ -290,15 +347,6 @@ async def stage_dlt_source(
     relational_config = get_relational_config()
     dlt_db_name = dlt_staging_db_name(dataset_id)
 
-    if relational_config.db_provider == "postgres":
-        await create_pg_database_if_not_exists(
-            db_name=dlt_db_name,
-            host=relational_config.db_host,
-            port=relational_config.db_port,
-            username=relational_config.db_username,
-            password=relational_config.db_password,
-        )
-
     destination = get_dlt_destination(dlt_db_name=dlt_db_name)
     if destination is None:
         raise UnsupportedDBProviderError(
@@ -328,6 +376,20 @@ async def stage_dlt_source(
     # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
     pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
     async with _staging(pipeline_name, dlt_db_name):
+        # A delete of the dataset holds this lock from its first step to its last
+        # (claim_dlt_staging), so a run that waited for it gets here with the dataset
+        # gone. Staged now, its rows would outlive the dataset, and a dataset created
+        # again under the same name and owner, which has the same id, would read them
+        # back. Nothing is created before this: the staging database neither.
+        await _require_dataset(dataset_id)
+        if relational_config.db_provider == "postgres":
+            await create_pg_database_if_not_exists(
+                db_name=dlt_db_name,
+                host=relational_config.db_host,
+                port=relational_config.db_port,
+                username=relational_config.db_username,
+                password=relational_config.db_password,
+            )
         pipeline = dlt.pipeline(
             pipeline_name=pipeline_name,
             destination=destination,
@@ -1183,12 +1245,20 @@ _SAFE_IDENT_CHARS = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789_"}
 async def drop_dlt_dataset(dataset_id: UUID) -> None:
     """Delete everything dlt keeps of the dataset ``dataset_id``, for a dataset deleted for good.
 
-    ``forget`` removes the documents, graph and vectors, not the staging copy: the staging
+    Called by ``delete_dataset``, so a deleted dataset leaves no staging copy: the staging
     database (``dlt_staging_db_name``, on SQLite with its attached ``__<dataset>`` and
     ``__<dataset>_staging`` files) and, under dlt's pipelines directory, the working
     directory of every pipeline that loaded into it (state, schemas and completed load
     packages, which hold the rendered text of every row). A later sync would read the
     staged rows back. Taken under the dataset's staging lock, so no dlt run is mid-write.
+    A dataset no dlt source wrote into has none of these, and nothing is deleted: on
+    Postgres no maintenance connection is opened for it.
+
+    Runs under ``claim_dlt_staging``, which waits for a dlt run on this dataset to finish.
+    A delete claims the staging before it removes anything (``datasets.empty_dataset``,
+    ``datasets.delete_data``), so that wait comes while the dataset is whole, and this
+    drop, inside that claim, does not wait again. Another dataset's load is never waited
+    for.
 
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
@@ -1197,34 +1267,56 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
 
     Sources with no pipeline scope (database and CSV sources) share the one
     ``ingest_dlt_source`` directory across datasets. It is removed only when its last
-    load was into this dataset; otherwise what it holds of this dataset stays.
+    load was into this dataset; otherwise what it holds of this dataset stays. It also
+    stays while a load is running in it: this dataset's staging lock is held here, so that
+    load is into another dataset, and its run makes the directory that dataset's.
     """
     apply_dlt_runtime_defaults()
 
     db_name = dlt_staging_db_name(dataset_id)
     relational_config = get_relational_config()
-    # The unscoped pipeline too: its directory is removed when its last load was here.
-    async with _staging(UNSCOPED_PIPELINE_NAME, db_name):
+    async with claim_dlt_staging(dataset_id):
         if relational_config.db_provider == "postgres":
-            await drop_pg_database_if_exists(
-                db_name=db_name,
-                host=relational_config.db_host,
-                port=relational_config.db_port,
-                username=relational_config.db_username,
-                password=relational_config.db_password,
-            )
+            if await _pg_staging_exists(db_name):
+                await drop_pg_database_if_exists(
+                    db_name=db_name,
+                    host=relational_config.db_host,
+                    port=relational_config.db_port,
+                    username=relational_config.db_username,
+                    password=relational_config.db_password,
+                )
             staging_dir = None
         else:
             staging_dir = relational_config.db_path
         await asyncio.to_thread(_delete_dlt_files, db_name, staging_dir)
+        # Every CSV and database load holds the unscoped pipeline's lock for its whole run,
+        # whatever its dataset: taken only when free, so a delete never queues behind one.
+        unscoped_pipeline = _staging_lock(f"pipeline:{UNSCOPED_PIPELINE_NAME}")
+        if unscoped_pipeline.try_acquire():
+            try:
+                await asyncio.to_thread(_delete_pipeline_dirs, db_name, unscoped=True)
+            finally:
+                unscoped_pipeline.release()
+
+
+async def _pg_staging_exists(db_name: str) -> bool:
+    """Whether the staging database exists, asked of the relational database cognee is
+    already connected to. Dropping needs a connection to the server's ``postgres``
+    database, which a role or pooler limited to cognee's own database cannot open."""
+    from cognee.infrastructure.databases.relational import get_relational_engine
+
+    async with get_relational_engine().engine.connect() as connection:
+        return bool(
+            await connection.scalar(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": db_name}
+            )
+        )
 
 
 def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
-    """Remove a dataset's SQLite staging files (``staging_dir``) and pipeline directories."""
-    import shutil
+    """Remove a dataset's SQLite staging files (``staging_dir``) and the directories of the
+    pipelines that are its own."""
     from pathlib import Path
-
-    from dlt.common.pipeline import get_dlt_pipelines_dir
 
     if staging_dir is not None:
         # The database and every dataset dlt attached to it (``__<dataset>``,
@@ -1234,11 +1326,27 @@ def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
         for attached in Path(staging_dir).glob(f"{db_name}__*"):
             attached.unlink()
 
+    _delete_pipeline_dirs(db_name, unscoped=False)
+
+
+def _delete_pipeline_dirs(db_name: str, *, unscoped: bool) -> None:
+    """Remove the working directories of the pipelines that load into ``db_name``: the one
+    every source without a scope shares (``unscoped``, under that pipeline's lock), or the
+    ones of this dataset alone (under the dataset's)."""
+    import shutil
+    from pathlib import Path
+
+    if dlt is None:
+        return  # without the dlt extra no pipeline ran here, and its directory is unknown
+    from dlt.common.pipeline import get_dlt_pipelines_dir
+
     # Only the directories pipeline_name_for_source names: dlt's pipelines directory is
     # shared with the host's own pipelines. A pipeline's state names the destination it
     # loads into, which get_dlt_destination names after the staging database.
     pipelines = Path(get_dlt_pipelines_dir())
     for pipeline_dir in pipelines.glob("ingest_dlt_*"):
+        if (pipeline_dir.name == UNSCOPED_PIPELINE_NAME) != unscoped:
+            continue
         state_path = pipeline_dir / "state.json"
         if state_path.is_file() and _pipeline_destination(state_path) == db_name:
             shutil.rmtree(pipeline_dir)
