@@ -27,7 +27,7 @@ def _search_methods_module():
 
 
 @pytest.mark.asyncio
-async def test_cognee_remember_public_api_completes():
+async def test_cognee_remember_public_api_completes(stub_run_reservation):
     import cognee
 
     remember_mod = _remember_module()
