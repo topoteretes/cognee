@@ -133,8 +133,7 @@ async def test_default_sync_covers_every_installation_repo(mocks):
 
 @pytest.mark.asyncio
 async def test_the_added_repositories_are_built_in_one_scoped_run(mocks):
-    """A run per repository would leave the others out of each run in an installation
-    past CLUSTER_INLINE_REBUILD_LIMIT, and each run would mark them for a rebuild."""
+    """A run per repository would rebuild the whole installation once per repository."""
     names = [f"acme/repo{number}" for number in range(8)]
     added = [_added() for _ in names]
     mocks.add.side_effect = added

@@ -4,9 +4,9 @@ Thin orchestration over add() and cognify(): mint a fresh installation token,
 resolve which repositories to index, ``add()`` each one by its clone URL, then
 build the rows those adds returned in one ``cognify(data=...)`` run. One run
 for the sync, not one per repository: a dataset's repositories are extracted
-together, and a run scoped to one repository of a large installation leaves the
-others to a later run (``CLUSTER_INLINE_REBUILD_LIMIT``), so per-repository runs
-would mark each other for a rebuild on every sync. Clone reuse and the skip on
+together in one enola run, so a run per repository would rebuild the whole
+installation once per repository. The sync therefore succeeds or fails as a
+whole. Clone reuse and the skip on
 unchanged repositories live in ``resolve_repo_source`` and the code graph tasks,
 which is what makes re-running this on every webhook cheap and idempotent.
 
