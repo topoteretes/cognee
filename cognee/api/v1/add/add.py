@@ -1,3 +1,5 @@
+import time
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -355,176 +357,33 @@ async def add(
         - KEENABLE_API_KEY: YOUR_KEENABLE_API_KEY
 
     """
-    # Route to remote instance if connected via serve()
-    from cognee.api.v1.serve.state import get_remote_client
-
     codegraph_config = validate_codegraph_config(codegraph_config)
+
+    # Connected through serve(): the remote instance runs the whole call.
+    from cognee.api.v1.serve.state import get_remote_client
 
     client = get_remote_client()
     if client is not None:
-        if reserved_run is not None:
-            raise ValueError(
-                "reserved_run is not supported while connected to a remote Cognee instance: "
-                "the remote runs the pipeline and records its own run."
-            )
-        if branch is not None:
-            # client.add() sends only the data and the dataset name, so the remote would
-            # clone the default branch instead.
-            raise ValueError(
-                "branch is not supported while connected to a remote Cognee instance. "
-                "Call cognee.disconnect() to clone the branch locally."
-            )
-        # Only what add would do differently: the client refuses a server that
-        # predates the field, which a config restating the defaults (or holding
-        # only cognify()'s keys) must not trip.
-        result = await client.add(
-            data, dataset_name, codegraph_config=add_codegraph_options(codegraph_config)
+        return await _add_remotely(
+            client, data, dataset_name, codegraph_config, reserved_run=reserved_run, branch=branch
         )
-        # Wrap in a simple namespace so callers expecting .model_dump() still work
-        from types import SimpleNamespace
 
-        return SimpleNamespace(**result)
-
-    if branch is not None:
-        from cognee.tasks.code_graph.resolve_repo import check_branch_name
-
-        # Before anything is written, and before the name can reach git.
-        check_branch_name(branch)
-
-    from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed_for
-
-    # Before any work starts: with run_in_background the fetch runs after this call
-    # has returned, where its refusal would never reach the caller.
-    require_http_requests_allowed_for(data)
-
-    # With the server-path gate closed, decide here, once, what each caller
-    # string is: before anything is written (a refused call leaves no dataset
-    # behind) and before anything below (CSV detection, the changed-document
-    # check, the pipeline) could look it up on disk.
-    # Declared repository specs are not screened as text or paths: an ssh remote
-    # is not a server path. Their own gate refuses the local ones here, like the
-    # screen does: before anything is written, so a refused call leaves no
-    # dataset behind.
-    if codegraph_config.get("treat_as_repository"):
-        from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
-
-        require_access_for_declared_repositories(data)
-    else:
-        data = screen_server_paths(data)
-
-    if preferred_loaders is not None:
-        # A dict is one entry mapping loader names to their options; iterating it
-        # directly would yield only the names and drop the options.
-        if isinstance(preferred_loaders, dict):
-            preferred_loaders = [preferred_loaders]
-        transformed = {}
-        for item in preferred_loaders:
-            if isinstance(item, dict):
-                transformed.update(item)
-            else:
-                transformed[item] = {}
-        preferred_loaders = transformed
-
-    # DLT options, from dlt_config and the bare keyword arguments. The CSV
-    # route reads them from the loader's preferred_loaders entry; the
-    # DB-source route from resolve_dlt_sources below.
+    data = _check_request(data, codegraph_config, branch)
     dlt_options = resolve_dlt_options(dlt_config, kwargs)
-    preferred_loaders = with_csv_loader_options(preferred_loaders, dlt_options)
+    preferred_loaders = with_csv_loader_options(
+        _merge_preferred_loaders(preferred_loaders), dlt_options
+    )
+    await _prepare_storage(dataset_id or dataset_name, user)
 
-    # add() stages data and makes no LLM call of its own, so it validates the
-    # embedding side of the provider config only. Whether the run needs an LLM
-    # is decided where the LLM is used: remember() and cognify() from their
-    # task lists, and the media loaders -- the one ingestion step that calls
-    # the LLM -- at the moment they would (``require_llm_for_media``). Keyless
-    # ingestion (local GLiNER extractor, local embedder) is a supported mode,
-    # and a guess made here about a file whose loader is not resolved yet was
-    # blocking it.
-    from cognee.modules.preflight import validate_provider_config
-
-    validate_provider_config(needs_llm=False)
-
-    await setup()
-
-    # The pipeline-run log writers INSERT the operation-record columns
-    # (user_id, outcome, tokens, ...), so an existing database must be at the
-    # current Alembic head before the first write — same gate as cognify().
-    from cognee.modules.migrations.startup import run_migrations_and_block
-
-    await run_migrations_and_block(dataset_id or dataset_name, user)
-
-    import time as _time
-
-    _add_start_ns = _time.monotonic_ns()
-
-    with new_span("memory.store") as _span:
-        _span.set_attribute(MEMORY_SYSTEM, "cognee")
-        _span.set_attribute(MEMORY_OPERATION, "store")
-        _span.set_attribute(MEMORY_COLLECTION, dataset_name or "main_dataset")
-        _span.set_attribute(COGNEE_DATASET_NAME, dataset_name or "main_dataset")
-
+    started_ns = time.monotonic_ns()
+    _open_store_span(dataset_name)
     user, authorized_dataset = await resolve_authorized_user_dataset(
         dataset_name=dataset_name, dataset_id=dataset_id, user=user
     )
 
-    # The dataset is resolved (created if needed) and write-checked above; hand
-    # its id to the ingestion task so it does not resolve the name again on
-    # every item (the pipeline also passes the dataset via ctx — this keeps the
-    # non-pipeline fallback on the cheap branch too).
-    tasks = [
-        Task(
-            resolve_data_directories,
-            include_subdirectories=True,
-            branch=branch,
-            needs_llm=False,
-        ),
-        Task(
-            ingest_data,
-            dataset_name,
-            user,
-            node_set,
-            authorized_dataset.id,
-            preferred_loaders,
-            importance_weight,
-            needs_llm=False,
-        ),
-    ]
-
-    # The pipeline runner resolves directories and repository URLs itself, but with
-    # the defaults: no credentials, documents included. A call that sets a
-    # codegraph_config option runs the same resolver here first, with the options; the
-    # runner and the task above then see already-resolved items and pass them through.
-    include_documents = codegraph_config.get("include_documents", True)
-    treat_as_repository = codegraph_config.get("treat_as_repository", False)
-    if codegraph_config.get("repo_credentials") or not include_documents or treat_as_repository:
-        data = await resolve_data_directories(
-            data,
-            include_subdirectories=True,
-            user=user,
-            dataset_id=authorized_dataset.id,
-            credentials=codegraph_config.get("repo_credentials"),
-            include_documents=include_documents,
-            treat_as_repository=treat_as_repository,
-            branch=branch,
-        )
-        repositories = [
-            item
-            for item in data
-            if isinstance(item, DataItem)
-            and (item.system_metadata or {}).get("source") == "code_repo"
-        ]
-        if not repositories:
-            raise CogneeValidationError(
-                "codegraph_config applies to repositories, but nothing in data is one: pass a "
-                "GitHub/GitLab repository URL or a local code project directory."
-            )
-        if codegraph_config.get("repo_credentials") and any(
-            "repo_url" not in item.system_metadata for item in repositories
-        ):
-            raise CogneeValidationError(
-                "repo_credentials applies to repository URLs, not to a local directory, "
-                "which is read in place."
-            )
-
+    data = await _resolve_codegraph_repositories(
+        data, codegraph_config, user, authorized_dataset.id, branch
+    )
     # Expand DLT resources (and auto-detected CSV/connection strings) into
     # standard DataItems before the pipeline sees them. orphan_cleanup (when
     # not None) deletes dlt rows no longer present in the source and records
@@ -542,31 +401,25 @@ async def add(
         dataset_id=authorized_dataset.id,
         **dlt_options,
     )
-
     # A file the dataset already holds with other content is an update in
     # disguise: refuse the whole request now, before the pipeline writes the
     # items ahead of it one by one, and point at update().
     await refuse_changed_existing_documents(data, user, authorized_dataset)
-
-    # Background runs must not depend on caller/request-scoped stream lifetimes.
-    # Materialize stream-like inputs into owned in-memory buffers up front.
     if run_in_background:
-        # The detached pipeline has not committed when this call returns.
-        # Never delete the previous data without proof its replacement succeeded.
-        if orphan_cleanup is not None:
-            logger.warning(
-                "Skipping DLT orphan cleanup for background ingestion: upstream deletions are "
-                "not propagated and document syncs record no committed loads, so the next sync "
-                "reads every staged row again; reload the affected source in the foreground."
-            )
-            orphan_cleanup = None
-        data = await materialize_stream_for_background(data)
+        data, orphan_cleanup = await _detach_for_background(data, orphan_cleanup)
 
     pipeline_executor_func = get_pipeline_executor(run_in_background=run_in_background)
-
     result = await pipeline_executor_func(
         pipeline=run_pipeline,
-        tasks=tasks,
+        tasks=_add_tasks(
+            dataset_name,
+            user,
+            node_set,
+            authorized_dataset.id,
+            preferred_loaders,
+            importance_weight,
+            branch,
+        ),
         datasets=[authorized_dataset.id],
         data=data,
         user=user,
@@ -583,7 +436,6 @@ async def add(
         # run_tasks resolves repository URLs itself, before this task list runs.
         extras={"repo_branch": branch},
     )
-
     # run_pipeline_blocking returns {dataset_id: PipelineRunInfo} but callers
     # expect a single PipelineRunInfo (add always processes one dataset).
     if isinstance(result, dict) and len(result) == 1:
@@ -596,14 +448,226 @@ async def add(
     ):
         await orphan_cleanup()
 
-    _duration_ms = (_time.monotonic_ns() - _add_start_ns) / 1_000_000
-    _attrs = {
+    _record_store_metrics(started_ns, dataset_name, data)
+    return result
+
+
+async def _add_remotely(
+    client, data, dataset_name, codegraph_config: CodeGraphConfig, *, reserved_run, branch
+):
+    """Send the call to the remote instance ``serve()`` connected to.
+
+    The remote runs the pipeline and records its own run, so a reserved run or a
+    branch (which ``client.add()`` would not send) is refused rather than dropped.
+    """
+    if reserved_run is not None:
+        raise ValueError(
+            "reserved_run is not supported while connected to a remote Cognee instance: "
+            "the remote runs the pipeline and records its own run."
+        )
+    if branch is not None:
+        # client.add() sends only the data and the dataset name, so the remote would
+        # clone the default branch instead.
+        raise ValueError(
+            "branch is not supported while connected to a remote Cognee instance. "
+            "Call cognee.disconnect() to clone the branch locally."
+        )
+    # Only what add would do differently: the client refuses a server that
+    # predates the field, which a config restating the defaults (or holding
+    # only cognify()'s keys) must not trip.
+    result = await client.add(
+        data, dataset_name, codegraph_config=add_codegraph_options(codegraph_config)
+    )
+    # Wrap in a simple namespace so callers expecting .model_dump() still work
+    return SimpleNamespace(**result)
+
+
+def _check_request(data, codegraph_config: CodeGraphConfig, branch: str | None):
+    """Refuse what the caller may not ask for, before anything is written.
+
+    Returns ``data`` as the server-path screen left it. Everything here runs
+    before the dataset is created, so a refused call leaves nothing behind.
+    """
+    if branch is not None:
+        from cognee.tasks.code_graph.resolve_repo import check_branch_name
+
+        # Before anything is written, and before the name can reach git.
+        check_branch_name(branch)
+
+    from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed_for
+
+    # Before any work starts: with run_in_background the fetch runs after this call
+    # has returned, where its refusal would never reach the caller.
+    require_http_requests_allowed_for(data)
+
+    # With the server-path gate closed, decide here, once, what each caller
+    # string is: before anything below (CSV detection, the changed-document
+    # check, the pipeline) could look it up on disk.
+    # Declared repository specs are not screened as text or paths: an ssh remote
+    # is not a server path. Their own gate refuses the local ones here, like the
+    # screen does.
+    if codegraph_config.get("treat_as_repository"):
+        from cognee.tasks.code_graph.code_repo import require_access_for_declared_repositories
+
+        require_access_for_declared_repositories(data)
+        return data
+    return screen_server_paths(data)
+
+
+def _merge_preferred_loaders(preferred_loaders) -> dict[str, dict[str, Any]] | None:
+    """One ``{loader name: options}`` dict from the forms ``preferred_loaders`` takes.
+
+    A dict is one entry mapping loader names to their options (iterating it
+    directly would yield only the names and drop the options); a list mixes bare
+    names, which get no options, and such dicts.
+    """
+    if preferred_loaders is None:
+        return None
+    if isinstance(preferred_loaders, dict):
+        preferred_loaders = [preferred_loaders]
+    merged: dict[str, dict[str, Any]] = {}
+    for item in preferred_loaders:
+        if isinstance(item, dict):
+            merged.update(item)
+        else:
+            merged[item] = {}
+    return merged
+
+
+async def _prepare_storage(dataset: str | UUID, user: User | None) -> None:
+    """Check the embedding config, set up the databases and bring them to the current schema.
+
+    add() stages data and makes no LLM call of its own, so it validates the
+    embedding side of the provider config only. Whether the run needs an LLM is
+    decided where the LLM is used: remember() and cognify() from their task
+    lists, and the media loaders -- the one ingestion step that calls the LLM --
+    at the moment they would (``require_llm_for_media``). Keyless ingestion
+    (local GLiNER extractor, local embedder) is a supported mode, and a guess made
+    here about a file whose loader is not resolved yet was blocking it.
+
+    The pipeline-run log writers INSERT the operation-record columns (user_id,
+    outcome, tokens, ...), so an existing database must be at the current Alembic
+    head before the first write -- same gate as cognify().
+    """
+    from cognee.modules.migrations.startup import run_migrations_and_block
+    from cognee.modules.preflight import validate_provider_config
+
+    validate_provider_config(needs_llm=False)
+    await setup()
+    await run_migrations_and_block(dataset, user)
+
+
+def _open_store_span(dataset_name: str | None) -> None:
+    """Record the memory.store span with the dataset it stores into."""
+    with new_span("memory.store") as span:
+        span.set_attribute(MEMORY_SYSTEM, "cognee")
+        span.set_attribute(MEMORY_OPERATION, "store")
+        span.set_attribute(MEMORY_COLLECTION, dataset_name or "main_dataset")
+        span.set_attribute(COGNEE_DATASET_NAME, dataset_name or "main_dataset")
+
+
+async def _resolve_codegraph_repositories(
+    data, codegraph_config: CodeGraphConfig, user: User, dataset_id: UUID, branch: str | None
+):
+    """Resolve repositories with the call's codegraph_config options, before the pipeline.
+
+    The pipeline runner resolves directories and repository URLs itself, but with
+    the defaults: no credentials, documents included. A call that sets an option
+    runs the same resolver here first, with the options; the runner and the
+    ``resolve_data_directories`` task then see already-resolved items and pass
+    them through. Without an option ``data`` is returned as it is.
+
+    Raises when the options name no repository: nothing in ``data`` is one, or
+    ``repo_credentials`` was given for a local directory, which is read in place.
+    """
+    credentials = codegraph_config.get("repo_credentials")
+    include_documents = codegraph_config.get("include_documents", True)
+    treat_as_repository = codegraph_config.get("treat_as_repository", False)
+    if not credentials and include_documents and not treat_as_repository:
+        return data
+
+    data = await resolve_data_directories(
+        data,
+        include_subdirectories=True,
+        user=user,
+        dataset_id=dataset_id,
+        credentials=credentials,
+        include_documents=include_documents,
+        treat_as_repository=treat_as_repository,
+        branch=branch,
+    )
+    repositories = [
+        item
+        for item in data
+        if isinstance(item, DataItem) and (item.system_metadata or {}).get("source") == "code_repo"
+    ]
+    if not repositories:
+        raise CogneeValidationError(
+            "codegraph_config applies to repositories, but nothing in data is one: pass a "
+            "GitHub/GitLab repository URL or a local code project directory."
+        )
+    if credentials and any("repo_url" not in item.system_metadata for item in repositories):
+        raise CogneeValidationError(
+            "repo_credentials applies to repository URLs, not to a local directory, "
+            "which is read in place."
+        )
+    return data
+
+
+async def _detach_for_background(data, orphan_cleanup):
+    """``(data, orphan_cleanup)`` made safe for a run that outlives this call.
+
+    Background runs must not depend on caller/request-scoped stream lifetimes, so
+    stream-like inputs are materialized into owned in-memory buffers. The DLT
+    orphan cleanup is dropped: the detached pipeline has not committed when this
+    call returns, and the previous data is never deleted without proof its
+    replacement succeeded.
+    """
+    if orphan_cleanup is not None:
+        logger.warning(
+            "Skipping DLT orphan cleanup for background ingestion: upstream deletions are "
+            "not propagated and document syncs record no committed loads, so the next sync "
+            "reads every staged row again; reload the affected source in the foreground."
+        )
+    return await materialize_stream_for_background(data), None
+
+
+def _add_tasks(
+    dataset_name, user, node_set, dataset_id, preferred_loaders, importance_weight, branch
+) -> list[Task]:
+    """The add pipeline: resolve directories and repository URLs, then ingest each item.
+
+    The dataset is resolved (created if needed) and write-checked before this; its
+    id goes to the ingestion task so it does not resolve the name again on every
+    item (the pipeline also passes the dataset via ctx -- this keeps the
+    non-pipeline fallback on the cheap branch too).
+    """
+    return [
+        Task(
+            resolve_data_directories,
+            include_subdirectories=True,
+            branch=branch,
+            needs_llm=False,
+        ),
+        Task(
+            ingest_data,
+            dataset_name,
+            user,
+            node_set,
+            dataset_id,
+            preferred_loaders,
+            importance_weight,
+            needs_llm=False,
+        ),
+    ]
+
+
+def _record_store_metrics(started_ns: int, dataset_name: str | None, data) -> None:
+    """Record how long the store took and how many items it stored."""
+    attributes = {
         "memory.system": "cognee",
         "memory.operation": "store",
         "memory.collection": dataset_name or "main_dataset",
     }
-    record_operation_duration(_duration_ms, _attrs)
-    item_count = len(data) if hasattr(data, "__len__") else 1
-    increment_items_stored(item_count, _attrs)
-
-    return result
+    record_operation_duration((time.monotonic_ns() - started_ns) / 1_000_000, attributes)
+    increment_items_stored(len(data) if hasattr(data, "__len__") else 1, attributes)

@@ -7,9 +7,12 @@ declared LLM-free. Whether a run needs an LLM is decided by remember() and
 cognify() from their real task lists.
 """
 
+import importlib
 import inspect
 
-from cognee.api.v1.add import add as add_module
+# The module, not the function: the package re-exports add() under the module's
+# name, and add() leaves its preflight to a helper of the same module.
+add_module = importlib.import_module("cognee.api.v1.add.add")
 
 
 def test_add_never_asks_for_the_llm():
