@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import URL, bindparam, inspect, text
+from sqlalchemy import URL, bindparam, inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognee.infrastructure.databases.postgres.admin import (
@@ -295,6 +295,24 @@ async def ingest_dlt_source(
     return DltRows(row_data_list, loaded_tables=staged.schema)
 
 
+async def _require_dataset(dataset_id: UUID) -> None:
+    """Raise ``DatasetNotFoundError`` when no dataset has the id ``dataset_id``.
+
+    A load is started for a dataset that exists (``add`` resolves or creates it first),
+    so one that is missing was deleted while the load waited for its staging lock.
+    """
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+    from cognee.modules.data.models import Dataset
+
+    async with get_relational_engine().get_async_session() as session:
+        found = await session.scalar(select(Dataset.id).where(Dataset.id == dataset_id))
+    if found is None:
+        raise DatasetNotFoundError(
+            message=f"Dataset {dataset_id} was deleted while a load into it waited to start."
+        )
+
+
 @dataclass(frozen=True)
 class StagedSource:
     """Where a dlt run staged a source, and the tables it scoped the source to."""
@@ -329,15 +347,6 @@ async def stage_dlt_source(
     relational_config = get_relational_config()
     dlt_db_name = dlt_staging_db_name(dataset_id)
 
-    if relational_config.db_provider == "postgres":
-        await create_pg_database_if_not_exists(
-            db_name=dlt_db_name,
-            host=relational_config.db_host,
-            port=relational_config.db_port,
-            username=relational_config.db_username,
-            password=relational_config.db_password,
-        )
-
     destination = get_dlt_destination(dlt_db_name=dlt_db_name)
     if destination is None:
         raise UnsupportedDBProviderError(
@@ -367,6 +376,20 @@ async def stage_dlt_source(
     # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
     pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
     async with _staging(pipeline_name, dlt_db_name):
+        # A delete of the dataset holds this lock from its first step to its last
+        # (claim_dlt_staging), so a run that waited for it gets here with the dataset
+        # gone. Staged now, its rows would outlive the dataset, and a dataset created
+        # again under the same name and owner, which has the same id, would read them
+        # back. Nothing is created before this: the staging database neither.
+        await _require_dataset(dataset_id)
+        if relational_config.db_provider == "postgres":
+            await create_pg_database_if_not_exists(
+                db_name=dlt_db_name,
+                host=relational_config.db_host,
+                port=relational_config.db_port,
+                username=relational_config.db_username,
+                password=relational_config.db_password,
+            )
         pipeline = dlt.pipeline(
             pipeline_name=pipeline_name,
             destination=destination,

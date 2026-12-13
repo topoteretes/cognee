@@ -35,8 +35,16 @@ async def _staging_exists(kind: str, system_root, dataset_id: uuid.UUID) -> bool
 
 
 @pytest.mark.asyncio
-async def test_same_named_datasets_stage_apart_and_drop_apart(backend, tmp_path):  # noqa: F811
+async def test_same_named_datasets_stage_apart_and_drop_apart(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
     kind, system_root, _ = backend
+    # Staged for dataset ids no dataset row exists for.
+    monkeypatch.setattr("cognee.tasks.ingestion.ingest_dlt_source._require_dataset", AsyncMock())
     alice, bob = uuid.uuid4(), uuid.uuid4()
 
     async def add_customers(owner: str, dataset_id: uuid.UUID, row: str):
@@ -96,6 +104,8 @@ async def test_the_migration_drops_the_name_keyed_postgres_staging_of_its_datase
     dataset_id = uuid.uuid4()
     (tmp_path / "customers.csv").write_text("id,name\n1,Kept\n")
     monkeypatch.setattr(migration, "_dataset_names", AsyncMock(return_value=[f"legacy_{suffix}"]))
+    # Staged for dataset ids no dataset row exists for.
+    monkeypatch.setattr("cognee.tasks.ingestion.ingest_dlt_source._require_dataset", AsyncMock())
 
     async def exists(name: str) -> bool:
         conn = await asyncpg.connect(database="postgres", **PG)
@@ -370,3 +380,57 @@ async def test_deleting_an_item_that_leaves_the_dataset_waits_for_no_dlt_load(
     assert [item.id for item in await get_dataset_data(dataset.id)] == [second.id]
     assert await _staging_exists(kind, system_root, dataset.id)
     await cognee.forget(dataset=FORGOTTEN_DATASET)
+
+
+@pytest.mark.asyncio
+async def test_a_load_that_waited_for_a_delete_stages_nothing_for_the_deleted_dataset(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A delete holds the dataset's staging until the dataset is gone, so a load that starts
+    meanwhile waits for it. It staged its rows once the delete was over: staging of a
+    dataset that no longer existed, which a dataset created again under the same name and
+    owner would have read back."""
+    import asyncio
+    import importlib
+
+    import cognee
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+    from cognee.tasks.ingestion.ingest_dlt_source import _staging_lock
+
+    kind, system_root, _ = backend
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    await _sync_pages([{"id": "1", "title": "Plan", "content": "Deleted with its dataset."}])
+    dataset = await _dataset()
+    datasets_api = importlib.import_module("cognee.api.v1.datasets.datasets")
+    delete_graph = datasets_api.delete_dataset_nodes_and_edges
+    halfway, go_on = asyncio.Event(), asyncio.Event()
+
+    async def paused(*args, **kwargs):
+        halfway.set()
+        await go_on.wait()
+        return await delete_graph(*args, **kwargs)
+
+    monkeypatch.setattr(datasets_api, "delete_dataset_nodes_and_edges", paused)
+    delete = asyncio.create_task(cognee.forget(dataset=FORGOTTEN_DATASET))
+    await asyncio.wait_for(halfway.wait(), timeout=60)
+    load = asyncio.create_task(
+        _sync_pages([{"id": "2", "title": "Notes", "content": "Loaded during the delete."}])
+    )
+    staging_lock = _staging_lock(f"dataset:{dlt_staging_db_name(dataset.id)}")
+
+    async def queued_behind_the_delete():
+        while not staging_lock._waiters:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(queued_behind_the_delete(), timeout=60)
+    go_on.set()
+    await delete
+
+    with pytest.raises(DatasetNotFoundError):
+        await load
+
+    assert await _dataset() is None
+    assert not await _staging_exists(kind, system_root, dataset.id)
+    assert _pipeline_dirs(tmp_path / "dlt") == []

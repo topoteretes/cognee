@@ -204,6 +204,57 @@ async def test_a_claim_waits_for_a_run_and_holds_the_staging_until_it_ends(
 
 
 @pytest.mark.asyncio
+async def test_a_run_whose_dataset_was_deleted_stages_nothing(
+    staging, tmp_path, monkeypatch, dataset_exists
+):
+    """A delete holds the dataset's staging from its first step to its last, so a run that
+    waited for it starts with the dataset gone. Staged then, its rows outlived the dataset,
+    and a dataset created again under the same name and owner (the same id) read them back."""
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
+    dataset_exists.side_effect = DatasetNotFoundError()
+
+    with pytest.raises(DatasetNotFoundError):
+        await ingest.ingest_dlt_source(
+            _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, primary_key="id"
+        )
+
+    dataset_exists.assert_awaited_once_with(ALICE)
+    assert not list(tmp_path.glob("dlt_database_*"))
+    assert not (tmp_path / "pipelines").exists()
+    assert not ingest._staging_lock(f"dataset:dlt_database_{ALICE.hex}").locked()
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_no_staging_database_is_created_for_a_deleted_dataset(
+    monkeypatch, dataset_exists
+):
+    """The staging database is created inside the dataset's staging lock, after the check:
+    created before it, a run that waited for a delete left an empty database behind."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+
+    config = SimpleNamespace(
+        db_provider="postgres", db_host="db", db_port=5432, db_username="u", db_password="p"
+    )
+    monkeypatch.setattr(ingest, "get_relational_config", lambda: config)
+    monkeypatch.setattr(ingest, "get_dlt_destination", lambda dlt_db_name: object())
+    create_database = AsyncMock()
+    monkeypatch.setattr(ingest, "create_pg_database_if_not_exists", create_database)
+    dataset_exists.side_effect = DatasetNotFoundError()
+
+    with pytest.raises(DatasetNotFoundError):
+        await ingest.stage_dlt_source(
+            _customers([{"id": 1, "name": "Alice"}]), "main_dataset", ALICE, "id", "replace"
+        )
+
+    create_database.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_claim_is_only_its_own_executions(staging):
     """The claim is re-entered by the delete that holds it, never by another one: a second
     delete of the dataset, started on its own, waits for the first like a run would."""
