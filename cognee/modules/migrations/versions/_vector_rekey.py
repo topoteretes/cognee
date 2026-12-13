@@ -151,10 +151,15 @@ async def rekey_pgvector(vector_engine, collection: str, id_map: dict) -> None:
     Merge-safe and idempotent: an old id whose new id already exists is
     deleted instead of moved (the surviving row is equivalent), so re-runs and
     pre-existing new-scheme rows never raise a duplicate-key error.
+
+    The id lookups go in slices of ``QUERY_BATCH_SIZE``: asyncpg refuses a
+    statement with more than 32,767 bound arguments, and the map has one entry
+    per distinct edge text.
     """
     from sqlalchemy import delete, select, update
 
     from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
+    from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import QUERY_BATCH_SIZE
 
     try:
         table = await vector_engine.get_table(collection)
@@ -165,17 +170,24 @@ async def rekey_pgvector(vector_engine, collection: str, id_map: dict) -> None:
         old_ids = [str(old_id) for old_id in id_map]
         new_ids = [str(new_id) for new_id in id_map.values()]
 
-        existing_new = {
-            str(row_id)
-            for row_id in (
-                await session.execute(select(table.c.id).where(table.c.id.in_(new_ids)))
-            ).scalars()
-        }
-        rows = (
-            await session.execute(
-                select(table.c.id, table.c.payload).where(table.c.id.in_(old_ids))
+        existing_new = set()
+        rows = []
+        for start in range(0, len(id_map), QUERY_BATCH_SIZE):
+            new_batch = new_ids[start : start + QUERY_BATCH_SIZE]
+            old_batch = old_ids[start : start + QUERY_BATCH_SIZE]
+            existing_new.update(
+                str(row_id)
+                for row_id in (
+                    await session.execute(select(table.c.id).where(table.c.id.in_(new_batch)))
+                ).scalars()
             )
-        ).all()
+            rows.extend(
+                (
+                    await session.execute(
+                        select(table.c.id, table.c.payload).where(table.c.id.in_(old_batch))
+                    )
+                ).all()
+            )
 
         for row in rows:
             new_id = str(id_map[str(row.id)])
