@@ -1,0 +1,293 @@
+"""Keep one ``enola serve`` process running for each checkout and pass questions to it.
+
+The hooks of the Cognee plugin ask enola about a checkout on every read and
+edit of a file. Each checkout has its own process, which answers from an index
+that it keeps in memory. Two routes reach this module:
+
+- ``POST /api/v1/enola/call`` passes one tool call to enola (``call_tool``).
+- ``POST /api/v1/enola/refresh`` asks for a new index of a checkout after an
+  edit (``request_refresh``).
+
+Nothing starts before the first call. The first question or refresh for a
+checkout starts its process and loads the checkout. A question waits for this
+load, which takes several seconds for a large repository. A caller that needs
+fast answers therefore asks for a refresh when its session starts. The process
+then runs until the server stops. A server that is killed or that crashes does
+not stop its processes, and they run on until someone ends them.
+
+Every process writes only under ``<system_root_directory>/enola_serve/`` and
+nothing into a checkout.
+"""
+
+import asyncio
+import json
+import os
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiohttp
+
+from cognee.base_config import get_base_config
+from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+from cognee.shared.logging_utils import get_logger
+from cognee.tasks.code_graph.enola import (
+    _SUBPROCESS_ENV_OVERRIDES,
+    EnolaSnapshotError,
+    find_enola_binary,
+)
+from cognee.tasks.ingestion.save_data_item_to_storage import local_file_paths_accepted
+from cognee.version import get_cognee_version
+
+logger = get_logger("enola_serve")
+
+# Requests for a refresh that arrive within this many seconds share one refresh.
+_REFRESH_DELAY_SECONDS = 1
+
+
+class EnolaUnavailableError(Exception):
+    """The server cannot answer for this checkout. The message is the reason."""
+
+
+@dataclass
+class _Process:
+    subprocess: asyncio.subprocess.Process
+    url: str
+    stderr_task: asyncio.Task
+
+
+@dataclass
+class _Checkout:
+    path: Path
+    process: _Process | None = None
+    session_id: str | None = None
+    load_task: asyncio.Task | None = None
+    refresh_requested: bool = False
+    refresh_task: asyncio.Task | None = None
+
+
+_checkouts: dict[Path, _Checkout] = {}
+# Every process of this server accepts this token.
+_TOKEN = secrets.token_hex(32)
+
+
+def _write_shared_file(file: Path, text: str) -> None:
+    """Write a file of the folder that all processes share, unless it already holds the text.
+
+    enola reads the file at its start. A start that wrote the file again would
+    empty it for a moment, and the process of another checkout could read it then.
+    """
+    if not file.exists() or file.read_text() != text:
+        file.touch(mode=0o600)
+        file.write_text(text)
+
+
+async def _start_process(path: Path) -> _Process:
+    """Start enola for this checkout and return when it listens."""
+    folder = Path(get_base_config().system_root_directory) / "enola_serve"
+    folder.mkdir(parents=True, exist_ok=True)
+    token_file = folder / "token"
+    _write_shared_file(token_file, _TOKEN)
+    # enola reads this file from its working directory. Without the setting it
+    # writes a revision of its architecture history to ~/.enola/graphs/ each
+    # time an index changes, also with --output-root.
+    _write_shared_file(folder / "mcp-arch.yaml", "history:\n  enabled: false\n")
+
+    # enola accepts paths only inside its root, so a process cannot be asked
+    # about the checkout of another process.
+    command = [find_enola_binary(), "serve", "--root", str(path)]
+    command += ["--output-root", str(folder), "--token-file", str(token_file)]
+    # Port 0 makes enola pick a free port. With a session timeout of one year,
+    # a session ends only with the process.
+    command += ["--http", "127.0.0.1:0", "--session-timeout", "8760h"]
+    subprocess = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=folder,
+        env={**os.environ, **_SUBPROCESS_ENV_OVERRIDES},
+        stderr=asyncio.subprocess.PIPE,
+    )
+    lines = []
+    try:
+        while True:
+            line = (await subprocess.stderr.readline()).decode(errors="replace")
+            _, listening, url = line.partition("MCP over Streamable HTTP at ")
+            if listening:
+                break
+            if not line:  # The process has ended.
+                raise EnolaSnapshotError(message=f"enola serve did not start: {''.join(lines)}")
+            lines.append(line)
+    except BaseException:
+        # stop() can cancel the load here, and the module does not know this
+        # process yet, so nothing else would end it.
+        if subprocess.returncode is None:
+            subprocess.terminate()
+        raise
+    stderr_task = asyncio.create_task(_log_stderr(subprocess))
+    return _Process(subprocess, url.strip(), stderr_task)
+
+
+async def _log_stderr(subprocess: asyncio.subprocess.Process) -> None:
+    """Log enola's stderr until the process ends, so that the pipe does not fill up."""
+    async for line in subprocess.stderr:
+        logger.debug("enola serve: %s", line.decode(errors="replace").rstrip())
+
+
+async def _stop_process(process: _Process) -> None:
+    """Terminate enola and wait for its end.
+
+    After SIGTERM, enola ends only when no request to it is open any more. stop()
+    therefore cancels the loads and refreshes first, so that enola ends at once and
+    drops their unfinished work.
+    """
+    if process.subprocess.returncode is None:
+        process.subprocess.terminate()
+    await process.subprocess.wait()
+    await process.stderr_task
+
+
+async def stop() -> None:
+    """Stop every process and forget every checkout."""
+    records = list(_checkouts.values())
+    for record in records:
+        for task in (record.load_task, record.refresh_task):
+            if task:
+                task.cancel()
+    for record in records:
+        if record.process:
+            await _stop_process(record.process)
+    _checkouts.clear()
+
+
+async def _send_rpc_message(record: _Checkout, method: str, params: dict) -> dict | None:
+    """Send one JSON-RPC message in the checkout's MCP session and return the answer.
+
+    The module sends three messages: ``initialize``, ``notifications/initialized``
+    (which has no ``id`` and gets no answer) and ``tools/call``.
+    """
+    message = {"jsonrpc": "2.0", "method": method, "params": params}
+    if not method.startswith("notifications/"):
+        message["id"] = secrets.token_hex(8)
+    headers = {
+        "Authorization": f"Bearer {_TOKEN}",
+        "Accept": "application/json, text/event-stream",
+    }
+    if record.session_id:
+        headers["Mcp-Session-Id"] = record.session_id
+    # aiohttp ends a request after 300 seconds by default, which would end a
+    # long load on every attempt. enola itself cancels a call after 15 minutes.
+    timeout = aiohttp.ClientTimeout(total=None)
+    async with (
+        aiohttp.ClientSession(timeout=timeout) as session,
+        session.post(record.process.url, json=message, headers=headers) as response,
+    ):
+        response.raise_for_status()
+        record.session_id = response.headers.get("Mcp-Session-Id", record.session_id)
+        # enola answers with an event stream. Each `data:` line holds one message.
+        for line in (await response.text()).split("\n"):
+            if line.startswith("data:"):
+                answer = json.loads(line[5:])
+                if "result" in answer or "error" in answer:
+                    return answer
+    return None
+
+
+async def _call_tool_in_session(record: _Checkout, tool: str, arguments: dict) -> dict:
+    """Call one enola tool in the checkout's session. Return {"is_error": bool, "text": str}."""
+    answer = await _send_rpc_message(record, "tools/call", {"name": tool, "arguments": arguments})
+    if "error" in answer:
+        return {"is_error": True, "text": answer["error"]["message"]}
+    result = answer["result"]
+    text = "\n".join(part.get("text", "") for part in result["content"])
+    return {"is_error": bool(result.get("isError")), "text": text}
+
+
+async def _load_checkout(record: _Checkout) -> None:
+    """Build the checkout's index. Start the process and open the session if they are missing."""
+    if record.process is None or record.process.subprocess.returncode is not None:
+        record.session_id = None
+        record.process = await _start_process(record.path)
+    # enola keeps a session until the process ends, so a load after a failed
+    # load uses the session again.
+    if record.session_id is None:
+        client = {"name": "cognee", "version": get_cognee_version()}
+        params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+        await _send_rpc_message(record, "initialize", params)
+        await _send_rpc_message(record, "notifications/initialized", {})
+    answer = await _call_tool_in_session(
+        record, "generate_snapshot", {"repo_path": str(record.path)}
+    )
+    if answer["is_error"]:
+        raise EnolaUnavailableError(answer["text"])
+
+
+async def _ensure_checkout_loaded(path: Path) -> _Checkout:
+    """Start a load of the checkout if it needs one, wait for the load, and return the record."""
+    record = _checkouts.setdefault(path, _Checkout(path))
+    load = record.load_task
+    # The load runs as its own task, so that several first questions share it
+    # and a caller that stops waiting does not cancel it. It starts again after
+    # a failed load and after the end of the checkout's process.
+    if load is None or (
+        load.done() and (load.exception() or record.process.subprocess.returncode is not None)
+    ):
+        record.load_task = asyncio.create_task(_load_checkout(record))
+    await asyncio.shield(record.load_task)
+    return record
+
+
+def _resolve_checkout_path(checkout: str) -> Path:
+    """Return the folder of a checkout that this server may read."""
+    if not local_file_paths_accepted():
+        raise EnolaUnavailableError(
+            "This server does not accept local file paths. Set ACCEPT_LOCAL_FILE_PATH=true "
+            "in the environment of the server to allow them."
+        )
+    try:
+        path = resolve_local_path(checkout)
+    except ValueError as error:
+        raise EnolaUnavailableError(str(error)) from error
+    # enola does not start when its root is not a folder.
+    if not path.is_dir():
+        raise EnolaUnavailableError(f"{path} is not a folder.")
+    return path
+
+
+async def call_tool(checkout: str, tool: str, arguments: dict) -> dict:
+    """Pass one question to enola. Return {"is_error": bool, "text": str}."""
+    record = await _ensure_checkout_loaded(_resolve_checkout_path(checkout))
+    return await _call_tool_in_session(record, tool, arguments)
+
+
+def request_refresh(checkout: str) -> None:
+    """Ask for a refresh of the checkout's index. Return at once."""
+    path = _resolve_checkout_path(checkout)
+    record = _checkouts.setdefault(path, _Checkout(path))
+    record.refresh_requested = True
+    if record.refresh_task is None or record.refresh_task.done():
+        record.refresh_task = asyncio.create_task(_refresh_index(record))
+
+
+async def _refresh_index(record: _Checkout) -> None:
+    """Refresh the checkout's index until no request is left.
+
+    A question is not queued behind the refresh: enola answers it from the
+    earlier index while ``generate_snapshot`` runs.
+    """
+    while record.refresh_requested:
+        await asyncio.sleep(_REFRESH_DELAY_SECONDS)
+        # A request that arrives after this line sets the flag again, so the
+        # loop runs once more.
+        record.refresh_requested = False
+        try:
+            load = record.load_task
+            await _ensure_checkout_loaded(record.path)
+            # A load that started for this refresh has built the index from
+            # the current files, so a second snapshot would repeat its work.
+            if record.load_task is load:
+                answer = await _call_tool_in_session(
+                    record, "generate_snapshot", {"repo_path": str(record.path)}
+                )
+                if answer["is_error"]:
+                    logger.warning("enola did not refresh %s: %s", record.path, answer["text"])
+        except Exception:
+            logger.warning("enola did not refresh %s", record.path, exc_info=True)

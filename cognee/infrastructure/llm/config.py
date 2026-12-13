@@ -1,8 +1,8 @@
 import json
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cognee.shared.overload_policy import OverloadPolicy, PacingBudget
@@ -165,6 +165,11 @@ class LLMConfig(BaseSettings):
     # speech. Set it when the base model has no vision capability.
     image_transcribe_model: str = ""
     graph_prompt_path: str = "generate_graph_prompt.txt"
+    # Reasoning effort for graph extraction only; empty sends none. Values are the OpenAI SDK's,
+    # matched after trimming whitespace and lowercasing.
+    graph_extraction_reasoning_effort: Literal[
+        "", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ] = ""
     image_transcription_prompt_path: str = "transcribe_image_prompt.txt"
     image_transcription_max_completion_tokens: int = 1024
     image_transcription_reasoning_effort: str = "low"
@@ -204,6 +209,12 @@ class LLMConfig(BaseSettings):
     baml_registry: Any | None = None
 
     model_config = SettingsConfigDict(extra="allow")
+
+    @field_validator("graph_extraction_reasoning_effort", mode="before")
+    @classmethod
+    def normalize_graph_extraction_reasoning_effort(cls, value: Any) -> Any:
+        """Trim and lowercase, so `` Low `` reads as ``low`` and a blank value as unset."""
+        return value.strip().lower() if isinstance(value, str) else value
 
     @model_validator(mode="before")
     @classmethod
@@ -335,11 +346,17 @@ class LLMConfig(BaseSettings):
 
             raw_options = {
                 "model": self.baml_llm_model,
-                "temperature": self.baml_llm_temperature,
                 "api_key": self.baml_llm_api_key,
                 "base_url": self.baml_llm_endpoint,
                 "api_version": self.baml_llm_api_version,
             }
+            # The same gate as fold_sampling_params_into_llm_args: an unset
+            # temperature is not sent, because the default model family rejects
+            # any temperature other than the provider default.
+            if "baml_llm_temperature" in self.model_fields_set or is_local_llm(
+                self.baml_llm_provider, self.baml_llm_model
+            ):
+                raw_options["temperature"] = self.baml_llm_temperature
 
             # Note: keep the item only when the value is not None or an empty string (they would override baml default values)
             options = {k: v for k, v in raw_options.items() if v not in (None, "")}

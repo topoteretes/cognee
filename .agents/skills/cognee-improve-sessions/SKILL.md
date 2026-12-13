@@ -209,7 +209,7 @@ Watermarks keep repeat runs cheap:
 
 - Session stages track how many entries were already persisted, per user
   and session.
-- Conflict review uses its last succeeded stamp to select touched entities,
+- Conflict review uses the stamp of its last completed review to select touched entities,
   and retries conflicts with missing citations or pending writes. Source dates
   come from document metadata; session windows use their last entry time.
   Fixed attributes remain disputed even when one document is newer.

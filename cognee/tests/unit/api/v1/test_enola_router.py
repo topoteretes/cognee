@@ -1,0 +1,79 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from cognee.api.v1.enola.routers import get_enola_router
+from cognee.modules.users.methods import get_authenticated_user
+from cognee.tasks.code_graph import enola_serve
+
+MOCK_USER = SimpleNamespace(id=uuid4(), email="test@example.com", is_active=True, tenant_id=uuid4())
+
+
+@pytest.fixture
+def client():
+    app = FastAPI()
+    app.include_router(get_enola_router(), prefix="/enola")
+
+    async def override_user():
+        return MOCK_USER
+
+    app.dependency_overrides[get_authenticated_user] = override_user
+    return TestClient(app)
+
+
+def test_call_returns_the_text_of_enola(client, monkeypatch):
+    async def call_tool(checkout, tool, arguments):
+        assert (checkout, tool, arguments) == ("/repo", "show_symbol", {"name": "main"})
+        return {"is_error": False, "text": "def main(): ..."}
+
+    monkeypatch.setattr(enola_serve, "call_tool", call_tool)
+
+    response = client.post(
+        "/enola/call",
+        json={"checkout": "/repo", "tool": "show_symbol", "arguments": {"name": "main"}},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"available": True, "is_error": False, "text": "def main(): ..."}
+
+
+def test_refresh_passes_the_checkout_to_the_module(client, monkeypatch):
+    request_refresh = Mock()
+    monkeypatch.setattr(enola_serve, "request_refresh", request_refresh)
+
+    response = client.post("/enola/refresh", json={"checkout": "/repo"})
+
+    assert response.status_code == 200
+    assert response.json() == {"available": True}
+    request_refresh.assert_called_once_with("/repo")
+
+
+@pytest.mark.parametrize(
+    "route, function_name, mock_class, body",
+    [
+        ("/enola/call", "call_tool", AsyncMock, {"checkout": "/repo", "tool": "show_symbol"}),
+        ("/enola/refresh", "request_refresh", Mock, {"checkout": "/repo"}),
+    ],
+)
+def test_unavailable_is_an_answer_and_not_an_error(
+    client, monkeypatch, caplog, route, function_name, mock_class, body
+):
+    error = enola_serve.EnolaUnavailableError("not a folder")
+    monkeypatch.setattr(enola_serve, function_name, mock_class(side_effect=error))
+
+    response = client.post(route, json=body)
+
+    assert response.status_code == 200
+    assert response.json() == {"available": False, "reason": "not a folder"}
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]
+
+
+@pytest.mark.parametrize("route", ["/enola/call", "/enola/refresh"])
+def test_api_schema_describes_both_answers_of_a_route(client, route):
+    answers = client.app.openapi()["paths"][route]["post"]["responses"]["200"]["content"]
+
+    assert len(answers["application/json"]["schema"]["anyOf"]) == 2

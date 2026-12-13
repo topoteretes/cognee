@@ -15,6 +15,7 @@ import logging
 import pathlib
 import sqlite3
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -325,21 +326,27 @@ INSERT INTO orders VALUES (1, 1);
 
 
 @pytest.mark.asyncio
-async def test_a_source_does_not_inherit_the_keys_of_an_earlier_source(clean_env):
+async def test_a_source_does_not_inherit_the_keys_of_an_earlier_source(clean_env, monkeypatch):
     """Unscoped sources share one dlt pipeline whose schema never forgets a
     reference. A database without foreign keys, staged after one with them under the
     same table names, must not pick theirs up."""
+    from unittest.mock import AsyncMock
+
     from cognee.tasks.ingestion.create_dlt_source import create_dlt_source_from_connection_string
     from cognee.tasks.ingestion.ingest_dlt_source import ingest_dlt_source
+
+    # Staged for a dataset id no dataset row exists for.
+    monkeypatch.setattr("cognee.tasks.ingestion.ingest_dlt_source._require_dataset", AsyncMock())
 
     linked = _write_source_db(clean_env / "linked.sqlite", LINKED_SQL)
     unlinked = _write_source_db(clean_env / "unlinked.sqlite", UNLINKED_SQL)
 
+    dataset_id = uuid4()
     linked_rows = await ingest_dlt_source(
-        create_dlt_source_from_connection_string(f"sqlite:///{linked}"), "shop"
+        create_dlt_source_from_connection_string(f"sqlite:///{linked}"), "shop", dataset_id
     )
     unlinked_rows = await ingest_dlt_source(
-        create_dlt_source_from_connection_string(f"sqlite:///{unlinked}"), "shop"
+        create_dlt_source_from_connection_string(f"sqlite:///{unlinked}"), "shop", dataset_id
     )
 
     def orders_keys(rows):

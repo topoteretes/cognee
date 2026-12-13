@@ -243,6 +243,7 @@ async def test_the_retriever_reads_a_hub_to_twice_the_answer_it_can_show(
 
     monkeypatch.setattr(retriever_module, "search_entities", hub_hit)
     monkeypatch.setattr(resolved_context, "read_user_resolutions", AsyncMock(return_value=[]))
+    monkeypatch.setattr(resolved_context, "read_user_explanations", AsyncMock(return_value=[]))
     retriever = HybridRetriever(**settings)
     retriever._unified_engine = SimpleNamespace(
         graph=graph, vector=vectors, has_capability=lambda capability: False
@@ -402,6 +403,7 @@ async def test_the_retriever_gives_its_unified_engine_to_the_hub_read(monkeypatc
 
     monkeypatch.setattr(retriever_module, "search_entities", hub_hit)
     monkeypatch.setattr(resolved_context, "read_user_resolutions", AsyncMock(return_value=[]))
+    monkeypatch.setattr(resolved_context, "read_user_explanations", AsyncMock(return_value=[]))
     retriever = HybridRetriever()
     unified = _joining_engine()
     unified.graph, unified.vector = _graph(HUB_RELATIONS + 1), _vectors()

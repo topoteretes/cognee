@@ -84,6 +84,8 @@ SAMPLE_ARGUMENTS = {
     "max_index": 2,
     "message": "contract message",
     "model": "sample-provider/sample-model",
+    # GraphExtractionReasoningEffortError: the configured value the model refused.
+    "reasoning_effort": "low",
     "name": "ContractError",
     "observer": "sample-observer",
     "provider": "sample-provider",
@@ -109,6 +111,9 @@ SAMPLE_ARGUMENTS = {
     "installed": "0.7.4",
     "required": "0.8.0",
     "value": 1,
+    # PipelineRunNotStartedError: the reserved run's pipeline and what stopped it.
+    "pipeline_name": "cognify_pipeline",
+    "cause": ValueError("sample reason"),
 }
 
 

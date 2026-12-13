@@ -125,6 +125,8 @@
   "POST /api/v1/conflicts/{conflict_id}/resolve",
   "POST /api/v1/datasets",
   "POST /api/v1/datasets/{dataset_id}/sparql",
+  "POST /api/v1/enola/call",
+  "POST /api/v1/enola/refresh",
   "POST /api/v1/forget",
   "POST /api/v1/improve",
   "POST /api/v1/integrations/plugins/{plugin_key}/provision",
