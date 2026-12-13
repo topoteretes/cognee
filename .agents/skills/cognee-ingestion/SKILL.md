@@ -47,7 +47,10 @@ All cognee functions are async. Without `dataset_name` data goes to
   `remember()` needs no LLM key only with the first two together
   (`{"treat_as_repository": True, "include_documents": False}`): without the
   declaration it checks the LLM provider before it knows the data is a
-  repository.
+  repository. Over HTTP, `codegraph_config` is a JSON string form field on
+  `POST /add` and `/remember` and an object in the `POST /cognify` body.
+  After `cognee.serve(url)` the client sends it and refuses a server too old
+  to read it, rather than let the options be dropped.
 - **Databases and dlt sources**: a SQL connection string, a dlt
   `DltResource` / `DltSource`, or a CSV. dlt is a core dependency, so no
   extra is needed (`cognee[dlt]` is an empty compatibility extra). Options: `primary_key` (default `"id"`),
@@ -167,8 +170,8 @@ or a remote instance.
 - **`content_type` is strict.** Only `None`, `"skills"`, or `"code"`.
   `"code"` is deprecated: it is a spelling of
   `codegraph_config={"treat_as_repository": True, "include_documents": False}`,
-  raises a `FutureWarning`, rejects `session_id` and needs repository paths
-  or git URLs; `"skills"` ingests into the target dataset like any other call (default
+  emits a `FutureWarning` (the call still runs), rejects `session_id` and
+  needs repository paths or git URLs; `"skills"` ingests into the target dataset like any other call (default
   `main_dataset`); pass `dataset_name` to keep skills in their own dataset.
 - **Session mode needs `CACHING=true`**, and `extractor` cannot be combined
   with `session_id`.
