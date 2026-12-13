@@ -1092,6 +1092,15 @@ def test_a_dropbox_selection_the_source_would_refuse_is_a_422(client, monkeypatc
 
 
 @pytest.fixture(autouse=True)
+def no_dataset_yet(monkeypatch):
+    """The connection's dataset does not exist unless a test says so (it lives in the
+    database): a disconnect then has no staging to hold."""
+    monkeypatch.setattr(
+        "cognee.modules.data.methods.get_authorized_dataset_by_name", AsyncMock(return_value=None)
+    )
+
+
+@pytest.fixture(autouse=True)
 def no_pause(monkeypatch):
     """No connection is paused unless a test says so (the pause lives in the database)."""
     monkeypatch.setattr(
@@ -1491,6 +1500,90 @@ def test_deleting_the_data_waits_for_no_running_sync(client):
     assert response.status_code == 409, response.text
     revoke.assert_not_awaited()
     forget.assert_not_awaited()
+
+
+def _disconnect_patches(integration, dataset_id, revoke, forget):
+    """A connection whose dataset exists, with the route's collaborators replaced."""
+    return (
+        patch.object(
+            _router_module,
+            "get_active_credential_for_user",
+            new=AsyncMock(return_value=type("Cred", (), {"provider_account_id": "ACC1"})()),
+        ),
+        patch.object(integration, "dataset_name", return_value="fake_acme"),
+        patch.object(integration, "revoke_remote", new=AsyncMock()),
+        patch.object(integration, "forget_related_data", new=AsyncMock()),
+        patch.object(_router_module, "revoke_credential_by_account", new=revoke),
+        patch.object(_forget_module, "forget", forget),
+        patch(
+            "cognee.modules.data.methods.get_authorized_dataset_by_name",
+            new=AsyncMock(return_value=type("Dataset", (), {"id": dataset_id})()),
+        ),
+    )
+
+
+def test_deleting_the_data_waits_for_no_other_load_into_the_dataset(client):
+    """Deleting the dataset drops its dlt staging, which a CSV or database load into it
+    holds while it runs. The deletion refused that only after the connection was revoked,
+    as a 502 the owner could not retry: the connection was gone."""
+    from contextlib import ExitStack
+    from uuid import uuid4
+
+    dataset_id = uuid4()
+    revoke = AsyncMock(return_value=True)
+    forget = AsyncMock()
+    load = _ingest_dlt_module._staging_lock(
+        f"dataset:{_ingest_dlt_module.dlt_staging_db_name(dataset_id)}"
+    )
+    assert load.try_acquire()  # a CSV load into the connector's dataset
+    try:
+        with ExitStack() as patches:
+            for patched in _disconnect_patches(
+                supported_integrations["fake"], dataset_id, revoke, forget
+            ):
+                patches.enter_context(patched)
+            response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
+    finally:
+        load.release()
+
+    assert response.status_code == 409, response.text
+    assert "disconnect once it has finished" in response.json()["detail"]
+    revoke.assert_not_awaited()
+    forget.assert_not_awaited()
+
+
+def test_disconnect_holds_the_datasets_staging_until_the_dataset_is_deleted(client):
+    """Claimed before the revoke and held through the deletion: no load can start on the
+    staging in between, and the deletion's own claim is the route's, not a refusal."""
+    from contextlib import ExitStack
+    from uuid import uuid4
+
+    dataset_id = uuid4()
+    staging = _ingest_dlt_module._staging_lock(
+        f"dataset:{_ingest_dlt_module.dlt_staging_db_name(dataset_id)}"
+    )
+    held = []
+
+    async def revoke(*args, **kwargs):
+        held.append(("revoke", staging.locked()))
+        return True
+
+    async def forget(**kwargs):
+        async with _ingest_dlt_module.claim_dlt_staging(dataset_id):  # as empty_dataset does
+            held.append(("forget", staging.locked()))
+        held.append(("after the delete's claim", staging.locked()))
+        return FORGOTTEN
+
+    with ExitStack() as patches:
+        for patched in _disconnect_patches(
+            supported_integrations["fake"], dataset_id, revoke, forget
+        ):
+            patches.enter_context(patched)
+        response = client.delete("/api/v1/integrations/fake/connection?delete_data=true")
+
+    assert response.status_code == 200, response.text
+    assert held == [("revoke", True), ("forget", True), ("after the delete's claim", True)]
+    assert not staging.locked()
 
 
 def test_the_resource_picker_passes_the_parent_through_one_call_path(client, monkeypatch):
