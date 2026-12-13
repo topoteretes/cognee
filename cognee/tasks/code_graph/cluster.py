@@ -43,11 +43,6 @@ if TYPE_CHECKING:
 
 logger = get_logger("code_graph")
 
-# One enola run covers every repository of the cluster, so its budget scales
-# with the members (the per-repository ``timeout``), up to this ceiling: a
-# dataset of many repositories must not hold its lock for hours on one run.
-CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS = 3600.0
-
 
 @dataclass(frozen=True)
 class ClusterMember:
@@ -153,9 +148,8 @@ async def snapshot_dataset_code_repos(
     ``repos`` pairs each ``code_repo`` Data row with its directory. Returns
     None when the dataset is not a cluster: fewer than two repositories whose
     directory exists, or labels that cannot be matched to their repository.
-    The caller then runs each repository on its own. The timeout is per
-    repository, since one run now covers all of them, capped at
-    CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS (never below one repository's budget).
+    The caller then runs each repository on its own. ``timeout`` is one
+    repository's budget; the run gets it once per member, since it covers all.
 
     The snapshot is parsed here, once and off the event loop, and the parse
     travels with the result (``parsed``) to every member's load.
@@ -178,7 +172,9 @@ async def snapshot_dataset_code_repos(
         return None
 
     repo_paths = [repo_path for _data, repo_path in members]
-    cluster_timeout = max(timeout, min(timeout * len(members), CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS))
+    # One enola run covers every repository, so its budget is one repository's
+    # times the members: a hung enola is still stopped, a large dataset is not.
+    cluster_timeout = timeout * len(members)
     output_dir = cluster_output_dir(dataset_id)
     # The members' load_code_graph checks too, but only after this enola run:
     # an adapter without the lookups must fail before it.

@@ -211,7 +211,7 @@ async def test_cluster_snapshot_runs_enola_once_and_labels_each_member(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_cluster_timeout_scales_with_the_members_up_to_the_cap(monkeypatch, tmp_path):
+async def test_cluster_timeout_scales_with_the_members_with_no_ceiling(monkeypatch, tmp_path):
     golf, ui = _repos(tmp_path, "golf", "ui")
     snapshot_dir = _write_snapshot(tmp_path, members=[("golf", golf), ("ui", ui)])
     run_cluster = AsyncMock(return_value=snapshot_dir)
@@ -219,14 +219,9 @@ async def test_cluster_timeout_scales_with_the_members_up_to_the_cap(monkeypatch
     repos = [(_row(golf), golf), (_row(ui), ui)]
 
     await snapshot_dataset_code_repos(uuid4(), repos, timeout=3000.0)
-    # 2 x 3000 s would exceed the cap: the cluster gets the cap.
-    assert (
-        run_cluster.await_args.kwargs["timeout"] == cluster_module.CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS
-    )
-
-    await snapshot_dataset_code_repos(uuid4(), repos, timeout=7200.0)
-    # ... but never less than one repository's own budget.
-    assert run_cluster.await_args.kwargs["timeout"] == 7200.0
+    # One repository's budget per member, however large: a big dataset is not
+    # failed for being big.
+    assert run_cluster.await_args.kwargs["timeout"] == 6000.0
 
 
 # --- loading one member of a cluster snapshot ---------------------------------
