@@ -28,6 +28,8 @@ STATUS_CHANGED = "changed"
 STATUS_MOVED = "moved"
 STATUS_REMOVED = "removed"
 STATUS_SEVERAL_MATCHES = "several_matches"
+# enola answered from an index that does not have the latest change of the code's file.
+STATUS_NOT_CHECKED = "not_checked"
 
 # enola's status of a stamp (``enola locate --stamps``) under the names the lessons
 # request returns.
@@ -135,13 +137,23 @@ async def stamp_symbols(root: Path, names: list[str], files: list[str]) -> list[
     return stamps
 
 
-async def stamp_statuses(root: Path, stamps: list[dict]) -> list[dict]:
+async def stamp_statuses(
+    root: Path, stamps: list[dict], changed_files: set[str] = frozenset()
+) -> list[dict]:
     """The stamps with their status now, in the order given.
 
     Each stamp comes back with ``status``: ``unchanged``, ``changed``, ``moved`` (with
-    ``moved_to``, the file the code is in now), ``removed`` or ``several_matches``.
-    The symbols of all the stamps are checked in one enola call, so the cost does not
-    grow with the number of lessons.
+    ``moved_to``, the file the code is in now), ``removed``, ``several_matches`` or
+    ``not_checked``. The symbols of all the stamps are checked in one enola call, so the
+    cost does not grow with the number of lessons.
+
+    ``changed_files`` are the files that changed since enola built its index
+    (``enola_serve.files_changed_since_index``). enola answers for a function or class
+    from that index, so a symbol stamp gets ``not_checked`` when its code is in one of
+    those files: the file of the stamp or the file it moved to, and for a name stamped
+    without a file, a file in which enola finds the name. A declaration added to another
+    changed file is not seen until the new index. A file stamp always gets its status,
+    because it is read from the file itself.
     """
     statuses: list[dict] = [dict(stamp) for stamp in stamps]
     with_id = [stamp for stamp in statuses if stamp["kind"] == "symbol" and "id" in stamp]
@@ -161,10 +173,15 @@ async def stamp_statuses(root: Path, stamps: list[dict]) -> list[dict]:
             stamp["status"] = _ENOLA_STATUSES[checked["status"]]
             if stamp["status"] == STATUS_MOVED:
                 stamp["moved_to"] = checked["symbol"]["file"]
+            if changed_files & {stamp["file"], stamp.get("moved_to")}:
+                stamp["status"] = STATUS_NOT_CHECKED
+                stamp.pop("moved_to", None)
     if by_name:
         answer = await locate(root, {"names": [stamp["name"] for stamp in by_name]})
         for stamp, found in zip(by_name, answer["names"], strict=True):
             stamp["status"] = _NAME_MATCHES[found["match"]]
+            if changed_files & {symbol["file"] for symbol in found.get("symbols") or []}:
+                stamp["status"] = STATUS_NOT_CHECKED
     for stamp in statuses:
         if stamp["kind"] == "file":
             content_hash = await asyncio.to_thread(_file_content_hash, root, stamp["file"])
@@ -180,16 +197,20 @@ async def stamp_statuses(root: Path, stamps: list[dict]) -> list[dict]:
 def lesson_status(stamps: list[dict]) -> dict:
     """The one status of a lesson from its checked stamps.
 
-    ``unchanged`` when every stamp is unchanged, otherwise the status of the first
-    stamp that is not (with ``moved_to`` when that stamp moved). A lesson without
-    stamps has no status (``{}``).
+    ``unchanged`` when every stamp is unchanged. Otherwise the status of the first
+    stamp that is neither unchanged nor ``not_checked`` (with ``moved_to`` when that
+    stamp moved), because a change that was checked says more than a stamp that was
+    not checked; ``not_checked`` when there is no such stamp. A lesson without stamps
+    has no status (``{}``).
     """
     if not stamps:
         return {}
     for stamp in stamps:
-        if stamp["status"] != STATUS_UNCHANGED:
+        if stamp["status"] not in (STATUS_UNCHANGED, STATUS_NOT_CHECKED):
             status = {"stamp_status": stamp["status"]}
             if "moved_to" in stamp:
                 status["moved_to"] = stamp["moved_to"]
             return status
+    if any(stamp["status"] == STATUS_NOT_CHECKED for stamp in stamps):
+        return {"stamp_status": STATUS_NOT_CHECKED}
     return {"stamp_status": STATUS_UNCHANGED}

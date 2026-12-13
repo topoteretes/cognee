@@ -115,8 +115,9 @@ async def _checked_stamps(checkout: str | None, rows: list) -> dict[UUID, list[d
     """The stamps of ``rows`` with their status in the checkout, by lesson id; None
     when there is no checkout or enola cannot read it.
 
-    The status is read from an index of the files as they are now: when a file
-    changed since enola built its index, the request waits for a new one.
+    The request does not wait for a new index: when files changed since enola built
+    its index, it asks for a new one and answers from the index enola has, in which a
+    stamp of a function or class in a changed file is ``not_checked``.
     """
     if not checkout:
         return None
@@ -125,9 +126,10 @@ async def _checked_stamps(checkout: str | None, rows: list) -> dict[UUID, list[d
         # Also without stamps to check, the answer says whether the server may read
         # the checkout.
         root = enola_serve.resolve_checkout_path(checkout)
-        if stamps:
-            await enola_serve.ensure_index_current(root)
-        checked = iter(await stamp_statuses(root, stamps))
+        changed = await enola_serve.files_changed_since_index(root) if stamps else set()
+        if changed:
+            enola_serve.request_refresh(checkout)
+        checked = iter(await stamp_statuses(root, stamps, changed))
     except enola_serve.EnolaUnavailableError as error:
         logger.info("No stamp status, enola is not available for %s: %s", checkout, error)
         return None
@@ -180,7 +182,8 @@ async def read_lessons(
     lessons are left out unless ``include_failed``. With a ``checkout`` that enola can
     read, each lesson of the project also has ``"stamps"`` (each stamp with its
     ``status``) and, when it has stamps, one ``"stamp_status"``: ``unchanged``,
-    ``changed``, ``moved`` (with ``"moved_to"``), ``removed`` or ``several_matches``;
+    ``changed``, ``moved`` (with ``"moved_to"``), ``removed``, ``several_matches`` or
+    ``not_checked`` (the code's file changed after enola's last index);
     ``stamps_checked`` says whether that happened.
 
     ``todo_items`` are the items the project's sessions left unfinished, of

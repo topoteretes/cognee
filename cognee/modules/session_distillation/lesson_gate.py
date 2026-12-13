@@ -425,8 +425,8 @@ async def open_gate(checkout: str | None, *, recorded: bool = False) -> LessonGa
     (``enola_serve.recorded_checkout_path``); never set it for a path from a request.
 
     The first call for a checkout loads it into enola, which takes several seconds
-    for a large repository. Every call waits until enola's index matches the files
-    as they are now, so a function added a moment ago is known to the gate.
+    for a large repository. Every call waits until enola's index is built from the
+    files as the call finds them, so a function added a moment ago is known to the gate.
     """
     if not checkout:
         return None

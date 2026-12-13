@@ -20,7 +20,6 @@ nothing into a checkout.
 """
 
 import asyncio
-import hashlib
 import json
 import os
 import secrets
@@ -69,8 +68,9 @@ class _Checkout:
     load_task: asyncio.Task | None = None
     refresh_requested: bool = False
     refresh_task: asyncio.Task | None = None
-    # The fingerprint of the files (``_files_fingerprint``) the index was last built from.
-    indexed_fingerprint: str | None = None
+    # The files (``_list_files``) the index was last built from. A new index brings a
+    # new dict.
+    indexed_files: dict[str, tuple[int, int]] | None = None
 
 
 _checkouts: dict[Path, _Checkout] = {}
@@ -208,33 +208,34 @@ async def _call_tool_in_session(record: _Checkout, tool: str, arguments: dict) -
     return {"is_error": bool(result.get("isError")), "text": text}
 
 
-def _files_fingerprint(path: Path) -> str:
-    """A fingerprint of the checkout's files: the path, size and change time of each.
+def _list_files(path: Path) -> dict[str, tuple[int, int]]:
+    """The checkout's files: the size and change time of each, by its path inside the
+    checkout (with ``/``, as enola writes it).
 
     It reads no file content, so it is cheap enough to compute before a question.
     """
     from cognee.tasks.code_graph.code_repo import walk_repo_files
 
     files, _skipped = walk_repo_files(path)
-    fingerprint = hashlib.sha256()
+    listed = {}
     for file in files:
         stat = file.stat()
-        fingerprint.update(f"{file}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
-    return fingerprint.hexdigest()
+        listed[file.relative_to(path).as_posix()] = (stat.st_size, stat.st_mtime_ns)
+    return listed
 
 
 async def _generate_snapshot(record: _Checkout) -> dict:
-    """Build the checkout's index from its files and remember their fingerprint.
+    """Build the checkout's index from its files and remember the files.
 
-    The fingerprint is taken before enola reads the files, so an edit made while
-    the index is built still counts as a change afterwards.
+    The files are listed before enola reads them, so an edit made while the index
+    is built still counts as a change afterwards.
     """
-    fingerprint = await asyncio.to_thread(_files_fingerprint, record.path)
+    files = await asyncio.to_thread(_list_files, record.path)
     answer = await _call_tool_in_session(
         record, "generate_snapshot", {"repo_path": str(record.path)}
     )
     if not answer["is_error"]:
-        record.indexed_fingerprint = fingerprint
+        record.indexed_files = files
     return answer
 
 
@@ -337,21 +338,38 @@ def _start_refresh(path: Path) -> _Checkout:
 
 
 async def ensure_index_current(path: Path) -> None:
-    """Wait until the index of the folder is built from the files as they are now.
+    """Wait until the index of the folder is built from the files as this call finds them.
 
     ``path`` is a folder that ``resolve_checkout_path`` or ``recorded_checkout_path``
     returned. A refresh that is running is awaited; when the files changed since
-    the index was built, a refresh is started and awaited too. Raises
-    ``EnolaUnavailableError`` when enola did not build a current index.
+    the index was built, a refresh is started and awaited too. A file that changes
+    again while enola builds that index is not waited for: in a checkout where a
+    file changes all the time, such as the ``db.sqlite3`` of a running server, no
+    index would ever match the files. Raises ``EnolaUnavailableError`` when enola
+    built no new index.
     """
     record = await _ensure_checkout_loaded(path)
     if record.refresh_task is not None and not record.refresh_task.done():
         await asyncio.shield(record.refresh_task)
-    if await asyncio.to_thread(_files_fingerprint, path) == record.indexed_fingerprint:
+    if await asyncio.to_thread(_list_files, path) == record.indexed_files:
         return
+    indexed = record.indexed_files
     await asyncio.shield(_start_refresh(path).refresh_task)
-    if await asyncio.to_thread(_files_fingerprint, path) != record.indexed_fingerprint:
+    if record.indexed_files is indexed:
         raise EnolaUnavailableError(f"enola did not refresh its index of {path}.")
+
+
+async def files_changed_since_index(path: Path) -> set[str]:
+    """The files of the folder that were added, changed or deleted since enola built
+    its index, by their path inside the folder; empty when the index is current.
+
+    ``path`` is a folder that ``resolve_checkout_path`` or ``recorded_checkout_path``
+    returned. Does not wait for a refresh: enola answers from the index it has.
+    """
+    record = await _ensure_checkout_loaded(path)
+    files = await asyncio.to_thread(_list_files, path)
+    indexed = record.indexed_files or {}
+    return {file for file in files.keys() | indexed.keys() if files.get(file) != indexed.get(file)}
 
 
 async def _refresh_index(record: _Checkout) -> None:

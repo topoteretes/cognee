@@ -157,7 +157,10 @@ class StampDTO(OutDTO):
 
     kind: str = Field(description="`symbol` (a function or class) or `file`.")
     status: str = Field(
-        description="`unchanged`, `changed`, `moved`, `removed` or `several_matches`."
+        description=(
+            "`unchanged`, `changed`, `moved`, `removed`, `several_matches` or "
+            "`not_checked` (the code's file changed after enola's last index)."
+        )
     )
     id: str | None = Field(default=None, description="enola's id of the symbol.")
     name: str | None = Field(default=None, description="The symbol's name.")
@@ -1082,7 +1085,10 @@ def get_datasets_router() -> APIRouter:
           chunk in the vector store, which is every failed lesson). When
           `stampsChecked`, a lesson of the project has `"stamps"`, each with its
           `status`, and one `"stampStatus"`: `unchanged`, `changed`, `moved` (with
-          `"movedTo"`), `removed` or `several_matches`.
+          `"movedTo"`), `removed`, `several_matches` or `not_checked`. A lesson
+          gets `not_checked` when the file of the code it names changed after
+          enola's last index: the request asks for a new index and does not wait
+          for it.
         - **todoItems**: the items the project's sessions left unfinished, each
           `{"id", "text", "gitBranch", "sessionId", "updatedAt"}`. Empty for an
           empty `projectNodeSets`.

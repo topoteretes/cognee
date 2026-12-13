@@ -234,10 +234,12 @@ described above. A caller's checkout inside cognee's own storage folders is refu
 
 Opening the gate reads the whole checkout (its Markdown files and the words of its code,
 configuration and script files), so one `improve()` run opens it once, for every session
-and for the `judge_stored_lessons` stage. Before the gate is used, and before stamps are
-checked for the lessons request, cognee compares the files with the ones enola's index was
-built from (path, size and change time) and waits for a new index when they differ, so a
-function added a moment ago is known.
+and for the `judge_stored_lessons` stage. Before the gate is used, cognee compares the
+files with the ones enola's index was built from (path, size and change time) and waits for
+a new index when they differ, so a function added a moment ago is known. A file that
+changes again while that index is built is not waited for, because in a checkout where a
+file changes all the time (the `db.sqlite3` of a running server) no index would match. The
+lessons request does not wait for a new index (see `not_checked` below).
 
 **Two parts.** The first is plain code (`LessonGate.check_statement`), run on every lesson
 the writer accepted:
@@ -382,9 +384,12 @@ project's lessons and open to-do items in one answer:
   `includeFailed`;
 - with a `checkout` enola can read, each lesson of the project has its `stamps` with a
   `status` each, and one `stampStatus`: `unchanged` when every stamp is, otherwise the
-  status of the first stamp that is not: `changed`, `moved` (with `movedTo`), `removed` or
-  `several_matches`. The status is worked out on each request, from an index of the files
-  as they are now.
+  status of the first stamp that is neither unchanged nor `not_checked`: `changed`, `moved`
+  (with `movedTo`), `removed` or `several_matches`; `not_checked` when there is no such
+  stamp. The status is worked out on each request. A file's stamp is read from the file,
+  so it is always current. A function's or a class's stamp is read from enola's index, and
+  it is `not_checked` when the code's file changed after that index was built: the request
+  then asks for a new index and does not wait for it, so the next request checks it.
 
 The HTTP answer has camelCase keys and a schema in OpenAPI (`LessonsResponseDTO`); only
 `metadata` keeps the keys of the stored metadata. `cognee.datasets.lessons(...)` returns the

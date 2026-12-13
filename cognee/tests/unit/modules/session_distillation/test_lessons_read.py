@@ -321,21 +321,21 @@ async def test_with_a_checkout_each_lesson_of_the_project_gets_one_stamp_status(
     async def fake_distances(dataset, query):
         return {}
 
-    made_current = []
+    async def no_changes(root):
+        return set()
 
-    async def fake_current(root):
-        made_current.append(root)
-
-    async def fake_statuses(root, stamps):
-        # The stamps are checked once enola's index matches the files.
-        assert made_current == [Path("/work/shop")]
-        assert root == Path("/work/shop") and stamps == [symbol, file]
+    async def fake_statuses(root, stamps, changed):
+        assert root == Path("/work/shop") and stamps == [symbol, file] and changed == set()
         return [{**symbol, "status": "unchanged"}, {**file, "status": "changed"}]
+
+    def no_refresh(checkout):
+        raise AssertionError("no file changed, so no new index is needed")
 
     monkeypatch.setattr(lessons, "lesson_distances", fake_distances)
     monkeypatch.setattr(lessons, "stamp_statuses", fake_statuses)
     monkeypatch.setattr(lessons.enola_serve, "resolve_checkout_path", Path)
-    monkeypatch.setattr(lessons.enola_serve, "ensure_index_current", fake_current)
+    monkeypatch.setattr(lessons.enola_serve, "files_changed_since_index", no_changes)
+    monkeypatch.setattr(lessons.enola_serve, "request_refresh", no_refresh)
 
     answer = await read_lessons(DATASET, PROJECT, query="q", checkout="/work/shop")
     by_statement = {lesson["statement"]: lesson for lesson in answer["lessons"]}
@@ -349,6 +349,36 @@ async def test_with_a_checkout_each_lesson_of_the_project_gets_one_stamp_status(
     # A lesson of another project cannot be checked against this checkout.
     assert "stamps" not in by_statement["Use C."]
     assert by_statement["Use C."]["distance"] is None
+
+
+@pytest.mark.asyncio
+async def test_after_a_change_stamps_are_checked_against_the_old_index_without_waiting(
+    monkeypatch,
+):
+    symbol = {"kind": "symbol", "id": "1", "name": "queue.send_batch", "file": "queue.py"}
+    _patch_rows(monkeypatch, [_lesson("Use A.", stamps=[symbol])])
+    refreshed = []
+
+    async def changed_files(root):
+        return {"queue.py"}
+
+    async def fake_statuses(root, stamps, changed):
+        # The new index was asked for before the stamps were checked, and not awaited.
+        assert refreshed == ["/work/shop"] and changed == {"queue.py"}
+        return [{**symbol, "status": "not_checked"}]
+
+    async def never(path):
+        raise AssertionError("the lessons request does not wait for a new index")
+
+    monkeypatch.setattr(lessons, "stamp_statuses", fake_statuses)
+    monkeypatch.setattr(lessons.enola_serve, "resolve_checkout_path", Path)
+    monkeypatch.setattr(lessons.enola_serve, "files_changed_since_index", changed_files)
+    monkeypatch.setattr(lessons.enola_serve, "request_refresh", refreshed.append)
+    monkeypatch.setattr(lessons.enola_serve, "ensure_index_current", never)
+
+    answer = await read_lessons(DATASET, PROJECT, checkout="/work/shop")
+    assert answer["stamps_checked"] is True
+    assert answer["lessons"][0]["stamp_status"] == "not_checked"
 
 
 @pytest.mark.asyncio
@@ -370,7 +400,7 @@ def no_enola(monkeypatch):
     async def never(*args, **kwargs):
         raise AssertionError("enola must not be asked about a checkout the server refuses")
 
-    monkeypatch.setattr(lessons.enola_serve, "ensure_index_current", never)
+    monkeypatch.setattr(lessons.enola_serve, "files_changed_since_index", never)
     monkeypatch.setattr(lessons.enola_serve, "call_tool_at", never)
 
 

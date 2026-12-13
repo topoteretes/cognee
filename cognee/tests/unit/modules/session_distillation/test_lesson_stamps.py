@@ -18,6 +18,7 @@ from cognee.modules.session_distillation.lesson_gate import (
 from cognee.modules.session_distillation.lesson_stamps import (
     STATUS_CHANGED,
     STATUS_MOVED,
+    STATUS_NOT_CHECKED,
     STATUS_REMOVED,
     STATUS_SEVERAL_MATCHES,
     STATUS_UNCHANGED,
@@ -128,6 +129,26 @@ async def test_an_edit_without_a_refresh_is_seen_by_the_gate_and_by_the_stamps(r
 
 
 @pytest.mark.asyncio
+async def test_a_function_in_a_file_changed_after_the_index_is_not_checked(repo):
+    """The lessons request answers from enola's index without waiting for a new one, so a
+    function whose file changed after that index does not read ``unchanged``."""
+    stamps = await _stamps(repo)
+    (repo / "queue.py").write_text(
+        "def send_batch(items):\n    for item in items:\n        print(item, flush=True)\n"
+        "    return len(items)\n"
+    )
+    changed = await enola_serve.files_changed_since_index(repo)
+    assert changed == {"queue.py"}
+
+    checked = await stamp_statuses(repo, stamps, changed)
+    # The file is read from the disk, so its status is known.
+    assert [stamp["status"] for stamp in checked] == [STATUS_NOT_CHECKED, STATUS_CHANGED]
+    # A change that was checked says more than a stamp that was not checked.
+    assert lesson_status(checked) == {"stamp_status": STATUS_CHANGED}
+    assert lesson_status(checked[:1]) == {"stamp_status": STATUS_NOT_CHECKED}
+
+
+@pytest.mark.asyncio
 async def test_an_unchanged_checkout_is_not_indexed_again(repo, monkeypatch):
     await open_gate(str(repo))
 
@@ -175,6 +196,12 @@ async def test_a_name_with_several_declarations_is_narrowed_by_the_named_file(re
     assert several.reason is None and several.stamps == [{"kind": "symbol", "name": "send_batch"}]
     checked = await stamp_statuses(repo, several.stamps)
     assert lesson_status(checked) == {"stamp_status": STATUS_SEVERAL_MATCHES}
+
+    # A file in which enola found the name changed after the index.
+    (repo / "other.py").write_text("def send_batches(items):\n    return 0\n")
+    changed = await enola_serve.files_changed_since_index(repo)
+    checked = await stamp_statuses(repo, several.stamps, changed)
+    assert lesson_status(checked) == {"stamp_status": STATUS_NOT_CHECKED}
 
 
 @pytest.mark.asyncio

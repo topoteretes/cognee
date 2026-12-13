@@ -227,6 +227,46 @@ async def test_an_index_that_enola_does_not_refresh_is_not_taken_for_current(rep
 
 
 @pytest.mark.asyncio
+async def test_a_file_that_changes_while_the_index_is_built_does_not_fail_the_wait(
+    repos, snapshot_calls
+):
+    """A file that changes all the time, such as the database of a running server,
+    would otherwise make every wait fail."""
+    first, _second = repos
+    await enola_serve.ensure_index_current(first)
+    (first / "orders" / "order.py").write_text("def place_order(amount):\n    return amount\n")
+
+    snapshot_calls.release.clear()
+    snapshot_calls.entered.clear()
+    wait = asyncio.create_task(enola_serve.ensure_index_current(first))
+    await snapshot_calls.entered.wait()
+    (first / "db.sqlite3").write_bytes(b"a row")
+    snapshot_calls.release.set()
+    await asyncio.wait_for(wait, timeout=30)
+
+    assert snapshot_calls.count == 2
+    assert await enola_serve.files_changed_since_index(first) == {"db.sqlite3"}
+
+
+@pytest.mark.asyncio
+async def test_changed_files_are_listed_without_waiting_for_a_new_index(repos, snapshot_calls):
+    first, _second = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    assert await enola_serve.files_changed_since_index(first) == set()
+
+    (first / "billing" / "invoice.py").write_text("def make_invoice(amount):\n    return amount\n")
+    (first / "orders" / "order.py").unlink()
+    (first / "notes.txt").write_text("A new file.\n")
+
+    assert await enola_serve.files_changed_since_index(first) == {
+        "billing/invoice.py",
+        "orders/order.py",
+        "notes.txt",
+    }
+    assert snapshot_calls.count == 1
+
+
+@pytest.mark.asyncio
 async def test_question_after_the_process_was_killed_starts_a_new_process(repos):
     first, _ = repos
     await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
