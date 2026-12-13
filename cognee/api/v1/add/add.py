@@ -25,8 +25,10 @@ from cognee.modules.pipelines.models.PipelineRunInfo import (
     PipelineRunAlreadyCompleted,
     PipelineRunCompleted,
 )
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import ADD_PIPELINE_NAME
 from cognee.tasks.ingestion import ingest_data, resolve_data_directories
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.dlt_config import resolve_dlt_options, with_csv_loader_options
@@ -61,6 +63,7 @@ async def add(
     data_cache: bool = True,
     skip_connection_test: bool = False,
     branch: str | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
     **kwargs,
 ):
     """
@@ -226,6 +229,12 @@ async def add(
                 a URL at a time: adding it on another branch re-indexes the code graph, but the
                 documents ingested from the previous branch stay. A missing branch raises
                 ``CodeRepositoryError``; not supported while connected to a remote instance.
+        reserved_run: An add run recorded as started before this call
+                (``reserve_pipeline_run``), which this call's run continues instead of
+                starting its own, under the same run id and ownership lock. ``remember()``
+                reserves it so the dataset's status shows the run from the moment it
+                answers. It must be reserved for the dataset this call writes; not supported
+                while connected to a remote instance.
 
     Returns:
         PipelineRunInfo: Information about the ingestion pipeline execution including:
@@ -326,6 +335,11 @@ async def add(
 
     client = get_remote_client()
     if client is not None:
+        if reserved_run is not None:
+            raise ValueError(
+                "reserved_run is not supported while connected to a remote Cognee instance: "
+                "the remote runs the pipeline and records its own run."
+            )
         if branch is not None:
             # client.add() sends only the data and the dataset name, so the remote would
             # clone the default branch instead.
@@ -436,9 +450,10 @@ async def add(
 
     # Expand DLT resources (and auto-detected CSV/connection strings) into
     # standard DataItems before the pipeline sees them. orphan_cleanup (when
-    # not None) deletes dlt rows no longer present in the source; it is
-    # deferred until after the fresh rows are committed to avoid a data-loss
-    # window on a mid-ingest failure.
+    # not None) deletes dlt rows no longer present in the source and records
+    # the dlt loads each document source committed; it is deferred until after
+    # the fresh rows are committed to avoid a data-loss window on a mid-ingest
+    # failure.
     # The dataset's stored name, not the caller's argument: a DLT manifest's
     # identity is seeded from (dataset name, source name), and update()'s
     # rebuild re-adds by dataset_id alone. Passing None there would mint a
@@ -463,8 +478,9 @@ async def add(
         # Never delete the previous data without proof its replacement succeeded.
         if orphan_cleanup is not None:
             logger.warning(
-                "Skipping DLT orphan cleanup for background ingestion; "
-                "reload the affected source in the foreground to propagate upstream deletions."
+                "Skipping DLT orphan cleanup for background ingestion: upstream deletions are "
+                "not propagated and document syncs record no committed loads, so the next sync "
+                "reads every staged row again; reload the affected source in the foreground."
             )
             orphan_cleanup = None
         data = await materialize_stream_for_background(data)
@@ -477,7 +493,7 @@ async def add(
         datasets=[authorized_dataset.id],
         data=data,
         user=user,
-        pipeline_name="add_pipeline",
+        pipeline_name=ADD_PIPELINE_NAME,
         vector_db_config=vector_db_config,
         graph_db_config=graph_db_config,
         incremental_loading=incremental_loading,
@@ -486,6 +502,7 @@ async def add(
         embedding_config=embedding_config,
         data_cache=data_cache,
         skip_connection_test=skip_connection_test,
+        reserved_run=reserved_run,
         # run_tasks resolves repository URLs itself, before this task list runs.
         extras={"repo_branch": branch},
     )

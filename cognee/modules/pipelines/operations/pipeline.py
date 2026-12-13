@@ -36,6 +36,7 @@ from cognee.modules.pipelines.layers.setup_and_check_environment import (
     setup_and_check_environment,
 )
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.pipelines.operations.run_tasks import run_tasks
 from cognee.modules.pipelines.tasks.task import Task, pipeline_needs_llm
 from cognee.modules.users.models import User
@@ -93,21 +94,24 @@ async def run_pipeline(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
 ):
     """Run ``tasks`` over each authorized dataset and yield its ``PipelineRunInfo`` events.
 
     An async generator: iterate it to drive the runs. Datasets run one after another,
     each under its dataset lock (see ``run_pipeline_per_dataset``), and each yields
     ``PipelineRunStarted`` followed by ``PipelineRunCompleted`` or ``PipelineRunErrored``.
-    With ``incremental_loading`` or ``data_cache`` set, a data item already completed for
-    ``pipeline_name`` in that dataset is skipped, recorded as
-    ``PipelineRunAlreadyCompleted`` in the run's ``data_ingestion_info``.
+    With ``incremental_loading`` or ``data_cache`` set, dataset-wide reads select only
+    pending items. Completed items are absent from ``data_ids`` and ``data_ingestion_info``;
+    a fully completed dataset returns empty lists. Explicitly supplied completed items
+    still produce ``PipelineRunAlreadyCompleted`` entries.
 
     ``datasets`` takes names or ids. Omitted, the run covers every dataset the user may
     write to. A name the user has no dataset for creates that dataset; an unknown
     ``UUID``, or no dataset at all, raises ``DatasetNotFoundError``. ``data`` limits the
     run to those items, and a ``Data`` row or its id (a ``UUID``) selects that row;
-    without it each dataset's run covers all of its rows.
+    without it each dataset covers pending rows when incremental loading or caching is
+    enabled, and all rows otherwise.
     ``llm_config`` and ``embedding_config`` apply inside each dataset's database context.
 
     ``tasks`` is either the task list every data item runs, or a callable
@@ -131,7 +135,12 @@ async def run_pipeline(
 
     ``data_item_executor`` may run this call's data items in other processes
     (see ``cognee.modules.pipelines.execution``). It applies to this call only
-    and comes before an executor registered for the process."""
+    and comes before an executor registered for the process.
+
+    ``reserved_run`` is a run recorded as started before this call
+    (``reserve_pipeline_run``), which the dataset's run continues instead of starting
+    its own (see ``run_tasks``). The call must cover that run's dataset and no other,
+    or it raises ``ValueError`` before any dataset runs."""
     if tasks is None:
         raise ValueError(
             "run_pipeline requires tasks: a task list or a per-item task resolver callable"
@@ -147,6 +156,8 @@ async def run_pipeline(
     )
 
     user, authorized_datasets = await resolve_authorized_user_datasets(datasets, user)
+    if reserved_run is not None:
+        reserved_run.require_only_dataset(authorized_datasets)
 
     # TODO: If multiple datasets are provided, we currently run them sequentially to avoid overwhelming the system with too many concurrent pipeline runs.
     #       In the future, we could consider adding concurrency here with proper resource management and limits.
@@ -168,6 +179,7 @@ async def run_pipeline(
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
             data_item_executor=data_item_executor,
+            reserved_run=reserved_run,
         )
         run_completed = False
         try:
@@ -205,6 +217,7 @@ async def run_pipeline_per_dataset(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
 ):
     """Run one dataset's pipeline under its dataset lock and yield its run events.
 
@@ -217,8 +230,10 @@ async def run_pipeline_per_dataset(
 
     ``Data`` rows in ``data``, given as rows or by id, are read once the lock is held, so
     tasks see each row as it is now, and once however often it was selected. Rows deleted
-    meanwhile are dropped, and an id that names no row of the dataset raises; without
-    ``data`` the run covers every row of the dataset (see ``get_selected_dataset_data``).
+    meanwhile are dropped, and an id that names no row of the dataset raises (see
+    ``get_selected_dataset_data``). With ``data`` None the run covers pending rows when
+    incremental loading or caching is enabled, otherwise every row; an empty list runs
+    over none (an add whose sources had nothing new).
     The remaining arguments pass through to ``run_tasks``.
     Callers normally use ``run_pipeline``, which authorizes the user and datasets first.
     """
@@ -229,8 +244,11 @@ async def run_pipeline_per_dataset(
         # Read under the dataset lock, so the run sees each selected row as it is now.
         body_data = (
             await get_selected_dataset_data(dataset.id, data)
-            if data
-            else await get_dataset_data(dataset_id=dataset.id)
+            if data is not None
+            else await get_dataset_data(
+                dataset_id=dataset.id,
+                pending_pipeline=pipeline_name if incremental_loading or data_cache else None,
+            )
         )
 
         # The run always proceeds. Concurrent runs on one dataset are serialized
@@ -252,6 +270,7 @@ async def run_pipeline_per_dataset(
             after_run_completed=after_run_completed,
             after_items_ran=after_items_ran,
             data_item_executor=data_item_executor,
+            reserved_run=reserved_run,
         )
 
         async with aclosing(pipeline_run):
@@ -269,5 +288,12 @@ async def run_pipeline_per_dataset(
             await get_dataset_lock(dataset.id),
             aclosing(drive_marking_held(dataset.id, body)) as source,
         ):
+            # Only the outermost run provisions/checks storage. Nested runs reuse
+            # its lock and preflight, before any payload read or run ID is emitted.
+            from cognee.infrastructure.databases.utils.preflight_dataset_storage import (
+                preflight_dataset_storage,
+            )
+
+            await preflight_dataset_storage(dataset)
             async for run_info in source:
                 yield run_info
