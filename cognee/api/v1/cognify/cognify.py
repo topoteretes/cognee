@@ -45,6 +45,7 @@ from cognee.modules.ontology.ontology_env_config import get_ontology_env_config
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.execution import DataItemExecutor, register_task_resolver_factory
 from cognee.modules.pipelines.layers.pipeline_execution_mode import get_pipeline_executor
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.pipelines.tasks.task import Task, pipeline_needs_llm
 from cognee.modules.users.models import User
 from cognee.shared.data_models import KnowledgeGraph
@@ -438,6 +439,7 @@ async def cognify(
     early_chunk_indexing: bool | None = None,
     data_item_executor: DataItemExecutor | None = None,
     data: list[Data | UUID] | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
     **kwargs,
 ):
     """
@@ -627,6 +629,13 @@ async def cognify(
                  only its own and, once they are built, marks the rest as pending;
                  the links between repositories are then refreshed by the next
                  cognify() of the whole dataset.
+        reserved_run: A cognify run recorded as started before this call
+                 (``reserve_pipeline_run``), which the dataset's cognify run continues
+                 instead of starting its own, under the same run id and ownership lock.
+                 ``remember()`` reserves it so the dataset's status shows the run from the
+                 moment it answers. Pass that run's dataset alone in `datasets`. Raises
+                 with dry_run=True or while connected to a remote instance, which run no
+                 pipeline here.
         **kwargs: Extra arguments forwarded to the extraction step of the standard route
                  (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 
@@ -750,6 +759,9 @@ async def cognify(
         if dry_run:
             raise ValueError("dry_run estimates whole datasets; it does not accept data.")
 
+    if reserved_run is not None and dry_run:
+        raise ValueError("dry_run runs no pipeline; it cannot continue a reserved run.")
+
     cognify_config = get_cognify_config()
     # The extractor decision is made once, here, before any branch. Branches
     # that cannot honour it raise below instead of silently running something
@@ -785,6 +797,11 @@ async def cognify(
             raise ValueError(
                 "data is not supported while connected to a remote Cognee instance. "
                 "Call cognee.disconnect() to process selected data locally."
+            )
+        if reserved_run is not None:
+            raise ValueError(
+                "reserved_run is not supported while connected to a remote Cognee instance: "
+                "the remote runs the pipeline and records its own run."
             )
         if chunk_attachment is not None:
             raise ValueError(
@@ -1130,6 +1147,7 @@ async def cognify(
                 embedding_config=embedding_config,
                 data_cache=data_cache,
                 data_item_executor=data_item_executor,
+                reserved_run=reserved_run,
                 extras=run_extras,
                 # Reconcile the structure document sources describe, also when an
                 # item failed: one bad page must not freeze the tree of the rest.
