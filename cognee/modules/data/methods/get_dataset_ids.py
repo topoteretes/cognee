@@ -29,7 +29,9 @@ async def get_dataset_ids(datasets: list[str] | list[UUID], user, strict: bool =
             # Get all user owned dataset objects (If a user wants to write to a dataset he is not the owner of it must be provided through UUID.)
             user_datasets = await get_datasets(user.id)
             # Filter out non name mentioned datasets
-            matched = [dataset for dataset in user_datasets if dataset.name in datasets]
+            dataset_names_set = set(datasets)
+            matched = [dataset for dataset in user_datasets if dataset.name in dataset_names_set]
+
             # Filter out non current tenant datasets
             matched = [dataset for dataset in matched if dataset.tenant_id == user.tenant_id]
             if strict:

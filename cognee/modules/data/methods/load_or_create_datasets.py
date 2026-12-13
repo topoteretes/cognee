@@ -14,13 +14,17 @@ async def load_or_create_datasets(
       - Otherwise, create a new Dataset with a unique id.
     """
     result: list[Dataset] = []
+    by_name: dict[str, Dataset] = {}
+    by_id: dict[UUID, Dataset] = {}
+    for ds in existing_datasets:
+        by_name.setdefault(ds.name, ds)
+        by_id.setdefault(ds.id, ds)
 
     for identifier in dataset_names:
         # Try to find a matching dataset in the existing list
         # If no matching dataset is found return None
-        match = next(
-            (ds for ds in existing_datasets if ds.name == identifier or ds.id == identifier), None
-        )
+        match = by_id.get(identifier) if isinstance(identifier, UUID) else by_name.get(identifier)
+
 
         if match:
             result.append(match)
