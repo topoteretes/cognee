@@ -525,8 +525,6 @@ async def resolve_declared_repositories(
     Returns the manifest items, each followed by its repository's documents, in
     input order.
     """
-    from cognee.tasks.ingestion.data_item import DataItem
-
     wrapped = [split_repository_spec(item) for item in (data if isinstance(data, list) else [data])]
     items = [spec for spec, _attributes in wrapped]
     non_specs = [item for item in items if not isinstance(item, (str, Path))]
