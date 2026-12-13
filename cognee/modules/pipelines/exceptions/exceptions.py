@@ -76,6 +76,28 @@ class AbandonedPipelineRunError(CogneeSystemError):
         super().__init__(message, name, status_code)
 
 
+class PipelineRunNotStartedError(CogneeSystemError):
+    """A run recorded as started ahead of its pipeline, which the pipeline never reached.
+
+    Written as the error of the ERRORED row that closes a reserved run
+    (``reserve_pipeline_run``) when an earlier step failed first, such as the
+    add() before a remember()'s cognify. The message names the pipeline and the
+    failure that stopped it; ``error_class`` on the row tells such a run from one
+    that failed while it ran.
+    """
+
+    def __init__(
+        self,
+        pipeline_name: str,
+        cause: BaseException,
+        name: str = "PipelineRunNotStartedError",
+        status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+    ):
+        super().__init__(
+            f"{pipeline_name} did not start: {type(cause).__name__}: {cause}", name, status_code
+        )
+
+
 class AfterRunHookError(CogneeSystemError):
     """The step after a completed pipeline run failed (cognify: the document
     structure pass or the vector store compaction).
