@@ -104,12 +104,14 @@ def parse_judge_output(raw: str) -> dict[str, Any]:
 
     try:
         payload = json.loads(candidate)
-        if isinstance(payload, dict):
-            label = str(payload.get("label", "")).strip().upper()
-            if label in {"CORRECT", "WRONG"}:
-                return {"label": label, "reason": str(payload.get("reason", "")).strip()}
     except json.JSONDecodeError:
-        pass
+        payload = None
+
+    if isinstance(payload, dict):
+        label = str(payload.get("label", "")).strip().upper()
+        if label in {"CORRECT", "WRONG"}:
+            return {"label": label, "reason": str(payload.get("reason", "")).strip()}
+        return {"label": None, "reason": f"invalid judge label in JSON output: {text[:200]}"}
 
     match = _LABEL_RE.search(text)
     if match:
