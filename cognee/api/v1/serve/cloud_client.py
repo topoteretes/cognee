@@ -407,6 +407,8 @@ class CloudClient:
             payload["review_conflicts"] = kwargs["review_conflicts"]
         if kwargs.get("feedback_alpha") is not None:
             payload["feedback_alpha"] = kwargs["feedback_alpha"]
+        if kwargs.get("checkout"):
+            payload["checkout"] = kwargs["checkout"]
         # Deprecated custom tasks (SDK-1115): the /improve DTO takes registry task
         # names, a data string and node_name. Task objects and the other scoping
         # options cannot cross the wire, so they fail loudly instead of the

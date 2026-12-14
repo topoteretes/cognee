@@ -941,7 +941,7 @@ async def improve(
 ) -> list:
     """Run the self-improvement loop over a dataset and report what each stage did.
 
-    Nine stages run in a fixed order; each first declines work it cannot do
+    Ten stages run in a fixed order; each first declines work it cannot do
     under the current settings (no LLM calls) and only then runs:
     1. feedback_weights        - scored session answers move graph weights
     2. persist_session_qa      - session Q&A is cognified into the graph
@@ -950,10 +950,12 @@ async def improve(
     5. distill_sessions        - gated guidance becomes entity-anchored lessons
     6. update_user_preferences - ratings fold into preference weights
     7. build_truth_subspace    - opt-in (build_truth_subspace=True)
-    8. review_conflicts        - on unless IMPROVE_REVIEW_CONFLICTS=false; needs an LLM
-    9. global_context_index    - on unless IMPROVE_GLOBAL_CONTEXT_INDEX=false
+    8. judge_stored_lessons    - coding distillation with a checkout; this tool passes none,
+                                 so the stage is skipped with `no_checkout`
+    9. review_conflicts        - on unless IMPROVE_REVIEW_CONFLICTS=false; needs an LLM
+    10. global_context_index   - on unless IMPROVE_GLOBAL_CONTEXT_INDEX=false
 
-    Stages 1-7 need session_ids and are skipped with `no_session_ids`
+    Stages 1-8 need session_ids and are skipped with `no_session_ids`
     otherwise. The reply lists every stage with its status (completed,
     already_completed, skipped, errored) and the skip reason.
 
