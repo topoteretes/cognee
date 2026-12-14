@@ -83,21 +83,31 @@ async def test_structured_output_returns_the_parsed_model(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "endpoint, llm_args, expected_api_base",
+    "endpoint, llm_args, call_kwargs, expected_api_base",
     [
-        ("https://proxy.example.test/v1", {}, "https://proxy.example.test/v1"),
+        ("https://proxy.example.test/v1", {}, {}, "https://proxy.example.test/v1"),
         # An api_base set through LLM_ARGS keeps taking precedence.
         (
             "https://proxy.example.test/v1",
             {"api_base": "https://args.example.test/v1"},
+            {},
             "https://args.example.test/v1",
         ),
         # A blank LLM_ENDPOINT leaves LiteLLM's default Mistral URL in place.
-        ("", {}, None),
+        ("", {}, {}, None),
+        # A whitespace-only LLM_ENDPOINT is treated as unset.
+        ("   ", {}, {}, None),
+        # An explicit api_base=None in kwargs falls back to the configured endpoint.
+        (
+            "https://proxy.example.test/v1",
+            {},
+            {"api_base": None},
+            "https://proxy.example.test/v1",
+        ),
     ],
 )
 async def test_structured_output_sends_configured_endpoint(
-    monkeypatch, endpoint, llm_args, expected_api_base
+    monkeypatch, endpoint, llm_args, call_kwargs, expected_api_base
 ):
     adapter_module = _import_adapter_module(monkeypatch)
     calls = []
@@ -119,6 +129,7 @@ async def test_structured_output_sends_configured_endpoint(
         text_input="Ada wrote the first program.",
         system_prompt="Extract the person.",
         response_model=Person,
+        **call_kwargs,
     )
 
     assert calls[0].get("api_base") == expected_api_base
