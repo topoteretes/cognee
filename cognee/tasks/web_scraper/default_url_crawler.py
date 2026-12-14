@@ -36,6 +36,10 @@ except ImportError:
 # Chromium's own limit; past it the browser fails with ERR_TOO_MANY_REDIRECTS.
 MAX_REDIRECTS = 20
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+# Workers send WebSockets that context.route_web_socket() never sees, and their
+# requests can come from blob: scripts the route handler never sees either.
+# Removing the constructors in every frame stops pages from starting them.
+BLOCK_WORKERS_SCRIPT = "delete globalThis.Worker; delete globalThis.SharedWorker;"
 
 
 async def _fetch_following_redirects(route):
@@ -44,7 +48,7 @@ async def _fetch_following_redirects(route):
     Chromium does not pass the request that follows a redirect through the route
     handler, so a redirect handed back to the browser would be followed unchecked.
     The chain is followed here instead and only the final response goes back to the
-    browser, which keeps the page at the URL it requested.
+    browser.
 
     Returns:
         The final response, or None when the chain is longer than ``MAX_REDIRECTS``.
@@ -71,6 +75,18 @@ async def _fetch_following_redirects(route):
         else:
             response = await route.fetch(url=url, method=method, max_redirects=0)
     return None
+
+
+def _is_main_frame_navigation(request, page) -> bool:
+    """Return whether ``request`` navigates the main frame of ``page``."""
+    if page is None or not request.is_navigation_request():
+        return False
+    try:
+        frame = request.frame
+    except PlaywrightError:
+        # A popup's first navigation is issued before its frame exists.
+        return False
+    return frame == page.main_frame
 
 
 async def _refuse_websocket(websocket_route) -> None:
@@ -408,31 +424,49 @@ class DefaultUrlCrawler:
         )
 
         blocked_navigations: list[SSRFProtectionError] = []
+        # Final responses of redirected page navigations, keyed by their URL.
+        redirected_navigations: dict[str, Any] = {}
+        page = None
 
         async def guard_request(route) -> None:
             # SSRF guard for every browser request: the request and each redirect hop
             # are validated before they reach the network.
             request = route.request
+            is_page_navigation = _is_main_frame_navigation(request, page)
+            if is_page_navigation and request.url in redirected_navigations:
+                await route.fulfill(response=redirected_navigations.pop(request.url))
+                return
             try:
                 response = await _fetch_following_redirects(route)
             except SSRFProtectionError as error:
                 logger.warning(f"Blocked Playwright request to {request.url}: {error}")
-                if request.is_navigation_request():
+                if is_page_navigation:
                     blocked_navigations.append(error)
                 await route.abort("blockedbyclient")
                 return
-            except PlaywrightError:
+            except (PlaywrightError, ValueError) as error:
+                # ValueError: a URL that cannot be parsed, e.g. a malformed Location
+                # header. An unanswered route would stall the page until it timed out.
+                logger.warning(f"Playwright request to {request.url} failed: {error}")
                 await route.abort()
                 return
             if response is None:
                 logger.warning(f"Too many redirects for Playwright request to {request.url}")
                 await route.abort()
                 return
+            if is_page_navigation and response.url != request.url:
+                # A response fulfilled onto the first URL would resolve the page's
+                # relative links and origin against it. Stop this navigation and
+                # navigate to the final URL, which is answered with this response.
+                redirected_navigations[response.url] = response
+                await route.abort("aborted")
+                return
             await route.fulfill(response=response)
 
         attempt = 0
         while True:
             blocked_navigations.clear()
+            redirected_navigations.clear()
             try:
                 async with async_playwright() as p:
                     logger.info(f"Launching headless Chromium browser for {url}")
@@ -443,21 +477,33 @@ class DefaultUrlCrawler:
                         context = await browser.new_context(service_workers="block")
                         await context.route("**/*", guard_request)
                         await context.route_web_socket("**/*", _refuse_websocket)
+                        await context.add_init_script(BLOCK_WORKERS_SCRIPT)
                         page = await context.new_page()
                         logger.info(f"Navigating to {url} and waiting for network idle")
-                        try:
-                            await page.goto(
-                                url,
-                                wait_until="networkidle",
-                                timeout=int(timeout_val * 1000),
-                            )
-                        except PlaywrightError as exc:
-                            if blocked_navigations:
-                                raise blocked_navigations[0] from exc
-                            raise
-                        if js_wait:
-                            logger.info(f"Waiting {js_wait}s for JavaScript to execute")
-                            await asyncio.sleep(js_wait)
+                        # guard_request stops a page navigation that redirects; follow it
+                        # here, including ones started by the page's own JavaScript, until
+                        # none is left or the render's timeout has passed.
+                        deadline = time.monotonic() + timeout_val
+                        target = url
+                        while True:
+                            try:
+                                await page.goto(
+                                    target,
+                                    wait_until="networkidle",
+                                    timeout=int(timeout_val * 1000),
+                                )
+                            except PlaywrightError as exc:
+                                if blocked_navigations:
+                                    raise blocked_navigations[0] from exc
+                                if not redirected_navigations:
+                                    raise
+                            else:
+                                if js_wait:
+                                    logger.info(f"Waiting {js_wait}s for JavaScript to execute")
+                                    await asyncio.sleep(js_wait)
+                            if not redirected_navigations or time.monotonic() > deadline:
+                                break
+                            target = next(iter(redirected_navigations))
                         content = await page.content()
                         logger.info(
                             f"Successfully rendered {url} with Playwright (size={len(content)} bytes)"

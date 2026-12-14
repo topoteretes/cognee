@@ -203,7 +203,8 @@ async def validate_outbound_url(url: str) -> None:
 
     try:
         resolved_ips = await _resolve_host_ips(host)
-    except socket.gaierror as error:
+    except (socket.gaierror, UnicodeError) as error:
+        # UnicodeError: the host is not a valid IDNA name, e.g. a label over 63 chars.
         raise SSRFProtectionError(f"Could not resolve URL host '{host}'.") from error
 
     if not resolved_ips:
