@@ -1,6 +1,8 @@
 from .exceptions import (
     CollectionNotFoundError,
     CollectionNotReembeddableError,
+    CollectionVectorLengthMismatchError,
+    CollectionVectorLengthSettingError,
     DatasetReembedIncompleteError,
     EmbeddingDimensionMismatchError,
     PgvectorVersionError,
@@ -11,6 +13,8 @@ from .exceptions import (
 __all__ = [
     "CollectionNotFoundError",
     "CollectionNotReembeddableError",
+    "CollectionVectorLengthMismatchError",
+    "CollectionVectorLengthSettingError",
     "DatasetReembedIncompleteError",
     "EmbeddingDimensionMismatchError",
     "PgvectorVersionError",

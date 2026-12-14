@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 DRIVER = Path(__file__).resolve().parent / "worker_processes" / "driver_any_pipeline.py"
-NOTHING_WITHOUT_A_SOURCE = {"graph_edge": 0, "graph_node": 0}
+NOTHING_WITHOUT_A_SOURCE = {"kg_edge": 0, "kg_node": 0}
 NOTES, DOCUMENTS, CSV_FILES, ROWS_PER_FILE = 60, 25, 12, 30
 
 
@@ -153,7 +153,7 @@ def test_a_lost_worker_loses_its_own_csv_files_only_and_the_next_run_stores_them
     assert _nodes_by_type(lost)["DltSourceDocument"] == 10
 
     assert again["run_status"] == "PipelineRunCompleted"
-    assert again["item_statuses"] == {"PipelineRunAlreadyCompleted": 10, "PipelineRunCompleted": 2}
+    assert again["item_statuses"] == {"PipelineRunCompleted": 2}
     assert again["stamped"] == CSV_FILES
     assert _graph(again, "csv_worker_lost") == _graph(runs["csv_one_process"], "csv_one_process")
     assert again["stored"]["without_sources"] == NOTHING_WITHOUT_A_SOURCE

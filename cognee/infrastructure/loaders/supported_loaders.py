@@ -22,13 +22,6 @@ supported_loaders: dict[str, type[LoaderInterface]] = {
 
 # Try adding optional loaders
 try:
-    from cognee.infrastructure.loaders.external import UnstructuredLoader
-
-    supported_loaders[UnstructuredLoader.loader_name] = UnstructuredLoader
-except ImportError:
-    pass
-
-try:
     from cognee.infrastructure.loaders.external import AdvancedPdfLoader
 
     supported_loaders[AdvancedPdfLoader.loader_name] = AdvancedPdfLoader

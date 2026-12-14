@@ -4,6 +4,9 @@ import inspect
 import os
 from numbers import Number
 
+from cognee.infrastructure.databases.check_database_location import (
+    ensure_database_location_allowed,
+)
 from cognee.infrastructure.databases.dataset_queue.pinning import dataset_queue_pin_predicate
 from cognee.infrastructure.databases.utils.closing_lru_cache import closing_lru_cache
 from cognee.infrastructure.databases.utils.engine_cache_ops import EngineCacheOps
@@ -340,7 +343,6 @@ def _create_graph_engine(
         Returns an instance of the appropriate graph adapter depending on the provider type
         specified.
     """
-
     if graph_database_provider in supported_databases:
         adapter = supported_databases[graph_database_provider]
 
@@ -446,6 +448,7 @@ def _create_graph_engine(
     elif graph_database_provider in ("ladybug", "kuzu"):
         if not graph_file_path:
             raise OSError("Missing required Ladybug database path.")
+        ensure_database_location_allowed(graph_database_provider, graph_file_path)
 
         from .ladybug.adapter import LadybugAdapter
 
@@ -491,6 +494,7 @@ def _create_graph_engine(
                 "Missing Turso database path (set GRAPH_DATABASE_URL to an absolute Turso "
                 "database file path, or rely on the default graph_file_path)."
             )
+        ensure_database_location_allowed(graph_database_provider, db_path)
         from cognee.infrastructure.databases.turso import require_turso
 
         require_turso()

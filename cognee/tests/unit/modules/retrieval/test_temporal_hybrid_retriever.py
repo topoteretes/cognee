@@ -102,7 +102,7 @@ def _candidates(fact_candidates: FactCandidates | None = None) -> HybridCandidat
                 "edges": [{"relationship": "born_at"}, {"relationship": "works_at"}],
             },
         ],
-        fact_candidates=fact_candidates or FactCandidates(edge_hits=HITS, facts_top_k=2),
+        fact_candidates=fact_candidates or FactCandidates(facts=HITS, facts_top_k=2),
     )
 
 
@@ -247,7 +247,7 @@ def test_finalize_selects_facts_against_the_entities_it_keeps():
             {"id": "atlas", "description": "a", "edges": [{"edge_type_id": "f_atlas"}]},
             {"id": "helios", "description": "h", "edges": [{"edge_type_id": "f_helios"}]},
         ],
-        fact_candidates=FactCandidates(edge_hits=HITS, facts_top_k=2),
+        fact_candidates=FactCandidates(facts=HITS, facts_top_k=2),
     )
     # Both shown: both facts are bullets already, only the unrelated one stands alone.
     both = _finalize(candidates, top_k=2)
@@ -257,20 +257,6 @@ def test_finalize_selects_facts_against_the_entities_it_keeps():
     one = _finalize(candidates, top_k=1)
     assert [entity["id"] for entity in one["entities"]] == ["atlas"]
     assert [fact["id"] for fact in one["facts"]] == ["f_helios", "f_other"]
-
-
-def test_finalize_can_size_the_fallback_fact_budget_for_the_entities_it_shows():
-    """With no entity kept, facts get the entity lane's edge budget. The fetch sized
-    it for its own limit; a caller cutting to fewer entities passes its own."""
-    hits = [{"id": f"f{i}", "text": f"fact number {i} happened"} for i in range(100)]
-    candidates = HybridCandidates(
-        chunks=[{"id": "c1"}],
-        fact_candidates=FactCandidates(edge_hits=hits, facts_top_k=2, entity_edge_budget=60),
-    )
-    as_fetched = candidates.finalize(chunks_limit=2, entities_limit=2)
-    assert len(as_fetched["facts"]) == 60  # the fetch's budget, unchanged by default
-    shown_two = candidates.finalize(chunks_limit=2, entities_limit=2, entity_edge_budget=6)
-    assert len(shown_two["facts"]) == 6
 
 
 # --- retriever flow ------------------------------------------------------------
@@ -303,6 +289,9 @@ def _retriever(
         async def get_timestamps_in_range(self, start, end):
             FakeGraphEngine.range_calls.append((start, end))
             return list(timestamps)
+
+        async def count_relations(self, node_ids, at_most):
+            return {node_id: 0 for node_id in node_ids}
 
         async def get_neighborhood(self, node_ids, depth=1, edge_types=None):
             FakeGraphEngine.neighborhood_calls.append(list(node_ids))
@@ -454,7 +443,7 @@ async def test_temporal_retriever_selects_facts_against_the_entities_it_shows(mo
             {"id": "atlas", "description": "a", "edges": [{"edge_type_id": "f_atlas"}]},
             {"id": "helios", "description": "h", "edges": [{"edge_type_id": "f_helios"}]},
         ],
-        fact_candidates=FactCandidates(edge_hits=HITS, facts_top_k=2),
+        fact_candidates=FactCandidates(facts=HITS, facts_top_k=2),
     )
     retriever, _engine, _fetch, _extract = _retriever(
         monkeypatch,
@@ -472,13 +461,12 @@ async def test_temporal_retriever_selects_facts_against_the_entities_it_shows(mo
 
 
 @pytest.mark.asyncio
-async def test_temporal_retriever_caps_facts_by_top_k_when_no_entity_is_shown(monkeypatch):
-    """The no-entity fact budget follows top_k, not the 4x candidate fetch."""
+async def test_temporal_retriever_caps_facts_by_facts_top_k_when_no_entity_is_shown(monkeypatch):
+    """Without an entity shown the facts stay at facts_top_k (= top_k), not the candidates'."""
     hits = [{"id": f"f{i}", "text": f"fact number {i} happened"} for i in range(100)]
     candidates = HybridCandidates(
         chunks=[{"id": "c1"}],
-        # what HybridRetriever._retrieve_entities_and_facts sets: candidate_top_k (20) x 3
-        fact_candidates=FactCandidates(edge_hits=hits, facts_top_k=2, entity_edge_budget=60),
+        fact_candidates=FactCandidates(facts=hits, facts_top_k=5),
     )
     retriever, _engine, _fetch, _extract = _retriever(
         monkeypatch,
@@ -486,13 +474,12 @@ async def test_temporal_retriever_caps_facts_by_top_k_when_no_entity_is_shown(mo
         interval=(_utc(1950, 1, 1), _utc(1951, 1, 1), None),
         candidates=candidates,
     )
-    retriever.max_edges_per_entity = 3
 
     result = await retriever.get_retrieved_objects(query="in 1950")
 
     assert result["entities"] == []
-    assert len(result["facts"]) == retriever.top_k * 3  # 6, not 60
-    assert len(retriever.last_baseline["facts"]) == retriever.top_k * 3
+    assert len(result["facts"]) == 5
+    assert len(retriever.last_baseline["facts"]) == 5
 
 
 @pytest.mark.asyncio

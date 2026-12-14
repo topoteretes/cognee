@@ -13,6 +13,8 @@ from cognee.modules.graph.exceptions import (
     InvalidDimensionsError,
 )
 from cognee.modules.graph.models.EdgeType import EdgeType
+from cognee.modules.graph.utils.edge_distance import edge_distance, relation_text_matches
+from cognee.modules.graph.utils.prepare_edges_for_storage import get_edge_retrieval_text
 from cognee.modules.user_preferences.weights import personal_factor
 from cognee.shared.logging_utils import get_logger
 
@@ -29,7 +31,6 @@ class CogneeGraph(CogneeAbstractGraph):
 
     nodes: dict[str, Node]
     edges: list[Edge]
-    edges_by_distance_key: dict[str, list[Edge]]
     directed: bool
     triplet_distance_penalty: float
     feedback_influence: float
@@ -38,7 +39,6 @@ class CogneeGraph(CogneeAbstractGraph):
     def __init__(self, directed: bool = True):
         self.nodes = {}
         self.edges = []
-        self.edges_by_distance_key = {}
         self.directed = directed
         self.triplet_distance_penalty = 6.5
         self.feedback_influence = get_base_config().default_feedback_influence
@@ -63,12 +63,6 @@ class CogneeGraph(CogneeAbstractGraph):
 
         edge.node1.add_skeleton_edge(edge)
         edge.node2.add_skeleton_edge(edge)
-        key = edge.get_distance_key()
-        if not key:
-            return
-        if key not in self.edges_by_distance_key:
-            self.edges_by_distance_key[key] = []
-        self.edges_by_distance_key[key].append(edge)
 
     def get_node(self, node_id: str) -> Node:
         return self.nodes.get(node_id, None)
@@ -373,7 +367,9 @@ class CogneeGraph(CogneeAbstractGraph):
                     node = self.get_node(node_id)
                     if node is None:
                         continue
-                    score = float(getattr(result, "score", self.triplet_distance_penalty))
+                    # A cosine distance computed in floating point can land a hair below 0
+                    # for an exact match (about -1e-7); it is a distance of 0.
+                    score = max(0.0, float(getattr(result, "score", self.triplet_distance_penalty)))
                     node.update_distance_for_query(
                         query_index=query_index,
                         score=score,
@@ -381,35 +377,58 @@ class CogneeGraph(CogneeAbstractGraph):
                         default_penalty=self.triplet_distance_penalty,
                     )
 
-    async def map_vector_distances_to_graph_edges(
-        self,
-        edge_distances,
-        query_list_length: int | None = None,
-    ) -> None:
-        """Map vector distances to graph edges, supporting single- and multi-query input shapes."""
-        query_count = query_list_length or 1
+    def map_node_distances_to_graph_edges(self, queries: list[str]) -> None:
+        """Score every edge for each query, after the node distances are mapped.
 
+        Edges have no vectors of their own; ``edge_distance`` scores one from its endpoints
+        (a chunk's ``contains`` edge takes the chunk's distance, any other edge the mean
+        of its endpoints') and from the share of the query's words its own text carries,
+        weighed over every edge of this graph. Only real vector distances count, not the
+        missing-distance penalty; an edge with no endpoint to score it from keeps the
+        penalty. ``queries`` holds one query, or the batch in its order.
+        """
+        query_count = len(queries)
         self.reset_distances(self.edges, query_count)
-
-        if not edge_distances:
-            return
-
-        per_query_scored_results = self._normalize_query_distance_lists(
-            edge_distances, query_list_length, "edge_distances"
-        )
-
-        for query_index, scored_results in enumerate(per_query_scored_results):
-            for result in scored_results:
-                matching_edges = self.edges_by_distance_key.get(str(result.id))
-                if not matching_edges:
-                    continue
-                for edge in matching_edges:
+        texts = [
+            get_edge_retrieval_text(
+                edge.attributes.get("edge_text"), edge.attributes.get("relationship_type")
+            )
+            for edge in self.edges
+        ]
+        for query_index, query in enumerate(queries):
+            matches = relation_text_matches(query, texts)
+            for edge, text_match in zip(self.edges, matches):
+                relationship = edge.attributes.get("relationship_type") or edge.attributes.get(
+                    "relationship_name"
+                )
+                distance = edge_distance(
+                    relationship,
+                    edge.node1.attributes.get("type"),
+                    self._matched_distance(edge.node1, query_index),
+                    self._matched_distance(edge.node2, query_index),
+                    text_match,
+                )
+                if distance is not None:
                     edge.update_distance_for_query(
                         query_index=query_index,
-                        score=float(getattr(result, "score", self.triplet_distance_penalty)),
+                        score=distance,
                         query_count=query_count,
                         default_penalty=self.triplet_distance_penalty,
                     )
+
+    def _matched_distance(self, node: Node, query_index: int) -> float | None:
+        """The node's vector distance for one query, or None when it only has the penalty.
+
+        The same test the feedback and personal-weight blends apply: a value at or above
+        the penalty, or outside a cosine distance's range, is not a match.
+        """
+        distances = node.attributes.get("vector_distance")
+        if not isinstance(distances, list) or query_index >= len(distances):
+            return None
+        distance = float(distances[query_index])
+        if distance >= self.triplet_distance_penalty or distance < 0.0 or distance > 2.0:
+            return None
+        return distance
 
     def apply_personal_weights(self, weights: dict[str, float]) -> None:
         """Set ``personal_weight`` on nodes matched by id; unknown ids are ignored.

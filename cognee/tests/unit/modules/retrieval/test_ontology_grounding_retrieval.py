@@ -1,5 +1,6 @@
 """Ontology grounding wired into retrieval: pinned seeds and the context block."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -21,6 +22,9 @@ from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.utils.node_edge_vector_search import NodeEdgeVectorSearch
 
 NS = Namespace("http://example.org/fin#")
+
+# A vector store without ``score_by_ids``: edges keep the entity hits' distances only.
+NO_ID_SCORING = SimpleNamespace()
 
 
 def _resolver() -> RDFLibOntologyResolver:
@@ -324,6 +328,7 @@ async def test_hybrid_context_leads_with_the_grounding_block_only_with_content(o
 
 def _graph_engine(nodes: list, edges: list) -> MagicMock:
     graph_engine = MagicMock()
+    graph_engine.count_relations = AsyncMock(return_value={})
     graph_engine.get_neighborhood = AsyncMock(return_value=(nodes, edges))
     return graph_engine
 
@@ -334,7 +339,15 @@ PINNED_IDS = {EXPOSURE_ID, ACME_ID}
 @pytest.mark.asyncio
 async def test_a_pinned_concept_the_graph_does_not_hold_is_not_shown():
     hits = pin_grounded_entities([], _grounding())
-    entities, _ = await build_entities(_graph_engine([], []), hits, 10, pinned_ids=PINNED_IDS)
+    entities, _ = await build_entities(
+        _graph_engine([], []),
+        hits,
+        10,
+        pinned_ids=PINNED_IDS,
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
+    )
 
     assert entities == []
     assert format_hybrid_context("", {"entities": entities}) == ""
@@ -346,7 +359,15 @@ async def test_a_pinned_concept_the_graph_does_not_hold_is_not_shown():
         for index, node_id in enumerate(vector_ids)
     ]
     hits = pin_grounded_entities(vector_hits, _grounding())
-    entities, _ = await build_entities(_graph_engine([], []), hits, 10, pinned_ids=PINNED_IDS)
+    entities, _ = await build_entities(
+        _graph_engine([], []),
+        hits,
+        10,
+        pinned_ids=PINNED_IDS,
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
+    )
 
     assert [entity["id"] for entity in entities] == vector_ids
 
@@ -379,6 +400,9 @@ async def test_a_pinned_concept_shows_only_neighbours_in_the_node_set():
         10,
         node_name=["project_a"],
         pinned_ids={customer_id, initech_id},
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
     )
 
     # Initech's neighbours are all outside project_a, its is_a edge included.
@@ -402,6 +426,7 @@ async def test_a_pinned_class_is_read_with_its_realizes_edges_only():
         ),
     }
     graph_engine = MagicMock()
+    graph_engine.count_relations = AsyncMock(return_value={})
     graph_engine.get_neighborhood = AsyncMock(
         side_effect=lambda node_ids, depth, edge_types=None: neighbourhoods[tuple(node_ids)]
     )
@@ -416,6 +441,9 @@ async def test_a_pinned_class_is_read_with_its_realizes_edges_only():
         10,
         pinned_ids={customer_id},
         pinned_class_ids={customer_id},
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
     )
 
     calls = {
@@ -444,7 +472,14 @@ async def test_an_entity_that_is_not_pinned_keeps_its_incoming_is_a_edges_first(
     edges += [(language_id, fact_id, "mentioned_in", {}) for fact_id in fact_ids]
     hit = ScoredResult(id=UUID(language_id), score=0.2, payload={"name": "programming language"})
 
-    entities, _ = await build_entities(_graph_engine(nodes, edges), [hit], 10)
+    entities, _ = await build_entities(
+        _graph_engine(nodes, edges),
+        [hit],
+        10,
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
+    )
 
     (language,) = entities
     assert language["edges"][0]["text"] == "python -- is_a -- programming language"
@@ -477,9 +512,8 @@ async def _retrieve_hybrid(query: str):
             return_value={"chunks": [], "chunk_summaries": {}},
         ),
         patch(f"{module}.search_entities", new_callable=AsyncMock, return_value=[]),
-        patch(f"{module}.search_collection", new_callable=AsyncMock, return_value=[]),
         patch(
-            f"{module}.build_entities", new_callable=AsyncMock, return_value=([], set())
+            f"{module}.build_entities", new_callable=AsyncMock, return_value=([], [])
         ) as mock_build_entities,
     ):
         result = await retriever._retrieve_one(query)
@@ -555,12 +589,20 @@ async def test_authoritative_realizes_edges_survive_the_edge_cap_and_say_so():
         for node_id in tables
     ]
     graph_engine = MagicMock()
+    graph_engine.count_relations = AsyncMock(return_value={})
     graph_engine.get_neighborhood = AsyncMock(return_value=(nodes, edges))
     hit = ScoredResult(
         id=UUID(customer_id), score=0.0, payload={"name": "customer", "type": "EntityType"}
     )
 
-    entities, _ = await build_entities(graph_engine, [hit], max_edges_per_entity=2)
+    entities, _ = await build_entities(
+        graph_engine,
+        [hit],
+        max_edges_per_entity=2,
+        vector_engine=NO_ID_SCORING,
+        query="",
+        query_vector=[1.0],
+    )
 
     bullets = entities[0]["edges"]
     assert len(bullets) == 2

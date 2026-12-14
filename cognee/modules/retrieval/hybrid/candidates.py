@@ -1,7 +1,7 @@
 """The uncut result of a hybrid fetch, and the one step that cuts it.
 
 A hybrid fetch produces more than it shows: ranked chunks, ranked entities with
-their edge bullets, and the raw fact hits. ``HybridCandidates`` carries that as
+their edge bullets, and the ranked fact candidates read from their neighbourhoods. ``HybridCandidates`` carries that as
 a value, so a retriever can reorder the lists before showing them (the temporal
 rerank) without the fetch having decided anything.
 
@@ -58,26 +58,15 @@ class HybridCandidates:
             chunks=list(self.chunks) + [chunk for chunk in chunks if result_id(chunk) not in known],
         )
 
-    def finalize(
-        self, *, chunks_limit: int, entities_limit: int, entity_edge_budget: int | None = None
-    ) -> dict:
-        """Cut to the limits and select facts against the entities kept.
-
-        ``entity_edge_budget`` is the fact budget spent when no entity is kept
-        (``resolve_facts_top_k``). The fetch sizes it for its own entity limit;
-        a caller that cuts to a smaller limit passes the budget that matches
-        what it shows, so facts cannot outgrow the entity lane they replace.
-        """
+    def finalize(self, *, chunks_limit: int, entities_limit: int) -> dict:
+        """Cut to the limits and select facts against the entities kept."""
         chunks = list(self.chunks)[:chunks_limit]
         entities = list(self.entities)[:entities_limit]
-        fact_candidates = self.fact_candidates
-        if entity_edge_budget is not None:
-            fact_candidates = replace(fact_candidates, entity_edge_budget=entity_edge_budget)
         return {
             "chunks": chunks,
             "chunk_summaries": self._summaries_for(self.chunk_summaries, chunks),
             "entities": entities,
-            "facts": select_facts_from_candidates(fact_candidates, entities),
+            "facts": select_facts_from_candidates(self.fact_candidates, entities),
         }
 
     @staticmethod

@@ -26,10 +26,11 @@ class BaseConfig(BaseSettings):
     cache_root_directory: str = get_absolute_path(".cognee_cache")
     logs_root_directory: str = os.getenv("COGNEE_LOGS_DIR", str(Path.home() / ".cognee" / "logs"))
     # Where remote git repositories are shallow-cloned for code-graph ingestion:
-    # remember(content_type="code") and GitHub/GitLab repository URLs passed to
-    # add(). Always a local directory, even with S3 storage -- git writes a
-    # working tree -- and one of the always-allowed local file roots
-    # (local_path_safety) so a clone's documents can be ingested by path.
+    # declared repositories (codegraph_config treat_as_repository) and
+    # GitHub/GitLab repository URLs passed to add(). Always a local directory,
+    # even with S3 storage -- git writes a working tree -- and one of the
+    # always-allowed local file roots (local_path_safety) so a clone's documents
+    # can be ingested by path.
     repos_root_directory: str = os.getenv(
         "COGNEE_REPOS_DIR", str(Path.home() / ".cognee" / "repos")
     )
@@ -82,14 +83,17 @@ class BaseConfig(BaseSettings):
         # Adding this here temporarily to ensure that the cache root directory is set correctly for S3 storage automatically
         # I'll remove this after we update documentation for S3 storage
         # Auto-configure cache root directory for S3 storage if not explicitly set
-        storage_backend = os.getenv("STORAGE_BACKEND", "").lower()
+        # Imported here: the storage package imports this module.
+        from cognee.infrastructure.files.storage.remote_storage import get_backend_scheme
+
+        remote_scheme = get_backend_scheme(os.getenv("STORAGE_BACKEND", ""))
         cache_root_env = os.getenv("CACHE_ROOT_DIRECTORY")
 
-        if storage_backend == "s3" and not cache_root_env:
-            # Auto-generate S3 cache path when using S3 storage
+        if remote_scheme and not cache_root_env:
+            # Auto-generate the cache path on the bucket (S3) or container (Azure)
             bucket_name = os.getenv("STORAGE_BUCKET_NAME")
             if bucket_name:
-                self.cache_root_directory = f"s3://{bucket_name}/cognee/cache"
+                self.cache_root_directory = f"{remote_scheme}://{bucket_name}/cognee/cache"
 
         # Require absolute paths for root directories
         self.data_root_directory = ensure_absolute_path(self.data_root_directory)

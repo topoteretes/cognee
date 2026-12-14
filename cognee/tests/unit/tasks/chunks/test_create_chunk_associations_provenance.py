@@ -48,7 +48,6 @@ async def test_create_chunk_associations_folds_provenance(monkeypatch):
         "graph_provenance_write_kwargs",
         AsyncMock(return_value={"source_ref_key": "source-ref", "pipeline_run_id": "run-id"}),
     )
-    monkeypatch.setattr(chunk_module, "index_graph_edges", AsyncMock())
 
     result = [
         item

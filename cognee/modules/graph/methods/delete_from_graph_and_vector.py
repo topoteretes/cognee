@@ -116,7 +116,7 @@ async def delete_from_graph_and_vector(
                 logger.debug("Ignoring exception in delete_from_graph_and_vector", exc_info=True)
 
     # Clean up orphaned EdgeType nodes from the graph.
-    # EdgeType nodes are created by index_graph_edges for each unique edge
+    # Earlier releases created EdgeType nodes for each unique edge
     # retrieval text. When edges are deleted, check if any edges with that
     # retrieval text remain in the graph. If not, remove the EdgeType node.
     if non_legacy_edges:

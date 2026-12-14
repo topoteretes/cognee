@@ -109,8 +109,14 @@ def test_get_raw_data_local_file_downloads_bytes(client, monkeypatch, tmp_path):
     assert response.content == content
 
 
-def test_get_raw_data_s3_streams_bytes_without_s3_dependency(client, monkeypatch):
-    """Streams bytes from an s3:// raw_data_location (mocked)."""
+@pytest.mark.parametrize("scheme", ["s3", "az"])
+@pytest.mark.parametrize(
+    "filename, encoded_filename", [("file.txt", "file.txt"), ("报告.txt", "%E6%8A%A5%E5%91%8A.txt")]
+)
+def test_get_raw_data_object_store_streams_bytes_without_its_dependency(
+    client, monkeypatch, scheme, filename, encoded_filename
+):
+    """Streams bytes from an s3:// or az:// raw_data_location (mocked) instead of a 501."""
     dataset_id = uuid.uuid4()
     data_id = uuid.uuid4()
 
@@ -118,8 +124,8 @@ def test_get_raw_data_s3_streams_bytes_without_s3_dependency(client, monkeypatch
         monkeypatch,
         dataset_id=dataset_id,
         data_id=data_id,
-        raw_data_location="s3://bucket/path/to/file.txt",
-        name="file.txt",
+        raw_data_location=f"{scheme}://bucket/path/to/{filename}",
+        name=filename,
         mime_type="text/plain",
     )
 
@@ -135,7 +141,10 @@ def test_get_raw_data_s3_streams_bytes_without_s3_dependency(client, monkeypatch
     response = client.get(f"/api/v1/datasets/{dataset_id}/data/{data_id}/raw")
     assert response.status_code == 200
     assert response.content == b"hello from s3"
-    assert response.headers.get("content-disposition") == 'attachment; filename="file.txt"'
+    assert (
+        response.headers["content-disposition"]
+        == f"attachment; filename*=UTF-8''{encoded_filename}"
+    )
 
 
 def test_get_raw_data_unsupported_scheme_returns_501(client, monkeypatch):

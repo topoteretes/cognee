@@ -381,8 +381,8 @@ every way a run can end:
 
 and exactly one reason key when a run stopped: `failed_rate_limit`, `failed_budget`,
 `failed_unavailable` (5xx or no answer) or `failed_auth`. A run that raises carries `failed_auth`
-for a rejected token and `failed_budget` for a budget too small; any other raise carries no
-reason key: the host names it (for Asana it has no classifier and records
+for a rejected token and `failed_cap` for a budget too small to cover the selection; any other
+raise carries no reason key: the host names it (for Asana it has no classifier and records
 `failed_ingestion`, next to the key above when there is one). What `check_active` raises is the
 host's own stop: it adds nothing to `failed` and no reason key (the refused request still counts
 in `requests`).
@@ -473,7 +473,7 @@ until you construct a source and call `remember`.
   trailing whitespace (a trailing newline in an env token is harmless) and refuses a token with
   whitespace, control or non-ASCII characters inside it, without echoing it. A task id is never
   logged: a run with unreadable tasks logs one warning with their count.
-- dlt keeps the staging copy of the rendered text (`dlt_database_<dataset>`) and every completed
+- dlt keeps the staging copy of the rendered text (`dlt_database_<dataset id>`) and every completed
   load package, with the text of each row, under its data directory (`~/.dlt` of the server
   process unless `DLT_DATA_DIR` moves it); a task deleted in Asana is removed from the graph, the
   vectors and the staged row, not from those packages.

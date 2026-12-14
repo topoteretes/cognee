@@ -207,11 +207,12 @@ async def _drop_time_until(engine, provider: str, node_id: str, to_null: bool = 
     else:
         from sqlalchemy import text
 
+        # The Postgres graph keeps a node's other properties in ``kg_node.props``.
         statement = (
-            "UPDATE graph_node SET properties = jsonb_set(properties, '{time_until}', 'null') "
-            "WHERE id = :id"
+            "UPDATE kg_node SET props = jsonb_set(COALESCE(props, '{}'), '{time_until}', 'null') "
+            "WHERE uid = :id"
             if to_null
-            else "UPDATE graph_node SET properties = properties - 'time_until' WHERE id = :id"
+            else "UPDATE kg_node SET props = props - 'time_until' WHERE uid = :id"
         )
         async with engine.sessionmaker() as session:
             await session.execute(text(statement), {"id": node_id})

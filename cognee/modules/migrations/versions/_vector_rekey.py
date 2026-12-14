@@ -16,10 +16,17 @@ import asyncio
 import logging
 import uuid as uuid_module
 
-from cognee.infrastructure.databases.vector.embeddings.config import get_embedding_context_config
 from cognee.infrastructure.engine.models.DataPoint import DataPoint
+from cognee.shared.rate_limiting import embedding_batch_slot
 
 logger = logging.getLogger(__name__)
+
+
+# Matches PGVectorAdapter.QUERY_BATCH_SIZE (1000) to stay well below asyncpg's
+# 32,767 bound-argument cap per query. Defined here rather than imported from
+# PGVectorAdapter so optional postgres/asyncpg packages are never imported by
+# migration helpers.
+PGVECTOR_QUERY_BATCH_SIZE = 1000
 
 
 async def index_data_points_batched(
@@ -29,8 +36,9 @@ async def index_data_points_batched(
 
     Mirrors cognify's own write path (``cognee/tasks/storage/index_data_points.py``):
     batches of ``embedding_engine.get_batch_size()`` so no single embedding request
-    exceeds the provider's per-request token cap, with a semaphore bounding in-flight
-    data points to ``embedding_max_concurrent_data_points``. Migrations must call
+    exceeds the provider's per-request token cap, each batch holding one of the
+    process-wide batch slots (as many as ``EMBEDDING_MAX_CONCURRENT_REQUESTS``) shared with
+    cognify's indexing. Migrations must call
     this instead of ``vector_engine.index_data_points`` directly — one unbatched
     call over a whole collection is exactly what providers reject (OpenAI caps an
     embeddings request at 300k tokens total).
@@ -39,11 +47,9 @@ async def index_data_points_batched(
         return
 
     batch_size = vector_engine.embedding_engine.get_batch_size()
-    max_concurrent_data_points = get_embedding_context_config().embedding_max_concurrent_data_points
-    semaphore = asyncio.Semaphore(max(1, max_concurrent_data_points // batch_size))
 
     async def _index_batch(batch):
-        async with semaphore:
+        async with embedding_batch_slot():
             await vector_engine.index_data_points(index_name, index_property_name, batch)
 
     batches = [data_points[i : i + batch_size] for i in range(0, len(data_points), batch_size)]
@@ -153,6 +159,9 @@ async def rekey_pgvector(vector_engine, collection: str, id_map: dict) -> None:
     deleted instead of moved (the surviving row is equivalent), so re-runs and
     pre-existing new-scheme rows never raise a duplicate-key error.
     """
+    if not id_map:
+        return
+
     from sqlalchemy import delete, select, update
 
     from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
@@ -164,19 +173,23 @@ async def rekey_pgvector(vector_engine, collection: str, id_map: dict) -> None:
 
     async with vector_engine.get_async_session() as session:
         old_ids = [str(old_id) for old_id in id_map]
-        new_ids = [str(new_id) for new_id in id_map.values()]
+        new_ids = list(dict.fromkeys(str(new_id) for new_id in id_map.values()))
 
-        existing_new = {
-            str(row_id)
-            for row_id in (
-                await session.execute(select(table.c.id).where(table.c.id.in_(new_ids)))
-            ).scalars()
-        }
-        rows = (
-            await session.execute(
-                select(table.c.id, table.c.payload).where(table.c.id.in_(old_ids))
+        # Chunked lookups: one IN(...) per PGVECTOR_QUERY_BATCH_SIZE ids, so the
+        # bound-argument count never approaches asyncpg's 32,767 per-query cap.
+        existing_new: set[str] = set()
+        for start in range(0, len(new_ids), PGVECTOR_QUERY_BATCH_SIZE):
+            batch = new_ids[start : start + PGVECTOR_QUERY_BATCH_SIZE]
+            result = await session.execute(select(table.c.id).where(table.c.id.in_(batch)))
+            existing_new.update(str(row_id) for row_id in result.scalars())
+
+        rows = []
+        for start in range(0, len(old_ids), PGVECTOR_QUERY_BATCH_SIZE):
+            batch = old_ids[start : start + PGVECTOR_QUERY_BATCH_SIZE]
+            result = await session.execute(
+                select(table.c.id, table.c.payload).where(table.c.id.in_(batch))
             )
-        ).all()
+            rows.extend(result.all())
 
         for row in rows:
             new_id = str(id_map[str(row.id)])

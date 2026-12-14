@@ -29,7 +29,9 @@ from cognee.tasks.storage.exceptions import (
 )
 
 from .chunk_ownership import collect_chunk_ownership
-from .index_data_points import index_data_points, indexing_budget
+from .index_data_points import index_data_points
+
+# Deprecated, does nothing; still importable from this module for code that patches it.
 from .index_graph_edges import index_graph_edges
 
 if TYPE_CHECKING:
@@ -94,7 +96,7 @@ async def add_data_points(
     embed_triplets: bool | None = None,
     ctx: Optional["PipelineContext"] = None,
     graph_only: bool = False,
-    index_edges: bool = True,
+    index_edges: bool | None = None,
     replace_nodes: bool = False,
 ) -> list[DataPoint]:
     """
@@ -105,15 +107,13 @@ async def add_data_points(
         data_points: Data points to process and insert into the graph.
         custom_edges: Custom edges between datapoints.
         embed_triplets: Deprecated and ignored (SDK-1115); removed in the next
-            release. Triplet embeddings were removed: graph completion searches
-            edges through the ``EdgeType_relationship_name`` index written here.
+            release. Triplet embeddings were removed.
         ctx: Pipeline runtime context (user, dataset, data_item).
         graph_only: Persist graph nodes and edges without initializing or writing
             a vector engine. Intended for deterministic extraction pipelines.
-        index_edges: Also embed the relationship names of the written edges
-            (the ``EdgeType_relationship_name`` index). ``index_chunks_for_search``
-            passes False: its edges are structural only and the final write of
-            the same chunks indexes them.
+        index_edges: Deprecated and ignored; removed in the next release. Edges
+            are not embedded: search reads them from the graph and ranks them
+            with the vectors of the nodes they join.
         replace_nodes: Store every node that already exists with the incoming
             properties (``add_nodes(replace=True)``), for tasks that change an
             existing node on purpose, such as a rewritten description.
@@ -121,9 +121,14 @@ async def add_data_points(
     if embed_triplets is not None:
         warnings.warn(
             "add_data_points(embed_triplets=...) is deprecated and ignored: triplet embeddings "
-            "were removed, and graph completion uses the EdgeType_relationship_name index "
-            "that add_data_points writes. Drop the argument; it will be removed in "
-            "the next release.",
+            "were removed. Drop the argument; it will be removed in the next release.",
+            FutureWarning,
+            stacklevel=2,
+        )
+    if index_edges is not None:
+        warnings.warn(
+            "add_data_points(index_edges=...) is deprecated and ignored: edges are no longer "
+            "embedded. Drop the argument; it will be removed in the next release.",
             FutureWarning,
             stacklevel=2,
         )
@@ -364,12 +369,10 @@ async def add_data_points(
     #     the vector collection directly and happily returns it — content from
     #     a run that reported failure, served to users, permanently.
     #
-    # So a node's vector is written only after its graph row, and an edge's
-    # vector only after its graph row. Across the two kinds the writes do
-    # overlap: the node vectors are written while the edge graph rows are, since
-    # neither depends on the other, and the edge vectors follow the edge rows.
-    # Finishing every graph write before any vector write was measured slower,
-    # because nothing overlapped any more.
+    # So a node's vector is written only after its graph row (edges have no
+    # vectors). The node vectors are written while the edge graph rows are, since
+    # neither depends on the other; finishing every graph write before any vector
+    # write was measured slower, because nothing overlapped any more.
     # Nodes index_chunks_for_search embedded earlier in this run (SDK-397) keep
     # their graph upsert but are not embedded a second time, on either path.
     already_indexed = ctx.extras.get(SEARCH_INDEXED_IDS) if ctx is not None else None
@@ -408,29 +411,14 @@ async def add_data_points(
     else:
         await _write_nodes_grouped()
 
-        # One budget for both halves, so together they stay within
-        # EMBEDDING_MAX_CONCURRENT_DATA_POINTS at the provider and a slow store holds
-        # back embedding for both. The nodes are handed over as they are:
-        # index_data_points copies only what it must.
-        budget = indexing_budget(vector_engine)
-
-        async def _index_nodes():
-            await index_data_points(nodes_to_embed, vector_engine=vector_engine, budget=budget)
-
-        async def _write_edges_then_index():
+        async def _write_edges():
             await _write_edges_grouped(edges)
             if custom_edges:
                 await _write_custom_edges()
-            if index_edges:
-                # One pass over both edge lists: an edge type they share is
-                # embedded and written once, not once per list.
-                await index_graph_edges(
-                    edges + custom_edges if custom_edges else edges,
-                    vector_engine=vector_engine,
-                    budget=budget,
-                )
 
-        await _run_to_completion(_index_nodes(), _write_edges_then_index())
+        await _run_to_completion(
+            index_data_points(nodes_to_embed, vector_engine=vector_engine), _write_edges()
+        )
 
     if custom_edges:
         edges.extend(custom_edges)

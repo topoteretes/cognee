@@ -1,9 +1,9 @@
 """Wire models shared by the datasets API route and the SDK's remote client.
 
 One definition serves both sides: the server serializes rows with it
-(``response_model``) and ``datasets.list_data()`` parses remote rows back
-through it after ``cognee.serve()``, so callers read the same attributes in
-local and remote mode.
+(``response_model``) and ``datasets.list_datasets()`` / ``datasets.list_data()``
+parse remote rows back through it after ``cognee.serve()``, so callers read
+the same attributes in local and remote mode.
 """
 
 from datetime import datetime
@@ -13,6 +13,14 @@ from uuid import UUID
 from pydantic import Field
 
 from cognee.api.DTO import OutDTO
+
+
+class DatasetDTO(OutDTO):
+    id: UUID
+    name: str
+    created_at: datetime
+    updated_at: datetime | None = None
+    owner_id: UUID
 
 
 class DataDTO(OutDTO):

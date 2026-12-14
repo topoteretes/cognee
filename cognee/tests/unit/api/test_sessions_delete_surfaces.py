@@ -87,3 +87,53 @@ def test_cli_delete_asks_first_and_stops_on_no():
 
     confirm.assert_called_once()
     sdk.assert_not_awaited()
+
+
+def _client_with_error_handler(user_id) -> TestClient:
+    from fastapi.responses import JSONResponse
+
+    from cognee.exceptions import CogneeApiError
+
+    client = _client(user_id)
+
+    # Registered by the real app in cognee/api/client.py.
+    @client.app.exception_handler(CogneeApiError)
+    async def handler(_, exc: CogneeApiError):
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+    return client
+
+
+def test_http_delete_trims_the_session_id():
+    """CLO-1780: the route reads a session id like the SDK's delete_session."""
+    user_id = uuid4()
+    with patch.object(delete_module, "delete_session", new=AsyncMock(return_value=True)) as delete:
+        response = _client(user_id).delete("/api/v1/sessions/%20s1%20")
+
+    assert response.status_code == 200
+    delete.assert_awaited_once_with(user_id, "s1")
+
+
+def test_http_delete_refuses_a_blank_session_id():
+    with patch.object(delete_module, "delete_session", new=AsyncMock(return_value=True)) as delete:
+        response = _client_with_error_handler(uuid4()).delete("/api/v1/sessions/%20%20")
+
+    assert response.status_code == 422
+    delete.assert_not_awaited()
+
+
+def test_http_get_reads_the_trimmed_session_id():
+    seen = {}
+
+    async def no_row(**kwargs):
+        seen.update(kwargs)
+
+    with (
+        patch.object(router_module, "get_permitted_dataset_ids", new=AsyncMock(return_value=[])),
+        patch.object(router_module, "get_visible_user_ids", new=AsyncMock(return_value=[])),
+        patch.object(router_module, "get_session_row", new=no_row),
+    ):
+        response = _client(uuid4()).get("/api/v1/sessions/%20s1%20")
+
+    assert response.status_code == 404
+    assert seen["session_id"] == "s1"

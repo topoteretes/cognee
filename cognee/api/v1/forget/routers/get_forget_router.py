@@ -119,7 +119,7 @@ def get_forget_router() -> APIRouter:
         ## Error Codes
         - **404 Not Found**: Dataset name does not exist or is not accessible
         - **403 Forbidden**: Caller lacks delete permission on the dataset
-        - **422 Unprocessable Entity**: Invalid parameter combination (e.g. both `dataset`
+        - **422 Unprocessable Content**: Invalid parameter combination (e.g. both `dataset`
           and `datasetId`, `dataId` without a dataset, or `memoryOnly` without a dataset)
         - **500 Internal Server Error**: Error during deletion
         """

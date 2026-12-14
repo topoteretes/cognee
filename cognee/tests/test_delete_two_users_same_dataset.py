@@ -36,7 +36,7 @@ from cognee.modules.users.permissions.methods.authorized_give_permission_on_data
     authorized_give_permission_on_datasets,
 )
 from cognee.shared.data_models import Edge, KnowledgeGraph, Node, SummarizedContent
-from cognee.tasks.storage import index_data_points, index_graph_edges
+from cognee.tasks.storage import index_data_points
 from cognee.tests.utils.assert_edges_vector_index_not_present import (
     assert_edges_vector_index_not_present,
 )
@@ -55,6 +55,7 @@ from cognee.tests.utils.extract_summary import extract_summary
 from cognee.tests.utils.filter_overlapping_entities import filter_overlapping_entities
 from cognee.tests.utils.filter_overlapping_relationships import filter_overlapping_relationships
 from cognee.tests.utils.get_contains_edge_text import get_contains_edge_text
+from cognee.tests.utils.index_legacy_edge_texts import index_legacy_edge_texts
 
 
 @pytest.mark.asyncio
@@ -209,11 +210,9 @@ async def main(mock_create_structured_output: AsyncMock):
         + johns_legacy_relationships
         + maries_legacy_relationships
     )
+    # Only the legacy relationships have edge-text vectors: edges are not embedded any more.
     await assert_edges_vector_index_present(
-        johns_relationships
-        + maries_relationships
-        + johns_legacy_relationships
-        + maries_legacy_relationships
+        johns_legacy_relationships + maries_legacy_relationships
     )
 
     # Marie tries to delete John's data
@@ -246,7 +245,7 @@ async def main(mock_create_structured_output: AsyncMock):
         maries_relationships + johns_legacy_relationships + maries_legacy_relationships
     )
     await assert_edges_vector_index_present(
-        maries_relationships + johns_legacy_relationships + maries_legacy_relationships
+        johns_legacy_relationships + maries_legacy_relationships
     )
 
     __, johns_relationships, maries_relationships = filter_overlapping_relationships(
@@ -315,7 +314,7 @@ async def create_mocked_data_points(owner, for_user):
         return relationship[2]
 
     await index_data_points(graph_nodes)
-    await index_graph_edges(
+    await index_legacy_edge_texts(
         [
             (
                 edge[0],
