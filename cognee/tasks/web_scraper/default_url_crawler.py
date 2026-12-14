@@ -4,11 +4,12 @@ import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import httpx
 
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.web_scraper.public_http_transport import PublicHTTPTransport
 from cognee.tasks.web_scraper.ssrf_protection import (
     SSRFProtectionError,
     require_http_requests_allowed,
@@ -35,46 +36,68 @@ except ImportError:
 
 # Chromium's own limit; past it the browser fails with ERR_TOO_MANY_REDIRECTS.
 MAX_REDIRECTS = 20
-REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+# Chromium has no network of its own: every request it makes must be answered by
+# the route handler, which fetches it through PublicHTTPTransport. A request that
+# skips the handler (WebRTC, a worker, a feature not thought of) goes to a proxy
+# nothing listens on, loopback included, and Chromium cannot resolve any name.
+BROWSER_PROXY = {"server": "http://127.0.0.1:9"}
+BROWSER_ARGS = [
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--host-resolver-rules=MAP * ~NOTFOUND",
+    "--proxy-bypass-list=<-loopback>",
+]
 # Workers send WebSockets that context.route_web_socket() never sees, and their
 # requests can come from blob: scripts the route handler never sees either.
 # Removing the constructors in every frame stops pages from starting them.
 BLOCK_WORKERS_SCRIPT = "delete globalThis.Worker; delete globalThis.SharedWorker;"
+# Request headers HTTPX sets itself. Accept-Encoding is dropped so the server only
+# uses encodings HTTPX can decode.
+SKIPPED_REQUEST_HEADERS = frozenset({"host", "connection", "content-length", "accept-encoding"})
+# HTTPX has decoded the body, so its original framing no longer applies.
+SKIPPED_RESPONSE_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 
 
-async def _fetch_following_redirects(route):
-    """Fetch a routed Playwright request, validating the URL of every redirect hop.
+async def _browser_http_client(timeout: float) -> httpx.AsyncClient:
+    """HTTP client for the browser's requests; every connection it opens is checked.
 
-    Chromium does not pass the request that follows a redirect through the route
-    handler, so a redirect handed back to the browser would be followed unchecked.
-    The chain is followed here instead and only the final response goes back to the
-    browser.
-
-    Returns:
-        The final response, or None when the chain is longer than ``MAX_REDIRECTS``.
-
-    Raises:
-        SSRFProtectionError: If the request or any redirect target is not allowed.
+    It follows redirects as a browser does (a 303, or a 301/302 after a POST,
+    becomes a GET), and each hop connects through the same check.
     """
-    url = route.request.url
-    method = route.request.method
-    await validate_outbound_url(url)
-    response = await route.fetch(max_redirects=0)
-    for _ in range(MAX_REDIRECTS):
-        location = response.headers.get("location")
-        if response.status not in REDIRECT_STATUSES or not location:
-            return response
-        url = urljoin(url, location)
-        await validate_outbound_url(url)
-        # A browser turns a POST into a GET on 301/302, and anything but HEAD on 303.
-        if (response.status == 303 and method != "HEAD") or (
-            response.status in (301, 302) and method == "POST"
-        ):
-            method = "GET"
-            response = await route.fetch(url=url, method=method, post_data=b"", max_redirects=0)
-        else:
-            response = await route.fetch(url=url, method=method, max_redirects=0)
-    return None
+    # Building the SSL context reads the CA store, which blocks.
+    transport = await asyncio.to_thread(PublicHTTPTransport)
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=timeout,
+        follow_redirects=True,
+        max_redirects=MAX_REDIRECTS,
+        trust_env=False,
+    )
+
+
+async def _fetch_for_browser(client: httpx.AsyncClient, request) -> httpx.Response:
+    """Fetch a routed browser request through ``client``, following redirects."""
+    headers = {
+        name: value
+        for name, value in (await request.all_headers()).items()
+        if name.lower() not in SKIPPED_REQUEST_HEADERS
+    }
+    return await client.request(
+        request.method, request.url, headers=headers, content=request.post_data_buffer
+    )
+
+
+def _fulfillment(response: httpx.Response) -> dict:
+    """Arguments for ``route.fulfill()`` that hand ``response`` to the browser."""
+    headers: dict[str, str] = {}
+    for name, value in response.headers.multi_items():
+        if name.lower() in SKIPPED_RESPONSE_HEADERS:
+            continue
+        # Repeated headers are joined with commas. Set-Cookie values contain commas,
+        # so they are joined with newlines, which Playwright splits into cookies. A
+        # newline in any other header stalls the request in Chromium.
+        separator = "\n" if name.lower() == "set-cookie" else ", "
+        headers[name] = f"{headers[name]}{separator}{value}" if name in headers else value
+    return {"status": response.status_code, "headers": headers, "body": response.content}
 
 
 def _is_main_frame_navigation(request, page) -> bool:
@@ -425,52 +448,53 @@ class DefaultUrlCrawler:
 
         blocked_navigations: list[SSRFProtectionError] = []
         # Final responses of redirected page navigations, keyed by their URL.
-        redirected_navigations: dict[str, Any] = {}
+        redirected_navigations: dict[str, dict] = {}
         page = None
+        client = None
 
         async def guard_request(route) -> None:
-            # SSRF guard for every browser request: the request and each redirect hop
-            # are validated before they reach the network.
+            # SSRF guard for every browser request: it is fetched through a client
+            # that checks the address of every connection, redirect hops included.
             request = route.request
             is_page_navigation = _is_main_frame_navigation(request, page)
             if is_page_navigation and request.url in redirected_navigations:
-                await route.fulfill(response=redirected_navigations.pop(request.url))
+                await route.fulfill(**redirected_navigations.pop(request.url))
                 return
             try:
-                response = await _fetch_following_redirects(route)
+                response = await _fetch_for_browser(client, request)
             except SSRFProtectionError as error:
                 logger.warning(f"Blocked Playwright request to {request.url}: {error}")
                 if is_page_navigation:
                     blocked_navigations.append(error)
                 await route.abort("blockedbyclient")
                 return
-            except (PlaywrightError, ValueError) as error:
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
                 # ValueError: a URL that cannot be parsed, e.g. a malformed Location
                 # header. An unanswered route would stall the page until it timed out.
                 logger.warning(f"Playwright request to {request.url} failed: {error}")
                 await route.abort()
                 return
-            if response is None:
-                logger.warning(f"Too many redirects for Playwright request to {request.url}")
-                await route.abort()
-                return
-            if is_page_navigation and response.url != request.url:
+            fulfillment = _fulfillment(response)
+            if is_page_navigation and response.history:
                 # A response fulfilled onto the first URL would resolve the page's
                 # relative links and origin against it. Stop this navigation and
                 # navigate to the final URL, which is answered with this response.
-                redirected_navigations[response.url] = response
+                redirected_navigations[str(response.url)] = fulfillment
                 await route.abort("aborted")
                 return
-            await route.fulfill(response=response)
+            await route.fulfill(**fulfillment)
 
         attempt = 0
         while True:
             blocked_navigations.clear()
             redirected_navigations.clear()
             try:
-                async with async_playwright() as p:
+                client = await _browser_http_client(timeout_val)
+                async with client, async_playwright() as p:
                     logger.info(f"Launching headless Chromium browser for {url}")
-                    browser = await p.chromium.launch(headless=True)
+                    browser = await p.chromium.launch(
+                        headless=True, proxy=BROWSER_PROXY, args=BROWSER_ARGS
+                    )
                     try:
                         # Service workers can answer requests without passing through
                         # context.route(), so block them while the SSRF guard is active.

@@ -166,8 +166,12 @@ async def _resolve_host_ips(host: str) -> list:
     return ips
 
 
-async def validate_outbound_url(url: str) -> None:
+async def validate_outbound_url(url: str) -> list:
     """Validate a user-supplied URL before Cognee fetches it server-side.
+
+    Returns:
+        The addresses the host was checked at. A fetcher must connect to these, or
+        validate again when it connects: a check alone does not stop DNS rebinding.
 
     Raises:
         SSRFProtectionError: if outbound HTTP is disabled, the scheme is not
@@ -199,7 +203,7 @@ async def validate_outbound_url(url: str) -> None:
             raise SSRFProtectionError(
                 f"URL host '{host}' points to a non-public address and is blocked."
             )
-        return
+        return [literal_ip]
 
     try:
         resolved_ips = await _resolve_host_ips(host)
@@ -215,3 +219,4 @@ async def validate_outbound_url(url: str) -> None:
             raise SSRFProtectionError(
                 f"URL host '{host}' resolves to a non-public address ({ip}) and is blocked."
             )
+    return resolved_ips
