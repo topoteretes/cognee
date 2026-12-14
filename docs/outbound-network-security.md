@@ -1,73 +1,76 @@
 # Outbound URL connections
 
-The HTTP crawler (page fetches, robots.txt and Playwright subresources) uses
+The default URL fetch, robots.txt and every Playwright request use
 `PublicHTTPTransport`. Each new TCP connection resolves its host, rejects the
-entire answer if any address is non-public, and connects only to a validated
-numeric address. HTTP Host and TLS SNI retain the original hostname; connection
-pools remain keyed by origin. Redirects, where enabled by a caller, pass through
-the same connection guard. Environment HTTP proxies are ignored because their
-DNS resolution would happen outside that guard.
+whole answer if any address is non-public, and connects only to a checked
+numeric address. HTTP Host and TLS SNI keep the original hostname; connection
+pools stay keyed by origin. The default fetch does not follow redirects; a
+Playwright render follows them through the same transport, so every hop is
+checked when it connects. `HTTP_PROXY` and `HTTPS_PROXY` are not used, because a
+proxy resolves the host outside that check.
 
-Playwright routes HTTP requests through this client, blocks service workers and
-closes WebSockets. Chromium launches behind a dead proxy, with its resolver
-disabled and non-proxied WebRTC disabled; loopback is not exempted from the proxy. It requires Playwright with `route_web_socket` (1.48+). The
-browser is not a general sandbox for untrusted JavaScript; use network isolation
-as an additional boundary. Failed request validation aborts the browser route.
+An address is non-public when `ipaddress` does not call it global or calls it
+private, loopback, link-local, reserved, multicast or unspecified, which includes
+the carrier-grade NAT range `100.64.0.0/10`. IPv6 addresses that carry an IPv4
+address are judged by both: an IPv4-mapped address by its IPv4 address, a NAT64
+or 6to4 address by the IPv6 address and by the IPv4 address it carries. Teredo
+addresses are always refused.
 
-HTTP(S) Git clones use validated addresses in `http.curloptResolve`, preserve TLS
+Playwright fulfils every request through that client. Chromium launches behind a
+dead proxy with its resolver disabled and non-proxied WebRTC disabled, so a
+request that skips the route handler goes nowhere. Service workers are blocked,
+the `Worker` and `SharedWorker` constructors are removed, and WebSockets are
+closed. Image, media and font requests are aborted. This needs Playwright 1.48+
+(`route_web_socket`). The browser is not a sandbox for untrusted JavaScript; use
+network isolation as well.
+
+HTTP(S) Git clones use the checked addresses in `http.curloptResolve`, keep TLS
 verification and scoped credentials, disable proxies and refuse redirects. Git
-2.37+ is checked before HTTP(S) operations so older Git cannot ignore the pin.
-GitHub/GitLab URLs are normalized before validation (`www.`, HTTP, and GitLab's
-missing `.git` suffix). Renamed/transferred repositories require their canonical
-URL; a redirect produces an explicit error. Cache paths use a URL-hashed parent
-directory and retain the historical repository basename (including branch suffixes),
-so existing code-graph node IDs survive the cache change;
-refresh verifies the stored origin and always fetches from the validated URL.
+2.37+ is required for HTTP(S) operations, so older Git cannot ignore the pin.
+GitHub and GitLab URLs are normalized before validation (`www.`, HTTP, and
+GitLab's missing `.git` suffix). Renamed or transferred repositories need their
+canonical URL; a redirect gives an explicit error. A refresh checks the stored
+origin and always fetches from the validated URL.
 
-Credential-helper settings (including host-scoped helpers), extra auth headers,
-and CA bundle/path settings are copied from Git configuration. Other global/system
-settings, notably `url.*.insteadOf` and proxy settings, are deliberately excluded
-because they can replace the validated destination. Existing unhashed cache
-directories are not reused; a new clone is created, without deleting the old one.
-This requires libcurl support for CURLOPT_RESOLVE. The pin applies to
-the specified origin; it is not a replacement for process/network isolation
-against arbitrary Git helper/alternate transports. Cloud accepts only canonical
-HTTPS GitHub/GitLab repository URLs and also needs its egress policy enabled.
-SSH repositories retain their existing SDK behavior and are outside this HTTP
-policy; Cloud does not admit SSH URLs.
+Clones live under a URL-hash parent and keep the historical repository directory
+name (branch suffix included), so code-graph node IDs do not change. A clone made
+by an older release at `<clones>/<name>` is moved into the new path on its next
+use when its origin is the same URL; anything else at the old path is left alone.
 
-`validate_outbound_url()` now returns the checked addresses. Calling it and then
-letting another client independently resolve the name is still unsafe. Use the
-pinned transport or pass those addresses to the connection implementation.
-Private-network deployments must not weaken this boundary to reach their own
-services; use dedicated trusted integration clients for those operations.
+Credential-helper settings (host-scoped included), extra auth headers, CA and
+client-certificate settings and `safe.directory` are copied from system and
+global Git configuration. Other settings, notably `url.*.insteadOf` and proxy
+settings, are not copied because they can replace the validated destination.
+This needs libcurl support for `CURLOPT_RESOLVE`. The pin covers the given
+origin; it does not replace process or network isolation against Git helpers or
+alternate transports. SSH repositories keep their existing behaviour and are
+outside this policy; hosted callers must reject them.
 
-Regression tests exercise HTTPX/httpcore connections, TLS hostname preservation,
-rebinding between preflight and socket creation, redirects to metadata, mixed
-DNS answers, browser subresource rejection, and real Git/libcurl pinning against
-a local fixture. Cloud must adopt a release containing these changes before the
-hosted service gains the protection; an SDK PR alone does not deploy Cloud.
+`validate_outbound_url()` returns the checked addresses. Calling it and then
+letting another client resolve the name again is still unsafe: use the pinned
+transport or pass those addresses to the connection.
 
-## Explicit self-hosted settings
+## Operator settings
 
 `DefaultUrlCrawler` and `DefaultCrawlerConfig` accept `proxy_url`, `ca_bundle`,
-`browser_route_concurrency`, and `max_browser_response_bytes`. The corresponding process settings are
-`WEB_SCRAPER_PROXY_URL`, `WEB_SCRAPER_CA_BUNDLE`, and
-`WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES`. These settings belong to the operator;
-never populate them from an untrusted request. Generic `HTTPS_PROXY` and
-`SSL_CERT_FILE` remain ignored. An explicit PEM CA bundle preserves certificate
-and hostname verification. A configured proxy becomes the DNS/egress security
-boundary and **must itself block private/metadata destinations and rebinding**;
-the client's preflight validation alone cannot constrain the proxy's resolver.
-Keep this opt-in unset on Cloud.
+`browser_route_concurrency` and `max_browser_response_bytes`. The process
+settings are `WEB_SCRAPER_PROXY_URL`, `WEB_SCRAPER_CA_BUNDLE` and
+`WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES`. Never fill them from a request.
 
-Browser image/media/font requests are aborted before download. Remaining
-responses stream through a separate semaphore, configured with
-`browser_route_concurrency` (defaults to crawler concurrency). Fetch slots are
-released before Playwright serializes the response. Renders use a dedicated
-executor sized by crawler concurrency, keeping the default DNS executor free.
-Cancellation stops the render on its own event loop.
-The default decompressed response limit is 25 MiB (26214400 bytes), as agreed
-in the PR review. An oversized route is aborted; partial content is never returned.
-Set a positive `max_browser_response_bytes` to override it. DNS resolution and successive IP attempts share the
-existing connect timeout; preflight lookups use the crawler request timeout.
+- `proxy_url`: every fetch, Playwright's included, goes through this proxy. The
+  proxy resolves and connects, so it **must block internal destinations and
+  rebinding itself**. Cognee still refuses URLs it can see are internal and logs
+  a warning. Keep it unset on Cloud.
+- `ca_bundle`: replaces the default trusted CAs, for example for a proxy that
+  re-signs TLS. Certificate and hostname verification stay on.
+- `max_browser_response_bytes`: largest decoded body one Playwright request may
+  return, 25 MiB by default. A larger response fails that request; partial
+  content is never returned.
+- `browser_route_concurrency`: requests one page fetches at once, 16 by default.
+  A request keeps its slot until the browser has the body, so it also bounds the
+  bodies a page holds in memory. Playwright encodes each body while holding the
+  GIL; a lower cap shortens those pauses.
+
+Renders run on a dedicated executor sized by crawler concurrency, so they leave
+the default executor free for DNS. Cancelling a render stops it on its own event
+loop.

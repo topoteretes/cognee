@@ -360,38 +360,41 @@ Postgres stores afresh and skips per-item graph/vector cleanup if storage is
 missing. It still removes ownership records, files, registry entries and any
 remaining stores. Connection and permission failures still abort deletion.
 
-### Outbound browser fetching (CLO-1742)
+### Outbound URL and Git connections (CLO-1742)
 
-Browser routes use the same checked socket transport as HTTP ingestion. Redirects,
-service workers and WebSockets cannot bypass it. Route concurrency is local to each
-render and all routes share that render's navigation deadline. Playwright and its
-body serialization run on a worker event loop. Large encodes can still briefly hold
-Python's GIL; thread isolation does not remove that pause.
-`WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES` caps decompressed bytes per response at
-25 MiB (26214400 bytes) by default. A positive configured value overrides it;
-oversized responses fail rather than being truncated. Responses are buffered in
-Python before Playwright receives them; `browser_route_concurrency` bounds active
-fetches per render and defaults to the crawler concurrency (5). Concurrent pages
-multiply these buffers, and serialization creates additional encoded copies; size
-page/route concurrency against the deployment's memory budget.
+URL fetches, robots.txt and every Playwright request connect only to an address
+that was checked when the connection opened (`PublicHTTPTransport`). The default
+fetch does not follow redirects. A Playwright render follows them through the
+same transport, so each hop is checked. Service workers, workers and WebSockets
+are blocked in the browser. A URL refused by the SSRF check is not retried; in a
+multi-URL fetch it comes back as empty content and is logged.
 
-Browser and Git redirects are refused, including HTTP-to-HTTPS redirects, `www.`
-redirects and renamed repositories. Supply the final canonical URL. HTTP(S) Git
-hosts must be ASCII; use the IDNA/punycode form of an internationalized hostname.
-Git preserves credential helpers, CA/client-certificate settings and `safe.directory`
-from system/global configuration, but never copies another checkout's local settings.
-HTTP and robots.txt SSRF refusals propagate to the caller without retrying or
-returning empty content. Blocked browser subresources are aborted.
+Playwright renders run on their own thread and event loop. Image, media and font
+requests are aborted. Every other response is read into Python before Playwright
+gets it. `WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES` caps one response at 25 MiB
+(26214400 bytes) decoded by default; a larger response fails that request and is
+never truncated. `browser_route_concurrency` (default 16) is per page: a request
+keeps its slot until the browser has the body, so a page holds at most that many
+bodies. Concurrent pages multiply this. Playwright base64- and JSON-encodes each
+body while holding the GIL, so a large body briefly pauses the process; lower the
+cap if that matters for your deployment.
 
-The pinned Git cache now stores clones below a URL-hash parent while retaining the
-historical repository basename and code-graph identity. Each previously indexed
-repository is cloned once into that new location. Old cache directories are left
-untouched; operators may remove them after confirming that no process uses them and
-that they contain no local changes that need to be retained.
+Git redirects are refused, including HTTP-to-HTTPS, `www.` and renamed
+repositories: supply the canonical URL. HTTP(S) Git hosts must be ASCII; use the
+IDNA (punycode) form of an internationalized hostname. Git keeps credential
+helpers, CA and client-certificate settings and `safe.directory` from system and
+global configuration, and never copies another checkout's local settings.
 
-An explicit `WEB_SCRAPER_PROXY_URL` delegates destination enforcement to the trusted
-proxy and logs a policy warning without its credentials. Record proxy settings
-(unset, or proxy policy evidence) with SSRF test evidence; a proxy deployment cannot
-claim the direct transport's socket-pinning guarantee. Ambient HTTP(S)_PROXY and
-NO_PROXY settings are ignored. Allowing SSH repositories similarly delegates host
-restrictions to the caller's SSH allowlist; do not enable it for untrusted requests.
+Clones live under a URL-hash parent and keep their historical directory name, so
+code-graph identity is unchanged. A clone made by an older release at the old
+path is moved into the new one on its next use when its origin is the same URL.
+Clones of a different spelling of the URL (for example a GitLab URL without
+`.git`) are cloned again, and the old directory is left alone; operators may
+remove those after checking no process uses them.
+
+`WEB_SCRAPER_PROXY_URL` hands destination enforcement to the configured proxy,
+which then resolves and connects; cognee still refuses URLs it can see are
+internal and logs a warning. Keep it unset, or record the proxy's policy as SSRF
+evidence: a proxy deployment does not get the socket-pinning guarantee.
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are not used. SSH repositories are not
+validated or pinned; hosted callers must reject them before they reach the SDK.
