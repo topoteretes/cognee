@@ -6,11 +6,12 @@ context's route handler, and follows a redirect it is handed on its own, without
 the handler. The guard fetches through an HTTPX client; here its transport is a
 mock that refuses internal hosts the way PublicHTTPTransport does when it connects
 (test_public_http_transport covers that transport). A response's ``navigates_to``
-stands in for a page whose JavaScript navigates.
+stands in for a page whose JavaScript navigates. Like Chromium, the fake page
+leaves the fragment out of a request's URL and percent-encodes ``'``.
 """
 
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import urldefrag, urlparse
 
 import httpx
 import pytest
@@ -39,6 +40,10 @@ SITE = {
     f"{PUBLIC}/chain2": Page(status=307, location=f"{INTERNAL}/internal"),
     f"{PUBLIC}/loop": Page(status=302, location=f"{PUBLIC}/loop"),
     f"{PUBLIC}/form": Page(status=303, location=f"{PUBLIC}/page"),
+    f"{PUBLIC}/fragment-hop": Page(status=302, location=f"{PUBLIC}/page#section"),
+    f"{PUBLIC}/quote-hop": Page(status=302, location=f"{PUBLIC}/quoted?q='x'"),
+    f"{PUBLIC}/quoted?q='x'": Page(body="<p>quoted page</p>"),
+    f"{PUBLIC}/quoted?q=%27x%27": Page(body="<p>quoted page</p>"),
     f"{PUBLIC}/bad-location": Page(status=302, location="http://[::1/x"),
     f"{PUBLIC}/page": Page(body="<p>public page</p>"),
     f"{PUBLIC}/with-internal-image": Page(
@@ -102,7 +107,8 @@ class FakePage:
         self.main_frame = object()
 
     async def _request(self, url: str, navigation: bool) -> FakeRoute:
-        route = FakeRoute(FakeRequest(url, navigation, frame=self.main_frame))
+        chromium_url = urldefrag(url).url.replace("'", "%27")
+        route = FakeRoute(FakeRequest(chromium_url, navigation, frame=self.main_frame))
         self._context.routes.append(route)
         await self._context.handler(route)
         return route
@@ -211,7 +217,7 @@ class FakePlaywright:
         return [url for _, url, _ in self.sent]
 
     def serve(self, request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
+        url = str(request.url.copy_with(fragment=None))
         if request.url.host == "127.0.0.1":
             # PublicHTTPTransport refuses the connection before anything is sent.
             raise SSRFProtectionError(f"URL host for {url} is blocked.")
@@ -293,6 +299,28 @@ async def test_redirect_started_by_page_javascript_is_followed(fake_playwright):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start", "final_fetch", "body"),
+    [
+        ("fragment-hop", "page", "<p>public page</p>"),
+        ("quote-hop", "quoted?q='x'", "<p>quoted page</p>"),
+    ],
+)
+async def test_final_url_spelled_differently_by_chromium_is_served_once(
+    fake_playwright, start, final_fetch, body
+):
+    # Chromium drops the fragment and encodes ' in the follow-up navigation's URL;
+    # it must still get the response already fetched, not a second fetch.
+    html = await _crawler()._render_with_playwright(f"{PUBLIC}/{start}", js_wait=0)
+
+    assert html == body
+    first, second = fake_playwright.routes
+    assert first.outcome == "abort:aborted"
+    assert second.outcome == "fulfill"
+    assert fake_playwright.sent_urls == [f"{PUBLIC}/{start}", f"{PUBLIC}/{final_fetch}"]
+
+
+@pytest.mark.asyncio
 async def test_redirected_subresource_is_fulfilled_with_the_final_response(fake_playwright):
     await _crawler()._render_with_playwright(f"{PUBLIC}/with-redirected-image", js_wait=0)
 
@@ -333,8 +361,9 @@ async def test_browser_headers_are_forwarded_except_the_ones_httpx_sets(fake_pla
 
     (_, _, headers) = fake_playwright.sent[0]
     assert headers["user-agent"] == "Chromium"
-    # Chromium accepts br and zstd, which HTTPX may not be able to decode.
-    assert "br" not in headers.get("accept-encoding", "")
+    # Chromium accepts encodings HTTPX may not be able to decode (br and zstd need
+    # optional packages), so HTTPX advertises the ones it can.
+    assert headers["accept-encoding"] == httpx.AsyncClient().headers["accept-encoding"]
 
 
 def test_decoded_response_drops_its_encoding_and_keeps_repeated_headers():

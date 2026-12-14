@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urldefrag, urlparse
 
 import httpx
 
@@ -110,6 +110,15 @@ def _is_main_frame_navigation(request, page) -> bool:
         # A popup's first navigation is issued before its frame exists.
         return False
     return frame == page.main_frame
+
+
+def _navigation_key(url: str) -> str:
+    """Return ``url`` in a form that HTTPX's and Chromium's spellings of it share.
+
+    Chromium leaves the fragment out of a request's URL and percent-encodes
+    characters such as ``'`` that HTTPX keeps as they are.
+    """
+    return unquote(urldefrag(url).url)
 
 
 async def _refuse_websocket(websocket_route) -> None:
@@ -447,18 +456,28 @@ class DefaultUrlCrawler:
         )
 
         blocked_navigations: list[SSRFProtectionError] = []
-        # Final responses of redirected page navigations, keyed by their URL.
-        redirected_navigations: dict[str, dict] = {}
+        # The last page navigation that redirected: its final URL and response.
+        redirected_navigation: tuple[str, dict] | None = None
+        # The response for the navigation to that final URL: (navigation key, fulfillment).
+        # It answers one navigation only, so a stale response is never served twice.
+        follow_up: tuple[str, dict] | None = None
         page = None
         client = None
 
         async def guard_request(route) -> None:
             # SSRF guard for every browser request: it is fetched through a client
             # that checks the address of every connection, redirect hops included.
+            nonlocal redirected_navigation, follow_up
             request = route.request
             is_page_navigation = _is_main_frame_navigation(request, page)
-            if is_page_navigation and request.url in redirected_navigations:
-                await route.fulfill(**redirected_navigations.pop(request.url))
+            if (
+                is_page_navigation
+                and follow_up is not None
+                and _navigation_key(request.url) == follow_up[0]
+            ):
+                fulfillment = follow_up[1]
+                follow_up = None
+                await route.fulfill(**fulfillment)
                 return
             try:
                 response = await _fetch_for_browser(client, request)
@@ -479,7 +498,7 @@ class DefaultUrlCrawler:
                 # A response fulfilled onto the first URL would resolve the page's
                 # relative links and origin against it. Stop this navigation and
                 # navigate to the final URL, which is answered with this response.
-                redirected_navigations[str(response.url)] = fulfillment
+                redirected_navigation = (str(response.url), fulfillment)
                 await route.abort("aborted")
                 return
             await route.fulfill(**fulfillment)
@@ -487,7 +506,8 @@ class DefaultUrlCrawler:
         attempt = 0
         while True:
             blocked_navigations.clear()
-            redirected_navigations.clear()
+            redirected_navigation = None
+            follow_up = None
             try:
                 client = await _browser_http_client(timeout_val)
                 async with client, async_playwright() as p:
@@ -519,15 +539,19 @@ class DefaultUrlCrawler:
                             except PlaywrightError as exc:
                                 if blocked_navigations:
                                     raise blocked_navigations[0] from exc
-                                if not redirected_navigations:
+                                if redirected_navigation is None:
                                     raise
                             else:
                                 if js_wait:
                                     logger.info(f"Waiting {js_wait}s for JavaScript to execute")
                                     await asyncio.sleep(js_wait)
-                            if not redirected_navigations or time.monotonic() > deadline:
+                            # Drop a response the last navigation did not use.
+                            follow_up = None
+                            if redirected_navigation is None or time.monotonic() > deadline:
                                 break
-                            target = next(iter(redirected_navigations))
+                            target, fulfillment = redirected_navigation
+                            redirected_navigation = None
+                            follow_up = (_navigation_key(target), fulfillment)
                         content = await page.content()
                         logger.info(
                             f"Successfully rendered {url} with Playwright (size={len(content)} bytes)"
