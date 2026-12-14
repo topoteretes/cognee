@@ -1,0 +1,56 @@
+# Cognee ingestion rules for this target folder
+# This file applies to directory/document ingests. It does not control the code-repository route.
+
+# Scratch and manually generated output
+drafts/
+scratch/
+tmp/
+temp/
+*.tmp
+build/
+dist/
+out/
+target/
+coverage/
+htmlcov/
+
+# Local caches and generated artifacts
+.cache/
+.next/
+.turbo/
+.parcel-cache/
+.gradle/
+.pnpm-store/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+
+# Optional: screenshot-only assets
+*_images/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.heic
+*.heif
+
+# Optional: media that is not knowledge in this project
+*.mp4
+*.m4v
+*.mov
+*.avi
+*.mkv
+*.webm
+*.mp3
+*.wav
+*.flac
+*.aac
+*.ogg
+*.mid
+
+# Optional: exact file names, one pattern per line
+# reports/private-export.pdf
+# docs/annual report - internal.pdf
