@@ -399,6 +399,27 @@ async def test_failed_refresh_reports_its_error_and_keeps_the_old_hashes(repos):
 
 
 @pytest.mark.asyncio
+async def test_unreadable_snapshot_description_keeps_the_old_hashes(repos, monkeypatch):
+    first, _ = repos
+    invoice = first / "billing" / "invoice.py"
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    old_hash = _hash_file(invoice)
+    with open(invoice, "a") as file:
+        file.write("\n\ndef added(amount):\n    return amount + 41\n")
+
+    def fail_to_read(path):
+        raise ValueError("not valid JSON")
+
+    monkeypatch.setattr(enola_serve, "_read_file_hashes", fail_to_read)
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    state = enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+    assert state["hashes"]["billing/invoice.py"] == old_hash
+    assert state["last_error"].startswith("cannot read the files of the new index")
+
+
+@pytest.mark.asyncio
 async def test_new_file_has_no_hash_until_a_refresh_and_a_deleted_file_none_after_it(repos):
     first, _ = repos
     await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})

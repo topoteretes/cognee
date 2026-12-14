@@ -5,10 +5,11 @@ module cannot serve the checkout, the answer is ``{"available": false, "reason":
 with HTTP 200, because this is the normal case for a server that cannot read the checkout.
 """
 
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from cognee.api.DTO import InDTO
 from cognee.modules.users.methods import get_authenticated_user
@@ -32,6 +33,28 @@ class EnolaRefreshPayloadDTO(InDTO):
 class EnolaRefreshStatusPayloadDTO(InDTO):
     checkout: str
     files: list[str] = []
+
+    @field_validator("files")
+    @classmethod
+    def _check_relative_paths(cls, files: list[str]) -> list[str]:
+        """Accept only the form enola lists files in, so that a wrong path cannot look new.
+
+        A path the index does not hold gets the hash null, as a new file does. A path
+        in another form would therefore pass silently, so it is refused here.
+        """
+        for file in files:
+            path = PurePosixPath(file)
+            if (
+                "\\" in file
+                or PureWindowsPath(file).drive
+                or path.is_absolute()
+                or ".." in path.parts
+                or path.as_posix() != file
+            ):
+                raise ValueError(
+                    f"{file!r} is not a path relative to the checkout, with forward slashes."
+                )
+        return files
 
 
 # The answer models describe the answers in the API schema. They do not subclass
@@ -119,7 +142,8 @@ def get_enola_router() -> APIRouter:
 
         ## Request Parameters
         - **checkout** (str): Path of the checkout folder on the server.
-        - **files** (list[str]): Paths relative to the checkout, with forward slashes.
+        - **files** (list[str]): Paths relative to the checkout, with forward slashes,
+          as enola lists them (`pkg/a.py`). Any other form is refused with 422.
 
         ## Response
         `{"available": true, "hashes": {file: sha256 or null}, "refreshing": ..., "last_error": ...}`.

@@ -376,7 +376,7 @@ def index_state(checkout: str, files: list[str]) -> dict:
         )
     )
     return {
-        "hashes": {file: held.get(file.replace("\\", "/").removeprefix("./")) for file in files},
+        "hashes": {file: held.get(file) for file in files},
         "refreshing": building,
         "last_error": record.last_error if record else None,
     }

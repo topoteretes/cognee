@@ -67,6 +67,20 @@ def test_refresh_status_returns_the_state_of_the_index(client, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "file",
+    ["/repo/a.py", "C:/repo/a.py", "pkg\\a.py", "../a.py", "pkg/../a.py", "./a.py", "pkg/", ""],
+)
+def test_refresh_status_refuses_a_path_in_another_form(client, monkeypatch, file):
+    index_state = Mock()
+    monkeypatch.setattr(enola_serve, "index_state", index_state)
+
+    response = client.post("/enola/refresh/status", json={"checkout": "/repo", "files": [file]})
+
+    assert response.status_code == 422
+    index_state.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "route, function_name, mock_class, body",
     [
         ("/enola/call", "call_tool", AsyncMock, {"checkout": "/repo", "tool": "show_symbol"}),
