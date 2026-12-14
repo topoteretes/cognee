@@ -1140,3 +1140,55 @@ async def test_kill_switch_off_keeps_the_404_on_an_empty_graph(
         )
 
     assert probe_calls == []
+
+
+@pytest.mark.parametrize("only_context", [False, True])
+@pytest.mark.parametrize("empty_graph", [False, True])
+def test_empty_graph_http_contract_through_real_exception_handler(
+    monkeypatch,
+    recall_config_mod,
+    graph_warmup_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+    only_context,
+    empty_graph,
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from cognee.api.client import exception_handler
+    from cognee.exceptions import CogneeApiError
+
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_count(monkeypatch, graph_warmup_mod, 1)
+    graph_warmup_mod.clear_warmup_cache()
+    _search_finds_no_memory(monkeypatch, [empty_graph], data_item_count=1)
+    router_mod = importlib.import_module("cognee.api.v1.recall.routers.get_recall_router")
+    app = FastAPI()
+    app.add_exception_handler(CogneeApiError, exception_handler)
+    app.include_router(router_mod.get_recall_router(), prefix="/api/v1/recall")
+    app.dependency_overrides[router_mod.get_authenticated_user] = _make_user
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/recall",
+            json={
+                "query": "What do you remember?",
+                "scope": ["graph"],
+                "search_type": "GRAPH_COMPLETION",
+                "dataset_ids": [str(uuid4())],
+                "only_context": only_context,
+            },
+        )
+    if not empty_graph:
+        assert response.status_code == 404
+        assert "NoDataError" in response.json()["detail"]
+    else:
+        assert response.status_code == 200, response.text
+        if only_context:
+            assert response.json() == []
+        else:
+            marker = response.json()[0]
+            assert marker["source"] == "system"
+            assert marker["status"] == "memory_warming_up"
+            assert "run cognify" in marker["text"]

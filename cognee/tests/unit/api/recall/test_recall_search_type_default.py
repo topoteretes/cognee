@@ -322,10 +322,14 @@ def test_no_llm_still_routes_to_llm_free_types(retry_client, monkeypatch):
     assert retry_client.only_context_flags == [False, True]
 
 
-def test_time_scoped_question_routes_to_temporal(retry_client):
+def test_time_scoped_question_routes_to_temporal(retry_client, monkeypatch):
     """SDK-829: a question scoped to an absolute date reaches TEMPORAL with no
     query_type. It is not retried on empty — the retriever already falls back
     to the hybrid candidates itself."""
+    # This routing contract uses a fake answer, so it must also declare the LLM available.
+    monkeypatch.setattr(
+        importlib.import_module("cognee.modules.preflight"), "llm_available", lambda *_: True
+    )
     retry_client.script[SearchType.TEMPORAL] = _GRAPH_HIT
 
     response = retry_client.client.post(
