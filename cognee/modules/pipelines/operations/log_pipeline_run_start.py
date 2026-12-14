@@ -16,8 +16,12 @@ async def log_pipeline_run_start(
     *,
     user: User | None = None,
     recovery_token: str | None = None,
+    pipeline_run_id: UUID | None = None,
 ):
-    pipeline_run_id = generate_pipeline_run_id(pipeline_id, dataset_id)
+    """Append a STARTED row: for a new run, or under ``pipeline_run_id`` for a run that
+    was reserved under that id and now starts (see ``reserve_pipeline_run``)."""
+    if pipeline_run_id is None:
+        pipeline_run_id = generate_pipeline_run_id(pipeline_id, dataset_id)
     # Same reason as origin below: a session-scoped reader must see the run
     # while it is still in flight, not only once it has finished.
     session_ids = get_current_session_ids()

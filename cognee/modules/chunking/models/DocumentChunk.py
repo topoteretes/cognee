@@ -1,5 +1,3 @@
-from typing import TYPE_CHECKING
-
 from pydantic import PrivateAttr, model_validator
 
 from cognee.infrastructure.engine import DataPoint
@@ -7,11 +5,6 @@ from cognee.infrastructure.engine.models.Edge import Edge
 from cognee.modules.chunking.external_metadata import normalize_external_metadata
 from cognee.modules.data.processing.document_types import Document
 from cognee.modules.engine.models import Entity, Timestamp
-
-if TYPE_CHECKING:
-    # Imported for the annotation only: the hints module pulls in the translation
-    # package, which a model module should not load at import time.
-    from cognee.modules.engine.utils.temporal_hints import TemporalHints
 
 
 class DocumentChunk(DataPoint):
@@ -86,10 +79,11 @@ class DocumentChunk(DataPoint):
     # Per-chunk semantic graph identities used by the provenance sidecar,
     # carrying the edge text and every occurrence rather than a unique set.
     _provenance_edges: list = PrivateAttr(default_factory=list)
-    # Date hints and year context for graph extraction, computed over the whole
-    # document in chunk order (see engine/utils/temporal_hints.py). None until
-    # that pass has run; private so the prompt input never becomes a node property.
-    _temporal_hints: "TemporalHints | None" = PrivateAttr(default=None)
+    # Date-normalization hints for graph extraction, computed over the whole
+    # document in chunk order by ``attach_temporal_hints`` (see
+    # engine/utils/temporal_hints.py). None until that pass has run; private so
+    # the prompt input never becomes a node property.
+    _temporal_hints: list[str] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def _inherit_document_external_metadata(self):

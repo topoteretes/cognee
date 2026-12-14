@@ -19,6 +19,7 @@ EXPECTED_ORDER = [
     "distill_sessions",
     "update_user_preferences",
     "build_truth_subspace",
+    "judge_stored_lessons",
     "review_conflicts",
     "global_context_index",
 ]
