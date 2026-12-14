@@ -1,11 +1,14 @@
-"""HTTP connections pinned to checked addresses, keeping the original Host/SNI.
+"""HTTP connections pinned to checked addresses, keeping the original Host and SNI.
 
-Validation belongs at the socket boundary: a preflight DNS check followed by
-the HTTP client's own lookup is vulnerable to rebinding. The HTTP pool remains
-keyed by the original origin, so TLS connections are never shared across names
-just because they resolve to the same IP. Redirects and retries create sockets
-through the same guard. Environment proxies are deliberately not used: a proxy
-would resolve the hostname itself, outside this boundary.
+A URL check followed by the HTTP client's own DNS lookup is open to DNS rebinding:
+the name can resolve to a public address for the check and to an internal one for
+the connection. This transport resolves and checks the host when it opens the
+socket, and connects to an address it checked. Redirects and retries open their
+sockets through the same check. The pool stays keyed by the original origin, so
+TLS connections are never shared between names that resolve to the same address.
+
+An operator can instead send every connection through an explicit egress proxy,
+which then resolves and connects, and must enforce the destination policy itself.
 """
 
 import asyncio
@@ -13,8 +16,6 @@ import ssl
 
 import httpcore
 import httpx
-
-from cognee.shared.logging_utils import get_logger
 
 from .ssrf_protection import require_http_requests_allowed, validate_outbound_url
 
@@ -36,8 +37,8 @@ class PublicNetworkBackend(httpcore.AsyncNetworkBackend):
                 validate_outbound_url(f"https://{authority}:{port}/"), remaining()
             )
             for index, address in enumerate(addresses):
-                # Split the remaining shared budget among the remaining addresses,
-                # so a blackholed first answer cannot consume every attempt.
+                # Split the remaining budget among the remaining addresses, so an
+                # address that drops packets cannot use up every attempt.
                 budget = remaining()
                 attempt_timeout = None if budget is None else budget / (len(addresses) - index)
                 try:
@@ -68,26 +69,42 @@ class PublicNetworkBackend(httpcore.AsyncNetworkBackend):
 
 
 class PublicHTTPTransport(httpx.AsyncHTTPTransport):
+    """HTTPX transport whose every connection goes through ``PublicNetworkBackend``.
+
+    Environment proxies (``HTTP_PROXY``, ``HTTPS_PROXY``) are not used: a proxy
+    resolves the host itself, outside this check.
+
+    Args:
+        proxy_url: Explicit egress proxy. Every connection goes through it, so the
+            proxy resolves and connects and must enforce the destination policy.
+            Each request URL is still checked here first.
+        ca_bundle: PEM file of certificate authorities to trust, e.g. for a proxy
+            that re-signs TLS. It replaces the default trusted CAs. It also
+            verifies an ``https://`` proxy's own certificate. Certificate and
+            hostname verification stay on.
+    """
+
     def __init__(self, *, proxy_url: str | None = None, ca_bundle: str | None = None):
-        context = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else True
-        super().__init__(trust_env=False, proxy=proxy_url, verify=context)
-        self.proxy_url = proxy_url
+        ssl_context = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else None
+        proxy = None
         if proxy_url is not None:
-            get_logger().warning(
-                "Explicit scraper proxy selected: local DNS pinning is disabled; "
-                "the proxy must enforce the destination policy."
-            )
-        # HTTPX does not expose httpcore's network_backend constructor argument.
-        # Keep its SSL context, limits and exception mapping; replace only DNS/TCP.
-        # The transport integration tests cover this hook on dependency upgrades.
+            # httpcore takes a TLS context for the proxy connection only for an
+            # https:// proxy.
+            proxy_tls = httpx.URL(proxy_url).scheme == "https"
+            proxy = httpx.Proxy(proxy_url, ssl_context=ssl_context if proxy_tls else None)
+        super().__init__(trust_env=False, proxy=proxy, verify=ssl_context or True)
+        self._proxy_url = proxy_url
         if proxy_url is None:
+            # HTTPX does not expose httpcore's network_backend argument. Keep its SSL
+            # context, limits and exception mapping, and replace only DNS and TCP.
+            # test_public_http_transport covers this hook across dependency upgrades.
             self._pool._network_backend = PublicNetworkBackend()
 
     async def handle_async_request(self, request):
         require_http_requests_allowed()  # Also applies to reused connections.
-        if self.proxy_url is not None:
-            # The operator-selected proxy is the DNS/egress enforcement boundary.
-            # Still reject literal/private destinations visible to this process.
+        if self._proxy_url is not None:
+            # The proxy connects; still refuse a destination this process can see
+            # is internal, including each redirect hop.
             try:
                 await asyncio.wait_for(
                     validate_outbound_url(str(request.url)),

@@ -1,4 +1,7 @@
-"""Real Chromium must not reach a local listener through a public redirect."""
+"""Real Chromium behind the crawler's network boundary.
+
+Skipped when Chromium is not installed (``playwright install chromium``).
+"""
 
 import asyncio
 import threading
@@ -8,16 +11,22 @@ from pathlib import Path
 import httpx
 import pytest
 
+from cognee.tasks.web_scraper import default_url_crawler as crawler_module
+from cognee.tasks.web_scraper.public_http_transport import PublicHTTPTransport
+from cognee.tasks.web_scraper.ssrf_protection import SSRFProtectionError
 
-@pytest.mark.asyncio
-async def test_chromium_redirect_never_connects_to_loopback(monkeypatch):
+
+async def _require_chromium():
     playwright = pytest.importorskip("playwright.async_api")
-    from cognee.tasks.web_scraper.default_url_crawler import DefaultUrlCrawler
-
     async with playwright.async_playwright() as driver:
         if not Path(driver.chromium.executable_path).exists():
             pytest.skip("Chromium is not installed; run playwright install chromium")
 
+
+@pytest.mark.asyncio
+async def test_chromium_redirect_never_connects_to_loopback(monkeypatch):
+    await _require_chromium()
+    monkeypatch.setenv("ALLOW_HTTP_REQUESTS", "true")
     hits = []
 
     class Canary(BaseHTTPRequestHandler):
@@ -35,38 +44,40 @@ async def test_chromium_redirect_never_connects_to_loopback(monkeypatch):
     thread.start()
     requests = []
 
-    def public_response(request):
-        requests.append(str(request.url))
-        assert request.url.host == "public.example"
-        return httpx.Response(
-            302, headers={"Location": f"http://127.0.0.1:{server.server_port}/canary"}
-        )
+    class PublicRedirect(httpx.AsyncBaseTransport):
+        """public.example redirects to the canary; anything else goes out for real."""
 
-    async def client(self):
-        if self._client is None:
-            self._client = httpx.AsyncClient(transport=httpx.MockTransport(public_response))
+        def __init__(self):
+            self.real = PublicHTTPTransport()
 
-    monkeypatch.setattr(DefaultUrlCrawler, "_ensure_client", client)
+        async def handle_async_request(self, request):
+            requests.append(str(request.url))
+            if request.url.host == "public.example":
+                location = f"http://127.0.0.1:{server.server_port}/canary"
+                return httpx.Response(302, headers={"Location": location})
+            return await self.real.handle_async_request(request)
+
+    async def browser_http_client(timeout, proxy_url=None, ca_bundle=None):
+        return httpx.AsyncClient(transport=PublicRedirect(), follow_redirects=True, timeout=timeout)
+
+    monkeypatch.setattr(crawler_module, "_browser_http_client", browser_http_client)
+    crawler = crawler_module.DefaultUrlCrawler(max_retries=0, timeout=10)
     try:
-        async with DefaultUrlCrawler(max_retries=0) as crawler:
-            with pytest.raises(playwright.Error, match="ERR_BLOCKED_BY_CLIENT"):
-                await crawler._render_with_playwright("https://public.example/redirect", js_wait=0)
-        assert requests == ["https://public.example/redirect"]
+        # The redirect hop is checked by the real transport when it connects.
+        with pytest.raises(SSRFProtectionError):
+            await crawler._render_with_playwright("https://public.example/redirect", js_wait=0)
+        assert requests[0] == "https://public.example/redirect"
         assert hits == []
     finally:
+        await crawler.close()
         await asyncio.to_thread(server.shutdown)
         server.server_close()
         thread.join()
 
 
 @pytest.mark.asyncio
-async def test_many_subresources_render_with_independent_route_concurrency(monkeypatch):
-    playwright = pytest.importorskip("playwright.async_api")
-    from cognee.tasks.web_scraper.default_url_crawler import DefaultUrlCrawler
-
-    async with playwright.async_playwright() as driver:
-        if not Path(driver.chromium.executable_path).exists():
-            pytest.skip("Chromium is not installed; run playwright install chromium")
+async def test_many_subresources_render_within_the_route_limit(monkeypatch):
+    await _require_chromium()
     active = peak = 0
 
     async def public_response(request):
@@ -92,14 +103,18 @@ async def test_many_subresources_render_with_independent_route_concurrency(monke
         finally:
             active -= 1
 
-    async def client(self):
-        if self._client is None:
-            self._client = httpx.AsyncClient(transport=httpx.MockTransport(public_response))
+    async def browser_http_client(timeout, proxy_url=None, ca_bundle=None):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(public_response), follow_redirects=True
+        )
 
-    monkeypatch.setattr(DefaultUrlCrawler, "_ensure_client", client)
-    async with DefaultUrlCrawler(
-        concurrency=1, browser_route_concurrency=10, timeout=3, max_retries=0
-    ) as crawler:
+    monkeypatch.setattr(crawler_module, "_browser_http_client", browser_http_client)
+    crawler = crawler_module.DefaultUrlCrawler(
+        concurrency=1, browser_route_concurrency=10, timeout=5, max_retries=0
+    )
+    try:
         html = await crawler._render_with_playwright("https://public.example/", js_wait=0)
+    finally:
+        await crawler.close()
     assert "<title>30</title>" in html
     assert 1 < peak <= 10

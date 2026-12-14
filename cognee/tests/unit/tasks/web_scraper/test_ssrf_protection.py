@@ -109,6 +109,16 @@ async def test_unresolvable_host_is_blocked(monkeypatch):
         await validate_outbound_url("http://nonexistent.invalid/")
 
 
+@pytest.mark.asyncio
+async def test_host_that_is_not_a_valid_idna_name_is_blocked(monkeypatch):
+    monkeypatch.setenv("ALLOW_HTTP_REQUESTS", "true")
+
+    # A DNS label is at most 63 characters; the resolver fails to encode a longer one
+    # with a UnicodeError rather than a resolution error.
+    with pytest.raises(SSRFProtectionError, match="resolve"):
+        await validate_outbound_url(f"http://{'a' * 64}.example/")
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -135,3 +145,22 @@ def test_is_http_requests_allowed_parsing(value, expected, monkeypatch):
     else:
         monkeypatch.setenv("ALLOW_HTTP_REQUESTS", value)
     assert is_http_requests_allowed() is expected
+
+
+@pytest.mark.parametrize(
+    "ipv4", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "192.168.1.1", "100.64.0.1"]
+)
+def test_nat64_cannot_hide_a_blocked_ipv4(ipv4):
+    translated = ipaddress.IPv6Address(
+        int(ipaddress.IPv6Address("64:ff9b::")) | int(ipaddress.IPv4Address(ipv4))
+    )
+    assert ssrf.is_blocked_ip(translated)
+
+
+def test_nat64_public_ipv4_remains_public():
+    assert not ssrf.is_blocked_ip(ipaddress.ip_address("64:ff9b::5db8:d822"))
+
+
+@pytest.mark.parametrize("address", ["::ffff:127.0.0.1", "2002:7f00:1::", "2002:a9fe:a9fe::"])
+def test_tunneled_ipv6_cannot_hide_non_public_ipv4(address):
+    assert ssrf.is_blocked_ip(ipaddress.ip_address(address))

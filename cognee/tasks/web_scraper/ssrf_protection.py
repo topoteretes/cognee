@@ -177,10 +177,11 @@ async def _resolve_host_ips(host: str) -> list:
 
 
 async def validate_outbound_url(url: str) -> list:
-    """Return validated addresses for a user-supplied outbound URL.
+    """Validate a user-supplied URL before Cognee fetches it server-side.
 
-    Fetchers must pin these addresses or validate again at the socket boundary;
-    a preflight check alone does not prevent DNS rebinding.
+    Returns:
+        The addresses the host was checked at. A fetcher must connect to these, or
+        validate again when it connects: a check alone does not stop DNS rebinding.
 
     Raises:
         SSRFProtectionError: if outbound HTTP is disabled, the scheme is not
@@ -216,7 +217,8 @@ async def validate_outbound_url(url: str) -> list:
 
     try:
         resolved_ips = await _resolve_host_ips(host)
-    except socket.gaierror as error:
+    except (socket.gaierror, UnicodeError) as error:
+        # UnicodeError: the host is not a valid IDNA name, e.g. a label over 63 chars.
         raise SSRFProtectionError(f"Could not resolve URL host '{host}'.") from error
 
     if not resolved_ips:
