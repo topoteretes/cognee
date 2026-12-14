@@ -92,9 +92,9 @@ async def search(
     After ``cognee.serve()`` connects this process to a remote instance, the call is sent
     there: ``query_text``, ``query_type``, ``datasets``, ``dataset_ids``, ``system_prompt``,
     ``top_k``, ``node_type``, ``node_name``, ``only_context``, ``verbose``,
-    ``include_references``, ``code_query``, ``skills``, ``tools``, ``max_iter`` and
-    ``max_routed_datasets`` are forwarded; the remaining arguments are not, and the
-    remote's JSON response is returned.
+    ``include_references``, ``code_query``, ``skills``, ``tools``, ``max_iter``,
+    ``max_routed_datasets`` and ``retriever_specific_config`` are forwarded; the
+    remaining arguments are not, and the remote's JSON response is returned.
 
     Search Prerequisites:
         - **Memory built**: data added with ``cognee.add()`` and processed with
@@ -401,6 +401,7 @@ async def search(
             include_references=include_references,
             code_query=code_query,
             max_routed_datasets=max_routed_datasets,
+            retriever_specific_config=retriever_specific_config,
             **{key: value for key, value in agentic_overrides.items() if value is not None},
         )
 
