@@ -43,7 +43,11 @@ def _make_mock_session_manager(entries_or_empty, is_available: bool = True):
     """Create a mock SessionManager with get_session, watermark APIs and is_available."""
     mock_sm = MagicMock()
     mock_sm.is_available = is_available
-    mock_sm.get_session = AsyncMock(return_value=entries_or_empty)
+    mock_sm.get_session = AsyncMock(side_effect=AssertionError("full session read"))
+    mock_sm.get_qa_count = AsyncMock(return_value=len(entries_or_empty))
+    mock_sm.get_qa_entries_range = AsyncMock(
+        side_effect=lambda **kw: entries_or_empty[kw["start"] : kw["end"]]
+    )
     # Watermark storage surface: no stored state means nothing persisted yet.
     mock_sm.get_session_context_entries = AsyncMock(return_value=[])
     mock_sm.update_session_context_entry = AsyncMock(return_value=True)
@@ -80,10 +84,11 @@ async def test_extract_user_sessions_success(mock_user, mock_qa_data):
         assert sessions[0].user_id == "test-user-123"
         assert sessions[0].persisted_qa_count == 2
         assert sessions[0].last_entry_time == mock_qa_data[-1].time
-        mock_session_manager.get_session.assert_called_once_with(
+        mock_session_manager.get_qa_entries_range.assert_called_once_with(
             user_id="test-user-123",
             session_id="test_session",
-            formatted=False,
+            start=0,
+            end=2,
         )
 
 
@@ -107,7 +112,7 @@ async def test_extract_user_sessions_multiple_sessions(mock_user, mock_qa_data):
             sessions.append(session)
 
         assert len(sessions) == 2
-        assert mock_session_manager.get_session.call_count == 2
+        assert mock_session_manager.get_qa_entries_range.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -152,7 +157,7 @@ async def test_extract_user_sessions_no_session_ids(mock_user):
             sessions.append(session)
 
         assert len(sessions) == 0
-        mock_session_manager.get_session.assert_not_called()
+        mock_session_manager.get_qa_entries_range.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -203,7 +208,7 @@ async def test_extract_user_sessions_session_manager_unavailable(mock_user):
 async def test_extract_user_sessions_session_manager_error_handling(mock_user, mock_qa_data):
     """Test extraction continues on SessionManager error for specific session."""
     mock_session_manager = _make_mock_session_manager(mock_qa_data)
-    mock_session_manager.get_session.side_effect = [
+    mock_session_manager.get_qa_entries_range.side_effect = [
         mock_qa_data,
         Exception("SessionManager error"),
         mock_qa_data,
@@ -286,8 +291,10 @@ async def test_an_unreadable_pin_skips_the_session_instead_of_bridging_it_untagg
 
 
 @pytest.mark.asyncio
-async def test_one_strict_snapshot_serves_the_watermark_and_the_pin(mock_user, mock_qa_data):
-    """One context read per session, strict, parsed for both the watermark and the pin."""
+async def test_strict_snapshot_after_range_serves_the_watermark_and_the_pin(
+    mock_user, mock_qa_data
+):
+    """The post-range context snapshot supplies both the watermark and node-set pin."""
     from cognee.infrastructure.session.session_node_set import (
         SESSION_NODE_SET_STATE_ID,
         SESSION_NODE_SET_STATE_KIND,
@@ -328,5 +335,5 @@ async def test_one_strict_snapshot_serves_the_watermark_and_the_pin(mock_user, m
     assert "How does it work?" in windows[0].text
     assert "What is cognee?" not in windows[0].text, "entries below the watermark are skipped"
     assert windows[0].node_set == ("project-a",)
-    mock_session_manager.get_session_context_entries.assert_awaited_once()
+    assert mock_session_manager.get_session_context_entries.await_count == 2
     assert mock_session_manager.get_session_context_entries.await_args.kwargs["raise_on_error"]

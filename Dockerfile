@@ -32,6 +32,10 @@ ENV UV_LINK_MODE=copy
 # Set build argument
 ARG DEBUG
 
+# Office, OpenDocument, HTML, e-mail and EPUB files are read with the slim docling
+# extra (`docling`, no torch), installed by both sync steps below. Legacy .doc/.xls/.ppt
+# also need LibreOffice, which the image does not carry; PDF and image conversion
+# through docling needs `docling-full` (the default PDF path uses pypdf).
 # Additional optional-dependency groups to install, separated by spaces.
 # Example: docker build --build-arg COGNEE_EXTRAS="aws langchain" .
 # Keep this applied to both sync steps: the second exact sync would otherwise
@@ -63,7 +67,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     for extra in ${COGNEE_EXTRAS}; do \
         set -- "$@" --extra "$extra"; \
     done; \
-    uv sync "$@" --extra debug --extra api --extra postgres --extra neo4j --extra llama-index --extra aws --extra dlt --extra ollama --extra mistral --extra groq --extra anthropic --extra instructor --frozen --no-install-project --no-dev --no-editable
+    uv sync "$@" --extra debug --extra api --extra postgres --extra neo4j --extra llama-index --extra aws --extra dlt --extra ollama --extra mistral --extra groq --extra anthropic --extra instructor --extra docling --frozen --no-install-project --no-dev --no-editable
 
 # Then, add the rest of the project source code and install it
 # Installing separately from its dependencies allows optimal layer caching
@@ -83,7 +87,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     for extra in ${COGNEE_EXTRAS}; do \
         set -- "$@" --extra "$extra"; \
     done; \
-    uv sync "$@" --extra debug --extra aws --extra api --extra postgres --extra neo4j --extra llama-index --extra dlt --extra ollama --extra mistral --extra groq --extra anthropic --extra instructor --frozen --no-dev --no-editable
+    uv sync "$@" --extra debug --extra aws --extra api --extra postgres --extra neo4j --extra llama-index --extra dlt --extra ollama --extra mistral --extra groq --extra anthropic --extra instructor --extra docling --frozen --no-dev --no-editable
 
 # The GLiNER runtime (keyless graph extraction): CPU-only torch from the PyTorch index
 # plus the gliner extra, baked in so a container never installs it at runtime. Runs

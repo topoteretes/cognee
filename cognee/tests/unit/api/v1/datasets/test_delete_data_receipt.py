@@ -13,7 +13,7 @@ single-row existence check after the delete, ``None`` when no row existed.
 import importlib
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 from uuid import uuid4
 
 import pytest
@@ -189,7 +189,10 @@ async def test_receipt_marks_dataset_deleted_when_emptied_and_requested():
 @pytest.mark.asyncio
 async def test_emptiness_is_a_count_query_and_only_when_requested():
     """The receipt never lists the dataset: emptiness is ``has_dataset_data`` and it is
-    not even asked when the caller did not request the dataset's removal."""
+    not even asked when the caller did not request the dataset's removal. When they did it
+    is asked twice, a count both times: before the delete, whether the item is the
+    dataset's last (deleting the dataset then needs its dlt staging), and after it,
+    whether the dataset is empty."""
     dataset_id, data_id, user, dataset, data = _fixture()
     has_dataset_data = AsyncMock(return_value=True)
     delete_dataset = AsyncMock()
@@ -218,7 +221,10 @@ async def test_emptiness_is_a_count_query_and_only_when_requested():
         has_dataset_data=has_dataset_data,
         delete_dataset=delete_dataset,
     )
-    has_dataset_data.assert_awaited_once_with(dataset_id)
+    assert has_dataset_data.await_args_list == [
+        call(dataset_id, except_data_id=data_id),
+        call(dataset_id),
+    ]
     delete_dataset.assert_not_awaited()
     assert result["dataset_deleted"] is False
 

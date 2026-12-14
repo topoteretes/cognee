@@ -69,7 +69,9 @@ _CONFIG_INTEGER_RANGES: dict[str, tuple[int, int | None]] = {
     "context_extension_rounds": (1, 20),
     "max_attempts": (1, 10),
     "context_tokens": (1, 1_000_000),
-    "reading_tokens": (1, 200_000),
+    # No upper bound (None). BROAD exists to read as much as the model can; left unset,
+    # it is sized from the model's input limit, which no fixed bound here would follow.
+    "reading_tokens": (1, None),
 }
 _CONFIG_NUMBER_LIMITS: dict[str, float] = {"batch_mb": 1_024, "store_mb": 512}
 _CONFIG_BOOLEANS = (
@@ -159,8 +161,8 @@ RetrieverSpecificConfig = Annotated[
             "take, e.g. chunks_top_k, entities_top_k, facts_top_k, include_external_metadata "
             "and external_metadata_keys for HYBRID_COMPLETION. Known keys are checked for "
             "type, and the token, megabyte and iteration counts have an upper bound (the "
-            "top-k keys and max_edges_per_entity have none); a rejected value answers 400. "
-            "Keys the chosen "
+            "top-k keys, max_edges_per_entity and reading_tokens have none); a rejected value "
+            "answers 400. Keys the chosen "
             "search type does not read are ignored. response_model is a Python type and "
             "cannot be sent over HTTP; for structured output send response_schema to /recall."
         ),

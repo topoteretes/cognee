@@ -318,7 +318,7 @@ it does:
 - dlt state stores the Apollo team id, each record's id with a fingerprint (a hash of its
   rendered text), the ids waiting for a deletion check, and the failure counts of records in
   back-off. It stores no names or text. Document ids contain the Apollo record id.
-- dlt's staging database for the dataset (`dlt_database_<dataset>`) holds the whole rendered text
+- dlt's staging database for the dataset (`dlt_database_<dataset id>`) holds the whole rendered text
   of every record, names, titles and companies included, next to that state.
 - dlt also keeps every completed load package, with the rendered text of each row it loaded, in
   its data directory (`~/.dlt` of the server process unless `DLT_DATA_DIR` moves it): dlt does not

@@ -10,6 +10,8 @@ from .exceptions import (
     UnsupportedGraphOperation,
     UnsupportedProvenanceCapability,
     DatabaseNotCreatedError,
+    DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
     EmbeddingContextWindowTooSmallError,
     EmbeddingCredentialsError,
     EmbeddingEncodingError,

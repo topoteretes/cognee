@@ -66,10 +66,10 @@ class DltCsvLoader(LoaderInterface):
         from cognee.tasks.ingestion.ingest_dlt_source import ingest_dlt_source
         from cognee.tasks.ingestion.resolve_dlt_sources import _build_source_manifest_item
 
-        if dataset_name is None or user is None:
+        if dataset_name is None or dataset_id is None or user is None:
             raise IngestionError(
-                message="dlt_csv_loader runs only inside ingestion: dataset_name and "
-                "user must be provided by the ingest pipeline."
+                message="dlt_csv_loader runs only inside ingestion: dataset_name, "
+                "dataset_id and user must be provided by the ingest pipeline."
             )
 
         # The bytes may be a localized copy (s3 temp download, stored upload)
@@ -82,6 +82,7 @@ class DltCsvLoader(LoaderInterface):
         rows = await ingest_dlt_source(
             resource,
             dataset_name,
+            dataset_id,
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,

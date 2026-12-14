@@ -342,11 +342,11 @@ def test_nat64_cannot_hide_a_blocked_ipv4(ipv4):
     translated = ipaddress.IPv6Address(
         int(ipaddress.IPv6Address("64:ff9b::")) | int(ipaddress.IPv4Address(ipv4))
     )
-    assert ssrf._is_blocked_ip(translated)
+    assert ssrf.is_blocked_ip(translated)
 
 
 def test_nat64_public_ipv4_remains_public():
-    assert not ssrf._is_blocked_ip(ipaddress.ip_address("64:ff9b::5db8:d822"))
+    assert not ssrf.is_blocked_ip(ipaddress.ip_address("64:ff9b::5db8:d822"))
 
 
 @pytest.mark.asyncio
@@ -383,7 +383,7 @@ async def test_playwright_serialization_runs_off_caller_loop(monkeypatch):
 
 @pytest.mark.parametrize("address", ["::ffff:127.0.0.1", "2002:7f00:1::", "2002:a9fe:a9fe::"])
 def test_tunneled_ipv6_cannot_hide_non_public_ipv4(address):
-    assert ssrf._is_blocked_ip(ipaddress.ip_address(address))
+    assert ssrf.is_blocked_ip(ipaddress.ip_address(address))
 
 
 @pytest.mark.asyncio

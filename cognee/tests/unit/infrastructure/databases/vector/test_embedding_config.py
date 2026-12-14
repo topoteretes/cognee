@@ -1,8 +1,10 @@
 """Tests for embedding-dimension auto-derivation in EmbeddingConfig."""
 
+import importlib
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
 from cognee.infrastructure.databases.vector.embeddings.config import (
     EmbeddingConfig,
@@ -377,3 +379,160 @@ def test_batch_size_default_does_not_require_a_provider(provider, batch_size, ex
         embedding_batch_size=batch_size,
     )
     assert config.embedding_batch_size == expected
+
+
+def _cap(config) -> int:
+    """The request cap in force, with an LLM key so the configured provider is used."""
+    from cognee.infrastructure.databases.vector.embeddings.config import (
+        effective_max_concurrent_requests,
+    )
+
+    return effective_max_concurrent_requests(config, _llm(api_key="sk-test"))
+
+
+def test_max_concurrent_requests_defaults_to_128(monkeypatch):
+    for var in ("EMBEDDING_MAX_CONCURRENT_REQUESTS", "EMBEDDING_MAX_CONCURRENT_DATA_POINTS"):
+        monkeypatch.delenv(var, raising=False)
+    config = EmbeddingConfig(_env_file=None, embedding_dimensions=3)
+    assert _cap(config) == 128
+    # Only an explicit value is stored; the default is worked out per request.
+    assert config.to_dict()["embedding_max_concurrent_requests"] is None
+
+
+def test_max_concurrent_requests_reads_the_environment(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", "7")
+    config = EmbeddingConfig(_env_file=None, embedding_dimensions=3)
+    assert config.embedding_max_concurrent_requests == 7
+
+
+@pytest.mark.parametrize(
+    "provider, model, endpoint, rate, cap",
+    [
+        ("openai", "openai/text-embedding-3-large", None, 60, 128),
+        ("ollama", "nomic-embed-text:latest", None, 60, 4),
+        ("custom", "lm_studio/nomic-embed-text", None, 60, 4),
+        ("fastembed", "BAAI/bge-small-en-v1.5", None, 60, 4),
+        ("openai", "openai/nomic-ai/nomic-embed-text-v1.5", "http://tei:80/v1", 60, 128),
+        ("openai_compatible", "nomic-ai/nomic-embed-text-v1.5", "http://tei:80/v1", 60, 16),
+        ("openai", "azure/text-embedding-3-large", "https://x.openai.azure.com", 60, 128),
+    ],
+)
+def test_rate_and_cap_defaults_by_provider_kind(monkeypatch, provider, model, endpoint, rate, cap):
+    for var in (
+        "EMBEDDING_RATE_LIMIT_REQUESTS",
+        "EMBEDDING_MAX_CONCURRENT_REQUESTS",
+        "EMBEDDING_MAX_CONCURRENT_DATA_POINTS",
+        "EMBEDDING_ENDPOINT",
+        "EMBEDDING_API_BASE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    config = EmbeddingConfig(
+        _env_file=None,
+        embedding_provider=provider,
+        embedding_model=model,
+        embedding_endpoint=endpoint,
+        embedding_dimensions=3,
+    )
+    assert config.embedding_rate_limit_requests == rate
+    assert _cap(config) == cap
+
+
+def test_explicit_rate_and_cap_win_on_a_local_server(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_RATE_LIMIT_REQUESTS", "500")
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", "16")
+    config = EmbeddingConfig(_env_file=None, embedding_provider="ollama", embedding_dimensions=3)
+    assert config.embedding_rate_limit_requests == 500
+    assert config.embedding_max_concurrent_requests == 16
+
+
+@pytest.mark.parametrize(
+    "provider, data_points, cap",
+    [
+        ("ollama", "300", 4 * 2),
+        ("openai", "300", 128 * 2),
+        ("ollama", "150", 4),
+        ("openai", "150", 128),
+    ],
+)
+def test_old_data_points_setting_scales_the_default_cap(monkeypatch, provider, data_points, cap):
+    monkeypatch.delenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", raising=False)
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_DATA_POINTS", data_points)
+    config = EmbeddingConfig(_env_file=None, embedding_provider=provider, embedding_dimensions=3)
+    assert _cap(config) == cap
+
+
+def test_explicit_cap_wins_over_the_old_data_points_setting(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_DATA_POINTS", "300")
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", "5")
+    config = EmbeddingConfig(_env_file=None, embedding_provider="ollama", embedding_dimensions=3)
+    assert _cap(config) == 5
+
+
+def test_negative_cap_is_refused(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", "-1")
+    with pytest.raises(ValidationError):
+        EmbeddingConfig(_env_file=None, embedding_dimensions=3)
+
+
+@pytest.fixture
+def api_embedding_config(monkeypatch):
+    """A fresh config behind cognee.config.set_embedding_config, for Ollama (cap 4)."""
+    for var in ("EMBEDDING_MAX_CONCURRENT_REQUESTS", "EMBEDDING_MAX_CONCURRENT_DATA_POINTS"):
+        monkeypatch.delenv(var, raising=False)
+    fresh = EmbeddingConfig(_env_file=None, embedding_provider="ollama", embedding_dimensions=3)
+    # The package exports a `config` class under the module's own name, so patch the
+    # module object itself.
+    api_config_module = importlib.import_module("cognee.api.v1.config.config")
+    monkeypatch.setattr(api_config_module, "get_embedding_config", lambda: fresh)
+    return fresh
+
+
+def test_config_api_accepts_zero_as_no_cap(api_embedding_config):
+    from cognee.api.v1.config.config import config
+
+    config.set_embedding_config({"embedding_max_concurrent_requests": 0})
+    assert api_embedding_config.embedding_max_concurrent_requests == 0
+
+
+def test_config_api_refuses_a_negative_cap(api_embedding_config):
+    from cognee.api.v1.config.config import config
+
+    with pytest.raises(ValueError, match="embedding_max_concurrent_requests"):
+        config.set_embedding_config({"embedding_max_concurrent_requests": -1})
+    assert _cap(api_embedding_config) == 4
+
+
+def test_config_api_translates_the_old_data_points_setting(api_embedding_config):
+    from cognee.api.v1.config.config import config
+
+    config.set_embedding_config({"embedding_max_concurrent_data_points": 75})
+    assert _cap(api_embedding_config) == 2
+
+
+def test_config_api_keeps_an_explicit_cap_when_the_old_setting_comes_later(
+    api_embedding_config,
+):
+    from cognee.api.v1.config.config import config
+
+    config.set_embedding_config({"embedding_max_concurrent_requests": 9})
+    config.set_embedding_config({"embedding_max_concurrent_data_points": 300})
+    assert _cap(api_embedding_config) == 9
+
+
+def test_a_provider_switched_through_the_config_api_gets_its_own_cap(api_embedding_config):
+    from cognee.api.v1.config.config import config
+
+    api_embedding_config.embedding_provider = "openai"
+    assert _cap(api_embedding_config) == 128
+    config.set_embedding_config({"embedding_provider": "ollama"})
+    assert _cap(api_embedding_config) == 4
+
+
+def test_the_keyless_local_embedder_gets_the_local_cap(monkeypatch):
+    from cognee.infrastructure.databases.vector.embeddings.config import (
+        effective_max_concurrent_requests,
+    )
+
+    monkeypatch.delenv("EMBEDDING_MAX_CONCURRENT_DATA_POINTS", raising=False)
+    config = _default_embeddings(monkeypatch)
+    assert effective_max_concurrent_requests(config, _llm(api_key=None)) == 4
