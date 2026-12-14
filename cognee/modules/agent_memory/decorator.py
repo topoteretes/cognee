@@ -95,7 +95,8 @@ def agent_memory(
             search's LLM summary of the retrieved edges.
         session_memory_last_n: Number of recent trace steps read as session memory.
         session_id: Session for trace storage and session memory. ``None`` uses the
-            session manager's default session.
+            session manager's default session; an empty or blank value means the same,
+            and surrounding spaces are removed.
         user: User whose permissions and sessions are used. Defaults to the default user.
         dataset_name: Dataset to search and persist traces into. Defaults to
             ``"main_dataset"``. With ``with_memory``, the user needs both read and write

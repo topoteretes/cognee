@@ -165,7 +165,8 @@ class PgvectorVersionError(CogneeConfigurationError):
         super().__init__(
             message=(
                 f"The database's pgvector extension is version {installed}; cognee needs "
-                f"{required} or newer (it stores vectors as halfvec)."
+                f"{required} or newer (it stores vectors as halfvec and searches them with "
+                "iterative index scans)."
             ),
             name=name,
             status_code=status_code,
@@ -194,3 +195,59 @@ class CollectionNotFoundError(CogneeValidationError):
         log_level="DEBUG",
     ):
         super().__init__(message, name, status_code, log, log_level)
+
+
+class CollectionVectorLengthSettingError(CogneeConfigurationError):
+    """``VECTOR_COLLECTION_DIMENSIONS`` cannot be applied as it is set."""
+
+    def __init__(
+        self,
+        message: str,
+        name: str = "CollectionVectorLengthSettingError",
+        status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+    ):
+        super().__init__(
+            message=message,
+            name=name,
+            status_code=status_code,
+            remediation=(
+                "Correct VECTOR_COLLECTION_DIMENSIONS: a JSON object from collection names "
+                '(<Class>_<field>, such as "Entity_name") to a vector length between 1 and '
+                "the embedding model's length, on the LanceDB or pgvector vector store."
+            ),
+        )
+
+
+class CollectionVectorLengthMismatchError(CogneeValidationError):
+    """A collection holds vectors of another length than the one it is set to have now.
+
+    A collection keeps the length it was created with; only a re-embed changes it.
+    """
+
+    def __init__(
+        self,
+        collection_name: str,
+        stored_dimensions: int,
+        configured_dimensions: int,
+        name: str = "CollectionVectorLengthMismatchError",
+        status_code: int = status.HTTP_409_CONFLICT,
+    ):
+        self.collection_name = collection_name
+        self.stored_dimensions = stored_dimensions
+        self.configured_dimensions = configured_dimensions
+        super().__init__(
+            message=(
+                f"Collection '{collection_name}' holds vectors of {stored_dimensions} numbers, "
+                f"but it is set to take {configured_dimensions} (its VECTOR_COLLECTION_DIMENSIONS "
+                "entry, or the embedding model's length when it has none). A collection keeps "
+                "the length it was created with."
+            ),
+            name=name,
+            status_code=status_code,
+            remediation=(
+                f"Set '{collection_name}' back to {stored_dimensions} in "
+                "VECTOR_COLLECTION_DIMENSIONS (or remove the entry, if that is the model's "
+                "length), or run reembed_dataset (cognee.modules.data.methods) for the dataset "
+                "to rebuild its collections at the lengths now set."
+            ),
+        )

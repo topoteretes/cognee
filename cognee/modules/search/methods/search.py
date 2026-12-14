@@ -77,6 +77,7 @@ async def search(
     include_references: bool = False,
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
+    max_routed_datasets: int | None = None,
 ) -> list[SearchResult]:
     """Run one search type over the datasets a user may read and return per-dataset results.
 
@@ -105,8 +106,8 @@ async def search(
         user: The requesting user; drives permission filtering and history.
         system_prompt_path: Prompt template file for completion-style types.
         system_prompt: Inline system prompt; overrides ``system_prompt_path``.
-        top_k: Maximum retrieved objects per dataset (default 15). Hybrid caps
-            its per-lane ``top_k`` unless overridden via ``retriever_specific_config``.
+        top_k: Maximum retrieved objects per dataset (default 15). Hybrid gives it to
+            each lane that ``retriever_specific_config`` does not size.
         node_type: What ``node_name`` names (default ``NodeSet``): node-set tags, else
             the graph nodes of that type and their one-hop neighbours. See
             ``node_name_scope`` for which search types honour each.
@@ -140,6 +141,8 @@ async def search(
             (edge evidence, source chunks) to completions that support them.
         llm_config, embedding_config: Per-call provider overrides applied inside
             each dataset context.
+        max_routed_datasets: How many datasets an unscoped search is routed to, for
+            this call only; ``None`` uses ``DATASET_ROUTING_TOP_K``. Validated by the caller.
 
     Returns:
         One ``SearchResult`` per dataset that produced output. ``search_result``
@@ -196,6 +199,7 @@ async def search(
             include_references=include_references,
             llm_config=llm_config,
             embedding_config=embedding_config,
+            max_routed_datasets=max_routed_datasets,
         )
 
         span.set_attribute("cognee.search.result_count", len(search_results))
@@ -240,6 +244,7 @@ async def authorized_search(
     include_references: bool = False,
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
+    max_routed_datasets: int | None = None,
 ) -> list[SearchResultPayload]:
     """
     Verifies access for provided datasets or uses all datasets user has read access for and performs search per dataset.
@@ -278,9 +283,15 @@ async def authorized_search(
                 embedding_config=embedding_config,
             )
 
-    routed_datasets = await _route_datasets(query_type, query_text, dataset_ids, search_datasets)
+    routed_datasets = await _route_datasets(
+        query_type, query_text, dataset_ids, search_datasets, max_routed_datasets
+    )
     if routed_datasets is None:
         return await _search(search_datasets)
+    if len(routed_datasets) == len(search_datasets):
+        # Every readable dataset is routed, so nothing is left to widen to:
+        # this is the one search of all of them, best match first.
+        return await _search(routed_datasets)
 
     # Routed: the best-scoring datasets only; datasets with no routing row wait
     # for the widening pass below, with the other skipped ones. Retrieving
@@ -322,8 +333,15 @@ async def _route_datasets(
     query_text: str,
     dataset_ids: list[UUID] | None,
     search_datasets: list[Dataset],
+    max_routed_datasets: int | None = None,
 ) -> list[Dataset] | None:
     """The datasets an unscoped search covers after routing, or None to cover them all.
+
+    ``max_routed_datasets`` replaces the configured ``top_k`` for this one search.
+
+    The routed datasets come best match first, also when routing leaves none
+    out, so the caller's results are in that order. None means no dataset was
+    routed and there is no order to give.
 
     Routing applies only when the caller named no dataset, more than one is
     readable, backend access control gives each its own store, and the search
@@ -348,10 +366,11 @@ async def _route_datasets(
         return None
 
     config = get_dataset_routing_config()
+    top_k = max_routed_datasets if max_routed_datasets is not None else config.top_k
     decision = await route_datasets(
         query_text,
         [dataset.id for dataset in search_datasets],
-        config.top_k,
+        top_k,
         config.distance_cutoff,
         config.tie_margin,
     )
@@ -379,6 +398,8 @@ async def _route_datasets(
             len(decision.unindexed),
             f"; {distances}" if distances else "",
         )
+        if decision.routed:
+            return [by_id[dataset_id] for dataset_id in decision.routed]
         return None
 
     routed = [by_id[dataset_id] for dataset_id in decision.dataset_ids]
@@ -388,7 +409,7 @@ async def _route_datasets(
         ", ".join(f"'{by_id[dataset_id].name}'" for dataset_id in decision.routed),
         "match"
         if len(decision.routed) == 1
-        else ("matches, tied" if len(decision.routed) > config.top_k else "matches"),
+        else ("matches, tied" if len(decision.routed) > top_k else "matches"),
         len(search_datasets),
         distances,
         f"; {len(decision.unindexed)} without a routing index are searched only if "
@@ -535,13 +556,10 @@ async def search_in_datasets_context(
             # completion marker is the shape this case shipped with and stays
             # for callers that already parse it, plus the error's stable code
             # (not_found, ambiguous, no_code_graph, feature_unavailable).
-            completion = {"seed_not_found": True, "error": str(error), "code": error.error_code}
-            if error.error_param:
-                completion["param"] = error.error_param
             return SearchResultPayload(
                 result_object=None,
                 context=None,
-                completion=completion,
+                completion=error.marker(),
                 error=str(error),
                 search_type=query_type,
                 only_context=False,

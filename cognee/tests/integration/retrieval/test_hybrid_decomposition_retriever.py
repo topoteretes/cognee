@@ -12,7 +12,7 @@ from cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter import (
     LanceDBAdapter,
 )
 from cognee.infrastructure.engine import DataPoint
-from cognee.modules.graph.models.EdgeType import EdgeType
+from cognee.modules.engine.models import Entity
 from cognee.modules.retrieval.hybrid_decomposition_retriever import HybridDecompositionRetriever
 from cognee.modules.retrieval.hybrid_retriever import HybridRetriever
 from cognee.modules.retrieval.utils.query_decomposition import QueryDecomposition
@@ -22,18 +22,19 @@ SUBQUERY = "When is Acme's delivery due?"
 ORDER = "Acme ordered 40 units."
 DELIVERY = "Acme's delivery is due on 28 April."
 
-# Edges of the entity/fact case, with the vector each is stored under. The question sits
-# on the first axis and the subquery on the second, so each ranks a different edge first.
+# Edges of the entity/fact case. Edges have no vectors: each is ranked by its endpoints'
+# stored vectors. The question sits on the first axis and the subquery on the second;
+# Warehouse is nearer the question and Carrier nearer the subquery, so each ranks a
+# different edge of Acme first. Acme is the nearest entity to both.
 ORDERED_EDGE = "Acme ordered 40 units from Warehouse"
 DELIVERY_EDGE = "Acme delivery is handled by Carrier"
 PALLETS_EDGE = "Carrier collects pallets from Warehouse nightly"
 GRAPH_VECTORS = {
     QUESTION: [1.0, 0.0, 0.0],
     SUBQUERY: [0.0, 1.0, 0.0],
-    ORDERED_EDGE: [1.0, 0.0, 0.0],
-    DELIVERY_EDGE: [0.6, 0.8, 0.0],
-    PALLETS_EDGE: [0.5, 0.5, 0.7],
-    "Acme": [0.7, 0.7, 0.0],
+    "Acme": [0.7071, 0.7071, 0.0],
+    "Warehouse": [0.6, 0.4, 0.6928],
+    "Carrier": [0.4, 0.6, 0.6928],
 }
 
 
@@ -57,17 +58,18 @@ class GraphEmbeddings:
 
 @pytest.mark.asyncio
 async def test_local_stores_union_entity_edges_and_drop_facts_shown_as_edges(tmp_path):
-    """Entity and fact lanes on, against real stores. With one edge and one fact per
-    retrieval, the question shows the order edge and returns the delivery edge as a fact;
-    the subquery shows the delivery edge. The union keeps both edges on the entity and
-    drops the fact that is now one of them."""
+    """Entity and fact lanes on, against real stores and no edge vectors. With one edge and
+    one fact per retrieval, the question shows the order edge and returns the delivery edge
+    as a fact; the subquery shows the delivery edge. The union keeps both edges on the
+    entity and drops the facts that are now among them. The pallets edge does not touch
+    Acme, so it is never a fact."""
     graph = LadybugAdapter(db_path=str(tmp_path / "graph"))
     vector = LanceDBAdapter(
         url=str(tmp_path / "vectors"), api_key=None, embedding_engine=GraphEmbeddings()
     )
     unified = SimpleNamespace(graph=graph, vector=vector)
     acme, warehouse, carrier = (
-        DataPoint(name=name, type="Entity") for name in ("Acme", "Warehouse", "Carrier")
+        Entity(name=name, description="") for name in ("Acme", "Warehouse", "Carrier")
     )
     edges = [
         (acme, warehouse, "ordered", ORDERED_EDGE),
@@ -80,11 +82,12 @@ async def test_local_stores_union_entity_edges_and_drop_facts_shown_as_edges(tmp
         for source, target, relationship, text in edges:
             await graph.add_edge(str(source.id), str(target.id), relationship, {"edge_text": text})
         await vector.create_collection("Entity_name", payload_schema=IndexSchema)
-        await vector.create_data_points("Entity_name", [IndexSchema(id=str(acme.id), text="Acme")])
-        await vector.create_collection("EdgeType_relationship_name", payload_schema=IndexSchema)
         await vector.create_data_points(
-            "EdgeType_relationship_name",
-            [IndexSchema(id=str(EdgeType.id_for(text)), text=text) for *_, text in edges],
+            "Entity_name",
+            [
+                IndexSchema(id=str(node.id), text=name)
+                for node, name in ((acme, "Acme"), (warehouse, "Warehouse"), (carrier, "Carrier"))
+            ],
         )
         options = {
             "chunks_top_k": 0,
@@ -120,9 +123,10 @@ async def test_local_stores_union_entity_edges_and_drop_facts_shown_as_edges(tmp
         assert fact_texts(baseline) == [DELIVERY_EDGE]
         # Both retrievals' edges, more than max_edges_per_entity allows one retrieval.
         assert edge_texts(expanded) == [[ORDERED_EDGE, DELIVERY_EDGE]]
-        # The delivery fact is now an entity edge, so only the subquery's other fact stays.
-        assert fact_texts(expanded) == [PALLETS_EDGE]
+        # Each retrieval's fact is the other's edge, so no fact stays.
+        assert fact_texts(expanded) == []
         assert context.count(DELIVERY_EDGE) == 1
+        assert PALLETS_EDGE not in context
     finally:
         await vector.close()
         await graph.close()

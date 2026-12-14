@@ -43,7 +43,7 @@ def _match_normalized(text: str) -> tuple[re.Match | None, TimestampPrecision | 
 def _period_end(lower: datetime, precision: TimestampPrecision) -> datetime:
     """The exclusive end of the period ``lower`` starts at the given precision.
 
-    Raises ``ValueError`` for year 9999, whose end would need year 10000.
+    Raises ``ValueError`` or ``OverflowError`` if the end would need year 10000.
     """
     if precision == "year":
         return lower.replace(year=lower.year + 1)
@@ -117,7 +117,7 @@ def _point_from_text(text: str) -> Timestamp | None:
     try:
         lower_bound = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
         upper_bound = _period_end(lower_bound, precision)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
     return Timestamp(

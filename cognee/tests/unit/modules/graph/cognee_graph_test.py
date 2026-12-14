@@ -400,125 +400,160 @@ async def test_map_vector_distances_to_graph_nodes_multi_query(setup_graph):
     assert graph.get_node("3").attributes.get("vector_distance") == [6.5, 6.5]
 
 
-@pytest.mark.asyncio
-async def test_map_vector_distances_to_graph_edges_with_payload(setup_graph):
-    """Test mapping vector distances to edges when edge_distances provided."""
-    graph = setup_graph
+def _scored_graph(graph, edges, node_distances, query_count=1):
+    """Nodes with the given per-query distances (None = only the penalty), and the edges."""
+    nodes = {}
+    for node_id, (node_type, distances) in node_distances.items():
+        node = Node(node_id, {"type": node_type})
+        node.add_attribute("vector_distance", [6.5 if d is None else d for d in distances])
+        graph.add_node(node)
+        nodes[node_id] = node
+    for source, target, relationship in edges:
+        graph.add_edge(
+            Edge(nodes[source], nodes[target], attributes={"relationship_type": relationship})
+        )
+    graph.map_node_distances_to_graph_edges(["a question"] * query_count)
+    return [edge.attributes["vector_distance"] for edge in graph.edges]
 
-    node1 = Node("1")
-    node2 = Node("2")
-    graph.add_node(node1)
-    graph.add_node(node2)
 
-    edge = Edge(
-        node1,
-        node2,
-        attributes={"edge_text": "CONNECTS_TO", "relationship_type": "connects"},
+def test_edge_between_entities_takes_the_mean_of_its_endpoints(setup_graph):
+    distances = _scored_graph(
+        setup_graph,
+        [("a", "b", "works_at")],
+        {"a": ("Entity", [0.2]), "b": ("Entity", [0.6])},
     )
+    assert distances == [[pytest.approx(0.4)]]
+
+
+def test_edge_with_one_matched_endpoint_takes_that_distance_not_the_penalty(setup_graph):
+    distances = _scored_graph(
+        setup_graph,
+        [("a", "b", "joined_on")],
+        {"a": ("Entity", [0.3]), "b": ("Timestamp", [None])},
+    )
+    assert distances == [[0.3]]
+
+
+def test_contains_edge_of_a_chunk_takes_the_chunk_distance(setup_graph):
+    distances = _scored_graph(
+        setup_graph,
+        [("chunk", "a", "contains"), ("a", "chunk", "contains")],
+        {"chunk": ("DocumentChunk", [0.1]), "a": ("Entity", [0.9])},
+    )
+    # Only a chunk's own contains edge is the chunk's word; the reverse is an ordinary edge.
+    assert distances == [[0.1], [pytest.approx(0.5)]]
+
+
+@pytest.mark.asyncio
+async def test_a_distance_rounded_below_zero_is_a_match_of_distance_zero(setup_graph):
+    """An exact match can come back as about -1e-7 from floating point; it is a match."""
+    graph = setup_graph
+    a, b = Node("a", {"type": "Entity"}), Node("b", {"type": "Entity"})
+    graph.add_node(a)
+    graph.add_node(b)
+    graph.add_edge(Edge(a, b, attributes={"relationship_type": "works_at"}))
+    await graph.map_vector_distances_to_graph_nodes(
+        {"Entity_name": [MockScoredResult("a", -1.2e-7), MockScoredResult("b", 0.6)]}
+    )
+    graph.map_node_distances_to_graph_edges(["a question"])
+    assert a.attributes["vector_distance"] == [0.0]
+    assert graph.edges[0].attributes["vector_distance"] == [pytest.approx(0.3)]
+
+
+def test_a_penalty_inside_the_distance_range_is_not_taken_for_a_match(setup_graph):
+    graph = setup_graph
+    graph.triplet_distance_penalty = 1.5
+    a, b = Node("a", {"type": "Entity"}), Node("b", {"type": "Entity"})
+    a.add_attribute("vector_distance", [0.2])
+    b.add_attribute("vector_distance", [1.5])
+    graph.add_node(a)
+    graph.add_node(b)
+    graph.add_edge(Edge(a, b, attributes={"relationship_type": "works_at"}))
+    graph.map_node_distances_to_graph_edges(["a question"])
+    # b holds only the penalty, so the edge takes a's distance, not the mean of 0.2 and 1.5.
+    assert graph.edges[0].attributes["vector_distance"] == [pytest.approx(0.2)]
+
+
+def test_edge_without_a_matched_endpoint_keeps_the_penalty(setup_graph):
+    distances = _scored_graph(
+        setup_graph,
+        [("a", "b", "rel")],
+        {"a": ("Entity", [None]), "b": ("Entity", [None])},
+    )
+    assert distances == [[6.5]]
+
+
+def test_edge_distances_are_scored_per_query(setup_graph):
+    distances = _scored_graph(
+        setup_graph,
+        [("a", "b", "rel")],
+        {"a": ("Entity", [0.2, None]), "b": ("Entity", [0.4, 0.8])},
+        query_count=2,
+    )
+    assert distances == [[pytest.approx(0.3), 0.8]]
+
+
+def test_edge_scoring_replaces_earlier_edge_distances(setup_graph):
+    graph = setup_graph
+    a, b = Node("a", {"type": "Entity"}), Node("b", {"type": "Entity"})
+    for node in (a, b):
+        node.add_attribute("vector_distance", [6.5])
+        graph.add_node(node)
+    edge = Edge(a, b, attributes={"relationship_type": "rel"})
+    edge.add_attribute("vector_distance", [0.01])
     graph.add_edge(edge)
 
-    edge_distances = [
-        MockScoredResult(EdgeType.id_for("CONNECTS_TO"), 0.92, payload={"text": "CONNECTS_TO"}),
-    ]
+    graph.map_node_distances_to_graph_edges(["a question"])
 
-    await graph.map_vector_distances_to_graph_edges(edge_distances=edge_distances)
-
-    assert graph.edges[0].attributes.get("vector_distance") == [0.92]
+    assert edge.attributes["vector_distance"] == [6.5]
 
 
 @pytest.mark.asyncio
-async def test_map_vector_distances_partial_edge_coverage(setup_graph):
-    """Test mapping edge distances when only some edges have results."""
+async def test_a_triplet_whose_relation_carries_the_query_s_words_ranks_first(setup_graph):
+    """ "Who has an office in Oslo?": the office relation outranks a closer chunk edge, which
+    its endpoints alone would not."""
     graph = setup_graph
-
-    node1 = Node("1")
-    node2 = Node("2")
-    node3 = Node("3")
-    graph.add_node(node1)
-    graph.add_node(node2)
-    graph.add_node(node3)
-
-    edge1 = Edge(node1, node2, attributes={"edge_text": "CONNECTS_TO"})
-    edge2 = Edge(node2, node3, attributes={"edge_text": "DEPENDS_ON"})
-    graph.add_edge(edge1)
-    graph.add_edge(edge2)
-
-    edge_1_text = "CONNECTS_TO"
-    edge_distances = [
-        MockScoredResult(EdgeType.id_for(edge_1_text), 0.92, payload={"text": edge_1_text}),
-    ]
-
-    await graph.map_vector_distances_to_graph_edges(edge_distances=edge_distances)
-
-    assert graph.edges[0].attributes.get("vector_distance") == [0.92]
-    assert graph.edges[1].attributes.get("vector_distance") == [6.5]
-
-
-@pytest.mark.asyncio
-async def test_map_vector_distances_edges_fallback_to_relationship_type(setup_graph):
-    """Test that edge mapping falls back to relationship_type when edge_text is missing."""
-    graph = setup_graph
-
-    node1 = Node("1")
-    node2 = Node("2")
-    graph.add_node(node1)
-    graph.add_node(node2)
-
-    edge = Edge(
-        node1,
-        node2,
-        attributes={"relationship_type": "KNOWS"},
+    nodes = {
+        "acme": Node("acme", {"type": "Entity", "name": "acme"}),
+        "oslo": Node("oslo", {"type": "Entity", "name": "oslo"}),
+        "chunk": Node("chunk", {"type": "DocumentChunk", "text": "Grace works at Acme."}),
+    }
+    for node in nodes.values():
+        graph.add_node(node)
+    graph.add_edge(
+        Edge(
+            nodes["acme"],
+            nodes["oslo"],
+            attributes={
+                "relationship_type": "has_office_in",
+                "edge_text": "Acme has an office in Oslo.",
+            },
+        )
     )
-    graph.add_edge(edge)
-
-    edge_text = "KNOWS"
-    edge_distances = [
-        MockScoredResult(EdgeType.id_for(edge_text), 0.85, payload={"text": edge_text}),
-    ]
-
-    await graph.map_vector_distances_to_graph_edges(edge_distances=edge_distances)
-
-    assert graph.edges[0].attributes.get("vector_distance") == [0.85]
-
-
-@pytest.mark.asyncio
-async def test_map_vector_distances_no_edge_matches(setup_graph):
-    """Test edge mapping when no edges match the distance results."""
-    graph = setup_graph
-
-    node1 = Node("1")
-    node2 = Node("2")
-    graph.add_node(node1)
-    graph.add_node(node2)
-
-    edge = Edge(
-        node1,
-        node2,
-        attributes={"edge_text": "CONNECTS_TO", "relationship_type": "connects"},
+    graph.add_edge(
+        Edge(
+            nodes["chunk"],
+            nodes["acme"],
+            attributes={
+                "relationship_type": "contains",
+                "edge_text": "Document chunk mentions acme: Acme is a company.",
+            },
+        )
     )
-    graph.add_edge(edge)
+    await graph.map_vector_distances_to_graph_nodes(
+        {
+            "Entity_name": [MockScoredResult("acme", 0.7), MockScoredResult("oslo", 0.5)],
+            "DocumentChunk_text": [MockScoredResult("chunk", 0.45)],
+        }
+    )
 
-    edge_text = "SOME_OTHER_EDGE"
-    edge_distances = [
-        MockScoredResult(EdgeType.id_for(edge_text), 0.92, payload={"text": edge_text}),
-    ]
+    graph.map_node_distances_to_graph_edges(["Who works at Acme?"])
+    first = await graph.calculate_top_triplet_importances(k=1, feedback_influence=0.0)
+    assert first[0].attributes["relationship_type"] == "contains"
 
-    await graph.map_vector_distances_to_graph_edges(edge_distances=edge_distances)
-
-    assert graph.edges[0].attributes.get("vector_distance") == [6.5]
-
-
-@pytest.mark.asyncio
-async def test_map_vector_distances_none_returns_early(setup_graph):
-    """Test that edge_distances=None returns early without error and vector_distance is set to default penalty."""
-    graph = setup_graph
-    graph.add_node(Node("1"))
-    graph.add_node(Node("2"))
-    graph.add_edge(Edge(graph.get_node("1"), graph.get_node("2")))
-
-    await graph.map_vector_distances_to_graph_edges(edge_distances=None)
-
-    assert graph.edges[0].attributes.get("vector_distance") == [6.5]
+    graph.map_node_distances_to_graph_edges(["Who has an office in Oslo?"])
+    first = await graph.calculate_top_triplet_importances(k=1, feedback_influence=0.0)
+    assert first[0].attributes["relationship_type"] == "has_office_in"
 
 
 @pytest.mark.asyncio
@@ -534,75 +569,6 @@ async def test_map_vector_distances_empty_nodes_returns_early(setup_graph):
 
     assert node1.attributes.get("vector_distance") == [6.5]
     assert node2.attributes.get("vector_distance") == [6.5]
-
-
-@pytest.mark.asyncio
-async def test_map_vector_distances_to_graph_edges_multi_query(setup_graph):
-    """Test mapping edge distances with multiple queries."""
-    graph = setup_graph
-
-    node1 = Node("1")
-    node2 = Node("2")
-    node3 = Node("3")
-    graph.add_node(node1)
-    graph.add_node(node2)
-    graph.add_node(node3)
-
-    edge1 = Edge(node1, node2, attributes={"edge_text": "A"})
-    edge2 = Edge(node2, node3, attributes={"edge_text": "B"})
-    graph.add_edge(edge1)
-    graph.add_edge(edge2)
-
-    edge_1_text = "A"
-    edge_2_text = "B"
-    edge_distances = [
-        [
-            MockScoredResult(EdgeType.id_for(edge_1_text), 0.1, payload={"text": edge_1_text})
-        ],  # query 0
-        [
-            MockScoredResult(EdgeType.id_for(edge_2_text), 0.2, payload={"text": edge_2_text})
-        ],  # query 1
-    ]
-
-    await graph.map_vector_distances_to_graph_edges(
-        edge_distances=edge_distances, query_list_length=2
-    )
-
-    assert graph.edges[0].attributes.get("vector_distance") == [0.1, 6.5]
-    assert graph.edges[1].attributes.get("vector_distance") == [6.5, 0.2]
-
-
-@pytest.mark.asyncio
-async def test_map_vector_distances_to_graph_edges_preserves_unmapped_indices(setup_graph):
-    """Test that unmapped indices in multi-query mode stay at default penalty."""
-    graph = setup_graph
-
-    node1 = Node("1")
-    node2 = Node("2")
-    node3 = Node("3")
-    graph.add_node(node1)
-    graph.add_node(node2)
-    graph.add_node(node3)
-
-    edge1 = Edge(node1, node2, attributes={"edge_text": "A"})
-    edge2 = Edge(node2, node3, attributes={"edge_text": "B"})
-    graph.add_edge(edge1)
-    graph.add_edge(edge2)
-
-    edge_1_text = "A"
-    edge_distances = [
-        [
-            MockScoredResult(EdgeType.id_for(edge_1_text), 0.1, payload={"text": edge_1_text})
-        ],  # query 0: only edge1 mapped
-        [],  # query 1: no edges mapped
-    ]
-
-    await graph.map_vector_distances_to_graph_edges(
-        edge_distances=edge_distances, query_list_length=2
-    )
-
-    assert graph.edges[0].attributes.get("vector_distance") == [0.1, 6.5]
-    assert graph.edges[1].attributes.get("vector_distance") == [6.5, 6.5]
 
 
 @pytest.mark.asyncio
@@ -1008,14 +974,12 @@ async def test_missing_distance_penalty_ranks_below_max_real_triplet(setup_graph
     await graph.map_vector_distances_to_graph_nodes(
         {"Entity_name": [MockScoredResult("1", 2.0), MockScoredResult("2", 2.0)]}
     )
-    await graph.map_vector_distances_to_graph_edges(
-        [MockScoredResult(EdgeType.id_for("A"), 2.0, payload={"text": "A"})]
-    )
+    graph.map_node_distances_to_graph_edges(["a question"])
 
     ranked = await graph.calculate_top_triplet_importances(k=2, feedback_influence=0.0)
 
     assert node3.attributes.get("vector_distance") == [6.5]
-    assert edge_fallback.attributes.get("vector_distance") == [6.5]
+    assert edge_fallback.attributes.get("vector_distance") == [2.0]
     assert ranked == [edge_real, edge_fallback]
 
 

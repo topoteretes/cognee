@@ -1,7 +1,9 @@
-# Choose the accepted fact in a conflict
+# Resolve a conflict: choose a fact, or explain it
 
 Conflict review (`improve(review_conflicts=True)`) creates `FactConflict` nodes.
-A user with dataset write permission can choose one of a conflict's facts.
+A user with dataset write permission can choose one of a conflict's facts, or, from the
+next release, when the facts are not really in conflict, explain why (see
+[Explain instead of choosing](#explain-instead-of-choosing)).
 The choice marks the conflict `resolved`, records who made it, when, and why,
 and survives subsequent automatic reviews while the selected fact still exists.
 If its supporting document is forgotten and the fact disappears, the next conflict
@@ -54,6 +56,70 @@ result = await cognee.resolve_conflict(
 )
 ```
 
+## Explain instead of choosing
+
+Often several facts are correct and the conflict is only that a fact changed over time
+(a check failed first and passed after a ticket was attached), or none of the listed
+facts is right. Send `explanation` instead of `selectedFactId`, with `factIds`, the ids of
+the facts the conflict listed when you read it. A request carries exactly one of the
+two: neither, both, a blank `explanation`, an `explanation` without `factIds`, `factIds`
+next to a `selectedFactId`, or a `reason` next to an `explanation` returns HTTP 422, so
+a misspelt `selectedFactId` is never read as an explanation.
+
+An explanation is written from the release after this one. A release before this one
+reads an explanation as a decision whose fact was forgotten and deletes it at the next
+document delete, incremental update or conflict review, with every covered fact still
+present. So this release reads, keeps and retrieves explanations, and answers a request
+that sends one with HTTP 422 `ExplanationsNotEnabled`. From the next release on, write
+them only while every process that touches the dataset (the API server, the CLI, an MCP
+server, a Cloud pod) runs that release or later, and do not roll back below it: the
+older release deletes the explanations it meets.
+
+```http
+POST /api/v1/conflicts/<conflict UUID>/resolve
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "datasetId": "<dataset UUID>",
+  "explanation": "The check failed first and passed after a ticket was attached",
+  "factIds": ["<fact UUID from the list>", "<fact UUID from the list>"]
+}
+```
+
+```python
+result = await cognee.resolve_conflict(
+    conflict_id,
+    dataset_id=dataset_id,
+    explanation="The check failed first and passed after a ticket was attached",
+    fact_ids=[fact.id for fact in conflict.facts],
+)
+```
+
+The conflict becomes `resolved` with `selectedFactId` left empty, and no fact is
+rejected: the listed facts keep their text, this conflict marks them `current`, and
+they stay in retrieval. A fact that another conflict also lists still shows that
+conflict's status. The conflict's text is the explanation, prefixed with the subject
+and attribute it is about; `resolutionReason` holds the explanation as sent, and
+`keptFactIds` lists the facts it covers. Passage, entity, graph, and hybrid retrieval
+present it next to those facts, including graph retrieval that returns the facts without
+a chunk or the conflict itself, and hybrid retrieval that finds a covered fact alone.
+Hybrid retrieval scoped by `node_name` does not attach it to entities; the passages it
+retrieves still carry it. A fact a later review finds is not covered and follows that
+review. If the conflict lists other facts when the request arrives, HTTP 409
+`ConflictFactsChanged` names them: a replay of a lost response after a review added
+evidence does not cover it. Read the conflict again and send the explanation with its
+current `factIds` to cover the new fact on purpose. Automatic
+reviews keep the explanation, and cannot drop or replace it, while any fact it covers
+exists, even if a rewrite removed the facts' conflict marks. Such a conflict still lists
+its covered facts and can be revised. When the last covered fact is forgotten the
+decision is retired with it. Repeating the same explanation over the same facts is
+idempotent (surrounding whitespace is ignored), and a new explanation or a choice
+revises it. A conflict that
+currently lists no facts cannot be explained (HTTP 422).
+
+## How retrieval uses a choice
+
 Normal graph, hybrid, chunk, lexical, and summary retrieval uses the accepted
 information. Passages and summaries keep their full source text and carry
 `resolved_facts` plus an explicit annotation giving the selected fact precedence
@@ -70,9 +136,10 @@ passage cited for it are invalidated; answers that only mention the subject enti
 are kept.
 
 The optional global-context prelude keeps its root and top-k summaries. It appends
-every user decision whose subject, values, or sources intersect the retrieved
-nodes, and no other, leaving out a decision whose selected fact is already in the
-context. Reading decisions is required for normal retrieval; a graph
+every user choice whose subject, values, or sources intersect the retrieved
+nodes, and no other, leaving out a choice whose selected fact is already in the
+context. An explanation is not part of the prelude: it is stated when a fact it
+covers is retrieved. Reading decisions is required for normal retrieval; a graph
 failure surfaces an error rather than returning an unchecked old hit.
 Custom retrievers and raw graph queries must apply the same resolution policy
 if they are used to generate answers. Cache cleanup relies on recorded fact

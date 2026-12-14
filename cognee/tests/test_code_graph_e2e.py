@@ -9,7 +9,8 @@ relation edges into a real graph store, reading them back through the CODE
 retriever with dataset scoping, idempotent re-ingestion, and teardown.
 
 Verifies:
-- remember(content_type="code") ingests the repo and reports a completed run
+- remember(content_type="code"), the deprecated spelling of a declared code-only
+  repository, ingests the repo through add() + cognify() and reports a completed run
 - the graph holds ONLY the typed enola models (CodeRepository, CodeModule,
   CodeSymbol, ...) — no generic Node / Entity / DocumentChunk / TextSummary
 - known files, symbols, modules, dependencies and typed relations
@@ -448,14 +449,14 @@ async def main():
         # An unchanged repository whose re-sync fails keeps its stamps: its graph
         # is still built, so a later cognify() of the dataset must not pick the
         # row up again (it would rerun enola, or fail when the clone is gone).
-        import cognee.modules.run_custom_pipeline as custom_pipeline_module
+        import cognee.tasks.code_graph.code_repo as code_repo_module
 
-        real_run_custom_pipeline = custom_pipeline_module.run_custom_pipeline
+        real_resolve_repo_source = code_repo_module.resolve_repo_source
 
-        async def _failing_code_graph_run(*_args, **_kwargs):
-            raise RuntimeError("simulated code graph failure")
+        async def _failing_repo_source(*_args, **_kwargs):
+            raise RuntimeError("simulated repository failure")
 
-        custom_pipeline_module.run_custom_pipeline = _failing_code_graph_run
+        code_repo_module.resolve_repo_source = _failing_repo_source
         try:
             result = await cognee.remember(
                 str(repo_path),
@@ -464,9 +465,9 @@ async def main():
                 raise_on_error=False,
             )
         finally:
-            custom_pipeline_module.run_custom_pipeline = real_run_custom_pipeline
+            code_repo_module.resolve_repo_source = real_resolve_repo_source
         assert result.status == "errored", result
-        assert result.items[0].get("id") == first_data_id, result.items
+        assert "simulated repository failure" in result.items[0]["error"], result.items
         processing = await get_dataset_processing_status(remember_dataset.id)
         assert processing["pending"] == 0, (
             f"A failed re-sync of an unchanged repository dropped its cognify stamp: {processing}"
@@ -484,13 +485,13 @@ async def main():
             f"Expected one Data row per remembered repository, got {[row.name for row in data_rows]}"
         )
         assert all(_system_metadata(row).get("source") == "code_repo" for row in data_rows)
-        # Stamped as cognified (a later cognify() of the dataset has nothing to
-        # redo) and in the code graph pipeline's own per-item slot.
-        for pipeline_name in ("cognify_pipeline", "code_graph_pipeline"):
-            processing = await get_dataset_processing_status(remember_dataset.id, pipeline_name)
-            assert processing["pending"] == 0, (
-                f"Repositories left pending for {pipeline_name}: {processing}"
-            )
+        # Stamped as cognified: a later cognify() of the dataset has nothing to redo.
+        processing = await get_dataset_processing_status(remember_dataset.id)
+        assert processing["pending"] == 0, f"Repositories left pending: {processing}"
+        # The name these runs carried before SDK-793 is a deprecated alias of
+        # cognify_pipeline, so a client still polling it sees the build.
+        statuses = await datasets.get_status([remember_dataset.id], ["code_graph_pipeline"])
+        assert statuses and statuses == await datasets.get_status([remember_dataset.id]), statuses
 
         # Two repositories in one dataset are one enola cluster: both come from
         # the same snapshot, and each keeps the path it was remembered from.
@@ -549,11 +550,8 @@ async def main():
         assert processing["pending"] == 0, processing
 
         # --- 4. add(<project dir>) + cognify(): the CODE_REPO route -----------
-        # cognify() probes the embedding provider on a dataset's first run even
-        # when every item routes to an LLM-free task list. Skip it via the
-        # documented switch — set only NOW so the remember()/cognify() steps
-        # above still prove that the code route is keyless on its own.
-        os.environ["COGNEE_SKIP_CONNECTION_TEST"] = "true"
+        # Keyless like the steps above, with no connection test switched off: a
+        # cognify whose pending items all take the code routes probes no provider.
         cognify_repo_path = _copy_fixture(os.path.join(scratch_root, "cognify"))
         await cognee.add(str(cognify_repo_path), dataset_name=COGNIFY_DATASET)
 

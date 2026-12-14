@@ -32,7 +32,7 @@ from cognee.modules.graph.utils.get_graph_from_model import get_graph_from_model
 from cognee.modules.pipelines.models import DataItemStatus
 from cognee.modules.users.methods import create_user, get_default_user
 from cognee.shared.data_models import Edge, KnowledgeGraph, Node, SummarizedContent
-from cognee.tasks.storage import index_data_points, index_graph_edges
+from cognee.tasks.storage import index_data_points
 from cognee.tests.utils.assert_edges_vector_index_not_present import (
     assert_edges_vector_index_not_present,
 )
@@ -51,6 +51,7 @@ from cognee.tests.utils.extract_summary import extract_summary
 from cognee.tests.utils.filter_overlapping_entities import filter_overlapping_entities
 from cognee.tests.utils.filter_overlapping_relationships import filter_overlapping_relationships
 from cognee.tests.utils.get_contains_edge_text import get_contains_edge_text
+from cognee.tests.utils.index_legacy_edge_texts import index_legacy_edge_texts
 
 
 @pytest.mark.asyncio
@@ -207,7 +208,8 @@ async def main(mock_create_structured_output: AsyncMock):
     await assert_nodes_vector_index_present(johns_data + johns_legacy_data_points)
 
     await assert_graph_edges_present(johns_relationships + johns_legacy_relationships)
-    await assert_edges_vector_index_present(johns_relationships + johns_legacy_relationships)
+    # Only the legacy relationships have edge-text vectors: edges are not embedded any more.
+    await assert_edges_vector_index_present(johns_legacy_relationships)
 
     # Marie's initial assertions
     await set_database_global_context_variables(
@@ -218,7 +220,7 @@ async def main(mock_create_structured_output: AsyncMock):
     await assert_nodes_vector_index_present(maries_data + maries_legacy_data_points)
 
     await assert_graph_edges_present(maries_relationships + maries_legacy_relationships)
-    await assert_edges_vector_index_present(maries_relationships + maries_legacy_relationships)
+    await assert_edges_vector_index_present(maries_legacy_relationships)
 
     # John's actions
     await set_database_global_context_variables(
@@ -333,7 +335,7 @@ async def create_mocked_data_points(user):
         return relationship[2]
 
     await index_data_points(graph_nodes)
-    await index_graph_edges(
+    await index_legacy_edge_texts(
         [
             (
                 edge[0],

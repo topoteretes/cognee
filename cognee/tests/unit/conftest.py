@@ -61,6 +61,23 @@ def _operation_origin_starts_as_the_sdk():
 
 
 @pytest.fixture(autouse=True)
+def _no_throttling_carries_over(monkeypatch):
+    """Each test starts with no LLM or embedding throttling.
+
+    The two overload policies are process-wide and throttling lasts 900 s (LLM) or
+    60 s (embeddings), so a test that sends a 429 through a real engine would
+    otherwise throttle the tests after it.
+    """
+    from cognee.infrastructure.databases.vector.embeddings.config import (
+        embedding_overload_policy,
+    )
+    from cognee.infrastructure.llm.config import llm_overload_policy
+
+    for policy in (llm_overload_policy, embedding_overload_policy):
+        monkeypatch.setattr(policy, "_paced_until", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _keyless_gates_see_a_usable_llm():
     """Unit tests mock the LLM call itself; the keyless gates must not skip it.
 
@@ -94,3 +111,40 @@ def _no_background_task_outlives_its_test():
         _BACKGROUND_TASKS.difference_update(leaked)
         names = ", ".join(sorted(task.get_coro().__qualname__ for task in leaked))
         pytest.fail(f"Test left registered background task(s) unfinished: {names}")
+
+
+@pytest.fixture
+def stub_run_reservation(monkeypatch):
+    """Reserve a permanent ``remember()``'s add and cognify runs without databases.
+
+    The permanent path passes the migration gate, write-checks its dataset and
+    records both runs as started before it calls add() and cognify()
+    (``reserve_pipeline_run``). For tests whose users and datasets are stand-ins
+    and whose add() and cognify() are stubs, the dataset resolves to the passed
+    ``dataset_id`` (or a fresh id) under the passed name, and the reserved runs
+    are stand-ins that count as continued, so nothing is written and nothing is
+    left to close. Tests of the reservation itself must not request it.
+    """
+    import importlib
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    remember_module = importlib.import_module("cognee.api.v1.remember.remember")
+
+    async def no_migrations(datasets, user):
+        return None
+
+    async def resolve(dataset_name, dataset_id=None, user=None):
+        return user, SimpleNamespace(id=dataset_id or uuid4(), name=dataset_name)
+
+    async def reserve(pipeline_name, dataset_id, user):
+        return SimpleNamespace(
+            pipeline_run_id=uuid4(),
+            pipeline_name=pipeline_name,
+            dataset_id=dataset_id,
+            continued=True,
+        )
+
+    monkeypatch.setattr("cognee.modules.migrations.startup.run_migrations_and_block", no_migrations)
+    monkeypatch.setattr(remember_module, "resolve_authorized_user_dataset", resolve)
+    monkeypatch.setattr(remember_module, "reserve_pipeline_run", reserve)

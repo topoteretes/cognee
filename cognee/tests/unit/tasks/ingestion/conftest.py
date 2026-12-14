@@ -3,12 +3,18 @@
 import importlib
 import os
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 
 from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR, PIPELINE_SCOPE_ATTR
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
+destination = importlib.import_module("cognee.tasks.ingestion.get_dlt_destination")
+
+# One dataset for every run of a test: staging is keyed by the dataset id.
+BRAIN_DATASET_ID = UUID("0b0a1e55-0000-4000-8000-00000000b4a1")
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +31,16 @@ def dlt_settings_restored():
             os.environ[name] = value
 
 
+@pytest.fixture(autouse=True)
+def dataset_exists(monkeypatch):
+    """A load checks that its dataset exists before it stages (``_require_dataset``).
+    These tests stage for dataset ids no dataset row exists for: no relational database
+    is set up for them. A test of the check gives the returned mock a side effect."""
+    check = AsyncMock()
+    monkeypatch.setattr(ingest, "_require_dataset", check)
+    return check
+
+
 @pytest.fixture
 def staging(tmp_path, monkeypatch):
     """The real dlt pipeline on a throwaway SQLite staging database."""
@@ -38,13 +54,9 @@ def staging(tmp_path, monkeypatch):
         db_password="",
     )
     monkeypatch.setattr(ingest, "get_relational_config", lambda: config)
-    monkeypatch.setattr(
-        ingest,
-        "get_dlt_destination",
-        lambda dlt_db_name: dlt.destinations.sqlalchemy(
-            credentials={"database": str(tmp_path / dlt_db_name), "drivername": "sqlite"},
-        ),
-    )
+    # The real destination, uncached: a cached one would point at an earlier test's tmp_path.
+    monkeypatch.setattr(destination, "get_relational_config", lambda: config)
+    monkeypatch.setattr(ingest, "get_dlt_destination", destination.get_dlt_destination.__wrapped__)
     pipeline_factory = dlt.pipeline
     monkeypatch.setattr(
         dlt,
@@ -68,6 +80,7 @@ def staging(tmp_path, monkeypatch):
         return await ingest.ingest_dlt_source(
             source(name, rows, tag, declares, key),
             "brain",
+            BRAIN_DATASET_ID,
             primary_key="id",
             write_disposition=write_disposition,
             max_rows_per_table=0,

@@ -275,7 +275,6 @@ class TestStorageSeamHook:
                 adp_module, "mark_graph_provenance_if_empty", AsyncMock(return_value=True)
             ),
             patch.object(adp_module, "index_data_points", AsyncMock()),
-            patch.object(adp_module, "index_graph_edges", AsyncMock()),
             patch.object(adp_module, "capture_graph_provenance", AsyncMock(return_value=0)),
             patch.object(adp_module, "record_provenance_at_storage", AsyncMock()) as hook,
         ):

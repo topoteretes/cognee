@@ -22,6 +22,33 @@ jobs:
     name: Run S3 File Storage Test
     runs-on: ubuntu-22.04
     container: ${{ inputs.ci-image != '' && fromJSON(format('{{"image":"{0}","credentials":{{"username":"{1}","password":"{2}"}}}}', inputs.ci-image, github.actor, github.token)) || null }}
+    # On an S3 system root only LanceDB keeps its files in the bucket; relational and
+    # graph data go to these servers.
+    services:
+      postgres:
+        image: ghcr.io/topoteretes/pgvector:pg17
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          POSTGRES_USER: cognee
+          POSTGRES_PASSWORD: cognee
+          POSTGRES_DB: cognee_db
+        ports:
+          - 5432:5432
+      neo4j:
+        image: neo4j:5.21
+        env:
+          NEO4J_AUTH: neo4j/cognee_test_password
+          NEO4J_PLUGINS: '["apoc"]'
+          NEO4J_dbms_security_procedures_unrestricted: apoc.*
+        ports:
+          - 7687:7687
+        options: >-
+          --health-cmd "wget -qO- http://localhost:7474 || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -30,12 +57,24 @@ jobs:
         uses: ./.github/actions/cognee_setup
         with:
           python-version: '3.11.x'
-          extra-dependencies: "aws"
+          extra-dependencies: "aws postgres"
 
       - name: Run S3 File Storage Test
         env:
           STORAGE_BACKEND: s3
-          ENABLE_BACKEND_ACCESS_CONTROL: True
+          # Per-dataset Neo4j databases need Neo4j Enterprise or a Docker daemon; neither is here.
+          ENABLE_BACKEND_ACCESS_CONTROL: False
+          DB_PROVIDER: postgres
+          DB_NAME: cognee_db
+          DB_HOST: ${{ inputs.ci-image != '' && 'postgres' || '127.0.0.1' }}
+          DB_PORT: 5432
+          DB_USERNAME: cognee
+          DB_PASSWORD: cognee
+          GRAPH_DATABASE_PROVIDER: neo4j
+          GRAPH_DATABASE_URL: bolt://${{ inputs.ci-image != '' && 'neo4j' || '127.0.0.1' }}:7687
+          GRAPH_DATABASE_USERNAME: neo4j
+          GRAPH_DATABASE_PASSWORD: cognee_test_password
+          VECTOR_DB_PROVIDER: lancedb
           AWS_REGION: eu-west-1
           AWS_ENDPOINT_URL: https://s3-eu-west-1.amazonaws.com
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_S3_DEV_USER_KEY_ID }}

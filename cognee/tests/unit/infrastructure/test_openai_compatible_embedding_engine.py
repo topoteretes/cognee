@@ -228,7 +228,9 @@ class TestOpenAICompatibleEmbeddingEngine:
         )
         # The generic wrapper is retried with backoff; cap it so the unrelated case
         # finishes. The encoding error must stop on its own, before any retry.
-        engine.embed_text = engine.embed_text.retry_with(stop=stop_after_attempt(2)).__get__(engine)
+        engine._embed_request = engine._embed_request.retry_with(
+            stop=stop_after_attempt(2)
+        ).__get__(engine)
 
         if hinted:
             with pytest.raises(EmbeddingEncodingError, match="EMBEDDING_ENCODING_FORMAT"):
@@ -259,7 +261,9 @@ class TestOpenAICompatibleEmbeddingEngine:
             max_retries=0,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         )
-        engine.embed_text = engine.embed_text.retry_with(stop=stop_after_attempt(1)).__get__(engine)
+        engine._embed_request = engine._embed_request.retry_with(
+            stop=stop_after_attempt(1)
+        ).__get__(engine)
 
         with pytest.raises(EmbeddingException) as info:
             await engine.embed_text(["a"])

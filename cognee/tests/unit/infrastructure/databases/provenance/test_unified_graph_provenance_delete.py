@@ -852,3 +852,58 @@ async def test_default_edge_texts_in_use_follows_get_edge_retrieval_text():
     asked = ["Alice knows Bob", "works_at", "likes", "knows", "nobody has this"]
     assert await graph.find_edge_texts_in_use(asked) == {"Alice knows Bob", "works_at", "likes"}
     assert await graph.find_edge_texts_in_use([]) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_delete_without_an_edge_text_collection_asks_no_edge_texts():
+    """Edge texts are not embedded any more: without an edge-text collection from an earlier
+    release there is nothing to prune, so the graph is not asked which texts are in use."""
+    dataset, data, run = uuid4(), uuid4(), uuid4()
+    ref = make_source_ref_key(dataset, data)
+    graph = FakeProvenanceGraphEngine()
+    graph.add_node("a", "Entity", ["name"], {"name": "Germany"})
+    graph.add_node("b", "Entity", ["name"], {"name": "Europe"})
+    edge = graph.add_edge("a", "b", "located_in", "located in")
+    await graph.attach_node_source_refs(["a", "b"], [ref], run)
+    await graph.attach_edge_source_refs([edge], [ref], run)
+    asked = []
+
+    async def find_edge_texts_in_use(edge_texts):
+        asked.append(edge_texts)
+        return set()
+
+    graph.find_edge_texts_in_use = find_edge_texts_in_use
+    vector = FakeVectorEngine()
+    vector._existing_collections.discard("EdgeType_relationship_name")
+
+    await _build_engine(graph, vector).delete_by_source_ref(ref)
+
+    assert edge not in graph.edges
+    assert asked == []
+    assert all(collection != "EdgeType_relationship_name" for collection, _ in vector.deleted)
+
+
+async def test_a_failed_edge_text_collection_check_does_not_fail_a_finished_delete():
+    """The edge-text clean-up runs after the graph delete. A vector store that fails
+    there must not fail the delete: its result names what was deleted, and a retry
+    would find nothing left to name."""
+    ref = make_source_ref_key(uuid4(), uuid4())
+    run = uuid4()
+    graph = FakeProvenanceGraphEngine()
+    graph.add_node("a", "Entity", ["name"], {"name": "Germany"})
+    graph.add_node("b", "Entity", ["name"], {"name": "Europe"})
+    edge = graph.add_edge("a", "b", "located_in", "located in")
+    await graph.attach_node_source_refs(["a", "b"], [ref], run)
+    await graph.attach_edge_source_refs([edge], [ref], run)
+
+    class FailingEdgeTextCheck(FakeVectorEngine):
+        async def has_collection(self, collection: str) -> bool:
+            if collection == "EdgeType_relationship_name":
+                raise RuntimeError("the vector store is not reachable")
+            return await super().has_collection(collection)
+
+    result = await _build_engine(graph, FailingEdgeTextCheck()).delete_by_source_ref(ref)
+
+    assert sorted(result.deleted_node_ids) == ["a", "b"]
+    assert len(result.deleted_edges) == 1
+    assert not graph.nodes and not graph.edges

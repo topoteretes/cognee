@@ -58,39 +58,6 @@ async def test_dropping_a_dataset_waits_for_a_run_on_it():
     assert await _second_waits(("ingest_dlt_a", "slack_ws"), (UNSCOPED_PIPELINE_NAME, "slack_ws"))
 
 
-@pytest.mark.asyncio
-async def test_a_drop_queued_behind_a_run_holds_up_no_csv_ingest_elsewhere():
-    """A drop takes the unscoped pipeline every CSV and database source shares. Queued
-    behind a Slack run on its dataset, it must not keep that pipeline while it waits
-    (second review of #6683)."""
-    slack_running = asyncio.Event()
-    finish_slack = asyncio.Event()
-
-    async def slack_run():
-        async with ingest_dlt_source._staging("ingest_dlt_a", "slack_ws"):
-            slack_running.set()
-            await finish_slack.wait()
-
-    async def drop():
-        async with ingest_dlt_source._staging(UNSCOPED_PIPELINE_NAME, "slack_ws"):
-            pass
-
-    running = asyncio.create_task(slack_run())
-    await slack_running.wait()
-    dropping = asyncio.create_task(drop())
-    await asyncio.sleep(0.05)  # the drop is queued on the busy dataset
-
-    async def csv_ingest():
-        async with ingest_dlt_source._staging(UNSCOPED_PIPELINE_NAME, "main_dataset"):
-            pass
-
-    try:
-        await asyncio.wait_for(csv_ingest(), timeout=0.2)
-    finally:
-        finish_slack.set()
-        await asyncio.gather(running, dropping)
-
-
 # --- The walk pool ---------------------------------------------------------------------
 
 

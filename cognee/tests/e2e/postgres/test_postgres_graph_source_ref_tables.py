@@ -21,7 +21,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from cognee.infrastructure.databases.exceptions import PostgresGraphLayoutError
-from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
+from cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter import (
+    PostgresPreviousLayoutAdapter,
+)
 from cognee.infrastructure.databases.provenance import (
     EdgeIdentity,
     get_dataset_id_from_source_ref_key,
@@ -225,7 +227,7 @@ async def graph():
     admin = create_async_engine(_url())
     async with admin.begin() as connection:
         await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    adapter = PostgresDemoAdapter(_url(), schema=schema)
+    adapter = PostgresPreviousLayoutAdapter(_url(), schema=schema)
     try:
         yield adapter
     finally:
@@ -632,7 +634,7 @@ async def test_migration_creates_the_tables_the_adapter_creates(old_graph):
     schema = f"srt_{uuid4().hex[:16]}"
     async with old_graph.engine.begin() as connection:
         await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    fresh = PostgresDemoAdapter(_url(), schema=schema)
+    fresh = PostgresPreviousLayoutAdapter(_url(), schema=schema)
     try:
         await fresh.initialize()
         created = await _layout(fresh.engine)
@@ -764,7 +766,7 @@ async def test_graph_behind_another_schema_on_the_search_path_is_converted(old_g
 
 async def test_graph_in_the_default_schema_is_converted():
     """Without a schema of its own the graph is found where the search path puts it."""
-    adapter = PostgresDemoAdapter(_url())
+    adapter = PostgresPreviousLayoutAdapter(_url())
     drop = "DROP TABLE IF EXISTS " + ", ".join(_GRAPH_TABLES) + " CASCADE"
     try:
         async with adapter.engine.begin() as connection:
@@ -785,7 +787,7 @@ async def test_running_the_chain_again_keeps_a_converted_graph_converted():
 
     It looks for the graph in ``public`` only, so this test uses the default schema.
     """
-    adapter = PostgresDemoAdapter(_url())
+    adapter = PostgresPreviousLayoutAdapter(_url())
     drop = "DROP TABLE IF EXISTS " + ", ".join(_GRAPH_TABLES) + " CASCADE"
     try:
         async with adapter.engine.begin() as connection:
@@ -1016,7 +1018,7 @@ async def test_run_stopped_during_the_copy_leaves_no_lookup_index(old_graph):
 
     # The next start: a new adapter is initialized on the ref tables as they were
     # left, without their indexes, and the chain runs again.
-    restarted = PostgresDemoAdapter(_url(), schema=old_graph.schema)
+    restarted = PostgresPreviousLayoutAdapter(_url(), schema=old_graph.schema)
     try:
         await restarted.initialize()
         await migration.migrate(_context(restarted))

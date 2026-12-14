@@ -193,7 +193,8 @@ async def test_unusable_defaults_are_ignored(monkeypatch, name, value):
 @pytest.mark.parametrize(
     ("config", "message"),
     [
-        ({"chunks_top_k": 1000000000}, "chunks_top_k must be between"),
+        ({"chunks_top_k": -1}, "chunks_top_k must be at least 0"),
+        ({"max_iter": 1000000000}, "max_iter must be between"),
         ({"include_external_metadata": "yes"}, "include_external_metadata must be true or false"),
         ({"response_model": "x"}, "response_model cannot be set"),
     ],
@@ -206,6 +207,18 @@ async def test_recall_tool_checks_the_caller_config_like_the_api(monkeypatch, co
     assert result[0].text.startswith("Error:")
     assert message in result[0].text
     fake.recall.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_recall_tool_puts_no_upper_bound_on_a_result_size(monkeypatch):
+    # As over HTTP: the keys that size the result have a lower bound only.
+    fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
+    monkeypatch.setattr(server, "cognee_client", fake)
+    result = await server.recall(
+        "q", datasets="d", retriever_specific_config={"chunks_top_k": 1000000000}
+    )
+    assert not result[0].text.startswith("Error:")
+    assert fake.recall.call_args.kwargs["retriever_specific_config"]["chunks_top_k"] == 1000000000
 
 
 @pytest.mark.asyncio

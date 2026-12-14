@@ -144,7 +144,7 @@ def test_agent_memory_rejects_sync_functions():
         {"memory_system_prompt": "   "},
         {"memory_system_prompt": 123},
         {"memory_only_context": "yes"},
-        {"session_id": "   "},
+        {"session_id": 123},
         {"session_memory_last_n": 0},
         {"save_session_traces": "yes"},
         {"session_trace_summary": "no"},

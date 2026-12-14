@@ -104,7 +104,7 @@ async def update_and_forget_leave_no_stored_object(
 
     async def stored_objects() -> set[str]:
         storage = get_file_storage(data_directory_path)
-        return set(await storage.list_files(str(user.id), recursive=True))
+        return set(await storage.list_files("", recursive=True))
 
     dataset_id = next(
         dataset.id
@@ -149,6 +149,14 @@ async def update_and_forget_leave_no_stored_object(
     assert after_forget == before - {replaced}, (
         f"forget() left the document's objects on S3: {sorted(after_forget - before)}"
     )
+
+
+async def assert_only_lancedb_is_in_the_bucket(system_directory_path: str) -> None:
+    """LanceDB keeps its tables in the bucket; Postgres and Neo4j keep nothing there."""
+    stored = await get_file_storage(system_directory_path).list_files("databases", recursive=True)
+    assert any(".lancedb/" in path for path in stored), f"No LanceDB files on S3: {stored}"
+    others = [path for path in stored if ".lancedb/" not in path]
+    assert not others, f"Database files other than LanceDB's on S3: {others}"
 
 
 async def main():
@@ -225,6 +233,8 @@ async def main():
 
     assert len(history) == 6, "Search history is not correct."
 
+    await assert_only_lancedb_is_in_the_bucket(cognee_directory_path)
+
     await update_and_forget_leave_no_stored_object(dataset_name, text, data_directory_path, user)
 
     # Assert local data files are cleaned properly
@@ -232,44 +242,12 @@ async def main():
     data_root_directory = get_storage_config()["data_root_directory"]
     assert not os.path.isdir(data_root_directory), "Local data files are not deleted"
 
-    # Assert relational, vector and graph databases have been cleaned properly
+    # The vector tables on S3 are cleaned by a system prune
     await cognee.prune.prune_system(metadata=True)
 
     connection = await vector_engine.get_connection()
     collection_names = await connection.table_names()
     assert len(collection_names) == 0, "LanceDB vector database is not empty"
-
-    from cognee.infrastructure.databases.relational import get_relational_engine
-
-    db_path = get_relational_engine().db_path
-    dir_path = os.path.dirname(db_path)
-    file_name = os.path.basename(db_path)
-    file_storage = get_file_storage(dir_path)
-
-    assert not await file_storage.file_exists(file_name), (
-        "SQLite relational database is not deleted"
-    )
-
-    from cognee.infrastructure.databases.graph import get_graph_config
-
-    graph_config = get_graph_config()
-    # For Ladybug/Kuzu, check if database file doesn't exist.
-    # For older versions or other providers, check if directory is empty
-    if graph_config.graph_database_provider.lower() in ("ladybug", "kuzu"):
-        graph_dir = os.path.dirname(graph_config.graph_file_path)
-        graph_file = os.path.basename(graph_config.graph_file_path)
-        graph_storage = get_file_storage(graph_dir)
-        assert not await graph_storage.file_exists(graph_file), (
-            "Ladybug graph database file still exists"
-        )
-    else:
-        graph_storage = get_file_storage(graph_config.graph_file_path)
-        graph_exists = await graph_storage.file_exists("")
-        graph_is_file = await graph_storage.is_file("")
-        graph_files = await graph_storage.list_files("", recursive=True)
-        assert not graph_exists or (not graph_is_file and not graph_files), (
-            "Graph database directory is not empty"
-        )
 
 
 if __name__ == "__main__":

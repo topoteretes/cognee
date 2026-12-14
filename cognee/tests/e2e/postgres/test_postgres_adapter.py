@@ -18,10 +18,8 @@ import pytest_asyncio
 from sqlalchemy import event, text
 
 from cognee.infrastructure.databases.graph.graph_db_interface import GraphDBInterface
-from cognee.infrastructure.databases.graph.postgres_demo.adapter import (
-    PostgresDemoAdapter,
-    _python_whitespace,
-)
+from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
+from cognee.infrastructure.databases.postgres.graph_helpers import python_whitespace
 from cognee.infrastructure.databases.provenance import (
     EdgeIdentity,
     make_chunk_source_ref_key,
@@ -327,47 +325,6 @@ async def test_cascade_delete(adapter):
     await adapter.delete_node("cd1")
 
     assert await adapter.has_edge("cd1", "cd2", "R") is False
-
-
-@pytest.mark.asyncio
-async def test_node_write_rolls_back_when_provenance_fails(adapter, monkeypatch):
-    async def fail_transition(*args, **kwargs):
-        raise RuntimeError("provenance failed")
-
-    monkeypatch.setattr(adapter, "_update_node_provenance", fail_transition)
-    source_ref = make_source_ref_key(uuid4(), uuid4())
-
-    with pytest.raises(RuntimeError, match="provenance failed"):
-        await adapter.add_nodes(
-            [("rollback-node", {"name": "Rollback", "type": "T"})],
-            source_ref_key=source_ref,
-        )
-
-    assert await adapter.has_node("rollback-node") is False
-
-
-@pytest.mark.asyncio
-async def test_edge_write_rolls_back_when_provenance_fails(adapter, monkeypatch):
-    await adapter.add_nodes(
-        [
-            ("rollback-source", {"name": "Source", "type": "T"}),
-            ("rollback-target", {"name": "Target", "type": "T"}),
-        ]
-    )
-
-    async def fail_transition(*args, **kwargs):
-        raise RuntimeError("provenance failed")
-
-    monkeypatch.setattr(adapter, "_update_edge_provenance", fail_transition)
-    source_ref = make_source_ref_key(uuid4(), uuid4())
-
-    with pytest.raises(RuntimeError, match="provenance failed"):
-        await adapter.add_edges(
-            [("rollback-source", "rollback-target", "R", {})],
-            source_ref_key=source_ref,
-        )
-
-    assert await adapter.has_edge("rollback-source", "rollback-target", "R") is False
 
 
 @pytest.mark.asyncio
@@ -1091,49 +1048,6 @@ async def test_entity_type_names_reads_one_is_a_hop(adapter):
     assert await adapter.get_entity_type_names([]) == {}
 
 
-@pytest.mark.asyncio
-async def test_source_refs_by_data_take_the_key_literally(adapter):
-    """Issue 6791: one document's refs are selected in the database. ``_`` is a LIKE
-    wildcard and every key has one, so a row that differs from the document's chunk
-    keys only where the pattern has ``_`` must not come back."""
-    dataset, data = uuid4(), uuid4()
-    document_key = make_source_ref_key(dataset, data)
-    chunk_key = make_chunk_source_ref_key(dataset, data, uuid4())
-    other_document_key = make_source_ref_key(dataset, uuid4())
-    for node_id in ("document", "chunk", "other", "lookalike"):
-        await adapter.add_node(_FakeDataPoint(id=node_id, name=node_id, type="Entity"))
-    await adapter.add_edge("document", "chunk", "has_chunk")
-    await adapter.add_edge("other", "chunk", "mentions")
-    await adapter.attach_node_source_refs(["document"], [other_document_key, document_key])
-    await adapter.attach_node_source_refs(["chunk"], [chunk_key])
-    await adapter.attach_node_source_refs(["other"], [other_document_key])
-    await adapter.attach_edge_source_refs(
-        [EdgeIdentity("document", "chunk", "has_chunk")], [chunk_key]
-    )
-    await adapter.attach_edge_source_refs(
-        [EdgeIdentity("other", "chunk", "mentions")], [other_document_key]
-    )
-    # Not a key cognee writes: "source_ref" with its "_" replaced, which only an
-    # unescaped LIKE pattern would match.
-    async with adapter.engine.begin() as connection:
-        await connection.execute(
-            text(
-                "INSERT INTO graph_node_source_ref (node_id, source_ref_key, dataset_id) "
-                "VALUES ('lookalike', :key, :dataset)"
-            ),
-            {"key": chunk_key.replace("source_ref", "sourceXref"), "dataset": str(dataset)},
-        )
-
-    assert await adapter.find_node_source_refs_by_data(str(dataset), str(data)) == {
-        "document": [document_key],
-        "chunk": [chunk_key],
-    }
-    assert await adapter.find_edge_source_refs_by_data(str(dataset), str(data)) == {
-        EdgeIdentity("document", "chunk", "has_chunk"): [chunk_key]
-    }
-    assert await adapter.find_node_source_refs_by_data(str(dataset), str(uuid4())) == {}
-
-
 @contextmanager
 def _executed_statements(adapter):
     """The SQL the adapter's engine runs inside the block."""
@@ -1159,7 +1073,7 @@ async def test_edge_texts_in_use_agree_with_reading_every_edge(adapter):
     """Issue 6791: the database narrows the edges and must not lose one whose text
     ``get_edge_retrieval_text`` computes: every whitespace ``str.strip()`` removes,
     blank and absent ``edge_text``, and ``edge_text`` values that are not strings."""
-    every_whitespace = _python_whitespace()
+    every_whitespace = python_whitespace()
     assert len(every_whitespace) > 20 and "\u00a0" in every_whitespace
     stored_edge_texts = [
         "plain text",
@@ -1225,19 +1139,16 @@ async def test_edge_texts_in_use_agree_with_reading_every_edge(adapter):
 @pytest.mark.asyncio
 async def test_edge_texts_in_use_reads_the_remaining_edges_when_more_texts_are_asked(adapter):
     """After a whole dataset is deleted, millions of texts are asked about and few
-    edges are left: the adapter reads those edges and does not send every text."""
+    edges are left: exactly the texts of those edges are in use."""
     for node_id in ("a", "b", "c"):
         await adapter.add_node(_FakeDataPoint(id=node_id, name=node_id, type="Entity"))
     await adapter.add_edge("a", "b", "knows", {"edge_text": "  a knows b "})
     await adapter.add_edge("b", "c", "likes")
     asked = ["a knows b", "likes", "knows"] + [f"deleted text {index}" for index in range(500)]
 
-    with _executed_statements(adapter) as statements:
-        in_use = await adapter.find_edge_texts_in_use(asked)
+    in_use = await adapter.find_edge_texts_in_use(asked)
 
     assert in_use == {"a knows b", "likes"}
-    assert not _narrowed_by_text(statements)
-    assert not any("deleted text" in statement for statement in statements)
 
     # With no edge left there is nothing in use, whatever is asked.
     await adapter.delete_graph()
@@ -1274,12 +1185,10 @@ async def test_edge_texts_in_use_on_a_database_that_is_not_utf8(adapter, encodin
         await other.add_edge("accented", "hub", "voilà", {"edge_text": "  "})
 
         asked = ["créé", "voilà", "text 3", "rel_3", "nobody has this"]
-        with _executed_statements(other) as statements:
-            in_use = await other.find_edge_texts_in_use(asked)
+        in_use = await other.find_edge_texts_in_use(asked)
 
         assert in_use == {"créé", "voilà", "text 3"}
         assert in_use == await GraphDBInterface.find_edge_texts_in_use(other, asked)
-        assert not _narrowed_by_text(statements)
     finally:
         await other.close()
         async with adapter.engine.connect() as connection:

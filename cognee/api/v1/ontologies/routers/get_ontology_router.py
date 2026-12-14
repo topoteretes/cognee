@@ -273,7 +273,7 @@ def get_ontology_router() -> APIRouter:
         ## Error Codes
         - **400 Bad Request**: Unsupported format (the message lists the valid options)
         - **404 Not Found**: Ontology key not found for the authenticated user
-        - **422 Unprocessable Entity**: Stored ontology file is not parseable RDF (JSON-LD
+        - **422 Unprocessable Content**: Stored ontology file is not parseable RDF (JSON-LD
           that references an external `@context` is refused), or the ontology cannot be
           written in the requested format (the message names a format to try instead)
         - **500 Internal Server Error**: File system or serialization errors

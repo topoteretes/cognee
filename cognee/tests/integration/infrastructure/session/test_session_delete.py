@@ -181,5 +181,7 @@ async def test_delete_session_raises_when_session_memory_is_disabled():
 
 @pytest.mark.asyncio
 async def test_delete_session_requires_a_session_id():
-    with pytest.raises(CogneeValidationError, match="explicit session_id"):
+    # Refused at the public entry, before the session layer (CLO-1780).
+    with pytest.raises(CogneeValidationError, match="session_id is required") as error:
         await cognee.session.delete_session("", user=SimpleNamespace(id=uuid4()))
+    assert error.value.name == "InvalidSessionIdError"

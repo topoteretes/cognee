@@ -17,7 +17,6 @@ from cognee.infrastructure.databases.vector import get_vector_engine_async
 from cognee.infrastructure.llm import LLMGateway
 from cognee.infrastructure.llm.prompts import read_query_prompt, render_prompt
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.storage import index_graph_edges
 
 logger = get_logger("chunk_associations")
 
@@ -224,7 +223,6 @@ async def create_chunk_associations(
                 fallback_data_id=uuid5(NAMESPACE_URL, "cognee:chunk-associations"),
             )
             await graph_engine.add_edges(edges, **provenance_kwargs)
-            await index_graph_edges(edges)
             logger.info(f"Successfully persisted {len(edges)} edges to graph database")
         except Exception as e:
             logger.error(f"Failed to persist edges to graph database: {e}")

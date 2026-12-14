@@ -1,6 +1,6 @@
 """``@cognee``: the one way a member talks to Cognee from Slack.
 
-Copied from cognee.modules.integrations.slack.handle_cognee_mention (cognee dev, 2026-11-12).
+Copied from cognee.modules.integrations.slack.handle_cognee_mention (cognee dev, 2026-12-01).
 
 A mention in a channel the app is in (``app_mention``) or a direct message to the app
 (``message`` with ``channel_type: im``) carries one of:
@@ -92,7 +92,7 @@ from cognee_connector_slack.cognee_host.sync import (
     exclude_message,
     selected_channels,
 )
-from cognee_connector_slack.source import SlackSourceError
+from cognee_connector_slack.source import SlackAPIError, SlackSourceError
 
 logger = logging.getLogger(__name__)
 
@@ -765,7 +765,8 @@ def _message(channel: str, payload: dict[str, Any], thread_ts: str | None) -> di
 
 
 async def _post(credential: IntegrationCredential, method: str, body: dict[str, Any]) -> None:
-    """Call the Slack Web API ``method`` with the bot token. Raises on any refusal."""
+    """Call the Slack Web API ``method`` with the bot token. Raises ``SlackAPIError`` when
+    Slack refuses it, answers another status or a body that is not a JSON object."""
     token = await access_token_for(credential)
     async with (
         client_session(PROVIDER, timeout=_TIMEOUT) as session,
@@ -778,7 +779,14 @@ async def _post(credential: IntegrationCredential, method: str, body: dict[str, 
         ) as response,
     ):
         if response.status != 200:
-            raise RuntimeError(f"Slack {method} failed: HTTP {response.status}")
-        answer = await response.json()
+            raise SlackAPIError(method, f"HTTP {response.status}")
+        try:
+            # Any content type, as ``SlackClient`` reads it: a proxy's HTML page is the
+            # decode error below, not a ``ContentTypeError`` that looks like the network.
+            answer = await response.json(content_type=None)
+        except ValueError:
+            answer = None
+    if not isinstance(answer, dict):
+        raise SlackAPIError(method, "invalid_response")
     if not answer.get("ok"):
-        raise RuntimeError(f"Slack {method} failed: {answer.get('error', 'unknown')}")
+        raise SlackAPIError(method, answer.get("error", "unknown"))

@@ -199,12 +199,6 @@ class Edge(BaseModel):
     def serialize_node(self, node: "Node", _info) -> dict[str, Any]:
         return node.to_json()
 
-    def get_distance_key(self) -> str | None:
-        key = self.attributes.get("edge_type_id")
-        if key is None:
-            return None
-        return str(key)
-
     def reset_vector_distances(self, query_count: int, default_penalty: float) -> None:
         self.attributes["vector_distance"] = [default_penalty] * query_count
 

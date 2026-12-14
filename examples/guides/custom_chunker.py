@@ -15,6 +15,12 @@ Editing one section below re-extracts that section only: update() reports
 stored before DEFAULT_CHUNKER changed, is rebuilt once ("full_rebuild", reason
 "unsupported_chunker") and is chunk-level again from its next update.
 
+To cut only Markdown uploads with it and leave every other document to the default,
+register it for their type instead of naming it in DEFAULT_CHUNKER:
+register_chunker("SectionChunker", SectionChunker, for_types=["text/markdown"]), or
+CHUNKER_BY_TYPE={"text/markdown": "SectionChunker"}. Documents of other types keep
+their chunker and are not rebuilt. Text passed as a string, as below, is text/plain.
+
 Requires: LLM_API_KEY.
 Run: uv run python examples/guides/custom_chunker.py
 """

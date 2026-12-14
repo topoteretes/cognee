@@ -18,7 +18,7 @@ It is also the reference for a future port. Read `docs/ARCHITECTURE.md` first.
 | `cognee/modules/integrations/<p>/<p>_settings.py` | `.../settings.py` |
 | `cognee/modules/integrations/<p>/client.py` | `.../client.py` |
 | `cognee/modules/integrations/<p>/verify_<p>_signature.py` | `.../webhooks.py` on the core `WebhookVerifier`; the cognee shim stays in `cognee_host/` |
-| `cognee/modules/integrations/<p>/adapter.py`, `sync.py`, `handle_*_event.py`, `agent_session.py`, `resume_sync.py`, `home.py`, `persistence.py`, `oauth.py`, `channels.py`, `channel_membership.py`, `member_link.py`, `status.py`, `remember_message.py`, `response_url.py`, `handle_cognee_*.py`, `handle_slack_*.py` | `.../cognee_host/<same name>.py` |
+| `cognee/modules/integrations/<p>/adapter.py`, `sync.py`, `handle_*_event.py`, `agent_session.py`, `resume_sync.py`, `home.py`, `persistence.py`, `oauth.py`, `channels.py`, `channel_membership.py`, `join_channels.py`, `member_link.py`, `status.py`, `remember_message.py`, `response_url.py`, `handle_cognee_*.py`, `handle_slack_*.py` | `.../cognee_host/<same name>.py` |
 | `cognee/modules/integrations/<p>/__init__.py` (registration side effect) | `.../cognee_host/__init__.py`: an explicit `register()`; no side effect at import |
 | `cognee/api/v1/slack/routers/*.py` | `connectors/slack/cognee_connector_slack/cognee_host/routers.py` with `routers()` |
 | `cognee/tests/unit/modules/integrations/test_<p>*.py`, `test_handle_<p>_*.py` and the provider's other unit tests | `connectors/<p>/tests/unit/` |
@@ -28,6 +28,12 @@ It is also the reference for a future port. Read `docs/ARCHITECTURE.md` first.
 | `examples/guides/<p>.py`, `examples/python/integrations/*` | `connectors/<p>/examples/` with imports updated |
 | `docs/integration-sync-progress.md` | `connectors/<p>/docs/` |
 | `scripts/slack-app-manifest.sdk.yml` | `connectors/slack/manifest.yml` |
+| `cognee/modules/integrations/slack_channels.py` (outside `slack/`, imports no credential model) | `connectors/slack/cognee_connector_slack/slack_channels.py` (outside `cognee_host/`, imports no cognee) |
+
+`slack_channels.py` holds the Slack channel join rules with no credential model, so a host with its own
+model of `integration_credentials` (Cloud's control plane) can import them next to that model and call
+them with its own Slack client. Keep it outside `slack/` in cognee and outside `cognee_host/` in the
+package: every module there loads cognee's `IntegrationCredential`.
 
 A provider whose integration module stays in cognee (Dropbox: its adapter, sync runner and
 OAuth routes are not ported) has no `cognee_host/` and no `cognee.integrations` entry point.

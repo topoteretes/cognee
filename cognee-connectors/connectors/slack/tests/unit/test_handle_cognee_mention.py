@@ -4,7 +4,7 @@ talk to Cognee from Slack (``@cognee <question>``, ``@cognee remember …``,
 channel's thread for everyone there, or in the direct message; every other reply is
 ephemeral (``post_ephemeral``). Slack is otherwise stood in for by ``FakeSlack``.
 
-Copied from cognee.tests.unit.modules.integrations.test_handle_cognee_mention (cognee dev, 2026-11-12).
+Copied from cognee.tests.unit.modules.integrations.test_handle_cognee_mention (cognee dev, 2026-12-01).
 """
 
 import json
@@ -894,7 +894,7 @@ class _SlackApi:
 
     status = 200
 
-    async def json(self):
+    async def json(self, *, content_type="application/json"):
         return self.answer
 
 

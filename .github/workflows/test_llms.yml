@@ -88,7 +88,7 @@ jobs:
         env:
           LLM_PROVIDER: "anthropic"
           # Note: If model becomes outdated update docs with new model as well
-          LLM_MODEL: "anthropic/claude-sonnet-4-5-20250929"
+          LLM_MODEL: "anthropic/claude-sonnet-5"
           LLM_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           LLM_ARGS: ${{ secrets.LLM_ARGS }}
           LLM_MAX_TOKENS: "16384"

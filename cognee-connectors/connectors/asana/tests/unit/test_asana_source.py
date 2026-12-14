@@ -21,6 +21,7 @@ import re
 import signal
 
 import pytest
+from cognee.modules.integrations.failure_reasons import failure_reason
 from cognee.tasks.ingestion.ingest_dlt_source import _row_content_hash
 from fake_asana import FakeAsana, Resp, serve_over_http
 
@@ -58,6 +59,7 @@ REASONS = {
     "failed_auth",
     "failed_rate_limit",
     "failed_budget",
+    "failed_cap",
     "failed_unavailable",
     "failed_ingestion",
 }
@@ -2127,8 +2129,34 @@ def test_a_budget_that_cannot_make_progress_raises_naming_max_requests(name, bui
     assert raised is not None, "a run that can only repeat itself must not end cleanly"
     assert f"max_requests={small}" in str(raised) and "Raise max_requests" in str(raised)
     assert state == before
-    assert (stats["failed"], _reasons(stats)) == (1, {"failed_budget"})
+    assert (stats["failed"], _reasons(stats)) == (1, {"failed_cap"})
     assert not isinstance(raised, AsanaAPIError)
+
+
+@pytest.mark.parametrize(("name", "build", "small", "enough"), STUCK, ids=[c[0] for c in STUCK])
+def test_a_budget_that_cannot_make_progress_reads_as_limit_reached_not_catching_up(
+    name, build, small, enough
+):
+    """``catching_up`` means the next run continues. Here the run raises "the next run would stop
+    at the same place", and the next run does: the selection is over the budget, a limit."""
+    fake, state, kwargs = build()
+    kwargs = {"project_gids": ["P1"], **kwargs}
+
+    def run_to_the_raise() -> dict:
+        for _ in range(6):
+            stats = new_stats()
+            try:
+                list(_iter_rows(fake, state, stats, max_requests=small, **kwargs))
+            except AsanaSourceError:
+                return stats
+        raise AssertionError("a run that can only repeat itself must not end cleanly")
+
+    first = run_to_the_raise()
+    assert (first["failed"], _reasons(first)) == (1, {"failed_cap"})
+    # The next run starts from the same state and raises the same way: it does not continue.
+    second = run_to_the_raise()
+    assert (second["failed"], _reasons(second)) == (1, {"failed_cap"})
+    assert failure_reason(first) == "limit_reached"
 
 
 @pytest.mark.parametrize(("name", "build", "small", "enough"), STUCK, ids=[c[0] for c in STUCK])

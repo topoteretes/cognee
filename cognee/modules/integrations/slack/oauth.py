@@ -22,12 +22,13 @@ _ACCESS_URL = "https://slack.com/api/oauth.v2.access"
 # also let a sync verify both bot and connecting-user membership; users:read renders
 # message authors by name; app_mentions:read and im:history receive ``@cognee`` in
 # channels and DMs; chat:write answers it with ``chat.postEphemeral``; commands is what
-# message shortcuts (Remember this, Forget this) need. Existing installations must
-# re-authorize when this list changes. No other write scope: an unused one only widens
-# what a leaked bot token could do (SDK-832).
+# message shortcuts (Remember this, Forget this) need; channels:join lets a saved
+# selection bring the app into a public channel nobody invited it to (``join_channels``).
+# Existing installations must re-authorize when this list changes. No other write scope:
+# an unused one only widens what a leaked bot token could do (SDK-832).
 _BOT_SCOPES = (
     "app_mentions:read,chat:write,commands,im:history,channels:read,"
-    "channels:history,groups:read,groups:history,users:read"
+    "channels:history,channels:join,groups:read,groups:history,users:read"
 )
 
 # oauth.v2.access is a synchronous call inside the callback request — cap it so
