@@ -10,6 +10,7 @@ set wins.
 import gzip
 import os
 import sqlite3
+from uuid import UUID
 
 import pytest
 
@@ -17,6 +18,9 @@ from cognee.tasks.ingestion.create_dlt_source import create_dlt_source_from_conn
 
 TELEMETRY = "RUNTIME__DLTHUB_TELEMETRY"
 DELETE_JOBS = "LOAD__DELETE_COMPLETED_JOBS"
+
+MINE = UUID("11111111-1111-4111-8111-111111111111")
+OTHER = UUID("22222222-2222-4222-8222-222222222222")
 
 
 def _completed_jobs(pipelines_dir) -> list:
@@ -79,9 +83,10 @@ def test_a_database_source_is_built_with_the_defaults_in_place(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_dropping_a_dataset_leaves_a_dataset_whose_name_starts_with_it(tmp_path, monkeypatch):
-    """Staging files are matched by exact name: a prefix would also match
-    ``slack_acme__other``'s staging database."""
+async def test_dropping_a_dataset_leaves_every_other_staging_file(tmp_path, monkeypatch):
+    """Only the files of this dataset id go: another dataset of the same name keeps its
+    own, and staging written before it was keyed by id (``dlt_database_<name>``) may hold
+    several owners' tables, so it is never deleted."""
     import importlib
     from types import SimpleNamespace
 
@@ -93,25 +98,28 @@ async def test_dropping_a_dataset_leaves_a_dataset_whose_name_starts_with_it(tmp
     )
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
     mine = [
+        f"dlt_database_{MINE.hex}",
+        f"dlt_database_{MINE.hex}__slack_acme",
+        f"dlt_database_{MINE.hex}__slack_acme_staging",
+    ]
+    kept = [
+        f"dlt_database_{OTHER.hex}",
+        f"dlt_database_{OTHER.hex}__slack_acme",
+        f"dlt_database_{OTHER.hex}__slack_acme_staging",
         "dlt_database_slack_acme",
         "dlt_database_slack_acme__slack_acme",
         "dlt_database_slack_acme__slack_acme_staging",
     ]
-    other = [
-        "dlt_database_slack_acme__other",
-        "dlt_database_slack_acme__other__slack_acme_other",
-        "dlt_database_slack_acme__other__slack_acme_other_staging",
-    ]
-    for name in mine + other:
+    for name in mine + kept:
         (tmp_path / name).write_bytes(b"")
 
-    await ingest.drop_dlt_dataset("slack_acme")
+    await ingest.drop_dlt_dataset(MINE)
 
-    assert sorted(path.name for path in tmp_path.iterdir() if path.is_file()) == sorted(other)
+    assert sorted(path.name for path in tmp_path.iterdir() if path.is_file()) == sorted(kept)
 
 
-def _ingest_into(dataset_name, rows):
-    """A document source ingested into ``dataset_name`` through the real pipeline."""
+def _ingest_into(dataset_name, dataset_id, rows):
+    """A document source ingested into one dataset through the real pipeline."""
     import dlt
 
     from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR, PIPELINE_SCOPE_ATTR
@@ -125,7 +133,12 @@ def _ingest_into(dataset_name, rows):
     setattr(resource, DOCUMENT_SOURCE_ATTR, "notion")
     setattr(resource, PIPELINE_SCOPE_ATTR, dataset_name)
     return ingest_dlt_source(
-        resource, dataset_name, primary_key="id", write_disposition="merge", max_rows_per_table=0
+        resource,
+        dataset_name,
+        dataset_id,
+        primary_key="id",
+        write_disposition="merge",
+        max_rows_per_table=0,
     )
 
 
@@ -149,14 +162,17 @@ async def test_dropping_a_dataset_removes_its_pipelines_and_keeps_another_datase
 
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv(DELETE_JOBS, "false")
-    await _ingest_into("Team A__b", [{"id": "1", "title": "Plan", "content": "Dropped text."}])
-    await _ingest_into("other", [{"id": "1", "title": "Plan", "content": "Kept text."}])
+    await _ingest_into(
+        "Team A__b", MINE, [{"id": "1", "title": "Plan", "content": "Dropped text."}]
+    )
+    await _ingest_into("other", OTHER, [{"id": "1", "title": "Plan", "content": "Kept text."}])
 
-    await drop_dlt_dataset("Team A__b")
+    await drop_dlt_dataset(MINE)
 
     assert _text_on_disk(tmp_path, "Dropped text.") == []
+    other_db = f"dlt_database_{OTHER.hex}"
     assert sorted(p.name for p in tmp_path.glob("dlt_database_*")) == sorted(
-        ["dlt_database_other", "dlt_database_other__other", "dlt_database_other__other_staging"]
+        [other_db, f"{other_db}__other", f"{other_db}__other_staging"]
     )
     assert _text_on_disk(tmp_path / "pipelines", "Kept text.") != []
 
@@ -164,24 +180,24 @@ async def test_dropping_a_dataset_removes_its_pipelines_and_keeps_another_datase
 @pytest.mark.asyncio
 async def test_a_pipeline_cognee_did_not_write_is_left_alone(staging, tmp_path, monkeypatch):
     """dlt's pipelines directory is shared with the host's own pipelines: one of them that
-    loads into a dataset of the same name is kept, and a state file under one of cognee's
+    loads into a destination of the same name is kept, and a state file under one of cognee's
     names that is not a dlt state object does not stop the drop."""
     from cognee.tasks.ingestion.ingest_dlt_source import drop_dlt_dataset
 
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv(DELETE_JOBS, "false")
     states = {
-        "host_pipeline": b'{"dataset_name": "mine"}',
-        "ingest_dlt_truncated": b'{"dataset_name": "mi',
+        "host_pipeline": b'{"destination_name": "dlt_database_%s"}' % MINE.hex.encode(),
+        "ingest_dlt_truncated": b'{"destination_name": "dlt_data',
         "ingest_dlt_list": b"[]",
         "ingest_dlt_binary": b"\xff\xfe\x00",
     }
     for name, state in states.items():
         (tmp_path / "pipelines" / name).mkdir(parents=True)
         (tmp_path / "pipelines" / name / "state.json").write_bytes(state)
-    await _ingest_into("mine", [{"id": "1", "title": "Plan", "content": "Dropped text."}])
+    await _ingest_into("mine", MINE, [{"id": "1", "title": "Plan", "content": "Dropped text."}])
 
-    await drop_dlt_dataset("mine")
+    await drop_dlt_dataset(MINE)
 
     assert _text_on_disk(tmp_path, "Dropped text.") == []
     assert sorted(path.name for path in (tmp_path / "pipelines").iterdir()) == sorted(states)
@@ -213,6 +229,6 @@ async def test_dropping_applies_the_defaults_before_dlt_starts(tmp_path, monkeyp
 
     monkeypatch.setattr(dlt_pipeline, "get_dlt_pipelines_dir", spy)
 
-    await ingest.drop_dlt_dataset("mine")
+    await ingest.drop_dlt_dataset(MINE)
 
     assert seen == {TELEMETRY: "false"}

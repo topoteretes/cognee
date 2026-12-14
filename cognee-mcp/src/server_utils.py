@@ -284,7 +284,8 @@ class RecallState:
 
 
 def recall_items(results: Any) -> list[Any]:
-    """Count returned entries, not requested top_k, graph nodes, or system markers."""
+    """Count returned entries, not requested top_k, graph nodes, system markers, or
+    an ambiguous code name's candidates (a request to pick a node, not data)."""
     results = _unwrap_results(results)
     items = results if isinstance(results, list) else [results]
     return [
@@ -295,17 +296,33 @@ def recall_items(results: Any) -> list[Any]:
         and item != {}
         and item != []
         and _get_field(item, "_source", "source") != "system"
+        and not _is_ambiguous_code_entry(item)
     ]
 
 
+def _is_ambiguous_code_entry(item: Any) -> bool:
+    raw = _get_field(item, "raw")
+    return (
+        _get_field(item, "_source", "source") == "code"
+        and isinstance(raw, dict)
+        and bool(raw.get("seed_not_found"))
+        and raw.get("code") == "ambiguous"
+    )
+
+
 def recall_marker_state(results: Any) -> RecallState | None:
+    """The empty-state the results themselves carry: a failed build, else an
+    ambiguous code name, which asks the caller to pick a candidate."""
     results = _unwrap_results(results)
-    for item in results if isinstance(results, list) else [results]:
+    items = results if isinstance(results, list) else [results]
+    for item in items:
         if (
             _get_field(item, "_source", "source") == "system"
             and _get_field(item, "status") == "build_failed"
         ):
             return RecallState("build_failed")
+    if any(_is_ambiguous_code_entry(item) for item in items):
+        return RecallState("ambiguous")
     return None
 
 
@@ -385,6 +402,7 @@ def format_recall_results(
         summary = {
             "indexing": "still indexing — retry shortly",
             "build_failed": "memory indexing failed — check cognify_status",
+            "ambiguous": "name is ambiguous — pick a candidate",
             "none": "no matching memories",
         }.get(state.state, "no matching memories")
         if state.state == "indexing" and state.total is not None:

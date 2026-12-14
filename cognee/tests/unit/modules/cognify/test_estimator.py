@@ -7,6 +7,7 @@ against the real functions.
 """
 
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
@@ -239,6 +240,55 @@ async def test_code_items_are_routed_out_before_any_read(offline_estimator):
     assert skipped == 0
     assert skipped_dlt == 0
     assert skipped_code == 1
+
+
+@pytest.mark.asyncio
+async def test_each_data_item_is_cut_by_the_chunker_its_type_names(tmp_path, monkeypatch):
+    """A dry run cuts each document with the chunker cognify would use for it."""
+    from cognee.infrastructure.files.utils.local_path_safety import ALLOWED_LOCAL_FILE_ROOTS_ENV
+    from cognee.modules.chunking import chunker_registry
+    from cognee.modules.chunking.chunker_registry import register_chunker
+    from cognee.modules.cognify.config import get_cognify_config
+
+    class HeadingChunker(TextChunker):
+        chunker_id = "heading_chunker_estimator_test"
+
+    monkeypatch.setattr(chunker_registry, "registered_chunkers", {"TextChunker": TextChunker})
+    monkeypatch.setattr(chunker_registry, "chunkers_by_type", {})
+    monkeypatch.delenv("DEFAULT_CHUNKER", raising=False)
+    monkeypatch.delenv("CHUNKER_BY_TYPE", raising=False)
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(tmp_path))
+    get_cognify_config.cache_clear()
+    register_chunker("HeadingChunker", HeadingChunker, for_types=["text/markdown"])
+
+    def data_item(name: str, extension: str, original_mime_type: str):
+        path = tmp_path / f"{name}.{extension}"
+        path.write_text(f"# {name}\n\nRun by Adaeze Wren.\n", encoding="utf-8")
+        return SimpleNamespace(
+            id=uuid4(),
+            name=name,
+            extension=extension,
+            raw_data_location=str(path),
+            mime_type="text/plain",
+            original_mime_type=original_mime_type,
+            external_metadata={},
+            importance_weight=None,
+            system_metadata={},
+        )
+
+    try:
+        chunks, *_ = await estimator._chunks_from_data_items(
+            [data_item("handbook", "md", "text/markdown"), data_item("notes", "txt", "text/plain")],
+            chunker=TextChunker,
+            chunk_size=512,
+        )
+    finally:
+        get_cognify_config.cache_clear()
+
+    ids: dict[str, set[str]] = {}
+    for chunk in chunks:
+        ids.setdefault(chunk.is_part_of.name, set()).add(chunk.chunker_id)
+    assert ids == {"handbook": {HeadingChunker.chunker_id}, "notes": {TextChunker.chunker_id}}
 
 
 def test_estimate_chunks_reports_skipped_code_items(offline_estimator):

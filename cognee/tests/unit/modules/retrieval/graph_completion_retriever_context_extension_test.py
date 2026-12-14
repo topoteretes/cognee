@@ -2,17 +2,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge
+from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge, Node
 from cognee.modules.retrieval.graph_completion_context_extension_retriever import (
     GraphCompletionContextExtensionRetriever,
 )
 
 
+def _edge(source="n1", target="n2", text="mock edge"):
+    """A real edge: the conflict block reads its attributes and the ids of its nodes."""
+    return Edge(Node(source), Node(target), attributes={"edge_text": text})
+
+
 @pytest.fixture
 def mock_edge():
-    """Create a mock edge."""
-    edge = MagicMock(spec=Edge)
-    return edge
+    return _edge()
 
 
 @pytest.mark.asyncio
@@ -86,7 +89,7 @@ async def test_get_completion_without_context(mock_edge):
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
-            return_value=[[mock_edge]],
+            return_value=[mock_edge],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -144,10 +147,10 @@ async def test_get_completion_with_provided_context(mock_edge):
         mock_cache_config.return_value = mock_config
 
         context = await retriever.get_context_from_objects(
-            query="test query", retrieved_objects=[[mock_edge]]
+            query="test query", retrieved_objects=[mock_edge]
         )
         completion = await retriever.get_completion_from_context(
-            query="test query", retrieved_objects=[[mock_edge]], context=context
+            query="test query", retrieved_objects=[mock_edge], context=context
         )
 
     assert isinstance(completion, list)
@@ -169,7 +172,7 @@ async def test_get_completion_context_extension_rounds(mock_edge):
     retriever = GraphCompletionContextExtensionRetriever(context_extension_rounds=1)
 
     # Create a second edge for extension rounds
-    mock_edge2 = MagicMock(spec=Edge)
+    mock_edge2 = _edge("n3", "n4", "mock edge 2")
 
     with (
         patch(
@@ -179,7 +182,7 @@ async def test_get_completion_context_extension_rounds(mock_edge):
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
             new_callable=AsyncMock,
-            side_effect=[[[mock_edge]], [[mock_edge2]]],
+            side_effect=[[mock_edge], [mock_edge2]],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -309,7 +312,7 @@ async def test_get_completion_with_session(mock_edge):
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
             new_callable=AsyncMock,
-            side_effect=[[[mock_edge]], [[mock_edge]]],
+            side_effect=[[mock_edge], [mock_edge]],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -380,7 +383,7 @@ async def test_get_completion_with_response_model(mock_edge):
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
             new_callable=AsyncMock,
-            side_effect=[[[mock_edge]], [[mock_edge]]],
+            side_effect=[[mock_edge], [mock_edge]],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -439,7 +442,7 @@ async def test_get_completion_with_session_no_user_id(mock_edge):
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
             new_callable=AsyncMock,
-            side_effect=[[[mock_edge]], [[mock_edge]]],
+            side_effect=[[mock_edge], [mock_edge]],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -501,7 +504,7 @@ async def test_get_completion_zero_extension_rounds(mock_edge):
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
             new_callable=AsyncMock,
-            side_effect=[[[mock_edge]], [[mock_edge]]],
+            side_effect=[[mock_edge], [mock_edge]],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -640,7 +643,7 @@ async def test_get_completion_batch_queries_context_extension_rounds(mock_edge):
     retriever = GraphCompletionContextExtensionRetriever(context_extension_rounds=1)
 
     # Create a second edge for extension rounds
-    mock_edge2 = MagicMock(spec=Edge)
+    mock_edge2 = _edge("n5", "n6", "mock edge 3")
 
     with (
         patch(
@@ -893,7 +896,7 @@ async def test_get_completion_batch_queries_duplicate_queries(mock_edge):
     retriever = GraphCompletionContextExtensionRetriever(context_extension_rounds=1)
 
     # Create a second edge for extension rounds
-    mock_edge2 = MagicMock(spec=Edge)
+    mock_edge2 = _edge("n7", "n8", "mock edge 4")
 
     with (
         patch(
@@ -903,7 +906,7 @@ async def test_get_completion_batch_queries_duplicate_queries(mock_edge):
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
             new_callable=AsyncMock,
-            side_effect=[[[mock_edge], [mock_edge]], [[mock_edge2], [mock_edge2]]],
+            side_effect=[[[mock_edge], [mock_edge]], [mock_edge2]],  # 2 queries, then 1 collapsed
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",

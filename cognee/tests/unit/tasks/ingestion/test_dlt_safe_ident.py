@@ -12,6 +12,7 @@ a schema every Postgres database already holds (SDK-1466).
 import importlib
 import re
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -19,6 +20,8 @@ from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR, PIPELINE_SCOP
 from cognee.tasks.ingestion.exceptions.exceptions import InvalidDLTArgumentError
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
+
+DATASET_ID = uuid4()
 
 
 @pytest.fixture
@@ -123,7 +126,7 @@ def test_an_empty_name_is_refused():
 
 @pytest.mark.asyncio
 async def test_a_pg_dataset_stages_under_the_prefixed_name(tmp_path, sqlite_staging):
-    """The staging database and the dlt dataset agree on the prefixed name.
+    """The dlt dataset inside the staging database takes the prefixed name.
 
     Runs the real dlt pipeline on SQLite, where a ``pg_`` schema would have
     worked, to prove the rename applies on every destination.
@@ -137,13 +140,14 @@ async def test_a_pg_dataset_stages_under_the_prefixed_name(tmp_path, sqlite_stag
     rows = await ingest.ingest_dlt_source(
         orders(),
         "PG Sales",
+        DATASET_ID,
         primary_key="id",
         write_disposition="merge",
         max_rows_per_table=0,
     )
 
     assert sqlite_staging == {
-        "dlt_db_name": "dlt_database_d_pg_sales",
+        "dlt_db_name": f"dlt_database_{DATASET_ID.hex}",
         "dataset_name": "d_pg_sales",
     }
     assert len(rows) == 1
@@ -196,6 +200,7 @@ async def test_an_existing_pg_dataset_keeps_every_document_through_the_rename(
         rows = await ingest.ingest_dlt_source(
             make_source(),
             "pg_sales",
+            DATASET_ID,
             primary_key="id",
             write_disposition="merge",
             max_rows_per_table=0,
