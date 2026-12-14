@@ -183,8 +183,9 @@ When the app is uninstalled (`app_uninstalled`), the connection is revoked and, 
 Developer Policy asks, the workspace's data is deleted 14 days later: the documents the
 connector synced into the workspace's dataset (every owner's copy, a previous owner's who
 disconnected keeping it included; a dataset is removed only when that leaves it empty, so
-anything else in a dataset of that name stays), its dlt
-staging database, state and completed load packages (`drop_dlt_dataset`), and every member's
+anything else in a dataset of that name stays), the dlt
+staging database, state and completed load packages of each dataset the connector synced into
+(`drop_dlt_dataset`; a dataset of that name holding none of its documents keeps its own), and every member's
 "Remember this" and `@cognee remember` items from that workspace
 (`sync.forget_uninstalled_workspaces`, run by the same in-process worker as the sync tick, every
 60 seconds, also with `SLACK_HISTORY_SYNC_ENABLED=false`; a host with its own scheduler calls it).
@@ -418,6 +419,8 @@ brings everything back as of the last sync. This is SDK-910, for every connector
 is accepted (Goran, 2026-11-10): take a message out from Slack (below) or deselect its channel.
 A disconnect with `delete_data=true` deletes the dlt staging copy with the dataset (the staged
 rows, the sync state and the load packages), so connecting again starts from an empty walk.
+While any other load runs into that dataset (a CSV its owner is remembering into it), the
+deletion waits for it to finish.
 
 **Taking a message out of memory (Goran, 2026-11-10).** *Forget this* or `@cognee forget` on a
 message of a synced channel, by its author or by the cognee user who connected the workspace,

@@ -553,7 +553,7 @@ async def test_failing_first_lessons_do_not_fail_the_indexing_of_the_repository(
     async def failing(files):
         raise RuntimeError("LLM down")
 
-    async def not_a_cluster(ctx, batch_size):
+    async def not_a_cluster(ctx, batch_size, index_vectors):
         return False
 
     async def loaded(**kwargs):

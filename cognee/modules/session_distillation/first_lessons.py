@@ -404,9 +404,9 @@ async def _first_lessons_in_background(repo_row, dataset, user) -> None:
 def start_first_lessons(repo_row, dataset, user) -> asyncio.Task | None:
     """Start the first lessons of a repository that was just indexed, in the background.
 
-    Both routes that index a repository call it: the cognify CODE_REPO task and
-    ``remember(content_type="code")`` (``refresh_dataset_code_graph``). Returns the
-    task, or None when there is no dataset or coding distillation is off.
+    The cognify CODE_REPO task calls it, which also builds the repositories that
+    ``remember(content_type="code")`` adds. Returns the task, or None when there is
+    no dataset or coding distillation is off.
     """
     if dataset is None or not coding_distillation_enabled():
         return None

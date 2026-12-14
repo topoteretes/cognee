@@ -326,8 +326,8 @@ session id as its source.
   a verdict that depends on the checkout can be reversed. When a later judgement passes
   it, only that lesson is cognified again, and it is marked `passed` once that succeeded.
 
-**First lessons.** When a repository is indexed, by the cognify task of its `code_repo` row
-or by `remember(content_type="code")` (the route the plugins use), it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
+**First lessons.** When the cognify task of a `code_repo` row indexes a repository,
+including a repository that `remember(content_type="code")` adds (the route the plugins use), it gets lessons written by an LLM from its own guidance files (`first_lessons.py`): the
 first 20 per repository, in the writer's order, that pass the gate. The copy test does not
 apply to them.
 

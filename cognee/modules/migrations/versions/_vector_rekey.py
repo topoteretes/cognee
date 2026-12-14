@@ -22,6 +22,13 @@ from cognee.shared.rate_limiting import embedding_batch_slot
 logger = logging.getLogger(__name__)
 
 
+# Matches PGVectorAdapter.QUERY_BATCH_SIZE (1000) to stay well below asyncpg's
+# 32,767 bound-argument cap per query. Defined here rather than imported from
+# PGVectorAdapter so optional postgres/asyncpg packages are never imported by
+# migration helpers.
+PGVECTOR_QUERY_BATCH_SIZE = 1000
+
+
 async def index_data_points_batched(
     vector_engine, index_name: str, index_property_name: str, data_points: list
 ) -> None:
@@ -152,6 +159,9 @@ async def rekey_pgvector(vector_engine, collection: str, id_map: dict) -> None:
     deleted instead of moved (the surviving row is equivalent), so re-runs and
     pre-existing new-scheme rows never raise a duplicate-key error.
     """
+    if not id_map:
+        return
+
     from sqlalchemy import delete, select, update
 
     from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
@@ -163,19 +173,23 @@ async def rekey_pgvector(vector_engine, collection: str, id_map: dict) -> None:
 
     async with vector_engine.get_async_session() as session:
         old_ids = [str(old_id) for old_id in id_map]
-        new_ids = [str(new_id) for new_id in id_map.values()]
+        new_ids = list(dict.fromkeys(str(new_id) for new_id in id_map.values()))
 
-        existing_new = {
-            str(row_id)
-            for row_id in (
-                await session.execute(select(table.c.id).where(table.c.id.in_(new_ids)))
-            ).scalars()
-        }
-        rows = (
-            await session.execute(
-                select(table.c.id, table.c.payload).where(table.c.id.in_(old_ids))
+        # Chunked lookups: one IN(...) per PGVECTOR_QUERY_BATCH_SIZE ids, so the
+        # bound-argument count never approaches asyncpg's 32,767 per-query cap.
+        existing_new: set[str] = set()
+        for start in range(0, len(new_ids), PGVECTOR_QUERY_BATCH_SIZE):
+            batch = new_ids[start : start + PGVECTOR_QUERY_BATCH_SIZE]
+            result = await session.execute(select(table.c.id).where(table.c.id.in_(batch)))
+            existing_new.update(str(row_id) for row_id in result.scalars())
+
+        rows = []
+        for start in range(0, len(old_ids), PGVECTOR_QUERY_BATCH_SIZE):
+            batch = old_ids[start : start + PGVECTOR_QUERY_BATCH_SIZE]
+            result = await session.execute(
+                select(table.c.id, table.c.payload).where(table.c.id.in_(batch))
             )
-        ).all()
+            rows.extend(result.all())
 
         for row in rows:
             new_id = str(id_map[str(row.id)])
