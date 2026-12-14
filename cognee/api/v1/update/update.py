@@ -127,9 +127,12 @@ async def update(
                  external_metadata and node_set of a DataItem, keep their stored values
                  when not passed; an explicit empty value (node_set=[], label="",
                  external_metadata={}) clears them; a value replaces them (the call's
-                 and the item's node_set together, as on add). Passing any of them runs
-                 the full rebuild, since the chunk-level path does not touch document
-                 metadata.
+                 and the item's node_set together, as on add). A node set equal to
+                 the stored one (compared as a set: order and repeats do not count)
+                 changes nothing, so the chunk-level path still runs. A different node
+                 set, a label or external_metadata runs the full rebuild
+                 (``unsupported_metadata``), since the chunk-level path does not touch
+                 document metadata.
         vector_db_config: Optional configuration for vector database (for custom setups).
                  Chunk-level incremental updates do not support per-call config
                  forwarding: when provided, the update runs full ingestion
@@ -289,7 +292,6 @@ async def update(
     fallback = _full_rebuild_reason(
         chunk_level_diff,
         data,
-        node_set,
         graph_model,
         custom_prompt,
         vector_db_config,
@@ -448,7 +450,6 @@ async def update(
 def _full_rebuild_reason(
     chunk_level_diff: bool,
     data,
-    node_set,
     graph_model,
     custom_prompt,
     vector_db_config,
@@ -458,7 +459,9 @@ def _full_rebuild_reason(
 
     Returns the reason and a sentence for the caller, or None when the
     chunk-level path may be attempted. Each cause is a limitation of the
-    chunk-level engine: it reconciles chunks, not document metadata; the
+    chunk-level engine: it reconciles chunks, not document metadata (a node
+    set is compared with the stored one by the engine itself, which refuses a
+    different one); the
     baseline does not persist the model or prompt that produced its graph, so
     a different one applied to fresh chunks only would mix extraction schemas
     inside one document; and it resolves its stores through the dataset
@@ -470,14 +473,12 @@ def _full_rebuild_reason(
     if not chunk_level_diff:
         return RefusalReason.DISABLED, "chunk_level_diff=False was requested"
 
-    data_item_changes_metadata = isinstance(data, DataItem) and (
-        data.label is not None or data.external_metadata is not None or data.node_set is not None
-    )
-    # node_set=[] is a request to clear the stored node set, so it counts as a change.
-    if node_set is not None or data_item_changes_metadata:
+    if isinstance(data, DataItem) and (
+        data.label is not None or data.external_metadata is not None
+    ):
         return (
             RefusalReason.UNSUPPORTED_METADATA,
-            "chunk-level update does not reconcile node_set or document metadata",
+            "chunk-level update does not reconcile a document's label or external_metadata",
         )
     if graph_model is not KnowledgeGraph or custom_prompt is not None:
         return (

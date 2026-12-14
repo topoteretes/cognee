@@ -834,7 +834,7 @@ async def test_fresh_chunks_are_extracted_in_bounded_batches(monkeypatch):
     }
 
     await incremental._write_and_publish(
-        bundle, uuid4(), SimpleNamespace(id=uuid4()), None, None, None, None, uuid4(), TextChunker
+        bundle, uuid4(), SimpleNamespace(id=uuid4()), None, None, None, uuid4(), TextChunker
     )
 
     assert batches == [3, 3, 1], f"expected bounded batches of 3, got {batches}"

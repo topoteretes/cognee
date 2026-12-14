@@ -77,7 +77,6 @@ async def test_fresh_chunks_reach_extraction_with_document_membership(monkeypatc
         document.id,
         SimpleNamespace(id=uuid4()),
         SimpleNamespace(id=uuid4()),
-        None,
         object,
         None,
         uuid4(),
@@ -101,3 +100,88 @@ def test_repositioned_chunks_keep_document_membership(tagged):
     assert chunk.source_node_set == document.source_node_set
     assert chunk.id == chunk_id
     assert chunk.chunk_index == 7
+
+
+def _stored(node_set, column=...):
+    """A Data row as ingestion stores it: the names in external_metadata, and
+    the same names as JSON text in the node_set column (or ``column``)."""
+    import json
+
+    if column is ...:
+        column = json.dumps(node_set) if node_set else None
+    return SimpleNamespace(
+        node_set=column, external_metadata={"node_set": node_set} if node_set else {}
+    )
+
+
+@pytest.mark.parametrize(
+    "stored, item_node_set, node_set",
+    [
+        (["a"], None, None),  # nothing requested keeps the stored node set
+        (["a"], None, ["a"]),
+        (["a", "b"], None, ["b", "a"]),  # compared as sets: order does not count
+        (["a", "b"], None, ["a", "b", "a"]),  # nor do repeats
+        (None, None, []),  # clearing a node set the document does not have
+        (["a", "b"], ["b"], ["a"]),  # the call's and the item's count together
+        (["a"], ["a"], None),
+        (["a"], [], ["a"]),
+        (["team "], None, ["team "]),  # a stored spelling, requested as stored
+    ],
+)
+def test_the_stored_node_set_requested_again_is_not_a_change(stored, item_node_set, node_set):
+    from cognee.tasks.ingestion.data_item import DataItem
+
+    data = "new" if item_node_set is None else DataItem(data="new", node_set=item_node_set)
+    incremental._require_node_set_unchanged(_stored(stored), data, node_set)
+
+
+@pytest.mark.parametrize(
+    "stored, item_node_set, node_set",
+    [
+        (["a"], None, ["a", "b"]),  # adds a node set
+        (["a", "b"], None, ["a"]),  # drops one
+        (["a"], None, ["b"]),
+        (["a"], None, []),  # an explicit empty list clears
+        (["a"], [], None),
+        (None, None, ["a"]),
+        (["a"], ["b"], ["a"]),
+        (["team "], None, ["team"]),  # another spelling is another node set
+        (["team"], None, ["team "]),
+        (["Team"], None, ["team"]),
+    ],
+)
+def test_a_different_node_set_is_refused_as_unsupported_metadata(stored, item_node_set, node_set):
+    from cognee.tasks.ingestion.data_item import DataItem
+
+    data = "new" if item_node_set is None else DataItem(data="new", node_set=item_node_set)
+    with pytest.raises(incremental.IncrementalUpdateNotPossible) as raised:
+        incremental._require_node_set_unchanged(_stored(stored), data, node_set)
+    assert raised.value.reason is incremental.RefusalReason.UNSUPPORTED_METADATA
+    # The caller may hold write access without read access.
+    assert not any(repr(name) in str(raised.value) for name in stored or [])
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _stored(["a"], column='["b"]'),  # the column names another membership
+        _stored(["a"], column=None),
+        _stored(None, column='["a"]'),
+        SimpleNamespace(node_set='["a"]', external_metadata=None),
+        SimpleNamespace(node_set='["a"]', external_metadata={"node_set": "a"}),
+    ],
+)
+def test_a_row_whose_two_node_set_copies_disagree_is_rebuilt(row):
+    """Fresh chunks are tagged from external_metadata, readers filter on the
+    column: when they differ, neither is a membership to compare the request with."""
+    with pytest.raises(incremental.IncrementalUpdateNotPossible) as raised:
+        incremental._require_node_set_unchanged(row, "new", ["a"])
+    assert raised.value.reason is incremental.RefusalReason.UNSUPPORTED_METADATA
+
+
+def test_a_node_set_that_is_not_a_list_of_names_is_an_error_not_a_refusal():
+    """A bare string would otherwise compare equal to its own letters."""
+    from cognee.modules.engine.models.node_set import InvalidNodeSetError
+
+    with pytest.raises(InvalidNodeSetError):
+        incremental._require_node_set_unchanged(_stored(["a"]), "new", "a")

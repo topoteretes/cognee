@@ -1,7 +1,7 @@
 """ingest_data must actually write the call+item node_set union, not just
 compute it: this exercises the real store_data_to_dataset path (the same
 throwaway-SQLite harness as test_ingest_route_stamp_on_change.py), so a
-regression that computes _union_node_sets correctly but forgets to wire it
+regression that computes union_node_sets correctly but forgets to wire it
 into Data.node_set / external_metadata still gets caught.
 """
 
