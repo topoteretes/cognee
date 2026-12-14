@@ -1,22 +1,29 @@
-"""DefaultUrlCrawler's default (non-Playwright) fetch connects only to checked addresses.
+"""DefaultUrlCrawler's default (non-Playwright) fetch connects only to checked addresses,
+or, when configured, only through the explicit egress proxy.
 
 DNS is faked through the resolver the SSRF check uses, and TCP through httpcore's
 network backend, so the test sees every address a connection is opened to.
 """
 
 import ipaddress
+import ssl
 
 import httpcore
+import httpx
 import pytest
 
 from cognee.tasks.web_scraper import default_url_crawler as crawler_module
+from cognee.tasks.web_scraper import public_http_transport
 from cognee.tasks.web_scraper import ssrf_protection as ssrf
 from cognee.tasks.web_scraper.default_url_crawler import DefaultUrlCrawler
+from cognee.tasks.web_scraper.public_http_transport import PublicHTTPTransport
+from cognee.tasks.web_scraper.ssrf_protection import SSRFProtectionError
 
 PUBLIC_IP = ipaddress.ip_address("93.184.216.34")
 INTERNAL_IP = ipaddress.ip_address("10.0.0.1")
 URL = "http://public.example/page"
 PAGE = b"<html><body>public page</body></html>"
+PROXY = "http://10.1.2.3:3128"
 
 
 class Stream(httpcore.AsyncNetworkStream):
@@ -26,7 +33,8 @@ class Stream(httpcore.AsyncNetworkStream):
         self.response = b""
 
     async def write(self, buffer, timeout=None):
-        if buffer.startswith(b"GET /robots.txt "):
+        # Origin-form ("GET /robots.txt") or, through a proxy, absolute-form.
+        if b"/robots.txt " in buffer.split(b"\r\n", 1)[0]:
             self.response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
         else:
             self.response = (
@@ -119,3 +127,55 @@ async def test_environment_proxy_is_not_used(network, monkeypatch):
 
     assert results[URL] == PAGE.decode()
     assert set(connects) == {str(PUBLIC_IP)}
+
+
+@pytest.mark.asyncio
+async def test_configured_proxy_carries_every_fetch(network, monkeypatch):
+    monkeypatch.setenv("WEB_SCRAPER_PROXY_URL", PROXY)
+    answers, connects, _ = network
+    answers.append([PUBLIC_IP])
+    crawler = _crawler()
+    try:
+        results = await crawler.fetch_urls(URL)
+    finally:
+        await crawler.close()
+
+    assert results[URL] == PAGE.decode()
+    assert connects and set(connects) == {"10.1.2.3"}
+
+
+@pytest.mark.asyncio
+async def test_proxy_still_refuses_a_destination_seen_as_internal(network):
+    _, connects, _ = network
+    async with httpx.AsyncClient(transport=PublicHTTPTransport(proxy_url=PROXY)) as client:
+        with pytest.raises(SSRFProtectionError):
+            await client.get("http://127.0.0.1/private")
+
+    assert connects == []
+
+
+@pytest.mark.asyncio
+async def test_browser_requests_use_the_configured_proxy(network):
+    answers, connects, _ = network
+    answers.append([PUBLIC_IP])
+    async with await crawler_module._browser_http_client(5, PROXY) as client:
+        assert (await client.get(URL)).content == PAGE
+
+    assert connects == ["10.1.2.3"]
+
+
+def test_ca_bundle_is_trusted_and_verification_stays_on(monkeypatch):
+    contexts = []
+    real_create_default_context = ssl.create_default_context
+
+    def create_default_context(cafile=None):
+        context = real_create_default_context()
+        contexts.append((cafile, context))
+        return context
+
+    monkeypatch.setattr(public_http_transport.ssl, "create_default_context", create_default_context)
+    PublicHTTPTransport(ca_bundle="/etc/company/ca.pem")
+
+    ((cafile, context),) = contexts
+    assert cafile == "/etc/company/ca.pem"
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED

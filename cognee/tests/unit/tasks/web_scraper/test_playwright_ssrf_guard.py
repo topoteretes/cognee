@@ -233,7 +233,7 @@ class FakePlaywright:
 def fake_playwright(monkeypatch) -> FakePlaywright:
     fake = FakePlaywright()
 
-    async def browser_http_client(timeout: float) -> httpx.AsyncClient:
+    async def browser_http_client(timeout: float, proxy_url=None, ca_bundle=None):
         return httpx.AsyncClient(
             transport=httpx.MockTransport(fake.serve),
             follow_redirects=True,
