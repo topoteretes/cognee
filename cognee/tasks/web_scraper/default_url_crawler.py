@@ -206,11 +206,15 @@ class DefaultUrlCrawler:
         self._last_request_time_per_domain: dict[str, float] = {}
         self._robots_cache: dict[str, RobotsTxtCache] = {}
         self._client: httpx.AsyncClient | None = None
+        # fetch_urls runs its URLs concurrently; one of them creates the client.
+        self._client_lock = asyncio.Lock()
         self._robots_lock = asyncio.Lock()
 
     async def _ensure_client(self):
         """Initialize the HTTP client if not already created."""
-        if self._client is None:
+        async with self._client_lock:
+            if self._client is not None:
+                return
             # Every connection goes to an address PublicHTTPTransport checked when it
             # opened it, so a host that resolves differently after fetch_urls' check
             # (DNS rebinding) cannot reach an internal address. Environment proxies

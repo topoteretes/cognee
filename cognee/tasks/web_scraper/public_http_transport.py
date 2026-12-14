@@ -79,12 +79,19 @@ class PublicHTTPTransport(httpx.AsyncHTTPTransport):
             proxy resolves and connects and must enforce the destination policy.
             Each request URL is still checked here first.
         ca_bundle: PEM file of certificate authorities to trust, e.g. for a proxy
-            that re-signs TLS. Certificate and hostname verification stay on.
+            that re-signs TLS. It also verifies an ``https://`` proxy's own
+            certificate. Certificate and hostname verification stay on.
     """
 
     def __init__(self, *, proxy_url: str | None = None, ca_bundle: str | None = None):
-        verify = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else True
-        super().__init__(trust_env=False, proxy=proxy_url, verify=verify)
+        ssl_context = ssl.create_default_context(cafile=ca_bundle) if ca_bundle else None
+        proxy = None
+        if proxy_url is not None:
+            # httpcore takes a TLS context for the proxy connection only for an
+            # https:// proxy.
+            proxy_tls = httpx.URL(proxy_url).scheme == "https"
+            proxy = httpx.Proxy(proxy_url, ssl_context=ssl_context if proxy_tls else None)
+        super().__init__(trust_env=False, proxy=proxy, verify=ssl_context or True)
         self._proxy_url = proxy_url
         if proxy_url is None:
             # HTTPX does not expose httpcore's network_backend argument. Keep its SSL

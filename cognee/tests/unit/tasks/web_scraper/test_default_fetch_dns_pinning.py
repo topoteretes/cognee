@@ -179,3 +179,46 @@ def test_ca_bundle_is_trusted_and_verification_stays_on(monkeypatch):
     ((cafile, context),) = contexts
     assert cafile == "/etc/company/ca.pem"
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+
+
+@pytest.mark.asyncio
+async def test_concurrent_fetches_share_one_client(network, monkeypatch):
+    # Without protego no robots.txt lock serializes the first requests.
+    monkeypatch.setattr(crawler_module, "Protego", None)
+    answers, _, _ = network
+    answers.append([PUBLIC_IP])
+    transports = []
+
+    def transport(**kwargs):
+        transports.append(PublicHTTPTransport(**kwargs))
+        return transports[-1]
+
+    monkeypatch.setattr(crawler_module, "PublicHTTPTransport", transport)
+    urls = [f"http://public.example/page{i}" for i in range(5)]
+    crawler = DefaultUrlCrawler(concurrency=5, crawl_delay=0, max_retries=0)
+    try:
+        results = await crawler.fetch_urls(urls)
+    finally:
+        await crawler.close()
+
+    assert all(results[url] == PAGE.decode() for url in urls)
+    assert len(transports) == 1
+
+
+@pytest.mark.parametrize(
+    ("proxy_url", "verifies_proxy"),
+    [("https://proxy.example:3128", True), ("http://proxy.example:3128", False)],
+)
+def test_ca_bundle_also_verifies_an_https_proxy(monkeypatch, proxy_url, verifies_proxy):
+    contexts = []
+    real_create_default_context = ssl.create_default_context
+
+    def create_default_context(cafile=None):
+        contexts.append(real_create_default_context())
+        return contexts[-1]
+
+    monkeypatch.setattr(public_http_transport.ssl, "create_default_context", create_default_context)
+    transport = PublicHTTPTransport(proxy_url=proxy_url, ca_bundle="/etc/company/ca.pem")
+
+    bundle_context = contexts[0]
+    assert (transport._pool._proxy_ssl_context is bundle_context) is verifies_proxy
