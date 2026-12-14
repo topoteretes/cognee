@@ -40,12 +40,13 @@ Build memory for Agents and query from any client that speaks MCP – in your t
 - Multiple transports – choose Streamable HTTP --transport http (recommended for web deployments), SSE --transport sse (real‑time streaming), or stdio (classic pipe, default)
 - **Cloud Mode** – connect to [Cognee Cloud](https://www.cognee.ai) via `--serve-url` or `COGNEE_SERVICE_URL` env var (see [Connection Modes](#-connection-modes))
 - **API Mode** – connect to an already running Cognee FastAPI server (see [Connection Modes](#-connection-modes))
-- **Minimal Memory API** – exposes only `remember`, `recall`, and `forget` for agent memory workflows
+- **Focused Memory API** – `remember`, `recall`, and `forget` for agent memory workflows
+- **Sessions, like the Claude Code plugin** – start a session, store each turn, rate answers and `improve` the session into the graph (see [Sessions](#sessions-the-claude-code-plugins-memory-loop))
 - Integrated logging – all actions written to a rotating file (see get_log_file_location()) and mirrored to console in dev
 - Session-aware memory – store fast session cache entries or permanent graph memory through one `remember` tool
 - Focused recall – query memory through one `recall` tool with optional session and search controls
 - **Code graph search** – inspect indexed symbols, dependencies, architecture, and change impact with `code_search`
-- Simple deletion – remove one data item, a dataset, or all owned memory through one `forget` tool
+- Simple deletion – remove one data item, a dataset, one session, or all owned memory through one `forget` tool
 
 Please refer to our documentation [here](https://docs.cognee.ai/how-to-guides/deployment/mcp) for further information.
 
@@ -515,7 +516,7 @@ docker run \
 - `API_TOKEN`: Authentication token (optional, required if API has authentication enabled)
 
 **API Mode behavior:**
-The MCP server intentionally exposes only the memory API: `remember`, `recall`, and `forget` (plus the unadvertised `cognify_status` progress check and `improve`).
+The MCP server exposes the memory API (`remember`, `recall`, `forget`), the session tools the Claude Code plugin's loop needs (`create_session`, `remember_turn`, `add_feedback`, `improve`, `list_sessions`, `get_session`), `list_datasets`, `code_search`, and the `cognify_status` progress check.
 In API mode these tools call the Cognee API server endpoints directly. Operational helpers such as
 `cognify`, `search`, `list_data`, `delete`, `prune`, and document retrieval helpers are
 kept internal and are not exposed as MCP tools.
@@ -527,13 +528,42 @@ The MCP server exposes its functionality through tools. Call them from any MCP c
 
 ### Available Tools
 
-The MCP server exposes five tools (three memory tools pinned in `tools/list`, plus `cognify_status` and `improve`):
+The MCP server exposes twelve tools. Seven are pinned in `tools/list` (the memory tools, `code_search`, and the per-turn session loop: `create_session`, `remember_turn`, `improve`); `add_feedback`, `list_sessions`, `get_session`, `list_datasets` and `cognify_status` are found through `search_tools` and stay callable by name:
 
 - **remember**: Store data in memory. Pass `data` for text, or `filename` + `content_base64` to ingest an uploaded file (up to 10 MB). With `session_id`: fast session cache (text only). Without `session_id`: permanent graph memory
 - **recall**: Search memory with auto-routing. Searches session cache first when `session_id` is provided, then falls through to the permanent graph. `only_context=True` returns the retrieved context instead of the answer. `retriever_specific_config` passes retriever options such as `max_subqueries` for `HYBRID_COMPLETION_DECOMPOSITION`; see [Recall defaults](#recall-defaults) for server-side defaults
-- **forget**: Delete memory by dataset name or id, a single data item by `data_id` (paired with its `dataset_id`, both shown by `recall` with `include_references=True`), or delete all owned memory with `everything=True`
+- **forget**: Delete memory by dataset name or id, a single data item by `data_id` (paired with its `dataset_id`, both shown by `recall` with `include_references=True`), one session with `session_id`, or delete all owned memory with `everything=True`
 - **cognify_status**: Check the progress of background ingestion started by `remember(background=True)`. Unadvertised by default; discoverable via `search_tools` and callable by name
-- **improve**: Run the improve loop over a dataset and report each stage. With `session_ids` it writes those sessions into the graph. Pass `dataset_id` for a dataset shared with you, since a name resolves only among the datasets you own. With `run_in_background=True` it returns at once and the run goes on; its outcome is then only in the log. Unadvertised by default; discoverable via `search_tools` and callable by name
+- **improve**: Run the improve loop over a dataset and report each stage. With `session_ids` it writes those sessions into the graph: their Q&A turns, and lessons distilled from them and from the comments `add_feedback` stored. Without a dataset, sessions are improved in the dataset they belong to. Pass `dataset_id` for a dataset shared with you, since a name resolves only among the datasets you own. With `run_in_background=True` it returns at once and the run goes on; its outcome is then only in the log
+- **create_session**: Start a session for the conversation and return its `session_id` (prefixed with the client's name, e.g. `cursor_vscode_<id>`). Nothing is stored until the first turn
+- **remember_turn**: Store one turn (the user's `question` and the agent's `answer`, optional `context`) in a session, and return its `qa_id`
+- **add_feedback**: Rate one answer of a session by its `qa_id`: a score from 1 to 5 and a comment, which is what `improve` learns from. Unadvertised by default
+- **list_sessions**: List sessions by last activity (`time_range` 24h, 7d, 30d or all; optional `status`). Sessions of your agents (the Claude Code plugin's on Cognee Cloud) and of datasets shared with you are listed read-only. Unadvertised by default
+- **get_session**: Read a session's latest turns with their `qa_id`s and ratings. Unadvertised by default
+- **list_datasets**: List the datasets the caller can read, with names and ids. Unadvertised by default
+
+### Sessions (the Claude Code plugin's memory loop)
+
+The [Cognee Claude Code plugin](https://github.com/topoteretes/cognee-integrations/tree/main/integrations/claude-code) keeps one session per coding session: it stores every turn and runs `improve` over the session, so the conversation becomes permanent graph memory. The session tools give any MCP client the same loop for question/answer turns, over the same API (`POST /api/v1/remember/entry`, `/api/v1/sessions`, `POST /api/v1/improve`). The plugin also captures every tool call as a trace step; there is no MCP tool for that.
+
+```python
+create_session()
+# -> Created session 'cursor_vscode_3f9c0a1b2d4e5f60'. ...
+remember_turn(session_id="cursor_vscode_3f9c0a1b2d4e5f60",
+              question="Which database do we use?", answer="Postgres, through Neon.")
+# -> Stored the turn in session '...' (dataset 'cursor_vscode_memory', qa_id=8db1e2af-...).
+add_feedback(session_id="cursor_vscode_3f9c0a1b2d4e5f60", qa_id="8db1e2af-...",
+             score=5, comment="right, and it named the provider")
+improve(session_ids="cursor_vscode_3f9c0a1b2d4e5f60", run_in_background=True)
+```
+
+- **Lookups go without the session**: use `recall(query)` without `session_id` for knowledge lookups during a conversation. With a `session_id`, recall answers from any stored turn that shares a word with the query instead of the graph, and an answer it writes is stored in the session as a turn (binding a new session to the dataset that answered).
+- **A session belongs to one dataset**: the dataset of its first write (by default the client's [agent-scoped dataset](#agent-scoping-per-client-default-datasets)). `remember_turn` without `dataset_name` adds to the session's own dataset, and one that names another dataset is refused before anything is written. `improve(session_ids=...)` without a dataset runs in the sessions' dataset.
+- **Your sessions, and the others you can see**: session reads show every session you may read, including your agents' (on Cognee Cloud the Claude Code plugin writes as an agent of yours) and those in datasets shared with you. Writes only ever reach your own, so the tools refuse to continue, rate, delete or improve another identity's session instead of silently starting a second session under the same id; `list_sessions` and `get_session` mark them read-only.
+- **Ratings**: the score and comment are stored on the turn; rating an answer again replaces both. `improve`'s lesson distillation reads the comment. The score moves graph weights only for answers `recall` generated in the session (they record the graph elements they used), and those weights affect ranking only when the server sets `DEFAULT_FEEDBACK_INFLUENCE` above 0.
+- **When to improve**: chat clients get no end-of-conversation event, so call `improve(session_ids=..., run_in_background=True)` every few turns as well as at the end.
+- **Deleting**: `forget(session_id=...)` removes one of your sessions: its turns, tool calls and session context. Lessons `improve` already made from it stay in the graph.
+- **Cloud mode**: typed turns and ratings go through the SDK to the remote instance, and the session reads go to the same instance over HTTP with the serve key, never to a local store.
 
 ### Recall result summaries
 
@@ -627,7 +657,8 @@ turn off session recall for that caller.
 Advertising every tool up front costs agent context and hurts tool-selection accuracy, so by default the server pins a small set in `tools/list` and makes the rest discoverable through FastMCP's built-in `search_tools`. **Unadvertised tools stay callable by name.**
 
 ```bash
-COGNEE_MCP_TOOL_MODE=default   # pinned: remember, recall, forget
+COGNEE_MCP_TOOL_MODE=default   # pinned: remember, recall, forget, code_search,
+                               #         create_session, remember_turn, improve
 COGNEE_MCP_TOOL_MODE=minimal   # pinned: remember, recall, forget
 COGNEE_MCP_TOOL_MODE=all       # no search transform; advertise every tool
 ```
@@ -644,7 +675,13 @@ Search works well on natural-language queries. Every phrasing below returns its 
 |---|---|
 | "is my background ingestion finished?" | `cognify_status` |
 | "check the progress of a pipeline job" | `cognify_status` |
-| "write my session into the graph" | `improve` |
+| "list my recent sessions" | `list_sessions` |
+| "which conversations did I have this week" | `list_sessions` |
+| "show my chat history" | `list_sessions` |
+| "show the turns stored in a session" | `get_session` |
+| "what datasets do I have" | `list_datasets` |
+| "rate an answer" | `add_feedback` |
+| "the user says the answer was wrong" | `add_feedback` |
 
 The one thing to know when **adding** a tool: matching is purely lexical. FastMCP's BM25 tokenizer does no stemming and drops tools that score zero, so a query shares no credit with a word it doesn't literally contain. Multi-word queries paper over this (they usually contain some matching token), which is why the table above passes, but terse queries won't.
 
@@ -654,7 +691,7 @@ So: **write descriptions in the words an agent would use, including both singula
 
 By default, each MCP client gets its own auto-named dataset (e.g. Cursor → `cursor_vscode_memory`, Claude Code → `claude_code_memory`) so different agents don't share memory unintentionally. The dataset is created on demand the first time a client writes to it.
 
-`remember`, `cognify_status` and `improve` route to the agent-scoped dataset when `dataset_name` is omitted (the internal `cognify` helper, which is not exposed as a tool, does the same). Pass `dataset_name` explicitly to override (e.g. `dataset_name="main_dataset"` still works).
+`remember`, `remember_turn`, `cognify_status` and `improve` route to the agent-scoped dataset when `dataset_name` is omitted (the internal `cognify` helper, which is not exposed as a tool, does the same). Pass `dataset_name` explicitly to override (e.g. `dataset_name="main_dataset"` still works).
 
 To disable agent scoping and have all clients share `main_dataset` as the default, set in `.env`:
 

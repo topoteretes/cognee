@@ -1,7 +1,7 @@
 """MCP improve / remember: the same improve options as the SDK, summarized per stage.
 
-``improve`` is registered but not advertised (the LLM-facing surface is pinned to
-remember / recall / forget), and ``remember`` runs the same loop through
+``improve`` is advertised with the session tools (it ends the session loop the
+Claude Code plugin runs), and ``remember`` runs the same loop through
 ``self_improvement``. These tests pin what both forward to ``CogneeClient``
 and what the client forwards to the SDK or the HTTP API.
 """

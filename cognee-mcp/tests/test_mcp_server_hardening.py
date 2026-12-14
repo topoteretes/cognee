@@ -109,9 +109,19 @@ STATUS_TOOLS = {
     # through a status call.
     "cognify_status",
 }
-# Unadvertised: writes a session into the graph, which in API mode no memory tool does.
+# Writes a session into the graph, which in API mode no memory tool does.
 IMPROVE_TOOLS = {"improve"}
-EXPECTED_TOOLS = MEMORY_API_TOOLS | CODE_SEARCH_TOOLS | STATUS_TOOLS | IMPROVE_TOOLS
+# The session loop the Claude Code plugin runs, and the reads around it.
+SESSION_TOOLS = {"create_session", "remember_turn", "add_feedback", "list_sessions", "get_session"}
+DATASET_TOOLS = {"list_datasets"}
+EXPECTED_TOOLS = (
+    MEMORY_API_TOOLS
+    | CODE_SEARCH_TOOLS
+    | STATUS_TOOLS
+    | IMPROVE_TOOLS
+    | SESSION_TOOLS
+    | DATASET_TOOLS
+)
 
 
 @pytest.mark.asyncio

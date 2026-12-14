@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 MAX_TOP_K = 100
@@ -417,3 +418,154 @@ def format_recall_results(
         else ""
     )
     return f"{summary}\n{body}" if body else summary
+
+
+# ---------------------------------------------------------------------------
+# Sessions and datasets
+# ---------------------------------------------------------------------------
+
+# How much of a question, answer or label one rendered line shows.
+SESSION_TEXT_LIMIT = 400
+SESSION_RANGE_LABELS = {
+    "24h": "in the last 24 hours",
+    "7d": "in the last 7 days",
+    "30d": "in the last 30 days",
+    "all": "at any time",
+}
+
+
+def _clip(text: Any, limit: int = SESSION_TEXT_LIMIT) -> str:
+    """``text`` on one line, cut to ``limit`` characters."""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _when(value: Any) -> str:
+    """An ISO-8601 timestamp as ``YYYY-MM-DD HH:MM UTC``; anything else as given."""
+    if not value:
+        return "?"
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return str(value)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc)
+    return moment.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _dataset_label(dataset_id: Any, dataset_names: dict[str, str]) -> str:
+    if not dataset_id:
+        return "no dataset yet"
+    name = dataset_names.get(str(dataset_id))
+    return f"'{name}' ({dataset_id})" if name else str(dataset_id)
+
+
+def _session_status(record: dict) -> str:
+    return str(record.get("effective_status") or record.get("status") or "unknown")
+
+
+def format_session_list(
+    page: dict, dataset_names: dict[str, str] | None = None, time_range: str = "7d"
+) -> str:
+    """Render ``CogneeClient.list_sessions``'s envelope, one session per line."""
+    dataset_names = dataset_names or {}
+    sessions = [s for s in page.get("sessions") or [] if isinstance(s, dict)]
+    window = SESSION_RANGE_LABELS.get(time_range, f"in range {time_range}")
+    if not sessions:
+        if page.get("offset"):
+            return f"No more sessions active {window}."
+        text = f"No sessions active {window}."
+        if time_range != "all":
+            text += " Pass time_range='all' to list older ones."
+        return text
+    total = page.get("total", len(sessions))
+    offset = int(page.get("offset") or 0)
+    first, last = offset + 1, offset + len(sessions)
+    lines = [f"Sessions {first}-{last} of {total} active {window}, latest activity first:"]
+    for record in sessions:
+        parts = [
+            _session_status(record),
+            f"last active {_when(record.get('last_activity_at'))}",
+            f"started {_when(record.get('started_at'))}",
+            f"dataset {_dataset_label(record.get('dataset_id'), dataset_names)}",
+        ]
+        if record.get("agent_id"):
+            parts.append(f"agent {record['agent_id']}")
+        if record.get("error_count"):
+            parts.append(f"{record['error_count']} errors")
+        if record.get("owned_by_caller") is False:
+            parts.append("read-only: another user's or agent's session")
+        lines.append(f"- {record.get('session_id', '?')}: " + " · ".join(parts))
+    if page.get("has_more"):
+        lines.append(f"More sessions: call list_sessions with offset={last}.")
+    return "\n".join(lines)
+
+
+def format_session_detail(record: dict, dataset_names: dict[str, str] | None = None) -> str:
+    """Render ``CogneeClient.get_session``'s record: header, turns, tool calls."""
+    dataset_names = dataset_names or {}
+    qas = [qa for qa in record.get("qas") or [] if isinstance(qa, dict)]
+    traces = [step for step in record.get("traces") or [] if isinstance(step, dict)]
+    header = [
+        _session_status(record),
+        f"dataset {_dataset_label(record.get('dataset_id'), dataset_names)}",
+        f"started {_when(record.get('started_at'))}",
+        f"last active {_when(record.get('last_activity_at'))}",
+    ]
+    counts = []
+    if record.get("msg_count") is not None:
+        counts.append(f"{record['msg_count']} turns")
+    if record.get("tool_calls") is not None:
+        counts.append(f"{record['tool_calls']} tool calls")
+    if counts:
+        header.append(", ".join(counts))
+    lines = [f"Session '{record.get('session_id', '?')}': " + " · ".join(header)]
+    if record.get("owned_by_caller") is False:
+        lines.append(
+            "Read-only: this session belongs to another user or agent, so it cannot be "
+            "continued, rated or deleted from here."
+        )
+    if record.get("label"):
+        lines.append(f"Label: {_clip(record['label'], 120)}")
+    if not qas:
+        lines.append("No question/answer turns stored yet.")
+    else:
+        lines.append(f"Latest {len(qas)} turns, oldest first:")
+        for number, qa in enumerate(qas, start=1):
+            meta = [f"qa_id={qa.get('qa_id', '?')}"]
+            if qa.get("time"):
+                meta.append(_when(qa["time"]))
+            if qa.get("feedback_score") is not None:
+                rating = f"feedback {qa['feedback_score']}/5"
+                if qa.get("feedback_text"):
+                    rating += f' "{_clip(qa["feedback_text"], 120)}"'
+                meta.append(rating)
+            lines.append(f"{number}. " + " · ".join(meta))
+            lines.append(f"   Q: {_clip(qa.get('question'))}")
+            lines.append(f"   A: {_clip(qa.get('answer'))}")
+    if traces:
+        lines.append(f"Latest {len(traces)} tool calls:")
+        for step in traces:
+            line = f"- {step.get('origin_function') or '?'}: {step.get('status') or '?'}"
+            if step.get("time"):
+                line += f" ({_when(step['time'])})"
+            if step.get("error_message"):
+                line += f" error: {_clip(step['error_message'], 160)}"
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def format_dataset_list(datasets: list[dict]) -> str:
+    """Render ``CogneeClient.list_datasets``'s rows, one dataset per line."""
+    rows = [d for d in datasets or [] if isinstance(d, dict)]
+    if not rows:
+        return "No datasets yet. remember or remember_turn creates one on its first write."
+    rows.sort(key=lambda d: str(d.get("name") or ""))
+    noun = "dataset" if len(rows) == 1 else "datasets"
+    lines = [f"{len(rows)} {noun} you can read:"]
+    for dataset in rows:
+        line = f"- {dataset.get('name') or '?'} (id {dataset.get('id', '?')})"
+        if dataset.get("created_at"):
+            line += f", created {_when(dataset['created_at'])}"
+        lines.append(line)
+    return "\n".join(lines)

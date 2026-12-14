@@ -31,14 +31,22 @@ PINNED_TOOLS = {
 # Advertised alongside the memory API so clients can discover it (#5275); the
 # same split as CODE_SEARCH_TOOLS in cognee-mcp/tests/test_mcp_server_hardening.py.
 CODE_SEARCH_TOOLS = {"code_search"}
+# The per-turn steps of the session loop the Claude Code plugin runs, advertised so
+# an agent can run it without searching first; the same set as SESSION_LOOP_TOOLS in
+# cognee-mcp/tests/test_tool_search.py.
+SESSION_LOOP_TOOLS = {"create_session", "remember_turn", "improve"}
 SEARCH_TRANSFORM_TOOLS = {"search_tools", "call_tool"}
-EXPECTED_TOOLS = PINNED_TOOLS | CODE_SEARCH_TOOLS | SEARCH_TRANSFORM_TOOLS
+EXPECTED_TOOLS = PINNED_TOOLS | CODE_SEARCH_TOOLS | SESSION_LOOP_TOOLS | SEARCH_TRANSFORM_TOOLS
 
 # Registered but deliberately not advertised; reachable by name and via search.
 # Not exhaustive on purpose — asserted as a subset, so the catalog can change
 # without touching this list.
 HIDDEN_TOOLS = {
     "cognify_status",
+    "add_feedback",
+    "list_sessions",
+    "get_session",
+    "list_datasets",
 }
 
 # The MCP SDK's transport-security middleware rejects a bad Host with 421 (and a
