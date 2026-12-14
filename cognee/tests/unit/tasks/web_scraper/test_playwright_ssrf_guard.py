@@ -69,6 +69,10 @@ SITE = {
         body="<p>public page</p>", subresources=[f"{PUBLIC}/large.js"]
     ),
     f"{PUBLIC}/large.js": Page(body="x" * 100),
+    f"{PUBLIC}/many-parts": Page(
+        body="<p>public page</p>", subresources=[f"{PUBLIC}/part-{i}.js" for i in range(6)]
+    ),
+    **{f"{PUBLIC}/part-{i}.js": Page(body="part") for i in range(6)},
     f"{PUBLIC}/js-redirect": Page(body="<p>start</p>", navigates_to=f"{PUBLIC}/hop"),
     f"{INTERNAL}/internal": Page(body="<p>internal page</p>"),
     f"{INTERNAL}/img.png": Page(body="png"),
@@ -491,11 +495,47 @@ async def test_response_over_the_cap_is_aborted_not_truncated(fake_playwright):
     assert script.fulfilled is None
 
 
+@pytest.mark.asyncio
+async def test_route_slot_is_held_until_the_body_is_handed_to_the_browser(
+    fake_playwright, monkeypatch
+):
+    # A body counts from the moment it is fetched until fulfill() returns, so the
+    # slot limit also bounds how many bodies of a page are held in memory.
+    held = peak = 0
+    serve = fake_playwright.serve
+
+    def counting_serve(request):
+        nonlocal held, peak
+        response = serve(request)
+        if "/part-" in request.url.path:
+            held += 1
+            peak = max(peak, held)
+        return response
+
+    async def slow_fulfill(self, status, headers, body):
+        nonlocal held
+        await asyncio.sleep(0.01)
+        if "/part-" in self.request.url:
+            held -= 1
+        self.outcome = "fulfill"
+        self.fulfilled = {"status": status, "headers": headers, "body": body}
+
+    monkeypatch.setattr(fake_playwright, "serve", counting_serve)
+    monkeypatch.setattr(FakeRoute, "fulfill", slow_fulfill)
+    crawler = DefaultUrlCrawler(max_retries=0, browser_route_concurrency=2)
+
+    await crawler._render_with_playwright(f"{PUBLIC}/many-parts", js_wait=0)
+
+    assert [route.outcome for route in fake_playwright.routes] == ["fulfill"] * 7
+    assert peak == 2
+
+
 def test_browser_limits_default_and_overrides(monkeypatch):
     monkeypatch.delenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES", raising=False)
     crawler = DefaultUrlCrawler(concurrency=3)
     assert crawler.max_browser_response_bytes == 26214400
-    assert crawler.browser_route_concurrency == 3
+    # Per page, and not tied to how many pages are rendered at once.
+    assert crawler.browser_route_concurrency == 16
 
     monkeypatch.setenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES", "1024")
     assert DefaultUrlCrawler().max_browser_response_bytes == 1024
