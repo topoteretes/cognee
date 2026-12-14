@@ -304,6 +304,14 @@ async def test_cognify_defaults_to_the_model_set_in_config(local_cognify):
     assert local_cognify.tasks.await_args.kwargs["graph_model"] is StaffGraph
 
 
+def test_set_graph_model_refuses_none():
+    with patch.object(get_graph_config(), "graph_model", StaffGraph):
+        with pytest.raises(ValueError, match="got None"):
+            cognee.config.set_graph_model(None)
+
+        assert get_graph_config().graph_model is StaffGraph
+
+
 @pytest.mark.asyncio
 async def test_cognify_prefers_the_callers_model_over_config(local_cognify):
     with patch.object(get_graph_config(), "graph_model", StaffGraph):
@@ -419,6 +427,19 @@ async def test_remember_refuses_an_invalid_schema_before_storing(
         )
 
     local_remember.setup.assert_not_awaited()
+    local_remember.add.assert_not_awaited()
+    local_remember.cognify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remember_checks_the_model_set_in_config(local_remember):
+    _, schema, error, text = INVALID_SCHEMAS[0]
+    with (
+        patch.object(get_graph_config(), "graph_model", schema()),
+        pytest.raises(error, match=text),
+    ):
+        await remember_mod.remember("Ada works with Grace.")
+
     local_remember.add.assert_not_awaited()
     local_remember.cognify.assert_not_awaited()
 
