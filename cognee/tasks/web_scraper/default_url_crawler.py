@@ -57,14 +57,18 @@ SKIPPED_REQUEST_HEADERS = frozenset({"host", "connection", "content-length", "ac
 SKIPPED_RESPONSE_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 
 
-async def _browser_http_client(timeout: float) -> httpx.AsyncClient:
+async def _browser_http_client(
+    timeout: float, proxy_url: str | None = None, ca_bundle: str | None = None
+) -> httpx.AsyncClient:
     """HTTP client for the browser's requests; every connection it opens is checked.
 
     It follows redirects as a browser does (a 303, or a 301/302 after a POST,
     becomes a GET), and each hop connects through the same check.
     """
     # Building the SSL context reads the CA store, which blocks.
-    transport = await asyncio.to_thread(PublicHTTPTransport)
+    transport = await asyncio.to_thread(
+        PublicHTTPTransport, proxy_url=proxy_url, ca_bundle=ca_bundle
+    )
     return httpx.AsyncClient(
         transport=transport,
         timeout=timeout,
@@ -159,6 +163,8 @@ class DefaultUrlCrawler:
         retry_delay_factor: float = 0.5,
         headers: dict[str, str] | None = None,
         robots_cache_ttl: float = 3600.0,
+        proxy_url: str | None = None,
+        ca_bundle: str | None = None,
     ):
         """Initialize the DefaultUrlCrawler.
 
@@ -171,6 +177,12 @@ class DefaultUrlCrawler:
             retry_delay_factor: Multiplier for exponential backoff on retries.
             headers: HTTP headers for requests (defaults to User-Agent: Cognee-Scraper/1.0).
             robots_cache_ttl: Time-to-live for robots.txt cache in seconds.
+            proxy_url: Egress proxy for every fetch (defaults to WEB_SCRAPER_PROXY_URL).
+                The proxy resolves and connects, so it must enforce the destination
+                policy; URLs are still checked here first.
+            ca_bundle: PEM file of certificate authorities to trust (defaults to
+                WEB_SCRAPER_CA_BUNDLE), e.g. for a proxy that re-signs TLS. It
+                replaces the default trusted CAs.
         """
         self.concurrency = concurrency
         self._sem = asyncio.Semaphore(concurrency)
@@ -185,18 +197,42 @@ class DefaultUrlCrawler:
             "Accept-Language": "en-US,en;q=0.9",
         }
         self.robots_cache_ttl = robots_cache_ttl
+        self.proxy_url = proxy_url or os.getenv("WEB_SCRAPER_PROXY_URL") or None
+        self.ca_bundle = ca_bundle or os.getenv("WEB_SCRAPER_CA_BUNDLE") or None
+        if self.proxy_url:
+            logger.warning(
+                "Web scraper fetches go through the configured proxy, which resolves "
+                "and connects; it must block internal destinations itself."
+            )
         self._last_request_time_per_domain: dict[str, float] = {}
         self._robots_cache: dict[str, RobotsTxtCache] = {}
         self._client: httpx.AsyncClient | None = None
+        # fetch_urls runs its URLs concurrently; one of them creates the client.
+        self._client_lock = asyncio.Lock()
         self._robots_lock = asyncio.Lock()
 
     async def _ensure_client(self):
         """Initialize the HTTP client if not already created."""
-        if self._client is None:
+        async with self._client_lock:
+            if self._client is not None:
+                return
+            # Every connection goes to an address PublicHTTPTransport checked when it
+            # opened it, so a host that resolves differently after fetch_urls' check
+            # (DNS rebinding) cannot reach an internal address. Environment proxies
+            # are not used: a proxy would resolve the host itself, outside the check.
+            # An explicit proxy_url is used instead when configured.
             # follow_redirects stays disabled so a public URL cannot redirect the
             # server to an internal address, bypassing the SSRF host validation.
+            # Building the SSL context reads the CA store, which blocks.
+            transport = await asyncio.to_thread(
+                PublicHTTPTransport, proxy_url=self.proxy_url, ca_bundle=self.ca_bundle
+            )
             self._client = httpx.AsyncClient(
-                timeout=self.timeout, headers=self.headers, follow_redirects=False
+                transport=transport,
+                timeout=self.timeout,
+                headers=self.headers,
+                follow_redirects=False,
+                trust_env=False,
             )
 
     async def close(self):
@@ -416,6 +452,9 @@ class DefaultUrlCrawler:
                     f"Successfully fetched {url} (status={resp.status_code}, size={len(resp.text)} bytes)"
                 )
                 return resp.text
+            except SSRFProtectionError:
+                # A blocked target stays blocked; retrying would only repeat the request.
+                raise
             except Exception as exc:
                 attempt += 1
                 if attempt > self.max_retries:
@@ -509,7 +548,7 @@ class DefaultUrlCrawler:
             redirected_navigation = None
             follow_up = None
             try:
-                client = await _browser_http_client(timeout_val)
+                client = await _browser_http_client(timeout_val, self.proxy_url, self.ca_bundle)
                 async with client, async_playwright() as p:
                     logger.info(f"Launching headless Chromium browser for {url}")
                     browser = await p.chromium.launch(
