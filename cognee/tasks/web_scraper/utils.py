@@ -22,6 +22,18 @@ from .default_url_crawler import DefaultUrlCrawler
 logger = get_logger(__name__)
 
 
+async def _validate_urls(url_list: list[str]) -> None:
+    """Pre-flight SSRF check for provider-backed fetches.
+
+    Tavily and Keenable resolve and fetch URLs on their own side, so this does not
+    pin DNS resolution; it rejects URLs that are obviously non-public before they
+    are handed to a third party. Duplicate URLs are validated once, and lookups run
+    concurrently. Any invalid URL rejects the whole batch before dispatch.
+    """
+    unique_urls = list(dict.fromkeys(url_list))
+    await asyncio.gather(*(validate_outbound_url(url) for url in unique_urls))
+
+
 async def fetch_page_content(
     urls: str | list[str],
     preferred_tool: str | None = None,
@@ -138,8 +150,7 @@ async def fetch_with_tavily(
     tavily_config = tavily_config or TavilyConfig()
     url_list = [urls] if isinstance(urls, str) else urls
 
-    for url in url_list:
-        await validate_outbound_url(url)
+    await _validate_urls(url_list)
 
     try:
         from tavily import AsyncTavilyClient
@@ -206,8 +217,7 @@ async def fetch_with_keenable(
     keenable_config = keenable_config or KeenableConfig()
     url_list = [urls] if isinstance(urls, str) else urls
 
-    for url in url_list:
-        await validate_outbound_url(url)
+    await _validate_urls(url_list)
 
     headers = {}
     if keenable_config.api_key:
