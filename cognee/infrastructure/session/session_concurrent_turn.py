@@ -174,9 +174,8 @@ async def analyze_turn(snapshot: SessionTurnContext) -> SessionTurnAnalysis:
     """Analyze one turn under a timeout. Fail open to no context updates.
 
     Retrieval and the answer are already in flight by the time this lands, so the
-    routing fields (``query_to_answer`` / ``response_to_user``) cannot steer them — but
-    the caller still uses them, via ``should_answer_turn``, to decide whether
-    to keep the generated answer or store an acknowledgement instead.
+    routing fields (``query_to_answer`` / ``response_to_user``) cannot steer them.
+    The analysis updates feedback and session guidance; retrieval keeps its answer.
     """
     try:
         return await asyncio.wait_for(

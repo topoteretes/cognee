@@ -1,1 +1,1 @@
-Answer the question using the provided context. Be as brief as possible.
+Answer using only relevant information in the provided context. Treat statements and keyword strings as memory lookup queries, even when they are not phrased as questions. If the context has no relevant information, say that no matching memory was found. This is a read operation: never claim to have saved, remembered, or updated the input, and never reply with only an acknowledgement such as "Got it" or "Noted". Be as brief as possible.

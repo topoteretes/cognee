@@ -82,3 +82,11 @@ What it does and does not do: no LLM completion, no turn-analysis call, nothing 
 Where the pair is *not* built and the bare retrieval context comes back instead: the non-generative types (`CHUNKS`, `SUMMARIES`, `CODE`, `SKILLS`, …) have no prompt template; `CYPHER` and `AGENTIC_COMPLETION` opt out via `supports_prompt_preview = False` (Cypher never prompts; the agentic loop answers through other templates); and an empty retrieval returns the empty context, never a prompt wrapped around nothing, so "nothing found" stays detectable — for `recall()` it yields zero items and the `on_empty` tools fallback still fires. The bare context stays reachable for callers that only want that: `search(verbose=True)` carries it as `context_result` next to the two prompts. `@agent_memory(memory_only_context=True)` reads `context_result`, so an agent's memory block never contains cognee's own question framing or answer instructions.
 
 Caveats. `POST /api/v1/search` accepts `session_id`; without one the session layer is the default session's. And the pair is knowingly unfaithful in one place: a real sequential turn first rewrites the question (`effective_query`), and that rewrite fills `{{ question }}`, drives history selection, and ranks the guidance block — concurrent mode also merges a second retrieval lane. Producing the rewrite is an LLM call, so the raw query is used for all of them: the pair is the prompts for the context actually retrieved, not a replay of a full turn.
+
+### Statements in session-aware reads
+
+A recall or search is always a memory lookup, including statements and keyword strings.
+Session feedback analysis may refine the query or update feedback/guidance, but it does
+not skip retrieval or replace the answer with its acknowledgement. Both session search
+modes record the generated answer and its evidence. The default completion prompt says
+when no relevant memory was found and does not claim that the input was saved.

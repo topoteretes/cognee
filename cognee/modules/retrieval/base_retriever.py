@@ -205,9 +205,8 @@ class BaseRetriever(ABC):
         """Analyze a session turn before retrieval and fail open to the original query.
 
         The sequential search path calls it unless ``only_context`` is set or the class
-        sets ``supports_session_turn_preparation = False``. A turn judged not to need an
-        answer is acknowledged without retrieval; otherwise its ``effective_query`` drives
-        retrieval and context.
+        sets ``supports_session_turn_preparation = False``. Its ``effective_query`` drives
+        retrieval and context. Feedback classification never suppresses a memory lookup.
         """
         try:
             from cognee.infrastructure.session.get_session_manager import get_session_manager

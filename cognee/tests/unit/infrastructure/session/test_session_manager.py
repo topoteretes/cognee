@@ -1163,9 +1163,13 @@ class TestSessionManager:
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_feedback_only_records_qa(self, sm, mock_cache):
-        """When no query_to_answer is present: return the acknowledgement and record it
-        as a QA entry (question + acknowledgement, no served context)."""
+        """Absent query_to_answer still completes from context and records the answer."""
         with (
+            patch(
+                "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
+                new_callable=AsyncMock,
+                return_value=("Retrieved answer", "ctx", None),
+            ),
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
             ) as mock_session_user,
@@ -1197,13 +1201,13 @@ class TestSessionManager:
                 system_prompt_path="sys.txt",
             )
 
-        assert result == "Thanks for your feedback!"
+        assert result == "Retrieved answer"
         mock_cache.update_qa_entry.assert_not_called()
         mock_cache.create_qa_entry.assert_called_once()
         qa_kw = mock_cache.create_qa_entry.call_args.kwargs
         assert qa_kw["question"] == "thanks, that was helpful!"
-        assert qa_kw["answer"] == "Thanks for your feedback!"
-        assert qa_kw["used_session_context_ids"] is None
+        assert qa_kw["answer"] == "Retrieved answer"
+        assert not qa_kw["used_session_context_ids"]
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_feedback_and_followup_persists_and_adds_qa(
@@ -1390,13 +1394,18 @@ class TestSessionManager:
     async def test_generate_completion_with_session_feedback_records_despite_rating_failure(
         self, sm, mock_cache
     ):
-        """A no-answer turn still records its QA entry even if rating persistence
+        """A retrieval turn still records its QA entry even if rating persistence
         (update_qa_entry) fails — that failure is swallowed fail-open."""
         mock_cache.update_qa_entry = AsyncMock(side_effect=Exception("Cache write failed"))
         mock_cache.get_latest_qa_entries.return_value = [
             SessionQAEntry(qa_id="last-qa-789", question="Q", context="", answer="A", time="t")
         ]
         with (
+            patch(
+                "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
+                new_callable=AsyncMock,
+                return_value=("Retrieved answer", "ctx", None),
+            ),
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
             ) as mock_session_user,
@@ -1425,7 +1434,7 @@ class TestSessionManager:
                 system_prompt_path="sys.txt",
             )
 
-        assert result == "Thanks for your feedback!"
+        assert result == "Retrieved answer"
         mock_cache.create_qa_entry.assert_called_once()
 
     @pytest.mark.asyncio
@@ -1488,6 +1497,11 @@ class TestSessionManager:
         ]
         with (
             patch(
+                "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
+                new_callable=AsyncMock,
+                return_value=("Retrieved answer", "ctx", None),
+            ),
+            patch(
                 "cognee.infrastructure.session.session_manager.session_user"
             ) as mock_session_user,
             patch("cognee.infrastructure.session.session_manager.CacheConfig") as mock_config_cls,
@@ -1515,7 +1529,7 @@ class TestSessionManager:
                 system_prompt_path="sys.txt",
             )
 
-        assert result == "Thanks!"
+        assert result == "Retrieved answer"
         mock_cache.update_qa_entry.assert_not_called()
         mock_cache.create_qa_entry.assert_called_once()
         qa_kw = mock_cache.create_qa_entry.call_args.kwargs
