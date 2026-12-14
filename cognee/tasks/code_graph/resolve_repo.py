@@ -496,6 +496,32 @@ async def _check_clone_origin(target, clean_url, env):
         )
 
 
+async def _adopt_legacy_clone(base: Path, target: Path, clean_url: str, env) -> None:
+    """Move a clone made before the URL-hash cache parent into ``target``.
+
+    Older releases cloned into ``base/<basename of target>``. Such a clone of the
+    same URL is moved, not cloned again and left on disk. It must be a real
+    directory directly inside ``base`` with its origin set to ``clean_url``; the
+    refresh that follows fetches from the validated URL and resets it, like any
+    cached clone. Anything else at that path is left alone.
+    """
+    legacy = base / target.name
+    if legacy.is_symlink() or (legacy / ".git").is_symlink() or not (legacy / ".git").is_dir():
+        return
+    if os.path.dirname(os.path.realpath(legacy)) != os.path.realpath(base):
+        return
+    try:
+        await _check_clone_origin(legacy, clean_url, env)
+    except CodeRepositoryError:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(legacy, target)
+    except OSError:
+        return  # Moved by a concurrent caller; clone instead.
+    logger.info("Moved the clone of %s from %s to %s", clean_url, legacy, target)
+
+
 def _raise_on_redirect(stderr):
     if re.search(r"(?:error:|code:)\s*30[12378]\b", stderr, re.IGNORECASE):
         raise CodeRepositoryError(message="The repository redirects; pass its canonical URL.")
@@ -663,6 +689,8 @@ async def resolve_repo_source(
     # the lock files of another. Held for the git commands only, never while the
     # repository is read, and only callers of this same directory wait.
     async with repo_clone_lock(target):
+        if not target.exists():
+            await _adopt_legacy_clone(base, target, clean_url, auth_env)
         if (target / ".git").is_dir():
             await _check_clone_origin(target, clean_url, auth_env)
             # An existing clone is used only once this call has fetched the

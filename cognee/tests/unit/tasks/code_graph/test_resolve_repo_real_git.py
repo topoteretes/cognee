@@ -159,7 +159,7 @@ async def test_new_cache_preserves_existing_code_graph_ids(
 
     resolved = await resolve_module.resolve_repo_source(spec, clones_dir=clones, branch=branch)
 
-    assert resolved != legacy  # Hardened caches never trust an old checkout.
+    assert resolved != legacy  # A directory that is not a clone of the URL is left alone.
     assert _content(resolved) == ("dev-1" if branch else "main-1")
     assert (legacy / "existing-cache").read_text() == "keep"
     facts = [{"kind": "symbol", "name": "main", "file": "main.py"}]
@@ -169,6 +169,49 @@ async def test_new_cache_preserves_existing_code_graph_ids(
         (point.name, point.id) for point in before
     ]
     assert resolved.name == legacy.name
+
+
+def _legacy_clone(origin, clones, name, origin_url=_URL):
+    """A clone where releases before the URL-hash cache parent put it."""
+    legacy = clones / name
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    _git(clones, "clone", "-q", origin.bare.resolve().as_uri(), str(legacy))
+    _git(legacy, "remote", "set-url", "origin", origin_url)
+    (legacy / ".git" / "made-before-the-move").write_text("")
+    return legacy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch,suffix", [(None, ""), ("dev", "@dev-ef260e9a")])
+async def test_a_clone_from_before_the_cache_move_is_moved_and_refreshed(
+    origin, clones, branch, suffix
+):
+    origin.commit(branch or "main", "old")
+    legacy = _legacy_clone(origin, clones, "github.com-org-repo" + suffix)
+    if branch:
+        _git(legacy, "switch", "-q", branch)
+    origin.commit(branch or "main", "new")
+
+    resolved = await _resolve(clones, branch)
+
+    assert resolved == resolve_module.clone_dir(_URL, branch, clones)
+    assert (resolved / ".git" / "made-before-the-move").exists()  # moved, not re-cloned
+    assert not legacy.exists()
+    assert _content(resolved) == "new"  # refreshed from the remote
+
+
+@pytest.mark.asyncio
+async def test_a_clone_of_another_origin_at_the_old_path_is_left_alone(origin, clones):
+    legacy = _legacy_clone(
+        origin, clones, "github.com-org-repo", origin_url="https://github.com/other/repo"
+    )
+
+    resolved = await _resolve(clones)
+
+    assert resolved == resolve_module.clone_dir(_URL, clones_dir=clones)
+    assert not (resolved / ".git" / "made-before-the-move").exists()
+    assert (legacy / ".git" / "made-before-the-move").exists()
+    assert _content(resolved) == "main-1"
 
 
 # Each name is one git misreads when fetched bare.
