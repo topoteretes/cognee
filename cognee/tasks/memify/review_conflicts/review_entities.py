@@ -28,10 +28,11 @@ from .select_review_facts import (
     select_subject_ids,
 )
 
-# One call's input, prompt and response schema included, and no more than what the
-# configured model leaves for a prompt (IMPROVE_REVIEW_INPUT_TOKENS, capped by
-# get_llm_input_ceiling). Sections are packed into it whole; a section too large for
-# it first loses its list-like names, see _fit_section.
+# One call's input, prompt and response schema included, IMPROVE_REVIEW_INPUT_TOKENS,
+# and no more than what the configured model leaves for a prompt (get_llm_input_ceiling;
+# an explicit setting outranks the stand-in ceiling of an unlisted model). Sections are
+# packed into it whole; a section too large for it first loses its list-like names, see
+# _fit_section.
 SUBJECTS_PER_CALL = 25
 MAX_RETRY_SPLIT_DEPTH = 1
 
@@ -43,11 +44,19 @@ logger = get_logger("review_conflicts")
 def _review_input_token_budget() -> int:
     """Tokens one call may send: the deployment's setting, lowered to the model's window.
 
-    Both halves are configuration. Reading the setting alone would send a prompt a
-    known model cannot take; reading the window alone would keep ignoring deployments
-    with a model the window is derived from.
+    Both halves are configuration. For a model litellm lists, its window is a measured
+    limit, so the setting is lowered to it. A model litellm does not list has no window
+    to measure, and the completion ceiling stands in for one; a setting the operator
+    gave is their statement about that model, so it is not lowered to the stand-in
+    (see :func:`get_llm_input_ceiling`). The default is a guess at a fact-rich call and
+    keeps taking the stand-in.
     """
-    return min(get_improve_config().review_input_tokens, get_llm_input_ceiling())
+    config = get_improve_config()
+    configured = config.review_input_tokens
+    ceiling = get_llm_input_ceiling(
+        explicit_tokens=configured if config.review_input_tokens_explicit else None
+    )
+    return min(configured, ceiling)
 
 
 def _prompt_overhead(system_prompt: str, tokenizer) -> int:
@@ -61,18 +70,30 @@ def _compute_user_prompt_token_budget(system_prompt: str, tokenizer) -> int:
     """What a call may spend on sections once it has paid the prompt and the schema.
 
     A non-positive result means the prompt and schema alone fill the budget: every
-    section is skipped and the run reviews nothing. Warned, because the cure is a
-    configuration change (IMPROVE_REVIEW_INPUT_TOKENS or the model's own ceiling).
+    section is skipped and the run reviews nothing. Warned, naming the cure that
+    applies: a deployment on the default can raise IMPROVE_REVIEW_INPUT_TOKENS, while
+    one that set it already has nothing left to raise for the model it runs.
     """
     budget = _review_input_token_budget()
     overhead = _prompt_overhead(system_prompt, tokenizer)
     if budget <= overhead:
-        logger.warning(
-            "Conflict review has no room for sections: prompt and schema take %d of the "
-            "%d-token budget; raise IMPROVE_REVIEW_INPUT_TOKENS or the model's token ceiling",
-            overhead,
-            budget,
-        )
+        if get_improve_config().review_input_tokens_explicit:
+            logger.warning(
+                "Conflict review has no room for sections: prompt and schema take %d of "
+                "the %d-token IMPROVE_REVIEW_INPUT_TOKENS this deployment set; raise it, or "
+                "run a model that leaves more of its window for a prompt",
+                overhead,
+                budget,
+            )
+        else:
+            logger.warning(
+                "Conflict review has no room for sections: prompt and schema take %d of "
+                "the %d-token budget; set IMPROVE_REVIEW_INPUT_TOKENS above that (an "
+                "explicit value is not lowered to the completion ceiling that stands in "
+                "for a window litellm does not list), or raise the model's token ceiling",
+                overhead,
+                budget,
+            )
     return budget - overhead
 
 

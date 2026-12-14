@@ -182,7 +182,7 @@ def get_model_max_input_tokens(model_name: str) -> int | None:
     return None
 
 
-def get_llm_input_ceiling() -> int:
+def get_llm_input_ceiling(*, explicit_tokens: int | None = None) -> int:
     """The prompt tokens one call may send to the configured model.
 
     A model litellm knows comes with a window, and the answer the call may write
@@ -190,6 +190,12 @@ def get_llm_input_ceiling() -> int:
     the window stays the floor, for a model whose completion ceiling is the larger
     number. A model litellm does not know has no window to read, and the completion
     ceiling stands in for one, as it does in :func:`get_llm_token_ceiling`.
+
+    ``explicit_tokens`` is a prompt budget the deployment named itself. A listed
+    model's window is a measured limit, so the ceiling still lowers the named budget.
+    For a model litellm does not list, the ceiling is only the completion ceiling
+    standing in for a window this code cannot read, so the named budget is the cap:
+    the operator's statement about their own model outranks the guess.
     """
     # NOTE: Import must be done in function to avoid circular import issue
     from cognee.infrastructure.llm.config import get_llm_context_config
@@ -198,7 +204,7 @@ def get_llm_input_ceiling() -> int:
     ceiling = get_llm_token_ceiling()
     window = get_model_max_input_tokens(config.llm_model)
     if window is None:
-        return ceiling
+        return ceiling if explicit_tokens is None else explicit_tokens
     return max(window - ceiling, window // 2)
 
 

@@ -92,6 +92,20 @@ def test_review_input_tokens_must_be_positive(tokens):
         ImproveConfig(_env_file=None, review_input_tokens=tokens)
 
 
+def test_review_input_tokens_says_whether_the_deployment_itself_set_it(monkeypatch):
+    """The default is a guess that stays under the model's implied ceiling; a value the
+    deployment chose is its own word about the model, even when it equals the default."""
+    monkeypatch.delenv("IMPROVE_REVIEW_INPUT_TOKENS", raising=False)
+    assert ImproveConfig(_env_file=None).review_input_tokens_explicit is False
+
+    monkeypatch.setenv("IMPROVE_REVIEW_INPUT_TOKENS", "32000")
+    assert ImproveConfig(_env_file=None).review_input_tokens_explicit is True
+
+    monkeypatch.delenv("IMPROVE_REVIEW_INPUT_TOKENS", raising=False)
+    assert ImproveConfig(_env_file=None, review_input_tokens=40_000).review_input_tokens_explicit
+    assert not ImproveConfig(_env_file=None).review_input_tokens_explicit
+
+
 def test_distill_cap_reads_env(monkeypatch):
     monkeypatch.setenv("IMPROVE_DISTILL_MAX_BATCHES_PER_RUN", "3")
     assert ImproveConfig(_env_file=None).distill_max_batches_per_run == 3
