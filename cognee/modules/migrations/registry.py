@@ -15,6 +15,12 @@ cheap on empty stores; see README.md in this package for the full contract.
 """
 
 from cognee.modules.migrations.migration import Migration, order_migrations
+from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
+    downgrade as drop_name_keyed_dlt_staging_down,
+)
+from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
+    migrate as drop_name_keyed_dlt_staging,
+)
 from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import (
     downgrade as ladybug_graph_provenance_columns_down,
 )
@@ -199,6 +205,17 @@ MIGRATIONS: list[Migration] = [
         up=pgvector_bit_indexes,
         down_revision="remove_edge_text_vectors",
         down=pgvector_bit_indexes_down,
+    ),
+    # dlt staging used to be one database per dataset name, shared by every dataset of
+    # that name; it is now one per dataset id. Deletes the name-keyed staging database
+    # of the dataset and the dlt pipeline directories that loaded into it. Reverting
+    # restores nothing: the previous release stages again under the name.
+    Migration(
+        slug="drop_name_keyed_dlt_staging",
+        cognee_version="1.6.12",
+        up=drop_name_keyed_dlt_staging,
+        down_revision="pgvector_bit_indexes",
+        down=drop_name_keyed_dlt_staging_down,
     ),
 ]
 

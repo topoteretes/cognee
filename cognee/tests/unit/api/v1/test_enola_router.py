@@ -28,7 +28,7 @@ def client():
 def test_call_returns_the_text_of_enola(client, monkeypatch):
     async def call_tool(checkout, tool, arguments):
         assert (checkout, tool, arguments) == ("/repo", "show_symbol", {"name": "main"})
-        return {"is_error": False, "text": "def main(): ..."}
+        return {"is_error": False, "text": "def main(): ...", "indexed_at": 1765000000.5}
 
     monkeypatch.setattr(enola_serve, "call_tool", call_tool)
 
@@ -38,7 +38,12 @@ def test_call_returns_the_text_of_enola(client, monkeypatch):
     )
 
     assert response.status_code == 200
-    assert response.json() == {"available": True, "is_error": False, "text": "def main(): ..."}
+    assert response.json() == {
+        "available": True,
+        "is_error": False,
+        "text": "def main(): ...",
+        "indexed_at": 1765000000.5,
+    }
 
 
 def test_refresh_passes_the_checkout_to_the_module(client, monkeypatch):
@@ -106,3 +111,10 @@ def test_api_schema_describes_both_answers_of_a_route(client, route):
     answers = client.app.openapi()["paths"][route]["post"]["responses"]["200"]["content"]
 
     assert len(answers["application/json"]["schema"]["anyOf"]) == 2
+
+
+def test_api_schema_lists_the_index_time_of_an_answer(client):
+    schemas = client.app.openapi()["components"]["schemas"]
+
+    assert schemas["EnolaCallAnswerDTO"]["properties"]["indexed_at"]["type"] == "number"
+    assert "indexed_at" in schemas["EnolaCallAnswerDTO"]["required"]

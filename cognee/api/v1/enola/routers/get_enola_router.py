@@ -9,7 +9,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from cognee.api.DTO import InDTO
 from cognee.modules.users.methods import get_authenticated_user
@@ -63,6 +63,12 @@ class EnolaCallAnswerDTO(BaseModel):
     available: Literal[True]
     is_error: bool
     text: str
+    indexed_at: float = Field(
+        description=(
+            "When the latest successful build of the checkout's index started, in "
+            "seconds since the epoch."
+        )
+    )
 
 
 class EnolaRefreshAnswerDTO(BaseModel):
@@ -97,8 +103,12 @@ def get_enola_router() -> APIRouter:
         - **arguments** (dict): Arguments for the tool, passed to enola unchanged. Defaults to `{}`.
 
         ## Response
-        `{"available": true, "is_error": ..., "text": ...}` with the answer of enola, or
-        `{"available": false, "reason": ...}` when the server cannot answer for the checkout.
+        `{"available": true, "is_error": ..., "text": ..., "indexed_at": ...}` with the answer
+        of enola, or `{"available": false, "reason": ...}` when the server cannot answer for
+        the checkout. `indexed_at` is when the latest successful build of the index started,
+        in seconds since the epoch. A file changed after that time may be missing from the
+        index. A build that finds the same content moves `indexed_at`, although enola keeps
+        the date of its `snapshot_receipt`.
         """
         try:
             answer = await enola_serve.call_tool(payload.checkout, payload.tool, payload.arguments)

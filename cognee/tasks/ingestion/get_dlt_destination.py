@@ -26,6 +26,10 @@ def get_dlt_destination(dlt_db_name: str) -> Any | None:
         - Union[type[dlt.destinations.sqlalchemy], None]: An instance of sqlalchemy
           destination used by the dlt library, or None if the database provider is
           unsupported.
+
+    The destination is named after the staging database, so a pipeline's local state
+    (``state.json``) records which staging database it loads into: ``drop_dlt_dataset``
+    finds a dataset's pipeline directories by it.
     """
     relational_config = get_relational_config()
 
@@ -37,6 +41,7 @@ def get_dlt_destination(dlt_db_name: str) -> Any | None:
                 "database": os.path.join(relational_config.db_path, dlt_db_name),
                 "drivername": relational_config.db_provider,
             },
+            destination_name=dlt_db_name,
         )
     elif relational_config.db_provider == "postgres":
         # The dlt library doesn't accept postgres as the drivername, it only accepts postgresql
@@ -49,6 +54,7 @@ def get_dlt_destination(dlt_db_name: str) -> Any | None:
                 "database": dlt_db_name,
                 "drivername": "postgresql",
             },
+            destination_name=dlt_db_name,
         )
     else:
         destination = None

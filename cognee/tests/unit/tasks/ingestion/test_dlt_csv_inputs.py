@@ -103,6 +103,7 @@ class TestLoad:
         result = await DltCsvLoader().load(
             csv_file,
             dataset_name="ds",
+            dataset_id=uuid4(),
             user=SimpleNamespace(id=uuid4()),
             original_file_name="Lab Machines.csv",
         )
@@ -131,4 +132,6 @@ class TestLoad:
             resolve_module, "_build_source_manifest_item", AsyncMock(return_value=None)
         )
         with pytest.raises(IngestionError, match="no rows"):
-            await DltCsvLoader().load(csv_file, dataset_name="ds", user=SimpleNamespace(id=uuid4()))
+            await DltCsvLoader().load(
+                csv_file, dataset_name="ds", dataset_id=uuid4(), user=SimpleNamespace(id=uuid4())
+            )

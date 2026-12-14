@@ -6,6 +6,7 @@ The tests are skipped when the binary is not installed.
 import asyncio
 import hashlib
 import importlib
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -160,6 +161,114 @@ async def test_checkout_outside_the_allowed_roots_raises(repos, monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+async def test_checkout_inside_cognees_own_storage_raises_and_starts_no_process(repos, tmp_path):
+    """The storage folders hold the data of every user. Ingestion never reads them as
+    a source, and no caller may name one as a checkout."""
+    system_root = tmp_path.resolve() / "system"
+    (system_root / "databases").mkdir(parents=True)
+
+    for checkout in (system_root, system_root / "databases"):
+        with pytest.raises(enola_serve.EnolaUnavailableError, match="cognee's own storage"):
+            await enola_serve.call_tool(str(checkout), "show_symbol", {})
+        with pytest.raises(enola_serve.EnolaUnavailableError, match="cognee's own storage"):
+            enola_serve.request_refresh(str(checkout))
+
+    assert not enola_serve._checkouts
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_path_is_read_where_caller_paths_are_refused(repos, monkeypatch):
+    """A path cognee recorded itself was checked when the repository was added, so the
+    check for a caller's path does not apply to it. It must still be a folder."""
+    first, _second = repos
+    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", False)
+
+    with pytest.raises(enola_serve.EnolaUnavailableError):
+        enola_serve.resolve_checkout_path(str(first))
+    path = enola_serve.recorded_checkout_path(str(first))
+    answer = await enola_serve.call_tool_at(path, "show_symbol", {"name": "place_order"})
+
+    assert path == first and "return make_invoice(amount)" in answer["text"]
+    with pytest.raises(enola_serve.EnolaUnavailableError, match="is not a folder"):
+        enola_serve.recorded_checkout_path(str(first / "missing"))
+
+
+@pytest.mark.asyncio
+async def test_a_changed_file_is_indexed_again_before_the_next_question(repos, snapshot_calls):
+    first, _second = repos
+    await enola_serve.ensure_index_current(first)
+    assert snapshot_calls.count == 1
+
+    # Nothing changed: the index is current and enola is not asked for a new one.
+    await enola_serve.ensure_index_current(first)
+    assert snapshot_calls.count == 1
+
+    (first / "billing" / "invoice.py").write_text(
+        "def make_invoice(amount):\n    return amount * 3\n\n\ndef void_invoice():\n    return 0\n"
+    )
+    await enola_serve.ensure_index_current(first)
+
+    assert snapshot_calls.count == 2
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "void_invoice"})
+    assert "return 0" in answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_an_index_that_enola_does_not_refresh_is_not_taken_for_current(repos, monkeypatch):
+    first, _second = repos
+    await enola_serve.ensure_index_current(first)
+    (first / "orders" / "order.py").write_text("def place_order(amount):\n    return amount\n")
+
+    async def failing(record):
+        return {"is_error": True, "text": "enola is out of memory"}
+
+    monkeypatch.setattr(enola_serve, "_generate_snapshot", failing)
+
+    with pytest.raises(enola_serve.EnolaUnavailableError, match="did not refresh"):
+        await enola_serve.ensure_index_current(first)
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_changes_while_the_index_is_built_does_not_fail_the_wait(
+    repos, snapshot_calls
+):
+    """A file that changes all the time, such as the database of a running server,
+    would otherwise make every wait fail."""
+    first, _second = repos
+    await enola_serve.ensure_index_current(first)
+    (first / "orders" / "order.py").write_text("def place_order(amount):\n    return amount\n")
+
+    snapshot_calls.release.clear()
+    snapshot_calls.entered.clear()
+    wait = asyncio.create_task(enola_serve.ensure_index_current(first))
+    await snapshot_calls.entered.wait()
+    (first / "db.sqlite3").write_bytes(b"a row")
+    snapshot_calls.release.set()
+    await asyncio.wait_for(wait, timeout=30)
+
+    assert snapshot_calls.count == 2
+    assert await enola_serve.files_changed_since_index(first) == {"db.sqlite3"}
+
+
+@pytest.mark.asyncio
+async def test_changed_files_are_listed_without_waiting_for_a_new_index(repos, snapshot_calls):
+    first, _second = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    assert await enola_serve.files_changed_since_index(first) == set()
+
+    (first / "billing" / "invoice.py").write_text("def make_invoice(amount):\n    return amount\n")
+    (first / "orders" / "order.py").unlink()
+    (first / "notes.txt").write_text("A new file.\n")
+
+    assert await enola_serve.files_changed_since_index(first) == {
+        "billing/invoice.py",
+        "orders/order.py",
+        "notes.txt",
+    }
+    assert snapshot_calls.count == 1
+
+
+@pytest.mark.asyncio
 async def test_question_after_the_process_was_killed_starts_a_new_process(repos):
     first, _ = repos
     await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
@@ -272,6 +381,45 @@ async def test_two_refresh_requests_within_one_second_lead_to_one_snapshot(repos
     await enola_serve._checkouts[first].refresh_task
 
     assert snapshot_calls.count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_finds_the_same_content_moves_the_index_time(repos, snapshot_calls):
+    """enola keeps the date of its receipt when a build finds the same content (after
+    ``git add`` or ``touch``); ``indexed_at`` still moves, to the start of that build."""
+    first, _ = repos
+    before = await enola_serve.call_tool(str(first), "snapshot_receipt", {})
+
+    snapshot_calls.entered.clear()
+    snapshot_calls.release.clear()
+    enola_serve.request_refresh(str(first))
+    await snapshot_calls.entered.wait()
+    build_started = time.time()
+    snapshot_calls.release.set()
+    await enola_serve._checkouts[first].refresh_task
+    after = await enola_serve.call_tool(str(first), "snapshot_receipt", {})
+
+    assert after["text"] == before["text"]
+    assert before["indexed_at"] < after["indexed_at"] <= build_started
+
+
+@pytest.mark.asyncio
+async def test_a_failed_refresh_keeps_the_index_time(repos, monkeypatch):
+    first, _ = repos
+    before = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    real_call_tool_in_session = enola_serve._call_tool_in_session
+
+    async def failing_snapshot(record, tool, arguments):
+        if tool == "generate_snapshot":
+            return {"is_error": True, "text": "enola is out of memory"}
+        return await real_call_tool_in_session(record, tool, arguments)
+
+    monkeypatch.setattr(enola_serve, "_call_tool_in_session", failing_snapshot)
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    after = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert after["indexed_at"] == before["indexed_at"]
 
 
 @pytest.mark.asyncio
