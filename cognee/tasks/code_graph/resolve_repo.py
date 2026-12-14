@@ -519,7 +519,7 @@ async def _adopt_legacy_clone(base: Path, target: Path, clean_url: str, env) -> 
         os.rename(legacy, target)
     except OSError:
         return  # Moved by a concurrent caller; clone instead.
-    logger.info("Moved the clone of %s from %s to %s", clean_url, legacy, target)
+    logger.info("Moved a clone from %s to %s", legacy, target)
 
 
 def _raise_on_redirect(stderr):
