@@ -66,10 +66,12 @@ settings are `WEB_SCRAPER_PROXY_URL`, `WEB_SCRAPER_CA_BUNDLE` and
 - `max_browser_response_bytes`: largest decoded body one Playwright request may
   return, 25 MiB by default. A larger response fails that request; partial
   content is never returned.
-- `browser_route_concurrency`: requests one page fetches at once, 16 by default.
-  A request keeps its slot until the browser has the body, so it also bounds the
-  bodies a page holds in memory. Playwright encodes each body while holding the
-  GIL; a lower cap shortens those pauses.
+- `browser_route_concurrency`: requests one page fetches at once, by default the
+  crawler's `concurrency` (5). A request keeps its slot until the browser has the
+  body, so a page holds at most this many bodies, each up to the response cap.
+  Raise it for pages with many scripts, ideally together with a lower cap.
+  Playwright encodes each body while holding the GIL; a lower cap shortens those
+  pauses.
 
 Renders run on a dedicated executor sized by crawler concurrency, so they leave
 the default executor free for DNS. Cancelling a render stops it on its own event

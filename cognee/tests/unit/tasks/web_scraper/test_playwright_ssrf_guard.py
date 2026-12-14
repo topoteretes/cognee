@@ -534,8 +534,8 @@ def test_browser_limits_default_and_overrides(monkeypatch):
     monkeypatch.delenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES", raising=False)
     crawler = DefaultUrlCrawler(concurrency=3)
     assert crawler.max_browser_response_bytes == 26214400
-    # Per page, and not tied to how many pages are rendered at once.
-    assert crawler.browser_route_concurrency == 16
+    assert crawler.browser_route_concurrency == 3
+    assert DefaultUrlCrawler(browser_route_concurrency=16).browser_route_concurrency == 16
 
     monkeypatch.setenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES", "1024")
     assert DefaultUrlCrawler().max_browser_response_bytes == 1024

@@ -373,9 +373,9 @@ Playwright renders run on their own thread and event loop. Image, media and font
 requests are aborted. Every other response is read into Python before Playwright
 gets it. `WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES` caps one response at 25 MiB
 (26214400 bytes) decoded by default; a larger response fails that request and is
-never truncated. `browser_route_concurrency` (default 16) is per page: a request
-keeps its slot until the browser has the body, so a page holds at most that many
-bodies. Concurrent pages multiply this. Playwright base64- and JSON-encodes each
+never truncated. `browser_route_concurrency` (default: the crawler's
+`concurrency`, 5) is per page: a request keeps its slot until the browser has the
+body, so a page holds at most that many bodies. Concurrent pages multiply this. Playwright base64- and JSON-encodes each
 body while holding the GIL, so a large body briefly pauses the process; lower the
 cap if that matters for your deployment.
 

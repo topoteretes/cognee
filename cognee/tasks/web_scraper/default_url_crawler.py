@@ -62,8 +62,6 @@ BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
 # Every routed body is held in Python before Playwright takes it, so each one is
 # capped (decompressed size). WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES overrides it.
 DEFAULT_MAX_BROWSER_RESPONSE_BYTES = 25 * 1024 * 1024
-# Fetches each page runs at once, close to Chromium's own parallelism for a page.
-DEFAULT_BROWSER_ROUTE_CONCURRENCY = 16
 
 
 async def _browser_http_client(
@@ -217,9 +215,9 @@ class DefaultUrlCrawler:
                 else 25 MiB). A larger response fails that request; it is never
                 truncated.
             browser_route_concurrency: Requests one Playwright page fetches at once
-                (defaults to 16). The limit is per page. A request keeps its slot
-                until the browser has taken the body, so it also bounds how many
-                bodies of a page are held in memory.
+                (defaults to ``concurrency``). The limit is per page. A request keeps
+                its slot until the browser has taken the body, so a page holds at
+                most this many bodies of up to ``max_browser_response_bytes`` each.
         """
         if max_browser_response_bytes is None:
             configured = os.getenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES")
@@ -227,7 +225,7 @@ class DefaultUrlCrawler:
                 int(configured) if configured else DEFAULT_MAX_BROWSER_RESPONSE_BYTES
             )
         if browser_route_concurrency is None:
-            browser_route_concurrency = DEFAULT_BROWSER_ROUTE_CONCURRENCY
+            browser_route_concurrency = concurrency
         if max_browser_response_bytes <= 0:
             raise ValueError("max_browser_response_bytes must be positive")
         if concurrency <= 0 or browser_route_concurrency <= 0:
