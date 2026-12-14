@@ -27,6 +27,7 @@ from cognee.infrastructure.llm.ollama_support import (
         ("llama3.2:1b", "llama3.2:1b", "problematic", True),
         ("llama3.1:8b", "llama3.1:8b", "recommended", False),
         ("llama3:8b", "llama3:8b", "unknown", True),
+        ("qwen2.5-coder:14b", "qwen2.5-coder:14b", "unknown", True),
         ("qwen3:32b", "qwen3:32b", "unknown", True),
         ("random-model", "random-model", "unknown", True),
     ],
