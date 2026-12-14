@@ -376,6 +376,8 @@ class CloudClient:
             payload["code_query"] = kwargs["code_query"]
         if kwargs.get("max_routed_datasets") is not None:
             payload["max_routed_datasets"] = kwargs["max_routed_datasets"]
+        if kwargs.get("retriever_specific_config") is not None:
+            payload["retriever_specific_config"] = kwargs["retriever_specific_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/recall",
@@ -964,6 +966,8 @@ class CloudClient:
             payload["codeQuery"] = kwargs["code_query"]
         if kwargs.get("max_routed_datasets") is not None:
             payload["maxRoutedDatasets"] = kwargs["max_routed_datasets"]
+        if kwargs.get("retriever_specific_config") is not None:
+            payload["retrieverSpecificConfig"] = kwargs["retriever_specific_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/search",
