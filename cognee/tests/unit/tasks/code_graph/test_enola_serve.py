@@ -478,7 +478,7 @@ def _hash_file(file) -> str:
 @pytest.mark.asyncio
 async def test_status_gives_the_hash_of_each_indexed_file_and_none_for_another(repos):
     first, _ = repos
-    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
 
     state = enola_serve.index_state(str(first), ["billing/invoice.py", "billing/missing.py"])
 
@@ -487,6 +487,7 @@ async def test_status_gives_the_hash_of_each_indexed_file_and_none_for_another(r
             "billing/invoice.py": _hash_file(first / "billing" / "invoice.py"),
             "billing/missing.py": None,
         },
+        "indexed_at": answer["indexed_at"],
         "refreshing": False,
         "last_error": None,
     }
@@ -547,11 +548,12 @@ async def test_failed_refresh_reports_its_error_and_keeps_the_old_hashes(repos):
 
 
 @pytest.mark.asyncio
-async def test_unreadable_snapshot_description_keeps_the_old_hashes(repos, monkeypatch):
+async def test_unreadable_snapshot_description_leaves_no_hashes(repos, monkeypatch):
+    """enola already answers from the new index, so the old hashes would name the wrong
+    content."""
     first, _ = repos
     invoice = first / "billing" / "invoice.py"
-    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
-    old_hash = _hash_file(invoice)
+    loaded = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
     with open(invoice, "a") as file:
         file.write("\n\ndef added(amount):\n    return amount + 41\n")
 
@@ -562,9 +564,39 @@ async def test_unreadable_snapshot_description_keeps_the_old_hashes(repos, monke
     enola_serve.request_refresh(str(first))
     await enola_serve._checkouts[first].refresh_task
     state = enola_serve.index_state(str(first), ["billing/invoice.py"])
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
 
-    assert state["hashes"]["billing/invoice.py"] == old_hash
+    assert state["hashes"]["billing/invoice.py"] is None
+    assert state["indexed_at"] == answer["indexed_at"] > loaded["indexed_at"]
     assert state["last_error"].startswith("cannot read the files of the new index")
+
+
+@pytest.mark.asyncio
+async def test_status_gives_the_old_time_with_the_old_hashes_while_the_new_ones_are_read(
+    repos, monkeypatch
+):
+    first, _ = repos
+    invoice = first / "billing" / "invoice.py"
+    loaded = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    old_hash = _hash_file(invoice)
+    with open(invoice, "a") as file:
+        file.write("\n\ndef added(amount):\n    return amount + 41\n")
+    read_file_hashes = enola_serve._read_file_hashes
+    seen = []
+
+    def read_while_watching(path):
+        seen.append(enola_serve.index_state(str(first), ["billing/invoice.py"]))
+        return read_file_hashes(path)
+
+    monkeypatch.setattr(enola_serve, "_read_file_hashes", read_while_watching)
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    after = enola_serve.index_state(str(first), ["billing/invoice.py"])
+
+    assert seen[0]["indexed_at"] == loaded["indexed_at"]
+    assert seen[0]["hashes"]["billing/invoice.py"] == old_hash
+    assert after["indexed_at"] > loaded["indexed_at"]
+    assert after["hashes"]["billing/invoice.py"] == _hash_file(invoice)
 
 
 @pytest.mark.asyncio
@@ -593,6 +625,7 @@ async def test_status_of_a_checkout_without_an_index_has_no_hashes_and_starts_no
 
     assert state == {
         "hashes": {"billing/invoice.py": None},
+        "indexed_at": None,
         "refreshing": False,
         "last_error": None,
     }

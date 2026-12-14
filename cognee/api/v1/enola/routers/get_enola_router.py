@@ -78,6 +78,12 @@ class EnolaRefreshAnswerDTO(BaseModel):
 class EnolaRefreshStatusAnswerDTO(BaseModel):
     available: Literal[True]
     hashes: dict[str, str | None]
+    indexed_at: float | None = Field(
+        description=(
+            "When the build of the index that holds these hashes started, in seconds "
+            "since the epoch, as /call gives it. Null before the first build."
+        )
+    )
     refreshing: bool
     last_error: str | None = None
 
@@ -156,10 +162,13 @@ def get_enola_router() -> APIRouter:
           as enola lists them (`pkg/a.py`). Any other form is refused with 422.
 
         ## Response
-        `{"available": true, "hashes": {file: sha256 or null}, "refreshing": ..., "last_error": ...}`.
-        A hash is null for a file the index does not hold, and for every file of a checkout
-        that has no index yet. `refreshing` is true while a load or refresh runs or is asked
-        for. `last_error` says why the last one failed; the hashes are then the old ones.
+        `{"available": true, "hashes": {file: sha256 or null}, "indexed_at": ..., "refreshing": ...,
+        "last_error": ...}`. A hash is null for a file the index does not hold, and for every
+        file of a checkout that has no index yet. `indexed_at` is the time `/call` gives with
+        its answers: when the two differ, they come from different indexes. `refreshing` is
+        true while a load or refresh runs or is asked for. `last_error` says why the last one
+        failed: after a failed build the hashes are the old ones, and after a build whose
+        hashes cannot be read they are all null.
         `{"available": false, "reason": ...}` when the server cannot answer for the checkout.
         """
         try:

@@ -155,12 +155,16 @@ async def _start_process(path: Path) -> _Process:
     # Port 0 makes enola pick a free port. With a session timeout of one year,
     # a session ends only with the process.
     command += ["--http", "127.0.0.1:0", "--session-timeout", "8760h"]
-    subprocess = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=folder,
-        env={**os.environ, **_SUBPROCESS_ENV_OVERRIDES},
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        subprocess = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=folder,
+            env={**os.environ, **_SUBPROCESS_ENV_OVERRIDES},
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as error:
+        # Windows does not name the file that is missing.
+        raise OSError(f"enola serve did not start ({command[0]}): {error}") from error
     lines = []
     try:
         while True:
@@ -287,20 +291,25 @@ async def _generate_snapshot(record: _Checkout) -> dict:
         record, "generate_snapshot", {"repo_path": str(record.path)}
     )
     if answer["is_error"]:
+        # enola still answers from the old index, so its files, time and hashes stay.
         record.last_error = answer["text"]
         return answer
-    record.indexed_files = files
-    record.indexed_at = started
     try:
         # The file lists every file of the checkout, which is large for a large
         # repository, so it is read outside the event loop.
-        record.file_hashes = await asyncio.to_thread(_read_file_hashes, record.path)
+        file_hashes = await asyncio.to_thread(_read_file_hashes, record.path)
+        last_error = None
     except (OSError, ValueError, KeyError, EnolaUnavailableError) as error:
-        # The old hashes stay, so that the index cannot look newer than it is.
-        record.last_error = f"cannot read the files of the new index: {error}"
-        logger.warning("enola: %s", record.last_error)
-        return answer
-    record.last_error = None
+        # enola already answers from the new index, so the old hashes would be wrong.
+        file_hashes = None
+        last_error = f"cannot read the files of the new index: {error}"
+        logger.warning("enola: %s", last_error)
+    # Set together, with no await between them, so that index_state never gives the
+    # time of one index with the hashes of another.
+    record.indexed_files = files
+    record.indexed_at = started
+    record.file_hashes = file_hashes
+    record.last_error = last_error
     return answer
 
 
@@ -480,12 +489,15 @@ async def _refresh_index(record: _Checkout) -> None:
 def index_state(checkout: str, files: list[str]) -> dict:
     """Say which content of each file the checkout's index holds. Start nothing.
 
-    Return ``{"hashes": {file: sha256 or None}, "refreshing": bool, "last_error": str or
-    None}``. ``files`` are paths relative to the checkout, with forward slashes, as
-    enola lists them. A hash is None for a file the index does not hold, and for
-    every file of a checkout that has no index yet. ``refreshing`` is true while a
-    load or refresh runs or is asked for. A failed refresh keeps the old hashes and
-    sets ``last_error``.
+    Return ``{"hashes": {file: sha256 or None}, "indexed_at": float or None,
+    "refreshing": bool, "last_error": str or None}``. ``files`` are paths relative to
+    the checkout, with forward slashes, as enola lists them. A hash is None for a file
+    the index does not hold, and for every file of a checkout that has no index yet.
+    ``indexed_at`` is the time ``call_tool_at`` gives with its answers, so a caller
+    can tell that both describe the same index. ``refreshing`` is true while a load
+    or refresh runs or is asked for. A failed refresh keeps the old hashes and sets
+    ``last_error``. A refresh whose hashes cannot be read leaves every hash None,
+    because enola already answers from the new index.
     """
     path = resolve_checkout_path(checkout)
     record = _checkouts.get(path)
@@ -498,6 +510,7 @@ def index_state(checkout: str, files: list[str]) -> dict:
     )
     return {
         "hashes": {file: held.get(file) for file in files},
+        "indexed_at": record.indexed_at if record else None,
         "refreshing": building,
         "last_error": record.last_error if record else None,
     }

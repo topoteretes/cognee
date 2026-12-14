@@ -58,7 +58,12 @@ def test_refresh_passes_the_checkout_to_the_module(client, monkeypatch):
 
 
 def test_refresh_status_returns_the_state_of_the_index(client, monkeypatch):
-    state = {"hashes": {"a.py": "ab12", "new.py": None}, "refreshing": True, "last_error": None}
+    state = {
+        "hashes": {"a.py": "ab12", "new.py": None},
+        "indexed_at": 1765000000.5,
+        "refreshing": True,
+        "last_error": None,
+    }
     index_state = Mock(return_value=state)
     monkeypatch.setattr(enola_serve, "index_state", index_state)
 
