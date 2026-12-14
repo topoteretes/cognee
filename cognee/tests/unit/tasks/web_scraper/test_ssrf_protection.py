@@ -148,19 +148,31 @@ def test_is_http_requests_allowed_parsing(value, expected, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "ipv4", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "192.168.1.1", "100.64.0.1"]
+    "address",
+    [
+        # Teredo, even with public server and client addresses (8.8.8.8 twice).
+        "2001:0:808:808::f7f7:f7f7",
+        # NAT64 (RFC 6052) to loopback, private, metadata and carrier-grade NAT.
+        "64:ff9b::7f00:1",
+        "64:ff9b::a00:1",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b::6440:1",
+        # NAT64 to a public address: ::/8 is reserved, so this was blocked before.
+        "64:ff9b::808:808",
+        # Local-use NAT64 (RFC 8215).
+        "64:ff9b:1::a00:1",
+        # 6to4 carrying loopback, private and metadata addresses.
+        "2002:7f00:1::",
+        "2002:c0a8:101::1",
+        "2002:a9fe:a9fe::",
+        # IPv4-mapped loopback.
+        "::ffff:127.0.0.1",
+    ],
 )
-def test_nat64_cannot_hide_a_blocked_ipv4(ipv4):
-    translated = ipaddress.IPv6Address(
-        int(ipaddress.IPv6Address("64:ff9b::")) | int(ipaddress.IPv4Address(ipv4))
-    )
-    assert ssrf.is_blocked_ip(translated)
-
-
-def test_nat64_public_ipv4_remains_public():
-    assert not ssrf.is_blocked_ip(ipaddress.ip_address("64:ff9b::5db8:d822"))
-
-
-@pytest.mark.parametrize("address", ["::ffff:127.0.0.1", "2002:7f00:1::", "2002:a9fe:a9fe::"])
-def test_tunneled_ipv6_cannot_hide_non_public_ipv4(address):
+def test_ipv6_that_carries_an_ipv4_address_is_blocked(address):
     assert ssrf.is_blocked_ip(ipaddress.ip_address(address))
+
+
+@pytest.mark.parametrize("address", ["::ffff:8.8.8.8", "2606:4700::1111", "8.8.8.8"])
+def test_public_addresses_are_allowed(address):
+    assert not ssrf.is_blocked_ip(ipaddress.ip_address(address))
