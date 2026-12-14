@@ -1,8 +1,11 @@
 """Facts, stored conflicts, prompts and answers the reviewer's tests share."""
 
+from datetime import date, timedelta
+
 from cognee.modules.engine.models.FactConflict import FactConflict
 from cognee.tasks.memify.review_conflicts import schema
 from cognee.tasks.memify.review_conflicts.build_review_prompt import build_review_prompt
+from cognee.tasks.memify.review_conflicts.models import ReviewScope
 from cognee.tasks.memify.review_conflicts.select_review_facts import (
     find_fact_comparisons,
     select_section_facts,
@@ -27,6 +30,26 @@ def fact(fact_id, target, date, *, relationship="has_ceo", text=None, source=Non
         "effective_date": date,
         "observed_at": None,
     }
+
+
+def build_located_in_scope(berlin: int, paris: int) -> ReviewScope:
+    """Acme is in Berlin in `berlin` documents, then in Paris in the `paris` newest ones.
+
+    One claim per document, five days apart, each written in the same words.
+    """
+    nodes = {
+        "acme": {"type": "Entity", "name": "Acme", "types": ["Company"]},
+        "berlin": {"type": "Entity", "name": "Berlin", "types": ["City"]},
+        "paris": {"type": "Entity", "name": "Paris", "types": ["City"]},
+    }
+    facts = {}
+    for number, city in enumerate(["berlin"] * berlin + ["paris"] * paris):
+        stated = (date(2020, 1, 1) + timedelta(days=5 * number)).isoformat()
+        text = f"Acme is based in {city.title()}"
+        facts[f"loc-{number}"] = fact(
+            f"loc-{number}", city, stated, relationship="located_in", text=text
+        )
+    return ReviewScope("dataset", {"acme": nodes["acme"]}, facts, nodes=nodes)
 
 
 def alice_group_and_lone_statement(scope):

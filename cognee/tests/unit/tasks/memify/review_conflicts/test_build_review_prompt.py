@@ -11,6 +11,7 @@ from cognee.tasks.memify.review_conflicts.build_review_prompt import build_revie
 from cognee.tasks.memify.review_conflicts.select_review_facts import find_fact_comparisons
 from cognee.tests.unit.tasks.memify.review_conflicts.review_builders import (
     alice_group_and_lone_statement,
+    build_located_in_scope,
     build_prompt,
     existing_conflict,
     fact,
@@ -102,3 +103,36 @@ def test_competing_line_names_only_labels_in_that_subjects_section(scope):
     acme_section, alice_section = prompt.text.split("\n\n")[:2]
     assert "Competing relationships" not in acme_section
     assert "Competing relationships: r2, r3" in alice_section
+
+
+def test_claims_with_one_relationship_and_value_share_a_line():
+    scope = build_located_in_scope(berlin=300, paris=60)
+    prompt = build_prompt(scope, ["acme"])
+    claim_lines = [line for line in prompt.text.splitlines() if line.startswith("[r")]
+    assert len(claim_lines) == 2
+    assert sorted(len(facts) for facts in prompt.fact_labels.values()) == [60, 300]
+    assert set().union(*prompt.fact_labels.values()) == set(scope.facts)
+    assert "Competing relationships: r1, r2\n" in prompt.text
+
+
+def test_claim_line_counts_its_facts_and_shows_each_statement_once():
+    scope = build_located_in_scope(berlin=3, paris=2)
+    scope.facts["loc-1"]["properties"]["edge_text"] = "Acme's HQ is in Berlin"
+    scope.facts["founded"] = fact(
+        "founded", "berlin", "2021-01-01", relationship="founded_in", text="Acme began in Berlin"
+    )
+    lines = [line for line in build_prompt(scope, ["acme"]).text.splitlines() if line[:2] == "[r"]
+    assert len(lines) == 3
+    berlin = "--located_in--> n2 | 3 facts | Acme is based in Berlin; Acme's HQ is in Berlin |"
+    assert any(berlin in line for line in lines)
+    assert any("--founded_in--> n2 | 1 fact | Acme began in Berlin |" in line for line in lines)
+    assert any("--located_in--> n3 | 2 facts | Acme is based in Paris |" in line for line in lines)
+
+
+def test_claim_between_two_subjects_has_a_line_in_each_section(scope):
+    comparisons = find_fact_comparisons(scope.facts, scope.nodes, scope.since)
+    prompt = build_review_prompt(scope, comparisons, {"acme": ["e1", "e2"], "alice": ["e1"]})
+    assert prompt.fact_labels == {"r1": ("e1",), "r2": ("e2",), "r3": ("e1",)}
+    acme_section, alice_section = prompt.text.split("\n\n")[:2]
+    assert "[r1] n1 --has_ceo--> n2 | 1 fact" in acme_section
+    assert "[r3] n1 --has_ceo--> n2 | 1 fact" in alice_section

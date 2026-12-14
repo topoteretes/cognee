@@ -1,5 +1,6 @@
 """What of the model's answer a review keeps: labels, statuses, drops and partial answers."""
 
+from collections import Counter
 from copy import deepcopy
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from cognee.tasks.memify.review_conflicts import schema
 from cognee.tasks.memify.review_conflicts.accept_review import accept_review_response
 from cognee.tests.unit.tasks.memify.review_conflicts.review_builders import (
+    build_located_in_scope,
     build_prompt,
     existing_conflict,
     fact,
@@ -17,6 +19,19 @@ from cognee.tests.unit.tasks.memify.review_conflicts.review_builders import (
 def accept(scope, output):
     prompt = build_prompt(scope, list(scope.entities))
     return accept_review_response(output, scope, prompt)
+
+
+def move_to_paris(current: list[str], superseded: list[str]) -> schema.ReviewResponse:
+    """An answer to Acme's `located_in` lines, with these line labels in each status."""
+    conflict = schema.ReportedConflict(
+        about="n1",
+        attribute="located_in",
+        kind="time_varying",
+        text="Acme moved from Berlin to Paris.",
+        current=current,
+        superseded=superseded,
+    )
+    return schema.ReviewResponse(reviewed=["n1"], conflicts=[conflict])
 
 
 def test_dated_conflict_uses_relationship_identity_and_preserves_facts(scope):
@@ -93,6 +108,44 @@ def test_invalid_output_rejects_call(scope, case):
         output.conflicts[0].current = output.conflicts[0].superseded = []
     with pytest.raises(ValueError):
         accept(scope, output)
+
+
+def test_a_line_status_covers_every_fact_behind_it():
+    scope = build_located_in_scope(berlin=300, paris=60)
+    prompt = build_prompt(scope, ["acme"])
+    berlin, paris = sorted(prompt.fact_labels, key=lambda label: -len(prompt.fact_labels[label]))
+    batch = accept_review_response(move_to_paris([paris], [berlin]), scope, prompt)
+    statuses = batch.accepted_conflicts[0].fact_statuses
+    assert Counter(statuses.values()) == {"current": 60, "superseded": 300}
+    current = {
+        scope.facts[fact_id]["target"]
+        for fact_id, status in statuses.items()
+        if status == "current"
+    }
+    assert current == {"paris"}
+    assert batch.shown_fact_ids == set(scope.facts)
+
+
+@pytest.mark.parametrize("returned", [False, True])
+def test_a_value_takes_one_status_across_its_lines(returned):
+    scope = build_located_in_scope(berlin=3, paris=2)
+    scope.facts["hq"] = fact(
+        "hq", "berlin", "2030-01-01", relationship="headquartered_in", text="HQ back in Berlin"
+    )
+    prompt = build_prompt(scope, ["acme"])
+    label_of = {
+        (scope.facts[facts[0]]["relationship"], scope.facts[facts[0]]["target"]): label
+        for label, facts in prompt.fact_labels.items()
+    }
+    berlin, paris = label_of["located_in", "berlin"], label_of["located_in", "paris"]
+    hq = label_of["headquartered_in", "berlin"]
+    if not returned:
+        with pytest.raises(ValueError, match="one value two statuses"):
+            accept_review_response(move_to_paris([paris, hq], [berlin]), scope, prompt)
+        return
+    batch = accept_review_response(move_to_paris([berlin, hq], [paris]), scope, prompt)
+    statuses = batch.accepted_conflicts[0].fact_statuses
+    assert Counter(statuses.values()) == {"current": 4, "superseded": 2}
 
 
 def test_conflict_about_an_unreviewed_subject_is_not_accepted(scope):

@@ -38,7 +38,7 @@ def accept_review_response(
     # Logged before the two steps below, either of which can reject the whole response:
     # a partial response is worth its warning even when the rest of it is invalid.
     unreviewed = _find_unreviewed_subjects(prompt, reviewed)
-    shown_fact_ids = set(prompt.fact_labels.values())
+    shown_fact_ids = set().union(*prompt.fact_labels.values())
     accepted_conflicts = _accept_conflicts(response.conflicts, scope, prompt, reviewed)
     drops = _accept_drops(
         response.drop, scope, prompt, reviewed, accepted_conflicts, shown_fact_ids
@@ -150,9 +150,9 @@ def _accept_conflict(
 def _resolve_fact_statuses(
     result: ReportedConflict, about: str, scope: ReviewScope, prompt: ReviewPrompt
 ) -> dict[str, str]:
-    """Each labelled fact in exactly one status.
+    """Each fact behind a labelled line in exactly one status, the status of its line.
 
-    A label must be one this call showed, in any subject's section, and its fact must
+    A label must be one this call showed, in any subject's section, and its facts must
     touch the conflict's subject; any other label rejects the response.
     """
     statuses: dict[str, str] = {}
@@ -162,15 +162,32 @@ def _resolve_fact_statuses(
         ("conflicting", result.conflicting),
     ):
         for label in labels:
-            fact_id = prompt.fact_labels.get(label)
-            if fact_id is None or fact_id in statuses:
+            if label not in prompt.fact_labels:
                 raise ValueError("Unknown or repeated conflict fact")
-            if about not in get_endpoints(scope.facts[fact_id]):
-                raise ValueError("Conflict fact is unrelated to its subject")
-            statuses[fact_id] = status
+            for fact_id in prompt.fact_labels[label]:
+                if fact_id in statuses:
+                    raise ValueError("Unknown or repeated conflict fact")
+                if about not in get_endpoints(scope.facts[fact_id]):
+                    raise ValueError("Conflict fact is unrelated to its subject")
+                statuses[fact_id] = status
     if not statuses:
         raise ValueError("A conflict requires facts")
+    _check_one_status_per_value(about, statuses, scope)
     return statuses
+
+
+def _check_one_status_per_value(about: str, statuses: dict[str, str], scope: ReviewScope) -> None:
+    """Reject a conflict whose lines give one value two statuses, as `located_in Berlin`
+    superseded and `headquartered_in Berlin` current: a value is current or not as a whole."""
+    status_of_value: dict[str, str] = {}
+    for fact_id, status in statuses.items():
+        fact = scope.facts[fact_id]
+        if is_statement(fact):
+            continue
+        source, target = get_endpoints(fact)
+        value = target if source == about else source
+        if status_of_value.setdefault(value, status) != status:
+            raise ValueError("A conflict gives one value two statuses")
 
 
 def _choose_conflict_attribute(result: ReportedConflict, facts: list[dict]) -> str:
