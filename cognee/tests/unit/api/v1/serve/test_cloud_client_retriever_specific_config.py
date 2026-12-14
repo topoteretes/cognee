@@ -147,3 +147,73 @@ async def test_sdk_search_forwards_retriever_specific_config(monkeypatch):
     route, body = server.posts[0]
     assert route == "search"
     assert body.get("retrieverSpecificConfig") == config
+
+
+@pytest.mark.asyncio
+async def test_sdk_search_refuses_response_model_on_remote(monkeypatch):
+    """cognee.search() refuses response_model over serve() before sending anything."""
+    import cognee
+    from cognee.api.v1.serve import state as serve_state
+    from cognee.exceptions import CogneeValidationError
+
+    client, server = _client()
+    monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
+
+    with pytest.raises(CogneeValidationError, match="recall\\(response_model=...\\)"):
+        await cognee.search(
+            "what is cognee?",
+            retriever_specific_config={"chunks_top_k": 3, "response_model": _Answer},
+        )
+
+    assert server.posts == []
+
+
+@pytest.mark.asyncio
+async def test_server_reads_the_bodies_the_client_sends(monkeypatch):
+    """The recall (snake_case) and search (camelCase) bodies reach the server's functions."""
+    import importlib
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    # The packages re-export same-named functions, so import the modules by dotted path.
+    recall_pkg = importlib.import_module("cognee.api.v1.recall")
+    search_pkg = importlib.import_module("cognee.api.v1.search")
+    search_router = importlib.import_module("cognee.api.v1.search.routers.get_search_router")
+    recall_router = importlib.import_module("cognee.api.v1.recall.routers.get_recall_router")
+
+    client, server = _client()
+    config = {"chunks_top_k": 4, "entities_top_k": 6}
+    await client.recall("what is cognee?", retriever_specific_config=config)
+    await client.search("what is cognee?", retriever_specific_config=config)
+    bodies = dict(server.posts)
+
+    received = {}
+
+    async def fake_recall(**kwargs):
+        received["recall"] = kwargs["retriever_specific_config"]
+        return []
+
+    async def fake_search(**kwargs):
+        received["search"] = kwargs["retriever_specific_config"]
+        return []
+
+    monkeypatch.setattr(recall_pkg, "recall", fake_recall)
+    monkeypatch.setattr(search_pkg, "search", fake_search)
+    monkeypatch.setattr(recall_router, "send_telemetry", lambda *a, **k: None)
+    monkeypatch.setattr(search_router, "send_telemetry", lambda *a, **k: None)
+
+    app = FastAPI()
+    app.include_router(recall_router.get_recall_router(), prefix="/api/v1/recall")
+    app.include_router(search_router.get_search_router(), prefix="/api/v1/search")
+    user = SimpleNamespace(id=uuid4(), tenant_id=None)
+    app.dependency_overrides[recall_router.get_authenticated_user] = lambda: user
+    app.dependency_overrides[search_router.get_authenticated_user] = lambda: user
+    http = TestClient(app)
+
+    for route in ("recall", "search"):
+        response = http.post(f"/api/v1/{route}", json=bodies[route])
+        assert response.status_code == 200, response.text
+        assert received[route] == config

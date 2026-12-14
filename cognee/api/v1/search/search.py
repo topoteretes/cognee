@@ -94,7 +94,10 @@ async def search(
     ``top_k``, ``node_type``, ``node_name``, ``only_context``, ``verbose``,
     ``include_references``, ``code_query``, ``skills``, ``tools``, ``max_iter``,
     ``max_routed_datasets`` and ``retriever_specific_config`` are forwarded; the
-    remaining arguments are not, and the remote's JSON response is returned.
+    remaining arguments are not, and the remote's JSON response is returned. A
+    ``response_model`` in ``retriever_specific_config`` raises
+    ``CogneeValidationError`` there: a model class cannot be sent, and the server
+    refuses it. ``recall(response_model=...)`` returns structured output remotely.
 
     Search Prerequisites:
         - **Memory built**: data added with ``cognee.add()`` and processed with
@@ -387,6 +390,17 @@ async def search(
         # The wire carries the class name and cannot tell node_type=None from an
         # omitted one, so the local rule for names without a type applies here.
         node_name_scope(node_type, node_name)
+        # A model class cannot be serialized into the request, and /api/v1/search
+        # refuses response_model; recall() sends it as a JSON Schema instead.
+        if "response_model" in (retriever_specific_config or {}):
+            raise CogneeValidationError(
+                message=(
+                    "response_model in retriever_specific_config is not supported by search() "
+                    "on a remote instance; use recall(response_model=...) for structured "
+                    "output over serve()."
+                ),
+                name="RemoteSearchResponseModelUnsupported",
+            )
         return await client.search(
             query_text,
             search_type=query_type,
