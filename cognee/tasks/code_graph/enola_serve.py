@@ -23,6 +23,7 @@ import asyncio
 import json
 import os
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,6 +72,8 @@ class _Checkout:
     # The files (``_list_files``) the index was last built from. A new index brings a
     # new dict.
     indexed_files: dict[str, tuple[int, int]] | None = None
+    # When the build of that index started, in seconds since the epoch.
+    indexed_at: float | None = None
 
 
 _checkouts: dict[Path, _Checkout] = {}
@@ -225,17 +228,21 @@ def _list_files(path: Path) -> dict[str, tuple[int, int]]:
 
 
 async def _generate_snapshot(record: _Checkout) -> dict:
-    """Build the checkout's index from its files and remember the files.
+    """Build the checkout's index from its files and remember the files and the time.
 
-    The files are listed before enola reads them, so an edit made while the index
-    is built still counts as a change afterwards.
+    The files are listed, and the time taken, before enola reads them, so an edit
+    made while the index is built still counts as a change afterwards. A build
+    that finds the same content still moves the time, although enola keeps the
+    date of its receipt.
     """
+    started = time.time()
     files = await asyncio.to_thread(_list_files, record.path)
     answer = await _call_tool_in_session(
         record, "generate_snapshot", {"repo_path": str(record.path)}
     )
     if not answer["is_error"]:
         record.indexed_files = files
+        record.indexed_at = started
     return answer
 
 
@@ -312,16 +319,24 @@ def _existing_folder(path: Path) -> Path:
 async def call_tool(checkout: str, tool: str, arguments: dict) -> dict:
     """Pass one question a caller asks about a checkout to enola.
 
-    Return {"is_error": bool, "text": str}.
+    Return {"is_error": bool, "text": str, "indexed_at": float}.
     """
     return await call_tool_at(resolve_checkout_path(checkout), tool, arguments)
 
 
 async def call_tool_at(path: Path, tool: str, arguments: dict) -> dict:
     """Pass one question to enola for a folder that ``resolve_checkout_path`` or
-    ``recorded_checkout_path`` returned. Return {"is_error": bool, "text": str}."""
+    ``recorded_checkout_path`` returned.
+
+    Return {"is_error": bool, "text": str, "indexed_at": float}: ``indexed_at`` is
+    when the build of the index started (``_generate_snapshot``). It is read before
+    the question, so an answer from a newer index gets the older time, never the
+    reverse.
+    """
     record = await _ensure_checkout_loaded(path)
-    return await _call_tool_in_session(record, tool, arguments)
+    indexed_at = record.indexed_at
+    answer = await _call_tool_in_session(record, tool, arguments)
+    return {**answer, "indexed_at": indexed_at}
 
 
 def request_refresh(checkout: str) -> None:

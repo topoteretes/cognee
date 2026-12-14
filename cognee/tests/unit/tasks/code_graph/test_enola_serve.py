@@ -5,6 +5,7 @@ The tests are skipped when the binary is not installed.
 
 import asyncio
 import importlib
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -379,6 +380,45 @@ async def test_two_refresh_requests_within_one_second_lead_to_one_snapshot(repos
     await enola_serve._checkouts[first].refresh_task
 
     assert snapshot_calls.count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_finds_the_same_content_moves_the_index_time(repos, snapshot_calls):
+    """enola keeps the date of its receipt when a build finds the same content (after
+    ``git add`` or ``touch``); ``indexed_at`` still moves, to the start of that build."""
+    first, _ = repos
+    before = await enola_serve.call_tool(str(first), "snapshot_receipt", {})
+
+    snapshot_calls.entered.clear()
+    snapshot_calls.release.clear()
+    enola_serve.request_refresh(str(first))
+    await snapshot_calls.entered.wait()
+    build_started = time.time()
+    snapshot_calls.release.set()
+    await enola_serve._checkouts[first].refresh_task
+    after = await enola_serve.call_tool(str(first), "snapshot_receipt", {})
+
+    assert after["text"] == before["text"]
+    assert before["indexed_at"] < after["indexed_at"] <= build_started
+
+
+@pytest.mark.asyncio
+async def test_a_failed_refresh_keeps_the_index_time(repos, monkeypatch):
+    first, _ = repos
+    before = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    real_call_tool_in_session = enola_serve._call_tool_in_session
+
+    async def failing_snapshot(record, tool, arguments):
+        if tool == "generate_snapshot":
+            return {"is_error": True, "text": "enola is out of memory"}
+        return await real_call_tool_in_session(record, tool, arguments)
+
+    monkeypatch.setattr(enola_serve, "_call_tool_in_session", failing_snapshot)
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    after = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert after["indexed_at"] == before["indexed_at"]
 
 
 @pytest.mark.asyncio
