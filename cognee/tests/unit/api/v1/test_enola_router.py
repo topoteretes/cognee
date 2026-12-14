@@ -58,31 +58,15 @@ def test_refresh_passes_the_checkout_to_the_module(client, monkeypatch):
 
 
 def test_refresh_status_returns_the_state_of_the_index(client, monkeypatch):
-    state = {"hashes": {"a.py": "ab12", "new.py": None}, "refreshing": True, "last_error": None}
+    state = {"indexed_at": 1765707000.5, "refreshing": False, "last_error": "bad intent file"}
     index_state = Mock(return_value=state)
     monkeypatch.setattr(enola_serve, "index_state", index_state)
 
-    response = client.post(
-        "/enola/refresh/status", json={"checkout": "/repo", "files": ["a.py", "new.py"]}
-    )
+    response = client.post("/enola/refresh/status", json={"checkout": "/repo"})
 
     assert response.status_code == 200
     assert response.json() == {"available": True, **state}
-    index_state.assert_called_once_with("/repo", ["a.py", "new.py"])
-
-
-@pytest.mark.parametrize(
-    "file",
-    ["/repo/a.py", "C:/repo/a.py", "pkg\\a.py", "../a.py", "pkg/../a.py", "./a.py", "pkg/", ""],
-)
-def test_refresh_status_refuses_a_path_in_another_form(client, monkeypatch, file):
-    index_state = Mock()
-    monkeypatch.setattr(enola_serve, "index_state", index_state)
-
-    response = client.post("/enola/refresh/status", json={"checkout": "/repo", "files": [file]})
-
-    assert response.status_code == 422
-    index_state.assert_not_called()
+    index_state.assert_called_once_with("/repo")
 
 
 @pytest.mark.parametrize(
@@ -90,7 +74,7 @@ def test_refresh_status_refuses_a_path_in_another_form(client, monkeypatch, file
     [
         ("/enola/call", "call_tool", AsyncMock, {"checkout": "/repo", "tool": "show_symbol"}),
         ("/enola/refresh", "request_refresh", Mock, {"checkout": "/repo"}),
-        ("/enola/refresh/status", "index_state", Mock, {"checkout": "/repo", "files": ["a.py"]}),
+        ("/enola/refresh/status", "index_state", Mock, {"checkout": "/repo"}),
     ],
 )
 def test_unavailable_is_an_answer_and_not_an_error(

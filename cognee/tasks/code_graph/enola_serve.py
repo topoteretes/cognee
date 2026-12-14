@@ -7,10 +7,9 @@ that it keeps in memory. Three routes reach this module:
 - ``POST /api/v1/enola/call`` passes one tool call to enola (``call_tool``).
 - ``POST /api/v1/enola/refresh`` asks for a new index of a checkout after an
   edit (``request_refresh``).
-- ``POST /api/v1/enola/refresh/status`` says which content of each given file
-  the index holds, and whether a refresh is under way (``index_state``). A
-  caller compares the SHA-256 of a file on disk with the one the index holds,
-  and so learns whether an answer already covers its latest edit.
+- ``POST /api/v1/enola/refresh/status`` says when the index was built, whether
+  a new one is being built, and why the last build failed (``index_state``). A
+  caller that waits for the index to cover an edit learns from it when to stop.
 
 Nothing starts before the first call. The first question or refresh for a
 checkout starts its process and loads the checkout. A question waits for this
@@ -78,10 +77,8 @@ class _Checkout:
     indexed_files: dict[str, tuple[int, int]] | None = None
     # When the build of that index started, in seconds since the epoch.
     indexed_at: float | None = None
-    # The SHA-256 of each file in the index that enola answers from, by its path
-    # relative to the checkout. None until the first index is built.
-    file_hashes: dict[str, str] | None = None
-    # Why the last load or refresh failed. Cleared by the next one that succeeds.
+    # Why the last load or build of the index failed. Cleared by the next build that
+    # succeeds.
     last_error: str | None = None
 
 
@@ -101,45 +98,9 @@ def _write_shared_file(file: Path, text: str) -> None:
         file.write_text(text)
 
 
-def _find_output_folder() -> Path:
-    """The folder that every enola process writes to (``--output-root``)."""
-    return Path(get_base_config().system_root_directory) / "enola_serve"
-
-
-def _find_snapshot_meta(path: Path) -> Path | None:
-    """Return the file in which enola describes the last snapshot of the checkout.
-
-    enola writes the snapshot of a checkout under the output folder, at the
-    checkout's absolute path without its root: ``/repo/x`` goes to
-    ``<output>/repo/x/.enola/``. Should a platform lay it out otherwise, the file
-    whose ``repo_path`` names the checkout is used.
-    """
-    folder = _find_output_folder()
-    expected = folder.joinpath(*path.parts[1:], ".enola", "snapshot.meta.json")
-    if expected.is_file():
-        return expected
-    for candidate in folder.rglob("snapshot.meta.json"):
-        try:
-            repo_path = json.loads(candidate.read_text()).get("repo_path", "")
-        except (OSError, ValueError):
-            continue
-        if repo_path and os.path.normcase(repo_path) == os.path.normcase(str(path)):
-            return candidate
-    return None
-
-
-def _read_file_hashes(path: Path) -> dict[str, str]:
-    """Read the SHA-256 of every file in the checkout's last snapshot, by relative path."""
-    meta_file = _find_snapshot_meta(path)
-    if meta_file is None:
-        raise EnolaUnavailableError(f"enola wrote no snapshot description for {path}.")
-    entries = json.loads(meta_file.read_text()).get("file_hashes") or []
-    return {entry["path"]: entry["hash"] for entry in entries if "path" in entry}
-
-
 async def _start_process(path: Path) -> _Process:
     """Start enola for this checkout and return when it listens."""
-    folder = _find_output_folder()
+    folder = Path(get_base_config().system_root_directory) / "enola_serve"
     folder.mkdir(parents=True, exist_ok=True)
     token_file = folder / "token"
     _write_shared_file(token_file, _TOKEN)
@@ -273,8 +234,7 @@ def _list_files(path: Path) -> dict[str, tuple[int, int]]:
 
 
 async def _generate_snapshot(record: _Checkout) -> dict:
-    """Build the checkout's index from its files and remember the files, the time and
-    the SHA-256 of each file that enola indexed (``index_state``).
+    """Build the checkout's index from its files and remember the files and the time.
 
     The files are listed, and the time taken, before enola reads them, so an edit
     made while the index is built still counts as a change afterwards. A build
@@ -291,34 +251,32 @@ async def _generate_snapshot(record: _Checkout) -> dict:
         return answer
     record.indexed_files = files
     record.indexed_at = started
-    try:
-        # The file lists every file of the checkout, which is large for a large
-        # repository, so it is read outside the event loop.
-        record.file_hashes = await asyncio.to_thread(_read_file_hashes, record.path)
-    except (OSError, ValueError, KeyError, EnolaUnavailableError) as error:
-        # The old hashes stay, so that the index cannot look newer than it is.
-        record.last_error = f"cannot read the files of the new index: {error}"
-        logger.warning("enola: %s", record.last_error)
-        return answer
     record.last_error = None
     return answer
 
 
 async def _load_checkout(record: _Checkout) -> None:
-    """Build the checkout's index. Start the process and open the session if they are missing."""
-    if record.process is None or record.process.subprocess.returncode is not None:
-        record.session_id = None
-        record.process = await _start_process(record.path)
-    # enola keeps a session until the process ends, so a load after a failed
-    # load uses the session again.
-    if record.session_id is None:
-        client = {"name": "cognee", "version": get_cognee_version()}
-        params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
-        await _send_rpc_message(record, "initialize", params)
-        await _send_rpc_message(record, "notifications/initialized", {})
-    answer = await _generate_snapshot(record)
-    if answer["is_error"]:
-        raise EnolaUnavailableError(answer["text"])
+    """Build the checkout's index. Start the process and open the session if they are missing.
+
+    A failure is kept in ``last_error``, whichever step fails.
+    """
+    try:
+        if record.process is None or record.process.subprocess.returncode is not None:
+            record.session_id = None
+            record.process = await _start_process(record.path)
+        # enola keeps a session until the process ends, so a load after a failed
+        # load uses the session again.
+        if record.session_id is None:
+            client = {"name": "cognee", "version": get_cognee_version()}
+            params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+            await _send_rpc_message(record, "initialize", params)
+            await _send_rpc_message(record, "notifications/initialized", {})
+        answer = await _generate_snapshot(record)
+        if answer["is_error"]:
+            raise EnolaUnavailableError(answer["text"])
+    except Exception as error:
+        record.last_error = str(error) or type(error).__name__
+        raise
 
 
 async def _ensure_checkout_loaded(path: Path) -> _Checkout:
@@ -470,27 +428,22 @@ async def _refresh_index(record: _Checkout) -> None:
             logger.warning("enola did not refresh %s", record.path, exc_info=True)
 
 
-def index_state(checkout: str, files: list[str]) -> dict:
-    """Say which content of each file the checkout's index holds. Start nothing.
+def index_state(checkout: str) -> dict:
+    """Say when the checkout's index was built and whether a new one is coming. Start nothing.
 
-    Return ``{"hashes": {file: sha256 or None}, "refreshing": bool, "last_error": str or
-    None}``. ``files`` are paths relative to the checkout, with forward slashes, as
-    enola lists them. A hash is None for a file the index does not hold, and for
-    every file of a checkout that has no index yet. ``refreshing`` is true while a
-    load or refresh runs or is asked for. A failed refresh keeps the old hashes and
-    sets ``last_error``.
+    Return ``{"indexed_at": float or None, "refreshing": bool, "last_error": str or
+    None}``. ``indexed_at`` is the time ``call_tool`` gives with its answers, and None
+    while the checkout has no index. ``refreshing`` is true while a load or refresh
+    runs or is asked for. ``last_error`` says why the last load or build failed; the
+    index is then the earlier one.
     """
-    path = resolve_checkout_path(checkout)
-    record = _checkouts.get(path)
-    held = (record.file_hashes if record else None) or {}
-    building = record is not None and (
-        record.refresh_requested
-        or any(
-            task is not None and not task.done() for task in (record.load_task, record.refresh_task)
-        )
-    )
+    record = _checkouts.get(resolve_checkout_path(checkout))
+    if record is None:
+        return {"indexed_at": None, "refreshing": False, "last_error": None}
+    running = (record.load_task, record.refresh_task)
     return {
-        "hashes": {file: held.get(file) for file in files},
-        "refreshing": building,
-        "last_error": record.last_error if record else None,
+        "indexed_at": record.indexed_at,
+        "refreshing": record.refresh_requested
+        or any(task is not None and not task.done() for task in running),
+        "last_error": record.last_error,
     }

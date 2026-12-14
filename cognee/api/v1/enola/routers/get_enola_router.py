@@ -5,11 +5,10 @@ module cannot serve the checkout, the answer is ``{"available": false, "reason":
 with HTTP 200, because this is the normal case for a server that cannot read the checkout.
 """
 
-from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from cognee.api.DTO import InDTO
 from cognee.modules.users.methods import get_authenticated_user
@@ -28,33 +27,6 @@ class EnolaCallPayloadDTO(InDTO):
 
 class EnolaRefreshPayloadDTO(InDTO):
     checkout: str
-
-
-class EnolaRefreshStatusPayloadDTO(InDTO):
-    checkout: str
-    files: list[str] = []
-
-    @field_validator("files")
-    @classmethod
-    def _check_relative_paths(cls, files: list[str]) -> list[str]:
-        """Accept only the form enola lists files in, so that a wrong path cannot look new.
-
-        A path the index does not hold gets the hash null, as a new file does. A path
-        in another form would therefore pass silently, so it is refused here.
-        """
-        for file in files:
-            path = PurePosixPath(file)
-            if (
-                "\\" in file
-                or PureWindowsPath(file).drive
-                or path.is_absolute()
-                or ".." in path.parts
-                or path.as_posix() != file
-            ):
-                raise ValueError(
-                    f"{file!r} is not a path relative to the checkout, with forward slashes."
-                )
-        return files
 
 
 # The answer models describe the answers in the API schema. They do not subclass
@@ -77,9 +49,16 @@ class EnolaRefreshAnswerDTO(BaseModel):
 
 class EnolaRefreshStatusAnswerDTO(BaseModel):
     available: Literal[True]
-    hashes: dict[str, str | None]
-    refreshing: bool
-    last_error: str | None = None
+    indexed_at: float | None = Field(
+        description=(
+            "When the latest successful build of the checkout's index started, in seconds "
+            "since the epoch, as `/call` gives it. Null while the checkout has no index."
+        )
+    )
+    refreshing: bool = Field(description="True while a load or refresh runs or is asked for.")
+    last_error: str | None = Field(
+        description="Why the last load or build failed. Null after a build that succeeded."
+    )
 
 
 class EnolaUnavailableDTO(BaseModel):
@@ -142,28 +121,24 @@ def get_enola_router() -> APIRouter:
         "/refresh/status", response_model=EnolaRefreshStatusAnswerDTO | EnolaUnavailableDTO
     )
     async def get_enola_refresh_status(
-        payload: EnolaRefreshStatusPayloadDTO, user: User = Depends(get_authenticated_user)
+        payload: EnolaRefreshPayloadDTO, user: User = Depends(get_authenticated_user)
     ):
         """
-        Says which content of each file the checkout's index holds. Starts no load or refresh.
+        Says when the checkout's index was built, whether a new one is coming, and why the
+        last build failed. Starts no load or refresh and asks enola nothing.
 
-        A file's answers cover its latest content when the hash here equals the SHA-256
-        of the file on disk.
+        A caller that waits for the index to cover an edit asks until `indexed_at` is later
+        than the edit, and stops early when `refreshing` is false or `last_error` is set.
 
         ## Request Parameters
         - **checkout** (str): Path of the checkout folder on the server.
-        - **files** (list[str]): Paths relative to the checkout, with forward slashes,
-          as enola lists them (`pkg/a.py`). Any other form is refused with 422.
 
         ## Response
-        `{"available": true, "hashes": {file: sha256 or null}, "refreshing": ..., "last_error": ...}`.
-        A hash is null for a file the index does not hold, and for every file of a checkout
-        that has no index yet. `refreshing` is true while a load or refresh runs or is asked
-        for. `last_error` says why the last one failed; the hashes are then the old ones.
+        `{"available": true, "indexed_at": ..., "refreshing": ..., "last_error": ...}`, or
         `{"available": false, "reason": ...}` when the server cannot answer for the checkout.
         """
         try:
-            state = enola_serve.index_state(payload.checkout, payload.files)
+            state = enola_serve.index_state(payload.checkout)
         except enola_serve.EnolaUnavailableError as error:
             logger.info("enola is not available for %s: %s", payload.checkout, error)
             return {"available": False, "reason": str(error)}
