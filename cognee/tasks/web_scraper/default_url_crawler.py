@@ -181,7 +181,8 @@ class DefaultUrlCrawler:
                 The proxy resolves and connects, so it must enforce the destination
                 policy; URLs are still checked here first.
             ca_bundle: PEM file of certificate authorities to trust (defaults to
-                WEB_SCRAPER_CA_BUNDLE), e.g. for a proxy that re-signs TLS.
+                WEB_SCRAPER_CA_BUNDLE), e.g. for a proxy that re-signs TLS. It
+                replaces the default trusted CAs.
         """
         self.concurrency = concurrency
         self._sem = asyncio.Semaphore(concurrency)

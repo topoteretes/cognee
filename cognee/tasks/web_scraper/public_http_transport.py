@@ -79,8 +79,9 @@ class PublicHTTPTransport(httpx.AsyncHTTPTransport):
             proxy resolves and connects and must enforce the destination policy.
             Each request URL is still checked here first.
         ca_bundle: PEM file of certificate authorities to trust, e.g. for a proxy
-            that re-signs TLS. It also verifies an ``https://`` proxy's own
-            certificate. Certificate and hostname verification stay on.
+            that re-signs TLS. It replaces the default trusted CAs. It also
+            verifies an ``https://`` proxy's own certificate. Certificate and
+            hostname verification stay on.
     """
 
     def __init__(self, *, proxy_url: str | None = None, ca_bundle: str | None = None):
