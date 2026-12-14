@@ -1,8 +1,10 @@
 """Unit tests for the SSRF guard on DefaultUrlCrawler's Playwright path.
 
-The Playwright objects are faked, so no browser is needed. The fake page asks the
-context's route handler about every request it makes, including each redirect hop
-and subresource, and behaves like Chromium when a route is aborted.
+The Playwright objects are faked, so no browser is needed. Like Chromium, the fake
+page passes each request it starts (navigation or subresource) through the
+context's route handler, but follows a redirect it receives on its own: the
+request after a redirect does not reach the handler. A guard that hands a
+redirect back to the browser is therefore bypassed here as it is in Chromium.
 """
 
 from dataclasses import dataclass, field
@@ -33,6 +35,10 @@ class FakeResponse:
 SITE = {
     f"{PUBLIC}/start": FakeResponse(status=302, location=f"{INTERNAL}/internal"),
     f"{PUBLIC}/hop": FakeResponse(status=302, location=f"{PUBLIC}/page"),
+    f"{PUBLIC}/chain": FakeResponse(status=302, location=f"{PUBLIC}/chain2"),
+    f"{PUBLIC}/chain2": FakeResponse(status=307, location=f"{INTERNAL}/internal"),
+    f"{PUBLIC}/loop": FakeResponse(status=302, location=f"{PUBLIC}/loop"),
+    f"{PUBLIC}/form": FakeResponse(status=303, location=f"{PUBLIC}/page"),
     f"{PUBLIC}/page": FakeResponse(body="<p>public page</p>"),
     f"{PUBLIC}/with-internal-image": FakeResponse(
         body="<p>public page</p>", subresources=[f"{INTERNAL}/img.png"]
@@ -47,8 +53,9 @@ class FakePlaywrightError(Exception):
 
 
 class FakeRequest:
-    def __init__(self, url: str, navigation: bool):
+    def __init__(self, url: str, navigation: bool, method: str = "GET"):
         self.url = url
+        self.method = method
         self._navigation = navigation
 
     def is_navigation_request(self) -> bool:
@@ -56,14 +63,19 @@ class FakeRequest:
 
 
 class FakeRoute:
-    def __init__(self, request: FakeRequest):
+    def __init__(self, request: FakeRequest, network: list[str]):
         self.request = request
         self.response: FakeResponse | None = None
         self.outcome: str | None = None
+        self.fetches: list[tuple[str, str]] = []
+        self._network = network
 
-    async def fetch(self, max_redirects=None) -> FakeResponse:
+    async def fetch(self, url=None, method=None, post_data=None, max_redirects=None):
         assert max_redirects == 0, "redirects must be validated, not followed by fetch"
-        return SITE[self.request.url]
+        url = url or self.request.url
+        self.fetches.append((method or self.request.method, url))
+        self._network.append(url)
+        return SITE[url]
 
     async def abort(self, error_code=None) -> None:
         self.outcome = f"abort:{error_code}"
@@ -79,40 +91,57 @@ class FakePage:
         self._html = ""
 
     async def _request(self, url: str, navigation: bool) -> FakeRoute:
-        route = FakeRoute(FakeRequest(url, navigation))
+        route = FakeRoute(FakeRequest(url, navigation), self._context.network)
         self._context.routes.append(route)
-        if self._context.handler is None:
-            # No interception: the browser fetches the URL itself.
-            await route.fulfill(response=SITE[url])
-        else:
-            await self._context.handler(route)
+        await self._context.handler(route)
         return route
 
     async def goto(self, url: str, wait_until=None, timeout=None) -> None:
-        while True:
-            route = await self._request(url, navigation=True)
-            if route.outcome != "fulfill":
-                raise FakePlaywrightError(f"net::ERR_BLOCKED_BY_CLIENT at {url}")
-            if route.response.location is None:
+        route = await self._request(url, navigation=True)
+        if route.outcome != "fulfill":
+            raise FakePlaywrightError(f"net::ERR_BLOCKED_BY_CLIENT at {url}")
+        response = route.response
+        # Chromium follows a redirect it is handed without asking the route handler,
+        # up to its own redirect limit.
+        for _ in range(crawler_module.MAX_REDIRECTS + 1):
+            if response.location is None:
                 break
-            url = route.response.location
-        self._html = route.response.body
-        for subresource in route.response.subresources:
+            self._context.network.append(response.location)
+            response = SITE[response.location]
+        else:
+            raise FakePlaywrightError(f"net::ERR_TOO_MANY_REDIRECTS at {url}")
+        self._html = response.body
+        for subresource in response.subresources:
             await self._request(subresource, navigation=False)
 
     async def content(self) -> str:
         return self._html
 
 
+class FakeWebSocketRoute:
+    def __init__(self, url: str):
+        self.url = url
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 class FakeContext:
     def __init__(self, options: dict):
         self.options = options
         self.handler = None
+        self.websocket_handler = None
         self.routes: list[FakeRoute] = []
+        self.network: list[str] = []
 
     async def route(self, pattern: str, handler) -> None:
         assert pattern == "**/*"
         self.handler = handler
+
+    async def route_web_socket(self, pattern: str, handler) -> None:
+        assert pattern == "**/*"
+        self.websocket_handler = handler
 
     async def new_page(self) -> FakePage:
         return FakePage(self)
@@ -152,6 +181,10 @@ class FakePlaywright:
     def routes(self) -> list[FakeRoute]:
         return [route for context in self.contexts for route in context.routes]
 
+    @property
+    def network(self) -> list[str]:
+        return [url for context in self.contexts for url in context.network]
+
 
 @pytest.fixture
 def fake_playwright(monkeypatch) -> FakePlaywright:
@@ -172,6 +205,10 @@ def _crawler() -> DefaultUrlCrawler:
     return DefaultUrlCrawler(max_retries=2, retry_delay_factor=0)
 
 
+def _internal_requests(fake: FakePlaywright) -> list[str]:
+    return [url for url in fake.network if url.startswith(INTERNAL)]
+
+
 @pytest.mark.asyncio
 async def test_redirect_to_blocked_host_raises_and_is_not_retried(fake_playwright):
     with pytest.raises(SSRFProtectionError):
@@ -181,6 +218,19 @@ async def test_redirect_to_blocked_host_raises_and_is_not_retried(fake_playwrigh
     assert [route.request.url for route in fake_playwright.routes] == [f"{PUBLIC}/start"]
     assert fake_playwright.routes[0].outcome == "abort:blockedbyclient"
     assert f"{INTERNAL}/internal" in fake_playwright.validated
+    assert _internal_requests(fake_playwright) == []
+
+
+@pytest.mark.asyncio
+async def test_redirect_chain_to_blocked_host_is_stopped_at_the_last_hop(fake_playwright):
+    with pytest.raises(SSRFProtectionError):
+        await _crawler()._render_with_playwright(f"{PUBLIC}/chain", js_wait=0)
+
+    (route,) = fake_playwright.routes
+    assert [url for _, url in route.fetches] == [f"{PUBLIC}/chain", f"{PUBLIC}/chain2"]
+    assert route.outcome == "abort:blockedbyclient"
+    assert f"{INTERNAL}/internal" in fake_playwright.validated
+    assert _internal_requests(fake_playwright) == []
 
 
 @pytest.mark.asyncio
@@ -188,11 +238,34 @@ async def test_allowed_redirect_is_followed_and_every_hop_is_validated(fake_play
     html = await _crawler()._render_with_playwright(f"{PUBLIC}/hop", js_wait=0)
 
     assert html == "<p>public page</p>"
-    requested = [route.request.url for route in fake_playwright.routes]
-    assert requested == [f"{PUBLIC}/hop", f"{PUBLIC}/page"]
-    assert all(url in fake_playwright.validated for url in requested)
-    assert [route.outcome for route in fake_playwright.routes] == ["fulfill", "fulfill"]
+    (route,) = fake_playwright.routes
+    fetched = [url for _, url in route.fetches]
+    assert fetched == [f"{PUBLIC}/hop", f"{PUBLIC}/page"]
+    assert all(url in fake_playwright.validated for url in fetched)
+    # The browser gets the final page, not a redirect it would follow on its own.
+    assert route.outcome == "fulfill"
+    assert route.response.location is None
     assert fake_playwright.contexts[0].options.get("service_workers") == "block"
+
+
+@pytest.mark.asyncio
+async def test_endless_redirects_are_aborted(fake_playwright):
+    with pytest.raises(FakePlaywrightError):
+        await _crawler()._render_with_playwright(f"{PUBLIC}/loop", js_wait=0)
+
+    route = fake_playwright.routes[0]
+    assert len(route.fetches) == crawler_module.MAX_REDIRECTS + 1
+    assert route.outcome == "abort:None"
+
+
+@pytest.mark.asyncio
+async def test_see_other_redirect_after_post_is_fetched_with_get(fake_playwright):
+    route = FakeRoute(FakeRequest(f"{PUBLIC}/form", True, method="POST"), [])
+
+    response = await crawler_module._fetch_following_redirects(route)
+
+    assert response.body == "<p>public page</p>"
+    assert route.fetches == [("POST", f"{PUBLIC}/form"), ("GET", f"{PUBLIC}/page")]
 
 
 @pytest.mark.asyncio
@@ -205,3 +278,15 @@ async def test_blocked_subresource_is_aborted_and_page_still_renders(fake_playwr
         f"{PUBLIC}/with-internal-image": "fulfill",
         f"{INTERNAL}/img.png": "abort:blockedbyclient",
     }
+    assert _internal_requests(fake_playwright) == []
+
+
+@pytest.mark.asyncio
+async def test_websockets_are_closed_before_they_connect(fake_playwright):
+    await _crawler()._render_with_playwright(f"{PUBLIC}/page", js_wait=0)
+
+    handler = fake_playwright.contexts[0].websocket_handler
+    websocket = FakeWebSocketRoute(f"ws://{urlparse(INTERNAL).netloc}/socket")
+    await handler(websocket)
+
+    assert websocket.closed

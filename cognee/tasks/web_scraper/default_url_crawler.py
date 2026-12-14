@@ -29,9 +29,59 @@ try:
     from playwright.async_api import async_playwright
 except ImportError:
     logger.debug(
-        "Failed to import playwright, make sure to install using pip install playwright>=1.9.0"
+        "Failed to import playwright, make sure to install using pip install playwright>=1.48.0"
     )
     async_playwright = None
+
+# Chromium's own limit; past it the browser fails with ERR_TOO_MANY_REDIRECTS.
+MAX_REDIRECTS = 20
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+async def _fetch_following_redirects(route):
+    """Fetch a routed Playwright request, validating the URL of every redirect hop.
+
+    Chromium does not pass the request that follows a redirect through the route
+    handler, so a redirect handed back to the browser would be followed unchecked.
+    The chain is followed here instead and only the final response goes back to the
+    browser, which keeps the page at the URL it requested.
+
+    Returns:
+        The final response, or None when the chain is longer than ``MAX_REDIRECTS``.
+
+    Raises:
+        SSRFProtectionError: If the request or any redirect target is not allowed.
+    """
+    url = route.request.url
+    method = route.request.method
+    await validate_outbound_url(url)
+    response = await route.fetch(max_redirects=0)
+    for _ in range(MAX_REDIRECTS):
+        location = response.headers.get("location")
+        if response.status not in REDIRECT_STATUSES or not location:
+            return response
+        url = urljoin(url, location)
+        await validate_outbound_url(url)
+        # A browser turns a POST into a GET on 301/302, and anything but HEAD on 303.
+        if (response.status == 303 and method != "HEAD") or (
+            response.status in (301, 302) and method == "POST"
+        ):
+            method = "GET"
+            response = await route.fetch(url=url, method=method, post_data=b"", max_redirects=0)
+        else:
+            response = await route.fetch(url=url, method=method, max_redirects=0)
+    return None
+
+
+async def _refuse_websocket(websocket_route) -> None:
+    """Close a page's WebSocket before it connects.
+
+    WebSockets do not pass through ``context.route()``, and a page rendered for its
+    content has no use for them. Without ``connect_to_server()`` the socket never
+    reaches the network.
+    """
+    logger.warning(f"Blocked Playwright WebSocket to {websocket_route.url}")
+    await websocket_route.close()
 
 
 @dataclass
@@ -360,17 +410,11 @@ class DefaultUrlCrawler:
         blocked_navigations: list[SSRFProtectionError] = []
 
         async def guard_request(route) -> None:
-            # SSRF guard for every browser request. Chromium does not pass redirect
-            # hops through the route handler, so fetch with redirects disabled and
-            # validate the Location target before handing the response back; the
-            # browser's follow-up request then comes through this handler again.
+            # SSRF guard for every browser request: the request and each redirect hop
+            # are validated before they reach the network.
             request = route.request
             try:
-                await validate_outbound_url(request.url)
-                response = await route.fetch(max_redirects=0)
-                location = response.headers.get("location")
-                if location:
-                    await validate_outbound_url(urljoin(request.url, location))
+                response = await _fetch_following_redirects(route)
             except SSRFProtectionError as error:
                 logger.warning(f"Blocked Playwright request to {request.url}: {error}")
                 if request.is_navigation_request():
@@ -378,6 +422,10 @@ class DefaultUrlCrawler:
                 await route.abort("blockedbyclient")
                 return
             except PlaywrightError:
+                await route.abort()
+                return
+            if response is None:
+                logger.warning(f"Too many redirects for Playwright request to {request.url}")
                 await route.abort()
                 return
             await route.fulfill(response=response)
@@ -394,6 +442,7 @@ class DefaultUrlCrawler:
                         # context.route(), so block them while the SSRF guard is active.
                         context = await browser.new_context(service_workers="block")
                         await context.route("**/*", guard_request)
+                        await context.route_web_socket("**/*", _refuse_websocket)
                         page = await context.new_page()
                         logger.info(f"Navigating to {url} and waiting for network idle")
                         try:
