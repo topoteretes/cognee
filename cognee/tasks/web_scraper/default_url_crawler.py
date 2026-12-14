@@ -193,10 +193,20 @@ class DefaultUrlCrawler:
     async def _ensure_client(self):
         """Initialize the HTTP client if not already created."""
         if self._client is None:
+            # Every connection goes to an address PublicHTTPTransport checked when it
+            # opened it, so a host that resolves differently after fetch_urls' check
+            # (DNS rebinding) cannot reach an internal address. Environment proxies
+            # are not used: a proxy would resolve the host itself, outside the check.
             # follow_redirects stays disabled so a public URL cannot redirect the
             # server to an internal address, bypassing the SSRF host validation.
+            # Building the SSL context reads the CA store, which blocks.
+            transport = await asyncio.to_thread(PublicHTTPTransport)
             self._client = httpx.AsyncClient(
-                timeout=self.timeout, headers=self.headers, follow_redirects=False
+                transport=transport,
+                timeout=self.timeout,
+                headers=self.headers,
+                follow_redirects=False,
+                trust_env=False,
             )
 
     async def close(self):
@@ -416,6 +426,9 @@ class DefaultUrlCrawler:
                     f"Successfully fetched {url} (status={resp.status_code}, size={len(resp.text)} bytes)"
                 )
                 return resp.text
+            except SSRFProtectionError:
+                # A blocked target stays blocked; retrying would only repeat the request.
+                raise
             except Exception as exc:
                 attempt += 1
                 if attempt > self.max_retries:
