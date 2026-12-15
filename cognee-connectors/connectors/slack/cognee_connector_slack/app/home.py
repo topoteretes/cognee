@@ -1,20 +1,20 @@
 """Publish the Cognee App Home tab.
 
-Copied from cognee.modules.integrations.slack.home (cognee dev, 2026-11-12).
-
-Slack shows a blank Home tab until the app calls ``views.publish`` — this is
+Slack shows a blank Home tab until the app calls ``views.publish``: this is
 what makes clicking Cognee in the sidebar show anything at all. The view is
-static/informational (same content for every viewer) — it exists to answer
+static/informational (same content for every viewer). It exists to answer
 the "what do I even do with this app, and what does it need from me?"
 question, since a new member has no other way to discover ``@cognee link``
 before ever needing it (nothing prompts them until they ask ``@cognee`` and
-get turned away — see handle_cognee_mention.py).
+get turned away, see mention.py).
 """
 
 from typing import Any
 
 import aiohttp
-from cognee.modules.integrations.outbound import client_session
+
+from cognee_connector_slack.app.host import SlackHost
+from cognee_connector_slack.app.web_api import client_session
 
 _VIEWS_PUBLISH_URL = "https://slack.com/api/views.publish"
 _TIMEOUT = aiohttp.ClientTimeout(total=10)
@@ -90,18 +90,18 @@ def _build_home_view() -> dict[str, Any]:
     }
 
 
-async def publish_home_view(access_token: str, slack_user_id: str) -> None:
+async def publish_home_view(host: SlackHost, access_token: str, slack_user_id: str) -> None:
     """Push the static Home tab content for one Slack user.
 
-    Raises ``RuntimeError`` naming Slack's error code on rejection — the
+    Raises ``RuntimeError`` naming Slack's error code on rejection. The
     caller (the ``app_home_opened`` handler) treats this as best-effort and
     swallows it, since a broken Home tab must never fail the surrounding
     event ack. A ``not_enabled`` error here means the Home tab feature itself
     isn't turned on in the app's config (App Home -> Home Tab), not a scope
-    problem — ``views.publish`` needs no OAuth scope beyond a bot token.
+    problem: ``views.publish`` needs no OAuth scope beyond a bot token.
     """
     async with (
-        client_session("slack", timeout=_TIMEOUT) as session,
+        client_session(host, timeout=_TIMEOUT) as session,
         session.post(
             _VIEWS_PUBLISH_URL,
             headers={"Authorization": f"Bearer {access_token}"},

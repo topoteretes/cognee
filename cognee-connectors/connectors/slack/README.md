@@ -8,10 +8,12 @@ It exposes a `dlt` source you hand to `cognee.remember(...)`. One source is one 
 workspace. A thread (a message with replies) is one **normal document**, and the messages
 without replies of one UTC day are one document for that day, so it flows through chunking and
 LLM entity extraction like any other text. The package also carries the provider's connection
-contract (`CONNECTOR`: the OAuth v2 install and the `slack_v0` request signature) and a
-`cognee_host/` adapter with the Slack app for a cognee server: the channel sync, `@cognee`
-mentions and direct messages, the "Remember this" and "Forget this" message shortcuts, App
-Home, and Sign in with Slack, which links a member to their own cognee account.
+contract (`CONNECTOR`: the OAuth v2 install and the `slack_v0` request signature) and the
+Slack app: `@cognee` mentions and direct messages, the "Remember this" and "Forget this"
+message shortcuts and App Home. The app itself (`app/`) imports no host and reaches the server
+it runs on through one protocol, `app.host.SlackHost`; `cognee_host/` is that protocol on a
+cognee server, with the channel sync, the routes and Sign in with Slack, which links a member to
+their own cognee account.
 
 ## Install
 
@@ -260,7 +262,7 @@ connection another user took over is not told (G84).
 ### Talking to Cognee from Slack
 
 Members use `@cognee`, in a channel the app is in or in a direct message to the app
-(`handle_cognee_mention.py`; the app also needs `app_mentions:read`, `chat:write`,
+(`app/mention.py`; the app also needs `app_mentions:read`, `chat:write`,
 and `im:history`, and the events `app_mention` and `message.im`, all in
 [`manifest.yml`](manifest.yml); a workspace connected before has to reconnect):
 
@@ -349,6 +351,12 @@ routers cognee's `api/client.py` mounts for Slack, both under `/api/v1/slack`: t
 signature-verified webhook receiver (`/events`, `/interactive`) and the authenticated settings
 routes (`/channels`, the command allowlist; `/settings`), whose lifespan runs the channel sync
 tick.
+
+The webhooks hand cognee's host (`cognee_host.host.HOST`, a `CogneeSlackHost`) to the app's
+dispatchers. Another server runs the same app by implementing `SlackHost` and calling
+`app.events.handle_slack_event(host, raw_body, retry_reason=...)` and
+`app.interactive.handle_slack_interactive(host, raw_body)` on the verified request body;
+everything the app keeps or reads beyond Slack goes through the host.
 
 Both need a cognee with the integration APIs this adapter is written against (the `cognee`
 extra's floor). A cognee that still bundles its own Slack module mounts its own `/api/v1/slack`

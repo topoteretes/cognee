@@ -382,7 +382,7 @@ def save(client, credential, resource_ids, fake, notices=None):
         patch.object(adapter, "access_token_for", AsyncMock(return_value="xoxb-token")),
         patch.object(adapter, "_picker_client", lambda token: fake),
         patch.object(SlackIntegration, "sync_now", AsyncMock()),
-        patch("cognee_connector_slack.cognee_host.handle_cognee_mention.post_message", notices),
+        patch("cognee_connector_slack.app.web_api.post_message", notices),
     ):
         response = client.put(
             "/api/v1/integrations/slack/resources", json={"resourceIds": resource_ids}
@@ -405,7 +405,7 @@ def test_saving_a_public_channel_the_app_is_not_in_joins_it_posts_one_notice_and
     assert joined(fake) == ["C2"]
     assert fake.channels["C2"]["is_member"] is True
     notices.assert_awaited_once()
-    (_, channel, payload), _ = notices.call_args
+    (_, _, channel, payload), _ = notices.call_args
     assert channel == "C2"
     assert f"<@{INSTALLER}>" in payload["text"]
 
@@ -584,7 +584,8 @@ def _save_against_a_slack_that_answers(client, monkeypatch, status, body):
     import http.server
     import threading
 
-    mention = importlib.import_module("cognee_connector_slack.cognee_host.handle_cognee_mention")
+    web_api = importlib.import_module("cognee_connector_slack.app.web_api")
+    host = importlib.import_module("cognee_connector_slack.cognee_host.host")
 
     class Answer(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -599,12 +600,12 @@ def _save_against_a_slack_that_answers(client, monkeypatch, status, body):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setattr(mention, "_SLACK_API", f"http://127.0.0.1:{server.server_port}/api/")
-    monkeypatch.setattr(mention, "access_token_for", AsyncMock(return_value="xoxb-token"))
+    monkeypatch.setattr(web_api, "_SLACK_API", f"http://127.0.0.1:{server.server_port}/api/")
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="xoxb-token"))
     fake = workspace()
     try:
         response, written, _ = save(
-            client, make_credential([]), ["C2"], fake, notices=mention.post_message
+            client, make_credential([]), ["C2"], fake, notices=web_api.post_message
         )
     finally:
         server.shutdown()
@@ -661,7 +662,7 @@ def test_a_later_refused_join_leaves_the_earlier_channel_joined_with_a_true_noti
     assert written == []
     assert joined(fake) == ["C2", "C3"]
     notices.assert_awaited_once()
-    (_, channel, payload), _ = notices.call_args
+    (_, _, channel, payload), _ = notices.call_args
     assert channel == "C2"
     assert payload["text"] == notice_text(INSTALLER)
     for claim in ("From now on", "reads this channel"):
@@ -675,7 +676,7 @@ def test_saving_two_channels_the_app_is_not_in_joins_and_tells_both(client):
 
     assert response.status_code == 200
     assert joined(fake) == ["C2", "C3"]
-    assert [call.args[1] for call in notices.await_args_list] == ["C2", "C3"]
+    assert [call.args[2] for call in notices.await_args_list] == ["C2", "C3"]
     assert written == [{"selected_channels": ["C1", "C3", "C2"]}]
 
 

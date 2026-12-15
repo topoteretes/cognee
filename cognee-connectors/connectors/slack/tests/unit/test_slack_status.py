@@ -12,8 +12,9 @@ from uuid import uuid4
 
 import pytest
 
-from cognee_connector_slack.cognee_host import channel_membership as membership
-from cognee_connector_slack.cognee_host import status
+from cognee_connector_slack.app import membership, status
+from cognee_connector_slack.cognee_host import host
+from cognee_connector_slack.cognee_host.host import HOST, slack_connection
 
 TEAM = "T0TEAM"
 INSTALLER = "U0INSTALLER"
@@ -61,13 +62,11 @@ def stores(monkeypatch):
         items=40,
     )
     monkeypatch.setattr(
-        status, "get_user", AsyncMock(return_value=SimpleNamespace(email="ana@acme.example"))
+        host, "get_user", AsyncMock(return_value=SimpleNamespace(email="ana@acme.example"))
     )
-    monkeypatch.setattr(
-        status, "workspace_item_count", AsyncMock(side_effect=lambda *a: state.items)
-    )
-    monkeypatch.setattr(status, "sync_is_running", lambda *a: state.running)
-    monkeypatch.setattr(status, "is_paused", AsyncMock(side_effect=lambda *a: state.paused))
+    monkeypatch.setattr(host, "workspace_item_count", AsyncMock(side_effect=lambda *a: state.items))
+    monkeypatch.setattr(host, "sync_is_running", lambda *a: state.running)
+    monkeypatch.setattr(host, "is_paused", AsyncMock(side_effect=lambda *a: state.paused))
     monkeypatch.setattr(
         membership, "public_channels", AsyncMock(side_effect=lambda *a: state.public)
     )
@@ -91,7 +90,9 @@ def _fields(message: dict) -> dict[str, str]:
 
 
 async def _status(credential, channel="C1", owner=OWNER):
-    return await status.status_message(credential, owner, channel=channel, member="U0MEMBER")
+    return await status.status_message(
+        HOST, slack_connection(credential), owner, channel=channel, member="U0MEMBER"
+    )
 
 
 @pytest.mark.asyncio
@@ -230,7 +231,7 @@ async def test_a_row_slack_cannot_answer_says_unknown_and_the_rest_still_show(st
 @pytest.mark.parametrize("read", ["workspace_item_count", "is_paused"])
 async def test_a_failing_read_of_cognees_own_data_fails_the_status(stores, read):
     """Igor (D6): a catch-all around a local read hides a bug as "Unknown"."""
-    getattr(status, read).side_effect = RuntimeError("database down")
+    getattr(host, read).side_effect = RuntimeError("database down")
 
     with pytest.raises(RuntimeError, match="database down"):
         await _status(_credential())
@@ -240,7 +241,7 @@ async def test_a_failing_read_of_cognees_own_data_fails_the_status(stores, read)
 async def test_a_member_linked_to_a_deleted_user_sees_unknown(stores):
     from cognee.infrastructure.databases.exceptions import EntityNotFoundError
 
-    status.get_user.side_effect = EntityNotFoundError(message="gone")
+    host.get_user.side_effect = EntityNotFoundError(message="gone")
 
     assert _fields(await _status(_credential()))["You"] == "Unknown"
 

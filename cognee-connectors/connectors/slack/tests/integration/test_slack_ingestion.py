@@ -244,7 +244,8 @@ async def test_an_at_cognee_answer_names_the_slack_conversation_it_read(clean_en
     links it to the message, and the answer shows that as its source."""
     from cognee.modules.search.types import SearchType
 
-    from cognee_connector_slack.cognee_host.handle_cognee_ask import _format_answer
+    from cognee_connector_slack.app.answer import format_answer
+    from cognee_connector_slack.cognee_host.handle_cognee_ask import answers_from
 
     await _sync(_channel())
     await cognee.cognify(datasets=[DATASET])
@@ -258,7 +259,7 @@ async def test_an_at_cognee_answer_names_the_slack_conversation_it_read(clean_en
         verbose=True,
     )
 
-    _, blocks = _format_answer(results)
+    _, blocks = format_answer(answers_from(results))
     sources = [block for block in blocks if block["type"] == "context"]
     permalink = f"https://acme.slack.com/archives/{CHANNEL}/p{ROOT_A.replace('.', '')}"
     assert sources, blocks
@@ -291,7 +292,9 @@ async def test_a_member_is_not_answered_from_a_private_channel_they_are_not_in(
     from cognee.modules.users.methods import create_user
     from cognee.modules.users.permissions.methods import give_permission_on_dataset
 
-    from cognee_connector_slack.cognee_host import handle_cognee_mention as mention
+    from cognee_connector_slack.app import mention
+    from cognee_connector_slack.cognee_host import host
+    from cognee_connector_slack.cognee_host.host import HOST
 
     fake = _channel()
     fake.add_channel(PRIVATE, "leads", is_private=True)
@@ -327,14 +330,14 @@ async def test_a_member_is_not_answered_from_a_private_channel_they_are_not_in(
     )
     replies, answers = [], []
 
-    async def post_ephemeral(credential, channel, user, payload, thread_ts=None):
+    async def post_ephemeral(host, credential, channel, user, payload, thread_ts=None):
         replies.append(payload)
 
-    async def post_message(credential, channel, payload, thread_ts=None):
+    async def post_message(host, credential, channel, payload, thread_ts=None):
         answers.append(payload)
 
-    monkeypatch.setattr(mention, "get_by_team", AsyncMock(return_value=credential))
-    monkeypatch.setattr(mention, "resolve_owner_user_id", AsyncMock(return_value=member.id))
+    monkeypatch.setattr(host, "get_by_team", AsyncMock(return_value=credential))
+    monkeypatch.setattr(host, "resolve_owner_user_id", AsyncMock(return_value=member.id))
     monkeypatch.setattr(mention, "post_ephemeral", post_ephemeral)
     monkeypatch.setattr(mention, "post_message", post_message)
     # Slack's membership answer (users.conversations) and the connection's dataset name
@@ -344,7 +347,7 @@ async def test_a_member_is_not_answered_from_a_private_channel_they_are_not_in(
         "member_channels",
         AsyncMock(return_value={c for c, members in fake.members.items() if ASKER in members}),
     )
-    monkeypatch.setattr(mention, "dataset_name_for_credential", lambda credential: DATASET)
+    monkeypatch.setattr(host, "dataset_name_for_credential", lambda credential: DATASET)
     event = {
         "type": "message",
         "channel_type": "im",
@@ -353,7 +356,7 @@ async def test_a_member_is_not_answered_from_a_private_channel_they_are_not_in(
         "ts": "1793873200.000100",
         "text": "when is the salary review?",
     }
-    await mention.handle_cognee_mention(TEAM, event)
+    await mention.handle_cognee_mention(HOST, TEAM, event)
 
     assert answers, "the direct message is answered from the channel the asker is in"
     shown = " ".join(str(payload) for payload in [*replies, *answers])
@@ -380,8 +383,9 @@ async def test_a_channel_answer_uses_only_what_everyone_in_the_channel_can_see(
     from cognee.modules.users.methods import create_user
     from cognee.modules.users.permissions.methods import give_permission_on_dataset
 
-    from cognee_connector_slack.cognee_host import channel_membership as membership
-    from cognee_connector_slack.cognee_host import handle_cognee_mention as mention
+    from cognee_connector_slack.app import membership, mention
+    from cognee_connector_slack.cognee_host import host
+    from cognee_connector_slack.cognee_host.host import HOST
 
     fake = _channel()
     fake.add_channel(PUBLIC, "design")
@@ -429,14 +433,14 @@ async def test_a_channel_answer_uses_only_what_everyone_in_the_channel_can_see(
     )
     private, public = [], []
 
-    async def post_ephemeral(credential, channel, user, payload, thread_ts=None):
+    async def post_ephemeral(host, credential, channel, user, payload, thread_ts=None):
         private.append(payload)
 
-    async def post_message(credential, channel, payload, thread_ts=None):
+    async def post_message(host, credential, channel, payload, thread_ts=None):
         public.append((channel, thread_ts, payload))
 
-    monkeypatch.setattr(mention, "get_by_team", AsyncMock(return_value=credential))
-    monkeypatch.setattr(mention, "resolve_owner_user_id", AsyncMock(return_value=member.id))
+    monkeypatch.setattr(host, "get_by_team", AsyncMock(return_value=credential))
+    monkeypatch.setattr(host, "resolve_owner_user_id", AsyncMock(return_value=member.id))
     monkeypatch.setattr(mention, "post_ephemeral", post_ephemeral)
     monkeypatch.setattr(mention, "post_message", post_message)
     # Slack's answers (which channels the asker is in, which are public) and the
@@ -455,7 +459,7 @@ async def test_a_channel_answer_uses_only_what_everyone_in_the_channel_can_see(
         membership, "shared_with_other_organizations", AsyncMock(return_value=False)
     )
     monkeypatch.setattr(membership, "is_guest", AsyncMock(return_value=False))
-    monkeypatch.setattr(mention, "dataset_name_for_credential", lambda credential: DATASET)
+    monkeypatch.setattr(host, "dataset_name_for_credential", lambda credential: DATASET)
     event = {
         "type": "app_mention",
         "user": ASKER,
@@ -463,7 +467,7 @@ async def test_a_channel_answer_uses_only_what_everyone_in_the_channel_can_see(
         "ts": "1793873200.000100",
         "text": "<@U0BOT> when is the review?",
     }
-    await mention.handle_cognee_mention(TEAM, event)
+    await mention.handle_cognee_mention(HOST, TEAM, event)
 
     shown = " ".join(str(payload) for payload in [*private, *public])
     assert "salaries moves to May" not in shown and PRIVATE not in shown

@@ -29,12 +29,12 @@ from cognee.modules.integrations.outbound import client_session
 from cognee.modules.users.models import User
 from sqlalchemy import update
 
+from cognee_connector_slack.app.host import CHANNEL_ID
 from cognee_connector_slack.cognee_host import oauth as _oauth
 from cognee_connector_slack.cognee_host.channels import list_channels
 from cognee_connector_slack.cognee_host.options import SlackSyncOptions
 from cognee_connector_slack.cognee_host.remember_message import forget_remembered
 from cognee_connector_slack.cognee_host.sync import (
-    _CHANNEL,
     ARCHIVED,
     SELECTION_KEY,
     UNINSTALL_DELETED_AT_KEY,
@@ -103,8 +103,8 @@ class SlackIntegration(OAuthIntegration):
         # install (Slack always populates authed_user.id, even for a bot-only
         # install with no user scopes). Cognee has no real Slack-user <->
         # cognee-user linking yet (tracked separately), so this is used as a
-        # stopgap authorization check — see handle_cognee_ask.py and
-        # handle_slack_interactive.py's "Remember this" handler — to stop any
+        # stopgap authorization check — see persistence.resolve_owner_user_id, which
+        # every @cognee command and "Remember this" go through — to stop any
         # workspace member from querying/writing to the connecting user's
         # memory, not just the person who actually connected it.
         provider_metadata = {
@@ -165,7 +165,9 @@ class SlackIntegration(OAuthIntegration):
 
     def invalid_resource_ids(self, resource_ids: list[str]) -> list[str]:
         """Anything but a channel id (``C…`` or ``G…``): a DM, a name, a lowercase id (G51)."""
-        return [resource_id for resource_id in resource_ids if not _CHANNEL.fullmatch(resource_id)]
+        return [
+            resource_id for resource_id in resource_ids if not CHANNEL_ID.fullmatch(resource_id)
+        ]
 
     async def validate_resource_selection(
         self, credential: IntegrationCredential, resource_ids: list[str]

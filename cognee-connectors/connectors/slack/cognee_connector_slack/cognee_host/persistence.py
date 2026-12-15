@@ -49,23 +49,6 @@ def is_active(credential: IntegrationCredential | None) -> bool:
     return credential is not None and credential.status == STATUS_ACTIVE
 
 
-CHANNEL_NOT_ENABLED_MESSAGE = (
-    "Not enabled in this channel\nAsk the person who connected Slack to allow Cognee here."
-)
-
-
-def channel_allowed(credential: IntegrationCredential, channel_id: str) -> bool:
-    """Whether the workspace's channel allowlist lets Cognee act in ``channel_id``.
-
-    An empty allowlist means unrestricted: channel scoping is opt-in via
-    ``PUT /api/v1/slack/channels``. Every entry point that reads or writes memory on
-    a member's request (``@cognee``, "Remember this") asks this one function; a
-    missing channel id fails closed once an allowlist is set.
-    """
-    allowed = (credential.provider_metadata or {}).get("allowed_channel_ids") or []
-    return not allowed or channel_id in allowed
-
-
 async def resolve_owner_user_id(
     credential: IntegrationCredential, team_id: str, invoking_slack_user_id: str
 ) -> UUID | None:

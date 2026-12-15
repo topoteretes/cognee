@@ -29,7 +29,7 @@ from fake_slack import TEAM as FAKE_TEAM
 from cognee_connector_slack import slack_source
 from cognee_connector_slack.cognee_host import sync as sync_module
 from cognee_connector_slack.cognee_host.adapter import SlackIntegration
-from cognee_connector_slack.cognee_host.handle_slack_event import handle_slack_event
+from cognee_connector_slack.cognee_host.host import handle_slack_event
 from cognee_connector_slack.cognee_host.remember_message import (
     CHANNEL_KEY,
     SLACK_DATASET_NAME,

@@ -22,8 +22,7 @@ from cognee.modules.users.models import User
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from cognee_connector_slack.cognee_host.adapter import visible_channels
-from cognee_connector_slack.cognee_host.handle_slack_event import handle_slack_event
-from cognee_connector_slack.cognee_host.handle_slack_interactive import handle_slack_interactive
+from cognee_connector_slack.cognee_host.host import handle_slack_event, handle_slack_interactive
 from cognee_connector_slack.cognee_host.persistence import PROVIDER
 from cognee_connector_slack.cognee_host.sync import FORGET_UNAVAILABLE_KEY, slack_sync_lifespan
 from cognee_connector_slack.cognee_host.verify_slack_signature import verify_slack_request

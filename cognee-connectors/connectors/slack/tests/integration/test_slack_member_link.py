@@ -26,8 +26,9 @@ from cognee.modules.users.methods import create_user, get_authenticated_user
 from fastapi import FastAPI
 
 from cognee_connector_slack import settings as settings_module
+from cognee_connector_slack.app.mention import link_message
 from cognee_connector_slack.cognee_host import member_link, register
-from cognee_connector_slack.cognee_host.handle_slack_link import link_message
+from cognee_connector_slack.cognee_host.handle_slack_link import member_link_url
 from cognee_connector_slack.cognee_host.persistence import resolve_owner_user_id
 from cognee_connector_slack.cognee_host.routers import get_slack_channels_router
 
@@ -151,7 +152,7 @@ async def test_a_link_started_in_one_browser_cannot_be_finished_in_another(clean
 async def test_no_link_code_exists_that_someone_else_could_confirm(clean_cognee):
     """The former flow: ``/cognee-link`` answered a code naming the member, and anyone
     logged in to cognee who opened it got that member linked to their account (G42)."""
-    assert "code=" not in link_message()
+    assert "code=" not in link_message(member_link_url())
 
     async with _browser(await _user()) as victims_browser:
         response = await victims_browser.post("/api/v1/slack/link", json={"code": "anything"})
@@ -187,7 +188,8 @@ async def test_a_member_linked_to_one_user_is_not_moved_to_another(clean_cognee)
 
 @pytest.mark.asyncio
 async def test_a_member_unlinks_from_slack_with_cognee_unlink(clean_cognee):
-    from cognee_connector_slack.cognee_host.handle_cognee_mention import UNLINKED_MESSAGE, unlink
+    from cognee_connector_slack.app.mention import UNLINKED_MESSAGE, unlink
+    from cognee_connector_slack.cognee_host.host import HOST
 
     user = await _user()
     async with _browser(user) as browser:
@@ -197,7 +199,7 @@ async def test_a_member_unlinks_from_slack_with_cognee_unlink(clean_cognee):
     async def reply(payload):
         replies.append(payload["text"])
 
-    await unlink(reply, team_id=TEAM, member=VICTIM_SLACK)
+    await unlink(HOST, reply, team_id=TEAM, member=VICTIM_SLACK)
 
     assert replies == [UNLINKED_MESSAGE]
     assert await _owner_of(VICTIM_SLACK) is None

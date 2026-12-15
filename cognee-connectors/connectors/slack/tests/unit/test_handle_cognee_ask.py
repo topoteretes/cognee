@@ -9,7 +9,16 @@ import json
 
 import pytest
 
-from cognee_connector_slack.cognee_host.handle_cognee_ask import _format_answer
+from cognee_connector_slack.app import answer as rendering
+from cognee_connector_slack.app.answer import format_answer
+from cognee_connector_slack.cognee_host.handle_cognee_ask import answers_from
+
+
+def _format_answer(results):
+    """The answer the app posts for the results of ``cognee.search``: the host keeps those
+    that answered (``answers_from``), the app renders them (``format_answer``)."""
+    return format_answer(answers_from(results))
+
 
 # ── _format_answer ──────────────────────────────────────────────────────────
 #
@@ -333,7 +342,7 @@ def _renderer():
     ],
 )
 def test_markdown_becomes_slack_mrkdwn(markdown, mrkdwn):
-    assert _renderer().to_mrkdwn(markdown) == mrkdwn
+    assert rendering.to_mrkdwn(markdown) == mrkdwn
 
 
 @pytest.mark.parametrize(
@@ -348,7 +357,7 @@ def test_markdown_becomes_slack_mrkdwn(markdown, mrkdwn):
 )
 def test_the_plain_text_of_an_answer_carries_no_markdown(markdown, plain):
     """The ``text`` of a message is what a notification or a screen reader shows."""
-    assert _renderer().to_plain(markdown) == plain
+    assert rendering.to_plain(markdown) == plain
 
 
 def test_an_answer_has_no_header_and_its_fallback_is_the_plain_answer():

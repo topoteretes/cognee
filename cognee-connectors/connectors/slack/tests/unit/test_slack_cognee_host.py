@@ -138,3 +138,54 @@ def test_verify_slack_request_answers_401_invalid_slack_signature(hook_client):
     for response in (tampered, unsigned, stale):
         assert response.status_code == 401
         assert response.json()["detail"] == "Invalid Slack signature"
+
+
+@pytest.mark.asyncio
+async def test_the_cognee_host_serves_only_an_active_connection(monkeypatch):
+    """A revoked or uninstalled workspace has no connection for the app, so no command,
+    shortcut or Home tab is answered for it."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cognee_connector_slack.cognee_host import host
+
+    revoked = SimpleNamespace(status="revoked", user_id="owner", provider_metadata={})
+    monkeypatch.setattr(host, "get_by_team", AsyncMock(return_value=revoked))
+
+    assert await host.HOST.connection("T1") is None
+
+
+@pytest.mark.asyncio
+async def test_the_cognee_host_reads_the_connection_from_its_credential(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from cognee_connector_slack.app.host import SlackConnection
+    from cognee_connector_slack.cognee_host import host
+
+    credential = SimpleNamespace(
+        status="active",
+        user_id="owner",
+        provider_metadata={
+            "installed_by_slack_user_id": "U0INSTALLER",
+            "bot_user_id": "U0BOT",
+            "allowed_channel_ids": ["C1"],
+            "selected_channels": ["C3", "C1", "C3"],
+        },
+    )
+    monkeypatch.setattr(host, "get_by_team", AsyncMock(return_value=credential))
+
+    connection = await host.HOST.connection("T1")
+
+    assert connection == SlackConnection(
+        team_id="T1",
+        owner_id="owner",
+        installer="U0INSTALLER",
+        bot_user_id="U0BOT",
+        allowed_channel_ids=["C1"],
+        selection=["C3", "C1", "C3"],
+        record=credential,
+    )
+    assert connection.record is credential
+    assert connection.selected_channels() == ["C1", "C3"]
+    assert connection.channel_allowed("C1") and not connection.channel_allowed("C3")

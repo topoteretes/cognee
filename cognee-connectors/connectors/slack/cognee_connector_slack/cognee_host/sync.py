@@ -48,6 +48,7 @@ from sqlalchemy import select
 # on a cognee that bundles Slack those resolve to its own copy, whose errors are not the
 # classes this module catches.
 from cognee_connector_slack import source as slack_source_module
+from cognee_connector_slack.app.host import selected_channel_ids
 from cognee_connector_slack.cognee_host.options import history_since
 from cognee_connector_slack.settings import slack_settings
 
@@ -96,7 +97,6 @@ EXCLUDED_MESSAGES_KEY = "excluded_messages"
 UNINSTALL_RETENTION = timedelta(days=14)
 # dlt and ingestion each wrap the source's error once: one step per link, no further.
 _ERROR_CHAIN_DEPTH = 5
-_CHANNEL = re.compile(r"[CG][A-Z0-9]+")
 # A selected channel Slack reports as deleted, or the app was removed from. Counted as a
 # failure so the owner sees it, but it does not block retirement (``retirement_blocked``).
 UNAVAILABLE_KEY = "failed_channel_unavailable"
@@ -130,14 +130,7 @@ def dataset_name_for_credential(credential: IntegrationCredential) -> str:
 
 def selected_channels(credential: IntegrationCredential) -> list[str]:
     """The selected channel ids, sorted and deduplicated. No key means nothing selected."""
-    selected = (credential.provider_metadata or {}).get(SELECTION_KEY)
-    if selected is None:
-        return []
-    if not isinstance(selected, list) or not all(
-        isinstance(channel, str) and _CHANNEL.fullmatch(channel) for channel in selected
-    ):
-        raise ValueError("Slack selection must be a list of channel ids (C... or G...)")
-    return sorted(set(selected))
+    return selected_channel_ids((credential.provider_metadata or {}).get(SELECTION_KEY))
 
 
 def _classify_error(error: BaseException) -> str:
@@ -628,7 +621,7 @@ async def exclude_message(
     Records it under ``EXCLUDED_MESSAGES_KEY``, marks its thread (``root_ts``, the message
     itself when it is not in a thread) so the next sync renders that thread or day again
     without it, and starts that sync. ``False`` for a channel that is not synced. The
-    caller decides who may (``handle_cognee_mention.forget_and_confirm``).
+    caller decides who may (``app.mention.forget_and_confirm``).
     """
     from cognee.modules.integrations.credentials import change_provider_metadata
 

@@ -1,7 +1,5 @@
 """POST a followup message to a Slack ``response_url``.
 
-Copied from cognee.modules.integrations.slack.response_url (cognee dev, 2026-11-12).
-
 Used by the interactive handlers, which ack fast and answer later: the "Remember
 this" and "Forget this" message shortcuts and the 👍 / 👎 under an answer. A
 ``response_url`` is valid for 30 minutes and accepts up to 5 posts. Whether a post
@@ -15,7 +13,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
-from cognee.modules.integrations.outbound import client_session
+
+from cognee_connector_slack.app.host import SlackHost
+from cognee_connector_slack.app.web_api import client_session
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +72,8 @@ def _shape(response_url: str) -> str:
     return f"host={parts.hostname} first={first} segments={len(segments)}"
 
 
-async def post_to_response_url(response_url: str, payload: dict[str, Any]) -> None:
-    """Best-effort delivery — never raises.
+async def post_to_response_url(host: SlackHost, response_url: str, payload: dict[str, Any]) -> None:
+    """Best-effort delivery, never raises.
 
     There is no caller left to catch anything by the time this typically
     runs (a background task, or after already acking the original webhook),
@@ -93,7 +93,7 @@ async def post_to_response_url(response_url: str, payload: dict[str, Any]) -> No
         return
     try:
         async with (
-            client_session("slack", timeout=_RESPONSE_URL_TIMEOUT) as session,
+            client_session(host, timeout=_RESPONSE_URL_TIMEOUT) as session,
             # allow_redirects=False: aiohttp follows redirects by default, and the
             # guard above only ever sees hop 0. A 3xx from hooks.slack.com would
             # otherwise carry this request -- and on 307/308 the answer text itself,

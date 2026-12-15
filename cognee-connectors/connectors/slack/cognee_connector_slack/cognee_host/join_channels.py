@@ -166,11 +166,14 @@ async def _post_notice(credential: IntegrationCredential, channel_id: str, insta
     and the sync reports the lost token later (``failed_auth``). A connection that went
     inactive or lost its token meanwhile propagates (404 or 502): nothing is stored into it.
     """
-    from cognee_connector_slack.cognee_host.handle_cognee_mention import post_message
+    from cognee_connector_slack.app.web_api import post_message
+    from cognee_connector_slack.cognee_host.host import HOST, slack_connection
     from cognee_connector_slack.source import SlackAPIError
 
     try:
-        await post_message(credential, channel_id, {"text": notice_text(installer)})
+        await post_message(
+            HOST, slack_connection(credential), channel_id, {"text": notice_text(installer)}
+        )
     except SlackAPIError as error:
         logger.warning(
             "Slack join notice not posted for team %s channel %s: Slack refused it (%s)",

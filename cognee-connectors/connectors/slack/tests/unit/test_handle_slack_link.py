@@ -12,11 +12,12 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from cognee_connector_slack.app.mention import link_message
 from cognee_connector_slack.cognee_host import member_link
 from cognee_connector_slack.cognee_host.handle_slack_link import (
     MEMBER_LINK_PROVIDER,
-    link_message,
     member_link_account_id,
+    member_link_url,
 )
 from cognee_connector_slack.cognee_host.member_link import SlackMemberIntegration
 
@@ -45,7 +46,7 @@ def settings():
 def test_the_link_message_points_at_the_server_route_that_starts_sign_in_and_carries_no_code():
     """Without a frontend page, the link opens the server's start route for the member
     provider, beside the callback Slack already redirects to."""
-    text = link_message()
+    text = link_message(member_link_url())
 
     assert "https://cognee.example/api/v1/integrations/slack_member/start" in text
     assert "/link-slack" not in text

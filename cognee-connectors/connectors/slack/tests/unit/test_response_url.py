@@ -1,4 +1,4 @@
-"""Unit tests for cognee_connector_slack.cognee_host.response_url.
+"""Unit tests for cognee_connector_slack.app.response_url.
 
 Copied from cognee.tests.unit.modules.integrations.test_response_url (cognee dev, 2026-11-12).
 
@@ -10,10 +10,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cognee_connector_slack.cognee_host.response_url import (
+from cognee_connector_slack.app.response_url import (
     _normalize_slack_response_url,
     post_to_response_url,
 )
+from cognee_connector_slack.cognee_host.host import HOST
 
 # A well-formed response_url. Slack issues /commands/ (slash commands), /actions/
 # (interactivity) and /app/ or /app-actions/ (shortcuts); anything else is not one.
@@ -23,13 +24,13 @@ _VALID = "https://hooks.slack.com/commands/T00000000/1111111111/abcdefghijklmnop
 @pytest.mark.asyncio
 async def test_noop_without_a_url():
     # Must not raise even though there's nowhere to send the payload.
-    await post_to_response_url("", {"text": "hi"})
+    await post_to_response_url(HOST, "", {"text": "hi"})
 
 
 @pytest.mark.asyncio
 async def test_never_raises_on_network_failure():
     with patch("aiohttp.ClientSession", side_effect=RuntimeError("network is down")):
-        await post_to_response_url(_VALID, {"text": "hi"})  # must not raise
+        await post_to_response_url(HOST, _VALID, {"text": "hi"})  # must not raise
 
 
 @pytest.mark.parametrize(
@@ -90,7 +91,7 @@ async def test_rejected_url_never_opens_an_http_session():
     traversal_url = "https://hooks.slack.com/commands/%2e%2e/services/T0/B0/t"
 
     with patch("aiohttp.ClientSession") as client_session:
-        await post_to_response_url(traversal_url, {"text": "sensitive answer"})
+        await post_to_response_url(HOST, traversal_url, {"text": "sensitive answer"})
 
     client_session.assert_not_called()
 
@@ -111,7 +112,7 @@ async def test_delivery_does_not_follow_redirects():
     session.post.return_value = response_context
     supplied_url = _VALID.replace("hooks.slack.com", "HOOKS.SLACK.COM:443")
     with patch("aiohttp.ClientSession", return_value=session):
-        await post_to_response_url(supplied_url, {"text": "hi"})
+        await post_to_response_url(HOST, supplied_url, {"text": "hi"})
 
     assert session.post.call_args is not None, "delivery never reached session.post"
     assert session.post.call_args.args[0] == _VALID

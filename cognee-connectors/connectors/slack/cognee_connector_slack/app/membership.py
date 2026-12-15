@@ -1,8 +1,6 @@
 """Who is in a Slack channel, as Slack says: the app, for remembering, and a member, for
 answering.
 
-Copied from cognee.modules.integrations.slack.channel_membership (cognee dev, 2026-11-12).
-
 A message remembered from a conversation is forgotten when Slack reports it edited or
 deleted, and Slack reports that only for the channels the app is a member of. Direct
 messages and group DMs are never reported (the app does not subscribe to them), so
@@ -17,19 +15,29 @@ import asyncio
 import logging
 from dataclasses import dataclass
 
-from cognee.modules.integrations import ingestion
-from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
-from cognee.modules.integrations.outbound import require_outbound_http
-
-# This package's source and client, not ``ingestion.build_service`` / ``source_factory``:
-# on a cognee that bundles Slack those resolve to its own copy, whose errors are not the
-# classes this module catches.
+# This package's source and client: its errors are the classes this module catches.
 from cognee_connector_slack import source as slack_source_module
-from cognee_connector_slack.cognee_host.adapter import access_token_for
-from cognee_connector_slack.cognee_host.persistence import PROVIDER
-from cognee_connector_slack.cognee_host.sync import selected_channels
+from cognee_connector_slack.app.host import SlackConnection, SlackHost
+from cognee_connector_slack.app.web_api import slack_client
+from cognee_connector_slack.source import (
+    PAGE_SIZE,
+    SlackAPIError,
+    SlackMissingScopeError,
+    SlackSourceError,
+)
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ChannelScope",
+    "app_follows_channel",
+    "channel_scope",
+    "is_guest",
+    "member_channels",
+    "public_channels",
+    "shared_with_other_organizations",
+    "slack_source_module",
+]
 
 
 @dataclass(frozen=True)
@@ -45,7 +53,7 @@ class ChannelScope:
 
 
 async def channel_scope(
-    credential: IntegrationCredential, channel: str, member: str
+    host: SlackHost, connection: SlackConnection, channel: str, member: str
 ) -> ChannelScope:
     """What everyone in ``channel`` can read, asked by ``member``: the channel itself when it
     is synced, and the selected public channels. The one rule both the answer and
@@ -57,17 +65,15 @@ async def channel_scope(
     (the Limits in ``slack.md``). When Slack cannot say, the channel alone too, with
     ``known`` false. Never raises.
     """
-    from cognee_connector_slack.source import SlackSourceError
-
-    selected = selected_channels(credential)
+    selected = connection.selected_channels()
     own = [channel] if channel in selected else []
-    team_id = credential.provider_account_id
+    team_id = connection.team_id
     try:
-        if await shared_with_other_organizations(credential, channel):
+        if await shared_with_other_organizations(host, connection, channel):
             return ChannelScope(own, shared=True, known=True)
-        if await is_guest(credential, member):
+        if await is_guest(host, connection, member):
             return ChannelScope(own, shared=False, known=True, guest=True)
-        public = await public_channels(credential)
+        public = await public_channels(host, connection)
     except SlackSourceError as error:
         logger.warning("Slack did not describe the channels for team %s: %s", team_id, error)
         return ChannelScope(own, shared=False, known=False)
@@ -79,19 +85,18 @@ async def channel_scope(
     return ChannelScope(own + others, shared=False, known=True)
 
 
-async def app_follows_channel(credential: IntegrationCredential, channel_id: str) -> bool:
+async def app_follows_channel(
+    host: SlackHost, connection: SlackConnection, channel_id: str
+) -> bool:
     """Whether the app is a member of ``channel_id``, a public or private channel.
 
     ``False`` for a direct message, a group DM, and a channel the app is not in or
     cannot see (Slack answers ``channel_not_found`` for a private channel without it).
     Raises when Slack gives no clear answer, so an uncertain answer never remembers.
     """
-    from cognee_connector_slack.source import SlackAPIError, SlackMissingScopeError
-
     if channel_id.startswith("D"):  # a direct message: the app has no scope to read about it
         return False
-    require_outbound_http(PROVIDER)
-    client = slack_source_module.build_slack_service(await access_token_for(credential))
+    client = await slack_client(host, connection)
     try:
         answer = await asyncio.to_thread(client.call, "conversations.info", channel=channel_id)
     except SlackAPIError as error:
@@ -108,27 +113,29 @@ async def app_follows_channel(credential: IntegrationCredential, channel_id: str
     )
 
 
-async def member_channels(credential: IntegrationCredential, member: str) -> set[str]:
+async def member_channels(host: SlackHost, connection: SlackConnection, member: str) -> set[str]:
     """The public and private channels Slack says ``member`` belongs to.
 
     Asked with the bot token (``users.conversations``), every page. Raises
     ``SlackSourceError`` when Slack gives no clear answer, so a caller never takes an
     unknown membership for an empty or a full one.
     """
-    return await _conversations(credential, user=member, types="public_channel,private_channel")
+    return await _conversations(
+        host, connection, user=member, types="public_channel,private_channel"
+    )
 
 
-async def public_channels(credential: IntegrationCredential) -> set[str]:
+async def public_channels(host: SlackHost, connection: SlackConnection) -> set[str]:
     """The public channels the app is in, as Slack says now.
 
     Read when answering, not kept from the sync: a channel made private drops out at once.
     Raises like ``member_channels``.
     """
-    return await _conversations(credential, types="public_channel")
+    return await _conversations(host, connection, types="public_channel")
 
 
 async def shared_with_other_organizations(
-    credential: IntegrationCredential, channel_id: str
+    host: SlackHost, connection: SlackConnection, channel_id: str
 ) -> bool:
     """Whether ``channel_id`` is shared beyond this workspace: a Slack Connect channel
     (another organization) or, on Enterprise Grid, a channel shared with other workspaces
@@ -137,10 +144,7 @@ async def shared_with_other_organizations(
     Members from elsewhere cannot read this workspace's public channels. Raises when Slack
     gives no clear answer.
     """
-    from cognee_connector_slack.source import SlackAPIError
-
-    require_outbound_http(PROVIDER)
-    client = slack_source_module.build_slack_service(await access_token_for(credential))
+    client = await slack_client(host, connection)
     answer = await asyncio.to_thread(client.call, "conversations.info", channel=channel_id)
     info = answer.get("channel") or {}
     if info.get("id") != channel_id:
@@ -148,14 +152,11 @@ async def shared_with_other_organizations(
     return bool(info.get("is_ext_shared") or info.get("is_org_shared"))
 
 
-async def is_guest(credential: IntegrationCredential, member: str) -> bool:
+async def is_guest(host: SlackHost, connection: SlackConnection, member: str) -> bool:
     """Whether Slack says ``member`` is a multi- or single-channel guest (``users.info``),
     who cannot read the workspace's public channels. Raises when Slack gives no clear
     answer."""
-    from cognee_connector_slack.source import SlackAPIError
-
-    require_outbound_http(PROVIDER)
-    client = slack_source_module.build_slack_service(await access_token_for(credential))
+    client = await slack_client(host, connection)
     answer = await asyncio.to_thread(client.call, "users.info", user=member)
     user = answer.get("user") or {}
     if user.get("id") != member:
@@ -163,12 +164,9 @@ async def is_guest(credential: IntegrationCredential, member: str) -> bool:
     return bool(user.get("is_restricted") or user.get("is_ultra_restricted"))
 
 
-async def _conversations(credential: IntegrationCredential, **params: str) -> set[str]:
+async def _conversations(host: SlackHost, connection: SlackConnection, **params: str) -> set[str]:
     """The channel ids ``users.conversations`` lists for ``params``, every page."""
-    from cognee_connector_slack.source import PAGE_SIZE, SlackAPIError
-
-    require_outbound_http(PROVIDER)
-    client = slack_source_module.build_slack_service(await access_token_for(credential))
+    client = await slack_client(host, connection)
     channels: set[str] = set()
     cursor = ""
     cursors: set[str] = set()

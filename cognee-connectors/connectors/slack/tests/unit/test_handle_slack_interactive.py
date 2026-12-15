@@ -1,4 +1,4 @@
-"""Unit tests for cognee_connector_slack.cognee_host.handle_slack_interactive.
+"""Unit tests for cognee_connector_slack.app.interactive.
 
 Copied from cognee.tests.unit.modules.integrations.test_handle_slack_interactive (cognee dev, 2026-11-12).
 
@@ -21,14 +21,14 @@ from cognee.infrastructure.background_tasks import wait_for_background_tasks
 from cognee.infrastructure.databases.exceptions import EntityNotFoundError
 from cognee.modules.integrations.credentials import STATUS_ACTIVE
 
-from cognee_connector_slack.cognee_host import handle_cognee_mention as mention
-from cognee_connector_slack.cognee_host.handle_cognee_mention import NOT_FOLLOWABLE_MESSAGE
-from cognee_connector_slack.cognee_host.handle_slack_interactive import handle_slack_interactive
-from cognee_connector_slack.cognee_host.persistence import CHANNEL_NOT_ENABLED_MESSAGE
+from cognee_connector_slack.app import mention
+from cognee_connector_slack.app.mention import CHANNEL_NOT_ENABLED_MESSAGE, NOT_FOLLOWABLE_MESSAGE
+from cognee_connector_slack.cognee_host.host import HOST, handle_slack_interactive, slack_connection
 
-MODULE = "cognee_connector_slack.cognee_host.handle_slack_interactive"
+MODULE = "cognee_connector_slack.app.interactive"
+HOST_MODULE = "cognee_connector_slack.cognee_host.host"
 # "Remember this" saves through the shared remember_and_confirm of the @cognee module.
-MENTION = "cognee_connector_slack.cognee_host.handle_cognee_mention"
+MENTION = "cognee_connector_slack.app.mention"
 
 INVOKING_USER = "U100"
 
@@ -98,7 +98,7 @@ async def test_missing_payload_field_acks_empty():
 @pytest.mark.asyncio
 async def test_unrecognized_payload_type_acks_empty_without_side_effects():
     payload = {"type": "block_actions", "actions": [{"action_id": "something_else"}]}
-    with patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember:
+    with patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember:
         response = await handle_slack_interactive(_body(payload))
 
     remember.assert_not_awaited()
@@ -112,10 +112,12 @@ async def test_unrecognized_payload_type_acks_empty_without_side_effects():
 async def test_remember_this_saves_message_and_confirms():
     credential = _credential()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=AsyncMock(return_value=True)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         response = await handle_slack_interactive(_body(_shortcut_payload()))
@@ -131,7 +133,7 @@ async def test_remember_this_saves_message_and_confirms():
         author_id="U9",
     )
     post.assert_awaited_once()
-    url, reply = post.call_args[0]
+    _, url, reply = post.call_args[0]
     assert (
         url == "https://hooks.slack.com/app-actions/T0MJR11A4/21974584944/yk1S9ndf35Q1flupVG5JbpM6"
     )
@@ -143,15 +145,17 @@ async def test_remember_this_saves_message_and_confirms():
 async def test_remember_this_refuses_a_channel_outside_the_allowlist():
     credential = _credential(allowed_channel_ids=["C2"])
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         await handle_slack_interactive(_body(_shortcut_payload(channel_id="C1")))
 
     remember.assert_not_awaited()
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert reply["text"] == CHANNEL_NOT_ENABLED_MESSAGE
 
 
@@ -159,10 +163,12 @@ async def test_remember_this_refuses_a_channel_outside_the_allowlist():
 async def test_remember_this_saves_from_a_channel_in_the_allowlist():
     credential = _credential(allowed_channel_ids=["C1", "C2"])
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=AsyncMock(return_value=True)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()),
     ):
         await handle_slack_interactive(_body(_shortcut_payload(channel_id="C1")))
@@ -177,9 +183,11 @@ async def test_remember_this_refuses_a_payload_without_a_channel_once_an_allowli
     payload = _shortcut_payload()
     del payload["channel"]
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()),
     ):
         await handle_slack_interactive(_body(payload))
@@ -191,18 +199,20 @@ async def test_remember_this_refuses_a_payload_without_a_channel_once_an_allowli
 async def test_remember_this_refuses_a_conversation_the_app_cannot_follow():
     credential = _credential()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=AsyncMock(return_value=False)) as follows,
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         await handle_slack_interactive(_body(_shortcut_payload(channel_id="D1")))
         await _drain_pending_saves()
 
-    follows.assert_awaited_once_with(credential, "D1")
+    follows.assert_awaited_once_with(HOST, slack_connection(credential, "T123"), "D1")
     remember.assert_not_awaited()
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert reply["text"] == NOT_FOLLOWABLE_MESSAGE
     assert reply["response_type"] == "ephemeral"
 
@@ -211,10 +221,12 @@ async def test_remember_this_refuses_a_conversation_the_app_cannot_follow():
 async def test_remember_this_saves_nothing_when_slack_gives_no_clear_answer():
     credential = _credential()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=AsyncMock(side_effect=RuntimeError("slack"))),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         await handle_slack_interactive(_body(_shortcut_payload()))
@@ -222,7 +234,7 @@ async def test_remember_this_saves_nothing_when_slack_gives_no_clear_answer():
 
     # An uncertain answer never remembers: the copy could not be kept true.
     remember.assert_not_awaited()
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert reply["text"] == mention.SAVE_FAILED_MESSAGE
 
 
@@ -236,10 +248,12 @@ async def test_remember_this_answers_slack_before_asking_it_about_the_channel():
         return True
 
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=slow_answer),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()),
     ):
         response = await handle_slack_interactive(_body(_shortcut_payload()))
@@ -267,10 +281,12 @@ async def test_the_detached_save_is_drained_when_the_server_shuts_down():
         return True
 
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=slow_answer),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()),
     ):
         await handle_slack_interactive(_body(_shortcut_payload()))
@@ -289,14 +305,14 @@ async def test_the_detached_save_is_drained_when_the_server_shuts_down():
 @pytest.mark.asyncio
 async def test_remember_this_rejects_unconnected_workspace():
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=None)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=None)),
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         await handle_slack_interactive(_body(_shortcut_payload()))
 
     remember.assert_not_awaited()
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert "not connected" in reply["text"]
 
 
@@ -304,15 +320,15 @@ async def test_remember_this_rejects_unconnected_workspace():
 async def test_remember_this_rejects_unauthorized_member():
     credential = _credential()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=None)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=None)),
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         await handle_slack_interactive(_body(_shortcut_payload()))
 
     remember.assert_not_awaited()
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert "@cognee link" in reply["text"]
 
 
@@ -320,15 +336,17 @@ async def test_remember_this_rejects_unauthorized_member():
 async def test_remember_this_rejects_empty_message_text():
     credential = _credential()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock()) as remember,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock()) as remember,
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         await handle_slack_interactive(_body(_shortcut_payload(message_text="  ")))
 
     remember.assert_not_awaited()
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert reply["text"] == mention.NOTHING_TO_SAVE_MESSAGE
 
 
@@ -336,11 +354,13 @@ async def test_remember_this_rejects_empty_message_text():
 async def test_remember_this_reports_deleted_owner():
     credential = _credential()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=AsyncMock(return_value=True)),
         patch(
-            f"{MENTION}.remember_message",
+            f"{HOST_MODULE}.remember_message",
             new=AsyncMock(side_effect=EntityNotFoundError(message="gone")),
         ),
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
@@ -348,7 +368,7 @@ async def test_remember_this_reports_deleted_owner():
         await handle_slack_interactive(_body(_shortcut_payload()))
         await _drain_pending_saves()
 
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert reply["text"] == mention.NOT_CONFIGURED_MESSAGE
 
 
@@ -356,16 +376,18 @@ async def test_remember_this_reports_deleted_owner():
 async def test_remember_this_reports_unexpected_failure():
     credential = _credential()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(
+            f"{HOST_MODULE}.resolve_owner_user_id", new=AsyncMock(return_value=credential.user_id)
+        ),
         patch(f"{MENTION}.app_follows_channel", new=AsyncMock(return_value=True)),
-        patch(f"{MENTION}.remember_message", new=AsyncMock(side_effect=RuntimeError("boom"))),
+        patch(f"{HOST_MODULE}.remember_message", new=AsyncMock(side_effect=RuntimeError("boom"))),
         patch(f"{MODULE}.post_to_response_url", new=AsyncMock()) as post,
     ):
         await handle_slack_interactive(_body(_shortcut_payload()))
         await _drain_pending_saves()
 
-    _, reply = post.call_args[0]
+    _, _, reply = post.call_args[0]
     assert reply["text"] == mention.SAVE_FAILED_MESSAGE
 
 
@@ -403,10 +425,11 @@ async def test_forget_this_forgets_the_members_own_copy_and_confirms():
     forget = AsyncMock(return_value=True)
     with (
         patch(
-            f"{MODULE}.get_by_team", AsyncMock(return_value=_credential(allowed_channel_ids=["C9"]))
+            f"{HOST_MODULE}.get_by_team",
+            AsyncMock(return_value=_credential(allowed_channel_ids=["C9"])),
         ),
-        patch(f"{MODULE}.resolve_owner_user_id", AsyncMock(return_value=owner)),
-        patch(f"{MENTION}.forget_my_remembered_message", forget),
+        patch(f"{HOST_MODULE}.resolve_owner_user_id", AsyncMock(return_value=owner)),
+        patch(f"{HOST_MODULE}.forget_my_remembered_message", forget),
         patch(f"{MODULE}.post_to_response_url", AsyncMock()) as post,
     ):
         assert await handle_slack_interactive(_forget_this()) == {}
@@ -415,23 +438,23 @@ async def test_forget_this_forgets_the_members_own_copy_and_confirms():
     forget.assert_awaited_once_with(
         owner, team_id="T123", channel_id="C1", message_ts="1700000000.000100"
     )
-    assert "Forgotten" in post.await_args.args[1]["text"]
+    assert "Forgotten" in post.await_args.args[2]["text"]
 
 
 @pytest.mark.asyncio
 async def test_forget_this_needs_a_linked_member():
     forget = AsyncMock()
     with (
-        patch(f"{MODULE}.get_by_team", AsyncMock(return_value=_credential())),
-        patch(f"{MODULE}.resolve_owner_user_id", AsyncMock(return_value=None)),
-        patch(f"{MENTION}.forget_my_remembered_message", forget),
+        patch(f"{HOST_MODULE}.get_by_team", AsyncMock(return_value=_credential())),
+        patch(f"{HOST_MODULE}.resolve_owner_user_id", AsyncMock(return_value=None)),
+        patch(f"{HOST_MODULE}.forget_my_remembered_message", forget),
         patch(f"{MODULE}.post_to_response_url", AsyncMock()) as post,
     ):
         await handle_slack_interactive(_forget_this())
         await _drain_pending_saves()
 
     forget.assert_not_awaited()
-    assert "@cognee link" in post.await_args.args[1]["text"]
+    assert "@cognee link" in post.await_args.args[2]["text"]
 
 
 @pytest.mark.asyncio
@@ -446,10 +469,10 @@ async def test_forget_this_on_a_synced_reply_takes_it_out_only_for_its_author(au
     message = {"ts": "1700000000.000200", "thread_ts": "1700000000.000100", "user": author}
     exclude = AsyncMock(return_value=True)
     with (
-        patch(f"{MODULE}.get_by_team", AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.resolve_owner_user_id", AsyncMock(return_value=uuid4())),
-        patch(f"{MENTION}.forget_my_remembered_message", AsyncMock(return_value=False)),
-        patch(f"{MENTION}.exclude_message", exclude),
+        patch(f"{HOST_MODULE}.get_by_team", AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.resolve_owner_user_id", AsyncMock(return_value=uuid4())),
+        patch(f"{HOST_MODULE}.forget_my_remembered_message", AsyncMock(return_value=False)),
+        patch(f"{HOST_MODULE}.exclude_message", exclude),
         patch(f"{MODULE}.post_to_response_url", AsyncMock()) as post,
     ):
         await handle_slack_interactive(_forget_this(message=message))
@@ -459,10 +482,10 @@ async def test_forget_this_on_a_synced_reply_takes_it_out_only_for_its_author(au
         exclude.assert_awaited_once_with(
             credential, channel_id="C1", message_ts="1700000000.000200", root_ts="1700000000.000100"
         )
-        assert "Removed" in post.await_args.args[1]["text"]
+        assert "Removed" in post.await_args.args[2]["text"]
     else:
         exclude.assert_not_awaited()
-        assert post.await_args.args[1]["text"] == mention.NOT_YOURS_TO_EXCLUDE_MESSAGE
+        assert post.await_args.args[2]["text"] == mention.NOT_YOURS_TO_EXCLUDE_MESSAGE
 
 
 # -- Rating an answer (SDK-1502): red until fixed -----------------------------------------
@@ -476,8 +499,8 @@ async def test_a_rating_button_rates_the_answer_for_the_member_who_clicked(actio
     credential = _credential()
     rate = AsyncMock(return_value=True)
     with (
-        patch(f"{MODULE}.get_by_team", AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.rate_answer", rate, create=True),
+        patch(f"{HOST_MODULE}.get_by_team", AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.rate_answer", rate, create=True),
         patch(f"{MODULE}.post_to_response_url", AsyncMock()) as post,
     ):
         response = await handle_slack_interactive(
@@ -487,14 +510,14 @@ async def test_a_rating_button_rates_the_answer_for_the_member_who_clicked(actio
 
     assert response == {}
     rate.assert_awaited_once_with(credential, INVOKING_USER, "qa-1", score)
-    assert post.await_args.args[1]["response_type"] == "ephemeral"
+    assert post.await_args.args[2]["response_type"] == "ephemeral"
 
 
 @pytest.mark.asyncio
 async def test_a_rating_by_someone_who_did_not_ask_is_refused_privately():
     with (
-        patch(f"{MODULE}.get_by_team", AsyncMock(return_value=_credential())),
-        patch(f"{MODULE}.rate_answer", AsyncMock(return_value=False), create=True),
+        patch(f"{HOST_MODULE}.get_by_team", AsyncMock(return_value=_credential())),
+        patch(f"{HOST_MODULE}.rate_answer", AsyncMock(return_value=False), create=True),
         patch(f"{MODULE}.post_to_response_url", AsyncMock()) as post,
     ):
         await handle_slack_interactive(
@@ -502,7 +525,7 @@ async def test_a_rating_by_someone_who_did_not_ask_is_refused_privately():
         )
         await _drain_pending_saves()
 
-    reply = post.await_args.args[1]
+    reply = post.await_args.args[2]
     assert reply["response_type"] == "ephemeral"
     assert "who asked" in reply["text"]
 
@@ -514,8 +537,8 @@ async def test_a_rating_reply_never_replaces_the_answer(rated):
     answer's button without ``replace_original: false``, and Slack replaced the public
     answer with it, for everyone. The rater's reply is a new private message."""
     with (
-        patch(f"{MODULE}.get_by_team", AsyncMock(return_value=_credential())),
-        patch(f"{MODULE}.rate_answer", AsyncMock(return_value=rated), create=True),
+        patch(f"{HOST_MODULE}.get_by_team", AsyncMock(return_value=_credential())),
+        patch(f"{HOST_MODULE}.rate_answer", AsyncMock(return_value=rated), create=True),
         patch(f"{MODULE}.post_to_response_url", AsyncMock()) as post,
     ):
         await handle_slack_interactive(
@@ -523,7 +546,7 @@ async def test_a_rating_reply_never_replaces_the_answer(rated):
         )
         await _drain_pending_saves()
 
-    reply = post.await_args.args[1]
+    reply = post.await_args.args[2]
     assert reply["response_type"] == "ephemeral"
     assert reply["replace_original"] is False
 
@@ -543,8 +566,8 @@ async def test_no_reply_to_a_rating_replaces_the_answer(credential, rate):
     each one must say ``replace_original: false``, the refusals included: a 👍 clicked
     after a disconnect must not turn the public answer into "Slack is not connected"."""
     with (
-        patch(f"{MODULE}.get_by_team", AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.rate_answer", rate, create=True),
+        patch(f"{HOST_MODULE}.get_by_team", AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.rate_answer", rate, create=True),
         patch(f"{MODULE}.post_to_response_url", AsyncMock()) as post,
     ):
         await handle_slack_interactive(
@@ -552,13 +575,13 @@ async def test_no_reply_to_a_rating_replaces_the_answer(credential, rate):
         )
         await _drain_pending_saves()
 
-    reply = post.await_args.args[1]
+    reply = post.await_args.args[2]
     assert reply["response_type"] == "ephemeral"
     assert reply["replace_original"] is False
 
 
 def test_a_rating_is_thanked_in_one_line():
     """Goran, 2026-11-12: just "Thanks for rating"."""
-    from cognee_connector_slack.cognee_host import handle_slack_interactive as interactive
+    from cognee_connector_slack.app import interactive
 
     assert interactive.RATED_MESSAGE == "Thanks for rating"
