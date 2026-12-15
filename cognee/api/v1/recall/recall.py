@@ -14,7 +14,7 @@ from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
 from cognee.memory.entries import normalize_scope
-from cognee.modules.cognify.memory_status import MEMORY_EMPTY, MEMORY_STAGED
+from cognee.modules.cognify.memory_status import MEMORY_EMPTY, MEMORY_STAGED, get_memory_status
 from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.engine.models.node_set import NodeSet
@@ -242,6 +242,23 @@ def _empty_graph_status(error: NoSearchableMemoryError) -> str:
     """
     staged = any(dataset_error.data_item_count for dataset_error in error.dataset_errors)
     return f"memory_{MEMORY_STAGED if staged else MEMORY_EMPTY}"
+
+
+async def _empty_graph_marker(error: NoSearchableMemoryError, recall_config) -> ResponseMarkerEntry:
+    """The marker for searched graphs that are all empty, as the search observed them.
+
+    A build that is running reads ``memory_warming_up`` whatever the data item
+    count says: the readiness check calls a dataset warm once any earlier run
+    completed (a ``forget(memory_only=True)`` leaves those rows), so it cannot see
+    the rebuild. The memory status cannot name the empty graph itself (it reads
+    ``ready`` after that forget with nothing running), so without a running
+    build the count decides: ``memory_staged`` or ``memory_empty``.
+    """
+    dataset_ids = [dataset_error.dataset.id for dataset_error in error.dataset_errors]
+    marker = _warmup_marker(WarmupProbe(STATE_NEVER_BUILT, 0), recall_config)
+    if any(status.is_active for status in (await get_memory_status(dataset_ids)).values()):
+        return marker
+    return marker.model_copy(update={"status": _empty_graph_status(error), "text": error.message})
 
 
 def _partial_memory_marker(probe, recall_config) -> ResponseMarkerEntry:
@@ -1296,14 +1313,7 @@ async def recall(
                         span.set_attribute("cognee.recall.warmup_shortcircuit", True)
                         span.set_attribute("cognee.recall.warmup_state", STATE_NEVER_BUILT)
                         lane = _graph_lane_without_memory(
-                            _warmup_marker(
-                                WarmupProbe(STATE_NEVER_BUILT, 0), recall_config
-                            ).model_copy(
-                                update={
-                                    "status": _empty_graph_status(error),
-                                    "text": error.message,
-                                }
-                            ),
+                            await _empty_graph_marker(error, recall_config),
                             sources=sources,
                             only_context=only_context,
                             held_markers=held_markers,

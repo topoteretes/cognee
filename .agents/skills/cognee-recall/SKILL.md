@@ -167,7 +167,8 @@ and appends hits with `source="skills"`. Disable with
   `"build_failed"` plus `error_message`, instead of results; when the search
   found the graph empty the status is `memory_staged` (data added, never
   cognified: run cognify) or `memory_empty`, and its `text` names each
-  dataset. A multi-source recall gets the same item after its other
+  dataset; while a build runs over that empty graph (a rebuild after
+  `forget(memory_only=True)`) it is `memory_warming_up`. A multi-source recall gets the same item after its other
   results. An `only_context` recall just returns no graph results;
   `cognee.datasets.get_memory_status(dataset_ids)` says why (`empty` or
   `staged`).

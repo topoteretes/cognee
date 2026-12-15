@@ -37,6 +37,16 @@ def no_remote_client(monkeypatch):
     monkeypatch.setattr(serve_state, "get_remote_client", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def no_build_running(monkeypatch, api_recall_mod):
+    """The empty-graph marker asks the memory status whether a build runs; none does."""
+
+    async def idle(dataset_ids):
+        return {}
+
+    monkeypatch.setattr(api_recall_mod, "get_memory_status", idle)
+
+
 @pytest.fixture
 def stub_dataset_auth(monkeypatch):
     """Stub the pre-probe dataset authorization; returns the spy call list."""
@@ -1112,6 +1122,51 @@ def test_the_empty_graph_status_is_staged_when_any_searched_dataset_holds_data(a
     assert api_recall_mod._empty_graph_status(searched()) == "memory_empty"
     assert api_recall_mod._empty_graph_status(searched(0, 0)) == "memory_empty"
     assert api_recall_mod._empty_graph_status(searched(0, 4)) == "memory_staged"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("states", "status"),
+    [
+        pytest.param(["ready"], "memory_staged", id="nothing-running-is-staged"),
+        pytest.param(["extracting"], "memory_warming_up", id="a-build-runs"),
+        pytest.param(["indexing", "ready"], "memory_warming_up", id="one-of-two-builds"),
+    ],
+)
+async def test_the_empty_graph_marker_says_wait_when_any_searched_dataset_builds(
+    monkeypatch, api_recall_mod, states, status
+):
+    """The memory status of the searched datasets decides wait against run cognify."""
+    from cognee.modules.cognify.memory_status import MemoryStatus
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    search_mod = importlib.import_module("cognee.modules.search.methods.search")
+    datasets = [types.SimpleNamespace(name=f"d{i}", id=uuid4(), tenant_id=None) for i in states]
+    error = search_mod.NoSearchableMemoryError(
+        [
+            search_mod.DatasetNoDataError(
+                dataset,
+                NoDataError("The knowledge graph is empty."),
+                graph_is_empty=True,
+                data_item_count=1,
+            )
+            for dataset in datasets
+        ]
+    )
+
+    async def memory_status(dataset_ids):
+        assert dataset_ids == [dataset.id for dataset in datasets]
+        return {
+            str(dataset.id): MemoryStatus(state=state, search_level="none", message="")
+            for dataset, state in zip(datasets, states)
+        }
+
+    monkeypatch.setattr(api_recall_mod, "get_memory_status", memory_status)
+
+    marker = await api_recall_mod._empty_graph_marker(error, RecallConfig(_env_file=None))
+
+    assert marker.status == status
+    assert ("run cognify" in marker.text) == (status == "memory_staged")
 
 
 @pytest.mark.asyncio

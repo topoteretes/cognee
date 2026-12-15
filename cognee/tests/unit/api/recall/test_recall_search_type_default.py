@@ -31,6 +31,18 @@ def _build_client() -> TestClient:
     return TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def no_build_running(monkeypatch):
+    """The empty-graph marker asks the memory status whether a build runs; none does."""
+
+    async def idle(dataset_ids):
+        return {}
+
+    monkeypatch.setattr(
+        importlib.import_module("cognee.api.v1.recall.recall"), "get_memory_status", idle
+    )
+
+
 @pytest.fixture
 def client_and_calls(monkeypatch):
     calls = []

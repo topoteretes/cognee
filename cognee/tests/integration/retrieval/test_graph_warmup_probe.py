@@ -19,7 +19,10 @@ import pytest_asyncio
 from sqlalchemy import select
 
 import cognee
+from cognee.api.v1.recall.recall import recall
 from cognee.infrastructure.databases.relational import create_db_and_tables, get_relational_engine
+from cognee.modules.cognify.memory_status import get_memory_status
+from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.operations import record_operation
 from cognee.modules.pipelines.models import PipelineRun
 from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
@@ -29,8 +32,11 @@ from cognee.modules.recall.methods.graph_warmup import (
     STATE_NEVER_BUILT,
     STATE_PARTIAL,
     STATE_WARM,
+    clear_warmup_cache,
     get_graph_build_status,
 )
+from cognee.modules.search.types import SearchType
+from cognee.modules.users.methods import get_default_user
 
 
 @pytest_asyncio.fixture
@@ -260,3 +266,59 @@ async def test_indexed_chunks_read_as_partial_until_the_graph_is_built(
         created_at=at(5),
     )
     assert (await get_graph_build_status(_USER, [dataset_id])).state == STATE_WARM
+
+
+@pytest.mark.asyncio
+async def test_recall_says_wait_while_a_rebuild_runs_over_an_emptied_graph(
+    clean_test_environment, monkeypatch
+):
+    """A dataset cognified before, emptied by ``forget(memory_only=True)`` (which
+    keeps the data rows and the earlier run rows, and empties the graph) and
+    cognified again. The probe reads the earlier completed run as warm, the search
+    finds the graph empty, and the marker status comes from the data item count:
+    "staged, run cognify" while the memory status says a build is running. A client
+    keying on the status must be told to wait, not to start a second cognify.
+
+    Real add(), real pipeline_runs rows, real recall(); only the models are not called.
+    """
+    monkeypatch.setenv("LLM_API_KEY", "not-used")
+    await cognee.add("The Orbis lab studied tides.", dataset_name="d1", skip_connection_test=True)
+    user = await get_default_user()
+    dataset = (await get_authorized_existing_datasets(["d1"], "read", user))[0]
+
+    now = datetime.now(timezone.utc)
+    await _insert_run(
+        dataset.id,
+        "cognify_pipeline",
+        PipelineRunStatus.DATASET_PROCESSING_COMPLETED,
+        created_at=now - timedelta(minutes=10),
+    )
+
+    async def marker():
+        clear_warmup_cache()
+        out = await recall(
+            query_text="What did the Orbis lab study?",
+            query_type=SearchType.GRAPH_COMPLETION,
+            datasets=["d1"],
+            user=user,
+        )
+        assert [entry.source for entry in out] == ["system"]
+        return out[0]
+
+    # Nothing running: the data was never rebuilt, so "staged" is the truth.
+    assert {s.state for s in (await get_memory_status([dataset.id])).values()} == {"ready"}
+    assert (await marker()).status == "memory_staged"
+
+    await _insert_run(
+        dataset.id,
+        "cognify_pipeline",
+        PipelineRunStatus.DATASET_PROCESSING_STARTED,
+        created_at=now,
+    )
+
+    # The memory status sees the new build ...
+    assert {s.state for s in (await get_memory_status([dataset.id])).values()} == {"extracting"}
+    # ... so the marker must say wait, in the status and in the text.
+    running = await marker()
+    assert running.status == "memory_warming_up"
+    assert "run cognify" not in running.text
