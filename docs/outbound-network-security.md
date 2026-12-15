@@ -6,8 +6,10 @@ whole answer if any address is non-public, and connects only to a checked
 numeric address. HTTP Host and TLS SNI keep the original hostname; connection
 pools stay keyed by origin. The default fetch does not follow redirects; a
 Playwright render follows them through the same transport, so every hop is
-checked when it connects. `HTTP_PROXY` and `HTTPS_PROXY` are not used, because a
-proxy resolves the host outside that check.
+checked when it connects. It follows them one hop at a time and closes each
+redirect unread, because HTTPX would read every redirect body in full.
+`HTTP_PROXY` and `HTTPS_PROXY` are not used, because a proxy resolves the host
+outside that check.
 
 An address is non-public when `ipaddress` does not call it global or calls it
 private, loopback, link-local, reserved, multicast or unspecified, which includes
@@ -36,6 +38,8 @@ Clones live under a URL-hash parent and keep the historical repository directory
 name (branch suffix included), so code-graph node IDs do not change. A clone made
 by an older release at `<clones>/<name>` is moved into the new path on its next
 use when its origin is the same URL; anything else at the old path is left alone.
+Other datasets of the same tenant that hold that URL still record the old path
+and need the repository re-added.
 
 Credential-helper settings (host-scoped included), extra auth headers, CA and
 client-certificate settings and `safe.directory` are copied from system and
@@ -65,10 +69,12 @@ settings are `WEB_SCRAPER_PROXY_URL`, `WEB_SCRAPER_CA_BUNDLE` and
   re-signs TLS. Certificate and hostname verification stay on.
 - `max_browser_response_bytes`: largest decoded body one Playwright request may
   return, 25 MiB by default. A larger response fails that request; partial
-  content is never returned.
+  content is never returned. Redirect bodies are not read at all.
 - `browser_route_concurrency`: requests one page fetches at once, by default the
   crawler's `concurrency` (5). A request keeps its slot until the browser has the
-  body, so a page holds at most this many bodies, each up to the response cap.
+  body, so a page holds at most this many bodies, each up to the response cap,
+  plus the response of a redirected page navigation, kept until the page moves
+  to its final URL.
   Raise it for pages with many scripts, ideally together with a lower cap.
   Playwright encodes each body while holding the GIL; a lower cap shortens those
   pauses.
