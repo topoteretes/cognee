@@ -16,8 +16,7 @@ conversion: the LLM fills the stored node classes directly.
 
 ``SummarizedContent`` and ``DefaultContentPrediction`` are the default summarization and
 classification response models in the cognify config. ``SummarizedCode`` is the response
-model for LLM code summaries. The chunking enums configure the engines in
-``cognee.infrastructure.data.chunking``.
+model for LLM code summaries.
 """
 
 from enum import Enum, auto
@@ -150,30 +149,6 @@ class Answer(BaseModel):
     """Answer."""
 
     answer: str
-
-
-class ChunkStrategy(Enum):
-    """How the engines in ``cognee.infrastructure.data.chunking`` split text.
-
-    ``PARAGRAPH`` (the chunk config default), ``SENTENCE`` and ``EXACT`` are handled
-    by ``DefaultChunkEngine``. ``CODE`` and ``LANGCHAIN_CHARACTER`` are handled by
-    ``LangchainChunkEngine``. Cognify's own chunking does not use these engines; it
-    uses the ``chunker`` passed to ``extract_chunks_from_documents``.
-    """
-
-    EXACT = "exact"
-    PARAGRAPH = "paragraph"
-    SENTENCE = "sentence"
-    CODE = "code"
-    LANGCHAIN_CHARACTER = "langchain_character"
-
-
-class ChunkEngine(Enum):
-    """Which engine ``create_chunking_engine`` builds; ``DEFAULT_ENGINE`` is the default."""
-
-    LANGCHAIN_ENGINE = "langchain"
-    DEFAULT_ENGINE = "default"
-    HAYSTACK_ENGINE = "haystack"
 
 
 class MemorySummary(BaseModel):

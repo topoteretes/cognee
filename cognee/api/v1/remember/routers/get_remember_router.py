@@ -234,9 +234,11 @@ def get_remember_router() -> APIRouter:
             ),
         ),
         chunk_size: int | None = Form(
-            default=4096,
+            default=None,
             description=(
-                "Maximum tokens per text chunk during ingestion (default: 4096). Each chunk "
+                "Maximum tokens per text chunk during ingestion. Omit it for the server's "
+                "default: its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the "
+                "configured models take less. Each chunk "
                 "is processed by the LLM separately for entity extraction: larger chunks give "
                 "more context per extraction but fewer, coarser passes; smaller chunks give "
                 "finer-grained extraction at higher LLM cost."
@@ -375,7 +377,9 @@ def get_remember_router() -> APIRouter:
         - **self_improvement** (Optional[bool]): Run the improve loop after cognify
           (default: True). False gives a plain add + cognify ingestion.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction.
-        - **chunk_size** (Optional[int]): Maximum tokens per chunk (default: 4096).
+        - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, the server's
+          default applies: its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the
+          configured models take less.
         - **chunks_per_batch** (Optional[int]): Chunks per cognify batch.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **graph_model** (Optional[str]): JSON-serialised graph model schema (same dict format accepted by the cognify endpoint).

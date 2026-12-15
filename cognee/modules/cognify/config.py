@@ -11,6 +11,13 @@ from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("cognify.config")
 
+# The chunk size, in tokens, a call cuts with when neither it nor DEFAULT_CHUNK_SIZE
+# names one. Not the setting's own default, because the two are lowered differently:
+# this value gives way silently to the automatic size (the embedding token limit,
+# half the LLM context) where that is smaller, while a size somebody set is kept up
+# to the embedding token limit and reported when it has to be lowered.
+BUILT_IN_DEFAULT_CHUNK_SIZE = 2048
+
 
 class CognifyConfig(BaseSettings):
     classification_model: object = DefaultContentPrediction
@@ -23,9 +30,9 @@ class CognifyConfig(BaseSettings):
     chunks_per_batch: int | None = None
     # The chunk size, in tokens, every call that passes none uses: cognify(),
     # remember(), the CLI, the API and cognee's own pipelines (env:
-    # DEFAULT_CHUNK_SIZE). Unset (default): the automatic size, the smaller of the
-    # embedding token limit and half the LLM context. A value above the embedding
-    # token limit is lowered to it (see resolve_chunk_size).
+    # DEFAULT_CHUNK_SIZE). Unset (default): BUILT_IN_DEFAULT_CHUNK_SIZE, or the
+    # automatic size where that is smaller. A value above the embedding token limit
+    # is lowered to it (see resolve_chunk_size).
     default_chunk_size: int | None = Field(default=None, gt=0)
     # The chunker every call that names none uses: cognify(), remember(), update(),
     # the CLI, the API and cognee's own pipelines (env: DEFAULT_CHUNKER). TextChunker,
@@ -133,9 +140,9 @@ LEGACY_CHUNK_SETTINGS = ("CHUNK_SIZE", "CHUNK_OVERLAP", "CHUNK_STRATEGY")
 def _warn_if_legacy_chunk_settings_are_set() -> None:
     """A set CHUNK_SIZE would otherwise look like it sized the chunks cognify cuts.
 
-    These settings only configure the legacy chunk engines in
-    ``cognee.infrastructure.data.chunking``, which no cognee pipeline uses.
-    Called from the cached read, so the warning fires once per process.
+    Nothing reads these variables: they configured chunk engines no cognee pipeline
+    used, removed with their ``cognee.config`` setters (SDK-2132). Called from the
+    cached read, so the warning fires once per process.
     """
     found = [name for name in LEGACY_CHUNK_SETTINGS if os.getenv(name) is not None]
     if found:

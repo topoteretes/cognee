@@ -9,8 +9,13 @@ import pytest
 from pydantic import ValidationError
 
 from cognee.api.v1.config.config import config
+from cognee.api.v1.exceptions.exceptions import InvalidConfigAttributeError
 from cognee.infrastructure.llm import utils as llm_utils
-from cognee.modules.cognify.config import LEGACY_CHUNK_SETTINGS, get_cognify_config
+from cognee.modules.cognify.config import (
+    BUILT_IN_DEFAULT_CHUNK_SIZE,
+    LEGACY_CHUNK_SETTINGS,
+    get_cognify_config,
+)
 
 cognify_module = importlib.import_module("cognee.api.v1.cognify.cognify")
 
@@ -51,10 +56,30 @@ def automatic_size(size: int = AUTOMATIC_SIZE):
     return patch.object(llm_utils, "get_max_chunk_tokens", AsyncMock(return_value=size))
 
 
+def test_the_built_in_default_is_2048_tokens():
+    assert BUILT_IN_DEFAULT_CHUNK_SIZE == 2048
+
+
 @pytest.mark.asyncio
-async def test_the_automatic_size_is_used_when_the_setting_is_unset():
-    with embedding_limit(), automatic_size():
+async def test_the_built_in_default_is_used_when_the_setting_is_unset(caplog):
+    with embedding_limit(8191), automatic_size(4096), caplog.at_level(logging.WARNING):
+        assert await llm_utils.resolve_chunk_size(None) == BUILT_IN_DEFAULT_CHUNK_SIZE
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+async def test_models_that_take_less_lower_the_built_in_default_without_a_warning(caplog):
+    with embedding_limit(), automatic_size(), caplog.at_level(logging.WARNING):
         assert await llm_utils.resolve_chunk_size(None) == AUTOMATIC_SIZE
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+async def test_a_setting_above_the_built_in_default_is_kept(monkeypatch, caplog):
+    use_default(monkeypatch, "4096")
+    with embedding_limit(8191), automatic_size(4096), caplog.at_level(logging.WARNING):
+        assert await llm_utils.resolve_chunk_size(None) == 4096
+    assert not caplog.records
 
 
 @pytest.mark.asyncio
@@ -86,8 +111,8 @@ async def test_a_setting_above_the_embedding_limit_is_lowered_and_named(monkeypa
 @pytest.mark.asyncio
 async def test_a_blank_setting_counts_as_unset(monkeypatch):
     use_default(monkeypatch, "  ")
-    with embedding_limit(), automatic_size():
-        assert await llm_utils.resolve_chunk_size(None) == AUTOMATIC_SIZE
+    with embedding_limit(8191), automatic_size(4096):
+        assert await llm_utils.resolve_chunk_size(None) == BUILT_IN_DEFAULT_CHUNK_SIZE
 
 
 @pytest.mark.asyncio
@@ -103,8 +128,8 @@ async def chunk_size_the_default_tasks_cut_with(**arguments) -> int:
     """The chunk size cognify()'s default task list cuts with."""
     with (
         patch.object(cognify_module, "build_chunking_tasks", return_value=()) as chunking,
-        embedding_limit(),
-        automatic_size(),
+        embedding_limit(8191),
+        automatic_size(4096),
     ):
         # Named, so the task list does not depend on whether this machine has an LLM key.
         await cognify_module.get_default_tasks(extractor="llm", **arguments)
@@ -113,7 +138,7 @@ async def chunk_size_the_default_tasks_cut_with(**arguments) -> int:
 
 @pytest.mark.asyncio
 async def test_cognify_cuts_with_the_setting_unless_the_call_names_a_size(monkeypatch):
-    assert await chunk_size_the_default_tasks_cut_with() == AUTOMATIC_SIZE
+    assert await chunk_size_the_default_tasks_cut_with() == BUILT_IN_DEFAULT_CHUNK_SIZE
 
     use_default(monkeypatch, "300")
     assert await chunk_size_the_default_tasks_cut_with() == 300
@@ -146,26 +171,9 @@ def test_no_legacy_chunk_setting_means_no_warning(caplog):
     assert not [r for r in caplog.records if "no effect on remember()" in r.message]
 
 
-@pytest.mark.parametrize(
-    "setter,value,replacement",
-    [
-        ("set_chunk_size", 1500, "DEFAULT_CHUNK_SIZE"),
-        ("set_chunk_overlap", 10, "DEFAULT_CHUNKER"),
-        ("set_chunk_strategy", "paragraph", "DEFAULT_CHUNKER"),
-        ("set_chunk_engine", "default", "DEFAULT_CHUNKER"),
-    ],
-)
-def test_the_legacy_chunk_setters_warn_and_name_the_replacement(setter, value, replacement):
-    from cognee.infrastructure.data.chunking.config import get_chunk_config
-
-    chunk_config = get_chunk_config()
-    field = setter.removeprefix("set_")
-    original = getattr(chunk_config, field)
-    try:
-        with pytest.warns(FutureWarning, match=replacement) as caught:
-            getattr(config, setter)(value)
-        assert f"cognee.config.{setter}()" in str(caught[0].message)
-        # Still stored for one release: the legacy chunk engines read it.
-        assert getattr(chunk_config, field) == value
-    finally:
-        setattr(chunk_config, field, original)
+@pytest.mark.parametrize("key", ["chunk_size", "chunk_overlap", "chunk_strategy", "chunk_engine"])
+def test_the_legacy_chunk_setters_are_gone(key):
+    """They configured chunk engines no pipeline used, so a call now fails loudly."""
+    assert not hasattr(config, f"set_{key}")
+    with pytest.raises(InvalidConfigAttributeError):
+        config.set(key, 1500)

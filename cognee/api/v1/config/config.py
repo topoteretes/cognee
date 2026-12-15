@@ -10,11 +10,9 @@ connection details are used instead of the global graph and vector settings.
 """
 
 import os
-import warnings
 
 from cognee.api.v1.exceptions.exceptions import InvalidConfigAttributeError
 from cognee.base_config import get_base_config
-from cognee.infrastructure.data.chunking.config import get_chunk_config
 from cognee.infrastructure.databases.graph.config import get_graph_config
 from cognee.infrastructure.databases.relational import get_migration_config, get_relational_config
 from cognee.infrastructure.databases.vector import get_vectordb_config
@@ -178,32 +176,12 @@ def _coerce_for_field(config_obj, key: str, value):
     return value
 
 
-def _warn_legacy_chunk_setter(name: str, replacement: str) -> None:
-    """Deprecation notice of the setters that configure the legacy chunk engines.
-
-    cognee's pipelines do not use those engines (``cognee.infrastructure.data.chunking``),
-    so the setters never changed what remember() or cognify() cut.
-    """
-    warnings.warn(
-        f"cognee.config.{name}() is deprecated and will be removed in the next release: it "
-        f"has no effect on remember() or cognify(). {replacement}",
-        FutureWarning,
-        stacklevel=3,
-    )
-
-
-_CHUNK_SIZE_REPLACEMENT = (
-    "Set DEFAULT_CHUNK_SIZE (tokens), or pass chunk_size=, to choose the chunk size."
-)
-_CHUNKER_REPLACEMENT = "Set DEFAULT_CHUNKER, or pass chunker=, to choose the chunker."
-
-
 class config:
     """
     Configuration namespace for Cognee's runtime settings.
 
     All methods are static and configure LLM providers, embedding providers,
-    database backends, chunking strategies, recall warm-up, and storage paths at
+    database backends, recall warm-up, and storage paths at
     runtime without requiring environment variable changes. Changes are in-memory
     for the current process unless ``set(..., persist=True)`` writes them to ``.env``.
 
@@ -610,58 +588,6 @@ class config:
         config._update_config(get_embedding_config(), normalized_config)
 
     @staticmethod
-    def set_chunk_strategy(chunk_strategy: object):
-        """Set the chunking strategy.
-
-        Parameters
-        ----------
-        chunk_strategy : object
-            The chunking strategy to use.
-        """
-        _warn_legacy_chunk_setter("set_chunk_strategy", _CHUNKER_REPLACEMENT)
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_strategy = chunk_strategy
-
-    @staticmethod
-    def set_chunk_engine(chunk_engine: object):
-        """Set the chunking engine.
-
-        Parameters
-        ----------
-        chunk_engine : object
-            The chunking engine to use.
-        """
-        _warn_legacy_chunk_setter("set_chunk_engine", _CHUNKER_REPLACEMENT)
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_engine = chunk_engine
-
-    @staticmethod
-    def set_chunk_overlap(chunk_overlap: object):
-        """Set the chunk overlap size.
-
-        Parameters
-        ----------
-        chunk_overlap : object
-            The number of overlapping tokens/characters between chunks.
-        """
-        _warn_legacy_chunk_setter("set_chunk_overlap", _CHUNKER_REPLACEMENT)
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_overlap = chunk_overlap
-
-    @staticmethod
-    def set_chunk_size(chunk_size: object):
-        """Set the chunk size.
-
-        Parameters
-        ----------
-        chunk_size : object
-            The target size for each chunk.
-        """
-        _warn_legacy_chunk_setter("set_chunk_size", _CHUNK_SIZE_REPLACEMENT)
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_size = chunk_size
-
-    @staticmethod
     def set_vector_db_provider(vector_db_provider: str):
         """Set the vector database provider.
 
@@ -875,10 +801,6 @@ class config:
         "vector_db_subprocess_enabled": "set_vector_db_subprocess_enabled",
         "vector_db_url": "set_vector_db_url",
         "vector_db_key": "set_vector_db_key",
-        "chunk_size": "set_chunk_size",
-        "chunk_overlap": "set_chunk_overlap",
-        "chunk_strategy": "set_chunk_strategy",
-        "chunk_engine": "set_chunk_engine",
         "classification_model": "set_classification_model",
         "summarization_model": "set_summarization_model",
         "graph_model": "set_graph_model",
@@ -913,10 +835,6 @@ class config:
         "vector_db_subprocess_enabled": (get_vectordb_config, "vector_db_subprocess_enabled"),
         "vector_db_url": (get_vectordb_config, "vector_db_url"),
         "vector_db_key": (get_vectordb_config, "vector_db_key"),
-        "chunk_size": (get_chunk_config, "chunk_size"),
-        "chunk_overlap": (get_chunk_config, "chunk_overlap"),
-        "chunk_strategy": (get_chunk_config, "chunk_strategy"),
-        "chunk_engine": (get_chunk_config, "chunk_engine"),
         "classification_model": (get_cognify_config, "classification_model"),
         "summarization_model": (get_cognify_config, "summarization_model"),
         "graph_model": (get_graph_config, "graph_model"),

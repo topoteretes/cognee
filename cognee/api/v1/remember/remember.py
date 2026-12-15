@@ -1440,7 +1440,7 @@ async def remember(
             means no session, the same as ``None``; surrounding spaces are removed. A
             value that is not a string raises ``CogneeValidationError``.
         chunk_size: Max tokens per chunk. *None* uses DEFAULT_CHUNK_SIZE when it is
-            set, else the automatic size.
+            set, else 2048, or less where the models take less.
         chunker: Text chunking strategy. None uses the chunker DEFAULT_CHUNKER
                  names (TextChunker when unset).
         custom_prompt: Custom prompt for entity extraction.
