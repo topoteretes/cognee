@@ -265,17 +265,25 @@ def _partial_memory_marker(probe, recall_config) -> ResponseMarkerEntry:
 
 
 def _graph_lane_without_memory(
-    marker: ResponseMarkerEntry, *, sources: list[str], only_context: bool
+    marker: ResponseMarkerEntry,
+    *,
+    sources: list[str],
+    only_context: bool,
+    held_markers: list[ResponseMarkerEntry],
 ) -> list[RecallResponse]:
     """What the graph lane returns when the memory has nothing it can read.
 
-    Only a graph-only recall gets ``marker``. A multi-source recall gets nothing
-    from this lane, so the other lanes, and the tools "on_empty" fallback that
-    fires only on an empty merge, behave as if it found no results. An
-    ``only_context`` caller gets nothing either: agent plugins inject the text of
-    every item they receive into the prompt as memory.
+    A graph-only recall gets ``marker``. A multi-source recall gets nothing from
+    this lane, so the other lanes, and the tools "on_empty" fallback that fires
+    only on an empty merge, behave as if it found no results; the marker waits
+    in ``held_markers`` and is appended after the lanes are merged. An
+    ``only_context`` caller gets no marker at all: agent plugins inject the text
+    of every item they receive into the prompt as memory.
     """
-    if sources != ["graph"] or only_context:
+    if only_context:
+        return []
+    if sources != ["graph"]:
+        held_markers.append(marker)
         return []
     return [marker]
 
@@ -661,7 +669,8 @@ async def recall(
     ``source="system"`` marker that names the state (``memory_empty`` when nothing was
     added); when the search rather than the readiness check finds every searched graph
     empty (``memory_staged`` or ``memory_empty``), the marker's text is the search's reason
-    for each dataset. If chunks are indexed but the
+    for each dataset. A multi-source recall gets that marker appended after its other
+    results. If chunks are indexed but the
     graph is not yet built, a marker saying so is appended to the graph results, and an
     unpinned recall that picked a graph-based type answers from the chunks with
     RAG_COMPLETION. ``RECALL_WARMUP_*`` settings control this. ``only_context=True``
@@ -970,6 +979,9 @@ async def recall(
         usage_scope = await _session_usage_scope(session_id, user)
         async with usage_scope, record_operation("recall", user=user, session_ids=[session_id]):
             merged: list[RecallResponse] = []
+            # What the graph lane found about the memory's state, appended after the
+            # merge so it cannot stop the tools "on_empty" fallback from firing.
+            held_markers: list[ResponseMarkerEntry] = []
 
             async def _run_session() -> list[RecallResponse]:
                 if not session_id:
@@ -1181,6 +1193,7 @@ async def recall(
                             _warmup_marker(probe, recall_config),
                             sources=sources,
                             only_context=only_context,
+                            held_markers=held_markers,
                         )
 
                 async def _search(
@@ -1293,11 +1306,14 @@ async def recall(
                             ),
                             sources=sources,
                             only_context=only_context,
+                            held_markers=held_markers,
                         )
                         logger.info(
                             "The search found every searched knowledge graph empty; "
                             "returning %s instead of raising NoDataError.",
-                            "the memory status marker" if lane else "no graph results",
+                            "the memory status marker"
+                            if lane or held_markers
+                            else "no graph results",
                         )
                         return lane
                     # The memory's state promised chunks the store does not have
@@ -1314,6 +1330,7 @@ async def recall(
                         _partial_memory_marker(partial_probe, recall_config),
                         sources=sources,
                         only_context=only_context,
+                        held_markers=held_markers,
                     )
 
                 # A fallback above may have changed the type that answered; the
@@ -1598,6 +1615,7 @@ async def recall(
 
             if skills_task is not None:
                 merged.extend(await skills_task)
+            merged.extend(held_markers)
 
             if session_result_count:
                 span.set_attribute(COGNEE_SESSION_ENTRY_COUNT, session_result_count)

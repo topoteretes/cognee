@@ -154,8 +154,8 @@ and appends hits with `source="skills"`. Disable with
   searches only datasets the user can read, so a user without grants gets
   one `source="system"` marker (`memory_warming_up`, `memory_staged` or `memory_empty`) from a graph-only recall
   (with `only_context=True` or `RECALL_WARMUP_SHORTCIRCUIT=false` it gets
-  `[]`; with session sources included only the graph lane is empty, and
-  session and trace hits still come back). Asking for a dataset **id** the user cannot read raises
+  `[]`; with session sources included the marker follows the session and
+  trace hits, which still come back). Asking for a dataset **id** the user cannot read raises
   `PermissionDeniedError` (HTTP 403). Dataset **names** resolve only among
   the user's own datasets, so a name that is not theirs (even one shared
   with them) raises `DatasetNotFoundError`; use `dataset_ids` for shared
@@ -167,9 +167,10 @@ and appends hits with `source="skills"`. Disable with
   `"build_failed"` plus `error_message`, instead of results; when the search
   found the graph empty the status is `memory_staged` (data added, never
   cognified: run cognify) or `memory_empty`, and its `text` names each
-  dataset. A multi-source or `only_context` recall just returns no graph
-  results; `cognee.datasets.get_memory_status(dataset_ids)` says why (`empty`
-  or `staged`).
+  dataset. A multi-source recall gets the same item after its other
+  results. An `only_context` recall just returns no graph results;
+  `cognee.datasets.get_memory_status(dataset_ids)` says why (`empty` or
+  `staged`).
   Wait for the remember to finish, or check why it failed. `search()`
   raises `NoDataError` (HTTP 404) for the same state, and so does recall
   with `RECALL_WARMUP_SHORTCIRCUIT=false`.

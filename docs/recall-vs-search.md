@@ -38,10 +38,12 @@ Source of truth: `cognee/api/v1/recall/recall.py` and `cognee/api/v1/search/sear
    no pipeline ever ran), `"memory_warming_up"` while the readiness check sees a build that has
    indexed nothing yet, and `"memory_staged"` (run cognify) or `"memory_empty"` when the search,
    rather than the readiness check, found the graph empty, its text naming each dataset and
-   what to run. A multi-source or `only_context` recall gets no graph results; such a caller
+   what to run. A multi-source recall gets that marker appended after its other results, once
+   the tools `on_empty` fallback has seen an empty merge. An `only_context` recall gets no marker,
+   because agent plugins inject every item they receive into the prompt as memory; such a caller
    reads `GET /api/v1/datasets/status/memory` (`cognee.datasets.get_memory_status(dataset_ids)`),
-   where `empty` means add data and `staged` means run cognify. A populated graph its retriever cannot
-   search, such as one missing a collection, still raises. `RECALL_WARMUP_SHORTCIRCUIT=false`
+   where `empty` means add data and `staged` means run cognify. A populated graph its retriever
+   cannot search, such as one missing a collection, still raises. `RECALL_WARMUP_SHORTCIRCUIT=false`
    restores the 404.
 
 Dataset routing is not on this list because it lives one level down and is shared by `recall()` and `search()` through the same authorized search path. See [dataset routing](retrieval-internals.md#search-retrieval) for details.

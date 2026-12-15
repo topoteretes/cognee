@@ -536,7 +536,7 @@ async def test_only_context_skips_guard(
 
 
 @pytest.mark.asyncio
-async def test_multi_source_cold_graph_returns_empty_not_marker(
+async def test_multi_source_cold_graph_returns_the_marker_after_the_merge(
     monkeypatch,
     api_recall_mod,
     graph_warmup_mod,
@@ -557,10 +557,11 @@ async def test_multi_source_cold_graph_returns_empty_not_marker(
         user=_make_user(),
     )
 
-    # A cold graph in a multi-source recall contributes nothing instead of
-    # injecting a marker next to other sources' results (and instead of
-    # suppressing the tools "on_empty" fallback).
-    assert out == []
+    # The cold graph answers nothing, so the merge stays empty for the tools
+    # "on_empty" fallback; the marker is appended after it, so the caller still
+    # learns that the graph was not searched.
+    assert [entry.source for entry in out] == ["system"]
+    assert out[0].status == "memory_warming_up"
     assert stubbed_graph_lane == []
 
 
@@ -1114,6 +1115,34 @@ def test_the_empty_graph_status_is_staged_when_any_searched_dataset_holds_data(a
 
 
 @pytest.mark.asyncio
+async def test_only_context_multi_source_on_an_empty_graph_gets_no_marker(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+):
+    """Agent plugins call recall with only_context and inject every item they get."""
+    _use_config(monkeypatch, recall_config_mod)
+    graph_warmup_mod.clear_warmup_cache()
+    _search_finds_no_memory(monkeypatch, [True])
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        auto_route=False,
+        only_context=True,
+        scope=["session", "graph"],
+        user=_make_user(),
+    )
+
+    assert out == []
+
+
+@pytest.mark.asyncio
 async def test_multi_source_recall_on_an_empty_graph_keeps_the_session_hits(
     monkeypatch,
     api_recall_mod,
@@ -1123,8 +1152,9 @@ async def test_multi_source_recall_on_an_empty_graph_keeps_the_session_hits(
     stub_dataset_auth,
     stubbed_graph_lane,
 ):
-    """The graph lane adds nothing and no longer raises, so the session lane's
-    hits reach the caller instead of being lost to a 404."""
+    """The graph lane adds no results and no longer raises, so the session lane's
+    hits reach the caller instead of being lost to a 404, and the marker says
+    the graph was empty."""
     _use_config(monkeypatch, recall_config_mod)
     _stub_count(monkeypatch, graph_warmup_mod, 1)
     graph_warmup_mod.clear_warmup_cache()
@@ -1152,12 +1182,14 @@ async def test_multi_source_recall_on_an_empty_graph_keeps_the_session_hits(
         user=_make_user(),
     )
 
-    assert out == [session_hit]
+    assert out[0] == session_hit
+    assert [entry.source for entry in out] == ["session", "system"]
+    assert out[1].status == "memory_empty"
     assert len(calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_a_multi_source_recall_on_partial_memory_with_nothing_to_read_gets_nothing(
+async def test_a_multi_source_recall_on_partial_memory_with_nothing_to_read_gets_the_marker(
     monkeypatch,
     api_recall_mod,
     graph_warmup_mod,
@@ -1186,7 +1218,7 @@ async def test_a_multi_source_recall_on_partial_memory_with_nothing_to_read_gets
         user=_make_user(),
     )
 
-    assert out == []
+    assert [(entry.source, entry.status) for entry in out] == [("system", "memory_indexed")]
 
 
 @pytest.mark.asyncio
