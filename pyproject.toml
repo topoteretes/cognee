@@ -382,6 +382,13 @@ testpaths = ["cognee/tests"]
 markers = [
     "deployment: smoke tests against a deployed cognee instance (cognee/tests/deployment/)",
 ]
+# pytest-asyncio 0.21 calls asyncio.iscoroutinefunction, deprecated in Python 3.14,
+# several million times per unit-test run. pytest records every one, and summarising
+# them took over five minutes, which pushed CI shards past their time limit. Remove
+# this filter when pytest-asyncio is upgraded past the call.
+filterwarnings = [
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:pytest_asyncio",
+]
 
 [tool.ruff]
 line-length = 100
