@@ -20,6 +20,18 @@ from cognee.shared.logging_utils import get_logger
 from cognee.shared.usage_logger import log_usage
 from cognee.shared.utils import send_telemetry
 
+RECALL_VALIDATION_LOG_MESSAGE = "Recall request validation failed"
+
+
+def _unknown_scopes(scope: str | list[str] | None) -> list[str]:
+    """The scope names ``normalize_scope`` would reject, in the order given."""
+    from cognee.memory.entries import _VALID_SCOPES
+
+    if scope is None:
+        return []
+    scopes = [scope] if isinstance(scope, str) else list(scope)
+    return [name for name in scopes if name not in _VALID_SCOPES]
+
 
 class RecallPayloadDTO(InDTO):
     # Omitted or null means auto-route, matching ``cognee.recall`` and the CLI.
@@ -375,6 +387,20 @@ def get_recall_router() -> APIRouter:
                 max_routed_datasets=payload.max_routed_datasets,
             )
 
+        unknown_scopes = _unknown_scopes(payload.scope)
+        if unknown_scopes:
+            # Answered here, before the recall runs, so that the 422 below can
+            # say a failure is not about the scope.
+            from cognee.memory.entries import _VALID_SCOPES
+
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": f"Unknown recall scope(s): {unknown_scopes}. "
+                    f"Valid values are: {sorted(_VALID_SCOPES)}."
+                },
+            )
+
         streaming = wants_event_stream(request.headers.get("accept"), payload.stream)
 
         try:
@@ -399,21 +425,20 @@ def get_recall_router() -> APIRouter:
             # Cognee errors carry their own status code and actionable message;
             # the global handler in cognee/api/client.py returns them.
             raise
-        except ValueError as error:
-            # normalize_scope rejects unknown scope names with ValueError;
-            # surface it as a 422 with the valid values instead of an opaque
-            # 409. The message is rebuilt here rather than echoed from the
-            # exception: any ValueError raised deeper in the recall path lands
-            # in this handler too, and its text must not reach the client.
-            from cognee.memory.entries import _VALID_SCOPES
-
+        except ValueError:
+            # An unknown scope was answered above, so this ValueError came from
+            # deeper in the recall path: a setting the server could not parse, a
+            # store that rejected the query, a value out of range. Its text must
+            # not reach the client (SDK-463), so the answer names the log line
+            # that carries it, and that line carries the traceback.
             logger = get_logger()
-            logger.warning("Recall request validation failed: %s", error)
+            logger.warning(RECALL_VALIDATION_LOG_MESSAGE, exc_info=True)
             return JSONResponse(
                 status_code=422,
                 content={
-                    "error": "Invalid recall request. If a scope was given, valid values are: "
-                    f"{sorted(_VALID_SCOPES)}."
+                    "error": "Recall failed with a validation error that is not about the "
+                    "scope. The server log has the reason, in the entry "
+                    f"'{RECALL_VALIDATION_LOG_MESSAGE}'."
                 },
             )
         except Exception:

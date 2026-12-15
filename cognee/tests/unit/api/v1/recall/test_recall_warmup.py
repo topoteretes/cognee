@@ -455,7 +455,7 @@ async def test_unparseable_config_raises_from_the_readiness_probe(
 @pytest.mark.asyncio
 async def test_unparseable_config_stops_the_server_start(monkeypatch, recall_config_mod):
     """Fail the boot, not every later recall: a running server would answer each
-    graph-lane POST /api/v1/recall with the route's 422 for an invalid scope (the
+    graph-lane POST /api/v1/recall with the route's 422 for a validation error (the
     ValidationError is a ValueError), and only a warning would name the field."""
     from pydantic import ValidationError
 
