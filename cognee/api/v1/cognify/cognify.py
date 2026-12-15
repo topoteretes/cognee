@@ -518,8 +518,9 @@ async def cognify(
                 chunker DEFAULT_CHUNKER names (TextChunker when unset).
         ontology_file_path: Optional path, or comma-separated paths, to the ontology
                     used for both extraction schema planning and graph integration.
-        chunk_size: Maximum tokens per chunk. Auto-calculated based on LLM if None.
-                   Formula: min(embedding token limit, llm_max_completion_tokens // 2). A value
+        chunk_size: Maximum tokens per chunk. None uses DEFAULT_CHUNK_SIZE when it is
+                   set, else the automatic size:
+                   min(embedding token limit, llm_max_completion_tokens // 2). A value
                    above what the embedding model accepts is lowered to that limit with a warning.
                    Default limits: ~512-8192 tokens depending on models.
                    Smaller chunks = more granular but potentially fragmented knowledge.

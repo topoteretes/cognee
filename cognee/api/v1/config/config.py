@@ -10,6 +10,7 @@ connection details are used instead of the global graph and vector settings.
 """
 
 import os
+import warnings
 
 from cognee.api.v1.exceptions.exceptions import InvalidConfigAttributeError
 from cognee.base_config import get_base_config
@@ -175,6 +176,26 @@ def _coerce_for_field(config_obj, key: str, value):
     if annotation is float:
         return _coerce_float(value, key)
     return value
+
+
+def _warn_legacy_chunk_setter(name: str, replacement: str) -> None:
+    """Deprecation notice of the setters that configure the legacy chunk engines.
+
+    cognee's pipelines do not use those engines (``cognee.infrastructure.data.chunking``),
+    so the setters never changed what remember() or cognify() cut.
+    """
+    warnings.warn(
+        f"cognee.config.{name}() is deprecated and will be removed in the next release: it "
+        f"has no effect on remember() or cognify(). {replacement}",
+        FutureWarning,
+        stacklevel=3,
+    )
+
+
+_CHUNK_SIZE_REPLACEMENT = (
+    "Set DEFAULT_CHUNK_SIZE (tokens), or pass chunk_size=, to choose the chunk size."
+)
+_CHUNKER_REPLACEMENT = "Set DEFAULT_CHUNKER, or pass chunker=, to choose the chunker."
 
 
 class config:
@@ -597,6 +618,7 @@ class config:
         chunk_strategy : object
             The chunking strategy to use.
         """
+        _warn_legacy_chunk_setter("set_chunk_strategy", _CHUNKER_REPLACEMENT)
         chunk_config = get_chunk_config()
         chunk_config.chunk_strategy = chunk_strategy
 
@@ -609,6 +631,7 @@ class config:
         chunk_engine : object
             The chunking engine to use.
         """
+        _warn_legacy_chunk_setter("set_chunk_engine", _CHUNKER_REPLACEMENT)
         chunk_config = get_chunk_config()
         chunk_config.chunk_engine = chunk_engine
 
@@ -621,6 +644,7 @@ class config:
         chunk_overlap : object
             The number of overlapping tokens/characters between chunks.
         """
+        _warn_legacy_chunk_setter("set_chunk_overlap", _CHUNKER_REPLACEMENT)
         chunk_config = get_chunk_config()
         chunk_config.chunk_overlap = chunk_overlap
 
@@ -633,6 +657,7 @@ class config:
         chunk_size : object
             The target size for each chunk.
         """
+        _warn_legacy_chunk_setter("set_chunk_size", _CHUNK_SIZE_REPLACEMENT)
         chunk_config = get_chunk_config()
         chunk_config.chunk_size = chunk_size
 

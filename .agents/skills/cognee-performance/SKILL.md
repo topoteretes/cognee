@@ -31,7 +31,7 @@ All are `remember()` arguments (and `cognify()` ones):
 |---|---|---|
 | `data_per_batch` | 20 | How many documents are processed **at the same time** (a concurrency limit, not a batch). Lower it to reduce load; raise it for many small files. |
 | `chunks_per_batch` | 2000 (env `CHUNKS_PER_BATCH`) | How many chunks each extraction/storage call receives. Lower it to spread load and fail smaller. The DLT pipeline defaults to 100. |
-| `chunk_size` | min(embedding max tokens, LLM max tokens / 2); about 8191 tokens with default OpenAI models | Max tokens per chunk. Fewer, bigger chunks mean fewer LLM calls; smaller chunks mean finer-grained graphs. |
+| `chunk_size` | `DEFAULT_CHUNK_SIZE` when set, else min(embedding token limit, LLM max tokens / 2): 4096 tokens with the default OpenAI models | Max tokens per chunk. Fewer, bigger chunks mean fewer LLM calls; smaller chunks mean finer-grained graphs. |
 | `run_in_background` | `False` | Return immediately (`status="running"`); `await result` later. |
 | `self_improvement` | `True` | `improve()` after the graph is built. `False` (or `IMPROVE_AUTO_ENABLED=false`) skips that extra work. |
 
@@ -144,9 +144,10 @@ Open-source cognee scales **vertically, in one process**:
 
 ## Pitfalls
 
-- **`CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_STRATEGY`** (in `.env.template`) and
-  `cognee.config.set_chunk_size()` etc. **have no effect on ingestion.** Pass
-  `chunk_size=` to `remember()` instead.
+- **`CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_STRATEGY`** and
+  `cognee.config.set_chunk_size()` etc. **have no effect on ingestion**: a set
+  variable logs a warning, and the setters are deprecated. Set `DEFAULT_CHUNK_SIZE`
+  (tokens) for every call, or pass `chunk_size=` to `remember()` for one.
 - **`LLM_RATE_LIMIT_TOKENS` and `EMBEDDING_RATE_LIMIT_TOKENS` do nothing**;
   only request-count limits are enforced.
 - **`FALLBACK_MODEL`** is used only when the main model rejects content on

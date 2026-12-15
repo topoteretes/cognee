@@ -69,8 +69,9 @@ class TestConfigSetMethod:
             get_vectordb_config().vector_db_subprocess_enabled = original
 
     def test_set_chunk_size(self):
-        """Test setting chunk size through generic set method."""
-        config.set("chunk_size", 2048)
+        """The generic set method reaches the deprecated chunk size setter."""
+        with pytest.warns(FutureWarning, match="DEFAULT_CHUNK_SIZE"):
+            config.set("chunk_size", 2048)
 
     def test_set_invalid_key_raises_error(self):
         """Test that setting an invalid key raises InvalidConfigAttributeError."""
@@ -106,7 +107,11 @@ class TestConfigSetMethod:
         ]
 
         for key, value in test_cases:
-            config.set(key, value)
+            if key.startswith("chunk_"):
+                with pytest.warns(FutureWarning):
+                    config.set(key, value)
+            else:
+                config.set(key, value)
 
     def test_set_graph_db_config_coerces_string_values(self):
         """Bulk ``set_graph_db_config`` must coerce string payloads to the
