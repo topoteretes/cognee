@@ -79,6 +79,10 @@ _COMPLEXITY_RESERVE = 20_000
 _REQUESTS_RESERVE = 100
 DEFAULT_MAX_REQUESTS = 1500
 _CLOCK_MARGIN_SECONDS = 300
+_SECONDS_PER_DAY = 24 * 60 * 60
+#: The streams a history window bounds. Comments are a change stream from the
+#: first issue walk onward, so they never read old history in the first place.
+_WINDOWED_STREAMS = ("projects", "issues")
 _TIMEOUT = (10, 30)
 _RETRIES = 3
 
@@ -450,6 +454,7 @@ class _Walker:
         include_archived: bool,
         page_size: int,
         max_requests: int,
+        history_days: int | None = None,
     ):
         self.client = client
         self.team_id = team_id
@@ -459,6 +464,9 @@ class _Walker:
         self.include_archived = include_archived
         self.page_size = page_size
         self.max_requests = max_requests
+        # The oldest change a windowed stream reads, counted back from this run,
+        # or None for the whole history.
+        self.since = _stamp(time.time() - history_days * _SECONDS_PER_DAY) if history_days else None
         self.requests = 0
         self.emitted = 0
         self.emitted_issue_ids: set[str] = set()
@@ -498,6 +506,7 @@ class _Walker:
     ) -> Iterator[dict]:
         """Yield a stream's changed nodes, newest first, resumable after a cut."""
         stream = self.state.setdefault("streams", {}).setdefault(name, {})
+        since = self._since_for(name, stream)
         floor = stream.get("floor")
         at_floor = set(stream.get("at_floor") or [])
         ceiling = stream.get("ceiling")
@@ -505,8 +514,9 @@ class _Walker:
         new_at = set(stream.get("next_at") or [])
 
         window: dict[str, str] = {}
-        if floor:
-            window["gte"] = floor
+        lower = max(floor or "", since or "")
+        if lower:
+            window["gte"] = lower
         if ceiling:
             window["lte"] = ceiling
         filter_ = {"updatedAt": window} if window else {}
@@ -565,6 +575,31 @@ class _Walker:
             stream["at_floor"] = sorted(new_at)
         for key in ("ceiling", "next_floor", "next_at", "resume_after", "resume_filter"):
             stream.pop(key, None)
+
+    def _since_for(self, name: str, stream: dict) -> str | None:
+        """The history bound of one stream, restarting the stream when it widened.
+
+        ``stream["since"]`` is the oldest bound this stream has ever been read
+        from (absent: the whole history). A bound later than that needs nothing:
+        the window only moves forward from run to run. An earlier one, or the
+        whole history, reads changes the stream never saw, so its walk starts
+        over from the new bound; rows read before are merged by id.
+        """
+        if name not in _WINDOWED_STREAMS:
+            return None
+        if "since" not in stream:
+            # A stream that finished a walk before windows existed read everything.
+            stream["since"] = None if stream.get("floor") else self.since
+            return self.since
+        recorded = stream["since"]
+        widened = recorded is not None and (self.since is None or self.since < recorded)
+        if widened:
+            for key in ("floor", "at_floor", "ceiling", "next_floor", "next_at"):
+                stream.pop(key, None)
+            for key in ("resume_after", "resume_filter"):
+                stream.pop(key, None)
+            stream["since"] = self.since
+        return self.since
 
     # -- fetchers ----------------------------------------------------------
     def _team_query(self, query: str, variables: dict[str, Any]) -> dict:
@@ -709,6 +744,7 @@ def _iter_rows(
     include_archived: bool = True,
     page_size: int = DEFAULT_PAGE_SIZE,
     max_requests: int = DEFAULT_MAX_REQUESTS,
+    history_days: int | None = None,
 ) -> Iterator[dict]:
     """Yield the changed rows of a team. Pure of dlt, so tests drive it with a dict."""
     walker = _Walker(
@@ -720,6 +756,7 @@ def _iter_rows(
         include_archived=include_archived,
         page_size=page_size,
         max_requests=max_requests,
+        history_days=history_days,
     )
     try:
         yield from walker.rows()
@@ -746,6 +783,7 @@ def linear_source(
     include_archived: bool = True,
     page_size: int = DEFAULT_PAGE_SIZE,
     max_requests: int = DEFAULT_MAX_REQUESTS,
+    history_days: int | None = None,
 ):
     """Return a ``dlt`` resource that yields one Linear team's documents for ``remember``.
 
@@ -766,6 +804,10 @@ def linear_source(
             with nested comments under Linear's 10,000-point query limit.
         max_requests: Request budget of one run. A bigger team finishes over
             several runs.
+        history_days: Read only projects and issues changed in the last this many
+            days, counted back from each run; ``None`` reads the whole history.
+            Widening it later reads the older changes on the next run; narrowing
+            it keeps what was read.
 
     Returns:
         A ``dlt`` resource configured with ``primary_key="id"``,
@@ -782,6 +824,8 @@ def linear_source(
         )
     if service is None and not access_token:
         raise ValueError("linear_source needs a service or an access_token")
+    if history_days is not None and (isinstance(history_days, bool) or int(history_days) < 1):
+        raise ValueError("history_days must be a whole number of days, 1 or more, or None")
 
     # Built here so a malformed token fails at construction, and the closure holds
     # the client, not the raw token.
@@ -808,6 +852,7 @@ def linear_source(
             include_archived=include_archived,
             page_size=page_size,
             max_requests=max_requests,
+            history_days=history_days,
         )
 
     resource = linear_team()
