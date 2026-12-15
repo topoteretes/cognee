@@ -1,0 +1,159 @@
+"""Preflight hook seam and the Gitleaks hook's translation/suppression (FR-0032 P2)."""
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from cognee.modules.integrations.local_folder import gitleaks_preflight
+from cognee.modules.integrations.local_folder.preflight import (
+    IngestPreflightBlockedError,
+    PreflightResult,
+    load_preflight_hook_from_env,
+    preflight_ingest_data,
+    register_preflight_hook,
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_hook(monkeypatch):
+    register_preflight_hook(None)
+    monkeypatch.delenv("COGNEE_INGEST_PREFLIGHT", raising=False)
+    yield
+    register_preflight_hook(None)
+
+
+def test_no_hook_registered_passes(monkeypatch):
+    monkeypatch.setattr(
+        "cognee.modules.integrations.local_folder.preflight.load_preflight_hook_from_env",
+        lambda: None,
+    )
+    result = PreflightResult()
+    assert result.status == "passed"
+
+
+@pytest.mark.asyncio
+async def test_blocking_hook_refuses_the_ingest(tmp_path, monkeypatch):
+    def fake_load() -> None:
+        return None
+
+    monkeypatch.setattr(
+        "cognee.modules.integrations.local_folder.preflight.load_preflight_hook_from_env",
+        fake_load,
+    )
+
+    async def blocking_hook(scan_dir, origin_map):
+        return PreflightResult(status="blocked", finding_count=2)
+
+    register_preflight_hook(blocking_hook)
+    target = tmp_path / "doc.md"
+    target.write_text("token = 'x'")
+    with pytest.raises(IngestPreflightBlockedError):
+        await preflight_ingest_data(str(target))
+
+
+@pytest.mark.asyncio
+async def test_passing_hook_allows_the_ingest(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "cognee.modules.integrations.local_folder.preflight.load_preflight_hook_from_env",
+        lambda: None,
+    )
+
+    async def passing_hook(scan_dir, origin_map):
+        assert origin_map
+        return PreflightResult(status="passed")
+
+    register_preflight_hook(passing_hook)
+    target = tmp_path / "doc.md"
+    target.write_text("hello")
+    await preflight_ingest_data(str(target))
+
+
+def test_unknown_hook_name_fails_closed(monkeypatch):
+    monkeypatch.setenv("COGNEE_INGEST_PREFLIGHT", "bogus")
+    from cognee.modules.integrations.local_folder import preflight
+
+    preflight._loaded_from_env = False
+    with pytest.raises(RuntimeError):
+        load_preflight_hook_from_env()
+    preflight._loaded_from_env = False
+
+
+def _fake_scan(findings):
+    def _scan(scan_dir, report_path, config_path):
+        report_path.write_text(json.dumps(findings), encoding="utf-8")
+        return 1 if findings else 0
+
+    return _scan
+
+
+@pytest.mark.asyncio
+async def test_gitleaks_hook_translates_slots_and_suppresses_reviewed(tmp_path, monkeypatch):
+    monkeypatch.setattr(gitleaks_preflight, "validate_gitleaks_installation", lambda: None)
+    monkeypatch.setattr(
+        gitleaks_preflight,
+        "_scan_blocking",
+        _fake_scan(
+            [
+                {
+                    "RuleID": "generic-api-key",
+                    "Description": "Generic API key",
+                    "File": "STAGED",
+                    "StartLine": 3,
+                    "Fingerprint": "STAGED:generic-api-key:3",
+                    "Secret": "should-never-be-stored",
+                }
+            ]
+        ),
+    )
+    monkeypatch.setenv("COGNEE_SOURCE_1_HOST", "/host/docs-root")
+    monkeypatch.setenv("COGNEE_GITLEAKS_REPORT_DIR", str(tmp_path / "reports"))
+
+    staged = tmp_path / "stage" / "doc.md"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("x")
+    origin = "/sources/1/docs/doc.md"
+    # Point the finding at the staged path the origin map knows.
+    monkeypatch.setattr(
+        gitleaks_preflight,
+        "_scan_blocking",
+        _fake_scan(
+            [
+                {
+                    "RuleID": "generic-api-key",
+                    "Description": "Generic API key",
+                    "File": str(staged),
+                    "StartLine": 3,
+                    "Fingerprint": f"{staged}:generic-api-key:3",
+                    "Secret": "should-never-be-stored",
+                }
+            ]
+        ),
+    )
+    result = await gitleaks_preflight.gitleaks_hook(tmp_path / "stage", {staged: origin})
+    assert result.blocked
+    assert result.finding_count == 1
+    report = json.loads(Path(result.report_ref).read_text())
+    assert report[0]["File"] == "/host/docs-root/docs/doc.md"
+    assert report[0]["Fingerprint"] == "/host/docs-root/docs/doc.md:generic-api-key:3"
+    assert report[0]["Secret"] == "REDACTED"
+    assert "should-never-be-stored" not in Path(result.report_ref).read_text()
+
+    # The exact reviewed fingerprint (host path, mode 0600) suppresses it.
+    ignore = tmp_path / "gitleaks.ignore"
+    ignore.write_text(
+        "# reviewed 2026-12-14 tester: false positive\n"
+        "/host/docs-root/docs/doc.md:generic-api-key:3\n"
+    )
+    os.chmod(ignore, 0o600)
+    monkeypatch.setenv("COGNEE_GITLEAKS_IGNORE_FILE", str(ignore))
+    result = await gitleaks_preflight.gitleaks_hook(tmp_path / "stage", {staged: origin})
+    assert not result.blocked
+
+
+def test_gitleaks_version_gate(monkeypatch):
+    monkeypatch.setenv("COGNEE_GITLEAKS_BINARY", "definitely-not-a-real-binary-xyz")
+    monkeypatch.setenv("COGNEE_GITLEAKS_EXPECTED_VERSION", "8.30.1")
+    with pytest.raises(RuntimeError):
+        gitleaks_preflight.validate_gitleaks_installation()

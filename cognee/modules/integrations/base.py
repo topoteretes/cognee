@@ -94,98 +94,33 @@ def refuse_parent(provider: str, parent: str | None) -> None:
         )
 
 
-class OAuthIntegration(ABC):
-    """One third-party OAuth2 connector, registered under ``provider``.
+class Integration(ABC):
+    """One connector, registered under ``provider`` — OAuth or not.
 
     ``provider`` is the discriminator stored on every
     :class:`IntegrationCredential` row for this connector, and the path
     segment the generic router dispatches on (``/{provider}/authorize`` etc).
     It must be unique across every registered integration.
+
+    This base carries everything a connector needs once a connection row
+    exists: syncing (:meth:`sync_now`, called by the manual-sync route and
+    the scheduler alike), the resource picker, and what a disconnect may
+    delete. :class:`OAuthIntegration` adds the consent-screen contract on
+    top; a connector with no OAuth round trip (a local folder, say)
+    implements only this base and the OAuth routes refuse it with a 404.
     """
 
     provider: ClassVar[str]
-    settings_cls: ClassVar[type[IntegrationSettings]]
     # Optional provider metadata key used by the generic resource picker.
     # ``None`` means this provider has no selectable sub-resources.
     resource_selection_key: ClassVar[str | None] = None
     # Whether a stored ``null`` selection may mean "all resources" for this provider.
     resource_selection_allows_all: ClassVar[bool] = True
 
-    @abstractmethod
-    def authorize_url(self, state: str) -> str:
-        """The provider's consent-screen URL the frontend redirects to."""
-
-    @abstractmethod
-    async def exchange_code(self, code: str) -> dict[str, Any]:
-        """Exchange an OAuth ``code`` for the provider's raw token response."""
-
-    @abstractmethod
-    def parse_installation(self, token_response: dict[str, Any]) -> OAuthInstallation:
-        """Turn a raw token response into everything the credential store needs.
-
-        Split secret material (access/refresh tokens — anything that grants
-        access) into ``token_payload``, which is encrypted at rest; anything
-        else (display/routing data such as a bot user id) goes in
-        ``provider_metadata``, which is stored in the clear. Never put secret
-        material in ``provider_metadata``.
-
-        ``provider_metadata`` is **merged** into whatever the row already
-        holds, not swapped for it, so that settings written outside the OAuth
-        flow (Slack's channel allowlist) survive a reconnect. Two rules follow
-        for an adapter: build the dict unconditionally, writing a key with a
-        null value rather than leaving it out, since an omitted key keeps its
-        stored value; and do not expect to clear the metadata from here.
-        """
-
-    @abstractmethod
-    def frontend_base_url(self) -> str:
-        """Where the browser lands once the OAuth round-trip completes."""
-
-    async def exchange_callback(self, code: str, params: dict[str, str]) -> dict[str, Any]:
-        """Exchange one provider callback into the raw token response.
-
-        Default delegates to ``exchange_code`` — the plain OAuth2 shape where
-        ``code`` is the only thing the callback carries. Override when the
-        provider sends more than a code (GitHub App installs carry an
-        ``installation_id`` alongside it); ``params`` is the callback's full
-        query string, minus nothing — the adapter picks what it trusts.
-        """
-        return await self.exchange_code(code)
-
-    def webhook_verifier(self) -> Optional["WebhookVerifier"]:
-        """The verifier for this provider's inbound webhooks, if it has any.
-
-        Default ``None``: the generic ``POST /{provider}/events`` route
-        rejects deliveries for a provider that doesn't opt in. Returning a
-        verifier turns that route on for this provider; pair it with a
-        ``handle_webhook`` override that actually does something.
-        """
-        return None
-
-    async def handle_webhook(self, raw_body: bytes, headers: dict[str, str]) -> None:
-        """Process one verified webhook delivery.
-
-        Called off the request path (the route acks the provider first), so
-        implementations may do slow work but must not assume a live request.
-        ``headers`` are lower-cased — providers put the event name in a
-        header (GitHub's ``x-github-event``), not the body.
-        """
-        return
-
-    async def on_installed(self, credential: IntegrationCredential) -> None:
-        """Post-install hook, fired in the background after a successful connect.
-
-        Default no-op. Override for providers whose connect should kick off
-        work beyond storing the credential (an initial content sync, say).
-        Runs detached from the callback request — failures log, they never
-        break the install redirect.
-        """
-        return
-
     async def sync_now(self, credential: IntegrationCredential) -> None:
         """Run a user-requested sync, when the provider supports one.
 
-        The default is deliberately a no-op: not every OAuth provider has a
+        The default is deliberately a no-op: not every provider has a
         sync implementation yet, and a generic route must not invent one.
         Providers with a durable or manually-triggered sync override this
         method and the same hook can later be called by a scheduler.
@@ -260,6 +195,83 @@ class OAuthIntegration(ABC):
         endpoint — until then, disconnect only marks the local credential
         revoked and the remote token stays live until it expires or the
         user removes the app from their side.
+        """
+        return
+
+
+class OAuthIntegration(Integration):
+    """One third-party OAuth2 connector, registered under ``provider``."""
+
+    settings_cls: ClassVar[type[IntegrationSettings]]
+
+    @abstractmethod
+    def authorize_url(self, state: str) -> str:
+        """The provider's consent-screen URL the frontend redirects to."""
+
+    @abstractmethod
+    async def exchange_code(self, code: str) -> dict[str, Any]:
+        """Exchange an OAuth ``code`` for the provider's raw token response."""
+
+    @abstractmethod
+    def parse_installation(self, token_response: dict[str, Any]) -> OAuthInstallation:
+        """Turn a raw token response into everything the credential store needs.
+
+        Split secret material (access/refresh tokens — anything that grants
+        access) into ``token_payload``, which is encrypted at rest; anything
+        else (display/routing data such as a bot user id) goes in
+        ``provider_metadata``, which is stored in the clear. Never put secret
+        material in ``provider_metadata``.
+
+        ``provider_metadata`` is **merged** into whatever the row already
+        holds, not swapped for it, so that settings written outside the OAuth
+        flow (Slack's channel allowlist) survive a reconnect. Two rules follow
+        for an adapter: build the dict unconditionally, writing a key with a
+        null value rather than leaving it out, since an omitted key keeps its
+        stored value; and do not expect to clear the metadata from here.
+        """
+
+    @abstractmethod
+    def frontend_base_url(self) -> str:
+        """Where the browser lands once the OAuth round-trip completes."""
+
+    async def exchange_callback(self, code: str, params: dict[str, str]) -> dict[str, Any]:
+        """Exchange one provider callback into the raw token response.
+
+        Default delegates to ``exchange_code`` — the plain OAuth2 shape where
+        ``code`` is the only thing the callback carries. Override when the
+        provider sends more than a code (GitHub App installs carry an
+        ``installation_id`` alongside it); ``params`` is the callback's full
+        query string, minus nothing — the adapter picks what it trusts.
+        """
+        return await self.exchange_code(code)
+
+    def webhook_verifier(self) -> Optional["WebhookVerifier"]:
+        """The verifier for this provider's inbound webhooks, if it has any.
+
+        Default ``None``: the generic ``POST /{provider}/events`` route
+        rejects deliveries for a provider that doesn't opt in. Returning a
+        verifier turns that route on for this provider; pair it with a
+        ``handle_webhook`` override that actually does something.
+        """
+        return None
+
+    async def handle_webhook(self, raw_body: bytes, headers: dict[str, str]) -> None:
+        """Process one verified webhook delivery.
+
+        Called off the request path (the route acks the provider first), so
+        implementations may do slow work but must not assume a live request.
+        ``headers`` are lower-cased — providers put the event name in a
+        header (GitHub's ``x-github-event``), not the body.
+        """
+        return
+
+    async def on_installed(self, credential: IntegrationCredential) -> None:
+        """Post-install hook, fired in the background after a successful connect.
+
+        Default no-op. Override for providers whose connect should kick off
+        work beyond storing the credential (an initial content sync, say).
+        Runs detached from the callback request — failures log, they never
+        break the install redirect.
         """
         return
 

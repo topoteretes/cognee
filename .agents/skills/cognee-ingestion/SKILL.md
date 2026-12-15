@@ -195,6 +195,16 @@ Examples in `examples/guides/`: `simple_cognee_example.py`,
 `temporal_recall.py`, `presort_downloads.py`,
 `web_url_content_ingestion_example.py`, `code_graph_example.py`.
 
+## Folder sources (drift sync, FR-0032)
+
+A `local_folder` source binds a server root to a dataset and keeps it in sync
+(preview → apply: pinned adds, per-file `update()`, forgets last, secret scan
+on staged copies). Use the REST surface `/api/v1/integrations/local_folder/...`
+or `scripts/cognee_ingest.py source|sync|schedule` on the team stack — not a
+re-ingest of the folder, which refuses changed files with 409 and never
+forgets deletions. Membership (`local_folder_source_members`) decides what a
+source may forget; origin metadata never does.
+
 ## Extending it
 
 - **New remember() option:** add it to `RememberKwargs` and to the matching

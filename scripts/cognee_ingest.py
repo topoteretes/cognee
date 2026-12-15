@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
 from datetime import date
 from fnmatch import fnmatch
 from pathlib import Path
@@ -36,7 +35,6 @@ INGEST_IGNORE_SOURCE = (
 
 SOURCE_PATH_RE = re.compile(r"^/sources/([1-3])(?:/(.*))?$")
 DEFAULT_TIMEOUT_SECONDS = 1800
-SKIP_LOG_MARKER = "Skipped "
 GITLEAKS_IGNORE_FILE = "gitleaks.ignore"
 GITLEAKS_REPORT_FILE = "gitleaks-report.json"
 GITLEAKS_REVIEW_RE = re.compile(
@@ -157,413 +155,50 @@ def built_in_patterns() -> list[str]:
     raise IngestError("BUILT_IN_PATTERNS not found; cannot build the gitleaks allowlist.")
 
 
-def _glob_to_regex(body: str) -> str:
-    out: list[str] = []
-    i = 0
-    while i < len(body):
-        if body.startswith("**/", i):
-            out.append("(?:.*/)?")
-            i += 3
-        elif body[i] == "*":
-            out.append("[^/]*")
-            i += 1
-        elif body[i] == "?":
-            out.append("[^/]")
-            i += 1
-        else:
-            out.append(re.escape(body[i]))
-            i += 1
-    return "".join(out)
+def _load_gitleaks_allowlist_module():
+    """The single allowlist implementation, loaded by path (no cognee import)."""
+    import importlib.util
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "cognee"
+        / "modules"
+        / "integrations"
+        / "local_folder"
+        / "gitleaks_allowlist.py"
+    )
+    spec = importlib.util.spec_from_file_location("cognee_gitleaks_allowlist", path)
+    if spec is None or spec.loader is None:
+        raise IngestError(f"Cannot load the shared gitleaks allowlist module: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_gitleaks_allowlist = _load_gitleaks_allowlist_module()
+_glob_to_regex = _gitleaks_allowlist.glob_to_regex
 
 
 def directory_allowlist_regexes(
     patterns: list[str], host_path: Path, ignore_case: bool = False
 ) -> list[str]:
-    """Gitleaks path regexes for the directory rules cognee applies, and nothing else.
-
-    Only directory patterns (a trailing ``/``) become allowlist entries, and any pattern that is
-    re-included somewhere (``!pattern``) is left out. File rules (``.env``, ``*.pem``, ``*.html``)
-    are not allowlisted, so those files are still scanned: the preflight stays at least as strict
-    as the ingest for everything that would actually be read.
-    """
-    reincluded = {p.strip()[1:].strip() for p in patterns if p.strip().startswith("!")}
-    prefix = "(?i)" if ignore_case else ""
-    regexes: list[str] = []
-    for raw in patterns:
-        line = raw.strip()
-        if not line or line.startswith(("#", "!")) or not line.endswith("/"):
-            continue
-        if line in reincluded:
-            continue
-        body = line.rstrip("/").lstrip("/")
-        if not body:
-            continue
-        converted = _glob_to_regex(body)
-        if "/" in body:  # anchored to the ingestion root, like the server's matcher
-            regexes.append(f"{prefix}^{re.escape(str(host_path))}/{converted}/")
-        else:
-            regexes.append(f"{prefix}(?:^|/){converted}/")
-    return regexes
+    return _gitleaks_allowlist.directory_allowlist_regexes(patterns, host_path, ignore_case)
 
 
 def gitleaks_config_text(host_path: Path, global_patterns: list[str]) -> tuple[str, int]:
     """A gitleaks config that scans everything except the directories cognee never ingests."""
-    local_ignore = host_path / ".cogneeignore"
-    local_patterns = (
-        [line.strip() for line in local_ignore.read_text(encoding="utf-8").splitlines()]
-        if local_ignore.exists()
-        else []
-    )
-    regexes = (
-        directory_allowlist_regexes(built_in_patterns(), host_path, ignore_case=True)
-        + directory_allowlist_regexes(global_patterns, host_path)
-        + directory_allowlist_regexes(local_patterns, host_path)
-    )
-    lines = [
-        'title = "cognee ingest preflight"',
-        "",
-        "[extend]",
-        "useDefault = true",
-        "",
-        "[allowlist]",
-        'description = "Directories the cognee ingest skips (built-in, global and local rules)"',
-        "paths = [",
-        *[f"  {json.dumps(regex)}," for regex in regexes],
-        "]",
-        "",
-    ]
-    return "\n".join(lines), len(regexes)
-
-
-def gitleaks_state_root(env_values: dict[str, str]) -> Path:
-    home_raw = env_values.get("COGNEE_HOME_DIR", "").strip()
-    if not home_raw:
-        raise IngestError(
-            "gitleaks preflight requires COGNEE_HOME_DIR in "
-            f"{TEAM_ENV_FILE}. Start the team stack with cognee_team.py up."
-        )
-    state_root = Path(home_raw).expanduser().resolve().parent
-    if not state_root.is_dir():
-        raise IngestError(f"Gitleaks state root is missing or not a directory: {state_root}")
-    for slot in range(1, 4):
-        source_raw = env_values.get(f"COGNEE_SOURCE_{slot}", "").strip()
-        if not source_raw:
-            continue
-        source_root = Path(source_raw).expanduser().resolve()
-        if _paths_overlap(state_root, source_root):
-            raise IngestError(
-                f"Gitleaks state root overlaps COGNEE_SOURCE_{slot}: {state_root} vs {source_root}"
-            )
-    return state_root
-
-
-def _paths_overlap(first: Path, second: Path) -> bool:
-    try:
-        first.relative_to(second)
-        return True
-    except ValueError:
-        pass
-    try:
-        second.relative_to(first)
-        return True
-    except ValueError:
-        return False
+    return _gitleaks_allowlist.gitleaks_config_text(host_path, global_patterns, built_in_patterns())
 
 
 def _fingerprint_parts(fingerprint: str) -> tuple[str, str, int]:
-    if "\n" in fingerprint or "\r" in fingerprint:
-        raise ValueError("fingerprint contains a line break")
-    try:
-        file_name, rule_id, line_raw = fingerprint.rsplit(":", 2)
-        line = int(line_raw)
-    except (ValueError, TypeError) as exc:
-        raise ValueError("fingerprint must end in :rule-id:line") from exc
-    if not file_name or not Path(file_name).is_absolute():
-        raise ValueError("fingerprint file must be absolute")
-    if not rule_id or any(character.isspace() for character in rule_id):
-        raise ValueError("fingerprint rule ID is empty or contains whitespace")
-    if line < 1:
-        raise ValueError("fingerprint line must be positive")
-    return file_name, rule_id, line
+    return _gitleaks_allowlist.fingerprint_parts(fingerprint)
 
 
 def load_reviewed_fingerprints(ignore_path: Path) -> set[str]:
-    if not ignore_path.exists():
-        return set()
     try:
-        file_stat = ignore_path.stat()
-    except OSError as exc:
-        raise IngestError(f"invalid suppression file: cannot inspect {ignore_path}: {exc}") from exc
-    if not stat.S_ISREG(file_stat.st_mode):
-        raise IngestError(f"invalid suppression file: {ignore_path} is not a regular file")
-    mode = stat.S_IMODE(file_stat.st_mode)
-    if mode != 0o600:
-        raise IngestError(
-            f"invalid suppression file: {ignore_path} must have mode 0600 (current {mode:04o})"
-        )
-
-    fingerprints: set[str] = set()
-    reviewed = False
-    try:
-        lines = ignore_path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise IngestError(f"invalid suppression file: cannot read {ignore_path}: {exc}") from exc
-
-    for line_number, raw_line in enumerate(lines, start=1):
-        line = raw_line.strip()
-        if not line:
-            reviewed = False
-            continue
-        if line.startswith("#"):
-            matched = GITLEAKS_REVIEW_RE.fullmatch(line)
-            if matched is None:
-                raise IngestError(
-                    f"invalid suppression file {ignore_path}:{line_number}: "
-                    "expected '# reviewed YYYY-MM-DD reviewer: reason'"
-                )
-            try:
-                date.fromisoformat(matched.group("date"))
-            except ValueError as exc:
-                raise IngestError(
-                    f"invalid suppression file {ignore_path}:{line_number}: invalid review date"
-                ) from exc
-            reviewed = True
-            continue
-        if not reviewed:
-            raise IngestError(
-                f"invalid suppression file {ignore_path}:{line_number}: "
-                "fingerprint has no review comment"
-            )
-        if "#" in line:
-            raise IngestError(
-                f"invalid suppression file {ignore_path}:{line_number}: "
-                "trailing comments are not allowed"
-            )
-        try:
-            _fingerprint_parts(line)
-        except ValueError as exc:
-            raise IngestError(
-                f"invalid suppression file {ignore_path}:{line_number}: {exc}"
-            ) from exc
-        if line in fingerprints:
-            raise IngestError(
-                f"invalid suppression file {ignore_path}:{line_number}: duplicate fingerprint"
-            )
-        fingerprints.add(line)
-    return fingerprints
-
-
-def _secure_write_json(path: Path, payload: object) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.chmod(path, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            descriptor = -1
-            handle.write(json.dumps(payload, indent=2) + "\n")
-    finally:
-        if descriptor != -1:
-            os.close(descriptor)
-
-
-def _reset_gitleaks_report(report_path: Path) -> None:
-    report_path.unlink(missing_ok=True)
-    _secure_write_json(report_path, [])
-
-
-def _parse_gitleaks_report(report_path: Path, host_path: Path) -> list[dict[str, str | int]]:
-    try:
-        raw_findings = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise IngestError(f"gitleaks scan failed: cannot read JSON report: {exc}") from exc
-    if not isinstance(raw_findings, list):
-        raise IngestError("gitleaks scan failed: JSON report must contain a list")
-
-    findings: list[dict[str, str | int]] = []
-    for index, raw in enumerate(raw_findings):
-        if not isinstance(raw, dict):
-            raise IngestError(f"gitleaks scan failed: finding {index} is not an object")
-        values: dict[str, str | int] = {}
-        for field in ("RuleID", "Description", "File", "Fingerprint"):
-            value = raw.get(field)
-            if not isinstance(value, str) or not value:
-                raise IngestError(f"gitleaks scan failed: finding {index} has invalid {field}")
-            values[field] = value
-        line = raw.get("StartLine")
-        if isinstance(line, bool) or not isinstance(line, int) or line < 1:
-            raise IngestError(f"gitleaks scan failed: finding {index} has invalid StartLine")
-        values["StartLine"] = line
-        try:
-            file_name, rule_id, fingerprint_line = _fingerprint_parts(values["Fingerprint"])
-        except ValueError as exc:
-            raise IngestError(
-                f"gitleaks scan failed: finding {index} has invalid Fingerprint: {exc}"
-            ) from exc
-        if file_name != values["File"] or rule_id != values["RuleID"] or fingerprint_line != line:
-            raise IngestError(
-                f"gitleaks scan failed: finding {index} has an inconsistent Fingerprint"
-            )
-        if not _path_under_root(file_name, host_path):
-            raise IngestError(
-                f"gitleaks scan failed: finding {index} is outside the scanned source"
-            )
-        values["Secret"] = "REDACTED"
-        values["Match"] = "REDACTED"
-        findings.append(values)
-    return findings
-
-
-def _finding_directory(host_path: Path, file_name: str) -> str:
-    try:
-        relative = Path(file_name).relative_to(host_path)
-    except ValueError:
-        return "<outside source>"
-    return relative.parts[0] if len(relative.parts) > 1 else "."
-
-
-def _format_gitleaks_findings(
-    host_path: Path, report_path: Path, findings: list[dict[str, str | int]]
-) -> str:
-    rules = Counter(str(finding["RuleID"]) for finding in findings)
-    directories = Counter(
-        _finding_directory(host_path, str(finding["File"])) for finding in findings
-    )
-    lines = [
-        (
-            f"gitleaks findings detected: {len(findings)} unreviewed finding(s); "
-            f"report: {report_path}"
-        )
-    ]
-    lines.append("by rule:")
-    lines.extend(f"  {rule}: {count}" for rule, count in sorted(rules.items()))
-    lines.append("by top-level directory:")
-    lines.extend(f"  {directory}: {count}" for directory, count in sorted(directories.items()))
-    lines.append("findings:")
-    for finding in findings:
-        description = " ".join(str(finding["Description"]).split())
-        lines.append(
-            f"  {finding['RuleID']}  {finding['File']}:{finding['StartLine']}  "
-            f"{finding['Fingerprint']}  {description}"
-        )
-    return "\n".join(lines)
-
-
-def _path_under_root(file_name: str, root: Path) -> bool:
-    try:
-        Path(file_name).relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
-def run_gitleaks_scan(
-    host_path: Path,
-    state_root: Path,
-    global_patterns: list[str] | None = None,
-) -> None:
-    if _paths_overlap(state_root, host_path):
-        raise IngestError(
-            f"Gitleaks state root overlaps the scanned source: {state_root} vs {host_path}"
-        )
-    report_path = state_root / GITLEAKS_REPORT_FILE
-    ignore_path = state_root / GITLEAKS_IGNORE_FILE
-    try:
-        _reset_gitleaks_report(report_path)
-    except OSError as exc:
-        raise IngestError(f"gitleaks report setup failed: {exc}") from exc
-
-    if shutil.which("gitleaks") is None:
-        report_path.unlink(missing_ok=True)
-        raise IngestError(
-            "gitleaks unavailable: gitleaks is not installed. Install it before ingesting."
-        )
-
-    source_ignore = host_path / ".gitleaksignore"
-    if source_ignore.exists():
-        report_path.unlink(missing_ok=True)
-        raise IngestError(f"source-controlled suppression present: {source_ignore}")
-
-    try:
-        reviewed = load_reviewed_fingerprints(ignore_path)
-    except IngestError:
-        report_path.unlink(missing_ok=True)
-        raise
-
-    config_text, skipped = gitleaks_config_text(
-        host_path, load_global_patterns() if global_patterns is None else global_patterns
-    )
-    with tempfile.TemporaryDirectory(prefix="cognee-gitleaks-") as temporary:
-        temporary_path = Path(temporary)
-        config_path = temporary_path / "config.toml"
-        empty_ignore_dir = temporary_path / "ignore"
-        config_path.write_text(config_text, encoding="utf-8")
-        empty_ignore_dir.mkdir()
-        print(
-            f"gitleaks preflight: scanning {host_path} except {skipped} directory rules cognee "
-            "never ingests."
-        )
-        cmd = [
-            "gitleaks",
-            "detect",
-            "--source",
-            str(host_path),
-            "--no-git",
-            "--config",
-            str(config_path),
-            "--gitleaks-ignore-path",
-            str(empty_ignore_dir),
-            "--ignore-gitleaks-allow",
-            "--redact",
-            "--exit-code",
-            "0",
-            "--report-format",
-            "json",
-            "--report-path",
-            str(report_path),
-            "--no-banner",
-            "--no-color",
-        ]
-        try:
-            result = subprocess.run(cmd, check=False, text=True, capture_output=True)
-        except OSError as exc:
-            report_path.unlink(missing_ok=True)
-            raise IngestError(f"gitleaks scan failed: {exc}") from exc
-
-    if source_ignore.exists():
-        report_path.unlink(missing_ok=True)
-        raise IngestError(f"source-controlled suppression present: {source_ignore}")
-    if result.returncode != 0:
-        _secure_write_json(report_path, [])
-        raise IngestError(
-            f"gitleaks scan failed (exit {result.returncode}); failing closed.\n"
-            + (result.stderr or "").strip()[-1500:]
-        )
-    try:
-        findings = _parse_gitleaks_report(report_path, host_path)
-        _secure_write_json(report_path, findings)
-    except IngestError:
-        _secure_write_json(report_path, [])
-        raise
-
-    finding_fingerprints = {str(finding["Fingerprint"]) for finding in findings}
-    suppressed = reviewed & finding_fingerprints
-    unreviewed = [finding for finding in findings if str(finding["Fingerprint"]) not in suppressed]
-    stale = sorted(
-        fingerprint
-        for fingerprint in reviewed - finding_fingerprints
-        if _path_under_root(_fingerprint_parts(fingerprint)[0], host_path)
-    )
-    if stale:
-        print(f"gitleaks stale reviewed fingerprints in {ignore_path}:")
-        for fingerprint in stale:
-            print(f"  {fingerprint}")
-
-    if unreviewed:
-        raise IngestError(_format_gitleaks_findings(host_path, report_path, unreviewed))
-
-    print(
-        f"gitleaks preflight: passed; {len(suppressed)} reviewed finding(s) suppressed, "
-        f"{skipped} directory rules skipped."
-    )
+        return _gitleaks_allowlist.load_reviewed_fingerprints(ignore_path)
+    except ValueError as exc:
+        raise IngestError(str(exc)) from exc
 
 
 def get_write_api_key() -> str:
@@ -628,6 +263,30 @@ def check_processing_options(
         )
 
 
+def _error_detail(exc: HTTPError) -> str:
+    try:
+        body = json.loads(exc.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(body, dict):
+        detail = body.get("detail")
+        if isinstance(detail, str):
+            return detail
+        if detail is not None:
+            return json.dumps(detail)
+    return ""
+
+
+def _conflicting_files(detail: str) -> list[str]:
+    """File names named in a 409 DocumentUpdateRequired detail, one per line when listed."""
+    names: list[str] = []
+    for line in detail.replace(",", "\n").splitlines():
+        cleaned = line.strip(" \t-•\"'")
+        if cleaned and ("." in cleaned or "/" in cleaned):
+            names.append(cleaned)
+    return names
+
+
 def post_remember_request(
     http_port: int,
     container_path: str,
@@ -663,25 +322,34 @@ def post_remember_request(
             payload = response.read().decode("utf-8")
             return json.loads(payload)
     except HTTPError as exc:
-        if exc.code in (400, 422):
-            # Show the server's message only when it is one of ours about the processing
-            # options: it names no secret or host path. Other 400s (strict ingest, uploads)
-            # can mention paths, so they keep the generic message below.
-            detail = ""
-            try:
-                body = json.loads(exc.read().decode("utf-8"))
-                raw = body.get("detail") if isinstance(body, dict) else None
-                if isinstance(raw, str) and any(
-                    name in raw
-                    for name in ("processing_mode", "data_per_batch", "chunks_per_batch")
-                ):
-                    detail = f": {raw}"[:400]
-            except (OSError, ValueError):
-                pass
-            if detail:
-                raise IngestError(
-                    f"Remember request rejected with HTTP {exc.code}{detail}"
-                ) from exc
+        detail = _error_detail(exc)
+        if exc.code == 409:
+            files = _conflicting_files(detail)
+            listing = "\n".join(f"  {name}" for name in files) if files else "  (see server detail)"
+            raise IngestError(
+                "Documents changed since their last ingest (HTTP 409); nothing was written:\n"
+                f"{listing}\n"
+                f"detail: {detail[:400]}\n"
+                "Create a folder source for this root and sync it instead:\n"
+                f"  python scripts/cognee_ingest.py source add --root {container_path} "
+                f"--dataset-id <dataset-id-for-{dataset_name}>\n"
+                "  python scripts/cognee_ingest.py sync preview <source-id>\n"
+                "  python scripts/cognee_ingest.py sync run <source-id>"
+            ) from exc
+        if exc.code == 400 and "preflight" in detail.lower():
+            raise IngestError(
+                f"Remember request refused by the server-side preflight scan (HTTP 400): "
+                f"{detail[:400]}"
+            ) from exc
+        # Show the server's message only when it is one of ours about the processing
+        # options: it names no secret or host path. Other 400s (strict ingest, uploads)
+        # can mention paths, so they keep the generic message below.
+        if exc.code in (400, 422) and any(
+            name in detail for name in ("processing_mode", "data_per_batch", "chunks_per_batch")
+        ):
+            raise IngestError(
+                f"Remember request rejected with HTTP {exc.code}: {detail[:400]}"
+            ) from exc
         raise IngestError(f"Remember request failed with HTTP {exc.code}.") from exc
     except (TimeoutError, URLError) as exc:
         reason = exc.reason if isinstance(exc, URLError) else exc
@@ -705,34 +373,6 @@ def post_remember_request(
         raise IngestError("Remember request returned a response that is not JSON.") from exc
 
 
-def log_dir_from_env(env_values: dict[str, str]) -> Path | None:
-    home_raw = env_values.get("COGNEE_HOME_DIR", "")
-    if not home_raw:
-        return None
-    return Path(home_raw).expanduser() / "logs"
-
-
-def snapshot_log_sizes(log_dir: Path | None) -> dict[Path, int]:
-    if log_dir is None or not log_dir.is_dir():
-        return {}
-    return {path: path.stat().st_size for path in log_dir.glob("*.log")}
-
-
-def read_new_skip_lines(log_dir: Path | None, before: dict[Path, int]) -> list[str]:
-    """Return skip lines the server logged after ``before`` was taken."""
-    if log_dir is None or not log_dir.is_dir():
-        return []
-
-    lines: list[str] = []
-    for path in sorted(log_dir.glob("*.log")):
-        offset = before.get(path, 0)
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read().decode("utf-8", errors="replace")
-        lines.extend(line for line in chunk.splitlines() if SKIP_LOG_MARKER in line)
-    return lines
-
-
 def print_result(response_payload: dict[str, object]) -> None:
     print("Ingestion request accepted.")
     for key in ("status", "dataset_name", "pipeline_run_id", "items_processed", "elapsed_seconds"):
@@ -740,20 +380,314 @@ def print_result(response_payload: dict[str, object]) -> None:
             print(f"{key}: {response_payload[key]}")
 
 
-def print_skip_summary(skip_lines: list[str], log_dir: Path | None) -> None:
-    # The API response carries no skip fields; the server logs them when it resolves the
-    # directory, and that log is bind-mounted on the host.
-    if log_dir is None:
-        print("skip_summary: unavailable (COGNEE_HOME_DIR is not set in .env)")
-        return
-    if not skip_lines:
-        print(
-            f"skip_summary: no skip lines found in {log_dir} (nothing skipped, or not yet logged)"
+SUBCOMMANDS = ("source", "sync", "schedule")
+
+
+def api_request(
+    http_port: int,
+    api_key: str,
+    method: str,
+    path: str,
+    payload: dict[str, object] | None = None,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+) -> dict[str, object]:
+    """One REST call to the local-folder API; the server's refusal is the message."""
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = Request(f"http://127.0.0.1:{http_port}/api/v1{path}", data=body, method=method)
+    request.add_header("X-Api-Key", api_key)
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urlopen(request, timeout=timeout_seconds) as response:
+            raw = response.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except HTTPError as exc:
+        detail = _error_detail(exc)
+        raise IngestError(f"{method} {path} failed with HTTP {exc.code}: {detail[:400]}") from exc
+    except (TimeoutError, URLError, ConnectionError, http.client.HTTPException) as exc:
+        raise IngestError(
+            f"{method} {path} failed: API is unreachable ({type(exc).__name__})."
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise IngestError(f"{method} {path} returned a response that is not JSON.") from exc
+
+
+def _print_payload(payload: dict[str, object]) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+def _print_counts(run: dict[str, object]) -> None:
+    print(
+        f"run {run.get('id')}  state={run.get('state')}  mode={run.get('mode')}  trigger={run.get('trigger')}"
+    )
+    counts = run.get("counts") or {}
+    if isinstance(counts, dict):
+        for name in ("new", "changed", "incomplete", "unchanged", "missing", "skipped"):
+            if name in counts:
+                print(f"  {name}: {counts[name]}")
+    if run.get("scan_status"):
+        print(f"  scan: {run['scan_status']} ({run.get('scan_finding_count', 0)} finding(s))")
+    if run.get("error_message"):
+        print(f"  error: {run.get('error_class')}: {run['error_message']}")
+
+
+def _options_from_args(args: argparse.Namespace) -> dict[str, object]:
+    options: dict[str, object] = {}
+    if getattr(args, "documents_only", False):
+        options["documents_only"] = True
+    for name in ("processing_mode", "data_per_batch", "chunks_per_batch"):
+        value = getattr(args, name, None)
+        if value is not None:
+            options[name] = value
+    if getattr(args, "exclude", None):
+        options["exclude"] = list(args.exclude)
+    if getattr(args, "node_set", None):
+        options["node_set"] = list(args.node_set)
+    return options
+
+
+def _add_option_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--documents-only", action="store_true", help="Only .md/.mdx/.html files.")
+    parser.add_argument("--processing-mode", choices=PROCESSING_MODES, default=None)
+    parser.add_argument("--data-per-batch", type=positive_int, default=None)
+    parser.add_argument("--chunks-per-batch", type=positive_int, default=None)
+    parser.add_argument(
+        "--exclude", action="append", default=None, help="Repeatable exclude pattern."
+    )
+    parser.add_argument(
+        "--node-set", action="append", default=None, help="Repeatable node set label."
+    )
+
+
+def run_subcommand(argv: list[str]) -> int:
+    """``source``/``sync``/``schedule`` subcommands over the local-folder REST API (FR-0032 P3).
+
+    Exit codes: 0 success, 1 refusal or failure, 2 usage (argparse).
+    """
+    parser = argparse.ArgumentParser(prog="cognee_ingest.py")
+    parser.add_argument("--http-port", type=int, default=None)
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    groups = parser.add_subparsers(dest="group", required=True)
+
+    source = groups.add_parser("source")
+    source_sub = source.add_subparsers(dest="source_command", required=True)
+    add_parser = source_sub.add_parser("add")
+    add_parser.add_argument("--root", required=True, help="Container root under /sources/<n>/...")
+    add_parser.add_argument("--dataset-id", required=True)
+    _add_option_args(add_parser)
+    source_sub.add_parser("list")
+    show_parser = source_sub.add_parser("show")
+    show_parser.add_argument("source_id")
+    edit_parser = source_sub.add_parser("edit")
+    edit_parser.add_argument("source_id")
+    _add_option_args(edit_parser)
+    rebind_parser = source_sub.add_parser("rebind")
+    rebind_parser.add_argument("source_id")
+    remove_parser = source_sub.add_parser("remove")
+    remove_parser.add_argument("source_id")
+    remove_parser.add_argument("--forget-documents", action="store_true")
+
+    sync = groups.add_parser("sync")
+    sync_sub = sync.add_subparsers(dest="sync_command", required=True)
+    for name in ("preview", "run", "stop", "status"):
+        sub = sync_sub.add_parser(name)
+        sub.add_argument("source_id")
+    history_parser = sync_sub.add_parser("history")
+    history_parser.add_argument("source_id")
+    history_parser.add_argument("--run", default=None, help="Run id (default: latest)")
+
+    schedule = groups.add_parser("schedule")
+    schedule_sub = schedule.add_subparsers(dest="schedule_command", required=True)
+    set_parser = schedule_sub.add_parser("set")
+    set_parser.add_argument("source_id")
+    set_parser.add_argument("--interval-minutes", type=int, required=True)
+    set_parser.add_argument("--weekdays", default=None, help="Comma list 0 (Mon) .. 6 (Sun).")
+    set_parser.add_argument("--timezone", default="UTC")
+    for name in ("pause", "resume", "clear"):
+        sub = schedule_sub.add_parser(name)
+        sub.add_argument("source_id")
+
+    args = parser.parse_args(argv)
+    try:
+        check_processing_options(
+            getattr(args, "processing_mode", None),
+            getattr(args, "data_per_batch", None),
+            getattr(args, "chunks_per_batch", None),
         )
-        return
-    print("skip_summary (from server log):")
-    for line in skip_lines:
-        print(f"  {line}")
+        env_values = parse_env_file(TEAM_ENV_FILE)
+        http_port = detect_http_port(args.http_port, env_values)
+        api_key = get_write_api_key()
+        base = "/integrations/local_folder"
+
+        if args.group == "source":
+            if args.source_command == "add":
+                payload = api_request(
+                    http_port,
+                    api_key,
+                    "POST",
+                    f"{base}/sources",
+                    {
+                        "root": args.root,
+                        "dataset_id": args.dataset_id,
+                        "options": _options_from_args(args),
+                    },
+                    args.timeout,
+                )
+            elif args.source_command == "list":
+                payload = api_request(
+                    http_port, api_key, "GET", f"{base}/sources", None, args.timeout
+                )
+            elif args.source_command == "show":
+                payload = api_request(
+                    http_port,
+                    api_key,
+                    "GET",
+                    f"{base}/sources/{args.source_id}",
+                    None,
+                    args.timeout,
+                )
+            elif args.source_command == "edit":
+                payload = api_request(
+                    http_port,
+                    api_key,
+                    "PATCH",
+                    f"{base}/sources/{args.source_id}",
+                    _options_from_args(args),
+                    args.timeout,
+                )
+            elif args.source_command == "rebind":
+                payload = api_request(
+                    http_port,
+                    api_key,
+                    "POST",
+                    f"{base}/sources/{args.source_id}/rebind",
+                    {},
+                    args.timeout,
+                )
+            else:  # remove
+                suffix = "?forget_documents=true" if args.forget_documents else ""
+                payload = api_request(
+                    http_port,
+                    api_key,
+                    "DELETE",
+                    f"{base}/sources/{args.source_id}{suffix}",
+                    None,
+                    args.timeout,
+                )
+            _print_payload(payload)
+            return 0
+
+        if args.group == "sync":
+            if args.sync_command == "preview":
+                _print_payload(
+                    api_request(
+                        http_port,
+                        api_key,
+                        "POST",
+                        f"{base}/sources/{args.source_id}/preview",
+                        {"trigger": "cli"},
+                        args.timeout,
+                    )
+                )
+            elif args.sync_command == "run":
+                _print_payload(
+                    api_request(
+                        http_port,
+                        api_key,
+                        "POST",
+                        f"{base}/sources/{args.source_id}/sync",
+                        {"trigger": "cli"},
+                        args.timeout,
+                    )
+                )
+            elif args.sync_command == "stop":
+                _print_payload(
+                    api_request(
+                        http_port,
+                        api_key,
+                        "POST",
+                        f"{base}/sources/{args.source_id}/stop",
+                        {},
+                        args.timeout,
+                    )
+                )
+            elif args.sync_command == "status":
+                source_view = api_request(
+                    http_port,
+                    api_key,
+                    "GET",
+                    f"{base}/sources/{args.source_id}",
+                    None,
+                    args.timeout,
+                )
+                _print_payload(source_view)
+                if isinstance(source_view.get("last_run"), dict):
+                    _print_counts(source_view["last_run"])
+            else:  # history
+                if args.run:
+                    run = api_request(
+                        http_port, api_key, "GET", f"{base}/runs/{args.run}", None, args.timeout
+                    )
+                else:
+                    runs = api_request(
+                        http_port,
+                        api_key,
+                        "GET",
+                        f"{base}/sources/{args.source_id}/runs?limit=1",
+                        None,
+                        args.timeout,
+                    )
+                    rows = runs.get("runs") or []
+                    if not rows:
+                        print("no runs yet")
+                        return 0
+                    run = rows[0]
+                _print_counts(run)
+                offset = 0
+                while True:
+                    page = api_request(
+                        http_port,
+                        api_key,
+                        "GET",
+                        f"{base}/runs/{run['id']}/files?offset={offset}&limit=200",
+                        None,
+                        args.timeout,
+                    )
+                    files = page.get("files") or []
+                    if not files:
+                        break
+                    for row in files:
+                        print(
+                            f"  {row.get('relative_path')}  {row.get('class')}  {row.get('planned_action')}  {row.get('outcome')}"
+                        )
+                    offset += len(files)
+            return 0
+
+        # schedule
+        policy_path = f"/integrations/local_folder/sync/policy?account_id={args.source_id}"
+        if args.schedule_command == "set":
+            body: dict[str, object] = {
+                "interval_minutes": args.interval_minutes,
+                "timezone": args.timezone,
+            }
+            if args.weekdays:
+                body["weekdays"] = [int(day) for day in args.weekdays.split(",") if day.strip()]
+            _print_payload(api_request(http_port, api_key, "PUT", policy_path, body, args.timeout))
+        elif args.schedule_command == "pause":
+            _print_payload(
+                api_request(http_port, api_key, "POST", f"{policy_path}/pause", {}, args.timeout)
+            )
+        elif args.schedule_command == "resume":
+            _print_payload(
+                api_request(http_port, api_key, "POST", f"{policy_path}/resume", {}, args.timeout)
+            )
+        else:  # clear
+            api_request(http_port, api_key, "DELETE", policy_path, None, args.timeout)
+            print("schedule cleared")
+        return 0
+    except IngestError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 def detect_http_port(cli_port: int | None, env_values: dict[str, str]) -> int:
@@ -768,6 +702,8 @@ def detect_http_port(cli_port: int | None, env_values: dict[str, str]) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in SUBCOMMANDS:
+        return run_subcommand(sys.argv[1:])
     parser = argparse.ArgumentParser(
         description="Secure local ingestion helper for team cognee stack."
     )
@@ -834,13 +770,10 @@ def main() -> int:
                 "Local .cogneeignore re-includes globally denied patterns: " + ", ".join(conflicts)
             )
 
-        state_root = gitleaks_state_root(env_values)
+        # The secret scan and skip accounting run on the server now (FR-0032):
+        # this script no longer scans the folder or reads the server log.
         run_team_check(http_port=http_port)
-        run_gitleaks_scan(host_path, state_root, global_patterns)
         api_key = get_write_api_key()
-
-        log_dir = log_dir_from_env(env_values)
-        log_sizes = snapshot_log_sizes(log_dir)
 
         try:
             response_payload = post_remember_request(
@@ -856,15 +789,10 @@ def main() -> int:
                 chunks_per_batch=args.chunks_per_batch,
             )
         except IngestError as exc:
-            # Skips are logged before cognify starts, so show them even when the call fails.
             print(f"ERROR: {exc}", file=sys.stderr)
-            time.sleep(1)
-            print_skip_summary(read_new_skip_lines(log_dir, log_sizes), log_dir)
             return 1
 
         print_result(response_payload)
-        time.sleep(1)
-        print_skip_summary(read_new_skip_lines(log_dir, log_sizes), log_dir)
     except IngestError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

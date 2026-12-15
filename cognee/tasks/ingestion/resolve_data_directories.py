@@ -55,29 +55,62 @@ def is_linked_git_worktree(directory: Path) -> bool:
     return git_dir.parent.name == "worktrees" and git_dir.parent.parent.name == ".git"
 
 
+class FailClosedListingError(RuntimeError):
+    """A fail-closed listing hit a traversal or stat error; nothing it did not list is safe
+    to treat as absent (a destructive sync must not forget what it merely failed to see)."""
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise FailClosedListingError(f"Could not list directory during walk: {error}") from error
+
+
 def iter_repository_files(
-    directory: Path, include_subdirectories: bool = True, ignore: CogneeIgnore | None = None
+    directory: Path,
+    include_subdirectories: bool = True,
+    ignore: CogneeIgnore | None = None,
+    fail_closed: bool = False,
 ):
     """Walk a repository while pruning linked Git worktrees and ignored directories.
 
     With ``ignore``, a directory its rules skip (``node_modules/``, ``.git/``, a package cache)
     is never entered, so the walk does not list or stat what it would throw away.
+
+    With ``fail_closed``, any walk or stat error raises
+    :class:`FailClosedListingError` instead of silently dropping the subtree
+    (``os.walk`` without ``onerror`` swallows unreadable directories), and a
+    symlink anywhere in the walk raises rather than being followed.
     """
     if not include_subdirectories:
-        yield from (path for path in directory.iterdir() if path.is_file())
+        if not fail_closed:
+            yield from (path for path in directory.iterdir() if path.is_file())
+            return
+        for path in directory.iterdir():
+            if path.is_symlink():
+                raise FailClosedListingError(f"Symlink in listed directory: {path}")
+            path.stat()
+            if path.is_file():
+                yield path
         return
 
-    for root, dirnames, filenames in os.walk(directory):
+    walk = os.walk(directory, onerror=_raise_walk_error if fail_closed else None)
+    for root, dirnames, filenames in walk:
         root_path = Path(root)
         pruned: list[str] = []
         for dirname in list(dirnames):
             child = root_path / dirname
+            if fail_closed and child.is_symlink():
+                raise FailClosedListingError(f"Symlink in listed directory: {child}")
             if (ignore is not None and ignore.should_prune(child)) or is_linked_git_worktree(child):
                 pruned.append(dirname)
         for dirname in pruned:
             dirnames.remove(dirname)
         for filename in filenames:
-            yield root_path / filename
+            candidate = root_path / filename
+            if fail_closed:
+                if candidate.is_symlink():
+                    raise FailClosedListingError(f"Symlink in listed directory: {candidate}")
+                candidate.stat()
+            yield candidate
 
 
 def _has_registered_loader(path: Path) -> bool:
@@ -97,10 +130,14 @@ def list_local_directory_files(
     exclude: list[str] | None = None,
     use_default_ignores: bool = True,
     ingesting: bool = True,
+    fail_closed: bool = False,
 ) -> list[str]:
     """Files under ``directory`` that survive the ignore rules, as path strings.
 
     ``ingesting=False`` is a side listing: no loader probe and no summary line.
+    ``fail_closed`` propagates :class:`FailClosedListingError` (see
+    :func:`iter_repository_files`) so a caller reconciling against this
+    listing never mistakes an unreadable subtree for deleted files.
     """
     ignore = CogneeIgnore(
         directory,
@@ -108,8 +145,19 @@ def list_local_directory_files(
         use_default_ignores=use_default_ignores,
         has_loader=_has_registered_loader if ingesting else None,
     )
-    candidates = iter_repository_files(directory, include_subdirectories, ignore)
-    files = [str(path) for path in candidates if path.is_file() and not ignore.should_skip(path)[0]]
+    candidates = iter_repository_files(directory, include_subdirectories, ignore, fail_closed)
+    if fail_closed:
+        files = []
+        for path in candidates:
+            # stat again through the ignore check's own probes: a file that
+            # vanished between listing and here is a listing error, not a skip.
+            path.stat()
+            if path.is_file() and not ignore.should_skip(path)[0]:
+                files.append(str(path))
+    else:
+        files = [
+            str(path) for path in candidates if path.is_file() and not ignore.should_skip(path)[0]
+        ]
     if ingesting and (summary := ignore.summary()) is not None:
         logger.info(summary)
     return files
@@ -121,6 +169,7 @@ def list_repository_documents(
     exclude: list[str] | None = None,
     use_default_ignores: bool = True,
     quiet: bool = False,
+    fail_closed: bool = False,
 ) -> list[str]:
     """Return only Markdown/MDX/HTML files under a repository."""
     if is_linked_git_worktree(directory):
@@ -134,7 +183,7 @@ def list_repository_documents(
         exclude=exclude,
         use_default_ignores=use_default_ignores,
     )
-    candidates = iter_repository_files(directory, include_subdirectories, ignore)
+    candidates = iter_repository_files(directory, include_subdirectories, ignore, fail_closed)
     kept: list[str] = []
     allowlist_skipped = 0
 

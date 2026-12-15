@@ -37,6 +37,7 @@ import describeTextBlob, { blobsToRead, connectorRepository, type TextBlobDescri
 import forEachWithConcurrency from "@/utils/forEachWithConcurrency";
 import readTextPrefix from "@/utils/readTextPrefix";
 import TrashIcon from "@/ui/elements/TrashIcon";
+import cancelCognify from "@/modules/datasets/cancelCognify";
 import cognifyDataset from "@/modules/datasets/cognifyDataset";
 import pollDatasetStatus from "@/modules/datasets/pollDatasetStatus";
 import { useDatasetStatuses } from "@/modules/datasets/useDatasetStatuses";
@@ -204,6 +205,7 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
   const [confirmDeleteOntologyKey, setConfirmDeleteOntologyKey] = useState<string | null>(null);
   const [deletingOntology, setDeletingOntology] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   // Graph model selection
   const [graphModels, setGraphModels] = useState<GraphModel[]>([]);
@@ -806,6 +808,15 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
         className="hidden"
         onChange={(e) => { if (e.target.files) handleUpload(e.target.files); e.target.value = ""; }}
       />
+      {/* One-shot folder upload (FR-0032 D3): browser folder bytes, never synced. */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        {...({ webkitdirectory: "" } as Record<string, string>)}
+        className="hidden"
+        onChange={(e) => { if (e.target.files) handleUpload(e.target.files); e.target.value = ""; }}
+      />
 
       {/* Header */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
@@ -841,6 +852,19 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
           </span>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
+          {(datasetStatus === "processing" || processing) && (
+            <button
+              onClick={() => {
+                if (cogniInstance) {
+                  void cancelCognify(datasetId, cogniInstance).catch(() => undefined);
+                }
+              }}
+              className="cursor-pointer hover:bg-red-500/10"
+              style={{ background: "rgba(255,255,255,0.06)", backdropFilter: "blur(12px)", color: "#EF4444", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 6, padding: "8px 16px", fontSize: 13, fontWeight: 500, display: "flex", alignItems: "center", gap: 6 }}
+            >
+              Stop
+            </button>
+          )}
           {isConnectedSource && (
             <button
               onClick={handleSync}
@@ -873,6 +897,15 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="rgba(237,236,234,0.7)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><line x1="8.59" y1="13.51" x2="15.42" y2="17.49" /><line x1="15.41" y1="6.51" x2="8.59" y2="10.49" /></svg>
             Share
+          </button>
+          <button
+            onClick={() => folderInputRef.current?.click()}
+            disabled={combinedUploadProgress.stage !== "idle" || choicesNotReady}
+            title="Upload a browser folder as a one-shot ingest (not synced)"
+            className="cursor-pointer hover:bg-white/10"
+            style={{ background: "rgba(255,255,255,0.06)", backdropFilter: "blur(12px)", color: "rgba(237,236,234,0.7)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 6, padding: "8px 16px", fontSize: 13, fontWeight: 500, display: "flex", alignItems: "center", gap: 6 }}
+          >
+            Upload folder
           </button>
           <button
             onClick={() => fileInputRef.current?.click()}

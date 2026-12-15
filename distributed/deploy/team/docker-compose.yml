@@ -16,6 +16,20 @@ services:
       DATA_ROOT_DIRECTORY: /cognee-storage/data
       COGNEE_ALLOWED_LOCAL_FILE_ROOTS: /sources
       COGNEE_STRICT_INGEST_PATHS: "true"
+      # Server-side secret scan on every ingest path (FR-0032 P2): the pinned
+      # gitleaks binary in the image scans staged bytes; the reviewed
+      # fingerprints file is mounted read-only below, so accepting a finding
+      # stays a manual host review. Startup refuses without the exact binary.
+      COGNEE_INGEST_PREFLIGHT: gitleaks
+      COGNEE_GITLEAKS_IGNORE_FILE: /state/gitleaks.ignore
+      COGNEE_GITLEAKS_REPORT_DIR: /cognee-storage/data/gitleaks-reports
+      # Folder-sync scheduler (FR-0032 E5): one gunicorn worker (entrypoint.sh
+      # pins -w 1), so the scheduler's one-process-per-database rule holds.
+      INTEGRATIONS_SYNC_SCHEDULER_ENABLED: "true"
+      # Slot host paths for the mount pin (FR-0032 D8), written by cognee_team.py up.
+      COGNEE_SOURCE_1_HOST: ${COGNEE_SOURCE_1_HOST:-}
+      COGNEE_SOURCE_2_HOST: ${COGNEE_SOURCE_2_HOST:-}
+      COGNEE_SOURCE_3_HOST: ${COGNEE_SOURCE_3_HOST:-}
       # Upstream 1.6.7 refuses server-side paths from network callers unless this is set, and
       # scripts/cognee_ingest.py posts the container path (/sources/...) to the API. The roots
       # allowlist and strict ingest above stay the enforcing controls (FR-0029).
@@ -28,6 +42,10 @@ services:
       FASTAPI_USERS_JWT_SECRET:
       FASTAPI_USERS_RESET_PASSWORD_TOKEN_SECRET:
       FASTAPI_USERS_VERIFICATION_TOKEN_SECRET:
+      # Integration credential encryption key (keyring-injected by
+      # cognee_team.py, FR-0032 live fix): without it every credential write
+      # — OAuth connects and local-folder source creation — fails HTTP 500.
+      INTEGRATION_CREDENTIALS_KEY:
       CORS_ALLOWED_ORIGINS: http://127.0.0.1:3000
       # Host-header allowlist (DNS rebinding). Anything else gets 400.
       ALLOWED_HOSTS: "localhost,127.0.0.1,[::1],cognee"
@@ -83,6 +101,8 @@ services:
       - ${COGNEE_SOURCE_2:-cognee_src_empty_2}:/sources/2:ro
       - ${COGNEE_SOURCE_3:-cognee_src_empty_3}:/sources/3:ro
       - ./global.cogneeignore:/app/.cognee/.cogneeignore:ro
+      # Reviewed gitleaks fingerprints: read-only for the container (FR-0032 D2).
+      - ${COGNEE_STATE_DIR}:/state:ro
     ports:
       - 127.0.0.1:${HTTP_PORT:-8000}:${HTTP_PORT:-8000}
       - 127.0.0.1:${DEBUG_PORT:-5678}:${DEBUG_PORT:-5678}

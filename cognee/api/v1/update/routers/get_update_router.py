@@ -80,6 +80,21 @@ def get_update_router() -> APIRouter:
                 "when chunk-level preconditions are not met."
             ),
         ),
+        processing_mode: str | None = Form(
+            default=None,
+            description=(
+                "Processing mode of the full rebuild's cognify run ('parallel' or "
+                "'sequential'); omit for the server default."
+            ),
+        ),
+        data_per_batch: int | None = Form(
+            default=None,
+            description="Documents processed at once by the rebuild; must be positive.",
+        ),
+        chunks_per_batch: int | None = Form(
+            default=None,
+            description="Chunks per batch in the rebuild; must be positive.",
+        ),
         user: User = Depends(get_authenticated_user),
     ):
         """
@@ -152,6 +167,9 @@ def get_update_router() -> APIRouter:
                 user=user,
                 node_set=node_set if node_set and node_set != [""] else None,
                 chunk_level_diff=chunk_level_diff,
+                processing_mode=processing_mode,
+                data_per_batch=data_per_batch,
+                chunks_per_batch=chunks_per_batch,
             )
 
             if result["status"] == "failed":
@@ -168,6 +186,13 @@ def get_update_router() -> APIRouter:
             # their own status codes — let the app-level handler map them
             # instead of flattening everything into a 500.
             raise
+        except ValueError as error:
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                content=ErrorResponse(
+                    error="Invalid processing options", detail=str(error)
+                ).model_dump(),
+            )
         except Exception as error:
             logger.exception("Update failed")
             return JSONResponse(

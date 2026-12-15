@@ -15,6 +15,26 @@ RUN mkdir -p /bundle && cd /usr/share/nginx/html && \
         mkdir -p "$d" && cp "$f" "$d/libjson.lbug_extension"; \
     done
 
+# Gitleaks 8.30.1, checksum-pinned per arch (FR-0032 P2): the team image's
+# server-side ingest preflight scans staged copies with this binary and
+# refuses startup without the exact version. Refresh the checksums from the
+# release tarballs when the version bumps; the build fails on any mismatch.
+FROM debian:bookworm-slim AS gitleaks
+ARG GITLEAKS_VERSION=8.30.1
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch="$(uname -m)" \
+    && case "$arch" in \
+         x86_64) asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"; sum="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" ;; \
+         aarch64) asset="gitleaks_${GITLEAKS_VERSION}_linux_arm64.tar.gz"; sum="e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080" ;; \
+         *) echo "unsupported arch $arch" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${asset}" \
+    && echo "${sum}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+    && mkdir -p /out && tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks \
+    && install -m 0755 /tmp/gitleaks /out/gitleaks \
+    && /out/gitleaks version
+
 # Use a Python image with uv pre-installed
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58 AS uv
 
@@ -126,6 +146,10 @@ RUN groupadd --system --gid 1000 cognee \
     && chown cognee:cognee /app
 
 COPY --from=uv --chown=cognee:cognee /app /app
+
+# The pinned scanner binary (FR-0032 P2); unused unless
+# COGNEE_INGEST_PREFLIGHT=gitleaks, which the team compose sets.
+COPY --from=gitleaks /out/gitleaks /usr/local/bin/gitleaks
 
 # Strip Windows carriage returns (fixes "no such file" on Windows Docker)
 RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
