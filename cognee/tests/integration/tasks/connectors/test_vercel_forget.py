@@ -12,6 +12,7 @@ replays the whole scenario in one run.
 
 import importlib
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 import pytest_asyncio
@@ -359,8 +360,8 @@ async def test_a_disconnect_with_delete_leaves_nothing_for_the_next_connect(clea
     fake = _team()
     await _sync(fake)
 
-    await cognee.forget(dataset=DATASET)
-    await drop_dlt_dataset(DATASET)
+    forgotten = await cognee.forget(dataset=DATASET)
+    await drop_dlt_dataset(UUID(forgotten["dataset_id"]))
     assert await _documents() == {}
 
     fake.delete("dpl_ready")

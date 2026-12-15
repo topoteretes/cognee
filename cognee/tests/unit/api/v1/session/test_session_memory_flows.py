@@ -19,8 +19,9 @@ from cognee.modules.search.models.SearchResultPayload import SearchResultPayload
 from cognee.modules.search.types import SearchType
 
 # Datasets in this module are stand-ins that exist in no database; entering their
-# database context (which remember's session writes now do) is stubbed.
-pytestmark = pytest.mark.usefixtures("stub_dataset_context")
+# database context (which remember's session writes now do) is stubbed, and so is
+# reserving the runs of a permanent remember.
+pytestmark = pytest.mark.usefixtures("stub_dataset_context", "stub_run_reservation")
 
 # Import actual modules via importlib to avoid __init__.py name shadowing.
 # Several __init__.py files re-export functions with the same name as their

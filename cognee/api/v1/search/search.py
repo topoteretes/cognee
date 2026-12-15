@@ -28,6 +28,7 @@ from cognee.modules.observability import (
     record_query_results,
 )
 from cognee.modules.operations import record_operation
+from cognee.modules.search.dataset_routing import validate_max_routed_datasets
 from cognee.modules.search.methods import search as search_function
 from cognee.modules.search.methods.node_name_scope import node_name_scope
 from cognee.modules.search.types import SearchResult, SearchType
@@ -72,6 +73,7 @@ async def search(
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
     code_query: dict[str, Any] | None = None,
+    max_routed_datasets: int | None = None,
 ) -> list[SearchResult]:
     """
     Query the memory built by ``cognee.add()`` and ``cognee.cognify()``, in any retrieval mode.
@@ -90,8 +92,12 @@ async def search(
     After ``cognee.serve()`` connects this process to a remote instance, the call is sent
     there: ``query_text``, ``query_type``, ``datasets``, ``dataset_ids``, ``system_prompt``,
     ``top_k``, ``node_type``, ``node_name``, ``only_context``, ``verbose``,
-    ``include_references``, ``code_query``, ``skills``, ``tools`` and ``max_iter`` are
-    forwarded; the remaining arguments are not, and the remote's JSON response is returned.
+    ``include_references``, ``code_query``, ``skills``, ``tools``, ``max_iter``,
+    ``max_routed_datasets`` and ``retriever_specific_config`` are forwarded; the
+    remaining arguments are not, and the remote's JSON response is returned. A
+    ``response_model`` in ``retriever_specific_config`` raises
+    ``CogneeValidationError`` there: a model class cannot be sent, and the server
+    refuses it. ``recall(response_model=...)`` returns structured output remotely.
 
     Search Prerequisites:
         - **Memory built**: data added with ``cognee.add()`` and processed with
@@ -297,6 +303,10 @@ async def search(
         max_iter: Iteration bound (positive integer) passed to the retriever: agentic
             tool-call rounds before a forced final answer, or GRAPH_COMPLETION_COT
             reasoning rounds.
+        max_routed_datasets: How many datasets a search that names no dataset is routed
+            to, for this call only (positive integer); ``None`` (the default) uses
+            ``DATASET_ROUTING_TOP_K`` (default 3). Where routing does not run anyway
+            (CODE, backend access control off, a single readable dataset) it has no effect.
 
     Returns:
         list: With backend access control on (the default), one dict per searched dataset
@@ -315,7 +325,9 @@ async def search(
         CogneeValidationError: Invalid argument combinations: ``code_query`` without CODE,
             ``skills``/``tools`` without AGENTIC_COMPLETION, AGENTIC_COMPLETION or SKILLS
             without exactly one explicit dataset, non-positive ``neighborhood_depth``,
-            ``neighborhood_seed_top_k`` or ``max_iter``, an unknown filter operator,
+            ``neighborhood_seed_top_k``, ``max_iter`` or ``max_routed_datasets``,
+            ``max_routed_datasets`` together with ``datasets``/``dataset_ids``, an
+            unknown filter operator,
             ``wide_search_top_k``/``triplet_distance_penalty`` on HYBRID_COMPLETION,
             missing prerequisites, or a ``session_id`` that is not a string.
         DatasetNotFoundError: A dataset name that does not resolve for this user.
@@ -332,6 +344,8 @@ async def search(
           `chunks_top_k` / `entities_top_k` / `facts_top_k` keys in
           `retriever_specific_config`.
         - **datasets**: Naming the datasets to search skips routing and searches only them.
+        - **max_routed_datasets**: Widens or narrows routing for one call without changing
+          ``DATASET_ROUTING_TOP_K``.
     """
     # Before anything reads it: a blank session id is no session.
     session_id = normalize_session_id(session_id)
@@ -355,6 +369,8 @@ async def search(
             message="max_iter must be a positive integer.",
             name="InvalidMaxIter",
         )
+    # Before the remote branch, so a call is refused the same way locally and under serve().
+    validate_max_routed_datasets(max_routed_datasets, dataset_ids if dataset_ids else datasets)
     if code_query is not None and query_type is not SearchType.CODE:
         raise CogneeValidationError(
             message="code_query requires query_type=SearchType.CODE.",
@@ -374,6 +390,17 @@ async def search(
         # The wire carries the class name and cannot tell node_type=None from an
         # omitted one, so the local rule for names without a type applies here.
         node_name_scope(node_type, node_name)
+        # A model class cannot be serialized into the request, and /api/v1/search
+        # refuses response_model; recall() sends it as a JSON Schema instead.
+        if "response_model" in (retriever_specific_config or {}):
+            raise CogneeValidationError(
+                message=(
+                    "response_model in retriever_specific_config is not supported by search() "
+                    "on a remote instance; use recall(response_model=...) for structured "
+                    "output over serve()."
+                ),
+                name="RemoteSearchResponseModelUnsupported",
+            )
         return await client.search(
             query_text,
             search_type=query_type,
@@ -387,6 +414,8 @@ async def search(
             verbose=verbose,
             include_references=include_references,
             code_query=code_query,
+            max_routed_datasets=max_routed_datasets,
+            retriever_specific_config=retriever_specific_config,
             **{key: value for key, value in agentic_overrides.items() if value is not None},
         )
 
@@ -510,6 +539,7 @@ async def search(
                 include_references=include_references,
                 llm_config=llm_config,
                 embedding_config=embedding_config,
+                max_routed_datasets=max_routed_datasets,
             )
 
             n = len(filtered_search_results) if filtered_search_results else 0

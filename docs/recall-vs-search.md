@@ -72,7 +72,7 @@ results = await cognee.recall("timeline of the migration", query_type=SearchType
 raw = await cognee.search(
     "Which functions call UserService?",
     query_type=SearchType.CODE,
-    code_query={"operation": "impact_analysis", "seeds": ["UserService"]},
+    code_query={"operation": "impact_analysis", "targets": ["UserService"]},
 )
 ```
 

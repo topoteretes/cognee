@@ -348,7 +348,9 @@ def _entity_record(
         external_system="cognee",
         external_id=node_id,
         name=properties["name"],
-        description=properties.get("description"),
+        # The import fills a missing description with the name; doing the
+        # same here keeps the body, and so content_hash, stable on re-export.
+        description=properties.get("description") or properties["name"],
         created_at=parse_timestamp(properties.get("created_at")),
         updated_at=parse_timestamp(properties.get("updated_at")),
         **header,

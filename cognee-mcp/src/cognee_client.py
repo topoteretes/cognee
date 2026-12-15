@@ -52,6 +52,17 @@ logger = get_logger()
 READ_TIMEOUT_SECONDS = 30.0
 
 
+def _status_values(tree: Any) -> Any:
+    """Replace the SDK's ``PipelineRunStatus`` members with their string values.
+
+    API mode receives these values as strings over HTTP. Direct mode returns the
+    same form, so callers such as ``classify_recall_state`` see one shape.
+    """
+    if isinstance(tree, dict):
+        return {key: _status_values(value) for key, value in tree.items()}
+    return getattr(tree, "value", tree)
+
+
 def _default_recall_system_prompt() -> str | None:
     """Return the server-side default synthesis prompt for recall, if configured.
 
@@ -463,16 +474,8 @@ class CogneeClient:
             # API mode: Make HTTP request
             endpoint = f"{self.api_url}/api/v1/search"
             payload = {"query": query_text, "search_type": query_type.upper(), "top_k": top_k}
-            if not datasets:
-                # Cloud search with no dataset targets the (usually empty) default
-                # dataset and 404s with NoDataError. Default to every dataset the
-                # caller can see so an unscoped query ("what do you know?") searches
-                # real memory instead of nothing. Unauthorized/empty datasets are
-                # filtered server-side, so passing them all is safe. A failure to
-                # list datasets (e.g. the cloud is unreachable) is left to
-                # propagate: it means the search would fail anyway, and surfacing
-                # it beats silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
+            # Omitted scope is resolved by the server, including shared datasets.
+            # Converting its dataset list back to names loses owner-only resolution.
             if datasets:
                 payload["datasets"] = datasets
             if system_prompt:
@@ -624,12 +627,17 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_status
-
+            # Direct mode: the SDK reads the local store, or the remote
+            # instance when the server was started with a serve URL. It is the
+            # lookup the status endpoint uses, so the deprecated
+            # code_graph_pipeline alias behaves as in API mode. No name
+            # means the SDK default, as API mode leaves it to the server.
+            # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
-                status = await get_pipeline_status(dataset_ids, pipeline_name)
-                return status
+                status = await self.cognee.datasets.get_status(
+                    [UUID(str(d)) for d in dataset_ids], [pipeline_name] if pipeline_name else None
+                )
+            return _status_values(status)
 
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """
@@ -661,13 +669,10 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.data.methods import get_datasets
-            from cognee.modules.users.methods import get_default_user
-
+            # Direct mode: every dataset the default user can read, as in API
+            # mode. The SDK routes to the remote instance under a serve URL.
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
-                datasets = await get_datasets(user.id)
+                datasets = await self.cognee.datasets.list_datasets()
                 return [
                     {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
                     for d in datasets
@@ -927,19 +932,21 @@ class CogneeClient:
                 return None
             return max(minimum, deadline - asyncio.get_running_loop().time())
 
-        pipelines = ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+        # Not code_graph_pipeline: code repositories are built under
+        # cognify_pipeline, and the server answers that deprecated name with the
+        # same cognify run, so asking for both would count one build twice.
+        pipelines = ["add_pipeline", "cognify_pipeline"]
+        hop = remaining()
+        visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
+        selected = (
+            visible
+            if not datasets
+            else [d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets]
+        )
+        if not selected:
+            return RecallState("none")
+
         if self.use_api:
-            hop = remaining()
-            visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
-            selected = (
-                visible
-                if not datasets
-                else [
-                    d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
-                ]
-            )
-            if not selected:
-                return RecallState("none")
             params = [("dataset", str(d["id"])) for d in selected]
             params.extend(("pipeline", pipeline) for pipeline in pipelines)
             response = await self.client.get(
@@ -951,20 +958,12 @@ class CogneeClient:
             response.raise_for_status()
             return classify_recall_state(response.json())
 
-        from cognee.modules.data.methods import get_authorized_existing_datasets
-        from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_progress
-        from cognee.modules.users.methods import get_default_user
-
-        user = await get_default_user()
-        selected = await get_authorized_existing_datasets(datasets, "read", user)
-        if not selected:
-            return RecallState("none")
-        ids = [dataset.id for dataset in selected]
-        progress = {str(dataset.id): {} for dataset in selected}
-        for pipeline in pipelines:
-            for dataset_id, run in (await get_pipeline_progress(ids, pipeline)).items():
-                progress[str(dataset_id)][pipeline] = run
-        return classify_recall_state(progress)
+        # Direct mode: the SDK reads the local store, or the remote instance
+        # when the server was started with a serve URL.
+        progress = await self.cognee.datasets.get_progress(
+            [UUID(d["id"]) for d in selected], pipelines
+        )
+        return classify_recall_state(_status_values(progress))
 
     async def recall(
         self,
@@ -998,23 +997,13 @@ class CogneeClient:
                 **(default_config or {}),
                 **(retriever_specific_config or {}),
             }
-        # Only for a call that sends no session of its own; decided before the
-        # dataset fallback below, which looks at the caller's session_id.
+        # Only for a call that sends no session of its own.
         fresh_session_id = None if session_id else _fresh_recall_session_id()
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/recall"
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
             if search_type:
                 payload["search_type"] = search_type.upper()
-            if not datasets and not session_id:
-                # A bare recall (no dataset and no session) targets the empty
-                # default dataset and 404s ("Recall prerequisites not met"). Fall
-                # back to every dataset the caller can see so an unscoped
-                # "what do you know?" recalls from real memory. A session-scoped
-                # recall is left untouched so it can search the session cache. A
-                # failure to list datasets (e.g. the cloud is unreachable) is left
-                # to propagate rather than silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
             if datasets:
                 payload["datasets"] = datasets
             if session_id or fresh_session_id:

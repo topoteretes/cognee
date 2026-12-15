@@ -201,7 +201,7 @@ This connector reads personal notes. Nothing is read until you construct a sourc
 - `.obsidian`, `.trash`, `.git` and every other hidden file or folder are never read. A symbolic
   link inside the vault is not followed.
 - dlt state stores the note ids, which are paths. dlt's staging database for the dataset
-  (`dlt_database_<dataset>`) holds the text of every note.
+  (`dlt_database_<dataset id>`) holds the text of every note.
 - Logs, errors and `cognee_sync_stats` carry counts, classes and paths relative to the vault,
   never an absolute path or note text.
 
