@@ -545,16 +545,8 @@ class CogneeClient:
             # API mode: Make HTTP request
             endpoint = f"{self.api_url}/api/v1/search"
             payload = {"query": query_text, "search_type": query_type.upper(), "top_k": top_k}
-            if not datasets:
-                # Cloud search with no dataset targets the (usually empty) default
-                # dataset and 404s with NoDataError. Default to every dataset the
-                # caller can see so an unscoped query ("what do you know?") searches
-                # real memory instead of nothing. Unauthorized/empty datasets are
-                # filtered server-side, so passing them all is safe. A failure to
-                # list datasets (e.g. the cloud is unreachable) is left to
-                # propagate: it means the search would fail anyway, and surfacing
-                # it beats silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
+            # Omitted scope is resolved by the server, including shared datasets.
+            # Converting its dataset list back to names loses owner-only resolution.
             if datasets:
                 payload["datasets"] = datasets
             if system_prompt:
@@ -1076,23 +1068,13 @@ class CogneeClient:
                 **(default_config or {}),
                 **(retriever_specific_config or {}),
             }
-        # Only for a call that sends no session of its own; decided before the
-        # dataset fallback below, which looks at the caller's session_id.
+        # Only for a call that sends no session of its own.
         fresh_session_id = None if session_id else _fresh_recall_session_id()
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/recall"
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
             if search_type:
                 payload["search_type"] = search_type.upper()
-            if not datasets and not session_id:
-                # A bare recall (no dataset and no session) targets the empty
-                # default dataset and 404s ("Recall prerequisites not met"). Fall
-                # back to every dataset the caller can see so an unscoped
-                # "what do you know?" recalls from real memory. A session-scoped
-                # recall is left untouched so it can search the session cache. A
-                # failure to list datasets (e.g. the cloud is unreachable) is left
-                # to propagate rather than silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
             if datasets:
                 payload["datasets"] = datasets
             if session_id or fresh_session_id:

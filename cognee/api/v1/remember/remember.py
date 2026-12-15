@@ -4,7 +4,7 @@ import os
 import time
 import warnings
 from contextlib import nullcontext
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Literal, Union
 from uuid import UUID
 
@@ -2226,21 +2226,29 @@ async def _remember_inner(
         materialize_root: _Path | None = None
         if normalized_uploads or skills_text:
             root = _skill_materialize_root(dataset.id)
-            root.mkdir(parents=True, exist_ok=True)
             materialize_root = root
 
             if normalized_uploads:
+                # Resolve only the parent so a symlink at the dataset folder is checked too.
+                base = root.parent.resolve() / root.name
+                # A rejected batch must not leave files for the next upload to ingest.
+                destinations = []
                 for upload in normalized_uploads:
                     rel_name = (
                         getattr(upload, "filename", None)
                         or getattr(upload, "name", None)
                         or "SKILL.md"
                     )
-                    # Defensive: reject absolute paths / traversal in client-sent names.
-                    safe_rel = _Path(rel_name).as_posix().lstrip("/")
-                    if ".." in _Path(safe_rel).parts:
-                        raise ValueError(f"Invalid skill filename: {rel_name}")
-                    dest = root / safe_rel
+                    # Recognize both separators and Windows drive prefixes on every host.
+                    rel = PureWindowsPath(rel_name)
+                    if rel.anchor or not rel.parts or ".." in rel.parts or ":" in str(rel):
+                        raise ValueError("Invalid skill filename")
+                    dest = base.joinpath(*rel.parts).resolve()
+                    if base not in dest.parents:
+                        raise ValueError("Invalid skill filename")
+                    destinations.append((upload, dest))
+
+                for upload, dest in destinations:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     # UploadFile.read() is async; plain file-like .read() is sync.
                     read_result = upload.read()

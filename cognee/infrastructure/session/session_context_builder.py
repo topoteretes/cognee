@@ -6,8 +6,10 @@ four-heading guidance block. It also houses the deterministic candidate applier 
 ``CandidateContextUpdate`` items into stored entries (validate -> confidence >= 0.75 -> normalize
 -> exact-dup-link-or-create, no LLM / no auto-delete).
 
-Public orchestration coroutines are fail-open so they can never block answer generation. Pure
-helpers are deliberately strict so tests catch malformed stored data and scoring mistakes.
+``build_active_context_block`` and the served-entry stamp it runs are fail-open so they can
+never block answer generation. The applier is not: a candidate it accepted is stored or the
+call raises, and its callers decide what a failed write means for them. Pure helpers are
+deliberately strict so tests catch malformed stored data and scoring mistakes.
 """
 
 from datetime import datetime, timezone
@@ -16,6 +18,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
+from cognee.exceptions import CogneeTransientError
 from cognee.infrastructure.session.session_context_models import (
     MAX_CONTEXT_CONTENT_CHARS,
     MIN_CANDIDATE_CONFIDENCE,
@@ -33,6 +36,14 @@ from cognee.shared.logging_utils import get_logger
 logger = get_logger()
 
 _AGENT_CANDIDATE_ADAPTER = TypeAdapter(AgentCandidateContextUpdateVariant)
+
+
+class SessionContextEntryNotStoredError(CogneeTransientError):
+    """The session cache did not store a context entry the applier accepted."""
+
+    def __init__(self, message: str):
+        super().__init__(message=message, name="SessionContextEntryNotStoredError")
+
 
 # Default budgets. Kept conservative so the rendered block never bloats the prompt.
 DEFAULT_PER_SECTION_CHAR_BUDGET = 400
@@ -446,7 +457,9 @@ async def _apply_single_candidate(
     an exact normalized-content match within the same (profile, section). ``source_id`` is the
     evidence linked on the entry — a feedback id for qa, a trace id for agent — or a list of
     such ids (a coding failure candidate links every errored trace of its turn).
-    Raises on store errors; the caller wraps this so one failure never aborts the batch.
+    Raises ``SessionContextEntryNotStoredError`` when the write is not stored: the manager
+    answers a failed write, and a link to an entry that is gone, with ``False``, and an id
+    returned for an entry that is not there would let the caller's watermark pass a lost lesson.
     """
     context_profile = getattr(candidate, "context_profile", ContextProfile.QA.value)
     section = candidate.section
@@ -507,12 +520,17 @@ async def _apply_single_candidate(
         if qa_id and qa_id not in qa_ids:
             merge["source_qa_ids"] = [*qa_ids, qa_id]
         if merge:
-            await session_manager.update_session_context_entry(
+            linked = await session_manager.update_session_context_entry(
                 user_id=user_id,
                 session_id=session_id,
                 entry_id=entry_id,
                 merge=merge,
             )
+            if not linked:
+                raise SessionContextEntryNotStoredError(
+                    f"Could not link a source to context entry {entry_id} on session "
+                    f"{session_id}: the entry is gone or the session cache did not store the write"
+                )
         return entry_id
 
     # Novel content: create a new active entry under this profile/section.
@@ -532,11 +550,16 @@ async def _apply_single_candidate(
         source_qa_ids=[qa_id] if qa_id else [],
         kind="context",
     )
-    await session_manager.create_session_context_entry(
+    written = await session_manager.create_session_context_entry(
         user_id=user_id,
         session_id=session_id,
         entry_dump=new_entry.model_dump(),
     )
+    if not written:
+        raise SessionContextEntryNotStoredError(
+            f"Could not store a context entry on session {session_id}: "
+            "the session cache did not store the write"
+        )
     return new_entry.id
 
 
@@ -570,32 +593,32 @@ async def apply_candidate_updates(
     For each candidate: validate section/content/length for its profile, require
     confidence >= 0.75, normalize, then either link to an exact duplicate (append ``source_id``
     to its source list) or create a new entry. ``source_id`` is a feedback id for qa candidates
-    and a trace id for agent candidates. No LLM, no fuzzy matching, no auto-delete. Each
-    candidate is wrapped so one failure never raises; the whole call is fail-open and returns
-    ``[]`` on outer failure.
+    and a trace id for agent candidates. No LLM, no fuzzy matching, no auto-delete.
 
-    Returns the list of touched/created entry ids.
+    Returns the ids of the entries touched or created. A candidate the gate rejects is
+    skipped, and a candidate dict that fails schema validation raises at once. A candidate the
+    session cache does not store does not stop the others: every candidate is tried, then the
+    first ``SessionContextEntryNotStoredError`` is raised, so a caller that seals a watermark
+    after this call never seals over a lost lesson.
     """
     touched: list[str] = []
-    try:
-        for candidate in candidates or []:
-            try:
-                model = _coerce_candidate_model(candidate)
-                entry_id = await _apply_single_candidate(
-                    session_manager=session_manager,
-                    user_id=user_id,
-                    session_id=session_id,
-                    source_id=source_id,
-                    candidate=model,
-                    qa_id=qa_id,
-                )
-                if entry_id:
-                    touched.append(entry_id)
-            except Exception:
-                # Per-candidate fail-open: skip this candidate, keep going.
-                logger.debug("Skipping item after error in apply_candidate_updates", exc_info=True)
-                continue
-        return touched
-    except Exception:
-        logger.debug("Falling back after error in apply_candidate_updates", exc_info=True)
-        return touched
+    not_stored: SessionContextEntryNotStoredError | None = None
+    for candidate in candidates or []:
+        try:
+            entry_id = await _apply_single_candidate(
+                session_manager=session_manager,
+                user_id=user_id,
+                session_id=session_id,
+                source_id=source_id,
+                candidate=_coerce_candidate_model(candidate),
+                qa_id=qa_id,
+            )
+        except SessionContextEntryNotStoredError as error:
+            # A caller with no retry (an answered turn) keeps every candidate the cache stores.
+            not_stored = not_stored or error
+            continue
+        if entry_id:
+            touched.append(entry_id)
+    if not_stored:
+        raise not_stored
+    return touched
