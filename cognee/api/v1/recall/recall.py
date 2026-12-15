@@ -1312,11 +1312,17 @@ async def recall(
                             raise
                         span.set_attribute("cognee.recall.warmup_shortcircuit", True)
                         span.set_attribute("cognee.recall.warmup_state", STATE_NEVER_BUILT)
-                        lane = _graph_lane_without_memory(
-                            await _empty_graph_marker(error, recall_config),
-                            sources=sources,
-                            only_context=only_context,
-                            held_markers=held_markers,
+                        # An only_context caller gets no marker, so it does not pay
+                        # for the memory status read that builds one.
+                        lane = (
+                            []
+                            if only_context
+                            else _graph_lane_without_memory(
+                                await _empty_graph_marker(error, recall_config),
+                                sources=sources,
+                                only_context=only_context,
+                                held_markers=held_markers,
+                            )
                         )
                         logger.info(
                             "The search found every searched knowledge graph empty; "

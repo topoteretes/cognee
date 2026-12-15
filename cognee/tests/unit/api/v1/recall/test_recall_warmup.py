@@ -1170,6 +1170,42 @@ async def test_the_empty_graph_marker_says_wait_when_any_searched_dataset_builds
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sources", [["graph"], ["session", "graph"]])
+async def test_only_context_on_an_empty_graph_does_not_read_the_memory_status(
+    monkeypatch,
+    api_recall_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+    sources,
+):
+    """An only_context caller gets no marker, so recall never asks the memory
+    status for one; a failing status read cannot fail the per-prompt call."""
+    _use_config(monkeypatch, recall_config_mod)
+    _search_finds_no_memory(monkeypatch, [True])
+    status_reads = []
+
+    async def failing_status(dataset_ids):
+        status_reads.append(dataset_ids)
+        raise RuntimeError("relational read failed")
+
+    monkeypatch.setattr(api_recall_mod, "get_memory_status", failing_status)
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        auto_route=False,
+        only_context=True,
+        scope=sources,
+        user=_make_user(),
+    )
+
+    assert out == []
+    assert status_reads == []
+
+
 async def test_only_context_multi_source_on_an_empty_graph_gets_no_marker(
     monkeypatch,
     api_recall_mod,
