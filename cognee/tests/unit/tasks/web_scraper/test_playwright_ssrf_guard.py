@@ -390,6 +390,46 @@ async def test_see_other_redirect_after_post_is_fetched_with_get(fake_playwright
     ]
 
 
+class CountingStream(httpx.AsyncByteStream):
+    """A response body that records how much of it was read."""
+
+    def __init__(self, chunk: bytes, count: int):
+        self.chunk = chunk
+        self.count = count
+        self.read = 0
+
+    async def __aiter__(self):
+        for _ in range(self.count):
+            self.read += len(self.chunk)
+            yield self.chunk
+
+
+@pytest.mark.asyncio
+async def test_redirect_body_is_not_read():
+    # HTTPX reads every redirect's whole body when it follows redirects itself, so
+    # a large (or gzip-bomb) 302 body would get past max_bytes.
+    redirect_body = CountingStream(b"x" * 1024, 1024)
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/big-redirect":
+            return httpx.Response(302, headers={"location": f"{PUBLIC}/page"}, stream=redirect_body)
+        return httpx.Response(200, content=b"<p>public page</p>")
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(serve),
+        follow_redirects=True,
+        max_redirects=crawler_module.MAX_REDIRECTS,
+    )
+    request = FakeRequest(f"{PUBLIC}/big-redirect", True)
+
+    response, body = await crawler_module._fetch_for_browser(client, request, max_bytes=1024)
+
+    assert body == b"<p>public page</p>"
+    assert str(response.url) == f"{PUBLIC}/page"
+    assert [hop.status_code for hop in response.history] == [302]
+    assert redirect_body.read == 0
+
+
 @pytest.mark.asyncio
 async def test_browser_headers_are_forwarded_except_the_ones_httpx_sets(fake_playwright):
     await _crawler()._render_with_playwright(f"{PUBLIC}/page", js_wait=0)

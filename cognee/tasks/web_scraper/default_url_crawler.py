@@ -90,20 +90,42 @@ async def _fetch_for_browser(
 ) -> tuple[httpx.Response, bytes]:
     """Fetch a routed browser request through ``client``, following redirects.
 
-    Returns the final response and its decoded body.
+    Returns the final response and its decoded body. The response's ``history``
+    lists the redirects that led to it.
+
+    Redirects are followed here, one hop at a time, rather than by HTTPX: HTTPX
+    reads and decodes the whole body of every redirect before it moves on, with no
+    limit. Here a redirect is closed unread, so ``max_bytes`` bounds everything
+    read for the request.
 
     Raises:
         ValueError: if the decoded body is larger than ``max_bytes``. A partial
             body is never returned.
+        httpx.TooManyRedirects: after ``client.max_redirects`` redirects.
     """
     headers = {
         name: value
         for name, value in (await request.all_headers()).items()
         if name.lower() not in SKIPPED_REQUEST_HEADERS
     }
-    async with client.stream(
+    outgoing = client.build_request(
         request.method, request.url, headers=headers, content=request.post_data_buffer
-    ) as response:
+    )
+    redirects: list[httpx.Response] = []
+    while True:
+        response = await client.send(outgoing, stream=True, follow_redirects=False)
+        # HTTPX builds the next hop as it would itself (a 303, or a 301/302 after a
+        # POST, becomes a GET); it is None when the response is not a redirect.
+        if response.next_request is None:
+            break
+        await response.aclose()
+        redirects.append(response)
+        if len(redirects) > client.max_redirects:
+            raise httpx.TooManyRedirects(
+                "Exceeded maximum allowed redirects.", request=response.next_request
+            )
+        outgoing = response.next_request
+    try:
         chunks = []
         size = 0
         async for chunk in response.aiter_bytes():
@@ -111,6 +133,9 @@ async def _fetch_for_browser(
             if max_bytes is not None and size > max_bytes:
                 raise ValueError("Browser response exceeds max_browser_response_bytes")
             chunks.append(chunk)
+    finally:
+        await response.aclose()
+    response.history = redirects
     # Joined once: Playwright takes bytes (not a bytearray), so this is the only copy.
     return response, b"".join(chunks)
 
@@ -217,7 +242,9 @@ class DefaultUrlCrawler:
             browser_route_concurrency: Requests one Playwright page fetches at once
                 (defaults to ``concurrency``). The limit is per page. A request keeps
                 its slot until the browser has taken the body, so a page holds at
-                most this many bodies of up to ``max_browser_response_bytes`` each.
+                most this many bodies of up to ``max_browser_response_bytes`` each,
+                plus one more: the response to a redirected page navigation, kept
+                until the page is navigated to its final URL.
         """
         if max_browser_response_bytes is None:
             configured = os.getenv("WEB_SCRAPER_MAX_BROWSER_RESPONSE_BYTES")
@@ -623,7 +650,8 @@ class DefaultUrlCrawler:
                 await route.fulfill(**fulfillment)
                 return
             # The slot is held until the browser has taken the body, so at most
-            # browser_route_concurrency bodies of this page are in memory at once.
+            # browser_route_concurrency bodies of this page are in memory at once,
+            # plus the redirected navigation's response kept below.
             async with route_slots:
                 try:
                     response, body = await _fetch_for_browser(
@@ -647,7 +675,9 @@ class DefaultUrlCrawler:
                     # A response fulfilled onto the first URL would resolve the page's
                     # relative links and origin against it. Stop this navigation and
                     # navigate to the final URL, which is answered with this response.
+                    # It replaces any older pending response, which is dropped.
                     redirected_navigation = (str(response.url), fulfillment)
+                    follow_up = None
                     await route.abort("aborted")
                     return
                 await route.fulfill(**fulfillment)
@@ -699,9 +729,11 @@ class DefaultUrlCrawler:
                             follow_up = None
                             if redirected_navigation is None or time.monotonic() > deadline:
                                 break
-                            target, fulfillment = redirected_navigation
+                            # Moved, not copied: the body stays referenced only by
+                            # follow_up, which drops it once it is served.
+                            target = redirected_navigation[0]
+                            follow_up = (_navigation_key(target), redirected_navigation[1])
                             redirected_navigation = None
-                            follow_up = (_navigation_key(target), fulfillment)
                         content = await page.content()
                         logger.info(
                             f"Successfully rendered {url} with Playwright (size={len(content)} bytes)"
