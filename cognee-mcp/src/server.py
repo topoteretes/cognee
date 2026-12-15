@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from typing import Annotated, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import fastmcp
 import uvicorn
@@ -897,9 +897,8 @@ async def forget(
                 # Deleting only ever reaches the caller's own session; say so for
                 # one that is listed but belongs to someone else.
                 session = await cognee_client.get_session(session_id, last_n=0)
-                if session is not None and session.get("owned_by_caller") is False:
-                    text = _NOT_YOURS.format(session_id=session_id, action="deleted")
-                    return [types.TextContent(type="text", text=f"Error: {text}")]
+                if refusal := _write_refusal(session, session_id, "deleted"):
+                    return [types.TextContent(type="text", text=f"Error: {refusal}")]
                 if await cognee_client.delete_session(session_id):
                     text = (
                         f"Session '{session_id}' deleted: its turns, tool calls and "
@@ -1221,6 +1220,24 @@ _NOT_YOURS = (
     "Claude Code plugin's agent): it can be read with get_session but not {action} "
     "from here. Start your own session with create_session."
 )
+_OWNER_UNKNOWN = (
+    "Session '{session_id}' exists, but the server did not say whose it is, so it was "
+    "not {action}: a write to another user's or agent's session would silently start a "
+    "second session under the same id. Start a new session with create_session."
+)
+
+
+def _write_refusal(session: dict | None, session_id: str, action: str) -> str | None:
+    """Why the caller may not write to ``session``, or None when it may.
+
+    A write reaches only the caller's own session, so it goes ahead for a
+    session that does not exist yet (None) or is known to be the caller's.
+    One whose owner is unknown is refused like another identity's.
+    """
+    if session is None or session.get("owned_by_caller") is True:
+        return None
+    message = _NOT_YOURS if session.get("owned_by_caller") is False else _OWNER_UNKNOWN
+    return message.format(session_id=session_id, action=action)
 
 
 def _new_session_id() -> str:
@@ -1251,31 +1268,37 @@ def _unlisted_hint(*names: str) -> str:
 
 
 async def _dataset_names() -> dict[str, str]:
-    """Dataset id -> name, to show names next to ids; empty when unavailable."""
+    """Dataset id -> name, to show names next to ids; empty when unavailable.
+
+    For labels only. A decision that depends on a name reads the datasets
+    itself, so a failed read fails the call instead of skipping the check.
+    """
     try:
         datasets = await cognee_client.list_datasets()
     except Exception:
         logger.debug("Dataset names unavailable; showing ids only", exc_info=True)
         return {}
+    return _names_by_id(datasets)
+
+
+def _names_by_id(datasets: list[dict]) -> dict[str, str]:
     return {str(d["id"]): str(d.get("name") or "") for d in datasets if d.get("id")}
 
 
-async def _dataset_of_sessions(session_ids: list[str]):
+async def _dataset_of_sessions(session_ids: list[str]) -> tuple[UUID | None, str | None]:
     """The one dataset the caller's ``session_ids`` are bound to, as (UUID, None).
 
     (None, None) when none of them is bound yet; (None, reason) when one is not
-    the caller's or they are bound to different datasets.
+    known to be the caller's or they are bound to different datasets.
     """
-    from uuid import UUID
-
+    sessions = await asyncio.gather(
+        *(cognee_client.get_session(session_id, last_n=0) for session_id in session_ids)
+    )
     bound: set[str] = set()
-    for session_id in session_ids:
-        session = await cognee_client.get_session(session_id, last_n=0)
-        if session is None:
-            continue
-        if session.get("owned_by_caller") is False:
-            return None, _NOT_YOURS.format(session_id=session_id, action="improved")
-        if session.get("dataset_id"):
+    for session_id, session in zip(session_ids, sessions):
+        if refusal := _write_refusal(session, session_id, "improved"):
+            return None, refusal
+        if session and session.get("dataset_id"):
             bound.add(str(session["dataset_id"]))
     if len(bound) > 1:
         return None, (
@@ -1387,17 +1410,20 @@ async def remember_turn(
             # own session, so another identity's session with this id would be
             # silently forked; and a bound session takes the dataset it is bound to.
             session = await cognee_client.get_session(session_id, last_n=0)
-            if session is not None and session.get("owned_by_caller") is False:
-                text = _NOT_YOURS.format(session_id=session_id, action="continued")
-                return [types.TextContent(type="text", text=f"Error: {text}")]
+            if refusal := _write_refusal(session, session_id, "continued"):
+                return [types.TextContent(type="text", text=f"Error: {refusal}")]
             bound = (session or {}).get("dataset_id")
             if bound and dataset_name:
-                bound_name = (await _dataset_names()).get(str(bound))
-                if bound_name and bound_name != dataset_name:
+                # Read strictly: a failed read fails the call, and a dataset whose
+                # name cannot be confirmed is refused, never written to unchecked.
+                datasets = await cognee_client.list_datasets()
+                bound_name = _names_by_id(datasets).get(str(bound))
+                if bound_name != dataset_name:
+                    belongs_to = f"'{bound_name}'" if bound_name else f"with id {bound}"
                     text = (
-                        f"Error: session '{session_id}' belongs to dataset '{bound_name}', "
-                        f"not '{dataset_name}'. Omit dataset_name (or pass '{bound_name}') "
-                        "to add to it, or start a new session for the other dataset."
+                        f"Error: session '{session_id}' belongs to dataset {belongs_to}, "
+                        f"not '{dataset_name}'. Omit dataset_name to add to it, or start "
+                        "a new session for the other dataset."
                     )
                     return [types.TextContent(type="text", text=text)]
             result = await cognee_client.remember_turn(
@@ -1489,9 +1515,8 @@ async def add_feedback(
                         text=f"Error: no session '{session_id}'; nothing was saved.",
                     )
                 ]
-            if session.get("owned_by_caller") is False:
-                text = _NOT_YOURS.format(session_id=session_id, action="rated")
-                return [types.TextContent(type="text", text=f"Error: {text}")]
+            if refusal := _write_refusal(session, session_id, "rated"):
+                return [types.TextContent(type="text", text=f"Error: {refusal}")]
             result = await cognee_client.add_feedback(
                 session_id=session_id,
                 qa_id=qa_id,

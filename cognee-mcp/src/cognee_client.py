@@ -874,34 +874,14 @@ class CogneeClient:
                 # Session mode: POST a JSON QAEntry so the backend receives
                 # real text, not a multipart-file placeholder that triggers
                 # the _SESSION_PLACEHOLDER_PREFIXES skip in _add_to_session.
-                endpoint = f"{self.api_url}/api/v1/remember/entry"
-                payload = {
-                    "entry": {
-                        "type": "qa",
-                        "question": "",
-                        "answer": str(data),
-                        "context": "",
-                    },
-                    "dataset_name": dataset_name,
-                    "session_id": session_id,
-                }
-                if node_set:
-                    if await self._server_takes_entry_node_set() is False:
-                        raise ValueError(
-                            "This Cognee server does not support node_set on session "
-                            "entries and would store the entry untagged. Upgrade the "
-                            "server, or omit node_set."
-                        )
-                    payload["entry"]["node_set"] = list(node_set)
-                if not self_improvement:
-                    payload["self_improvement"] = False
-                response = await self.client.post(
-                    endpoint,
-                    json=payload,
-                    headers=self._get_headers(),
+                return await self._post_qa_entry(
+                    session_id=session_id,
+                    question="",
+                    answer=str(data),
+                    dataset_name=dataset_name,
+                    node_set=node_set,
+                    self_improvement=self_improvement,
                 )
-                response.raise_for_status()
-                return response.json()
 
             endpoint = f"{self.api_url}/api/v1/remember"
             files = self._build_upload(data, filename, content_base64)
@@ -1252,16 +1232,77 @@ class CogneeClient:
         remote = self._serve_connection()
         if remote is None:
             return None
-        # follow_redirects as in API mode; trust_env as the SDK's own client does.
-        async with httpx.AsyncClient(follow_redirects=True, trust_env=True) as client:
-            return await client.request(
-                method,
-                f"{str(remote.service_url).rstrip('/')}{path}",
-                json=json_body,
-                params=params,
-                headers={"X-Api-Key": remote.api_key},
-                timeout=timeout,
-            )
+        return await self._serve_http_client().request(
+            method,
+            f"{str(remote.service_url).rstrip('/')}{path}",
+            json=json_body,
+            params=params,
+            headers={"X-Api-Key": remote.api_key},
+            timeout=timeout,
+        )
+
+    def _serve_http_client(self) -> httpx.AsyncClient:
+        """The one HTTP client for requests to the serve connection, closed by ``close()``.
+
+        Made on first use, not in ``__init__``: only direct mode under
+        ``cognee.serve()`` needs it. The URL and key go on each request, so a
+        new serve connection reuses it.
+        """
+        client = self.__dict__.get("_serve_http")
+        if client is None:
+            # follow_redirects as in API mode; trust_env as the SDK's own client does.
+            client = httpx.AsyncClient(follow_redirects=True, trust_env=True)
+            self.__dict__["_serve_http"] = client
+        return client
+
+    async def _post_qa_entry(
+        self,
+        *,
+        session_id: str,
+        question: str,
+        answer: str,
+        context: str = "",
+        dataset_name: str,
+        dataset_id: str | None = None,
+        node_set: list[str] | None = None,
+        self_improvement: bool = True,
+    ) -> dict[str, Any]:
+        """POST one typed QA entry to /api/v1/remember/entry (API mode).
+
+        The one place that builds the entry's wire format, for ``remember``
+        with a session and for ``remember_turn``. Returns the server's reply.
+        """
+        entry: dict[str, Any] = {
+            "type": "qa",
+            "question": question,
+            "answer": answer,
+            "context": context,
+        }
+        if node_set:
+            if await self._server_takes_entry_node_set() is False:
+                raise ValueError(
+                    "This Cognee server does not support node_set on session "
+                    "entries and would store the entry untagged. Upgrade the "
+                    "server, or omit node_set."
+                )
+            entry["node_set"] = list(node_set)
+        payload: dict[str, Any] = {
+            "entry": entry,
+            "dataset_name": dataset_name,
+            "session_id": session_id,
+        }
+        if dataset_id:
+            payload["dataset_id"] = str(dataset_id)
+        if not self_improvement:
+            payload["self_improvement"] = False
+        response = await self._service_request(
+            "POST",
+            "/api/v1/remember/entry",
+            json_body=payload,
+            timeout=SESSION_WRITE_TIMEOUT_SECONDS,
+        )
+        _raise_for_status(response, "Storing the session entry")
+        return self._json_or_success(response)
 
     async def remember_turn(
         self,
@@ -1284,35 +1325,15 @@ class CogneeClient:
         session's node set like ``remember``'s does.
         """
         if self.use_api:
-            entry: dict[str, Any] = {
-                "type": "qa",
-                "question": question,
-                "answer": answer,
-                "context": context or "",
-            }
-            if node_set:
-                if await self._server_takes_entry_node_set() is False:
-                    raise ValueError(
-                        "This Cognee server does not support node_set on session "
-                        "entries and would store the turn untagged. Upgrade the "
-                        "server, or omit node_set."
-                    )
-                entry["node_set"] = list(node_set)
-            payload: dict[str, Any] = {
-                "entry": entry,
-                "dataset_name": dataset_name,
-                "session_id": session_id,
-            }
-            if dataset_id:
-                payload["dataset_id"] = str(dataset_id)
-            response = await self._service_request(
-                "POST",
-                "/api/v1/remember/entry",
-                json_body=payload,
-                timeout=SESSION_WRITE_TIMEOUT_SECONDS,
+            result = await self._post_qa_entry(
+                session_id=session_id,
+                question=question,
+                answer=answer,
+                context=context or "",
+                dataset_name=dataset_name,
+                dataset_id=dataset_id,
+                node_set=node_set,
             )
-            _raise_for_status(response, "Storing the turn")
-            result = self._json_or_success(response)
         else:
             # The SDK sends a typed entry to the remote instance under serve().
             from cognee.memory import QAEntry
@@ -1392,24 +1413,17 @@ class CogneeClient:
     ) -> dict[str, Any]:
         """Rate one answer of the caller's session (1 worst, 5 best).
 
-        Returns ``updated`` (False when the session has no such answer, or is
-        not the caller's) and the server's ``error`` text. ``dataset_id`` is
-        the session's dataset when the caller has just looked the session up;
-        without it, API and serve mode look it up first, because a feedback
-        entry for a session the server does not know still binds that session
-        to a dataset (creating main_dataset if needed) before finding no answer.
+        Returns ``updated`` (False when the session has no such answer) and the
+        server's ``error`` text. Look the session up with ``get_session`` first
+        and call this only for an existing session of the caller's, passing its
+        ``dataset_id``: in API and serve mode a feedback entry for a session the
+        server does not know still binds that session to a dataset (creating
+        main_dataset if needed) before finding no answer.
         """
         # "" rather than None: cognee reads None as "keep the stored text", and a
         # new rating should not keep the comment of the one it replaces.
         feedback_text = comment or ""
         if self.use_api or self._serve_connection() is not None:
-            if not dataset_id:
-                session = await self.get_session(session_id, last_n=0)
-                if session is None:
-                    return {"updated": False, "error": f"no session '{session_id}'"}
-                if session.get("owned_by_caller") is False:
-                    return {"updated": False, "error": "the session is not the caller's own"}
-                dataset_id = session.get("dataset_id")
             payload: dict[str, Any] = {
                 "entry": {
                     "type": "feedback",
@@ -1518,8 +1532,17 @@ class CogneeClient:
         not written to; None when the caller's id cannot be told). An API also
         returns ``label``, ``msg_count`` and ``tool_calls``, and at most the last
         20 turns.
+
+        ``last_n=0`` is the lookup the write tools make before a write: it asks
+        for the session record only (``include_entries=false``), so the server
+        does not read the session's turns. A server without that parameter
+        ignores it and sends them anyway.
         """
-        response = await self._service_request("GET", _session_path(session_id))
+        response = await self._service_request(
+            "GET",
+            _session_path(session_id),
+            params=None if last_n > 0 else [("include_entries", "false")],
+        )
         if response is not None:
             if _is_missing_route(response):
                 raise CogneeRequestError(
@@ -1540,6 +1563,9 @@ class CogneeClient:
                 entries = record.get(key)
                 if isinstance(entries, list):
                     record[key] = entries[-last_n:] if last_n > 0 else []
+            if isinstance(record.get("owned_by_caller"), bool):
+                return record  # the server compared the session's user with the caller
+            # A server older than owned_by_caller: compare the ids here.
             return self._mark_owner(record, await self.caller_user_id())
 
         from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
@@ -1554,16 +1580,14 @@ class CogneeClient:
                 user = await get_default_user()
             except (DatabaseNotCreatedError, UserNotFoundError):
                 return None
-            # The caller's own session first: the same id may also exist under an
-            # agent of the caller's, and writes only ever reach the caller's own.
-            row = await get_session_row(session_id=session_id, user_id=user.id)
-            if row is None:
-                row = await get_session_row(
-                    session_id=session_id,
-                    user_id=user.id,
-                    user_ids=await get_visible_user_ids(user.id),
-                    permitted_dataset_ids=await get_permitted_dataset_ids(user.id),
-                )
+            # The same id may also exist under an agent of the caller's;
+            # get_session_row returns the caller's own session when there is one.
+            row = await get_session_row(
+                session_id=session_id,
+                user_id=user.id,
+                user_ids=await get_visible_user_ids(user.id),
+                permitted_dataset_ids=await get_permitted_dataset_ids(user.id),
+            )
             if row is None:
                 return None
             # Read under the session's owner, as the sessions API does: the cache
@@ -1623,6 +1647,9 @@ class CogneeClient:
             return bool(await self.cognee.session.delete_session(session_id))
 
     async def close(self):
-        """Close the HTTP client if in API mode."""
+        """Close the HTTP clients: API mode's, and the serve connection's if one was made."""
         if self.use_api and hasattr(self, "client"):
             await self.client.aclose()
+        serve_http = self.__dict__.pop("_serve_http", None)
+        if serve_http is not None:
+            await serve_http.aclose()

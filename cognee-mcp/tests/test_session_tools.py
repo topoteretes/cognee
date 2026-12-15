@@ -11,6 +11,7 @@ one dataset by its first write, and session reads show sessions the caller can
 see but does not own (its agents', shared datasets'), which writes never reach.
 """
 
+import asyncio
 import importlib
 import json
 import sys
@@ -63,6 +64,13 @@ def session_record(**overrides) -> dict:
         "traces": [],
     }
     record.update(overrides)
+    return record
+
+
+def old_server_record(**overrides) -> dict:
+    """A session as a server older than ``owned_by_caller`` sends it."""
+    record = session_record(**overrides)
+    del record["owned_by_caller"]
     return record
 
 
@@ -652,6 +660,79 @@ async def test_session_tools_report_client_failures(fake):
         assert text_of(result).startswith("Error:") and "tenant unreachable" in text_of(result)
 
 
+# --- a session whose owner is unknown, and a dataset that cannot be checked -----------
+
+
+@pytest.mark.asyncio
+async def test_writes_are_refused_when_the_sessions_owner_is_unknown(fake):
+    """An older server with no /users/me cannot say whose the session is. A write
+    then is refused, not let through: it could fork another identity's session."""
+    fake.sessions["s"] = session_record(session_id="s", owned_by_caller=None)
+
+    results = [
+        await server.remember_turn(session_id="s", question="q", answer="a"),
+        await server.add_feedback(session_id="s", qa_id=QA_ID, score=5),
+        await server.forget(session_id="s"),
+        await server.improve(session_ids="s"),
+    ]
+
+    for result in results:
+        text = text_of(result)
+        assert text.startswith("Error: Session 's' exists, but the server did not say whose")
+    assert set(fake.names()) == {"get_session"}
+
+
+@pytest.mark.asyncio
+async def test_remember_turn_does_not_skip_the_dataset_check_when_datasets_are_unreadable(fake):
+    fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
+
+    async def broken(**kwargs):
+        raise RuntimeError("datasets endpoint down")
+
+    fake.list_datasets = broken
+    text = text_of(
+        await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="x")
+    )
+    assert text.startswith("Error:") and "datasets endpoint down" in text
+    assert "remember_turn" not in fake.names()
+
+
+@pytest.mark.asyncio
+async def test_remember_turn_refuses_a_named_dataset_it_cannot_match_to_the_session(fake):
+    """The session's dataset is not among the listed ones, so its name is unknown."""
+    fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
+    fake.datasets = [{"id": DATASET_ID, "name": "cursor_memory"}]
+
+    text = text_of(
+        await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="x")
+    )
+    assert text.startswith(
+        f"Error: session 's' belongs to dataset with id {OTHER_DATASET_ID}, not 'x'"
+    )
+    assert "remember_turn" not in fake.names()
+
+
+@pytest.mark.asyncio
+async def test_improve_looks_its_sessions_up_concurrently(fake):
+    """Every lookup is in flight before any of them answers."""
+    ids = ["s1", "s2", "s3"]
+    in_flight = []
+    all_started = asyncio.Event()
+
+    async def lookup(session_id, **kwargs):
+        in_flight.append(session_id)
+        if len(in_flight) == len(ids):
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=5)
+        return session_record(session_id=session_id)
+
+    fake.get_session = lookup
+    await server.improve(session_ids=",".join(ids))
+
+    assert sorted(in_flight) == ids
+    assert fake.call("improve")["dataset_id"] == UUID(DATASET_ID)
+
+
 # --- formatters ----------------------------------------------------------------------
 
 
@@ -805,7 +886,8 @@ async def test_api_errors_are_http_status_errors_carrying_the_servers_reason():
     assert isinstance(raised.value, CogneeRequestError)
     assert raised.value.status_code == 409 == raised.value.response.status_code
     assert str(raised.value) == (
-        "Storing the turn failed (HTTP 409): session_node_set_conflict: start a new session"
+        "Storing the session entry failed (HTTP 409): "
+        "session_node_set_conflict: start a new session"
     )
 
 
@@ -824,13 +906,47 @@ async def test_api_validation_errors_are_rendered_on_one_line():
 
 
 @pytest.mark.asyncio
-async def test_api_get_session_marks_ownership_with_one_users_me_lookup():
+async def test_api_get_session_takes_ownership_from_the_server():
+    """A server that says whose the session is needs no /users/me lookup."""
+    requests = []
+
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=session_record(user_id=AGENT_ID, owned_by_caller=False))
+
+    client = api_client(handler)
+    assert (await client.get_session("s"))["owned_by_caller"] is False
+    await client.close()
+
+    assert [r.url.path for r in requests] == ["/api/v1/sessions/s"]
+
+
+@pytest.mark.asyncio
+async def test_api_the_lookup_before_a_write_asks_for_the_record_only():
+    """last_n=0 is the write tools' lookup: the server must not read the turns."""
+    requests = []
+
+    async def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=session_record())
+
+    client = api_client(handler)
+    await client.get_session("s", last_n=0)
+    await client.get_session("s", last_n=3)
+    await client.close()
+
+    assert dict(requests[0].url.params) == {"include_entries": "false"}
+    assert dict(requests[1].url.params) == {}
+
+
+@pytest.mark.asyncio
+async def test_api_get_session_marks_ownership_with_one_users_me_lookup_on_an_older_server():
     requests = []
     owner = {"value": CALLER_ID}
 
     async def handler(request):
         requests.append(request)
-        return me(request) or httpx.Response(200, json=session_record(user_id=owner["value"]))
+        return me(request) or httpx.Response(200, json=old_server_record(user_id=owner["value"]))
 
     client = api_client(handler)
     assert (await client.get_session("s"))["owned_by_caller"] is True
@@ -846,7 +962,7 @@ async def test_api_ownership_is_unknown_when_the_caller_cannot_be_told():
     async def handler(request):
         if request.url.path == "/api/v1/users/me":
             return httpx.Response(500, json={"detail": "boom"})
-        return httpx.Response(200, json=session_record())
+        return httpx.Response(200, json=old_server_record())
 
     client = api_client(handler)
     assert (await client.get_session("s"))["owned_by_caller"] is None
@@ -854,65 +970,32 @@ async def test_api_ownership_is_unknown_when_the_caller_cannot_be_told():
 
 
 @pytest.mark.asyncio
-async def test_api_add_feedback_looks_the_session_up_unless_its_dataset_is_given():
+async def test_api_add_feedback_posts_a_feedback_entry_without_a_lookup_of_its_own():
+    """The tool has already looked the session up; the client only writes."""
     requests = []
+    answer = {"json": {"status": "session_stored", "entry_id": QA_ID}}
 
     async def handler(request):
         requests.append(request)
-        if response := me(request):
-            return response
-        if request.method == "GET":
-            return httpx.Response(200, json=session_record(dataset_id=DATASET_ID))
-        return httpx.Response(200, json={"status": "session_stored", "entry_id": QA_ID})
+        return httpx.Response(200, json=answer["json"])
 
     client = api_client(handler)
-    result = await client.add_feedback(session_id="s 1", qa_id=QA_ID, score=1)
-    assert [r.method for r in requests if r.url.path != "/api/v1/users/me"] == ["GET", "POST"]
-    assert requests[0].url.raw_path == b"/api/v1/sessions/s%201"
-    assert body(requests[-1]) == {
+    result = await client.add_feedback(
+        session_id="s 1", qa_id=QA_ID, score=1, dataset_id=DATASET_ID
+    )
+    assert [(r.method, r.url.path) for r in requests] == [("POST", "/api/v1/remember/entry")]
+    assert body(requests[0]) == {
         "entry": {"type": "feedback", "qa_id": QA_ID, "feedback_text": "", "feedback_score": 1},
         "session_id": "s 1",
         "dataset_id": DATASET_ID,
     }
     assert result == {"updated": True, "error": None}
 
-    requests.clear()
-    await client.add_feedback(
-        session_id="s", qa_id=QA_ID, score=4, comment="good", dataset_id=OTHER_DATASET_ID
-    )
-    await client.close()
-    assert [r.method for r in requests] == ["POST"]
-    assert body(requests[0])["dataset_id"] == OTHER_DATASET_ID
-    assert body(requests[0])["entry"]["feedback_text"] == "good"
+    await client.add_feedback(session_id="s", qa_id=QA_ID, score=4, comment="good")
+    assert "dataset_id" not in body(requests[-1])
+    assert body(requests[-1])["entry"]["feedback_text"] == "good"
 
-
-@pytest.mark.asyncio
-async def test_api_add_feedback_writes_nothing_for_an_unknown_or_foreign_session():
-    requests = []
-    state = {"session": None}
-
-    async def handler(request):
-        requests.append(request)
-        if response := me(request):
-            return response
-        if request.method == "GET":
-            if state["session"] is None:
-                return httpx.Response(404, json={"detail": "session not found"})
-            return httpx.Response(200, json=state["session"])
-        return httpx.Response(
-            200, json={"status": "errored", "error": f"add_feedback: QA {QA_ID} not found"}
-        )
-
-    client = api_client(handler)
-    assert await client.add_feedback(session_id="s", qa_id=QA_ID, score=5) == {
-        "updated": False,
-        "error": "no session 's'",
-    }
-    state["session"] = session_record(user_id=AGENT_ID)
-    assert (await client.add_feedback(session_id="s", qa_id=QA_ID, score=5))["updated"] is False
-    assert "POST" not in [r.method for r in requests]
-
-    state["session"] = session_record()
+    answer["json"] = {"status": "errored", "error": f"add_feedback: QA {QA_ID} not found"}
     result = await client.add_feedback(session_id="s", qa_id=QA_ID, score=5, comment="great")
     await client.close()
     assert result == {"updated": False, "error": f"add_feedback: QA {QA_ID} not found"}
@@ -1203,7 +1286,7 @@ class FakeSessionManager:
 
 
 @pytest.mark.asyncio
-async def test_local_get_session_prefers_the_callers_own_row(no_serve, local_user, monkeypatch):
+async def test_local_get_session_reads_the_callers_own_session(no_serve, local_user, monkeypatch):
     manager_module = importlib.import_module("cognee.infrastructure.session.get_session_manager")
     from cognee.modules.session_lifecycle import metrics
 
@@ -1220,7 +1303,7 @@ async def test_local_get_session_prefers_the_callers_own_row(no_serve, local_use
     assert record["owned_by_caller"] is True
     assert record["qas"] == [{"qa_id": QA_ID, "question": "q"}]
     assert record["traces"] == [{"origin_function": "Bash", "status": "success"}]
-    get_row.assert_awaited_once_with(session_id="s", user_id=local_user.id)
+    get_row.assert_awaited_once()  # the row lookup itself prefers the caller's own row
     assert manager.reads[0] == (
         "qas",
         {"user_id": CALLER_ID, "session_id": "s", "last_n": 3, "formatted": False},
@@ -1237,7 +1320,7 @@ async def test_local_get_session_reads_an_agents_session_under_its_owner(
     agents = SimpleNamespace(
         user_id=UUID(AGENT_ID), to_dict=lambda: {"session_id": "s", "user_id": AGENT_ID}
     )
-    get_row = AsyncMock(side_effect=[None, agents])
+    get_row = AsyncMock(return_value=agents)
     monkeypatch.setattr(metrics, "get_session_row", get_row)
     manager = FakeSessionManager()
     monkeypatch.setattr(manager_module, "get_session_manager", lambda: manager)
@@ -1247,18 +1330,17 @@ async def test_local_get_session_reads_an_agents_session_under_its_owner(
     assert record["owned_by_caller"] is False
     assert record["qas"] == [] and record["traces"] == []
     assert manager.reads == []  # last_n=0 reads no turns
-    assert get_row.await_args_list[1].kwargs == {
+    assert get_row.await_args.kwargs == {
         "session_id": "s",
         "user_id": local_user.id,
         "user_ids": [local_user.id, UUID(AGENT_ID)],
         "permitted_dataset_ids": [UUID(DATASET_ID)],
     }
 
-    get_row.side_effect = [None, agents]
     await local_client().get_session("s", last_n=2)
     assert manager.reads[0][1]["user_id"] == AGENT_ID  # the cache is keyed by the owner
 
-    get_row.side_effect = [None, None]
+    get_row.return_value = None
     assert await local_client().get_session("missing") is None
 
 
@@ -1286,11 +1368,13 @@ async def test_serve_mode_sends_session_calls_to_the_remote_instance(monkeypatch
         return httpx.Response(200, json={"status": "session_stored", "entry_id": QA_ID})
 
     real_async_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        client_module.httpx,
-        "AsyncClient",
-        lambda **kwargs: real_async_client(transport=httpx.MockTransport(handler), **kwargs),
-    )
+    made = []
+
+    def make_client(**kwargs):
+        made.append(real_async_client(transport=httpx.MockTransport(handler), **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", make_client)
     session_api = SimpleNamespace(
         add_feedback=AsyncMock(), delete_session=AsyncMock(), get_session=AsyncMock()
     )
@@ -1306,10 +1390,14 @@ async def test_serve_mode_sends_session_calls_to_the_remote_instance(monkeypatch
     assert [(r.method, r.url.path) for r in requests if r.url.path != "/api/v1/users/me"] == [
         ("GET", "/api/v1/sessions"),
         ("GET", "/api/v1/sessions/s"),
-        ("GET", "/api/v1/sessions/s"),
         ("POST", "/api/v1/remember/entry"),
         ("DELETE", "/api/v1/sessions/s"),
     ]
     session_api.add_feedback.assert_not_awaited()
     session_api.delete_session.assert_not_awaited()
     session_api.get_session.assert_not_awaited()
+
+    # One connection for all of them, closed with the client.
+    assert len(made) == 1 and not made[0].is_closed
+    await client.close()
+    assert made[0].is_closed
