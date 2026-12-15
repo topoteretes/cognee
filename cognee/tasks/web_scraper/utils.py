@@ -11,6 +11,7 @@ import httpx
 
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.web_scraper.ssrf_protection import (
+    SSRFProtectionError,
     require_http_requests_allowed,
     validate_outbound_url,
 )
@@ -22,16 +23,33 @@ from .default_url_crawler import DefaultUrlCrawler
 logger = get_logger(__name__)
 
 
-async def _validate_urls(url_list: list[str]) -> None:
-    """Pre-flight SSRF check for provider-backed fetches.
+async def _filter_outbound_urls(url_list: list[str]) -> list[str]:
+    """Pre-flight SSRF check for provider-backed fetches; returns the URLs that may be sent.
 
     Tavily and Keenable resolve and fetch URLs on their own side, so this does not
-    pin DNS resolution; it rejects URLs that are obviously non-public before they
-    are handed to a third party. Duplicate URLs are validated once, and lookups run
-    concurrently. Any invalid URL rejects the whole batch before dispatch.
+    pin DNS resolution; it drops URLs that are obviously non-public before they are
+    handed to a third party. Like the default crawler, a blocked URL is skipped with
+    a warning instead of failing the whole batch. Duplicate URLs are checked (and
+    returned) once, and lookups run concurrently.
+
+    Raises:
+        SSRFProtectionError: if outbound HTTP requests are disabled altogether.
     """
+    require_http_requests_allowed()
     unique_urls = list(dict.fromkeys(url_list))
-    await asyncio.gather(*(validate_outbound_url(url) for url in unique_urls))
+    outcomes = await asyncio.gather(
+        *(validate_outbound_url(url) for url in unique_urls), return_exceptions=True
+    )
+
+    allowed_urls = []
+    for position, (url, outcome) in enumerate(zip(unique_urls, outcomes), start=1):
+        if isinstance(outcome, SSRFProtectionError):
+            logger.warning("Skipping URL %d of %d: %s", position, len(unique_urls), outcome)
+        elif isinstance(outcome, BaseException):
+            raise outcome
+        else:
+            allowed_urls.append(url)
+    return allowed_urls
 
 
 async def fetch_page_content(
@@ -142,15 +160,20 @@ async def fetch_with_tavily(
 
     Returns:
         Dict[str, str]: A dictionary mapping each URL to its raw content as a string.
+            URLs that fail SSRF validation are skipped with a warning.
 
     Raises:
+        SSRFProtectionError: If outbound HTTP requests are disabled.
         ImportError: If tavily-python is not installed.
         Exception: If the Tavily API request fails.
     """
     tavily_config = tavily_config or TavilyConfig()
     url_list = [urls] if isinstance(urls, str) else urls
 
-    await _validate_urls(url_list)
+    url_list = await _filter_outbound_urls(url_list)
+    if not url_list:
+        logger.warning("No URLs left to send to Tavily after SSRF validation")
+        return {}
 
     try:
         from tavily import AsyncTavilyClient
@@ -173,7 +196,7 @@ async def fetch_with_tavily(
 
     logger.info(f"Sending extract request to Tavily API for {len(url_list)} URL(s)")
     results = await client.extract(
-        urls,
+        url_list,
         format="text",
         extract_depth=extract_depth,
         timeout=timeout,
@@ -209,15 +232,20 @@ async def fetch_with_keenable(
 
     Returns:
         Dict[str, str]: A dictionary mapping each requested URL to its extracted
-            content. URLs that fail to fetch are omitted with a warning.
+            content. URLs that fail SSRF validation or fail to fetch are omitted
+            with a warning.
 
     Raises:
+        SSRFProtectionError: If outbound HTTP requests are disabled.
         Exception: If every requested URL fails to fetch (e.g., invalid API key).
     """
     keenable_config = keenable_config or KeenableConfig()
     url_list = [urls] if isinstance(urls, str) else urls
 
-    await _validate_urls(url_list)
+    url_list = await _filter_outbound_urls(url_list)
+    if not url_list:
+        logger.warning("No URLs left to send to Keenable after SSRF validation")
+        return {}
 
     headers = {}
     if keenable_config.api_key:
