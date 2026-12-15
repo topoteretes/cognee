@@ -466,6 +466,37 @@ def test_an_existing_dataset_with_an_empty_graph_answers_200(retry_client, only_
     assert [entry["status"] for entry in response.json()] == expected
 
 
+@pytest.mark.parametrize(
+    ("only_context", "expected"),
+    [
+        pytest.param(False, ["memory_warming_up"], id="graph-only-gets-the-marker"),
+        pytest.param(True, [], id="only-context-gets-no-items"),
+    ],
+)
+def test_a_user_with_no_dataset_and_an_empty_graph_answers_200(
+    retry_client, only_context, expected
+):
+    """CLO-1781: a fresh install has no dataset to name, and the plugins' first
+    only_context recall is exactly that call. It answers as one whose graphs are all
+    empty do."""
+    search_methods = importlib.import_module("cognee.modules.search.methods.search")
+    retry_client.script[SearchType.HYBRID_COMPLETION] = search_methods.NoSearchableMemoryError([])
+
+    response = retry_client.client.post(
+        "/api/v1/recall",
+        json={
+            "query": "what did we decide?",
+            "scope": "graph",
+            "searchType": "HYBRID_COMPLETION",
+            "onlyContext": only_context,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert retry_client.calls == [SearchType.HYBRID_COMPLETION]
+    assert [entry["status"] for entry in response.json()] == expected
+
+
 def test_session_first_scope_short_circuits_without_omitting_the_type(live_recall_client):
     """The short-circuit is reachable explicitly, so query_type need not carry it."""
     response = live_recall_client.post(

@@ -647,12 +647,18 @@ async def search_in_datasets_context(
                 try:
                     return await get_retriever_output(**retriever_kwargs)
                 except NoDataError as error:
-                    if not search_datasets:
-                        raise
                     # Every dataset reads the one shared graph, so its emptiness is
                     # each searched dataset's. This branch never widens, so the
                     # error is final here, as _collect_dataset_results would raise.
                     graph_is_empty = await (await get_graph_engine()).is_empty()
+                    if not search_datasets:
+                        # A fresh install, or every dataset deleted. Only an empty
+                        # graph is "no memory"; a populated one keeps the retriever's
+                        # own error, since low-level pipelines search it without any
+                        # dataset.
+                        if not graph_is_empty:
+                            raise
+                        raise NoSearchableMemoryError([]) from error
                     from cognee.modules.data.methods import count_datasets_data
 
                     # One query for all of them: an unscoped search names every
@@ -716,12 +722,22 @@ class NoSearchableMemoryError(NoDataError):
 
     Keeps the per-dataset errors, so a caller can tell knowledge graphs that are
     empty from a populated graph its retriever could not search without reading
-    the message. ``name`` stays ``NoDataError`` for the REST detail; recorders that
-    store the class name (operation rows, telemetry) see ``NoSearchableMemoryError``.
+    the message. ``dataset_errors`` is empty only when access control is off, the
+    user has no dataset and the shared graph is empty. ``name`` stays
+    ``NoDataError`` for the REST detail; recorders that store the class name
+    (operation rows, telemetry) see ``NoSearchableMemoryError``.
     """
 
     def __init__(self, dataset_errors: list[DatasetNoDataError]):
         self.dataset_errors = dataset_errors
+        if not dataset_errors:
+            super().__init__(
+                message=(
+                    "No searchable memory: there is no dataset to search; "
+                    "add data and run cognify before searching."
+                )
+            )
+            return
         if len(dataset_errors) == 1:
             only = dataset_errors[0]
             message = (

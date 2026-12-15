@@ -969,6 +969,58 @@ async def test_without_access_control_the_shared_graph_says_whether_it_is_empty(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("graph_is_empty", [True, False], ids=["empty-graph", "populated-graph"])
+async def test_without_access_control_and_without_datasets_only_an_empty_graph_is_no_memory(
+    monkeypatch, search_mod, graph_is_empty
+):
+    """A fresh install (or every dataset deleted) searches no dataset: an empty graph
+    is still no searchable memory, with no dataset to name, so recall can answer it
+    like any other empty graph. A populated graph keeps the retriever's own error,
+    because low-level pipelines search it without any dataset."""
+    import importlib
+    from contextlib import asynccontextmanager
+
+    from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+    @asynccontextmanager
+    async def dummy_context(*_args, **_kwargs):
+        yield
+
+    class _SharedGraph:
+        async def is_empty(self):
+            return graph_is_empty
+
+    async def dummy_get_graph_engine():
+        return _SharedGraph()
+
+    async def dummy_count_datasets_data(dataset_ids):
+        raise AssertionError("there is no dataset to count")
+
+    async def dummy_get_retriever_output(**kwargs):
+        raise _empty_graph_error() if graph_is_empty else NoDataError("no chunk collection")
+
+    data_methods = importlib.import_module("cognee.modules.data.methods")
+    monkeypatch.setattr(search_mod, "backend_access_control_enabled", lambda: False)
+    monkeypatch.setattr(search_mod, "set_database_global_context_variables", dummy_context)
+    monkeypatch.setattr(search_mod, "get_graph_engine", dummy_get_graph_engine)
+    monkeypatch.setattr(data_methods, "count_datasets_data", dummy_count_datasets_data)
+    monkeypatch.setattr(search_mod, "get_retriever_output", dummy_get_retriever_output)
+
+    with pytest.raises(NoDataError) as raised:
+        await _run_fan_out(search_mod, [])
+
+    assert raised.value.status_code == 404
+    assert raised.value.name == "NoDataError"
+    if graph_is_empty:
+        assert isinstance(raised.value, search_mod.NoSearchableMemoryError)
+        assert raised.value.dataset_errors == []
+        assert raised.value.every_graph_is_empty
+    else:
+        assert not isinstance(raised.value, search_mod.NoSearchableMemoryError)
+        assert raised.value.message == "no chunk collection"
+
+
+@pytest.mark.asyncio
 async def test_other_exceptions_still_fail_the_whole_search(monkeypatch, search_mod):
     """Only NoDataError is softened per dataset; anything else propagates as before."""
     ok = _make_dataset(name="ok")
