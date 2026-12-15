@@ -11,6 +11,16 @@ DISTILLATION_MODE=coding   # no IMPROVE_ prefix
 The mode is read once, with the rest of the improve settings (`get_improve_config()`, cached
 for the process), so the stage, the distillation and the per-trace hook always agree on it.
 
+The mode applies to every client of the server, not only to the one that asked for it.
+`GET /health` reports it, together with automatic feedback analysis, so a client that joins
+a shared server can tell its user how that server learns:
+
+```json
+"modes": {"distillation": "coding", "auto_feedback": false}
+```
+
+`distillation` is `coding` or `default`. A server older than this field leaves `modes` out.
+
 ## Why
 
 The default agent-context extraction runs while the agent works: every ten traces, over a
