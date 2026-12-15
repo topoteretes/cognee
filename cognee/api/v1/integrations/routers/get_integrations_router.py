@@ -38,7 +38,6 @@ generic ``{provider}`` routes so ``plugins`` is never captured as a
 provider name.
 """
 
-import asyncio
 import hmac
 import logging
 import secrets
@@ -63,6 +62,7 @@ from cognee.modules.agents.registry import (
     deactivate_agent_connection,
     register_agent_connection,
 )
+from cognee.modules.integrations.agent_identity import agent_email, plugin_agent_email
 from cognee.modules.integrations.background import spawn_background
 from cognee.modules.integrations.base import (
     SYNC_OPTIONS_KEY,
@@ -106,10 +106,19 @@ from cognee.modules.integrations.plugin_status import (
     coerce_provisioned_at,
     identity_plugin_statuses,
     legacy_plugin_statuses,
+    load_plugin_agents,
     merge_plugin_statuses,
     registry_plugin_statuses,
 )
-from cognee.modules.integrations.plugins import KNOWN_PLUGINS, get_plugin
+from cognee.modules.integrations.plugins import (
+    BUILTIN_PLUGINS,
+    CONNECTION_TYPE_PATTERN,
+    PLUGIN_KEY_MAX_LENGTH,
+    PLUGIN_KEY_PATTERN,
+    PLUGIN_LABEL_MAX_LENGTH,
+    default_connection_type,
+    is_plugin_key,
+)
 from cognee.modules.integrations.registry import get_integration, supported_integrations
 from cognee.modules.integrations.scheduled_sync import sync_scheduler_lifespan
 from cognee.modules.integrations.sync_policy import (
@@ -147,23 +156,6 @@ logger = logging.getLogger(__name__)
 def _as_set(selection: list[str] | None) -> frozenset[str] | None:
     """A selection compared without its order; ``None`` (everything) stays ``None``."""
     return None if selection is None else frozenset(selection)
-
-
-# How long a disconnect waits for its staging copy to be dropped before it answers and lets
-# the drop finish in the background. The drop takes the lock every dlt run in the process
-# holds, which another connection's backfill can keep for minutes; a drop that fails within
-# the wait is reported to the owner.
-STAGING_DROP_WAIT_SECONDS = 10
-
-
-# Plugin keys with a native AgentConnectionType; anything else registers as
-# a generic "sdk" connection in the agent-connection registry.
-_PLUGIN_CONNECTION_TYPES: dict[str, str] = {
-    "claude-code": "claude_code",
-    "opencode": "opencode",
-    "mcp": "mcp",
-    "api": "api",
-}
 
 
 class AuthorizeUrlDTO(OutDTO):
@@ -288,6 +280,18 @@ async def _connection_policy_dto(row: IntegrationSyncPolicy, credential) -> Sync
     return _sync_policy_dto(row, held_by=held_by)
 
 
+class PluginProvisionRequestDTO(InDTO):
+    """The plugin's self-description (SDK-646). Optional: older plugins send nothing.
+
+    ``connection_type`` defaults to the key with its ``-`` and ``.``
+    turned into ``_`` (a connection type is one ``[a-z0-9_]`` word), which
+    is what every integration declares.
+    """
+
+    label: str | None = Field(default=None, max_length=PLUGIN_LABEL_MAX_LENGTH)
+    connection_type: str | None = Field(default=None, pattern=CONNECTION_TYPE_PATTERN.pattern)
+
+
 class PluginProvisionDTO(OutDTO):
     plugin_key: str
     agent_id: UUID
@@ -331,6 +335,10 @@ class PluginStatusItemDTO(OutDTO):
     last_active_at: datetime | None = None
     session_count: int = 0
     source: str | None = None
+    # Display name the plugin declared when it provisioned, else the built-in
+    # card's, else none; and the connection type it declared, if any.
+    label: str | None = None
+    connection_type: str | None = None
 
 
 class IntegrationsStatusDTO(OutDTO):
@@ -392,11 +400,17 @@ async def _connected_credential_or_404(
     return credential
 
 
-def _plugin_or_404(plugin_key: str) -> dict:
-    try:
-        return get_plugin(plugin_key)
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"Unknown plugin: {plugin_key!r}")
+def _validate_plugin_key(plugin_key: str) -> None:
+    """A plugin names itself; the only check is the key grammar (SDK-646)."""
+    if not is_plugin_key(plugin_key):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Invalid plugin key {plugin_key!r}: a lowercase slug of letters and digits "
+                f"joined by '-', '.' or '_', at most {PLUGIN_KEY_MAX_LENGTH} characters "
+                f"({PLUGIN_KEY_PATTERN.pattern})."
+            ),
+        )
 
 
 def _plugin_session_name(plugin_key: str) -> str:
@@ -406,18 +420,33 @@ def _plugin_session_name(plugin_key: str) -> str:
 async def _find_plugin_agent(user: User, plugin_key: str) -> User | None:
     """Resolve the agent sub-user provisioned for ``(user, plugin_key)``.
 
-    ``create_agent`` derives the agent's internal email deterministically
-    (``<plugin_key>+<parent_id>@cognee.agent``), so matching on it among the
-    user's child agents is the lookup — no extra mapping table needed.
+    ``create_agent`` derives the agent's internal email deterministically, so
+    matching on it among the user's child agents is the lookup — no extra
+    mapping table needed. The tagged form this route mints
+    (``<plugin_key>+plugin.<parent_id>@cognee.agent``) wins. The plain form
+    (``<plugin_key>+<parent_id>@cognee.agent``) is what agents provisioned
+    before the tag carry, but also what a custom agent the user named after
+    a plugin carries, so it resolves only under a :data:`BUILTIN_PLUGINS`
+    key — the only keys that could provision back then — exactly as
+    :func:`cognee.modules.integrations.agent_identity.plugin_key_from_agent_email`
+    reads it. A custom agent named ``hermes-agent`` is never the plugin.
     """
-    internal_email = f"{plugin_key}+{user.id}@cognee.agent"
-    for agent in await list_agents(user.id):
-        if agent.user.email == internal_email:
+    agents = await list_agents(user.id)
+    tagged = plugin_agent_email(plugin_key, user.id)
+    for agent in agents:
+        if agent.user.email == tagged:
             return agent.user
+    if plugin_key in BUILTIN_PLUGINS:
+        legacy = agent_email(plugin_key, user.id)
+        for agent in agents:
+            if agent.user.email == legacy:
+                return agent.user
     return None
 
 
-async def _record_plugin_on_agent(agent_user_id: UUID, plugin_key: str) -> None:
+async def _record_plugin_on_agent(
+    agent_user_id: UUID, plugin_key: str, label: str | None, connection_type: str
+) -> None:
     """Mark the agent as a plugin identity in its principal configuration.
 
     Stored under the same ``AGENT_CONFIG_NAME`` blob the agent-connection
@@ -425,7 +454,9 @@ async def _record_plugin_on_agent(agent_user_id: UUID, plugin_key: str) -> None:
     ``provisioned_at`` sticks across re-provisions (another machine's key isn't a new
     install) — but only if it still parses as a datetime: the blob is
     agent-writable, so a tampered value is repaired here rather than
-    preserved.
+    preserved. The plugin's self-description (``label``, ``connection_type``)
+    is what the status page shows for it; each provision rewrites it, so an
+    updated plugin can rename itself.
     """
     all_configs = await get_principal_all_configuration(agent_user_id)
     existing_config = {}
@@ -445,7 +476,12 @@ async def _record_plugin_on_agent(agent_user_id: UUID, plugin_key: str) -> None:
         name=AGENT_CONFIG_NAME,
         configuration={
             **existing_config,
-            "plugin": {"key": plugin_key, "provisioned_at": provisioned_at},
+            "plugin": {
+                "key": plugin_key,
+                "provisioned_at": provisioned_at,
+                "label": label,
+                "connection_type": connection_type,
+            },
         },
     )
 
@@ -546,25 +582,6 @@ def _start_authorization(provider: str, user: User) -> tuple[str, str]:
             status_code=503,
             detail=f"{provider} integration is not configured on this server.",
         )
-
-
-async def _drop_staging_copy(provider: str, dataset_name: str, drop_dlt_dataset) -> None:
-    """Drop the staging copy, waiting at most ``STAGING_DROP_WAIT_SECONDS``.
-
-    A failure within the wait raises, so the owner is told. The drop is background work from
-    the start, so whatever ends the wait (the timeout, a cancelled request) it still finishes,
-    the shutdown drains it, and a failure is logged.
-    """
-    drop = asyncio.ensure_future(drop_dlt_dataset(dataset_name))
-    spawn_background(_finish(drop), description=f"{provider} staging copy drop on disconnect")
-    try:
-        await asyncio.wait_for(asyncio.shield(drop), timeout=STAGING_DROP_WAIT_SECONDS)
-    except asyncio.TimeoutError:
-        logger.info("%s staging copy drop continues in the background", provider)
-
-
-async def _finish(task: asyncio.Future) -> None:
-    await task
 
 
 def _set_install_nonce(response: Response, request: Request, provider: str, nonce: str) -> None:
@@ -675,11 +692,14 @@ def get_integrations_router():
     async def integrations_status(
         user: User = Depends(get_authenticated_user),
     ) -> IntegrationsStatusDTO:
-        """Aggregate connection status: every OAuth provider + every known plugin.
+        """Aggregate connection status: every OAuth provider + every plugin.
 
         One call powers the whole integrations page. Every registered
-        provider and every known plugin appears, connected or not, with
-        display fields only — never token material. Each status source
+        provider and every built-in plugin card appears, connected or not,
+        followed by every other plugin that has provisioned an identity or
+        registered a connection for this user (a plugin names itself, so a
+        new integration needs no server change, SDK-646). Display fields
+        only — never token material. Each status source
         (credentials, identity plugins, legacy prefixes, agent registry) is
         fetched independently and degrades to its empty default on failure:
         a broken source logs server-side and blanks its section rather than
@@ -714,9 +734,20 @@ def get_integrations_router():
                     )
                 )
 
+            # The identity and registry sources share one read of the
+            # caller's plugin agents; if it fails, both degrade to "no child
+            # agents" and the registry still reports the caller's own blob.
+            plugin_agents = []
+            try:
+                plugin_agents = await load_plugin_agents(user.id)
+            except Exception:
+                logger.exception(
+                    "integrations status: plugin agent lookup failed for user %s", user.id
+                )
+
             plugin_rows: dict[str, PluginStatusRow] = {}
             try:
-                plugin_rows = await identity_plugin_statuses(user.id)
+                plugin_rows = await identity_plugin_statuses(user.id, plugin_agents)
             except Exception:
                 logger.exception(
                     "integrations status: identity plugin lookup failed for user %s", user.id
@@ -744,7 +775,7 @@ def get_integrations_router():
                 # Takes the caller's id, not visible_ids: the registry source
                 # resolves child agents itself so it can distrust their
                 # agent-writable connection blobs (see registry_plugin_statuses).
-                registry_rows = await registry_plugin_statuses(user.id)
+                registry_rows = await registry_plugin_statuses(user.id, plugin_agents)
                 plugin_rows = merge_plugin_statuses(plugin_rows, registry_rows)
             except Exception:
                 logger.exception(
@@ -752,8 +783,10 @@ def get_integrations_router():
                 )
 
             plugins = []
-            for plugin_key in KNOWN_PLUGINS:
+            discovered = sorted(key for key in plugin_rows if key not in BUILTIN_PLUGINS)
+            for plugin_key in [*BUILTIN_PLUGINS, *discovered]:
                 row = plugin_rows.get(plugin_key) or PluginStatusRow(key=plugin_key)
+                builtin = BUILTIN_PLUGINS.get(plugin_key)
                 plugins.append(
                     PluginStatusItemDTO(
                         key=plugin_key,
@@ -763,6 +796,8 @@ def get_integrations_router():
                         last_active_at=row.last_active_at,
                         session_count=row.session_count,
                         source=row.source,
+                        label=row.label or (builtin["label"] if builtin else None),
+                        connection_type=row.connection_type,
                     )
                 )
 
@@ -779,9 +814,16 @@ def get_integrations_router():
         openapi_extra={"x-cognee-additive-plugin-keys": True},
     )
     async def provision_plugin(
-        plugin_key: str, user: User = Depends(get_authenticated_user)
+        plugin_key: str,
+        body: PluginProvisionRequestDTO | None = None,
+        user: User = Depends(get_authenticated_user),
     ) -> PluginProvisionDTO:
         """Provision a dedicated agent identity for a plugin, and add a key for it.
+
+        Any well-formed plugin key may provision: the plugin names itself
+        and describes itself in the body (its display ``label`` and
+        ``connection_type``), so the server keeps no list of plugins
+        (SDK-646). A malformed key is a 422.
 
         Idempotent get-or-create: the first call creates an agent sub-user
         for ``(user, plugin_key)``; every later call returns the same agent.
@@ -795,43 +837,63 @@ def get_integrations_router():
         way, or every key through ``DELETE /plugins/{plugin_key}``.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key, a lowercase slug such as
+          ``claude-code`` or ``hermes-agent`` (see GET /api/v1/integrations/status).
+
+        ## Request Body (optional)
+        - **label** (str): Display name of the plugin, at most 64 characters.
+        - **connection_type** (str): Connection type the plugin registers with
+          (``claude_code``, ``hermes_agent``); defaults to the key with its
+          ``-`` and ``.`` turned into ``_``.
         """
         with new_span("cognee.integrations.plugins.provision") as span:
             span.set_attribute("cognee.integrations.plugin", plugin_key)
-            _plugin_or_404(plugin_key)
+            _validate_plugin_key(plugin_key)
+            body = body or PluginProvisionRequestDTO()
+            label = (body.label or "").strip() or None
+            connection_type = body.connection_type or default_connection_type(plugin_key)
 
-            created = True
-            try:
-                # Every key goes through add_plugin_agent_key below.
-                agent_user, _ = await create_agent(plugin_key, user, issue_api_key=False)
-            except (UserAlreadyExists, IntegrityError):
-                # Already provisioned — same agent, one more key.
-                # IntegrityError covers the concurrent-first-provision race:
-                # fastapi-users' create is check-then-insert, so two
-                # simultaneous calls can both pass the email check and the
-                # loser hits the unique-email constraint instead of
-                # UserAlreadyExists. Same recovery: resolve the agent and add.
-                created = False
-                agent_user = await _find_plugin_agent(user, plugin_key)
-                if agent_user is None:
-                    # The deterministic agent email exists but isn't among
-                    # this user's child agents — a state we can't repair
-                    # here without risking a key handout to the wrong owner.
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Plugin agent for {plugin_key!r} exists but could not be resolved.",
+            # Resolve before creating: an agent provisioned before this route
+            # tagged its emails carries the plain form, which never collides
+            # with the tagged one, so creating first would mint a second
+            # agent for the plugin and split its keys, sessions and grants.
+            agent_user = await _find_plugin_agent(user, plugin_key)
+            created = agent_user is None
+            if created:
+                try:
+                    # Every key goes through add_plugin_agent_key below.
+                    agent_user, _ = await create_agent(
+                        plugin_key, user, issue_api_key=False, plugin_identity=True
                     )
+                except (UserAlreadyExists, IntegrityError):
+                    # The concurrent-first-provision race: fastapi-users'
+                    # create is check-then-insert, so two simultaneous calls
+                    # can both pass the lookup and the email check, and the
+                    # loser hits UserAlreadyExists or the unique-email
+                    # constraint. Same recovery: resolve the winner's agent
+                    # and add a key to it.
+                    created = False
+                    agent_user = await _find_plugin_agent(user, plugin_key)
+                    if agent_user is None:
+                        # The deterministic agent email exists but isn't among
+                        # this user's child agents — a state we can't repair
+                        # here without risking a key handout to the wrong owner.
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Plugin agent for {plugin_key!r} exists but could not be resolved."
+                            ),
+                        )
 
             new_key = await _add_plugin_key(agent_user.id, plugin_key)
 
-            await _record_plugin_on_agent(agent_user.id, plugin_key)
+            await _record_plugin_on_agent(agent_user.id, plugin_key, label, connection_type)
 
             # Register in the agent-connection registry so /agents/connections
             # (and the status endpoint) see the plugin before its first traffic.
             await register_agent_connection(
                 agent_session_name=_plugin_session_name(plugin_key),
-                connection_type=_PLUGIN_CONNECTION_TYPES.get(plugin_key, "sdk"),
+                connection_type=connection_type,
                 source="api",
                 user_id=agent_user.id,
                 # The parent's tenant, not the agent object's: create_agent
@@ -863,9 +925,9 @@ def get_integrations_router():
         An agent caller is a 403: only the agent's owner manages its keys.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key (see GET /api/v1/integrations/status).
         """
-        _plugin_or_404(plugin_key)
+        _validate_plugin_key(plugin_key)
         _reject_agent_caller(user)
         agent_user = await _find_plugin_agent(user, plugin_key)
         if agent_user is None:
@@ -895,12 +957,12 @@ def get_integrations_router():
         agent caller is a 403.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key (see GET /api/v1/integrations/status).
         - **key_id** (UUID): Id of the key (see GET /plugins/{plugin_key}/keys).
         """
         with new_span("cognee.integrations.plugins.revoke_key") as span:
             span.set_attribute("cognee.integrations.plugin", plugin_key)
-            _plugin_or_404(plugin_key)
+            _validate_plugin_key(plugin_key)
             _reject_agent_caller(user)
             agent_user = await _find_plugin_agent(user, plugin_key)
             if agent_user is None:
@@ -923,11 +985,11 @@ def get_integrations_router():
         the same identity with a fresh key.
 
         ## Path Parameters
-        - **plugin_key** (str): Key of a known plugin (see GET /api/v1/integrations/status).
+        - **plugin_key** (str): The plugin's key (see GET /api/v1/integrations/status).
         """
         with new_span("cognee.integrations.plugins.disconnect") as span:
             span.set_attribute("cognee.integrations.plugin", plugin_key)
-            _plugin_or_404(plugin_key)
+            _validate_plugin_key(plugin_key)
 
             agent_user = await _find_plugin_agent(user, plugin_key)
             if agent_user is None:
@@ -1599,10 +1661,8 @@ def get_integrations_router():
           provider that exposes no deletable dataset returns 400, and a sync of the connection
           still running returns 409, both before anything is revoked; a deletion that fails after
           the disconnect returns 502, unless the deletion itself answered with an HTTP error,
-          whose status is kept. A staging copy still waiting for its lock after
-          ``STAGING_DROP_WAIT_SECONDS`` is dropped in the background, and a failure there is
-          logged. Ignored when account_id is omitted and the caller has no connection. Defaults
-          to False.
+          whose status is kept. Ignored when account_id is omitted and the caller has no
+          connection. Defaults to False.
 
         ## Response
         - **disconnected** (bool): Whether a connection was revoked locally.
@@ -1670,22 +1730,18 @@ def get_integrations_router():
             if delete_data:
                 from cognee.api.v1.forget.forget import forget
                 from cognee.modules.data.exceptions import DatasetNotFoundError
-                from cognee.tasks.ingestion.ingest_dlt_source import drop_dlt_dataset
 
                 try:
                     try:
-                        try:
-                            await forget(dataset=dataset_name, user=user)
-                        except DatasetNotFoundError:
-                            pass  # nothing was synced yet, so there is no dataset to delete
+                        # Deletes dlt's staging copy, state and load packages with the
+                        # dataset: they hold every synced row's text.
+                        await forget(dataset=dataset_name, user=user)
+                    except DatasetNotFoundError:
+                        pass  # nothing was synced yet, so there is no dataset to delete
                     finally:
                         # The credential is already revoked, so this is the only chance to
                         # delete the app's own data: it runs whatever the dataset did.
                         await integration.forget_related_data(credential, user)
-                    # forget leaves dlt's staging copy, state and load packages, which hold
-                    # every synced row's text: the next connect and sync would build every
-                    # document again.
-                    await _drop_staging_copy(provider, dataset_name, drop_dlt_dataset)
                 except HTTPException:
                     raise
                 except Exception:

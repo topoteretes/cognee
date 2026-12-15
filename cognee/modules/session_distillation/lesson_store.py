@@ -56,6 +56,21 @@ class LessonDocument:
     text: str
     metadata: dict
     data_id: UUID
+    statement: str = ""
+
+
+# ``source`` in the metadata of a first lesson, which is written from the project's
+# Markdown files (``first_lessons``) and not learned in a session.
+MARKDOWN_SOURCE = "markdown_file"
+# ``origin`` of a lesson in the lessons answer.
+ORIGIN_MARKDOWN = "markdown"
+ORIGIN_SESSION = "session"
+
+
+def lesson_origin(metadata: dict) -> str:
+    """Where a lesson comes from: ``markdown`` for a first lesson, which is the
+    repository's own text, else ``session``."""
+    return ORIGIN_MARKDOWN if metadata.get("source") == MARKDOWN_SOURCE else ORIGIN_SESSION
 
 
 def lesson_data_id(dataset_id, text: str) -> UUID:

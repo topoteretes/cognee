@@ -47,6 +47,7 @@ from cognee.modules.retrieval.broad_store import BroadQueryError
 from cognee.modules.retrieval.code_retriever import CodeSeedNotFoundError
 from cognee.modules.retrieval.exceptions import SearchTypeNotSupported
 from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+from cognee.modules.search.dataset_routing import validate_max_routed_datasets
 from cognee.modules.search.exceptions import UnsupportedSearchTypeError
 from cognee.modules.search.methods.node_name_scope import node_name_scope
 from cognee.modules.search.models.SearchResultPayload import SearchResultPayload
@@ -571,6 +572,7 @@ async def recall(
     user: object | None = None,
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
+    max_routed_datasets: int | None = None,
 ) -> list[RecallResponse]:
     """Search Cognee's memory, the memory API's default read path.
 
@@ -615,11 +617,11 @@ async def recall(
     When ``cognee.serve()`` has connected a remote Cognee server, the call goes to that
     server and returns its results. Only the query, ``query_type``, dataset, ``top_k``,
     ``scope``, ``system_prompt``, node filter, session, ``only_context``, ``verbose``,
-    ``include_references``, ``response_model`` and tool/code arguments are sent;
+    ``include_references``, ``response_model``, ``retriever_specific_config``,
+    ``max_routed_datasets`` and tool/code arguments are sent;
     ``llm_config``, ``embedding_config``, ``auto_route``, ``user``,
-    ``system_prompt_path``, ``node_name_filter_operator``, the graph tuning arguments
-    and the rest of ``retriever_specific_config`` are dropped, and the server applies
-    its own settings.
+    ``system_prompt_path``, ``node_name_filter_operator`` and the graph tuning arguments
+    are dropped, and the server applies its own settings.
 
     Args:
         query_text: Natural-language query.
@@ -712,6 +714,11 @@ async def recall(
             ``candidates_total``; ask again with
             ``{"operation": "explore", "id": <candidate id>}``. Other
             operations contribute nothing for an ambiguous name.
+        max_routed_datasets: How many datasets the graph lane of a recall that names no
+            dataset is routed to, for this call only (positive integer); ``None`` (the
+            default) uses ``DATASET_ROUTING_TOP_K`` (default 3). Where routing does not run
+            anyway (backend access control off, a single readable dataset, no graph lane)
+            it has no effect.
 
     Returns:
         One merged list, lane by lane in the resolved source order (``"session_first"``
@@ -726,7 +733,9 @@ async def recall(
             graph or code lane runs; the two
             ``response_model`` values conflict; ``tools_trigger`` is invalid;
             ``code_query`` was given without the ``"code"`` scope; the ``"tools"`` lane
-            runs while tool calls are disabled; or ``session_id`` is not a string.
+            runs while tool calls are disabled; ``session_id`` is not a string; or
+            ``max_routed_datasets`` is not a positive integer or comes with
+            ``datasets``/``dataset_ids``.
         DatasetNotFoundError: When the graph or code lane runs, a name in
             ``datasets`` did not resolve to a dataset the user owns.
         PermissionDeniedError: When the graph or code lane runs, the user cannot
@@ -736,6 +745,9 @@ async def recall(
     session_id = normalize_session_id(session_id)
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
+    # Before the remote branch, so a call is refused the same way locally and under
+    # serve(). The scope is the one the graph lane resolves below.
+    validate_max_routed_datasets(max_routed_datasets, dataset_ids or datasets)
     from cognee import __version__ as cognee_version
     from cognee.shared.utils import send_telemetry
 
@@ -854,6 +866,11 @@ async def recall(
             # and results come back with the validated dict in `structured`.
             # Read from the merged config so the dict form travels too.
             remote_response_model = (retriever_specific_config or {}).get("response_model")
+            remote_config = {
+                key: value
+                for key, value in (retriever_specific_config or {}).items()
+                if key != "response_model"
+            }
             results = await client.recall(
                 query_text,
                 query_type,
@@ -878,6 +895,8 @@ async def recall(
                 tool_connections=tool_connections,
                 tools_trigger=tools_trigger,
                 code_query=code_query,
+                max_routed_datasets=max_routed_datasets,
+                retriever_specific_config=remote_config or None,
             )
             span.set_attribute(COGNEE_RECALL_SOURCE, "cloud")
             span.set_attribute(COGNEE_RESULT_COUNT, len(results) if results else 0)
@@ -1138,6 +1157,7 @@ async def recall(
                         include_references=include_references,
                         llm_config=llm_config,
                         embedding_config=embedding_config,
+                        max_routed_datasets=max_routed_datasets,
                     )
 
                 # The router picked something other than the default, so the

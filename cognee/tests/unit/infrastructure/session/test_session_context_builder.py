@@ -1,17 +1,20 @@
 """Unit tests for the deterministic session-context builder, ranker, and candidate applier.
 
 These tests use FAKE session managers (plain in-memory objects, no real cache / Redis) so they
-run anywhere. They verify ranker ordering, budget capping, candidate validation/dedup, and the
-fail-open contract.
+run anywhere. They verify ranker ordering, budget capping, candidate validation/dedup, the
+builder's fail-open contract, and that the applier raises instead of reporting an entry the
+store did not take.
 """
 
 from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from cognee.infrastructure.session.session_context_builder import (
     DeterministicRanker,
+    SessionContextEntryNotStoredError,
     apply_candidate_updates,
     build_active_context_block,
     coerce_active_context_entries,
@@ -49,6 +52,7 @@ class FakeSessionManager:
 
     async def create_session_context_entry(self, user_id, session_id, entry_dump):
         self.store.append(entry_dump)
+        return True
 
     async def update_session_context_entry(self, user_id, session_id, entry_id, merge):
         for row in self.store:
@@ -58,8 +62,19 @@ class FakeSessionManager:
         return False
 
 
+class RejectingSessionManager(FakeSessionManager):
+    """Reads work, writes answer ``False``: what SessionManager returns when the cache
+    fails a write."""
+
+    async def create_session_context_entry(self, user_id, session_id, entry_dump):
+        return False
+
+    async def update_session_context_entry(self, user_id, session_id, entry_id, merge):
+        return False
+
+
 class RaisingSessionManager:
-    """Every call raises, to exercise the fail-open paths."""
+    """Every call raises."""
 
     async def get_session_context_entries(self, user_id, session_id):
         raise RuntimeError("boom")
@@ -388,7 +403,7 @@ async def test_apply_rejects_low_confidence():
 @pytest.mark.asyncio
 async def test_apply_rejects_empty_content():
     sm = FakeSessionManager([])
-    # Pydantic validator on CandidateContextUpdate strips; empty content -> skipped fail-open.
+    # Pydantic validator on CandidateContextUpdate strips; the applier skips empty content.
     candidates = [{"section": "goals", "content": "   ", "confidence": 0.9}]
     touched = await apply_candidate_updates(
         session_manager=sm,
@@ -420,32 +435,66 @@ async def test_apply_links_exact_duplicate_no_new_entry():
 
 
 @pytest.mark.asyncio
-async def test_apply_fail_open_on_raising_manager():
+async def test_apply_lets_a_session_read_error_reach_the_caller():
     sm = RaisingSessionManager()
     candidates = [{"section": "rules", "content": "do something", "confidence": 0.9}]
-    touched = await apply_candidate_updates(
-        session_manager=sm,
-        user_id="u",
-        session_id="s",
-        source_id="fb1",
-        candidates=candidates,
-    )
-    assert touched == []
+    with pytest.raises(RuntimeError, match="boom"):
+        await apply_candidate_updates(
+            session_manager=sm,
+            user_id="u",
+            session_id="s",
+            source_id="fb1",
+            candidates=candidates,
+        )
 
 
 @pytest.mark.asyncio
-async def test_apply_handles_invalid_candidate_dict():
+async def test_apply_raises_when_the_store_does_not_take_a_new_entry():
+    sm = RejectingSessionManager([])
+    candidates = [{"section": "rules", "content": "Always use double quotes", "confidence": 0.9}]
+    with pytest.raises(SessionContextEntryNotStoredError, match="session s") as failure:
+        await apply_candidate_updates(
+            session_manager=sm,
+            user_id="u",
+            session_id="s",
+            source_id="fb1",
+            candidates=candidates,
+        )
+    assert "double quotes" not in str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_apply_raises_when_the_store_does_not_take_the_link_to_a_duplicate():
+    existing = _entry("rules", "Always use double quotes", source_feedback_ids=["fb0"])
+    sm = RejectingSessionManager([existing])
+    candidates = [{"section": "rules", "content": "always use double quotes", "confidence": 0.9}]
+    with pytest.raises(SessionContextEntryNotStoredError, match=existing.id):
+        await apply_candidate_updates(
+            session_manager=sm,
+            user_id="u",
+            session_id="s",
+            source_id="fb1",
+            candidates=candidates,
+        )
+    assert sm.store[0]["source_feedback_ids"] == ["fb0"]
+
+
+@pytest.mark.asyncio
+async def test_apply_refuses_an_invalid_candidate_dict():
     sm = FakeSessionManager([])
-    # Invalid section -> CandidateContextUpdate validation raises -> skipped fail-open.
-    candidates = [{"section": "not_a_section", "content": "x", "confidence": 0.9}]
-    touched = await apply_candidate_updates(
-        session_manager=sm,
-        user_id="u",
-        session_id="s",
-        source_id="fb1",
-        candidates=candidates,
-    )
-    assert touched == []
+    # Not a cache failure, so it stops the call at once: the valid candidate is not tried.
+    candidates = [
+        {"section": "not_a_section", "content": "x", "confidence": 0.9},
+        {"section": "rules", "content": "Always use double quotes", "confidence": 0.9},
+    ]
+    with pytest.raises(ValidationError):
+        await apply_candidate_updates(
+            session_manager=sm,
+            user_id="u",
+            session_id="s",
+            source_id="fb1",
+            candidates=candidates,
+        )
     assert sm.store == []
 
 

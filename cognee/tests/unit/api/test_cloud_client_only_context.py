@@ -60,3 +60,16 @@ def test_search_forwards_only_context_and_session_id_without_context_format():
     assert payload["sessionId"] == "s1"
     assert "contextFormat" not in payload and "context_format" not in payload
     assert result[0]["search_result"] == PROMPT
+
+
+def test_search_forwards_max_routed_datasets_only_when_given():
+    client = CloudClient(service_url="https://example.test", api_key="k")
+    fake_session = _FakeSession()
+
+    async def run(**kwargs):
+        with patch.object(client, "_get_session", return_value=fake_session):
+            await client.search("why?", search_type=SearchType.CHUNKS, **kwargs)
+        return fake_session.last_json
+
+    assert asyncio.run(run(max_routed_datasets=2))["maxRoutedDatasets"] == 2
+    assert "maxRoutedDatasets" not in asyncio.run(run())

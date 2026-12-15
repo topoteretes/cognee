@@ -84,6 +84,9 @@ async def sync_dataset_routes(
     schema stores that shape). One embedding model for the deployment is what
     makes the copy correct, and it is the assumption routing rests on anyway
     (the width check above is its guard).
+
+    A sync that writes or deletes rows compacts the routing collection
+    afterwards. A compaction failure is logged and does not fail the sync.
     """
     if not backend_access_control_enabled():
         return 0
@@ -132,6 +135,21 @@ async def sync_dataset_routes(
                 dataset_id,
             )
             return len(stale)
+    if stale or changed:
+        # No cognify runs on the default store, so its compaction never
+        # reaches this collection. Each sync appends fragments here.
+        try:
+            await engine.compact(DATASET_ROUTE_COLLECTION)
+        except Exception:
+            # The rows are already committed and the callers have writes still
+            # to make (bucket edges, the rebuilt root), so a failed compaction
+            # must not fail the sync. The next sync that writes compacts again.
+            logger.warning(
+                "Compaction of the dataset routing collection failed after the sync of %s; "
+                "the rows are written.",
+                dataset_id,
+                exc_info=True,
+            )
     logger.info(
         "Dataset routing index for %s: %d row(s) written, %d removed",
         dataset_id,

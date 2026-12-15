@@ -133,22 +133,16 @@ async def test_a_slack_rate_limit_holds_up_no_other_datasets_staging(clean_envir
     from cognee.tasks.ingestion.connectors.slack import SlackClient
     from cognee.tasks.ingestion.dlt_utils import UNSCOPED_PIPELINE_NAME
 
-    def free_for_another_dataset() -> bool:
-        return not any(
-            ingest_dlt_source._staging_lock(key).locked()
-            for key in (f"pipeline:{UNSCOPED_PIPELINE_NAME}", "dataset:main_dataset")
-        )
+    def held_locks() -> set[str]:
+        with ingest_dlt_source._staging_locks_mutex:
+            locks = dict(ingest_dlt_source._staging_locks)
+        return {key for key, lock in locks.items() if lock.locked()}
 
     while_waiting = []
     client = SlackClient(
         "xoxb-test",
         transport=_rate_limited_once(_channel(), retry_after=30),
-        sleep=lambda seconds: while_waiting.append(
-            (
-                ingest_dlt_source._staging_lock(f"dataset:{DATASET}").locked(),
-                free_for_another_dataset(),
-            )
-        ),
+        sleep=lambda seconds: while_waiting.append(held_locks()),
     )
 
     await cognee.add(
@@ -162,7 +156,13 @@ async def test_a_slack_rate_limit_holds_up_no_other_datasets_staging(clean_envir
     )
 
     # The wait happened with this dataset's staging held, and nobody else's.
-    assert while_waiting == [(True, True)]
+    datasets = await get_authorized_existing_datasets(
+        user=await get_default_user(), permission_type="read", datasets=[DATASET]
+    )
+    staging = f"dataset:{ingest_dlt_source.dlt_staging_db_name(datasets[0].id)}"
+    (held,) = while_waiting
+    assert {key for key in held if key.startswith("dataset:")} == {staging}
+    assert f"pipeline:{UNSCOPED_PIPELINE_NAME}" not in held
 
 
 @pytest.mark.asyncio

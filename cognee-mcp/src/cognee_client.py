@@ -474,16 +474,8 @@ class CogneeClient:
             # API mode: Make HTTP request
             endpoint = f"{self.api_url}/api/v1/search"
             payload = {"query": query_text, "search_type": query_type.upper(), "top_k": top_k}
-            if not datasets:
-                # Cloud search with no dataset targets the (usually empty) default
-                # dataset and 404s with NoDataError. Default to every dataset the
-                # caller can see so an unscoped query ("what do you know?") searches
-                # real memory instead of nothing. Unauthorized/empty datasets are
-                # filtered server-side, so passing them all is safe. A failure to
-                # list datasets (e.g. the cloud is unreachable) is left to
-                # propagate: it means the search would fail anyway, and surfacing
-                # it beats silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
+            # Omitted scope is resolved by the server, including shared datasets.
+            # Converting its dataset list back to names loses owner-only resolution.
             if datasets:
                 payload["datasets"] = datasets
             if system_prompt:
@@ -636,7 +628,9 @@ class CogneeClient:
             return response.json()
         else:
             # Direct mode: the SDK reads the local store, or the remote
-            # instance when the server was started with a serve URL. No name
+            # instance when the server was started with a serve URL. It is the
+            # lookup the status endpoint uses, so the deprecated
+            # code_graph_pipeline alias behaves as in API mode. No name
             # means the SDK default, as API mode leaves it to the server.
             # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
@@ -938,7 +932,10 @@ class CogneeClient:
                 return None
             return max(minimum, deadline - asyncio.get_running_loop().time())
 
-        pipelines = ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+        # Not code_graph_pipeline: code repositories are built under
+        # cognify_pipeline, and the server answers that deprecated name with the
+        # same cognify run, so asking for both would count one build twice.
+        pipelines = ["add_pipeline", "cognify_pipeline"]
         hop = remaining()
         visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
         selected = (
@@ -1000,23 +997,13 @@ class CogneeClient:
                 **(default_config or {}),
                 **(retriever_specific_config or {}),
             }
-        # Only for a call that sends no session of its own; decided before the
-        # dataset fallback below, which looks at the caller's session_id.
+        # Only for a call that sends no session of its own.
         fresh_session_id = None if session_id else _fresh_recall_session_id()
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/recall"
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
             if search_type:
                 payload["search_type"] = search_type.upper()
-            if not datasets and not session_id:
-                # A bare recall (no dataset and no session) targets the empty
-                # default dataset and 404s ("Recall prerequisites not met"). Fall
-                # back to every dataset the caller can see so an unscoped
-                # "what do you know?" recalls from real memory. A session-scoped
-                # recall is left untouched so it can search the session cache. A
-                # failure to list datasets (e.g. the cloud is unreachable) is left
-                # to propagate rather than silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
             if datasets:
                 payload["datasets"] = datasets
             if session_id or fresh_session_id:

@@ -342,6 +342,12 @@ class _FakeSessionManager:
     async def get_session(self, *, user_id, session_id=None, formatted=False, **_):
         return list(self.qa.get((user_id, session_id), []))
 
+    async def get_qa_count(self, *, user_id, session_id):
+        return len(self.qa.get((user_id, session_id), []))
+
+    async def get_qa_entries_range(self, *, user_id, session_id, start, end):
+        return list(self.qa.get((user_id, session_id), []))[start:end]
+
     async def get_session_context_entries(self, *, user_id, session_id=None, raise_on_error=False):
         return list(self.context.get((user_id, session_id), []))
 

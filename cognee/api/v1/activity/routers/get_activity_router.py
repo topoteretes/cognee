@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from cognee.exceptions import CogneeApiError
+from cognee.modules.integrations.agent_identity import PLUGIN_EMAIL_TAG
 from cognee.modules.users.methods.get_authenticated_user import get_authenticated_user
 from cognee.modules.users.methods.get_visible_user_ids import get_visible_user_ids
 from cognee.modules.users.models import User
@@ -121,6 +122,15 @@ def get_activity_router() -> APIRouter:
           are replaced with `[email]`, `[secret]`, `[user]` and `[number]`, and the
           text is cut to 512 characters. It can name the dataset's content, so it is
           withheld, like `dataset_name`, on a row whose dataset the caller cannot read.
+        - **lessons** (dict|null): On `improve` and `first_lessons` rows of a dataset
+          the caller can read (the key is absent on every other row): the coding
+          lessons the run stored and rejected. An improve row has the lessons of its
+          `distill_sessions` stage, as `{"stored": [{session_id, data_id, statement,
+          lesson_type}], "rejected": [{session_id, statement, reason}]}`; NULL when
+          the run did not distill in coding mode. A `first_lessons` row has the
+          lessons written from a repository's Markdown files, as `{"stored": [{data_id,
+          statement, lesson_type, source_file}], "rejected": [{statement, reason}]}`;
+          NULL when the run was skipped.
         - **tokens_in** / **tokens_out** (int|null): Provider-billed LLM token counts.
           NULL means *not measured*; `0` means *measured zero* — do not conflate.
         - **embedding_tokens** (int|null): Embedding token count, same NULL/0 convention.
@@ -146,11 +156,14 @@ def get_activity_router() -> APIRouter:
 
         from cognee.infrastructure.databases.relational import get_relational_engine
         from cognee.modules.data.models.Dataset import Dataset
+        from cognee.modules.improve.result import LESSONS_RUN_INFO_KEY
+        from cognee.modules.improve.watermarks import IMPROVE_OPERATION_NAME
         from cognee.modules.pipelines.models import PipelineRun
         from cognee.modules.pipelines.operations.run_sessions import (
             get_run_session_ids,
             rows_of_session,
         )
+        from cognee.modules.session_distillation.first_lessons import FIRST_LESSONS_OPERATION
         from cognee.modules.users.models import User
 
         if dataset_id is not None:
@@ -208,6 +221,12 @@ def get_activity_router() -> APIRouter:
 
         sessions_by_row = await get_run_session_ids(run.id for run, *_ in rows)
 
+        def run_lessons(run) -> dict | None:
+            run_info = run.run_info or {}
+            if run.operation_name == IMPROVE_OPERATION_NAME:
+                return run_info.get(LESSONS_RUN_INFO_KEY)
+            return (run_info.get(FIRST_LESSONS_OPERATION) or {}).get("lessons")
+
         return [
             {
                 "id": str(run.id),
@@ -260,6 +279,15 @@ def get_activity_router() -> APIRouter:
                 "parent_operation_id": str(run.parent_operation_id)
                 if run.parent_operation_id
                 else None,
+                # The lessons an improve or first-lessons run stored and rejected.
+                # They are the dataset's content, so they are read-gated like
+                # dataset_name.
+                **(
+                    {"lessons": run_lessons(run)}
+                    if run.operation_name in (IMPROVE_OPERATION_NAME, FIRST_LESSONS_OPERATION)
+                    and run.dataset_id in permitted_dataset_id_set
+                    else {}
+                ),
             }
             for run, ds_name, owner_id, owner_email in rows
         ]
@@ -417,7 +445,10 @@ def get_activity_router() -> APIRouter:
             # Parse agent type from email
             # Internal email format: "sanitized-name+{parent_user_id}@cognee.agent"
             # The +{parent_user_id} suffix ensures uniqueness across users but
-            # must be stripped for display purposes.
+            # must be stripped for display purposes. An agent the plugin
+            # provision route minted carries "+plugin.{parent_user_id}" instead
+            # (see cognee.modules.integrations.agent_identity); the tag is
+            # not part of the id.
             # Legacy agents used "-" throughout, so we fall back to rsplit("-", 1)
             # when no "+" is present and the suffix looks like a hex UUID fragment.
             if is_agent:
@@ -425,6 +456,7 @@ def get_activity_router() -> APIRouter:
                 if "+" in local_part:
                     # Current format: name+user_id
                     display_name, agent_short_id = local_part.rsplit("+", 1)
+                    agent_short_id = agent_short_id.removeprefix(PLUGIN_EMAIL_TAG)
                 elif "-" in local_part:
                     # Legacy format: name-part-of-uuid — strip UUID suffix
                     prefix, suffix = local_part.rsplit("-", 1)

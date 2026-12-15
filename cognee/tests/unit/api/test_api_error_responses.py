@@ -19,6 +19,7 @@ from cognee.api.v1.add.routers.get_add_router import get_add_router
 from cognee.api.v1.cognify.routers.get_cognify_router import get_cognify_router
 from cognee.api.v1.datasets.routers.get_datasets_router import get_datasets_router
 from cognee.api.v1.improve.routers.get_improve_router import get_improve_router
+from cognee.api.v1.llm.routers.get_llm_router import get_llm_router
 from cognee.api.v1.recall.routers.get_recall_router import get_recall_router
 from cognee.api.v1.remember.routers.get_remember_router import get_remember_router
 from cognee.api.v1.search.routers.get_search_router import get_search_router
@@ -89,6 +90,7 @@ def app():
     app.include_router(get_cognify_router(), prefix="/cognify")
     app.include_router(get_datasets_router(), prefix="/datasets")
     app.include_router(get_improve_router(), prefix="/improve")
+    app.include_router(get_llm_router(), prefix="/llm")
     app.include_router(get_recall_router(), prefix="/recall")
     app.include_router(get_remember_router(), prefix="/remember")
     app.include_router(get_search_router(), prefix="/search")
@@ -704,3 +706,78 @@ class TestCognifyExternalSchemaRef:
         generate.assert_not_called()
         migrations.assert_not_awaited()
         executor.assert_not_called()
+
+
+class TestUnsupportedSchemaKey:
+    """A ``graph_model`` key that names Python code is a 400 on every route that builds a
+    model from a schema, refused before the code generator runs (SDK-1858)."""
+
+    SCHEMA = {
+        "title": "Graph",
+        "type": "object",
+        "properties": {"name": {"type": "string", "customTypePath": "subprocess.Popen"}},
+    }
+
+    @staticmethod
+    def _assert_refused(resp):
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert "InvalidGraphSchemaError" in detail
+        assert "customTypePath" in detail
+
+    def test_cognify_refuses_it_and_never_runs(self, client):
+        cognify_module = importlib.import_module("cognee.api.v1.cognify.cognify")
+        with (
+            patch("cognee.shared.graph_model_utils.generate") as generate,
+            patch.object(cognify_module, "get_pipeline_executor") as executor,
+        ):
+            resp = client.post("/cognify", json={"datasets": ["ds"], "graph_model": self.SCHEMA})
+
+        self._assert_refused(resp)
+        generate.assert_not_called()
+        executor.assert_not_called()
+
+    def test_remember_refuses_it_before_anything_is_stored(self, client):
+        import json
+
+        # remember() resolves add from the package at call time.
+        add_package = importlib.import_module("cognee.api.v1.add")
+        with (
+            patch("cognee.shared.graph_model_utils.generate") as generate,
+            patch.object(add_package, "add", new_callable=AsyncMock) as add,
+        ):
+            resp = client.post(
+                "/remember",
+                data={"datasetName": "docs", "graph_model": json.dumps(self.SCHEMA)},
+                files={"data": ("x.txt", b"hello", "text/plain")},
+            )
+
+        self._assert_refused(resp)
+        generate.assert_not_called()
+        add.assert_not_awaited()
+
+    def test_infer_schema_hands_out_a_schema_without_it(self, client):
+        """infer-schema has no caller schema to refuse: the key is in the LLM's answer, and
+        is dropped so the schema returned is one /cognify and /remember accept."""
+        from cognee.api.v1.llm.routers.get_llm_router import InferredGraphSchemaDTO
+        from cognee.shared.graph_model_utils import resolve_graph_model
+
+        llm_router_module = importlib.import_module("cognee.api.v1.llm.routers.get_llm_router")
+        answer = InferredGraphSchemaDTO.model_validate({**self.SCHEMA, "$id": "urn:graph"})
+        with patch.object(
+            llm_router_module.LLMGateway,
+            "acreate_structured_output",
+            new=AsyncMock(return_value=answer),
+        ):
+            resp = client.post("/llm/infer-schema", data={"text": "Ada wrote the first program."})
+
+        assert resp.status_code == 200
+        schema = resp.json()["graphSchema"]
+        assert schema == {
+            "title": "Graph",
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": [],
+            "$defs": {},
+        }
+        assert "name" in resolve_graph_model(schema).model_fields

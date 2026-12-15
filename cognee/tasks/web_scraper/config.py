@@ -34,3 +34,7 @@ class DefaultCrawlerConfig(BaseModel):
     playwright_js_wait: float = 0.8
     robots_cache_ttl: float = 3600.0
     join_all_matches: bool = False
+    # Egress proxy and CA bundle; when unset, WEB_SCRAPER_PROXY_URL and
+    # WEB_SCRAPER_CA_BUNDLE apply. See DefaultUrlCrawler.
+    proxy_url: str | None = None
+    ca_bundle: str | None = None

@@ -12,6 +12,18 @@ from cognee.modules.users.models import DatasetDatabase
 
 
 async def delete_dataset(dataset: Dataset):
+    # dlt's staging copy of the sources that filled the dataset holds every staged row, and
+    # a dataset created again under this name and owner gets the same id: its next sync
+    # would read the deleted rows back. Dropped first: if it fails, the dataset and its
+    # data rows are still here and the delete can be retried. The drop waits for a dlt
+    # load running on the dataset; the deletes that remove the dataset's memory before
+    # this (datasets.empty_dataset, datasets.delete_data) claim the staging before they
+    # remove anything, so for them the wait comes then and not here. Imported here: the
+    # ingestion tasks read this package.
+    from cognee.tasks.ingestion.ingest_dlt_source import drop_dlt_dataset
+
+    await drop_dlt_dataset(dataset.id)
+
     db_engine = get_relational_engine()
 
     async with db_engine.get_async_session() as session:
