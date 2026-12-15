@@ -1222,6 +1222,40 @@ async def test_a_multi_source_recall_on_partial_memory_with_nothing_to_read_gets
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [["graph"], ["session", "graph"]])
+async def test_partial_memory_with_an_empty_search_result_gets_the_marker_in_every_scope(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+    scope,
+):
+    """A search that returns nothing (no raise) on a partially built memory says why."""
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_probe(monkeypatch, graph_warmup_mod, _partial_probe(graph_warmup_mod, "indexed"))
+    graph_warmup_mod.clear_warmup_cache()
+    search_methods = importlib.import_module("cognee.modules.search.methods.search")
+
+    async def _nothing(**kwargs):
+        return []
+
+    monkeypatch.setattr(search_methods, "authorized_search", _nothing)
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        scope=scope,
+        user=_make_user(),
+    )
+
+    assert [(entry.source, entry.status) for entry in out] == [("system", "memory_indexed")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "graphs_empty",
     [

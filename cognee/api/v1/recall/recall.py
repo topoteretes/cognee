@@ -1349,12 +1349,21 @@ async def recall(
                     tagged.extend(
                         [ResponseGraphEntry(**item.model_dump(), source="graph") for item in items]
                     )
-                # Graph-only recalls always learn the memory's state; a
-                # multi-source recall only when this lane answered, so the
-                # tools "on_empty" fallback (which fires on an empty merge)
-                # keeps firing.
-                if partial_probe is not None and (sources == ["graph"] or tagged):
-                    tagged.append(_partial_memory_marker(partial_probe, recall_config))
+                # Every recall learns a partially built memory's state. An
+                # empty graph lane hands the marker to the lane helper, which
+                # holds it for a multi-source recall until the lanes are merged,
+                # so the tools "on_empty" fallback keeps firing.
+                if partial_probe is not None:
+                    marker = _partial_memory_marker(partial_probe, recall_config)
+                    if tagged:
+                        tagged.append(marker)
+                    else:
+                        tagged = _graph_lane_without_memory(
+                            marker,
+                            sources=sources,
+                            only_context=only_context,
+                            held_markers=held_markers,
+                        )
                 return tagged
 
             async def _run_tools() -> list[RecallResponse]:
