@@ -19,26 +19,31 @@ from cognee.infrastructure.databases.exceptions import EntityNotFoundError
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.integrations.credentials import (
     REVOKED_BY_OWNER,
+    CredentialInactiveError,
     decrypt_token_payload,
     get_credential_by_account,
     revoke_credential_by_account,
 )
 from cognee.modules.integrations.ingestion import sync_is_running
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
-from cognee.modules.integrations.outbound import require_outbound_http
+from cognee.modules.integrations.outbound import (
+    OutboundHttpDisabledError,
+    require_outbound_http,
+)
 from cognee.modules.search.types import SearchType
 from cognee.modules.users.methods import get_user
 
 from cognee_connector_slack.app import events, interactive
 from cognee_connector_slack.app.host import (
+    AskResult,
+    AskScope,
     MemoryDatasets,
-    SearchResult,
     SlackAccountNotFoundError,
     SlackConnection,
     SlackHost,
     SyncFacts,
 )
-from cognee_connector_slack.cognee_host.adapter import access_token_for
+from cognee_connector_slack.cognee_host.adapter import SlackReconnectError, access_token_for
 from cognee_connector_slack.cognee_host.handle_cognee_ask import (
     answers_from,
     rate_answer,
@@ -109,6 +114,8 @@ def slack_connection(
 class CogneeSlackHost:
     """:class:`~cognee_connector_slack.app.host.SlackHost` on cognee."""
 
+    refusals = (OutboundHttpDisabledError, CredentialInactiveError, SlackReconnectError)
+
     async def connection(self, team_id: str) -> SlackConnection | None:
         credential = await get_by_team(team_id)
         if credential is None or not is_active(credential):
@@ -124,8 +131,13 @@ class CogneeSlackHost:
     def require_outbound_http(self) -> None:
         require_outbound_http(PROVIDER)
 
-    async def revoke_connection(self, team_id: str) -> bool:
-        return await revoke_by_team(team_id)
+    async def revoke_connection(self, team_id: str, *, uninstalled: bool) -> bool:
+        found = await revoke_by_team(team_id)
+        if found and uninstalled:
+            # Slack's Developer Policy: the data is deleted 14 days later unless the
+            # workspace is connected again by then.
+            await record_uninstall(team_id)
+        return found
 
     async def resolve_member(self, connection: SlackConnection, member: str) -> UUID | None:
         return await resolve_owner_user_id(connection.record, connection.team_id, member)
@@ -159,16 +171,25 @@ class CogneeSlackHost:
             others=[dataset.id for dataset in readable if dataset.name != workspace_name],
         )
 
-    async def search(
-        self,
-        account: Any,
-        *,
-        question: str,
-        dataset_ids: list[Any],
-        channels: list[str] | None,
-    ) -> SearchResult:
-        node_name = [f"slack:channel:{channel}" for channel in channels] if channels else None
-        results = await cognee_search(
+    async def ask(self, account: Any, *, question: str, scopes: list[AskScope]) -> AskResult:
+        if any(scope.channels is not None and not scope.channels for scope in scopes):
+            raise ValueError("A Slack channel scope names at least one channel")
+        # One search per scope, at once: each answers for its own datasets.
+        results = await asyncio.gather(
+            *(self._search(account, question, scope) for scope in scopes)
+        )
+        # A rating weights the workspace dataset alone: the graph elements read within
+        # channels, not those of the member's other datasets.
+        scoped = [found for scope, found in zip(scopes, results) if scope.channels is not None]
+        return AskResult(
+            answers=[answer for found in results for answer in answers_from(found)],
+            used_graph_element_ids=used_graph_elements(scoped[0]) if scoped else None,
+        )
+
+    async def _search(self, account: Any, question: str, scope: AskScope) -> list[Any]:
+        channels = scope.channels
+        node_name = None if channels is None else [f"slack:channel:{c}" for c in channels]
+        return await cognee_search(
             query_text=question,
             # A channel scope is a node set filter, and an entity is one node for every
             # channel that names it: the hybrid entity lane would print a relation extracted
@@ -177,7 +198,7 @@ class CogneeSlackHost:
             # empty on a thin graph.
             query_type=SearchType.RAG_COMPLETION if node_name else SearchType.HYBRID_COMPLETION,
             user=account,
-            dataset_ids=dataset_ids,
+            dataset_ids=scope.dataset_ids,
             node_name=node_name,
             # G10: each result carries the chunks it read (``objects_result``), whose
             # payloads name their documents by title and link (SDK-1500); the answer shows
@@ -185,10 +206,6 @@ class CogneeSlackHost:
             include_references=True,
             verbose=True,
         )
-        return SearchResult(answers=answers_from(results), record=results)
-
-    def used_graph_elements(self, result: SearchResult) -> dict[str, list[str]] | None:
-        return used_graph_elements(result.record)
 
     async def remember_note(
         self,
@@ -276,9 +293,6 @@ class CogneeSlackHost:
 
     async def mark_thread_changed(self, team_id: str, channel_id: str, root_ts: str) -> None:
         await mark_thread_changed(team_id, channel_id, root_ts)
-
-    async def record_uninstall(self, team_id: str) -> None:
-        await record_uninstall(team_id)
 
     def sync_facts(self, connection: SlackConnection) -> SyncFacts:
         credential = connection.record

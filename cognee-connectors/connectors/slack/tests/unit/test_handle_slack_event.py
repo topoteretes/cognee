@@ -45,13 +45,20 @@ async def test_app_uninstalled_revokes_by_team():
         "team_id": "T123",
         "event": {"type": "app_uninstalled"},
     }
-    with patch(
-        "cognee_connector_slack.cognee_host.host.revoke_by_team",
-        new=AsyncMock(return_value=True),
-    ) as revoke:
+    with (
+        patch(
+            "cognee_connector_slack.cognee_host.host.revoke_by_team",
+            new=AsyncMock(return_value=True),
+        ) as revoke,
+        patch(
+            "cognee_connector_slack.cognee_host.host.record_uninstall", new=AsyncMock()
+        ) as record,
+    ):
         response = await handle_slack_event(_body(envelope))
 
     revoke.assert_awaited_once_with("T123")
+    # Slack's Developer Policy: the data is deleted 14 days after an uninstall.
+    record.assert_awaited_once_with("T123")
     assert response == {"ok": True}
 
 
@@ -231,6 +238,7 @@ async def test_an_edited_message_forgets_its_remembered_copies():
     with (
         patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
         patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.mark_thread_changed", new=AsyncMock()),
     ):
         await handle_slack_event(_body(_message_event(subtype="message_changed", message=edited)))
 

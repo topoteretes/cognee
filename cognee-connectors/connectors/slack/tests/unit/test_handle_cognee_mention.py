@@ -175,6 +175,18 @@ async def test_a_channel_outside_the_allowlist_is_refused_but_a_direct_message_i
 
 
 @pytest.mark.asyncio
+async def test_remember_in_a_channel_outside_the_allowlist_saves_nothing(slack):
+    """The allowlist limits every command but forget, unlink and status: a member cannot keep
+    notes from a channel the owner turned cognee off in."""
+    slack.credential = _credential(allowed=["C9"])
+    with patch.object(host, "remember_note", AsyncMock()) as save:
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("remember we chose Neon"))
+
+    assert _texts(slack) == [CHANNEL_NOT_ENABLED_MESSAGE]
+    save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_remember_with_text_saves_a_note_for_the_member(slack):
     with patch.object(host, "remember_note", AsyncMock()) as save:
         await mention.handle_cognee_mention(HOST, TEAM, _mention("remember we chose Neon for v2"))
@@ -430,6 +442,21 @@ async def test_a_mention_in_a_thread_is_answered_in_that_thread(slack):
 
 
 @pytest.mark.asyncio
+async def test_a_reply_slack_refuses_is_logged_but_a_fault_raises(monkeypatch):
+    """An ephemeral reply that does not arrive must not end the detached handler; a bug on
+    the way to Slack is not a refusal and raises."""
+    from cognee_connector_slack.source import SlackAPIError
+
+    connection = slack_connection(_credential())
+    monkeypatch.setattr(web_api, "_post", AsyncMock(side_effect=SlackAPIError("x", "fatal")))
+    await mention.post_ephemeral(HOST, connection, "C1", MEMBER, {"text": "hi"})
+
+    monkeypatch.setattr(web_api, "_post", AsyncMock(side_effect=TypeError("a bug")))
+    with pytest.raises(TypeError, match="a bug"):
+        await mention.post_ephemeral(HOST, connection, "C1", MEMBER, {"text": "hi"})
+
+
+@pytest.mark.asyncio
 async def test_post_ephemeral_sends_the_thread_to_slack(monkeypatch):
     sent = {}
 
@@ -442,7 +469,7 @@ async def test_post_ephemeral_sends_the_thread_to_slack(monkeypatch):
         async def __aexit__(self, *exc):
             return False
 
-        async def json(self):
+        async def json(self, *, content_type="application/json"):
             return {"ok": True}
 
     class _Session:

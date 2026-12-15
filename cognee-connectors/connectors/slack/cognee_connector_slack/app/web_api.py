@@ -6,6 +6,7 @@ with ``chat.postMessage`` and ``chat.postEphemeral`` (:func:`post_message`,
 (``SlackHost.require_outbound_http``), and none follows a redirect.
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -14,7 +15,7 @@ import aiohttp
 # This package's source and client: its errors are the classes the app catches.
 from cognee_connector_slack import source as slack_source_module
 from cognee_connector_slack.app.host import SlackConnection, SlackHost
-from cognee_connector_slack.source import SlackAPIError
+from cognee_connector_slack.source import SlackAPIError, SlackSourceError
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ async def post_ephemeral(
     thread_ts: str | None = None,
 ) -> None:
     """Show ``payload`` to ``user`` alone in ``channel``, in the thread ``thread_ts`` when
-    given. Logs a failure, never raises."""
+    given. Logs a reply Slack refused or could not take; any other error raises."""
     try:
         await _post(
             host,
@@ -53,7 +54,9 @@ async def post_ephemeral(
             "chat.postEphemeral",
             _message(channel, payload, thread_ts) | {"user": user},
         )
-    except Exception:  # an undelivered reply must not crash the detached handler
+    except (SlackSourceError, aiohttp.ClientError, asyncio.TimeoutError, *host.refusals):
+        # Slack refused or could not be reached: an undelivered reply must not crash the
+        # detached handler. Any other error is a fault and raises.
         logger.exception("Slack chat.postEphemeral failed for team %s", connection.team_id)
 
 

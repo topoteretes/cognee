@@ -90,12 +90,23 @@ class Answer:
 
 
 @dataclass(frozen=True)
-class SearchResult:
-    """One search: the answers it gave, and the host's own result (``record``), which
-    :meth:`SlackHost.used_graph_elements` reads for a rating."""
+class AskScope:
+    """What an answer may read: ``dataset_ids``, and within them only the messages of
+    ``channels``, or all of them when ``channels`` is ``None``. Never an empty list: a scope
+    that names no channel is left out, it never means every channel."""
+
+    dataset_ids: list[Any]
+    channels: list[str] | None
+
+
+@dataclass(frozen=True)
+class AskResult:
+    """The host's answer to one question: ``answers`` (one per dataset it searched, or one
+    for all of them when it combines them) and the graph elements a rating of the answer
+    moves, those read within channels (the workspace's); ``None`` when none were."""
 
     answers: list[Answer]
-    record: Any = field(repr=False, compare=False)
+    used_graph_element_ids: dict[str, list[str]] | None
 
 
 @dataclass(frozen=True)
@@ -104,6 +115,7 @@ class SyncFacts:
 
     ``degraded_reasons`` is empty after a sync that completed, and holds one sentence per
     failure kind after a degraded one. ``next_sync_at`` is ``None`` before the first sync.
+    Both datetimes are timezone-aware UTC: the status compares them with the current time.
     """
 
     history_since: str | None
@@ -123,6 +135,11 @@ class SlackHost(Protocol):
     otherwise.
     """
 
+    #: What :meth:`require_outbound_http` and :meth:`access_token` raise when the app may not
+    #: reach Slack now (calls to Slack are off on this server, or the token cannot be used).
+    #: The app catches these where a Slack call may fail quietly; anything else raises.
+    refusals: tuple[type[BaseException], ...]
+
     # -- The connection --------------------------------------------------------------------
 
     async def connection(self, team_id: str) -> SlackConnection | None:
@@ -131,7 +148,8 @@ class SlackHost(Protocol):
         ...
 
     async def access_token(self, connection: SlackConnection) -> str:
-        """The bot token, refreshed first when a rotating one is about to expire."""
+        """The bot token, refreshed first when a rotating one is about to expire. Raises one
+        of :attr:`refusals` when the token cannot be used."""
         ...
 
     def stored_bot_token(self, connection: SlackConnection) -> str | None:
@@ -139,11 +157,14 @@ class SlackHost(Protocol):
         ...
 
     def require_outbound_http(self) -> None:
-        """Raise when the server does not allow calls to Slack."""
+        """Raise one of :attr:`refusals` when the server does not allow calls to Slack."""
         ...
 
-    async def revoke_connection(self, team_id: str) -> bool:
-        """End the workspace's connection because Slack ended it; whether one was found."""
+    async def revoke_connection(self, team_id: str, *, uninstalled: bool) -> bool:
+        """End the workspace's connection because Slack ended it; whether one was found.
+
+        ``uninstalled`` is true when the app was uninstalled from the workspace, after which
+        the host deletes the workspace's data on its own schedule."""
         ...
 
     # -- Members ---------------------------------------------------------------------------
@@ -177,20 +198,10 @@ class SlackHost(Protocol):
         """What ``account`` may read, split into the workspace's dataset and the others."""
         ...
 
-    async def search(
-        self,
-        account: Any,
-        *,
-        question: str,
-        dataset_ids: list[Any],
-        channels: list[str] | None,
-    ) -> SearchResult:
-        """Answer ``question`` from ``dataset_ids`` as ``account``, within the messages of
-        ``channels`` when given (each chunk belongs to one channel), else from all of it."""
-        ...
-
-    def used_graph_elements(self, result: SearchResult) -> dict[str, list[str]] | None:
-        """The graph elements ``result`` read, which a rating of its answer moves."""
+    async def ask(self, account: Any, *, question: str, scopes: list[AskScope]) -> AskResult:
+        """Answer ``question`` as ``account`` from every scope in ``scopes``, and nothing
+        else. The host decides how: a search per scope, or one answer over all of them.
+        Raises ``ValueError`` for a scope whose ``channels`` is an empty list."""
         ...
 
     async def remember_note(
@@ -268,10 +279,6 @@ class SlackHost(Protocol):
         """Have the next sync read a thread again whose root looks unchanged."""
         ...
 
-    async def record_uninstall(self, team_id: str) -> None:
-        """Note that the app was uninstalled from the workspace."""
-        ...
-
     def sync_facts(self, connection: SlackConnection) -> SyncFacts:
         """The workspace's sync as last recorded."""
         ...
@@ -293,3 +300,10 @@ class SlackHost(Protocol):
     def spawn(self, work: Coroutine[Any, Any, None]) -> None:
         """Run ``work`` detached from the request, awaited when the server shuts down."""
         ...
+
+
+def protocol_members() -> list[str]:
+    """The names a :class:`SlackHost` implements: its methods and its attributes."""
+    names = set(getattr(SlackHost, "__annotations__", {}))
+    names.update(name for name in vars(SlackHost) if not name.startswith("_"))
+    return sorted(names)

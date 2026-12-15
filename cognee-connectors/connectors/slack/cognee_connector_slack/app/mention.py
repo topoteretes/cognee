@@ -35,6 +35,7 @@ from uuid import UUID
 
 from cognee_connector_slack.app.answer import finish_answer, format_answer
 from cognee_connector_slack.app.host import (
+    AskScope,
     SlackAccountNotFoundError,
     SlackConnection,
     SlackHost,
@@ -396,38 +397,28 @@ async def ask(
 
     # A previous owner's copy of the workspace carries the same name (G44): scoped too.
     readable = await host.readable_datasets(connection, account)
-    searches = []
+    scopes = []
     if readable.workspace and visible:
-        searches.append((readable.workspace, visible))
+        scopes.append(AskScope(dataset_ids=readable.workspace, channels=visible))
     if readable.others and channel is None:
-        searches.append((readable.others, None))
-    if not searches:
+        scopes.append(AskScope(dataset_ids=readable.others, channels=None))
+    if not scopes:
         # A channel answer reads only the workspace's channels; none of them is readable
         # here, so nothing was searched and "Nothing found" would be the wrong advice.
         await reply(notice(_nothing_to_read_message(connection)))
         return
     try:
-        results = await asyncio.gather(
-            *(
-                host.search(account, question=question, dataset_ids=dataset_ids, channels=channels)
-                for dataset_ids, channels in searches
-            )
-        )
+        result = await host.ask(account, question=question, scopes=scopes)
     except Exception:  # a search failure degrades to a chat message
         logger.exception("Search failed for Slack team %s", team_id)
         await reply(notice(SEARCH_FAILED_MESSAGE))
         return
 
-    fallback_text, blocks = format_answer(
-        [answer for result in results for answer in result.answers]
-    )
+    fallback_text, blocks = format_answer(result.answers)
     if not blocks:
         # Every dataset answered that it does not know: told to the member alone.
         await reply(notice(NOTHING_FOUND_MESSAGE))
         return
-    # The graph elements of the workspace search alone: a rating is applied to the
-    # workspace dataset.
-    used = host.used_graph_elements(results[0]) if readable.workspace and visible else None
     try:
         # A direct message's question and answer stay out of the record (Goran,
         # 2026-11-12): it is kept under the workspace's owner, and the answer may quote the
@@ -437,7 +428,7 @@ async def ask(
             member,
             question=question if channel else "",
             answer=fallback_text if channel else "",
-            used_graph_element_ids=used,
+            used_graph_element_ids=result.used_graph_element_ids,
         )
     except Exception:  # the answer is found: a cache that cannot keep it costs the rating
         logger.exception("Could not record a Slack answer for rating for team %s", team_id)

@@ -12,8 +12,9 @@ Nothing here imports cognee; ``tests/unit/test_slack_app_is_host_free.py`` holds
 
 from cognee_connector_slack.app.host import (
     Answer,
+    AskResult,
+    AskScope,
     MemoryDatasets,
-    SearchResult,
     SlackAccountNotFoundError,
     SlackConnection,
     SlackHost,
@@ -22,8 +23,9 @@ from cognee_connector_slack.app.host import (
 
 __all__ = [
     "Answer",
+    "AskResult",
+    "AskScope",
     "MemoryDatasets",
-    "SearchResult",
     "SlackAccountNotFoundError",
     "SlackConnection",
     "SlackHost",

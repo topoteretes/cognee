@@ -76,11 +76,7 @@ async def handle_slack_event(
     team_id = envelope.get("team_id")
 
     if event_type in _REVOKING_EVENT_TYPES and team_id and _ends_the_connection(event):
-        found = await host.revoke_connection(team_id)
-        if found and event_type == "app_uninstalled":
-            # Slack's Developer Policy: the host deletes the data 14 days later unless the
-            # workspace is connected again by then.
-            await host.record_uninstall(team_id)
+        found = await host.revoke_connection(team_id, uninstalled=event_type == "app_uninstalled")
         logger.info(
             "Slack %s for team %s — installation %s",
             event_type,

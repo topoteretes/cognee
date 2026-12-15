@@ -1,4 +1,5 @@
-"""The cognee-host entry points: ``register()``, ``routers()`` and the FastAPI signature shim."""
+"""The cognee host: ``register()``, ``routers()``, the FastAPI signature shim and
+``CogneeSlackHost``, the cognee implementation of ``SlackHost``."""
 
 import time
 
@@ -189,3 +190,134 @@ async def test_the_cognee_host_reads_the_connection_from_its_credential(monkeypa
     assert connection.record is credential
     assert connection.selected_channels() == ["C1", "C3"]
     assert connection.channel_allowed("C1") and not connection.channel_allowed("C3")
+
+
+@pytest.mark.asyncio
+async def test_a_question_scoped_to_no_channel_is_refused_not_widened(monkeypatch):
+    """An empty channel list names nothing to read; it must never mean the whole workspace."""
+    from unittest.mock import AsyncMock
+
+    from cognee_connector_slack.app.host import AskScope
+    from cognee_connector_slack.cognee_host import host
+
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(host, "cognee_search", search)
+
+    with pytest.raises(ValueError):
+        await host.HOST.ask(object(), question="q", scopes=[AskScope(["d"], channels=[])])
+    search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_cognee_host_searches_each_scope_and_rates_only_the_channel_scoped_one(
+    monkeypatch,
+):
+    """One search per scope, scoped by node set; a rating moves the graph elements of the
+    workspace search (within channels), never those of the member's own datasets."""
+    from unittest.mock import AsyncMock
+
+    from cognee_connector_slack.app.host import AskScope
+    from cognee_connector_slack.cognee_host import host
+
+    search = AsyncMock(side_effect=lambda **kwargs: [kwargs["dataset_ids"]])
+    monkeypatch.setattr(host, "cognee_search", search)
+    monkeypatch.setattr(host, "answers_from", lambda results: [])
+    monkeypatch.setattr(host, "used_graph_elements", lambda results: {"from": results})
+
+    result = await host.HOST.ask(
+        object(),
+        question="q",
+        scopes=[AskScope(["workspace"], channels=["C1"]), AskScope(["own"], channels=None)],
+    )
+
+    assert [call.kwargs["node_name"] for call in search.await_args_list] == [
+        ["slack:channel:C1"],
+        None,
+    ]
+    assert result.used_graph_element_ids == {"from": [["workspace"]]}
+
+    only_own = await host.HOST.ask(
+        object(), question="q", scopes=[AskScope(["own"], channels=None)]
+    )
+    assert only_own.used_graph_element_ids is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("found", "uninstalled", "recorded"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+async def test_only_an_uninstall_that_ended_a_connection_starts_the_deletion_clock(
+    monkeypatch, found, uninstalled, recorded
+):
+    from unittest.mock import AsyncMock
+
+    from cognee_connector_slack.cognee_host import host
+
+    monkeypatch.setattr(host, "revoke_by_team", AsyncMock(return_value=found))
+    record = AsyncMock()
+    monkeypatch.setattr(host, "record_uninstall", record)
+
+    assert await host.HOST.revoke_connection("T1", uninstalled=uninstalled) is found
+    assert record.await_count == (1 if recorded else 0)
+
+
+def _synced_credential(sync_status):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from cognee_connector_slack.cognee_host.sync import LAST_SYNC_COUNTS_KEY
+
+    return SimpleNamespace(
+        status="active",
+        user_id="owner",
+        provider_account_id="T1",
+        sync_status=sync_status,
+        last_synced_at=datetime(2026, 11, 2, 9, 30, tzinfo=timezone.utc),
+        provider_metadata={
+            "selected_channels": ["C1"],
+            LAST_SYNC_COUNTS_KEY: {"emitted": 3, "failed": 1, "failed_rate_limit": 1},
+        },
+    )
+
+
+@pytest.mark.parametrize(("sync_status", "explained"), [("degraded", True), ("ok", False)])
+def test_the_sync_facts_explain_only_a_degraded_sync(sync_status, explained):
+    from cognee_connector_slack.cognee_host import host
+
+    facts = host.HOST.sync_facts(host.slack_connection(_synced_credential(sync_status)))
+
+    assert (facts.new_items, facts.failed_items) == (3, 1)
+    assert bool(facts.degraded_reasons) is explained
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_sync_facts_say_whether_this_server_syncs(monkeypatch, enabled):
+    from types import SimpleNamespace
+
+    from cognee_connector_slack.cognee_host import host
+
+    monkeypatch.setattr(host, "slack_settings", SimpleNamespace(history_sync_enabled=enabled))
+
+    facts = host.HOST.sync_facts(host.slack_connection(_synced_credential("ok")))
+
+    assert facts.sync_enabled is enabled
+
+
+def test_the_cognee_host_implements_every_member_of_the_protocol_as_declared():
+    """No type checker runs in CI, so this holds ``CogneeSlackHost`` to ``SlackHost``: every
+    member exists, a coroutine where the protocol has one, with the same parameters."""
+    import inspect
+
+    from cognee_connector_slack.app.host import SlackHost, protocol_members
+    from cognee_connector_slack.cognee_host.host import CogneeSlackHost
+
+    for name in protocol_members():
+        declared = getattr(SlackHost, name, None)
+        implemented = getattr(CogneeSlackHost, name)
+        if declared is None:  # an attribute, such as ``refusals``
+            continue
+        assert inspect.iscoroutinefunction(implemented) == inspect.iscoroutinefunction(declared), (
+            name
+        )
+        assert inspect.signature(implemented) == inspect.signature(declared), name

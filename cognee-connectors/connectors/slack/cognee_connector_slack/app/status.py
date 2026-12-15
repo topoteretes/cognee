@@ -21,6 +21,7 @@ from cognee_connector_slack.app.host import (
     SlackHost,
     SyncFacts,
 )
+from cognee_connector_slack.source import SlackSourceError
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +124,7 @@ async def _memory(host: SlackHost, connection: SlackConnection) -> str:
     selected = connection.selected_channels()
     try:
         public = await membership.public_channels(host, connection)
-    except Exception:  # the way to Slack: one row says Unknown, the rest still shows
+    except (SlackSourceError, *host.refusals):  # one row says Unknown, the rest still shows
         logger.exception("Could not ask Slack which channels are public for the status")
         return UNKNOWN
     items = await host.workspace_item_count(connection)

@@ -11,10 +11,12 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from cognee.modules.integrations.outbound import OutboundHttpDisabledError
 
 from cognee_connector_slack.app import membership, status
 from cognee_connector_slack.cognee_host import host
 from cognee_connector_slack.cognee_host.host import HOST, slack_connection
+from cognee_connector_slack.source import SlackAPIError
 
 TEAM = "T0TEAM"
 INSTALLER = "U0INSTALLER"
@@ -218,13 +220,32 @@ async def test_a_running_sync_says_so(stores):
 
 @pytest.mark.asyncio
 async def test_a_row_slack_cannot_answer_says_unknown_and_the_rest_still_show(stores):
-    membership.public_channels.side_effect = RuntimeError("slack down")
+    membership.public_channels.side_effect = SlackAPIError("conversations.list", "fatal_error")
 
     rows = _fields(await _status(_credential()))
 
     assert rows["Memory"] == "Unknown"
     assert rows["Answers here"] == "Unknown"
     assert rows["You"] == "Linked as ana@acme.example"
+
+
+@pytest.mark.asyncio
+async def test_a_slack_call_the_server_refuses_says_unknown(stores):
+    """Outbound HTTP off on this server is the host's refusal, not a fault."""
+    membership.public_channels.side_effect = OutboundHttpDisabledError("slack")
+
+    rows = _fields(await _status(_credential()))
+
+    assert rows["Memory"] == "Unknown"
+
+
+@pytest.mark.asyncio
+async def test_a_fault_on_the_way_to_slack_fails_the_status(stores):
+    """Only Slack's answer and the host's refusal become "Unknown": a bug raises."""
+    membership.public_channels.side_effect = TypeError("a bug")
+
+    with pytest.raises(TypeError, match="a bug"):
+        await _status(_credential())
 
 
 @pytest.mark.asyncio

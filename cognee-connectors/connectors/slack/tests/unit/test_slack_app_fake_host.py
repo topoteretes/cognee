@@ -1,15 +1,16 @@
 """The ``@cognee`` dispatcher runs on any :class:`SlackHost`: driven through a host made of
 plain Python, with no cognee behind it, ``help``, ``status``, ``remember <text>``,
-``forget`` in a thread and a question send Slack exactly what the cognee server sent before
-the app was split from it.
+``forget`` in a thread and a question make the Slack calls the cognee server makes.
 
-``slack_app_replies.json`` holds those requests, recorded from the dispatcher as it was
-before the split (``cognee_host.handle_cognee_mention``, base a227b3684) for the same
-workspace, events and search result, with cognee's seams patched the way this suite
-patches them. Slack's Web API is the one fake: the session the app opens records each call.
+``slack_app_requests.json`` holds those calls per command: each post's URL, headers,
+redirect flag and JSON body as the text sent (key order included), and each read's method
+and parameters, in order. It is frozen: it was recorded once from the cognee server's own
+dispatcher for the same workspace, events and search result, and a deliberate change to a
+reply edits it in the same commit. Slack's Web API is the one fake.
 """
 
 import json
+import json as json_module
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +20,9 @@ import pytest
 from cognee_connector_slack.app import mention, web_api
 from cognee_connector_slack.app.host import (
     Answer,
+    AskResult,
+    AskScope,
     MemoryDatasets,
-    SearchResult,
     SlackConnection,
     SyncFacts,
 )
@@ -29,14 +31,17 @@ TEAM = "T0TEAM"
 OWNER_ID = "11111111-1111-1111-1111-111111111111"
 MEMBER = "U0MEMBER"
 LAST = datetime(2026, 11, 2, 9, 30, tzinfo=timezone.utc)
-RECORDED = json.loads((Path(__file__).parent / "slack_app_replies.json").read_text())
+RECORDED = json.loads((Path(__file__).parent / "slack_app_requests.json").read_text())
 
 
 class FakeHost:
     """A SlackHost with one connected workspace and everything it is asked kept in memory."""
 
+    refusals = (ConnectionRefusedError,)
+
     def __init__(self):
         self.calls: list[tuple[str, tuple, dict]] = []
+        self.spawned: list = []
 
     def _note(self, name, *args, **kwargs):
         self.calls.append((name, args, kwargs))
@@ -61,7 +66,7 @@ class FakeHost:
     def require_outbound_http(self):
         pass
 
-    async def revoke_connection(self, team_id):
+    async def revoke_connection(self, team_id, *, uninstalled):
         return True
 
     async def resolve_member(self, connection, member):
@@ -82,19 +87,17 @@ class FakeHost:
     async def readable_datasets(self, connection, account):
         return MemoryDatasets(workspace=["workspace"], others=[])
 
-    async def search(self, account, *, question, dataset_ids, channels):
-        self._note("search", question=question, dataset_ids=dataset_ids, channels=channels)
+    async def ask(self, account, *, question, scopes):
+        self._note("ask", question=question, scopes=scopes)
         cited = {
             "document_id": "d1",
             "document_title": "Q3 report",
             "document_url": "https://example.com/q3",
         }
-        return SearchResult(
-            answers=[Answer(text="We chose **Neon** for branching.", cited=[cited])], record=None
+        return AskResult(
+            answers=[Answer(text="We chose **Neon** for branching.", cited=[cited])],
+            used_graph_element_ids=None,
         )
-
-    def used_graph_elements(self, result):
-        return None
 
     async def remember_note(self, owner_user_id, **kwargs):
         self._note("remember_note", owner_user_id, **kwargs)
@@ -123,9 +126,6 @@ class FakeHost:
     async def mark_thread_changed(self, team_id, channel_id, root_ts):
         pass
 
-    async def record_uninstall(self, team_id):
-        pass
-
     def sync_facts(self, connection):
         return SyncFacts(
             history_since=None,
@@ -147,14 +147,19 @@ class FakeHost:
         return 40
 
     def spawn(self, work):
-        raise AssertionError("the dispatcher itself starts no background work")
+        self.spawned.append(work)
+        work.close()
 
 
 class _SlackReads:
     """``conversations.info``, ``users.info`` and ``users.conversations``: C1 is an
     ordinary channel, the member is no guest, C1 and C3 are public."""
 
+    def __init__(self, calls):
+        self.calls = calls
+
     def call(self, method, **params):
+        self.calls.append([method, params])
         if method == "conversations.info":
             return {"ok": True, "channel": {"id": params["channel"], "is_member": True}}
         if method == "users.info":
@@ -171,6 +176,7 @@ class _SlackWebApi:
 
     def __init__(self):
         self.calls = []
+        self.reads = []
 
     def __call__(self, host, **kwargs):
         return self
@@ -183,7 +189,13 @@ class _SlackWebApi:
 
     def post(self, url, json=None, headers=None, allow_redirects=True):
         self.calls.append(
-            {"url": url, "body": json, "headers": headers, "allow_redirects": allow_redirects}
+            {
+                "url": url,
+                # As aiohttp sends ``json=``: the text, in the order the app built it.
+                "body": json_module.dumps(json),
+                "headers": headers,
+                "allow_redirects": allow_redirects,
+            }
         )
         return self
 
@@ -211,16 +223,21 @@ EVENTS = {
 def slack(monkeypatch):
     api = _SlackWebApi()
     monkeypatch.setattr(web_api, "client_session", api)
-    monkeypatch.setattr(web_api.slack_source_module, "build_slack_service", lambda t: _SlackReads())
+    monkeypatch.setattr(
+        web_api.slack_source_module, "build_slack_service", lambda t: _SlackReads(api.reads)
+    )
     return api
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", list(EVENTS))
-async def test_a_command_sends_slack_what_the_cognee_server_sent_before_the_split(slack, command):
-    await mention.handle_cognee_mention(FakeHost(), TEAM, EVENTS[command])
+async def test_a_command_makes_the_slack_calls_the_cognee_server_makes(slack, command):
+    host = FakeHost()
+    await mention.handle_cognee_mention(host, TEAM, EVENTS[command])
 
-    assert json.loads(json.dumps(slack.calls)) == RECORDED[command]
+    assert json.loads(json.dumps(slack.calls)) == RECORDED[command]["posts"]
+    assert json.loads(json.dumps(slack.reads)) == RECORDED[command]["reads"]
+    assert host.spawned == []
 
 
 @pytest.mark.asyncio
@@ -249,12 +266,11 @@ async def test_each_command_reaches_the_host_with_what_it_asked_for(slack):
             {"team_id": TEAM, "channel_id": "C9", "message_ts": "1700000000.000100"},
         ),
         (
-            "search",
+            "ask",
             (),
             {
                 "question": "why did we choose Neon?",
-                "dataset_ids": ["workspace"],
-                "channels": ["C1", "C3"],
+                "scopes": [AskScope(dataset_ids=["workspace"], channels=["C1", "C3"])],
             },
         ),
         (
@@ -295,34 +311,38 @@ async def test_no_slack_read_is_made_while_the_host_refuses_outbound_http(monkey
 
 
 class _TwoDatasetsHost(FakeHost):
-    """A member who reads the workspace's dataset and one of their own; each search reports
-    the graph elements of the datasets it searched."""
+    """A member who reads the workspace's dataset and one of their own; the host reports the
+    graph elements a rating moves."""
 
     async def readable_datasets(self, connection, account):
         return MemoryDatasets(workspace=["workspace"], others=["own"])
 
-    async def search(self, account, *, question, dataset_ids, channels):
-        result = await super().search(
-            account, question=question, dataset_ids=dataset_ids, channels=channels
-        )
-        return SearchResult(answers=result.answers, record=dataset_ids)
-
-    def used_graph_elements(self, result):
-        return {"node_ids": result.record, "edge_ids": []}
+    async def ask(self, account, *, question, scopes):
+        answer = await super().ask(account, question=question, scopes=scopes)
+        return AskResult(answers=answer.answers, used_graph_element_ids={"node_ids": ["n1"]})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "member_channels, recorded",
-    [({"C1"}, {"node_ids": ["workspace"], "edge_ids": []}), (set(), None)],
-    ids=["workspace searched", "workspace left out"],
+    "member_channels, scopes",
+    [
+        (
+            {"C1"},
+            [
+                AskScope(dataset_ids=["workspace"], channels=["C1"]),
+                AskScope(dataset_ids=["own"], channels=None),
+            ],
+        ),
+        (set(), [AskScope(dataset_ids=["own"], channels=None)]),
+    ],
+    ids=["workspace through the member's channels", "workspace left out"],
 )
-async def test_a_rating_moves_only_the_workspace_searchs_graph_elements(
-    slack, monkeypatch, member_channels, recorded
+async def test_a_direct_message_asks_the_workspace_through_the_members_channels_only(
+    slack, monkeypatch, member_channels, scopes
 ):
-    """A direct message searches the workspace's dataset and the member's own; the rating is
-    applied to the workspace's dataset, so only that search's elements are kept with the
-    answer, and none when the workspace was not searched."""
+    """A direct message reads the member's own datasets whole and the workspace's dataset
+    only within the selected channels the member is in; none of it when there are none.
+    What the host says a rating moves is kept with the answer."""
     from unittest.mock import AsyncMock
 
     monkeypatch.setattr(mention, "member_channels", AsyncMock(return_value=member_channels))
@@ -331,5 +351,22 @@ async def test_a_rating_moves_only_the_workspace_searchs_graph_elements(
 
     await mention.handle_cognee_mention(host, TEAM, direct | {"text": "why Neon?", "ts": "2.2"})
 
-    ((_, _, kwargs),) = [call for call in host.calls if call[0] == "record_answer"]
-    assert kwargs["used_graph_element_ids"] == recorded
+    ((_, _, asked),) = [call for call in host.calls if call[0] == "ask"]
+    assert asked["scopes"] == scopes
+    ((_, _, recorded),) = [call for call in host.calls if call[0] == "record_answer"]
+    assert recorded["used_graph_element_ids"] == {"node_ids": ["n1"]}
+
+
+def test_the_fake_host_has_every_member_of_the_protocol():
+    """The fake stands in for a host only while it has what the protocol asks for."""
+    import inspect
+
+    from cognee_connector_slack.app.host import SlackHost, protocol_members
+
+    for name in protocol_members():
+        assert hasattr(FakeHost, name), name
+        declared = getattr(SlackHost, name, None)
+        if declared is not None:
+            assert inspect.iscoroutinefunction(
+                getattr(FakeHost, name)
+            ) == inspect.iscoroutinefunction(declared), name
