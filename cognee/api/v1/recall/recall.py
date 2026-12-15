@@ -655,12 +655,11 @@ async def recall(
     When ``cognee.serve()`` has connected a remote Cognee server, the call goes to that
     server and returns its results. Only the query, ``query_type``, dataset, ``top_k``,
     ``scope``, ``system_prompt``, node filter, session, ``only_context``, ``verbose``,
-    ``include_references``, ``response_model``, ``max_routed_datasets`` and tool/code
-    arguments are sent;
+    ``include_references``, ``response_model``, ``retriever_specific_config``,
+    ``max_routed_datasets`` and tool/code arguments are sent;
     ``llm_config``, ``embedding_config``, ``auto_route``, ``user``,
-    ``system_prompt_path``, ``node_name_filter_operator``, the graph tuning arguments
-    and the rest of ``retriever_specific_config`` are dropped, and the server applies
-    its own settings.
+    ``system_prompt_path``, ``node_name_filter_operator`` and the graph tuning arguments
+    are dropped, and the server applies its own settings.
 
     Args:
         query_text: Natural-language query.
@@ -910,6 +909,11 @@ async def recall(
             # and results come back with the validated dict in `structured`.
             # Read from the merged config so the dict form travels too.
             remote_response_model = (retriever_specific_config or {}).get("response_model")
+            remote_config = {
+                key: value
+                for key, value in (retriever_specific_config or {}).items()
+                if key != "response_model"
+            }
             results = await client.recall(
                 query_text,
                 query_type,
@@ -935,6 +939,7 @@ async def recall(
                 tools_trigger=tools_trigger,
                 code_query=code_query,
                 max_routed_datasets=max_routed_datasets,
+                retriever_specific_config=remote_config or None,
             )
             span.set_attribute(COGNEE_RECALL_SOURCE, "cloud")
             span.set_attribute(COGNEE_RESULT_COUNT, len(results) if results else 0)

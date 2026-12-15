@@ -614,7 +614,8 @@ async def recall(
         and no session_id is sent, falls back to COGNEE_MCP_RECALL_SEARCH_TYPE
         if configured on the server, else auto-routing.
     datasets : str, optional
-        Comma-separated dataset names to search within.
+        Comma-separated owned dataset names to search within. When omitted,
+        the server searches memory the caller can read; no default name is added.
     session_id : str, optional
         Session ID for session-first search. When omitted, the call runs in the
         default session, or in a new session of its own when
