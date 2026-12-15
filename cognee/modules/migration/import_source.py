@@ -577,7 +577,11 @@ async def _land_memories(
     replaces what the adapter imported before; an OMP payload's does not).
     """
     from cognee.api.v1.add import add
-    from cognee.modules.memory_revisions.receive_revision import mark_landed, receive_revision
+    from cognee.modules.memory_revisions.receive_revision import (
+        mark_landed,
+        receive_revision,
+        require_data_rows,
+    )
 
     # Canonical JSON cannot hold an integer past 2**53, so no exporter could
     # have checksummed one, and a revision this store mints from the memory
@@ -623,6 +627,7 @@ async def _land_memories(
             user=user,
             node_set=node_set,
         )
+    await require_data_rows(dataset.id, [data_id for data_id, _ in landing.values()])
     if can_delete:
         await _erase_data_rows(dataset.id, list(superseded), user)
     for revision_id in landing:

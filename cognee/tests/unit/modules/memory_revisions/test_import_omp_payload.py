@@ -174,6 +174,18 @@ async def test_crash_between_revision_row_and_add_is_replayed(store, dataset_id,
     assert list(await store.data_rows()) == [revision.data_id]
 
 
+async def test_a_body_add_did_not_store_erases_nothing(store, payload):
+    await store.run(payload([memory()]))
+    held = list(await store.data_rows())
+
+    store.add_stores_nothing = True
+    with pytest.raises(ValueError, match="no Data row"):
+        await store.run(payload([memory(FIRST, "r2", "r1", body="Status moves to Monday")]))
+
+    assert list(await store.data_rows()) == held
+    assert store.deleted == []
+
+
 async def export_unchanged_heads(store, dataset_id, directory, origin) -> None:
     """What an exporter does with imported memories nobody edited (plan section 4).
 

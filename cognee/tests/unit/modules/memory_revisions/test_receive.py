@@ -135,6 +135,14 @@ async def test_a_memory_without_canonical_form_is_invalid(receive):
     assert (result.outcome.outcome, result.outcome.reason) == ("rejected", "invalid")
 
 
+@pytest.mark.parametrize("rev", [None, "r1"])
+async def test_a_memory_with_a_lone_surrogate_is_invalid(receive, rev):
+    result = await receive(memory(rev, body="broken \ud800 text"))
+
+    assert (result.outcome.outcome, result.outcome.reason) == ("rejected", "invalid")
+    assert result.revision_id is None
+
+
 # --- step b ---------------------------------------------------------------
 
 

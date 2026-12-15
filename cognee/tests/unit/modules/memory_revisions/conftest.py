@@ -127,6 +127,7 @@ def store(engine, dataset_id, tmp_path, monkeypatch):
         pipeline_calls=[],
         graph_flushes=[],
         crash_in_add=False,
+        add_stores_nothing=False,
     )
     storage = LocalFileStorage(str(tmp_path / "data"))
 
@@ -153,6 +154,9 @@ def store(engine, dataset_id, tmp_path, monkeypatch):
         state.add_calls.append(
             SimpleNamespace(items=list(items), dataset_id=dataset_id, node_set=node_set)
         )
+        if state.add_stores_nothing:
+            # add() with RAISE_INCREMENTAL_LOADING_ERRORS=false: an errored run, no rows.
+            return
         async with engine.get_async_session() as session:
             for item in items:
                 digest = hashlib.md5(item.data.encode("utf-8")).hexdigest()

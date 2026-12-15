@@ -17,6 +17,7 @@ from sqlalchemy import or_, select
 
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.files.utils.get_file_content_hash import get_file_content_hash
+from cognee.modules.data.methods.get_existing_data_ids import get_existing_data_ids
 from cognee.modules.data.models import Data
 from cognee.modules.engine.models.node_set import InvalidNodeSetError, validate_node_set_names
 from cognee.modules.migration.omp import (
@@ -26,6 +27,7 @@ from cognee.modules.migration.omp import (
     verify_memory,
 )
 from cognee.modules.migration.receipt import RecordOutcome
+from cognee.shared.canonical_json import canonical_json
 
 from .erasure import awaits_erasure
 from .identity import (
@@ -115,8 +117,8 @@ async def receive_revision(
     """Apply the receiving rule to one memory object. The first match decides:
 
     a. no ``body``, ``body_encoding`` or ``stub`` set, ``tags`` that are not
-       valid node-set names, or an ``access.imported`` that is not an object:
-       ``rejected: invalid``
+       valid node-set names, an ``access.imported`` that is not an object, or
+       no canonical JSON form (a lone surrogate): ``rejected: invalid``
     b. a tombstone covers the identifier or this rev: ``rejected: forgotten``
     c. a checksum is present and fails: ``rejected: invalid``
     d. held, and landed or already superseded: ``unchanged``; ``consent`` and
@@ -165,6 +167,10 @@ async def receive_revision(
         )
     try:
         minted = minted_access(memory)
+        # A memory without a canonical form (RFC 8785), such as a body with a
+        # lone surrogate, could never be stored or checksummed: refuse it here,
+        # before any row, whether or not it carries a rev.
+        await asyncio.to_thread(canonical_json, memory.to_wire())
         rev = memory.rev or await asyncio.to_thread(received_rev, memory, origin)
     except ValueError as error:
         return ReceivedRevision(outcome("rejected", reason="invalid", detail=str(error)))
@@ -300,6 +306,19 @@ async def receive_revision(
                 revision.data_id for revision in revisions if awaits_erasure(revision)
             ],
         )
+
+
+async def require_data_rows(dataset_id: UUID, data_ids: list[UUID]) -> None:
+    """Raise ``ValueError`` unless every one of ``data_ids`` has a Data row in the dataset.
+
+    Run before the rows a batch supersedes are erased: add() may return an
+    errored run without raising, and nothing it did not replace is erased.
+    """
+    engine = get_relational_engine()
+    async with engine.get_async_session() as session:
+        missing = set(data_ids) - await get_existing_data_ids(session, data_ids, dataset_id)
+    if missing:
+        raise ValueError(f"add() stored no Data row for {sorted(map(str, missing))}.")
 
 
 async def mark_landed(revision_id: UUID) -> None:

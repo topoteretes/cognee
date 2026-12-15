@@ -119,6 +119,9 @@ def install_sinks(monkeypatch):
     async def fake_sync_local(dataset_id, identifiers, eraser):
         return None
 
+    async def fake_require_data_rows(dataset_id, data_ids):
+        return None
+
     async def fake_receive_revision(dataset_id, memory, *, default_origin, **options):
         """A store that holds nothing yet: every memory is accepted and must land."""
         return ReceivedRevision(
@@ -153,6 +156,7 @@ def install_sinks(monkeypatch):
     monkeypatch.setattr(cognify_module, "cognify", fake_cognify)
     monkeypatch.setattr(import_source_module, "_resolve_target", fake_resolve_target)
     monkeypatch.setattr(import_source_module, "_sync_local", fake_sync_local)
+    monkeypatch.setattr(receive_module, "require_data_rows", fake_require_data_rows)
     monkeypatch.setattr(receive_module, "receive_revision", fake_receive_revision)
     monkeypatch.setattr(receive_module, "mark_landed", fake_mark_landed)
     monkeypatch.setattr(
