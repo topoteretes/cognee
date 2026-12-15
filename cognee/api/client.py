@@ -26,6 +26,7 @@ import cognee.modules.integrations.gmail
 import cognee.modules.integrations.google_calendar
 import cognee.modules.integrations.google_drive
 import cognee.modules.integrations.linear
+import cognee.modules.integrations.local_folder.integration
 import cognee.modules.integrations.notion
 from cognee.api.exception_telemetry import send_api_exception_telemetry
 from cognee.api.startup_checks import report_default_user_login_posture
@@ -151,6 +152,15 @@ async def lifespan(app: FastAPI):
     from cognee.modules.improve import get_improve_config
 
     get_improve_config()
+
+    # Same posture for the ingest preflight hook (FR-0032): with
+    # COGNEE_INGEST_PREFLIGHT set, an unloadable hook or a missing/wrong
+    # scanner binary refuses startup instead of running unscanned.
+    from cognee.modules.integrations.local_folder.preflight import (
+        validate_preflight_configuration,
+    )
+
+    validate_preflight_configuration()
 
     from cognee.tasks.ingestion.save_data_item_to_storage import local_file_paths_configured
 

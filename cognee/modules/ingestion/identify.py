@@ -28,6 +28,29 @@ def content_hash_predicates(content_hash: str, user: User, dataset_id: UUID) -> 
     )
 
 
+async def exclude_source_members(session: AsyncSession, exclude: bool = True):
+    """A predicate keeping local-folder member rows out of hash dedup (FR-0032 E14).
+
+    A folder source owns its member rows: an unpinned upload carrying a
+    member's bytes must become its own row, never dedupe into (and later be
+    forgotten with) the member. Returns ``None`` when the members table does
+    not exist in this database (a partial test schema), so dedup there keeps
+    its plain behaviour instead of failing on a missing table.
+    """
+    if not exclude:
+        return None
+    from sqlalchemy import inspect
+
+    from cognee.modules.integrations.local_folder.models import LocalFolderSourceMember
+
+    def _has_table(sync_session) -> bool:
+        return inspect(sync_session.get_bind()).has_table(LocalFolderSourceMember.__tablename__)
+
+    if not await session.run_sync(_has_table):
+        return None
+    return Data.id.notin_(select(LocalFolderSourceMember.data_id))
+
+
 async def identify(data: IngestionData, user: User, dataset_id: UUID) -> UUID | None:
     """Resolve the existing ``Data`` row for this content in this dataset.
 
@@ -42,12 +65,11 @@ async def identify(data: IngestionData, user: User, dataset_id: UUID) -> UUID | 
     db_engine = get_relational_engine()
 
     async with db_engine.get_async_session() as session:
+        predicates = list(content_hash_predicates(content_hash, user, dataset_id))
+        if (member_filter := await exclude_source_members(session)) is not None:
+            predicates.append(member_filter)
         return (
-            await session.execute(
-                select(Data.id)
-                .filter(*content_hash_predicates(content_hash, user, dataset_id))
-                .limit(1)
-            )
+            await session.execute(select(Data.id).filter(*predicates).limit(1))
         ).scalar_one_or_none()
 
 
@@ -83,9 +105,11 @@ async def identify_data_by_hash(
     dedup lookup does not need an ``IngestionData`` adapter around it — the
     hash IS the identity, scoped by the shared predicates.
     """
-    predicates = content_hash_predicates(content_hash, user, dataset_id)
 
     async def _lookup(active_session: AsyncSession) -> Data | None:
+        predicates = list(content_hash_predicates(content_hash, user, dataset_id))
+        if (member_filter := await exclude_source_members(active_session)) is not None:
+            predicates.append(member_filter)
         return (
             await active_session.execute(select(Data).filter(*predicates).limit(1))
         ).scalar_one_or_none()

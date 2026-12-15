@@ -6,6 +6,7 @@ import { AGENT_CARDS } from "@/modules/integrations/agentCards";
 import { AUTOMATION_CARDS } from "@/modules/integrations/automationCards";
 import SetupConnectorSection from "./partials/SetupConnectorSection";
 import GoogleIntegrationsSection from "./partials/GoogleIntegrationsSection";
+import LocalFoldersSection from "./partials/LocalFoldersSection";
 import MoreDataSourcesSection from "./partials/MoreDataSourcesSection";
 import { useAgentConnectionStatus } from "./partials/useAgentConnectionStatus";
 
@@ -51,6 +52,8 @@ export default function IntegrationsPage(): ReactElement {
             <GoogleIntegrationsSection />
           </div>
         </div>
+
+        <LocalFoldersSection />
 
         <MoreDataSourcesSection />
 

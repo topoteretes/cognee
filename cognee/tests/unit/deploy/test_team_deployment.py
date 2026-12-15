@@ -55,6 +55,21 @@ def test_compose_mounts_three_read_only_sources_and_no_root_env_bind() -> None:
 
     assert "./global.cogneeignore:/app/.cognee/.cogneeignore:ro" in volumes
 
+    # FR-0032: the reviewed-fingerprints state dir is mounted read-only, and
+    # its interpolation input must be a variable cognee_team.py provides.
+    assert "${COGNEE_STATE_DIR}:/state:ro" in volumes
+
+
+def test_compose_pins_fr0032_preflight_scheduler_and_slot_hosts() -> None:
+    compose = load_compose()
+    cognee_env = env_to_dict(compose["services"]["cognee"]["environment"])
+
+    assert cognee_env["COGNEE_INGEST_PREFLIGHT"] == "gitleaks"
+    assert cognee_env["COGNEE_GITLEAKS_IGNORE_FILE"] == "/state/gitleaks.ignore"
+    assert cognee_env["INTEGRATIONS_SYNC_SCHEDULER_ENABLED"] == "true"
+    for slot in (1, 2, 3):
+        assert f"COGNEE_SOURCE_{slot}_HOST" in cognee_env
+
 
 def test_compose_pins_required_environment_values() -> None:
     compose = load_compose()

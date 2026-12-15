@@ -65,6 +65,7 @@ from cognee.modules.agents.registry import (
 )
 from cognee.modules.integrations.background import spawn_background
 from cognee.modules.integrations.base import (
+    Integration,
     OAuthIntegration,
     ResourceParentError,
     ResourceParentNotFoundError,
@@ -347,14 +348,23 @@ def _outbound_http_or_503(provider: str) -> None:
         raise HTTPException(status_code=503, detail=error.message) from error
 
 
-def _integration_or_404(provider: str) -> OAuthIntegration:
+def _integration_or_404(provider: str) -> Integration:
     try:
         return get_integration(provider)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unknown integration provider: {provider!r}")
 
 
-async def _credential_or_404(user: User, integration: OAuthIntegration, account_id: str | None):
+def _oauth_integration_or_404(provider: str) -> OAuthIntegration:
+    """The OAuth resolver: a registered non-OAuth connector (``local_folder``) is not an
+    OAuth provider, so the consent-screen routes answer it exactly like an unknown one."""
+    integration = _integration_or_404(provider)
+    if not isinstance(integration, OAuthIntegration):
+        raise HTTPException(status_code=404, detail=f"Unknown integration provider: {provider!r}")
+    return integration
+
+
+async def _credential_or_404(user: User, integration: Integration, account_id: str | None):
     """The user's newest active connection, or the one ``account_id`` names.
 
     ``None`` means the user has no connection at all. A named account that is not the
@@ -373,12 +383,12 @@ def _require_non_blank(account_id: str | None) -> None:
         raise HTTPException(status_code=422, detail="account_id must not be blank")
 
 
-def _account_not_connected(integration: OAuthIntegration) -> HTTPException:
+def _account_not_connected(integration: Integration) -> HTTPException:
     return HTTPException(status_code=404, detail=f"{integration.provider} account is not connected")
 
 
 async def _connected_credential_or_404(
-    user: User, integration: OAuthIntegration, account_id: str | None
+    user: User, integration: Integration, account_id: str | None
 ):
     """``_credential_or_404`` for routes that act on a connection: none at all is a 404 too."""
     credential = await _credential_or_404(user, integration, account_id)
@@ -526,7 +536,7 @@ def _start_authorization(provider: str, user: User) -> tuple[str, str]:
     """The provider's authorize URL for ``user`` and the nonce its state carries; the
     caller sets the nonce cookie on its response: the state says which user started it,
     the cookie that the browser finishing it is the same one (:func:`_set_install_nonce`)."""
-    integration = _integration_or_404(provider)
+    integration = _oauth_integration_or_404(provider)
     _outbound_http_or_503(provider)
     try:
         nonce = secrets.token_urlsafe(32)
@@ -621,6 +631,13 @@ def _frontend_redirect(integration: OAuthIntegration, outcome: str) -> RedirectR
 def get_integrations_router():
     integrations_router = APIRouter(lifespan=linear_resume_lifespan)
     integrations_router.include_router(get_sync_progress_router())
+    # Local-folder routes are declared before the generic {provider} routes so
+    # ``local_folder`` is never captured as a provider segment on these paths.
+    from cognee.api.v1.integrations.routers.get_local_folder_router import (
+        get_local_folder_router,
+    )
+
+    integrations_router.include_router(get_local_folder_router())
     # A router holds one lifespan, and an included router's lifespan runs with its parent's.
     integrations_router.include_router(APIRouter(lifespan=sync_scheduler_lifespan))
 
@@ -984,7 +1001,7 @@ def get_integrations_router():
         """OAuth redirect target — state-authenticated, browser-facing."""
         with new_span("cognee.integrations.callback") as span:
             span.set_attribute("cognee.integrations.provider", provider)
-            integration = _integration_or_404(provider)
+            integration = _oauth_integration_or_404(provider)
 
             if error:
                 # The user clicked "Cancel" on the provider's consent screen
@@ -1092,7 +1109,7 @@ def get_integrations_router():
         """
         with new_span("cognee.integrations.events") as span:
             span.set_attribute("cognee.integrations.provider", provider)
-            integration = _integration_or_404(provider)
+            integration = _oauth_integration_or_404(provider)
             verifier = integration.webhook_verifier()
             if verifier is None:
                 raise HTTPException(
@@ -1422,7 +1439,9 @@ def get_integrations_router():
           connection; a blank id returns 422.
         """
         integration = _integration_or_404(provider)
-        _outbound_http_or_503(provider)
+        if isinstance(integration, OAuthIntegration):
+            # A non-OAuth connector (a local folder) makes no outbound calls to refuse.
+            _outbound_http_or_503(provider)
         credential = await _connected_credential_or_404(user, integration, account_id)
         await require_sync_not_paused(
             credential_id=credential.id, principal_id=owner_principal_id(credential)

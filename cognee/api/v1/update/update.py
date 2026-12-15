@@ -32,6 +32,21 @@ from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("update")
 
+
+async def _run_replacement_preflight(data) -> None:
+    """Scan the replacement bytes before either update branch touches them (FR-0032)."""
+    from cognee.modules.ingestion.exceptions import IngestionError
+    from cognee.modules.integrations.local_folder.preflight import (
+        IngestPreflightBlockedError,
+        preflight_ingest_data,
+    )
+
+    try:
+        await preflight_ingest_data(data)
+    except IngestPreflightBlockedError as error:
+        raise IngestionError(message=str(error), status_code=400) from error
+
+
 # What a caller is told when the full rebuild stops at a file it could not remove.
 REBUILD_INTERRUPTED = (
     "The update stored the document's new content but did not finish: its memory has not "
@@ -56,6 +71,9 @@ async def update(
     chunker: type[Chunker] | None = None,
     policy: ChunkPolicy = DEFAULT_CHUNK_POLICY,
     extractor: Literal["llm", "gliner_demo", "gliner"] | None = None,
+    processing_mode: str | None = None,
+    data_per_batch: int | None = None,
+    chunks_per_batch: int | None = None,
 ) -> dict:
     """
     Update existing data in Cognee.
@@ -151,6 +169,10 @@ async def update(
                  the GLiNER demo otherwise. Applies to both the chunk-level path and
                  the full rebuild. Use the extractor the document was ingested with;
                  the baseline does not record it.
+        processing_mode, data_per_batch, chunks_per_batch: The cognify processing
+                  controls, validated exactly as ``cognify()`` validates them and
+                  forwarded to the full rebuild's cognify run (which processes only
+                  this document). Unset means the server default.
 
     Returns:
         One dict on every path (schema: ``UpdateResult``), a superset of the
@@ -191,6 +213,9 @@ async def update(
                 ("chunker", chunker, None),
                 ("policy", policy, DEFAULT_CHUNK_POLICY),
                 ("extractor", extractor, None),
+                ("processing_mode", processing_mode, None),
+                ("data_per_batch", data_per_batch, None),
+                ("chunks_per_batch", chunks_per_batch, None),
             )
             if value is not default
         ]
@@ -207,6 +232,15 @@ async def update(
             node_set=node_set,
             chunk_level_diff=chunk_level_diff,
         )
+
+    # Validate the processing controls exactly as cognify() does, before any
+    # branch runs: a bad combination (``sequential`` with ``data_per_batch``
+    # above 1) must fail here, not after the document's memory was dropped.
+    from cognee.modules.cognify.processing_mode import resolve_processing_plan
+
+    resolve_processing_plan(
+        processing_mode, data_per_batch, chunks_per_batch, config=get_cognify_config()
+    )
 
     started = perf_counter()
     if not user:
@@ -234,6 +268,11 @@ async def update(
     # explicit server path is refused here, not after the full rebuild has
     # already dropped the document's memory, and both paths store the rest as text.
     data = screen_server_paths(data)
+
+    # The ingest preflight hook scans the replacement before either branch
+    # loads or extracts it — the chunk-level path never passes through add(),
+    # so this is its only gate (FR-0032). A block refuses the update whole.
+    await _run_replacement_preflight(data)
 
     # Authorize before the id is resolved: a caller without write access must
     # not learn from 404-versus-further whether a (dataset, data) pair exists.
@@ -363,6 +402,11 @@ async def update(
         pinned_item = data
     else:
         pinned_item = DataItem(data=data, data_id=pinned_id)
+    # The replacement was scanned above; mark the re-add so add()'s own
+    # preflight does not rescan it under staging paths (FR-0032).
+    pinned_system = dict(getattr(pinned_item, "system_metadata", None) or {})
+    pinned_system["local_folder_preflight"] = "passed"
+    pinned_item.system_metadata = pinned_system
 
     try:
         await add(
@@ -394,6 +438,12 @@ async def update(
         extractor=resolved_extractor,
         chunker=chunker,
         chunk_size=fallback_chunk_size,
+        processing_mode=processing_mode,
+        data_per_batch=data_per_batch,
+        chunks_per_batch=chunks_per_batch,
+        # The rebuild processes only the document it replaced, never every
+        # unfinished document sharing the dataset (FR-0032 E15).
+        data_ids=[pinned_id],
         # An errored run is reported as a failed result, not raised: the
         # caller gets the document id and the error to retry this one update.
         # So is a failed step after the completed run (``after_run_error``).

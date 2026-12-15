@@ -47,16 +47,23 @@ async def identify_many(
     result: dict[str, UUID] = {}
 
     async def _lookup(active_session: AsyncSession) -> None:
+        # FR-0032 E14: an unpinned item never dedupes into a folder-source
+        # member row — the member's source may later forget it, and an
+        # upload sharing its bytes must survive as its own row.
+        from cognee.modules.ingestion.identify import exclude_source_members
+
+        member_filter = await exclude_source_members(active_session)
         for start in range(0, len(hashes), _CHUNK_SIZE):
             chunk = hashes[start : start + _CHUNK_SIZE]
-            rows = await active_session.execute(
-                select(Data.id, Data.content_hash).filter(
-                    Data.dataset_id == dataset_id,
-                    Data.content_hash.in_(chunk),
-                    Data.owner_id == user.id,
-                    tenant_filter,
-                )
-            )
+            filters = [
+                Data.dataset_id == dataset_id,
+                Data.content_hash.in_(chunk),
+                Data.owner_id == user.id,
+                tenant_filter,
+            ]
+            if member_filter is not None:
+                filters.append(member_filter)
+            rows = await active_session.execute(select(Data.id, Data.content_hash).filter(*filters))
             for data_id, content_hash in rows.fetchall():
                 # Keep the first hit per hash (matches identify()'s .limit(1)
                 # semantics: if duplicate rows exist, we take whichever the DB

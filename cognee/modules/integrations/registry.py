@@ -11,17 +11,17 @@ only core dependencies and register unconditionally from their
 gate its own import instead.
 """
 
-from cognee.modules.integrations.base import OAuthIntegration
+from cognee.modules.integrations.base import Integration
 
-supported_integrations: dict[str, OAuthIntegration] = {}
+supported_integrations: dict[str, Integration] = {}
 
 
-def use_integration(integration: OAuthIntegration) -> None:
+def use_integration(integration: Integration) -> None:
     """Register ``integration`` under its own ``provider`` name."""
     supported_integrations[integration.provider] = integration
 
 
-def get_integration(provider: str) -> OAuthIntegration:
+def get_integration(provider: str) -> Integration:
     """Look up a registered integration by provider name.
 
     Raises:

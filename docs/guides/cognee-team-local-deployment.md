@@ -1,3 +1,4 @@
+
 # Team-Local Cognee Deployment Guide
 
 This is the canonical setup guide for the shared local cognee service on clones of this fork. It
@@ -177,7 +178,6 @@ Run every command from the repository root in a terminal (zsh or bash).
 ### 1. Build the images
 
 Two images, both built from this checkout. Only the API image takes a build argument/KUZU_BUFFER_POOL_SIZE=4294967296
-
 
 (`--build-arg COGNEE_EXTRAS=docs`, required for `.docx`, `.pptx` and `.xlsx`; no `--no-cache`):
 
@@ -367,6 +367,29 @@ Later `up` runs reuse the saved image, so `--image` is optional:
 uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docscurl -X POST \uv run --with keyring distributed/deploy/team/cognee_team.py check
 uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
+
+### Folder sources: drift sync from the UI, CLI and schedule (FR-0032)
+
+A folder source binds one `/sources/<n>` root to one dataset. Create it in the UI
+(**Integrations → Local folders**: browse the mounts, pick a dataset, set processing
+options), or from the CLI:
+
+```bash
+uv run --with keyring scripts/cognee_ingest.py source add --root /sources/1/docs --dataset-id <uuid>
+uv run --with keyring scripts/cognee_ingest.py sync preview <source-id>
+uv run --with keyring scripts/cognee_ingest.py sync run <source-id>
+uv run --with keyring scripts/cognee_ingest.py schedule set <source-id> --interval-minutes 1440
+```
+
+The first apply always needs a preview. A sync stages new/changed files, secret-scans
+the staged copies **on the server** (the reviewed fingerprints in
+`<state-root>/gitleaks.ignore`, mounted read-only; the CLI host scan is gone), then
+applies adds → updates → forgets. Rows already ingested from the same root are adopted.
+If a slot is remounted to a different host folder, runs refuse with `mount changed`
+until **Rebind** in the UI (or `source rebind`). Scheduled applies never forget every
+member — that outcome is manual-only. HTML rows ingested before `*.html` joined the
+global ignore become missing on the first apply and are forgotten; read the forced
+preview before applying.
 
 ### Desktop apps on macOS
 
@@ -804,14 +827,14 @@ file invalid and block the preflight. The helper never edits this file.
 
 Run the ingest again. The terminal distinguishes:
 
-| Status                                      | Meaning and action                                                                                              |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `gitleaks unavailable`                      | Install Gitleaks 8.30.1 on `PATH`; no report remains.                                                           |
-| `invalid suppression file`                  | Fix the named line and run `chmod 600 "$IGNORE"`; no report remains.                                             |
-| `source-controlled suppression present`     | Remove `.gitleaksignore` from the exact scan root, or choose a parent or child directory; no report remains.     |
-| `gitleaks scan failed`                       | Diagnose the Gitleaks stderr tail and config or filesystem error. This is not a finding result; the report is `[]`. |
-| `gitleaks findings detected`                | Review every listed finding. A same-rule finding elsewhere is still new; remediate it or add one exact review.   |
-| `gitleaks preflight: passed`                | No unreviewed findings. The line states how many reviewed fingerprints were suppressed and FR-0026 rules skipped. |
+| Status                                    | Meaning and action                                                                                                    |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `gitleaks unavailable`                  | Install Gitleaks 8.30.1 on `PATH`; no report remains.                                                               |
+| `invalid suppression file`              | Fix the named line and run `chmod 600 "$IGNORE"`; no report remains.                                                |
+| `source-controlled suppression present` | Remove `.gitleaksignore` from the exact scan root, or choose a parent or child directory; no report remains.        |
+| `gitleaks scan failed`                  | Diagnose the Gitleaks stderr tail and config or filesystem error. This is not a finding result; the report is `[]`. |
+| `gitleaks findings detected`            | Review every listed finding. A same-rule finding elsewhere is still new; remediate it or add one exact review.        |
+| `gitleaks preflight: passed`            | No unreviewed findings. The line states how many reviewed fingerprints were suppressed and FR-0026 rules skipped.     |
 
 Any reviewed fingerprint under the scanned directory that no longer appears is printed as a
 stale warning. Remove its block. Moving or editing the original finding changes its fingerprint
@@ -947,6 +970,9 @@ want a fully reproducible rebuild.
 ```bash
 docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
 docker build -t cognee/cognee-ui:fork cognee-frontend
+# Or the following if not restarting with cognee up
+cd distributed/deploy/team
+docker compose up -d --force-recreate frontend
 ```
 
 Keep `--build-arg COGNEE_EXTRAS=docs` on every rebuild: an image built without it loses office

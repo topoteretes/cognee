@@ -38,6 +38,7 @@ def load_team_module() -> types.ModuleType:
 team = load_team_module()
 
 GOOD_SECRETS = {
+    "INTEGRATION_CREDENTIALS_KEY": "a-long-credentials-key",
     "API_KEY_HASH_SALT": "a-long-random-salt",
     "DEFAULT_USER_PASSWORD": "a-long-pass",
     "FASTAPI_USERS_JWT_SECRET": "a-long-jwt-secret",
@@ -54,6 +55,8 @@ def good_env() -> dict[str, str]:
         "JWT_LIFETIME_SECONDS": "518400",
         "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/sources",
         "COGNEE_STRICT_INGEST_PATHS": "true",
+        "COGNEE_INGEST_PREFLIGHT": "gitleaks",
+        "INTEGRATIONS_SYNC_SCHEDULER_ENABLED": "true",
         "ACCEPT_LOCAL_FILE_PATH": "true",
         "CORS_ALLOWED_ORIGINS": "http://127.0.0.1:3000",
         "ALLOWED_HOSTS": "localhost,127.0.0.1,[::1],cognee",
@@ -78,6 +81,8 @@ WRONG_VALUES = {
     "JWT_LIFETIME_SECONDS": "3600",
     "COGNEE_ALLOWED_LOCAL_FILE_ROOTS": "/",
     "COGNEE_STRICT_INGEST_PATHS": "false",
+    "COGNEE_INGEST_PREFLIGHT": "none",
+    "INTEGRATIONS_SYNC_SCHEDULER_ENABLED": "false",
     "ACCEPT_LOCAL_FILE_PATH": "false",
     "CORS_ALLOWED_ORIGINS": "*",
     "ALLOWED_HOSTS": "*",
@@ -511,3 +516,50 @@ def test_up_with_no_ui_skips_the_ui_profile_and_the_image_check(
     team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", no_ui=True))
 
     assert stubbed_up["compose"][0][0] == ["up", "-d"]
+
+
+def test_write_env_file_includes_fr0032_interpolation_keys(tmp_path) -> None:
+    """Regression (FR-0032 live `up` failure): keys in env_values but not in
+    write_env_file's ordered list were silently dropped, so compose
+    interpolated `:/state:ro` and refused the spec."""
+    env_file = tmp_path / ".env"
+    team.write_env_file(
+        env_file,
+        {
+            "COGNEE_STATE_DIR": "/state/root",
+            "COGNEE_SOURCE_1_HOST": "/host/one",
+            "COGNEE_SOURCE_2_HOST": "",
+            "COGNEE_SOURCE_3_HOST": "/host/three",
+        },
+    )
+    written = team.parse_env_file(env_file)
+    assert written["COGNEE_STATE_DIR"] == "/state/root"
+    assert written["COGNEE_SOURCE_1_HOST"] == "/host/one"
+    assert written["COGNEE_SOURCE_3_HOST"] == "/host/three"
+
+
+def test_compose_runtime_env_carries_state_dir_from_saved_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    saved = tmp_path / ".env"
+    saved.write_text("COGNEE_STATE_DIR=/state/root\nCOGNEE_SOURCE_1_HOST=/host/one\n")
+    monkeypatch.setattr(team, "ENV_FILE", saved)
+    monkeypatch.delenv("COGNEE_STATE_DIR", raising=False)
+    monkeypatch.setattr(team, "get_or_create_keyring_value", lambda name, num_bytes=24: "x")
+
+    runtime_env = team.compose_runtime_env()
+
+    assert runtime_env["COGNEE_STATE_DIR"] == "/state/root"
+    assert runtime_env["COGNEE_SOURCE_1_HOST"] == "/host/one"
+
+
+def test_check_api_key_prefers_owner_write_key_over_reader_key(monkeypatch) -> None:
+    """Regression: COGNEE_API_KEY held the MCP reader key (not superuser), so
+    `check` got HTTP 403 from the settings endpoint on an otherwise healthy
+    stack. The owner/write key must be preferred."""
+    keys = {"COGNEE_API_KEY": "reader-key", "COGNEE_WRITE_API_KEY": "owner-key"}
+    monkeypatch.setattr(team, "get_keyring_value", lambda name: keys.get(name))
+    assert team.check_api_key() == "owner-key"
+
+    keys.pop("COGNEE_WRITE_API_KEY")
+    assert team.check_api_key() == "reader-key"

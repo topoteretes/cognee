@@ -78,6 +78,7 @@ on top of upstream.
 | FR-0028 | Cognify extraction offload to a network LLM host | draft (to be re-scoped after the first sync against upstream's remote GLiNER worker, SDK-980) | unresolved |
 | FR-0029 | Merge upstream releases into the fork, starting with the first sync | draft (Phase 0, the history link, done 2026-12-02; first sync not started) | proprietary |
 | FR-0031 | Stable graph storage for long-running cognify | in progress (row-per-ref Ladybug provenance, capacity preflight and 4 GiB stopgap) | upstream-candidate |
+| FR-0032 | Folder sources: drift detection, sync and scheduling from the UI, API and CLI (phases P1 engine/API, P2 team security, P3 CLI, P4 UI) | implemented in code (unit/integration suites pass; recorded 16 GB host E2E still pending — see the FR) | split: engine, API and UI upstream-candidate; team Gitleaks, mount pin and CLI proprietary |
 
 Work orders live in `work-orders/feature-request/`.
 

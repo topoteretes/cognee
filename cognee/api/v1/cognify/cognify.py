@@ -411,6 +411,21 @@ register_task_resolver_factory(PORTABLE_COGNIFY_RESOLVER, build_portable_cognify
 register_task_resolver_factory(PORTABLE_INDEXING_RESOLVER, build_portable_indexing_task_resolver)
 
 
+def _selected_data_rows(data_ids: list[UUID] | None):
+    """Stub ``Data`` rows naming a ``data_ids`` selection for ``run_pipeline(data=...)``.
+
+    Only the id is set: the pipeline re-reads each row under the dataset lock
+    (:func:`get_selected_dataset_data`), which drops rows deleted meanwhile
+    and refuses a row of another dataset. ``None`` selects nothing here and
+    lets the run cover the whole dataset, as before.
+    """
+    if data_ids is None:
+        return None
+    from cognee.modules.data.models import Data
+
+    return [Data(id=data_id) for data_id in data_ids]
+
+
 async def cognify(
     datasets: str | list[str] | list[UUID] | None = None,
     user: User = None,
@@ -438,6 +453,7 @@ async def cognify(
     early_chunk_indexing: bool | None = None,
     data_item_executor: DataItemExecutor | None = None,
     processing_mode: ProcessingMode | None = None,
+    data_ids: list[UUID] | None = None,
     **kwargs,
 ):
     """
@@ -599,6 +615,14 @@ async def cognify(
                  this process. Each process applies ``data_per_batch`` to the items
                  it runs, so more of the call's items run at a time than in one
                  process. Raises while connected to a remote instance.
+        data_ids: Process only these documents (within the selected datasets),
+                  instead of every unfinished document in them. The selection is
+                  re-read under the dataset lock and rows deleted meanwhile are
+                  dropped; a row belonging to another dataset raises. Callers
+                  processing a known subset (a folder sync's new documents, an
+                  update()'s rebuild) pass this so unrelated unfinished documents
+                  are neither processed nor charged this call's processing
+                  options. Raises while connected to a remote instance.
 
     Returns:
         Union[dict, list[PipelineRunInfo], DryRunEstimate]:
@@ -797,6 +821,11 @@ async def cognify(
                 "data_item_executor is not supported while connected to a remote Cognee "
                 "instance. Call cognee.disconnect() to run the pipeline locally."
             )
+        if data_ids is not None:
+            raise ValueError(
+                "data_ids is not supported while connected to a remote Cognee "
+                "instance. Call cognee.disconnect() to process the selection locally."
+            )
         return await client.cognify(
             datasets,
             chunk_size=chunk_size,
@@ -981,6 +1010,7 @@ async def cognify(
                 pipeline=run_memory_pipelines,
                 indexing_tasks=resolve_indexing_tasks,
                 datasets=datasets,
+                data=_selected_data_rows(data_ids),
                 tasks=resolve_cognify_tasks,
                 pipeline_name=COGNIFY_PIPELINE_NAME,
                 user=user,
