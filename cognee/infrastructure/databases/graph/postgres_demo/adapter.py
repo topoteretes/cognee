@@ -786,14 +786,6 @@ class PostgresDemoAdapter(GraphDBInterface):
                 if self.schema:
                     await _require_schema(connection, self.schema)
                 await connection.run_sync(_meta.create_all, checkfirst=True)
-                # Edges are looked up by their object id on feedback writes. ``create_all``
-                # only makes indexes with a table it creates, so this one is made on its own.
-                await connection.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS kg_edge_object_id_idx "
-                        "ON kg_edge ((props->>'edge_object_id'))"
-                    )
-                )
                 # Neither the previous layout's tables nor the mark: a schema this adapter
                 # is the first to open.
                 if not (await connection.execute(_LAYOUT_TABLES)).scalars().all():
@@ -888,9 +880,10 @@ class PostgresDemoAdapter(GraphDBInterface):
         replace: bool,
         source_ref_key: SourceRefKeys,
         pipeline_run_id: str | None,
+        keep_learned: bool = True,
     ) -> None:
         """Plan and write one node batch with its refs."""
-        plans = await self._plan_node_batch(session, incoming, types, replace)
+        plans = await self._plan_node_batch(session, incoming, types, replace, keep_learned)
         node_ids = await self._apply_node_plans(session, plans)
         pairs = ref_pairs(source_ref_key, node_ids, rebuilt_properties.node_key)
         await self._attach_refs(session, "node", pairs, pipeline_run_id)
@@ -901,15 +894,21 @@ class PostgresDemoAdapter(GraphDBInterface):
         incoming: dict[str, _Incoming],
         types: dict[ClassKey, NodeType],
         replace: bool,
+        keep_learned: bool,
     ) -> list["_NodePlan"]:
-        """What a write of ``incoming`` does to each node. Only reads."""
+        """What a write of ``incoming`` does to each node. Only reads.
+
+        A stored node keeps its learned properties, also when ``replace`` stores the
+        rest of the incoming node whole. ``keep_learned=False`` is for the writes that
+        set them.
+        """
         stored = await self._nodes_by_uid(session, list(incoming))
         plans = []
         for uid, node in incoming.items():
             node_type = types[node.class_key]
             record = stored.get(uid)
             properties = node.properties
-            if record is not None and not replace:
+            if record is not None and keep_learned:
                 learned = {
                     key: record.properties[key]
                     for key in LEARNED_NODE_PROPERTIES
@@ -1081,6 +1080,7 @@ class PostgresDemoAdapter(GraphDBInterface):
                 replace=True,
                 source_ref_key=None,
                 pipeline_run_id=None,
+                keep_learned=False,
             )
             await session.commit()
         return True
@@ -1138,6 +1138,7 @@ class PostgresDemoAdapter(GraphDBInterface):
                     replace=True,
                     source_ref_key=None,
                     pipeline_run_id=None,
+                    keep_learned=False,
                 )
             await session.commit()
         return {node_id: uid in records for uid, (node_id, _) in by_uid.items()}
@@ -1196,8 +1197,9 @@ class PostgresDemoAdapter(GraphDBInterface):
     ) -> dict[str, tuple[str, str, str, dict]]:
         """The edges whose ``edge_object_id`` is in the set, keyed by that id.
 
-        ``edge_object_id`` is stored in ``props`` on every write, so the match is a
-        filtered read: only the requested edges come back.
+        ``edge_object_id`` is stored in ``props`` on every write (and by the
+        ``postgres_graph_edge_object_ids`` migration for the edges written before), so
+        the match is a filtered read: only the requested edges come back.
         """
         edges = await self._edges_where(
             session,

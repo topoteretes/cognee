@@ -37,7 +37,11 @@ from cognee.modules.engine.models import Entity, EntityType
 from cognee.modules.graph.utils import get_graph_from_model
 from cognee.modules.graph.utils.prepare_edges_for_storage import ensure_default_edge_properties
 from cognee.modules.migrations.migration import MigrationContext
-from cognee.modules.migrations.versions import pgvector_bit_indexes, remove_edge_text_vectors
+from cognee.modules.migrations.versions import (
+    pgvector_bit_indexes,
+    postgres_graph_edge_object_ids,
+    remove_edge_text_vectors,
+)
 from cognee.modules.migrations.versions import postgres_graph_kg_tables as migration
 
 pytestmark = pytest.mark.asyncio
@@ -309,6 +313,33 @@ async def test_every_row_of_a_graph_arrives_and_the_old_tables_go(written):
             )
         ).scalar()
     assert vector_columns == 0
+
+
+async def test_converted_edges_are_found_by_their_object_id(written):
+    """The conversion keeps every edge's object id in ``props`` (it cannot tell a generated
+    one in SQL), so a feedback write finds a converted edge, and
+    ``postgres_graph_edge_object_ids`` leaves such an edge as it is."""
+    previous, before = written
+    await migration.migrate(previous.context())
+    graph = previous.converted()
+    try:
+        _, edges = await graph.get_graph_data()
+        object_ids = [
+            properties["edge_object_id"]
+            for _, _, _, properties in edges
+            if "edge_object_id" in properties
+        ]
+        assert object_ids
+        assert await graph.get_edge_feedback_weights(object_ids) == dict.fromkeys(object_ids, 0.5)
+
+        await postgres_graph_edge_object_ids.migrate(previous.context())
+
+        assert await _read_graph(graph) == before["graph"]
+        assert await graph.get_edge_feedback_weights(object_ids) == dict.fromkeys(object_ids, 0.5)
+        assert await graph.set_edge_feedback_weights({object_ids[0]: 0.9}) == {object_ids[0]: True}
+        assert await graph.get_edge_feedback_weights(object_ids[:1]) == {object_ids[0]: 0.9}
+    finally:
+        await graph.close()
 
 
 async def test_the_next_entries_remove_the_edge_texts_and_give_pgvector_its_one_bit_indexes(
@@ -775,6 +806,8 @@ async def test_a_converted_graph_has_exactly_the_indexes_and_keys_the_adapter_bu
     """The same indexes and keys as a schema the adapter filled itself from the same data."""
     previous, _ = written
     await migration.migrate(previous.context())
+    # The conversion is frozen; the index added to the adapter since comes from its own entry.
+    await postgres_graph_edge_object_ids.migrate(previous.context())
     # One connection reads both schemas: an index definition names functions through
     # the reading connection's search path.
     admin = create_async_engine(_url())

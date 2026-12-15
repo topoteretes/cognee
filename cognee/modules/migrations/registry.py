@@ -51,6 +51,12 @@ from cognee.modules.migrations.versions.pgvector_hnsw_indexes import (
 from cognee.modules.migrations.versions.pgvector_hnsw_indexes import (
     migrate as pgvector_hnsw_indexes,
 )
+from cognee.modules.migrations.versions.postgres_graph_edge_object_ids import (
+    downgrade as postgres_graph_edge_object_ids_down,
+)
+from cognee.modules.migrations.versions.postgres_graph_edge_object_ids import (
+    migrate as postgres_graph_edge_object_ids,
+)
 from cognee.modules.migrations.versions.postgres_graph_kg_tables import (
     migrate as postgres_graph_kg_tables,
 )
@@ -216,6 +222,17 @@ MIGRATIONS: list[Migration] = [
         up=drop_name_keyed_dlt_staging,
         down_revision="pgvector_bit_indexes",
         down=drop_name_keyed_dlt_staging_down,
+    ),
+    # The Postgres graph adapter finds the edges of a feedback write by their
+    # edge_object_id, which it used to leave out of kg_edge.props when it equalled the
+    # generated id. Writes it into the edges stored without it, in batches, and builds
+    # the index the lookup uses. No-op on every graph that is not in the kg_* tables.
+    Migration(
+        slug="postgres_graph_edge_object_ids",
+        cognee_version="1.6.13",
+        up=postgres_graph_edge_object_ids,
+        down_revision="drop_name_keyed_dlt_staging",
+        down=postgres_graph_edge_object_ids_down,
     ),
 ]
 

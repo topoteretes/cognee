@@ -27,6 +27,8 @@ from cognee.infrastructure.databases.provenance import (
 )
 from cognee.modules.engine.utils import generate_edge_object_id
 from cognee.modules.graph.utils.prepare_edges_for_storage import ensure_default_edge_properties
+from cognee.modules.migrations.migration import MigrationContext
+from cognee.modules.migrations.versions import postgres_graph_edge_object_ids
 from cognee.tests.utils.assert_bounded_neighborhood_contract import (
     assert_bounded_neighborhood_contract,
 )
@@ -1288,6 +1290,26 @@ async def test_learned_properties_survive_re_add(adapter):
 
 
 @pytest.mark.asyncio
+async def test_learned_properties_survive_a_replacing_add(adapter):
+    """``add_nodes(replace=True)`` stores the incoming node whole, except what improve() learned."""
+    await adapter.add_node(
+        _FakeDataPoint(id="lr1", name="TechCorp", type="Entity", description="a company")
+    )
+    state = {"truth_alignment": [1.0, 0.0], "truth_epoch": 3}
+    assert await adapter.set_node_feedback_weights({"lr1": 0.9}) == {"lr1": True}
+    assert await adapter.set_node_truth_state({"lr1": state}) == {"lr1": True}
+
+    await adapter.add_nodes(
+        [_FakeDataPoint(id="lr1", name="TechCorp", type="Entity", description="merged text")],
+        replace=True,
+    )
+
+    assert await adapter.get_node_feedback_weights(["lr1"]) == {"lr1": 0.9}
+    assert await adapter.get_node_truth_state(["lr1"]) == {"lr1": state}
+    assert (await adapter.get_node("lr1"))["description"] == "merged text"
+
+
+@pytest.mark.asyncio
 async def test_learned_edge_weight_survives_re_add(adapter):
     await adapter.add_nodes(
         [
@@ -1309,3 +1331,58 @@ async def test_learned_edge_weight_survives_re_add(adapter):
         "le1", "le2", "R", ensure_default_edge_properties([("le1", "le2", "R", {})])[0][3]
     )
     assert await adapter.get_edge_feedback_weights([edge_object_id]) == {edge_object_id: 0.8}
+
+
+@pytest.mark.asyncio
+async def test_edge_object_ids_migration_makes_earlier_edges_findable(adapter):
+    """An edge stored before its object id was kept in ``props`` is found after the migration."""
+    await adapter.add_nodes(
+        [
+            _FakeDataPoint(id="mg1", name="A", type="T"),
+            _FakeDataPoint(id="mg2", name="B", type="T"),
+        ]
+    )
+    edges = ensure_default_edge_properties([("mg1", "mg2", "R", {"since": 2020})])
+    edge_object_id = edges[0][3]["edge_object_id"]
+    await adapter.add_edges(edges)
+    await adapter.add_edge("mg2", "mg1", "WITHOUT_ID", {"since": 2021})
+
+    stored_ids = text(
+        "SELECT relationship_name, props ->> 'edge_object_id' FROM kg_edge ORDER BY 1"
+    )
+    has_index = text(
+        "SELECT count(*) FROM pg_indexes "
+        "WHERE schemaname = current_schema() AND indexname = 'kg_edge_object_id_idx'"
+    )
+
+    async def read(statement):
+        async with adapter.engine.connect() as connection:
+            return [tuple(row) for row in await connection.execute(statement)]
+
+    # As an earlier release stored it: marked in ``rebuilt``, absent from ``props``.
+    async with adapter.engine.begin() as connection:
+        await connection.execute(
+            text("UPDATE kg_edge SET props = NULLIF(props - 'edge_object_id', '{}'::jsonb)")
+        )
+        await connection.execute(text("DROP INDEX kg_edge_object_id_idx"))
+    assert await adapter.get_edge_feedback_weights([edge_object_id]) == {}
+
+    context = MigrationContext(graph_engine=adapter, vector_engine=None)
+    await postgres_graph_edge_object_ids.migrate(context)
+    # A second run changes nothing.
+    await postgres_graph_edge_object_ids.migrate(context)
+
+    assert await read(stored_ids) == [("R", edge_object_id), ("WITHOUT_ID", None)]
+    assert await read(has_index) == [(1,)]
+    assert await adapter.get_edge_feedback_weights([edge_object_id]) == {edge_object_id: 0.5}
+    assert await adapter.set_edge_feedback_weights({edge_object_id: 0.7}) == {edge_object_id: True}
+    assert await adapter.get_edge_feedback_weights([edge_object_id]) == {edge_object_id: 0.7}
+
+    await postgres_graph_edge_object_ids.downgrade(context)
+
+    assert await read(stored_ids) == [("R", None), ("WITHOUT_ID", None)]
+    assert await read(has_index) == [(0,)]
+
+    # The schema is shared by the tests of this file: leave it with its index.
+    await postgres_graph_edge_object_ids.migrate(context)
+    assert await adapter.get_edge_feedback_weights([edge_object_id]) == {edge_object_id: 0.7}
