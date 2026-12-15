@@ -29,8 +29,9 @@ Flow (only runs from the update endpoint):
    hints are a function of the whole document in chunk order
    (``document_temporal_hints``), so they are recomputed for the old and the
    new text, fresh chunks get the new document's hints, and a surviving chunk
-   whose hints changed — it inferred a date from text that the edit touched —
-   is retired and re-extracted like a fresh one. GLiNER never reads the hints,
+   with a year-less date whose year context now lists other years — its date
+   may have come from a year the edit changed — is retired and re-extracted
+   like a fresh one (``needs_redating``). GLiNER never reads the hints,
    so under it nothing is re-dated.
 6. PUBLISH in one relational transaction: content location, hashes, size,
    token count, and the processed stamp flip together. A crash anywhere
@@ -94,7 +95,11 @@ from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.data.methods.remove_unreferenced_files import remove_unreferenced_files
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
-from cognee.modules.engine.utils.temporal_hints import TemporalHints, document_temporal_hints
+from cognee.modules.engine.utils.temporal_hints import (
+    TemporalHints,
+    document_temporal_hints,
+    needs_redating,
+)
 from cognee.modules.graph.methods.delete_chunks_incremental import (
     delete_chunks_incremental,
     edge_endpoints,
@@ -1158,9 +1163,11 @@ def _replan_temporal_hints(
     in order, so the hints every stored chunk was extracted with are
     recomputed from the stored text, never persisted. Running the same function
     over the new text gives, per final position, the hints a chunk needs now.
-    A surviving chunk whose text is unchanged but whose hints differ may have
-    taken a year ("27 April" in 1947) from text the edit changed; keeping its
-    subgraph would keep the old date, so it is reported for re-extraction.
+    A surviving chunk whose text is unchanged may have taken a year ("27 April"
+    in 1947) from text the edit changed; when ``needs_redating`` finds that the
+    years it could take changed, keeping its subgraph would keep the old date,
+    so it is reported for re-extraction. Edits to the text around those years
+    re-date nothing.
     Returns ``(new hints by final position, re-dated stored chunk ids)``.
     """
     old_order = sorted(stored_chunks, key=lambda node: int(node.get("chunk_index", -1)))
@@ -1183,7 +1190,9 @@ def _replan_temporal_hints(
     redated = [
         chunk_id
         for chunk_id, index in positions.items()
-        if new_hints.get(index, TemporalHints()) != old_hints.get(chunk_id, TemporalHints())
+        if needs_redating(
+            old_hints.get(chunk_id, TemporalHints()), new_hints.get(index, TemporalHints())
+        )
     ]
     return new_hints, redated
 

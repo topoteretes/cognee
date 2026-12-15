@@ -66,11 +66,34 @@ class TemporalHints:
 
     ``date_hints`` are the chunk's date-like phrases as written, never resolved;
     ``year_context`` lists the last four-digit numbers earlier in the document, each
-    with the text around it. Equal values mean the chunk needs no re-extraction.
+    with the text around it. ``needs_redating`` compares two of them after an edit.
     """
 
     date_hints: tuple[str, ...] = ()
     year_context: tuple[str, ...] = ()
+
+
+def needs_redating(old: TemporalHints, new: TemporalHints) -> bool:
+    """Whether a chunk whose text did not change must be extracted again after an edit.
+
+    Its own date hints differ only when the document's language changed, and that
+    always counts. Otherwise the edit can change its dates only through the years in
+    its year context, and only for a date that does not state its year; the text
+    around those years may change freely.
+    """
+    if old.date_hints != new.date_hints:
+        return True
+    return _has_yearless_hint(new) and _context_years(old) != _context_years(new)
+
+
+def _has_yearless_hint(hints: TemporalHints) -> bool:
+    """Whether a date hint lacks a four-digit year ("27 April", "two days later")."""
+    return any(not _STATED_YEAR.search(hint) for hint in hints.date_hints)
+
+
+def _context_years(hints: TemporalHints) -> tuple[str, ...]:
+    """The years of the chunk's year context in order, without the text around them."""
+    return tuple(_snippet_year(snippet) for snippet in hints.year_context)
 
 
 @dataclass(frozen=True)
@@ -177,6 +200,11 @@ def _year_snippet(text: str, at: int) -> str:
     """``- 1815: "…text around the mention…"``, on one line."""
     around = text[max(0, at - _SNIPPET_CHARS) : at + 4 + _SNIPPET_CHARS]
     return f'- {text[at : at + 4]}: "…{" ".join(around.split())}…"'
+
+
+def _snippet_year(snippet: str) -> str:
+    """The year a ``_year_snippet`` line is about: ``- 1815: "…"`` gives ``1815``."""
+    return snippet[2:6]
 
 
 def remember_year_mentions(state: DocumentHintState, text: str) -> DocumentHintState:

@@ -21,6 +21,7 @@ from cognee.modules.chunking.TextChunker import TextChunker
 from cognee.modules.data.processing.document_types.TextDocument import TextDocument
 
 incremental = importlib.import_module("cognee.api.v1.update.incremental")
+temporal_hints = importlib.import_module("cognee.modules.engine.utils.temporal_hints")
 
 VISIT_1947 = "The visit began on 23 March 1947. "
 VISIT_1948 = "The visit began on 23 March 1948. "
@@ -125,6 +126,82 @@ def test_replan_follows_moved_and_reused_positions():
     assert redated == []
     assert new_hints[0].year_context == () and new_hints[1].year_context == ()
     assert new_hints[2].year_context[0].startswith("- 1947:")
+
+
+def test_editing_text_around_a_year_redates_nothing():
+    """The snippet around 1947 changes, the year does not: "27 April" keeps its date."""
+    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    edited = "The visit began on 23 March 1947, in the rain. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+
+    assert "in the rain" in new_hints[1].year_context[0]  # the edit is inside the snippet
+    assert redated == []
+
+
+def test_a_chunk_whose_dates_state_their_year_is_not_redated():
+    """An upstream year changes, but the later chunk's date carries its own year."""
+    first, second = _stored(VISIT_1947, 0), _stored("They returned on 27 April 1947.", 1)
+    plan = ChunkPlan(fresh=[_fresh(_document(), VISIT_1948, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+
+    assert new_hints[1].year_context[0].startswith("- 1948:")  # the context years changed
+    assert redated == []
+
+
+def test_a_chunk_whose_own_hints_change_is_redated(monkeypatch):
+    """The edit changes the document's language: the chunk's own hints differ."""
+    languages = iter(["en", None])  # the old text, then the new one
+    monkeypatch.setattr(temporal_hints, "document_language", lambda text: next(languages))
+    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    edited = "The visit began on 23 March 1947, in the rain. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+
+    assert new_hints[1].date_hints == ()  # no usable language, no date hints
+    assert redated == [second["id"]]
+
+
+def test_an_edit_that_keeps_every_year_redates_no_unchanged_chunk():
+    """The reviewer's case on PR #7088: 200 sections, the only year in the first one.
+
+    A word added next to 2021 changes the text of every later chunk's year context,
+    not its years; comparing whole hints re-dated all 199.
+    """
+    stored = _committee_sections()
+    edited = stored[0]["text"].replace("in 2021", "in 2021 officially")
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = incremental._replan_temporal_hints(plan, stored)
+
+    assert redated == []
+
+
+def test_a_year_edit_redates_only_chunks_with_a_yearless_date():
+    """2021 becomes 2022: of the 199 later sections, only those with "On 27 April"."""
+    stored = _committee_sections()
+    edited = stored[0]["text"].replace("2021", "2022")
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = incremental._replan_temporal_hints(plan, stored)
+
+    dated = [chunk["id"] for chunk in stored if "27 April" in chunk["text"]]
+    assert len(dated) == 3
+    assert sorted(redated) == sorted(dated)
+
+
+def _committee_sections() -> list[dict]:
+    """200 stored sections: the first states the only year, sections 50, 100, 150 a year-less date."""
+    texts = [
+        f"Section {k}. The committee met and discussed item {k} at length. " for k in range(200)
+    ]
+    texts[0] = "The committee was founded in 2021 by three members. " + texts[0]
+    for k in (50, 100, 150):
+        texts[k] += "On 27 April the committee met again. "
+    return [_stored(text, k) for k, text in enumerate(texts)]
 
 
 # --- the writer -------------------------------------------------------------------
