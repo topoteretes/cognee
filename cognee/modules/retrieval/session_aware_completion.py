@@ -6,6 +6,7 @@ stays as on ``dev`` and does not call this module.
 
 Session I/O for the concurrent path lives in ``session_concurrent_turn``.
 Turn analysis updates feedback; it never replaces retrieval with an acknowledgement.
+A turn it reads as feedback-only is answered and recorded without graph evidence.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from cognee.infrastructure.session.session_concurrent_turn import (
     complete_turn,
     load_turn_context,
 )
+from cognee.infrastructure.session.session_turn import is_feedback_only_turn
 from cognee.modules.observability import (
     COGNEE_RESULT_COUNT,
     COGNEE_RESULT_SUMMARY,
@@ -343,6 +345,9 @@ async def run_concurrent_session_turn(
             # path, where the guard fires before the session completion runs.
             return retrieved_objects, context, []
 
+        feedback_only = is_feedback_only_turn(
+            analysis, has_previous_qa=bool(snapshot.previous_qa_id)
+        )
         await commit_turn(
             session_manager,
             snapshot=snapshot,
@@ -350,9 +355,10 @@ async def run_concurrent_session_turn(
             answer=generated_answer,
             user_id=user_cache_key,
             session_id=session_id,
-            used_graph_element_ids=retriever.extract_context_object_ids(retrieved_objects),
+            used_graph_element_ids=(
+                None if feedback_only else retriever.extract_context_object_ids(retrieved_objects)
+            ),
             context=context,
-            answered=True,
         )
 
     completions = await retriever.append_references([generated_answer], retrieved_objects)

@@ -213,7 +213,7 @@ class BaseRetriever(ABC):
             from cognee.infrastructure.session.session_manager import SessionTurnPreparation
 
             if not query:
-                return SessionTurnPreparation(should_answer=True, effective_query=query or "")
+                return SessionTurnPreparation(effective_query=query or "")
 
             session_manager = get_session_manager()
             return await session_manager.prepare_session_turn(
@@ -227,7 +227,7 @@ class BaseRetriever(ABC):
             )
             from cognee.infrastructure.session.session_manager import SessionTurnPreparation
 
-            return SessionTurnPreparation(should_answer=True, effective_query=query or "")
+            return SessionTurnPreparation(effective_query=query or "")
 
     @user_resolution_scope()
     async def get_completion(self, query: str) -> list[str] | list[dict]:

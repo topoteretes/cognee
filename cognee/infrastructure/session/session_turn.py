@@ -37,10 +37,13 @@ logger = get_logger("session_turn")
 
 @dataclass
 class SessionTurnPreparation:
-    """Pre-answer decision and updates for one session turn."""
+    """Pre-answer analysis and updates for one session turn.
 
-    should_answer: bool = True
-    response_to_user: str | None = None
+    ``feedback_only`` never suppresses retrieval or the answer. It only keeps the turn's
+    graph evidence off its QA row (see ``is_feedback_only_turn``).
+    """
+
+    feedback_only: bool = False
     effective_query: str = ""
     analysis: SessionTurnAnalysis | None = None
     accepted_context_ids: list[str] = field(default_factory=list)
@@ -61,33 +64,27 @@ async def load_preference_lines_safe() -> list[str]:
 
 
 def _empty_turn_preparation(query: str) -> SessionTurnPreparation:
-    return SessionTurnPreparation(should_answer=True, effective_query=query)
+    return SessionTurnPreparation(effective_query=query)
 
 
-DEFAULT_NO_ANSWER_ACK = "Got it."
+def is_feedback_only_turn(analysis: SessionTurnAnalysis, *, has_previous_qa: bool) -> bool:
+    """Whether the analysis read the message as feedback with nothing to look up.
 
+    True when there is a previous QA entry for the message to be feedback about, the
+    analysis names no query to answer, and it found feedback or guidance to act on.
 
-def should_answer_turn(analysis: SessionTurnAnalysis, *, has_previous_qa: bool) -> bool:
-    """Whether sequential and concurrent session paths should generate an answer.
-
-    Answers when the analysis names a query to answer, when the analysis found nothing
-    worth acting on (so there is nothing to acknowledge instead), or when there is no
-    previous QA entry for the message to be feedback about.
+    The turn is still retrieved and answered. Its QA row stores no
+    ``used_graph_element_ids``, because retrieval for a message like "thanks" returns
+    nodes that support no answer, and a later rating of that row would move their
+    graph weights.
     """
-    query_to_answer = (analysis.query_to_answer or "").strip()
-    response_to_user = (analysis.response_to_user or "").strip()
-    has_analysis_signal = bool(
-        query_to_answer
-        or response_to_user
+    if not has_previous_qa or (analysis.query_to_answer or "").strip():
+        return False
+    return bool(
+        (analysis.response_to_user or "").strip()
         or analysis.candidate_context_updates
         or analysis.served_context_ratings
     )
-    return bool(query_to_answer or not has_analysis_signal or not has_previous_qa)
-
-
-def acknowledgement_for_turn(response_to_user: str | None) -> str:
-    """Acknowledgement stored and returned when a turn does not generate an answer."""
-    return (response_to_user or "").strip() or DEFAULT_NO_ANSWER_ACK
 
 
 def coerce_qa_entry(entry: Any) -> dict:
@@ -490,16 +487,8 @@ async def prepare_session_turn(
         logger.warning("Session turn analysis application failed open: %s", error, exc_info=True)
         accepted_context_ids = []
 
-    should_answer = should_answer_turn(analysis, has_previous_qa=bool(previous_qa_id))
-    response_to_user = (
-        acknowledgement_for_turn(analysis.response_to_user)
-        if not should_answer
-        else ((analysis.response_to_user or "").strip() or None)
-    )
-
     return SessionTurnPreparation(
-        should_answer=should_answer,
-        response_to_user=response_to_user,
+        feedback_only=is_feedback_only_turn(analysis, has_previous_qa=bool(previous_qa_id)),
         effective_query=(analysis.query_to_answer or "").strip() or query,
         analysis=analysis,
         accepted_context_ids=accepted_context_ids,

@@ -507,6 +507,7 @@ class SessionManager:
 
         Feedback analysis can refine the query and update session guidance, but a
         completion must answer from memory even for statements or keyword strings.
+        A feedback-only turn is recorded without its graph evidence.
         """
         if not self.is_session_available_for_completion(user_id):
             return await generate_completion(
@@ -548,7 +549,9 @@ class SessionManager:
             context=context_to_store,
             answer=str(answer),
             session_id=session_id,
-            used_graph_element_ids=used_graph_element_ids,
+            used_graph_element_ids=(
+                None if turn_preparation.feedback_only else used_graph_element_ids
+            ),
             used_session_context_ids=used_session_context_ids,
         )
         return answer

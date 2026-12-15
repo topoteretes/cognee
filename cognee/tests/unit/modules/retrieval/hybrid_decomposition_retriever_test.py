@@ -306,7 +306,7 @@ async def test_a_session_turn_runs_sequentially_and_keeps_the_whole_union(monkey
     assert not session_aware_completion.should_run_concurrent(retriever)
 
     retriever.prepare_session_turn_for_retrieval = AsyncMock(
-        return_value=SimpleNamespace(should_answer=True, effective_query=None)
+        return_value=SimpleNamespace(feedback_only=False, effective_query=None)
     )
     answered = {}
 
