@@ -38,6 +38,20 @@ def _completed_status():
     return DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED
 
 
+def _stamp_cognify_completed(data_point: Data, dataset_id: UUID) -> None:
+    """Stamp cognify completion on the row, keeping a completed stamp as it is.
+
+    A completed stamp can record how the document was extracted (its extraction
+    fingerprint). A chunk-level update runs only on a completed document and
+    extracts with those same settings, so what the stamp records still holds.
+    """
+    from cognee.modules.pipelines.models.DataItemStatus import is_data_item_completed
+
+    status_for_pipeline = data_point.pipeline_status.setdefault(COGNIFY_PIPELINE_NAME, {})
+    if not is_data_item_completed(status_for_pipeline.get(str(dataset_id))):
+        status_for_pipeline[str(dataset_id)] = _completed_status()
+
+
 class StagedContent(BaseModel):
     """The new content, processed and stored — with the Data row untouched.
 
@@ -94,8 +108,7 @@ async def publish_updated_data(
         data_point.raw_content_hash = staged.raw_content_hash
         data_point.data_size = staged.data_size
         data_point.token_count = token_count
-        status_for_pipeline = data_point.pipeline_status.setdefault(COGNIFY_PIPELINE_NAME, {})
-        status_for_pipeline[str(dataset_id)] = _completed_status()
+        _stamp_cognify_completed(data_point, dataset_id)
 
         await session.merge(data_point)
         await session.commit()
@@ -110,8 +123,7 @@ async def mark_data_processed(data_id: UUID, dataset_id: UUID) -> None:
         ).scalar_one_or_none()
         if data_point is None:
             return
-        status_for_pipeline = data_point.pipeline_status.setdefault(COGNIFY_PIPELINE_NAME, {})
-        status_for_pipeline[str(dataset_id)] = _completed_status()
+        _stamp_cognify_completed(data_point, dataset_id)
         await session.merge(data_point)
         await session.commit()
 
@@ -158,3 +170,30 @@ async def is_data_processed(
 
         status = (data_point.pipeline_status or {}).get(pipeline_name) or {}
         return is_data_item_completed(status.get(str(dataset_id)))
+
+
+async def record_on_completion_stamps(
+    data_ids: list[UUID], dataset_id: UUID, pipeline_name: str, fields: dict
+) -> None:
+    """Record ``fields`` on the completion stamps ``pipeline_name`` left on these rows
+    in the dataset. A row the pipeline has not completed is left as it is."""
+    from cognee.modules.pipelines.models.DataItemStatus import (
+        completed_stamp,
+        is_data_item_completed,
+    )
+
+    if not data_ids:
+        return
+    async with get_relational_engine().get_async_session() as session:
+        rows = (await session.execute(select(Data).filter(Data.id.in_(data_ids)))).scalars()
+        for row in rows:
+            slots = (row.pipeline_status or {}).get(pipeline_name) or {}
+            slot = slots.get(str(dataset_id))
+            if not is_data_item_completed(slot):
+                continue
+            recorded = (
+                {k: v for k, v in slot.items() if k != "status"} if isinstance(slot, dict) else {}
+            )
+            slots[str(dataset_id)] = completed_stamp({**recorded, **fields})
+            flag_modified(row, "pipeline_status")
+        await session.commit()

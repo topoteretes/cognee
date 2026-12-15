@@ -19,6 +19,7 @@ from uuid import uuid4
 import pytest
 
 import cognee.modules.pipelines.operations.run_tasks_data_item as item_module
+from cognee.modules.pipelines.models.DataItemStatus import DataItemStatus
 from cognee.modules.pipelines.models.PipelineRunInfo import (
     PipelineRunAlreadyCompleted,
     PipelineRunCompleted,
@@ -35,9 +36,7 @@ def _incremental_run(monkeypatch, completed=True):
         id=data_id,
         content_hash="stored-hash",
         pipeline_status={
-            "add_pipeline": {
-                str(dataset.id): item_module.DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED
-            }
+            "add_pipeline": {str(dataset.id): DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED}
         }
         if completed
         else {},

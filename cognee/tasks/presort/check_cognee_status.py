@@ -35,7 +35,7 @@ async def check_cognee_status(files: list[FileRecord], user=None) -> list[str]:
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.modules.data.models.Data import Data
     from cognee.modules.data.models.Dataset import Dataset
-    from cognee.modules.pipelines.models.DataItemStatus import DataItemStatus
+    from cognee.modules.pipelines.models.DataItemStatus import is_data_item_completed
 
     hashes = sorted({record.content_hash for record in files if record.content_hash})
     if not hashes:
@@ -73,10 +73,7 @@ async def check_cognee_status(files: list[FileRecord], user=None) -> list[str]:
                 for content_hash, pipeline_status, dataset_id, dataset_name in rows.fetchall():
                     known_datasets[content_hash].add(dataset_name or str(dataset_id))
                     cognify_status = (pipeline_status or {}).get(COGNIFY_PIPELINE_NAME, {})
-                    if (
-                        cognify_status.get(str(dataset_id))
-                        == DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED
-                    ):
+                    if is_data_item_completed(cognify_status.get(str(dataset_id))):
                         cognified_hashes.add(content_hash)
     except Exception as error:
         logger.warning(f"Presort cognee-status check failed: {error}", exc_info=True)

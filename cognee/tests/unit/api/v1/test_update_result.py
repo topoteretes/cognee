@@ -20,6 +20,7 @@ from cognee.modules.pipelines.models.PipelineRunInfo import (
     PipelineRunCompleted,
     PipelineRunErrored,
 )
+from cognee.shared.data_models import KnowledgeGraph
 from cognee.tasks.ingestion.data_item import DataItem
 
 update_module = sys.modules["cognee.api.v1.update.update"]
@@ -63,6 +64,11 @@ def _run(dataset_id, errored=False):
     return PipelineRunCompleted(pipeline_run_id=uuid4(), dataset_id=dataset_id, dataset_name="ds")
 
 
+async def _settings_as_passed(dataset_id, graph_model, custom_prompt):
+    """resolve_extraction_settings() for a dataset with nothing saved."""
+    return graph_model or KnowledgeGraph, custom_prompt
+
+
 class _Stack:
     """update() with its collaborators stubbed; records what the rebuild called."""
 
@@ -91,6 +97,7 @@ class _Stack:
             patch.object(update_module, "recorded_chunk_budget", self.recorded_budget),
             patch.object(update_module, "resolve_extractor", lambda value, config: "llm"),
             patch.object(update_module, "ensure_extractor_runtime", AsyncMock()),
+            patch.object(update_module, "resolve_extraction_settings", _settings_as_passed),
         )
 
     def __enter__(self):
@@ -151,8 +158,6 @@ async def test_engine_refusal_becomes_a_full_rebuild_with_its_reason():
             {"data": DataItem(data="new content", label="renamed")},
             RefusalReason.UNSUPPORTED_METADATA,
         ),
-        ({"custom_prompt": "be brief"}, RefusalReason.CUSTOM_EXTRACTION_CONFIG),
-        ({"graph_model": type("Custom", (), {})}, RefusalReason.CUSTOM_EXTRACTION_CONFIG),
         ({"vector_db_config": {"vector_db_provider": "x"}}, RefusalReason.PER_CALL_DB_CONFIG),
         ({"graph_db_config": {"graph_database_provider": "x"}}, RefusalReason.PER_CALL_DB_CONFIG),
     ],

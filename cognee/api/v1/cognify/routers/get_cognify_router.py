@@ -89,8 +89,9 @@ class CognifyPayloadDTO(InDTO):
         examples=[{}],
         description=(
             "JSON schema describing a custom graph model for entity extraction, including a "
-            "top-level 'title' key. When omitted or {}, the default KnowledgeGraph model is "
-            "used — a restrictive schema here can produce an empty graph."
+            "top-level 'title' key. When omitted or {}, the graph schema saved for the dataset "
+            "(PUT /datasets/{dataset_id}/schema) is used, or the default KnowledgeGraph model "
+            "when none is saved — a restrictive schema here can produce an empty graph."
         ),
     )
     custom_prompt: str | None = Field(
@@ -99,7 +100,9 @@ class CognifyPayloadDTO(InDTO):
         description=(
             "Replaces the default entity-extraction prompt to steer which entities and "
             "relationships get extracted (e.g. 'Extract entities focusing on technical "
-            "concepts and their relationships.'). Leave empty for the default prompt."
+            "concepts and their relationships.'). Leave empty for the prompt saved for the "
+            "dataset (PUT /datasets/{dataset_id}/schema), or the default prompt when none "
+            "is saved."
         ),
     )
     chunk_size: int | None = Field(
@@ -170,8 +173,8 @@ def get_cognify_router() -> APIRouter:
         - **datasets** (Optional[List[str]]): List of dataset names to process. Dataset names are resolved to datasets owned by the authenticated user.
         - **dataset_ids** (Optional[List[UUID]]): List of existing dataset UUIDs to process. UUIDs allow processing of datasets not owned by the user (if permitted).
         - **run_in_background** (Optional[bool]): Whether to execute processing asynchronously. Defaults to False (blocking).
-        - **graph_model** (Optional[dict]): JSON schema describing a custom graph model for entity extraction. When omitted or {}, the default KnowledgeGraph model is used.
-        - **custom_prompt** (Optional[str]): Custom prompt for entity extraction and graph generation. If provided, this prompt will be used instead of the default prompts for knowledge graph extraction.
+        - **graph_model** (Optional[dict]): JSON schema describing a custom graph model for entity extraction. When omitted or {}, the graph schema saved for the dataset is used, or the default KnowledgeGraph model when none is saved.
+        - **custom_prompt** (Optional[str]): Custom prompt for entity extraction and graph generation. If provided, this prompt will be used instead of the default prompts for knowledge graph extraction. When omitted or empty, the prompt saved for the dataset is used, or the default prompts when none is saved.
         - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, Cognee chooses
           a size from the configured LLM and embedding limits.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
@@ -256,7 +259,9 @@ def get_cognify_router() -> APIRouter:
                     }
                 }
 
-            custom_prompt = payload.custom_prompt
+            # This route reads an empty prompt as "omitted", like an empty graph_model
+            # below: cognify() then uses the prompt saved for the dataset.
+            custom_prompt = payload.custom_prompt or None
 
             cognify_run = await cognee_cognify(
                 datasets,
