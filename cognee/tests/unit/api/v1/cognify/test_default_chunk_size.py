@@ -173,7 +173,7 @@ def test_no_legacy_chunk_setting_means_no_warning(caplog):
 
 @pytest.mark.parametrize("key", ["chunk_size", "chunk_overlap", "chunk_strategy", "chunk_engine"])
 def test_the_legacy_chunk_setters_are_gone(key):
-    """They configured chunk engines no pipeline used, so a call now fails loudly."""
+    """They never sized the chunks cognify cuts, so a call now fails loudly."""
     assert not hasattr(config, f"set_{key}")
     with pytest.raises(InvalidConfigAttributeError):
         config.set(key, 1500)

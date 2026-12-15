@@ -140,9 +140,9 @@ LEGACY_CHUNK_SETTINGS = ("CHUNK_SIZE", "CHUNK_OVERLAP", "CHUNK_STRATEGY")
 def _warn_if_legacy_chunk_settings_are_set() -> None:
     """A set CHUNK_SIZE would otherwise look like it sized the chunks cognify cuts.
 
-    Nothing reads these variables: they configured chunk engines no cognee pipeline
-    used, removed with their ``cognee.config`` setters (SDK-2132). Called from the
-    cached read, so the warning fires once per process.
+    These variables only configure the standalone chunk engines in
+    ``cognee.infrastructure.data.chunking``, which no cognee pipeline uses. Called
+    from the cached read, so the warning fires once per process.
     """
     found = [name for name in LEGACY_CHUNK_SETTINGS if os.getenv(name) is not None]
     if found:

@@ -144,10 +144,11 @@ Open-source cognee scales **vertically, in one process**:
 
 ## Pitfalls
 
-- **`CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_STRATEGY`** are not read (a set one logs
-  a warning) and the `cognee.config.set_chunk_*()` setters were removed: none of
-  them ever sized the chunks. Set `DEFAULT_CHUNK_SIZE` (tokens) for every call, or
-  pass `chunk_size=` to `remember()` for one.
+- **`CHUNK_SIZE`, `CHUNK_OVERLAP`, `CHUNK_STRATEGY`** do not size the chunks
+  ingestion cuts (a set one logs a warning): they only configure the standalone
+  engines in `cognee.infrastructure.data.chunking`. The
+  `cognee.config.set_chunk_*()` setters were removed. Set `DEFAULT_CHUNK_SIZE`
+  (tokens) for every call, or pass `chunk_size=` to `remember()` for one.
 - **`LLM_RATE_LIMIT_TOKENS` and `EMBEDDING_RATE_LIMIT_TOKENS` do nothing**;
   only request-count limits are enforced.
 - **`FALLBACK_MODEL`** is used only when the main model rejects content on
