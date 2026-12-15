@@ -1,4 +1,4 @@
-"""``forget(data_id=...)`` of an OMP memory: tombstone first, then every head (plan unit 5)."""
+"""``forget(data_id=...)`` of an OMP memory: tombstone first, then every head."""
 
 import importlib
 from types import SimpleNamespace

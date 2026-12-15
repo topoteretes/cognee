@@ -28,6 +28,7 @@ from cognee.modules.users.exceptions import PermissionDeniedError
 
 add_module = importlib.import_module("cognee.api.v1.add")
 cognify_module = importlib.import_module("cognee.api.v1.cognify")
+improve_module = importlib.import_module("cognee.api.v1.improve")
 datasets_module = importlib.import_module("cognee.api.v1.datasets.datasets")
 migrations_startup_module = importlib.import_module("cognee.modules.migrations.startup")
 permission_methods = importlib.import_module("cognee.modules.users.permissions.methods")
@@ -122,6 +123,7 @@ def store(engine, dataset_id, tmp_path, monkeypatch):
         add_calls=[],
         deleted=[],
         cognify_calls=[],
+        improve_calls=[],
         pipeline_calls=[],
         graph_flushes=[],
         crash_in_add=False,
@@ -186,6 +188,9 @@ def store(engine, dataset_id, tmp_path, monkeypatch):
         state.cognify_calls.append(kwargs)
         return {kwargs["datasets"][0]: SimpleNamespace(pipeline_run_id=uuid4())}
 
+    async def improve(**kwargs):
+        state.improve_calls.append(kwargs)
+
     async def run_custom_pipeline(tasks, data, dataset, user=None, **options):
         """Run the graph import task once over the import's single data item."""
         state.pipeline_calls.append(SimpleNamespace(data=data, dataset=dataset, **options))
@@ -231,6 +236,7 @@ def store(engine, dataset_id, tmp_path, monkeypatch):
     monkeypatch.setattr(add_module, "add", add)
     monkeypatch.setattr(datasets_module.datasets, "delete_data", staticmethod(delete_data))
     monkeypatch.setattr(cognify_module, "cognify", cognify)
+    monkeypatch.setattr(improve_module, "improve", improve)
     monkeypatch.setattr(pipeline_module, "run_custom_pipeline", run_custom_pipeline)
     monkeypatch.setattr(storage_module, "add_data_points", add_data_points)
 

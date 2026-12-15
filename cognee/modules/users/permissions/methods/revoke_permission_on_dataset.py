@@ -1,14 +1,13 @@
 from uuid import UUID
 
-from sqlalchemy import delete, update
 from sqlalchemy.future import select
 
 from cognee.infrastructure.databases.relational import get_relational_engine
-from cognee.modules.data.models.Dataset import Dataset
 from cognee.modules.users.exceptions import PermissionNotFoundError
 from cognee.modules.users.permissions import PERMISSION_TYPES
 
 from ...models import ACL, Permission, Principal
+from .delete_grants import delete_grants
 
 
 async def revoke_permission_on_dataset(
@@ -45,17 +44,10 @@ async def revoke_permission_on_dataset(
         if permission is None:
             return  # Permission type doesn't exist yet, nothing to revoke
 
-        revoked = await session.execute(
-            delete(ACL).where(
-                ACL.principal_id == principal.id,
-                ACL.dataset_id == dataset_id,
-                ACL.permission_id == permission.id,
-            )
+        await delete_grants(
+            session,
+            ACL.principal_id == principal.id,
+            ACL.dataset_id == dataset_id,
+            ACL.permission_id == permission.id,
         )
-        if revoked.rowcount:
-            await session.execute(
-                update(Dataset)
-                .where(Dataset.id == dataset_id)
-                .values(acl_version=Dataset.acl_version + 1)
-            )
         await session.commit()

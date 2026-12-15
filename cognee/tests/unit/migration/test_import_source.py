@@ -347,10 +347,52 @@ class TestImportMemorySourceModes:
         sinks = install_sinks(monkeypatch)
         source = FakeSource(_sample_records(), mode="hybrid")
 
-        asyncio.run(import_memory_source(source, dataset_name="ds", run_in_background=True))
+        async def run_and_wait():
+            result = await import_memory_source(source, dataset_name="ds", run_in_background=True)
+            await result
+
+        asyncio.run(run_and_wait())
 
         assert sinks.pipeline_calls[0]["run_in_background"] is True
-        assert sinks.cognify_calls[0]["run_in_background"] is True
+        # Cognify runs to its end inside the import's own background task,
+        # so the improve after it follows a finished run.
+        assert sinks.cognify_calls[0]["run_in_background"] is False
+
+    @pytest.mark.parametrize("run_in_background", [False, True])
+    def test_the_upload_directory_is_removed_after_its_last_read(
+        self, monkeypatch, tmp_path, run_in_background
+    ):
+        install_sinks(monkeypatch)
+        deferred = []
+
+        async def deferring_pipeline(**kwargs):
+            # A background run reads the source after the import returns.
+            graph_pass = kwargs["tasks"][0].executable(kwargs["data"])
+            if kwargs["run_in_background"]:
+                deferred.append(graph_pass)
+            else:
+                await graph_pass
+            return {"ds": SimpleNamespace(pipeline_run_id="run-123")}
+
+        monkeypatch.setattr(pipeline_module, "run_custom_pipeline", deferring_pipeline)
+        upload_directory = tmp_path / "upload"
+        upload_directory.mkdir()
+        source = FakeSource(_sample_records(), mode="preserve")
+
+        async def import_then_finish_the_graph_pass():
+            await import_memory_source(
+                source,
+                dataset_name="ds",
+                run_in_background=run_in_background,
+                upload_directory=str(upload_directory),
+            )
+            assert upload_directory.exists() is run_in_background
+            for graph_pass in deferred:
+                await graph_pass
+
+        asyncio.run(import_then_finish_the_graph_pass())
+
+        assert not upload_directory.exists()
 
     def test_explicit_node_set_overrides_default(self, monkeypatch):
         sinks = install_sinks(monkeypatch)

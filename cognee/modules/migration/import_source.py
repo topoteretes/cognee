@@ -17,6 +17,7 @@ Every source takes one path, :func:`_import`:
 """
 
 import asyncio
+import shutil
 import time
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
@@ -35,6 +36,7 @@ from cognee.modules.migration.omp_bundle import MEMORIES_KIND, InvalidRecord
 from cognee.modules.migration.receipt import ImportReceipt, RecordOutcome
 from cognee.modules.migration.sources.base import IMPORT_MODES, MemorySource
 from cognee.modules.migration.sources.omp import OMPSource
+from cognee.shared.canonical_json import unsafe_integers_as_strings
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.data_item import DataItem
 
@@ -315,6 +317,22 @@ def _pipeline_run_id(pipeline_result: Any) -> str | None:
     return None
 
 
+class _UploadDirectory:
+    """A directory of an import's source files, removed after their last read."""
+
+    def __init__(self, path: str | None):
+        self.path = path
+        # Set when a background graph pass reads the files after the import
+        # returns: that pass removes the directory instead.
+        self.handed_to_graph_pass = False
+
+    async def remove(self) -> None:
+        """Remove the directory, once; nothing when the import owns none."""
+        if self.path is not None:
+            path, self.path = self.path, None
+            await asyncio.to_thread(shutil.rmtree, path, True)
+
+
 async def import_memory_source(
     source: MemorySource,
     dataset_name: str = DEFAULT_DATASET_NAME,
@@ -322,6 +340,7 @@ async def import_memory_source(
     run_in_background: bool = False,
     node_set: list | None = None,
     graph_only: bool = False,
+    upload_directory: str | None = None,
     **kwargs,
 ) -> "RememberResult":
     """Import all records from a memory source into a dataset.
@@ -341,37 +360,46 @@ async def import_memory_source(
     vector-independent search (e.g. ``CHUNKS_LEXICAL``) can retrieve from such
     a dataset until it is indexed. Raw content stored via ``add()`` is
     unaffected.
+
+    ``upload_directory`` is a directory holding the source's files that the
+    import owns: it is removed after the last read, at the end of the import
+    or, when the graph pass runs in the background, at the end of that pass.
     """
     from cognee.modules.migrations.startup import run_migrations_and_block
 
-    # Imports are writes, so they take the same migration gate as
-    # remember()/cognify() (the remember() MemorySource dispatch happens
-    # before its own gate). This also records the data-migration revision —
-    # stamping a fresh store at head — BEFORE the imported rows arrive;
-    # without it the populated store has no recorded revision and the first
-    # migration-aware startup replays the entire data chain over it. It must
-    # run before user resolution: on a fresh store it also creates the
-    # relational schema that user lookup needs.
-    await run_migrations_and_block(dataset_name, user)
+    upload = _UploadDirectory(upload_directory)
+    try:
+        # Imports are writes, so they take the same migration gate as
+        # remember()/cognify() (the remember() MemorySource dispatch happens
+        # before its own gate). This also records the data-migration revision —
+        # stamping a fresh store at head — BEFORE the imported rows arrive;
+        # without it the populated store has no recorded revision and the first
+        # migration-aware startup replays the entire data chain over it. It must
+        # run before user resolution: on a fresh store it also creates the
+        # relational schema that user lookup needs.
+        await run_migrations_and_block(dataset_name, user)
 
-    # Archives carrying a social layer import AS the archived owner (see
-    # _resolve_import_user); everything else runs as the caller's user.
-    importer = user
-    user = await _resolve_import_user(source, user)
+        # Archives carrying a social layer import AS the archived owner (see
+        # _resolve_import_user); everything else runs as the caller's user.
+        importer = user
+        user = await _resolve_import_user(source, user)
 
-    result = await _import(
-        source, dataset_name, user, run_in_background, node_set, graph_only, **kwargs
-    )
+        result = await _import(
+            source, dataset_name, user, run_in_background, node_set, graph_only, upload, **kwargs
+        )
 
-    # After the rows land: cognee-origin archives may need the migration
-    # stamp aligned backward to the SOURCE store's revision (see
-    # _restamp_to_source_revision) and their social layer restored (grants
-    # re-applied for recreated users).
-    await _restamp_to_source_revision(source, dataset_name, user)
-    if getattr(source, "social_layer", None):
-        await _apply_social_grants(source, dataset_name, owner=user, importer=importer)
+        # After the rows land: cognee-origin archives may need the migration
+        # stamp aligned backward to the SOURCE store's revision (see
+        # _restamp_to_source_revision) and their social layer restored (grants
+        # re-applied for recreated users).
+        await _restamp_to_source_revision(source, dataset_name, user)
+        if getattr(source, "social_layer", None):
+            await _apply_social_grants(source, dataset_name, owner=user, importer=importer)
 
-    return result
+        return result
+    finally:
+        if not upload.handed_to_graph_pass:
+            await upload.remove()
 
 
 class _BufferedSource(MemorySource):
@@ -404,6 +432,7 @@ async def _import_graph(
     graph_only: bool,
     stats: dict[str, int],
     attribution: GraphAttribution | None,
+    upload: _UploadDirectory | None = None,
 ) -> Any:
     """Stream the source's graph records into the dataset's graph, in one pipeline run.
 
@@ -414,9 +443,13 @@ async def _import_graph(
     from cognee.modules.run_custom_pipeline import run_custom_pipeline
 
     async def stream_import_graph(items, ctx=None):
-        return await stream_graph_from_source(
-            source, stats, ctx=ctx, graph_only=graph_only, attribution=attribution
-        )
+        try:
+            return await stream_graph_from_source(
+                source, stats, ctx=ctx, graph_only=graph_only, attribution=attribution
+            )
+        finally:
+            if upload is not None and upload.handed_to_graph_pass:
+                await upload.remove()
 
     pipeline_data_item = DataItem(
         data={"source_system": source.source_system, "kind": "graph_stream"},
@@ -427,37 +460,42 @@ async def _import_graph(
         },
         data_id=uuid5(NAMESPACE_OID, f"cogx-import:{source.source_system}:{dataset.name}"),
     )
-    return await run_custom_pipeline(
-        tasks=[Task(stream_import_graph)],
-        data=[pipeline_data_item],
-        dataset=dataset.name,
-        user=user,
-        run_in_background=run_in_background,
-        pipeline_name="migration_import_pipeline",
-        # A graph-only import touches neither the LLM nor the embedding
-        # engine, so the first-run connection checks must not demand an
-        # API key (mirrors the code-graph pipeline's posture).
-        skip_connection_test=graph_only,
-    )
+    if upload is not None:
+        # Before the run starts, so the pass never ends before it is set.
+        upload.handed_to_graph_pass = run_in_background
+    try:
+        return await run_custom_pipeline(
+            tasks=[Task(stream_import_graph)],
+            data=[pipeline_data_item],
+            dataset=dataset.name,
+            user=user,
+            run_in_background=run_in_background,
+            pipeline_name="migration_import_pipeline",
+            # A graph-only import touches neither the LLM nor the embedding
+            # engine, so the first-run connection checks must not demand an
+            # API key (mirrors the code-graph pipeline's posture).
+            skip_connection_test=graph_only,
+        )
+    except BaseException:
+        if upload is not None:
+            upload.handed_to_graph_pass = False  # the pass never started
+        raise
 
 
 async def _resolve_target(dataset_name: str, user):
     """The dataset an import lands in, and whether the importer may erase from it.
 
     The dataset is created when the importer has none of that name. Landing
-    needs ``write`` and ``share`` on it (``PermissionDeniedError`` otherwise);
-    ``delete`` is read once and decides every tombstone and supersession.
+    needs ``write`` on it, which the resolver checks (``PermissionDeniedError``
+    otherwise); ``delete`` is read once and decides every tombstone and
+    supersession.
     """
     from cognee.modules.pipelines.layers.resolve_authorized_user_dataset import (
         resolve_authorized_user_dataset,
     )
-    from cognee.modules.users.permissions.methods import (
-        check_permission_on_dataset,
-        get_all_user_permission_datasets,
-    )
+    from cognee.modules.users.permissions.methods import get_all_user_permission_datasets
 
     user, dataset = await resolve_authorized_user_dataset(dataset_name=dataset_name, user=user)
-    await check_permission_on_dataset(user, "share", dataset.id)
     deletable = await get_all_user_permission_datasets(user, "delete")
     return user, dataset, any(candidate.id == dataset.id for candidate in deletable)
 
@@ -541,6 +579,14 @@ async def _land_memories(
     from cognee.api.v1.add import add
     from cognee.modules.memory_revisions.receive_revision import mark_landed, receive_revision
 
+    # Canonical JSON cannot hold an integer past 2**53, so no exporter could
+    # have checksummed one, and a revision this store mints from the memory
+    # later must be checksummable: such an integer is kept as its string.
+    memories = [
+        OMPMemory.model_validate(unsafe_integers_as_strings(memory.to_wire()))
+        for memory in memories
+    ]
+
     await _sync_local(
         dataset.id, {memory.identifier for memory in memories}, user if can_delete else None
     )
@@ -591,6 +637,7 @@ async def _import(
     run_in_background: bool,
     node_set: list | None,
     graph_only: bool = False,
+    upload: _UploadDirectory | None = None,
     **kwargs,
 ) -> "RememberResult":
     """Import a memory source into one dataset.
@@ -633,6 +680,15 @@ async def _import(
     from cognee.api.v1.remember.remember import _ADD_ONLY, RememberResult
     from cognee.modules.memory_revisions.receive_tombstone import receive_tombstone
     from cognee.modules.memory_revisions.withdrawals import store_withdrawals
+
+    # Records land through the importer's own add() calls, so these would be
+    # dropped: refuse them before anything is imported.
+    refused = sorted(set(kwargs) & _ADD_ONLY)
+    if refused:
+        raise ValueError(
+            f"remember() of a memory source does not accept {', '.join(refused)}; "
+            "only node_set applies to imported records."
+        )
 
     started_at = time.monotonic()
 
@@ -749,7 +805,7 @@ async def _import(
 
             attribution = GraphAttribution(await landed_head_data_ids(dataset.id), source.origin)
         graph_run = await _import_graph(
-            source, dataset, user, run_in_background, graph_only, stats, attribution
+            source, dataset, user, run_in_background, graph_only, stats, attribution, upload
         )
     if stats["skipped_facts"]:
         logger.warning(
@@ -764,32 +820,19 @@ async def _import(
         record.kind == "memory" and record.outcome in ("accepted", "branched", "unchanged")
         for record in receipt.records
     )
-    cognify_run = None
-    if source.mode != "preserve" and held:
-        from cognee.api.v1.cognify import cognify
-
-        cognify_run = await cognify(
-            datasets=[dataset.id],
-            user=user,
-            run_in_background=run_in_background,
-            **{
-                key: value
-                for key, value in kwargs.items()
-                if key not in _ADD_ONLY and key != "self_improvement"
-            },
-        )
+    derive = source.mode != "preserve" and held
 
     graph_run_id = _pipeline_run_id(graph_run)
-    backgrounded = run_in_background and (graph_run is not None or cognify_run is not None)
+    backgrounded = run_in_background and (graph_run is not None or derive)
     result = RememberResult(
         status="started" if backgrounded else "completed",
         dataset_name=dataset.name,
         dataset_id=str(dataset.id),
     )
-    # The cognify run when there is one; the graph import's own run id stays
-    # in the summary.
-    result.pipeline_run_id = _pipeline_run_id(cognify_run) or graph_run_id
-    result.raw_result = cognify_run if cognify_run is not None else graph_run
+    # The graph import's run until a cognify run replaces it; the graph
+    # import's own run id stays in the summary.
+    result.pipeline_run_id = graph_run_id
+    result.raw_result = graph_run
     result.items_processed = landed + stats["graph_nodes"]
     result.receipt = receipt
     summary = {
@@ -808,4 +851,52 @@ async def _import(
         summary["graph_import"] = "running"
     result.items.append(summary)
     result.elapsed_seconds = time.monotonic() - started_at
+    if derive:
+        await _derive_dataset(result, dataset, user, run_in_background, kwargs)
     return result
+
+
+async def _derive_dataset(result, dataset, user, run_in_background: bool, kwargs: dict) -> None:
+    """Cognify the dataset, then improve it, as ``remember`` processes added content.
+
+    In the background both run in one task, so the improve follows a
+    finished cognify; ``result`` gets the cognify run when it ends.
+    """
+    from cognee.api.v1.remember.remember import _anchor_background_task
+
+    if not run_in_background:
+        await _cognify_and_improve(result, dataset, user, kwargs)
+        return
+
+    async def in_background():
+        try:
+            await _cognify_and_improve(result, dataset, user, kwargs)
+        except Exception as error:
+            result._fail(error)
+            logger.exception("Background import processing failed")
+
+    result._task = _anchor_background_task(asyncio.create_task(in_background()))
+
+
+async def _cognify_and_improve(result, dataset, user, kwargs: dict) -> None:
+    """Cognify the dataset, then run ``remember``'s automatic improve on it."""
+    from cognee.api.v1.cognify import cognify
+    from cognee.api.v1.remember.remember import _ADD_ONLY, _auto_improve_gate, _run_auto_improve
+
+    self_improvement = kwargs.get("self_improvement", False)
+    cognify_kwargs = {
+        key: value
+        for key, value in kwargs.items()
+        if key not in _ADD_ONLY and key != "self_improvement"
+    }
+    cognify_run = await cognify(
+        datasets=[dataset.id], user=user, run_in_background=False, **cognify_kwargs
+    )
+    result.pipeline_run_id = _pipeline_run_id(cognify_run)
+    result.raw_result = cognify_run
+
+    auto_improve, result.improve_skipped = await _auto_improve_gate(
+        self_improvement, user, dataset.id
+    )
+    if auto_improve:
+        await _run_auto_improve(result, dataset.id, user)

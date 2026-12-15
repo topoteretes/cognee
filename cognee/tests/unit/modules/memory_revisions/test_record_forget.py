@@ -1,4 +1,4 @@
-"""A forget this store performs leaves a tombstone (plan unit 5)."""
+"""A forget this store performs leaves a tombstone."""
 
 from types import SimpleNamespace
 from uuid import uuid4

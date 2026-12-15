@@ -1,4 +1,4 @@
-"""Importing an Open Memory Protocol payload end to end (plan unit 6).
+"""Importing an Open Memory Protocol payload end to end.
 
 The revision store runs for real against the temporary database of
 ``conftest.py``. The sinks around it are stand-ins that keep its contract:
@@ -9,12 +9,12 @@ call, and the dataset and permission lookups answer from the test's state.
 
 import json
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 
+from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
 from cognee.modules.data.models import Data
 from cognee.modules.engine.models import EntityType
 from cognee.modules.memory_revisions.identity import revision_data_id
@@ -101,7 +101,7 @@ def payload(tmp_path):
 
 
 def stored_bytes(row: Data) -> bytes:
-    return Path(unquote(urlparse(row.original_data_location).path)).read_bytes()
+    return Path(get_data_file_path(row.original_data_location)).read_bytes()
 
 
 def outcomes(result) -> list[tuple]:
@@ -267,15 +267,14 @@ async def test_importer_without_delete_cannot_erase_or_supersede(store, payload)
     assert (await store.revisions())[f"{FIRST}:r1"].is_head is True
 
 
-async def test_importer_without_share_is_refused_before_anything_lands(store, payload):
+async def test_importer_without_share_lands_its_memories(store, payload):
+    # Imported scope and access are claims and never grant anything, so landing
+    # needs write on the target, as any other write does, and not share.
     store.permissions = {"write", "delete"}
 
-    with pytest.raises(PermissionDeniedError):
-        await store.run(payload([memory()], tombstones=[{"identifier": SECOND}]))
+    result = await store.run(payload([memory()]))
 
-    assert store.add_calls == []
-    assert await store.revisions() == {}
-    assert await list_tombstones(store.datasets[DATASET]) == []
+    assert result.receipt.counts() == {"memory.accepted": 1}
 
 
 async def test_claimed_wide_scope_lands_in_the_target_dataset_only(
@@ -436,6 +435,25 @@ async def test_history_payload_lands_only_the_newest_body(store, payload):
     assert len(store.add_calls) == 1
 
 
+async def test_a_received_memory_keeps_an_unsafe_integer_as_a_string(store, payload):
+    # Canonical JSON cannot hold it, so no exporter checksummed it, and a
+    # revision this store mints from it later must be checksummable.
+    received = {
+        "identifier": FIRST,
+        "rev": "r1",
+        "created_at": "2026-11-01T10:00:00Z",
+        "media_type": "text/plain",
+        "body": "Status updates move to Friday",
+        "cognee.external_metadata": {"id": 2**63 - 1},
+    }
+
+    result = await store.run(payload([received]))
+
+    assert result.receipt.counts() == {"memory.accepted": 1}
+    (row,) = (await store.data_rows()).values()
+    assert row.external_metadata["id"] == "9223372036854775807"
+
+
 async def test_unsupported_and_failing_memories_are_rejected_one_by_one(store, payload):
     tampered = memory(SECOND, body="Deploys freeze on Thursday")
     tampered["body"] = "Deploys never freeze"
@@ -468,25 +486,40 @@ async def test_deriving_modes_cognify_the_dataset(store, dataset_id, payload, mo
         run_in_background=True,
         chunk_size=512,
         self_improvement=True,
-        importance_weight=0.9,
     )
 
+    assert result.status == "started"
+    # The bodies are stored before the call returns, also in the background.
+    assert (await store.revisions())[f"{FIRST}:r1"].landed is True
+
+    # One background task cognifies, then improves, as remember() does.
+    await result
     assert store.cognify_calls == [
         {
             "datasets": [dataset_id],
             "user": store.user,
-            "run_in_background": True,
+            "run_in_background": False,
             "chunk_size": 512,
         }
     ]
-    assert result.status == "started"
+    assert store.improve_calls == [{"dataset": dataset_id, "user": store.user}]
     assert result.pipeline_run_id is not None
-    # The bodies are stored before the call returns, also in the background.
-    assert (await store.revisions())[f"{FIRST}:r1"].landed is True
 
     # A repeat cognifies again: the first run may have died before its cognify.
     await store.run(payload([memory()], mode=mode))
     assert len(store.cognify_calls) == 2
+
+
+async def test_add_only_arguments_are_refused_before_anything_lands(store, payload):
+    with pytest.raises(ValueError, match="importance_weight, preferred_loaders"):
+        await store.run(
+            payload([memory()], mode="hybrid"),
+            importance_weight=0.9,
+            preferred_loaders=["text_loader"],
+        )
+
+    assert await store.data_rows() == {}
+    assert store.cognify_calls == []
 
 
 async def test_preserve_mode_stores_without_cognify(store, payload):
@@ -652,7 +685,7 @@ async def test_successor_of_a_forgotten_revision_lands_without_delete(store, pay
     assert len(await store.data_rows()) == 1
 
 
-# --- the graph extension of a Cognee bundle (plan unit 8) -------------------
+# --- the graph extension of a Cognee bundle ---------------------------------
 
 THIRD = "7c3f1e85-2a4b-4c6d-9e8f-0a1b2c3d4e5f"
 ALICE = "9f4a531f-57f8-5ea5-a4fa-aad1f6b11884"

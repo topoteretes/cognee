@@ -1,4 +1,4 @@
-"""OMPSource, the export dispatch and the COGX 0.2 record-to-memory mapping (plan unit 6)."""
+"""OMPSource, the export dispatch and the COGX 0.2 record-to-memory mapping."""
 
 import json
 from datetime import datetime, timezone

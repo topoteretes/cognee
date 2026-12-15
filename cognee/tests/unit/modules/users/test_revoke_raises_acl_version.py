@@ -1,23 +1,27 @@
-"""A revoked grant raises the dataset's ``acl_version`` (plan unit 9)."""
+"""Deleting a dataset's ACL rows raises its ``acl_version``; a grant does not."""
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
 import cognee  # registers every relational model
+import cognee.modules.integrations.models  # sync policies are deleted with a user
 from cognee.infrastructure.databases.relational import Base
 from cognee.infrastructure.databases.relational.create_relational_engine import (
     create_relational_engine,
 )
 from cognee.modules.data.models import Dataset
-from cognee.modules.users.models import ACL, Permission
+from cognee.modules.users.methods.delete_user import delete_user
+from cognee.modules.users.models import ACL, Permission, Role, User
 from cognee.modules.users.permissions.methods import give_permission_on_dataset
 from cognee.modules.users.permissions.methods.revoke_permission_on_dataset import (
     revoke_permission_on_dataset,
 )
+from cognee.modules.users.roles.methods.delete_role import delete_role
 from cognee.modules.users.tenants.methods.revoke_tenant_access import revoke_tenant_access
 
 pytestmark = pytest.mark.asyncio
@@ -108,3 +112,38 @@ async def test_losing_tenant_access_raises_the_version_of_the_datasets_it_reache
     assert await _acl_version(engine, granted) == 1
     assert await _acl_version(engine, not_granted) == 0
     assert await _acl_version(engine, elsewhere) == 0
+
+
+async def test_deleting_a_role_that_holds_grants_raises_the_version(engine, monkeypatch):
+    role_module = sys.modules["cognee.modules.users.roles.methods.delete_role"]
+    monkeypatch.setattr(role_module, "get_relational_engine", lambda: engine)
+    monkeypatch.setattr(role_module, "has_user_management_permission", AsyncMock())
+    granted, untouched = await _add_dataset(engine), await _add_dataset(engine)
+    role = Role(id=uuid4(), name="reviewers", tenant_id=uuid4())
+    permission = Permission(id=uuid4(), name="read")
+    async with engine.get_async_session() as session:
+        session.add_all([role, permission])
+        session.add(ACL(principal_id=role.id, permission_id=permission.id, dataset_id=granted))
+        await session.commit()
+
+    await delete_role(role.id, owner_id=uuid4())
+
+    assert await _acl_version(engine, granted) == 1
+    assert await _acl_version(engine, untouched) == 0
+
+
+async def test_deleting_a_user_who_holds_grants_raises_the_version(engine, monkeypatch):
+    user_module = sys.modules["cognee.modules.users.methods.delete_user"]
+    monkeypatch.setattr(user_module, "get_relational_engine", lambda: engine)
+    granted, untouched = await _add_dataset(engine), await _add_dataset(engine)
+    user = User(id=uuid4(), email="leaver@example.com", hashed_password="unused")
+    permission = Permission(id=uuid4(), name="read")
+    async with engine.get_async_session() as session:
+        session.add_all([user, permission])
+        session.add(ACL(principal_id=user.id, permission_id=permission.id, dataset_id=granted))
+        await session.commit()
+
+    await delete_user(user.email)
+
+    assert await _acl_version(engine, granted) == 1
+    assert await _acl_version(engine, untouched) == 0

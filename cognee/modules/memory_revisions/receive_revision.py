@@ -18,6 +18,7 @@ from sqlalchemy import or_, select
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.infrastructure.files.utils.get_file_content_hash import get_file_content_hash
 from cognee.modules.data.models import Data
+from cognee.modules.engine.models.node_set import InvalidNodeSetError, validate_node_set_names
 from cognee.modules.migration.omp import (
     OMPMemory,
     minted_access,
@@ -113,8 +114,9 @@ async def receive_revision(
 ) -> ReceivedRevision:
     """Apply the receiving rule to one memory object. The first match decides:
 
-    a. no ``body``, ``body_encoding`` or ``stub`` set, or an ``access.imported``
-       that is not an object: ``rejected: invalid``
+    a. no ``body``, ``body_encoding`` or ``stub`` set, ``tags`` that are not
+       valid node-set names, or an ``access.imported`` that is not an object:
+       ``rejected: invalid``
     b. a tombstone covers the identifier or this rev: ``rejected: forgotten``
     c. a checksum is present and fails: ``rejected: invalid``
     d. held, and landed or already superseded: ``unchanged``; ``consent`` and
@@ -152,6 +154,14 @@ async def receive_revision(
                 reason="invalid",
                 detail="body_encoding and stub memories are not supported",
             )
+        )
+    try:
+        # The tags become the stored item's node set, which add() refuses
+        # unless every tag is a valid name: refuse them here, before any row.
+        validate_node_set_names(memory.tags)
+    except InvalidNodeSetError as error:
+        return ReceivedRevision(
+            outcome("rejected", rev=memory.rev, reason="invalid", detail=str(error))
         )
     try:
         minted = minted_access(memory)

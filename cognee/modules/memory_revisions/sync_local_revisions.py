@@ -43,12 +43,18 @@ class SyncResult:
 
 
 def _legacy_source(data_row: Any) -> tuple[str, str] | None:
-    """``(external_system, external_id)`` of a row imported before revisions existed."""
+    """``(external_system, external_id)`` of a row imported before revisions existed.
+
+    Only a system Cognee imports from counts: a user's own external metadata
+    may hold the same two keys and stays a local memory.
+    """
+    from cognee.modules.migration.sources import SOURCE_SYSTEMS
+
     metadata = data_row.external_metadata
     if not isinstance(metadata, dict):
         return None
     system, external_id = metadata.get("external_system"), metadata.get("external_id")
-    if system is None or external_id is None:
+    if system is None or external_id is None or str(system) not in SOURCE_SYSTEMS:
         return None
     return str(system), str(external_id)
 

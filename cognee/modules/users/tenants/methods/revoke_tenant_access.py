@@ -12,6 +12,7 @@ from cognee.modules.users.models.Role import Role
 from cognee.modules.users.models.UserApiKey import UserApiKey
 from cognee.modules.users.models.UserRole import UserRole
 from cognee.modules.users.models.UserTenant import UserTenant
+from cognee.modules.users.permissions.methods.delete_grants import delete_grants
 
 
 async def revoke_tenant_access(session: AsyncSession, user_id: UUID, tenant_id: UUID) -> None:
@@ -54,18 +55,12 @@ async def revoke_tenant_access(session: AsyncSession, user_id: UUID, tenant_id: 
 
     # Subquery for dataset ids in this tenant
     dataset_ids_in_tenant = select(Dataset.id).where(Dataset.tenant_id == tenant_id)
-    # Revoke their permissions on datasets in this tenant. Each dataset that
-    # loses a grant gets a higher acl_version, as in revoke_permission_on_dataset.
-    revoked_grants = (
+    # Revoke their permissions on datasets in this tenant.
+    await delete_grants(
+        session,
         ACL.principal_id.in_(principal_ids),
         ACL.dataset_id.in_(dataset_ids_in_tenant),
     )
-    await session.execute(
-        update(Dataset)
-        .where(Dataset.id.in_(select(ACL.dataset_id).where(*revoked_grants)))
-        .values(acl_version=Dataset.acl_version + 1)
-    )
-    await session.execute(delete(ACL).where(*revoked_grants))
 
     # Revoke capabilities granted to them personally in this tenant.
     # Resolution already ignores them while the user is not a member, but

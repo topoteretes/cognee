@@ -1,4 +1,4 @@
-"""COGX 0.2 archives and the provider adapters on the receive path (plan unit 11).
+"""COGX 0.2 archives and the provider adapters on the receive path.
 
 Their content records become OMP memories without ``rev`` and go through the
 receiving rule like an OMP payload's, against the real revision store. The
@@ -8,10 +8,10 @@ sinks around it are the stand-ins of ``conftest.py``.
 import hashlib
 from importlib import resources
 from pathlib import Path
-from urllib.parse import unquote, urlparse
 
 import pytest
 
+from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
 from cognee.modules.memory_revisions.identity import revision_data_id
 from cognee.modules.migration.cogx import external_data_id
 from cognee.modules.migration.sources import (
@@ -87,7 +87,7 @@ async def test_a_frozen_0_2_archive_lands_its_content_as_memories(store, dataset
 
     # A body is stored byte for byte.
     alice = by_external_id[ALICE_DOCUMENT]
-    stored = Path(unquote(urlparse(alice.original_data_location).path)).read_bytes()
+    stored = Path(get_data_file_path(alice.original_data_location)).read_bytes()
     assert stored == b"Alice works at Anthropic.\r\nShe joined in 2024."
 
     assert by_external_id["mem-7"].external_metadata["mem0_metadata"] == {"topic": "food"}

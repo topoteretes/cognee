@@ -36,7 +36,7 @@ async def main():
     await cognee.add(
         [
             DataItem("Status updates are due on Fridays.", label="status-day", literal_text=True),
-            DataItem("The staging password is hunter2.", label="password", literal_text=True),
+            DataItem("The offsite is in Lisbon in May.", label="offsite", literal_text=True),
         ],
         dataset_name="team_notes",
     )
@@ -50,7 +50,7 @@ async def main():
     # The export names every memory. lookup returns exactly that one: no search, no ranking.
     with open(before, encoding="utf-8") as file:
         memories = {memory["title"]: memory for memory in json.load(file)["memories"]}
-    identifier = memories["password"]["identifier"]
+    identifier = memories["offsite"]["identifier"]
     answer = await cognee.lookup(identifier)
     memory = answer["results"][0]["memory"]
     print(f"lookup {identifier} -> rev {memory['rev'][:12]}: {memory['body']}")
@@ -58,8 +58,8 @@ async def main():
     # Forget the note. A tombstone with the reason replaces it and travels in every export.
     datasets = {dataset.name: dataset for dataset in await cognee.datasets.list_datasets()}
     rows = await cognee.datasets.list_data(datasets["team_notes"].id)
-    password_row = next(row for row in rows if row.label == "password")
-    await cognee.forget(data_id=password_row.id, dataset="team_notes", reason="error")
+    offsite_row = next(row for row in rows if row.label == "offsite")
+    await cognee.forget(data_id=offsite_row.id, dataset="team_notes", reason="error")
     print("lookup after forget:", await cognee.lookup(identifier))
 
     after = os.path.join(ARTIFACTS, "team_notes_after.json")

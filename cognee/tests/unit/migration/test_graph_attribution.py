@@ -1,4 +1,4 @@
-"""Graph records owned by the memories they were derived from (plan unit 8).
+"""Graph records owned by the memories they were derived from.
 
 The last tests write through the real ``add_data_points`` into a real Ladybug
 database and delete through the real provenance planner, so they show what a

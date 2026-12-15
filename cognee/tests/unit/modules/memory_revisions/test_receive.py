@@ -1,4 +1,4 @@
-"""The receiving rule, tombstones and conflict resolution (plan unit 4)."""
+"""The receiving rule, tombstones and conflict resolution."""
 
 from uuid import uuid4
 

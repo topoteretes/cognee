@@ -337,6 +337,27 @@ async def _load_graph_owners(graph_engine, dataset_id: UUID) -> GraphOwners:
     return owners
 
 
+def _without_context_index(nodes, edges) -> tuple[list, list]:
+    """Drop the dataset's global context index nodes, and the edges touching them.
+
+    The index (``GlobalContextSummary``: a root and one bucket per document) is
+    not exported. Its ids and ``document_id`` derive from this dataset and its
+    Data rows, while an import keeps the source's document node ids and gives
+    the memories new Data rows, so the receiver's index code would not match
+    the copies to any document. Carried anyway, they would name no memory: a
+    forgotten memory's summary would come back with an older export, and no
+    forget would remove them. The receiver has no index until it builds one.
+    """
+    dropped = {
+        str(node_id)
+        for node_id, properties in nodes
+        if (properties or {}).get("type") == "GlobalContextSummary"
+    }
+    kept_nodes = [node for node in nodes if str(node[0]) not in dropped]
+    kept_edges = [edge for edge in edges if not {str(edge[0]), str(edge[1])} & dropped]
+    return kept_nodes, kept_edges
+
+
 async def _load_export_facts(
     dataset_id: UUID,
     nodes,
@@ -1134,6 +1155,7 @@ async def export_dataset(
             nodes, edges = await graph_engine.get_graph_data()
             if format == "cogx":
                 owners = await _load_graph_owners(graph_engine, dataset_obj.id)
+                nodes, edges = _without_context_index(nodes, edges)
 
     # Ladybug's get_graph_data() synthesizes "SELF" self-loops when a graph
     # has no edges; they are not real relationships, so no emitter sees them.

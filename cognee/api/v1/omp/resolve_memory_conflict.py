@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from cognee.modules.observability import new_span
+from cognee.modules.users.permissions.methods.get_dataset_grants import principal_name
 
 
 async def resolve_memory_conflict(
@@ -66,7 +67,7 @@ async def resolve_memory_conflict(
             identifier,
             keep_rev,
             OMPContributor(
-                id=str(user.id),
+                id=principal_name("user", user.id, is_agent=user.parent_user_id is not None),
                 kind="human" if user.parent_user_id is None else "agent",
                 contribution="resolved",
                 at=timestamp(datetime.now(timezone.utc)),

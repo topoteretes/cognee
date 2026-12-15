@@ -12,7 +12,6 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote, urlparse
 from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 import pytest
@@ -28,6 +27,7 @@ from cognee.infrastructure.databases.provenance import (
     make_chunk_source_ref_key,
     make_source_ref_key,
 )
+from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
 from cognee.modules.data.models import Data
 from cognee.modules.graph.models import Edge, Node
 from cognee.modules.memory_revisions.get_store_origin import get_store_origin
@@ -765,7 +765,7 @@ async def test_the_stored_file_is_read_in_binary(store, exporter, tmp_path):
     body = "one\r\ntwo\rthree\n"
     data_id = await remember(store, LOCAL, body)
     row = (await store.data_rows())[data_id]
-    stored = Path(unquote(urlparse(row.raw_data_location).path)).read_bytes()
+    stored = Path(get_data_file_path(row.raw_data_location)).read_bytes()
     assert stored == body.encode("utf-8")
 
     await exporter.export(LOCAL, tmp_path / "bundle")
@@ -961,7 +961,7 @@ async def test_a_head_keeps_its_content_until_the_revision_superseding_it_lands(
 
 
 def stored_text(row) -> str:
-    return Path(unquote(urlparse(row.raw_data_location).path)).read_text(encoding="utf-8")
+    return Path(get_data_file_path(row.raw_data_location)).read_text(encoding="utf-8")
 
 
 async def test_graph_of_data_items_that_are_not_exported_is_withheld(store, exporter, tmp_path):
