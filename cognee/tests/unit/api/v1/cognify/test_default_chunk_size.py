@@ -177,3 +177,13 @@ def test_the_legacy_chunk_setters_are_gone(key):
     assert not hasattr(config, f"set_{key}")
     with pytest.raises(InvalidConfigAttributeError):
         config.set(key, 1500)
+
+
+@pytest.mark.asyncio
+async def test_the_code_docs_pipeline_cuts_with_the_same_default(monkeypatch):
+    code_docs = importlib.import_module("cognee.tasks.code_docs.extract_code_docs")
+
+    with embedding_limit(8191), automatic_size(4096):
+        assert await code_docs._default_chunk_budget() == BUILT_IN_DEFAULT_CHUNK_SIZE
+        use_default(monkeypatch, "300")
+        assert await code_docs._default_chunk_budget() == 300

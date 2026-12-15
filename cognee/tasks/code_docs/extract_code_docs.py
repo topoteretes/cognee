@@ -193,11 +193,11 @@ def _token_counter() -> Callable[[str], int]:
 
 
 async def _default_chunk_budget() -> int:
-    """The chunk size cognify runs with, else FALLBACK_MAX_CHUNK_TOKENS."""
+    """The chunk size cognify runs with (resolve_chunk_size), else FALLBACK_MAX_CHUNK_TOKENS."""
     try:
-        from cognee.infrastructure.llm.utils import get_max_chunk_tokens
+        from cognee.infrastructure.llm.utils import resolve_chunk_size
 
-        budget = await get_max_chunk_tokens()
+        budget = await resolve_chunk_size(None)
         if isinstance(budget, int) and budget > 0:
             return budget
     except Exception:
