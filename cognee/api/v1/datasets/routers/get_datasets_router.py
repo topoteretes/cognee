@@ -369,21 +369,38 @@ class DatasetSchemaPayloadDTO(InDTO):
 
 async def _read_dataset_schema(dataset_id: UUID) -> dict[str, Any]:
     """The GET /schema body: stored graph schema and custom prompt (both None if unset)."""
-    from sqlalchemy import select
+    from cognee.modules.data.methods.get_dataset_configurations import (
+        get_dataset_configurations,
+    )
 
-    from cognee.modules.data.models import DatasetConfiguration
-
-    db_engine = get_relational_engine()
-    async with db_engine.get_async_session() as session:
-        config = await session.scalar(
-            select(DatasetConfiguration).where(DatasetConfiguration.dataset_id == dataset_id)
-        )
+    config = (await get_dataset_configurations([dataset_id])).get(dataset_id)
     if not config:
         return {"graph_schema": None, "custom_prompt": None}
     return {
         "graph_schema": config.graph_schema,
         "custom_prompt": config.custom_prompt,
     }
+
+
+def _unusable_graph_schema(graph_schema: dict[str, Any] | None) -> JSONResponse | None:
+    """A 422 when no graph model can be built from ``graph_schema``, else None.
+
+    cognify, remember and update extract the dataset with what is stored, so a
+    schema they could not build a model from would fail every one of them.
+    """
+    from cognee.modules.cognify.extraction_settings import saved_graph_model_schema
+    from cognee.shared.exceptions import InvalidGraphSchemaError
+    from cognee.shared.graph_model_utils import resolve_graph_model
+
+    if not graph_schema:
+        return None
+    try:
+        resolve_graph_model(saved_graph_model_schema(graph_schema))
+    except InvalidGraphSchemaError as error:
+        return JSONResponse(
+            status_code=422, content=ErrorResponseDTO(message=error.message).model_dump()
+        )
+    return None
 
 
 async def _store_dataset_schema(
@@ -1619,7 +1636,11 @@ def get_datasets_router() -> APIRouter:
 
         return await _read_dataset_schema(dataset_id)
 
-    @router.put("/{dataset_id}/schema", response_model=dict)
+    @router.put(
+        "/{dataset_id}/schema",
+        response_model=dict,
+        responses={422: {"model": ErrorResponseDTO}},
+    )
     async def update_dataset_schema(
         dataset_id: UUID,
         payload: DatasetSchemaPayloadDTO,
@@ -1627,18 +1648,31 @@ def get_datasets_router() -> APIRouter:
     ):
         """Store or update the graph schema and custom prompt for a dataset.
 
+        cognify, remember and update extract the dataset's documents with what is stored
+        here unless the call passes its own graph model or prompt. Documents already
+        extracted with other settings are extracted again by the next cognify of the
+        dataset, which calls the LLM for each of them.
+
         ## Path Parameters
         - **dataset_id** (UUID): UUID of the dataset (from GET /api/v1/datasets).
 
         ## Request Parameters
         - **customPrompt** (Optional[str]): Custom extraction prompt to store for the
           dataset; omitting it leaves any existing prompt unchanged.
-        - **graphSchema** (Optional[Dict[str, Any]]): JSON graph schema to store for the
-          dataset; omitting it leaves any existing schema unchanged.
+        - **graphSchema** (Optional[Dict[str, Any]]): Graph-model spec (``entities``,
+          ``options``, ``root``, as PATCH takes) to store for the dataset; omitting it
+          leaves any existing schema unchanged.
+
+        ## Error Codes
+        - **422 Unprocessable Content**: No graph model can be built from **graphSchema**.
+          The body is `{"message": ...}` and nothing is stored.
         """
         dataset = await get_authorized_existing_datasets([dataset_id], "write", user)
         if not dataset:
             return JSONResponse(status_code=404, content={"error": "Dataset not found"})
+        unusable = _unusable_graph_schema(payload.graph_schema)
+        if unusable is not None:
+            return unusable
 
         async with dataset_schema_lock(dataset_id):
             await _store_dataset_schema(dataset_id, payload.graph_schema, payload.custom_prompt)
@@ -1709,6 +1743,9 @@ def get_datasets_router() -> APIRouter:
                     ).model_dump(),
                 )
 
+            unusable = _unusable_graph_schema(merged)
+            if unusable is not None:
+                return unusable
             await _store_dataset_schema(dataset_id, merged, None)
             return await _read_dataset_schema(dataset_id)
 

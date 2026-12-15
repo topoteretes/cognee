@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from cognee.api.v1.add import add
 from cognee.api.v1.cognify import cognify
+from cognee.api.v1.cognify.cognify import check_gliner_demo_arguments
 from cognee.api.v1.forget import forget
 from cognee.api.v1.update.incremental import (
     IncrementalUpdateNotPossible,
@@ -19,15 +20,19 @@ from cognee.modules.chunking.chunk_policy import DEFAULT_CHUNK_POLICY, ChunkPoli
 from cognee.modules.chunking.Chunker import Chunker
 from cognee.modules.chunking.chunker_registry import resolve_chunker
 from cognee.modules.cognify.config import (
+    GLINER_DEMO_EXTRACTOR,
     ensure_extractor_runtime,
     get_cognify_config,
     resolve_extractor,
+)
+from cognee.modules.cognify.extraction_settings import (
+    prompt_the_extractor_reads,
+    resolve_extraction_settings,
 )
 from cognee.modules.data.exceptions import StoredFileNotRemovedError
 from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
-from cognee.shared.data_models import KnowledgeGraph
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("update")
@@ -51,7 +56,7 @@ async def update(
     incremental_loading: bool = True,
     data_cache: bool = True,
     chunk_level_diff: bool = True,
-    graph_model: type[BaseModel] = KnowledgeGraph,
+    graph_model: type[BaseModel] | None = None,
     custom_prompt: str | None = None,
     chunker: type[Chunker] | None = None,
     policy: ChunkPolicy = DEFAULT_CHUNK_POLICY,
@@ -144,17 +149,21 @@ async def update(
         preferred_loaders: Loader names to try first, each mapped to that loader's options,
                  as on ``add()``. Applies to both paths.
         incremental_loading: Forwarded to ``add()`` and ``cognify()`` on the full rebuild.
-                 The rebuild's cognify runs over the whole dataset, so ``False``
-                 (together with ``data_cache=False``) re-extracts every document in
-                 it, not only this one.
+                 The rebuild's cognify processes this document only.
         data_cache: Forwarded to ``add()`` and ``cognify()`` on the full rebuild; see
                  ``incremental_loading``.
-        graph_model: Graph schema used for extraction, as on ``cognify()``. Anything other
-                 than the default ``KnowledgeGraph`` runs the full rebuild. The stored
-                 chunks do not record which model built them, so extracting only the
-                 edited chunks with another model would mix two schemas in one document.
-        custom_prompt: Extraction prompt, as on ``cognify()``. Setting it runs the full
-                 rebuild for the same reason as graph_model.
+        graph_model: Graph schema used for extraction, as on ``cognify()``: None (default)
+                 uses the schema saved for the dataset, else the default
+                 ``KnowledgeGraph``; a model passed here wins. The document records the
+                 model and prompt it was extracted with. When they are the ones this
+                 call resolves, the chunk-level path runs; when they differ the document
+                 is rebuilt in full (``custom_extraction_config``), since extracting only
+                 the edited chunks with another model would mix two schemas in one
+                 document. A document extracted before cognee recorded this counts as
+                 extracted with the default model and prompt.
+        custom_prompt: Extraction prompt, as on ``cognify()``: None (default) uses the
+                 prompt saved for the dataset. Compared with the recorded one like
+                 graph_model.
         chunk_level_diff: When True (default), diff the new content against the stored
                  processed text and replace only the chunks the edit touched — unaffected
                  chunks keep their nodes, entities, and summaries. Falls back to the full
@@ -218,7 +227,7 @@ async def update(
                 ("vector_db_config", vector_db_config, None),
                 ("graph_db_config", graph_db_config, None),
                 ("preferred_loaders", preferred_loaders, None),
-                ("graph_model", graph_model, KnowledgeGraph),
+                ("graph_model", graph_model, None),
                 ("custom_prompt", custom_prompt, None),
                 ("chunker", chunker, None),
                 ("policy", policy, DEFAULT_CHUNK_POLICY),
@@ -289,14 +298,7 @@ async def update(
     # Why the chunk-level path is not taken, if it is not. Every full rebuild
     # names its cause in the result, so an update that took far longer than
     # usual explains itself instead of leaving the reason in the server log.
-    fallback = _full_rebuild_reason(
-        chunk_level_diff,
-        data,
-        graph_model,
-        custom_prompt,
-        vector_db_config,
-        graph_db_config,
-    )
+    fallback = _full_rebuild_reason(chunk_level_diff, data, vector_db_config, graph_db_config)
     if fallback is not None:
         logger.warning("%s; running full update", fallback[1])
 
@@ -305,6 +307,17 @@ async def update(
     cognify_config = get_cognify_config()
     resolved_extractor = resolve_extractor(extractor, cognify_config)
     await ensure_extractor_runtime(resolved_extractor, cognify_config)
+
+    # One graph model and prompt for both paths: what the call passes, else what
+    # is saved for the dataset, else the default.
+    graph_model, custom_prompt = await resolve_extraction_settings(
+        dataset_id, graph_model, custom_prompt
+    )
+    if resolved_extractor == GLINER_DEMO_EXTRACTOR:
+        # What cognify() refuses for this extractor is refused here, before either
+        # path changes the document.
+        check_gliner_demo_arguments(graph_model, custom_prompt, {})
+    custom_prompt = prompt_the_extractor_reads(resolved_extractor, custom_prompt)
 
     # One chunker decision for both paths too, made the way cognify() makes it.
     # Without it a document cut by the deployment's default chunker is compared
@@ -415,6 +428,9 @@ async def update(
 
     cognify_runs = await cognify(
         datasets=[dataset_id],
+        # This document only: the dataset's other documents are not this call's to
+        # process, whatever state they are in.
+        data=[pinned_id],
         user=user,
         vector_db_config=vector_db_config,
         graph_db_config=graph_db_config,
@@ -450,8 +466,6 @@ async def update(
 def _full_rebuild_reason(
     chunk_level_diff: bool,
     data,
-    graph_model,
-    custom_prompt,
     vector_db_config,
     graph_db_config,
 ) -> tuple[RefusalReason, str] | None:
@@ -461,10 +475,8 @@ def _full_rebuild_reason(
     chunk-level path may be attempted. Each cause is a limitation of the
     chunk-level engine: it reconciles chunks, not document metadata (a node
     set is compared with the stored one by the engine itself, which refuses a
-    different one); the
-    baseline does not persist the model or prompt that produced its graph, so
-    a different one applied to fresh chunks only would mix extraction schemas
-    inside one document; and it resolves its stores through the dataset
+    different one, and likewise the graph model and prompt with the ones the
+    document records); and it resolves its stores through the dataset
     context, not per-call config dicts, so running it with those would read
     and write the default stores while the caller's stores never see the edit.
     """
@@ -479,11 +491,6 @@ def _full_rebuild_reason(
         return (
             RefusalReason.UNSUPPORTED_METADATA,
             "chunk-level update does not reconcile a document's label or external_metadata",
-        )
-    if graph_model is not KnowledgeGraph or custom_prompt is not None:
-        return (
-            RefusalReason.CUSTOM_EXTRACTION_CONFIG,
-            "chunk-level update supports only the default graph model and prompt",
         )
     if vector_db_config is not None or graph_db_config is not None:
         return (

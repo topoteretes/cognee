@@ -77,6 +77,10 @@ from cognee.modules.chunking.chunker_registry import chunker_for_document, stamp
 from cognee.modules.chunking.external_metadata import normalize_external_metadata
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.cognify.config import GLINER_DEMO_EXTRACTOR, LLM_EXTRACTOR, get_cognify_config
+from cognee.modules.cognify.extraction_settings import (
+    extraction_fingerprint,
+    recorded_extraction_fingerprint,
+)
 from cognee.modules.cognify.routing import CognifyRoute, cognify_route_for
 from cognee.modules.conflicts.methods import retire_decisions_after_edit
 from cognee.modules.data.exceptions.exceptions import UnauthorizedDataAccessError
@@ -146,12 +150,14 @@ class RefusalReason(str, Enum):
     a permanent misconfiguration (an incompatible chunker, an unsupported
     backend) looked exactly like a first ingestion. The reason is logged as a
     structured field and returned in ``UpdateResult.fallback`` so they
-    are separable. The first three come from ``update()`` before this engine
-    is consulted; the rest are this engine's own refusals.
+    are separable. ``disabled`` and ``per_call_db_config`` come from ``update()``
+    before this engine is consulted; the rest are this engine's own refusals.
     """
 
     DISABLED = "disabled"  # the caller passed chunk_level_diff=False
-    CUSTOM_EXTRACTION_CONFIG = "custom_extraction_config"  # graph_model / custom_prompt
+    # graph_model / custom_prompt other than the ones the document was extracted with,
+    # or a document that does not record which ones built it
+    CUSTOM_EXTRACTION_CONFIG = "custom_extraction_config"
     PER_CALL_DB_CONFIG = "per_call_db_config"  # vector_db_config / graph_db_config
     UNSUPPORTED_BACKEND = "unsupported_backend"
     UNSUPPORTED_CHUNKER = "unsupported_chunker"
@@ -394,6 +400,31 @@ def _require_node_set_unchanged(old_data: Data, data, node_set: list[str] | None
             "the update changes the document's node set; chunk-level update does not "
             "reconcile node set membership",
             RefusalReason.UNSUPPORTED_METADATA,
+        )
+
+
+def _require_same_extraction_settings(
+    old_data: Data, dataset_id: UUID, graph_model: type[BaseModel], custom_prompt: str | None
+) -> None:
+    """Refuse an update that would extract with another model or prompt than the document's.
+
+    Extracting only the edited chunks with other settings would mix two
+    extraction schemas inside one document. The document's completion stamp
+    records the fingerprint of the model and prompt it was extracted with; the
+    update runs here when that is the fingerprint of the ones in force. A
+    document stamped before fingerprints were recorded is refused too: what
+    built it is unknown, and the rebuild records a fingerprint.
+    """
+    recorded = recorded_extraction_fingerprint(old_data, dataset_id)
+    if recorded is None:
+        raise IncrementalUpdateNotPossible(
+            "the document does not record the graph model and prompt it was extracted with",
+            RefusalReason.CUSTOM_EXTRACTION_CONFIG,
+        )
+    if recorded != extraction_fingerprint(graph_model, custom_prompt):
+        raise IncrementalUpdateNotPossible(
+            "the graph model or prompt differs from the one the document was extracted with",
+            RefusalReason.CUSTOM_EXTRACTION_CONFIG,
         )
 
 
@@ -906,7 +937,16 @@ async def _run_incremental_update(
     including the unchanged branch's self-heal, happens under a run.
     """
     bundle = await _stage_and_plan(
-        data_id, data, dataset, user, node_set, preferred_loaders, chunker, policy
+        data_id,
+        data,
+        dataset,
+        user,
+        node_set,
+        preferred_loaders,
+        chunker,
+        policy,
+        graph_model=graph_model,
+        custom_prompt=custom_prompt,
     )
     update_applied = False
     try:
@@ -1014,6 +1054,9 @@ async def _stage_and_plan(
     preferred_loaders,
     chunker: type[Chunker],
     policy: ChunkPolicy,
+    *,
+    graph_model: type[BaseModel] = KnowledgeGraph,
+    custom_prompt: str | None = None,
 ) -> dict:
     """Everything that can be decided WITHOUT touching live state.
 
@@ -1039,6 +1082,7 @@ async def _stage_and_plan(
     # Compared with the row read inside the lock, so a concurrent update that
     # changed the node set cannot slip a stale comparison through.
     _require_node_set_unchanged(old_data, data, node_set)
+    _require_same_extraction_settings(old_data, dataset_id, graph_model, custom_prompt)
 
     old_text = await _read_processed_text(old_data.raw_data_location)
     stored_chunks = await _get_stored_chunks(data_id)

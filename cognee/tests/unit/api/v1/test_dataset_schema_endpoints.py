@@ -472,3 +472,45 @@ def test_patch_schema_unauthorized_matches_put(schema_api):
 
     assert store.writes == []
     assert set(store.permissions_asked) == {"write"}
+
+
+@pytest.mark.parametrize(
+    "graph_schema",
+    [
+        {"nodes": [{"name": "Person"}]},  # no graph-model spec
+        {"entities": [{"name": "person", "fields": []}]},  # a spec no model is built from
+    ],
+)
+def test_put_schema_refuses_a_schema_no_graph_model_can_be_built_from(schema_api, graph_schema):
+    """cognify, remember and update extract the dataset with the stored schema,
+    so one they cannot build a model from would fail every one of them."""
+    client, dataset_id, store = schema_api
+
+    response = client.put(
+        f"/api/v1/datasets/{dataset_id}/schema", json={"graphSchema": graph_schema}
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["message"]
+    assert store.writes == []
+
+
+def test_put_schema_stores_a_prompt_alone(schema_api):
+    client, dataset_id, store = schema_api
+
+    response = client.put(f"/api/v1/datasets/{dataset_id}/schema", json={"customPrompt": "p"})
+
+    assert response.status_code == 200, response.text
+    assert store.writes == [(dataset_id, None, "p")]
+
+
+def test_patch_schema_refuses_a_merge_no_graph_model_can_be_built_from(schema_api):
+    client, dataset_id, store = schema_api
+
+    response = client.patch(
+        f"/api/v1/datasets/{dataset_id}/schema",
+        json={"entities": [{"name": "person", "fields": []}]},
+    )
+
+    assert response.status_code == 422, response.text
+    assert store.writes == []

@@ -23,7 +23,8 @@ from cognee.modules.data.methods.get_existing_data_ids import id_batches
 from cognee.modules.data.models import Data, Dataset
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.modules.pipelines.models.DataItemStatus import (
-    DataItemStatus,
+    ITEM_STAMP_FIELDS,
+    completed_stamp,
     is_data_item_completed,
 )
 from cognee.modules.pipelines.models.PipelineRunInfo import (
@@ -258,7 +259,10 @@ async def run_tasks_data_item_incremental(
                 data_point = None
             if data_point is not None:
                 status_for_pipeline = data_point.pipeline_status.setdefault(pipeline_name, {})
-                status_for_pipeline[str(dataset.id)] = DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED
+                # With the fields the item's tasks asked to record (ITEM_STAMP_FIELDS).
+                status_for_pipeline[str(dataset.id)] = completed_stamp(
+                    ctx.extras.get(ITEM_STAMP_FIELDS) if ctx is not None else None
+                )
                 await session.merge(data_point)
                 await session.commit()
 
@@ -474,6 +478,22 @@ async def run_tasks_data_item_regular(
     yield item_result
 
 
+async def _record_stamp_fields(
+    data_item: Any, dataset_id: UUID, pipeline_name: str, ctx: PipelineContext | None
+) -> None:
+    """Record the run's ``ITEM_STAMP_FIELDS`` on a row a regular run processed again.
+
+    A regular run writes no completion stamp, but a row an earlier run completed
+    keeps its stamp, and the fields on it must describe the run that built the
+    row's data last.
+    """
+    fields = ctx.extras.get(ITEM_STAMP_FIELDS) if ctx is not None else None
+    if fields and isinstance(data_item, Data):
+        from cognee.modules.data.methods.publish_updated_data import record_on_completion_stamps
+
+        await record_on_completion_stamps([data_item.id], dataset_id, pipeline_name, fields)
+
+
 async def run_tasks_data_item(
     data_item: Any,
     dataset: Dataset,
@@ -546,6 +566,8 @@ async def run_tasks_data_item(
         # item is done, so no removal in another dataset takes them in between.
         async with holding_stored_files():
             result = await _drain_item_events(events, ctx, tasks, pipeline_run_id, progress_state)
+            if not (data_cache or incremental_loading):
+                await _record_stamp_fields(data_item, dataset.id, pipeline_name, ctx)
     except Exception:
         # Preserve the original pipeline exception if flushing already-written
         # edge evidence also fails; rollback still has graph-native run refs.

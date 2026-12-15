@@ -1,5 +1,7 @@
 import asyncio
+import json
 import warnings
+from functools import partial
 from typing import Any, Literal
 from uuid import UUID
 
@@ -20,6 +22,12 @@ from cognee.modules.cognify.config import (
     get_cognify_config,
     resolve_extractor,
     resolve_summary_method,
+)
+from cognee.modules.cognify.extraction_settings import (
+    EXTRACTION_FINGERPRINT,
+    apply_saved_extraction_settings,
+    extraction_fingerprint,
+    prompt_the_extractor_reads,
 )
 from cognee.modules.cognify.memory_pipelines import run_memory_pipelines
 from cognee.modules.cognify.rollback import cognify_rollback_handler
@@ -45,6 +53,7 @@ from cognee.modules.ontology.ontology_env_config import get_ontology_env_config
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.execution import DataItemExecutor, register_task_resolver_factory
 from cognee.modules.pipelines.layers.pipeline_execution_mode import get_pipeline_executor
+from cognee.modules.pipelines.models.DataItemStatus import ITEM_STAMP_FIELDS
 from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.pipelines.tasks.task import Task, pipeline_needs_llm
 from cognee.modules.users.models import User
@@ -148,6 +157,125 @@ def raise_if_cognify_errored(result) -> None:
 def _as_dataset_list(datasets) -> list:
     """``datasets`` as the list of names or ids it denotes (a bare name or id is one)."""
     return [datasets] if isinstance(datasets, (str, UUID)) else datasets
+
+
+def _require_datapoint_graph_model(graph_model_class: type[BaseModel]) -> None:
+    """Refuse ``chunk_attachment`` with a graph model that is not a custom DataPoint."""
+    if not issubclass(graph_model_class, DataPoint):
+        raise ValueError(
+            "chunk_attachment requires a custom DataPoint graph_model; "
+            f"{graph_model_class.__name__!r} is not a DataPoint subclass."
+        )
+
+
+async def _extraction_settings_groups(
+    datasets, user: User | None, graph_model, custom_prompt: str | None
+) -> list[tuple[Any, Any, str | None]]:
+    """``(datasets, graph_model, custom_prompt)`` per distinct extraction setting.
+
+    What the caller passed applies to every dataset; what it left out (None) is
+    taken from each dataset's saved configuration. Usually that is one group,
+    returned with ``datasets`` as given. Datasets whose saved settings differ
+    come back as one group per setting, existing datasets by id. A name that is
+    no dataset yet has nothing saved and keeps its name, so the run creates it.
+    """
+    if graph_model is not None and custom_prompt is not None:
+        return [(datasets, graph_model, custom_prompt)]
+
+    from cognee.modules.data.methods import get_authorized_existing_datasets
+    from cognee.modules.data.methods.get_dataset_configurations import (
+        get_dataset_configurations,
+    )
+    from cognee.modules.users.methods import get_default_user
+
+    requested = _as_dataset_list(datasets)
+    existing = await get_authorized_existing_datasets(
+        requested, "write", user if user is not None else await get_default_user()
+    )
+    saved = await get_dataset_configurations(dataset.id for dataset in existing)
+    if not saved:
+        return [(datasets, graph_model, custom_prompt)]
+
+    known = {ref for dataset in existing for ref in (dataset.id, str(dataset.id), dataset.name)}
+    not_yet_datasets = [ref for ref in requested or [] if ref not in known]
+    groups: dict[str, tuple[list, Any, str | None]] = {}
+    for ref, configuration in [
+        *((dataset.id, saved.get(dataset.id)) for dataset in existing),
+        *((ref, None) for ref in not_yet_datasets),
+    ]:
+        group_model, group_prompt = apply_saved_extraction_settings(
+            graph_model, custom_prompt, configuration
+        )
+        # The caller's own model is the same for every dataset; only a saved one differs.
+        key = json.dumps([group_model if graph_model is None else None, group_prompt])
+        groups.setdefault(key, ([], group_model, group_prompt))[0].append(ref)
+    if len(groups) == 1:
+        ((_, group_model, group_prompt),) = groups.values()
+        return [(datasets, group_model, group_prompt)]
+    return list(groups.values())
+
+
+async def _reextract_changed_documents(dataset, user: User, *, fingerprint: str, data) -> None:
+    """Make the run extract again the completed documents another model or prompt built.
+
+    Their graph and vectors are dropped and their completion stamps cleared
+    (``forget(memory_only=True)``), so the run that follows finds them pending
+    and extracts them with the settings in force. A document that records no
+    fingerprint is left as it is: what built it is unknown. With
+    ``data`` only the selected rows are considered.
+
+    Only the standard route extracts with a graph model and prompt. A code file
+    or a DLT source found with another fingerprint is not processed again: its
+    stamp is brought up to date, so later runs do not look at it again.
+
+    Runs as the cognify run's ``before_selection``: under the dataset lock, so no
+    other run processes a document between its memory being dropped and this run
+    extracting it. A selection the run would refuse is refused here, before
+    anything is dropped.
+    """
+    from cognee.api.v1.forget import forget
+    from cognee.modules.data.methods import get_authorized_dataset
+    from cognee.modules.data.methods.get_dataset_data import get_dataset_data_with_changed_stamp
+    from cognee.modules.data.methods.get_selected_dataset_data import get_selected_dataset_data
+    from cognee.modules.data.methods.publish_updated_data import record_on_completion_stamps
+    from cognee.modules.users.exceptions import PermissionDeniedError
+
+    selected = None
+    if data is not None:
+        await get_selected_dataset_data(dataset.id, data)
+        selected = [item.id if isinstance(item, Data) else item for item in data]
+    rows = await get_dataset_data_with_changed_stamp(
+        dataset.id,
+        COGNIFY_PIPELINE_NAME,
+        EXTRACTION_FINGERPRINT,
+        fingerprint,
+        selected,
+    )
+    changed = [row for row in rows if cognify_route_for(row) is CognifyRoute.STANDARD]
+    await record_on_completion_stamps(
+        [row.id for row in rows if cognify_route_for(row) is not CognifyRoute.STANDARD],
+        dataset.id,
+        COGNIFY_PIPELINE_NAME,
+        {EXTRACTION_FINGERPRINT: fingerprint},
+    )
+    if not changed:
+        return
+    if await get_authorized_dataset(user, dataset.id, "delete") is None:
+        raise PermissionDeniedError(
+            message=(
+                f"{len(changed)} document(s) of dataset {dataset.id} were extracted with "
+                "another graph model or prompt. Extracting them again replaces their graph, "
+                "which needs delete permission on the dataset."
+            )
+        )
+    logger.info(
+        "Dataset %r: %d completed document(s) were extracted with another graph model or "
+        "prompt and are extracted again.",
+        dataset.name,
+        len(changed),
+    )
+    for row in changed:
+        await forget(data_id=row.id, dataset_id=dataset.id, memory_only=True, user=user)
 
 
 def _pending_items_are_code_only(items, dataset_id, incremental_loading) -> bool:
@@ -414,7 +542,7 @@ register_task_resolver_factory(PORTABLE_INDEXING_RESOLVER, build_portable_indexi
 async def cognify(
     datasets: str | list[str] | list[UUID] | None = None,
     user: User = None,
-    graph_model: type[BaseModel] | dict[str, Any] | None = KnowledgeGraph,
+    graph_model: type[BaseModel] | dict[str, Any] | None = None,
     chunker=None,
     chunk_size: int | None = None,
     chunks_per_batch: int | None = None,
@@ -505,8 +633,17 @@ async def cognify(
                 extraction and graph integration. None uses the ontology the environment
                 configures. ``ontology_file_path``, when given, supplies the resolver
                 instead of either.
-        graph_model: Pydantic model defining the knowledge graph structure.
-                    Defaults to KnowledgeGraph for general-purpose processing (None too).
+        graph_model: Pydantic model defining the knowledge graph structure. None
+                    (default) means not passed: each dataset is then extracted with
+                    the graph schema saved for it
+                    (``PUT /datasets/{dataset_id}/schema``), and with the
+                    general-purpose KnowledgeGraph when none is saved. A model passed
+                    here wins over the saved one; pass ``KnowledgeGraph`` to extract
+                    with the default model whatever is saved. Datasets whose saved
+                    settings differ are processed in one call each group, and
+                    ``dry_run`` refuses them together. A completed document extracted
+                    with another model or prompt than the one now in force is
+                    extracted again (see ``incremental_loading``).
                     Also accepts the model as a JSON schema dict, the form
                     ``POST /cognify`` takes and ``graph_model_to_graph_schema``
                     produces; it is built into a class before anything runs, and a
@@ -536,7 +673,15 @@ async def cognify(
         incremental_loading: Skip data items this pipeline already completed in the dataset,
                           so re-running cognify after ``add()`` processes only new or changed
                           items. ``data_cache`` has the same effect: items are reprocessed
-                          only when both are False.
+                          only when both are False. A completed document counts as changed
+                          when the graph model or prompt it was extracted with (recorded on
+                          it at extraction) differs from the one this run resolves: its
+                          graph and vectors are dropped and it is extracted again, which
+                          needs delete permission on the dataset. After a saved model or
+                          prompt changes, the next run therefore re-extracts the dataset's
+                          documents, or with ``data`` the selected ones. A document
+                          extracted before cognee recorded this is left as it is: what
+                          built it is unknown. ``update()`` rebuilds it on its first edit.
         data_per_batch: How many data items run concurrently in this process.
         llm_config: LLM settings for this run only, applied inside each dataset's database
                           context instead of the process-wide configuration.
@@ -552,7 +697,11 @@ async def cognify(
         custom_prompt: Optional custom prompt string to use for entity extraction and graph generation.
                       If provided, this prompt will be used instead of the default prompts for
                       knowledge graph extraction. The prompt should guide the LLM on how to
-                      extract entities and relationships from the text content.
+                      extract entities and relationships from the text content. None
+                      (default) means not passed: the prompt saved for the dataset is
+                      used, and the default prompts when none is saved (see
+                      ``graph_model``). A prompt passed here wins over the saved one;
+                      pass ``""`` to extract with the default prompts whatever is saved.
         dry_run: If True, return a stage-level estimate of LLM token usage and rough cost
                  without making LLM calls or writing graph results. The estimate covers all
                  data in the selected dataset(s); an incremental run may process fewer items.
@@ -737,6 +886,10 @@ async def cognify(
         - LLM_RATE_LIMIT_ENABLED: Enable rate limiting (default: False)
         - LLM_RATE_LIMIT_REQUESTS: Max requests per interval (default: 60)
     """
+    # The call as given, for the per-group calls when the datasets' saved
+    # extraction settings differ (see below).
+    call_arguments = {name: value for name, value in locals().items() if name != "kwargs"}
+
     # Removed options, handled before anything else because cognify() forwards
     # unknown kwargs into the extraction LLM call, where a deleted parameter
     # name would be silently swallowed.
@@ -756,7 +909,8 @@ async def cognify(
     from cognee.shared.graph_model_utils import resolve_graph_model
 
     # A schema dict becomes a class here, before any check or run. The caller's own
-    # form is kept in graph_model: a remote instance is sent what the caller gave.
+    # form is kept in graph_model: a remote instance is sent what the caller gave,
+    # and resolves its own saved settings.
     graph_model_class = resolve_graph_model(graph_model)
 
     if data is not None:
@@ -792,11 +946,9 @@ async def cognify(
             raise ValueError(
                 f"Invalid chunk_attachment {chunk_attachment!r}; expected 'direct', 'all', or None."
             )
-        if not issubclass(graph_model_class, DataPoint):
-            raise ValueError(
-                "chunk_attachment requires a custom DataPoint graph_model; "
-                f"{graph_model_class.__name__!r} is not a DataPoint subclass."
-            )
+        # Without a model of the caller's the dataset's saved one decides, below.
+        if graph_model is not None:
+            _require_datapoint_graph_model(graph_model_class)
 
     # Route to remote instance if connected via serve()
     from cognee.api.v1.serve.state import get_remote_client
@@ -885,6 +1037,39 @@ async def cognify(
         from cognee.modules.migrations.startup import run_migrations_and_block
 
         await run_migrations_and_block(datasets, user)
+
+        # What the caller left out comes from each dataset's saved settings. One
+        # run extracts with one model and prompt, so datasets whose settings
+        # differ are processed in a call of their own per group.
+        settings_groups = await _extraction_settings_groups(
+            datasets, user, graph_model, custom_prompt
+        )
+        if len(settings_groups) > 1:
+            if dry_run:
+                raise ValueError(
+                    "dry_run estimates one graph model and prompt; these datasets have "
+                    "different saved extraction settings. Estimate them one at a time."
+                )
+            results = {}
+            for group_datasets, group_graph_model, group_custom_prompt in settings_groups:
+                results.update(
+                    await cognify(
+                        **{
+                            **call_arguments,
+                            "datasets": group_datasets,
+                            "graph_model": group_graph_model,
+                            "custom_prompt": group_custom_prompt,
+                        },
+                        **kwargs,
+                    )
+                )
+            return results
+        _, effective_graph_model, custom_prompt = settings_groups[0]
+        if effective_graph_model is not graph_model:
+            # The dataset's saved schema, where the caller passed no model.
+            graph_model_class = resolve_graph_model(effective_graph_model)
+        if chunk_attachment is not None:
+            _require_datapoint_graph_model(graph_model_class)
 
         # Whether the caller passed its own ontology configuration decides if
         # another process can rebuild this call's tasks (see portable_args below).
@@ -1128,7 +1313,23 @@ async def cognify(
                 )
             }
 
-        run_extras = {"graph_extractor": resolved_extractor}
+        # Every item the cognify run completes records the model and prompt the
+        # run extracts with on its completion stamp.
+        fingerprint = extraction_fingerprint(
+            graph_model_class, prompt_the_extractor_reads(resolved_extractor, custom_prompt)
+        )
+        run_extras = {
+            "graph_extractor": resolved_extractor,
+            ITEM_STAMP_FIELDS: {EXTRACTION_FINGERPRINT: fingerprint},
+        }
+
+        # A completed document extracted with another model or prompt is extracted
+        # again. Only an incremental run skips completed documents at all.
+        reextract_changed = None
+        if incremental_loading or data_cache:
+            reextract_changed = partial(
+                _reextract_changed_documents, fingerprint=fingerprint, data=data
+            )
 
         try:
             # One executor call drives both runs (see
@@ -1138,6 +1339,7 @@ async def cognify(
             result = await pipeline_executor_func(
                 pipeline=run_memory_pipelines,
                 indexing_tasks=resolve_indexing_tasks,
+                before_selection=reextract_changed,
                 datasets=datasets,
                 data=data,
                 tasks=resolve_cognify_tasks,

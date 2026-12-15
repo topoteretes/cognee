@@ -90,3 +90,31 @@ def pending_data_condition(dataset_id: UUID, pipeline_name: str):
         func.coalesce(slot.as_string() == completed, False),
         func.coalesce(slot["status"].as_string() == completed, False),
     )
+
+
+async def get_dataset_data_with_changed_stamp(
+    dataset_id: UUID,
+    pipeline_name: str,
+    field: str,
+    value: str,
+    data_ids: Collection[UUID] | None = None,
+) -> list[Data]:
+    """The dataset's rows ``pipeline_name`` completed whose stamp records another
+    ``field`` than ``value`` (only those among ``data_ids`` when given).
+
+    A stamp without the field (the bare status older runs wrote) is not
+    selected: what it would record is unknown. Selected in SQL, like the pending rows: a
+    run asks this on every start and must not load the corpus to find out
+    nothing changed.
+    """
+    slot = Data.pipeline_status[pipeline_name][str(dataset_id)]
+    query = select(Data).filter(
+        Data.dataset_id == dataset_id,
+        ~pending_data_condition(dataset_id, pipeline_name),
+        slot[field].as_string() != value,
+    )
+    if data_ids is not None:
+        query = query.filter(Data.id.in_(list(data_ids)))
+
+    async with get_relational_engine().get_async_session() as session:
+        return list((await session.execute(query.order_by(Data.id))).scalars().all())

@@ -37,6 +37,15 @@ from cognee.modules.chunking.TextChunker import TextChunker
 from cognee.tasks.ingestion.data_item import DataItem
 
 
+@pytest.fixture(autouse=True)
+def _same_extraction_settings(monkeypatch):
+    """The stub rows here record no extraction fingerprint. That refusal has its
+    own tests (``test_extraction_settings.py``); these are about the others."""
+    from cognee.api.v1.update import incremental
+
+    monkeypatch.setattr(incremental, "_require_same_extraction_settings", lambda *args: None)
+
+
 def test_every_reason_is_distinguishable():
     """The whole point of the enum: no two reasons share a value."""
     values = [reason.value for reason in RefusalReason]

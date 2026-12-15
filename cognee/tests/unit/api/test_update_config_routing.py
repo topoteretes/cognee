@@ -16,6 +16,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from pydantic import BaseModel
 
 import cognee.api.v1.update.update  # bind the real submodule
 from cognee.api.v1.update.incremental import IncrementalUpdateNotPossible, RefusalReason
@@ -25,6 +26,7 @@ from cognee.modules.chunking.CsvChunker import CsvChunker
 from cognee.modules.chunking.TextChunker import TextChunker
 from cognee.modules.cognify.config import get_cognify_config
 from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunCompleted
+from cognee.shared.data_models import KnowledgeGraph
 from cognee.tasks.ingestion.data_item import DataItem
 
 update_module = sys.modules["cognee.api.v1.update.update"]
@@ -58,6 +60,11 @@ def _engine_summary(status="incremental"):
         "total_chunks": 7,
         "pipeline_run_id": uuid4(),
     }
+
+
+async def _settings_as_passed(dataset_id, graph_model, custom_prompt):
+    """resolve_extraction_settings() for a dataset with nothing saved."""
+    return graph_model or KnowledgeGraph, custom_prompt
 
 
 def _relational_engine_stub(row):
@@ -105,6 +112,7 @@ def _patches(
         patch.object(update_module, "recorded_chunk_budget", AsyncMock(return_value=None)),
         patch.object(update_module, "resolve_extractor", lambda value, config: extractor),
         patch.object(update_module, "ensure_extractor_runtime", runtime),
+        patch.object(update_module, "resolve_extraction_settings", _settings_as_passed),
     ):
         stack.enter_context(patched)
     return stack
@@ -220,6 +228,13 @@ async def test_data_item_label_or_metadata_skips_the_incremental_path(data):
 
 
 _NODE_SET_CHANGE = IncrementalUpdateNotPossible("node set", RefusalReason.UNSUPPORTED_METADATA)
+_OTHER_SETTINGS = IncrementalUpdateNotPossible(
+    "graph model or prompt", RefusalReason.CUSTOM_EXTRACTION_CONFIG
+)
+
+
+class _CustomGraph(BaseModel):
+    name: str
 
 
 @pytest.mark.parametrize(
@@ -227,8 +242,8 @@ _NODE_SET_CHANGE = IncrementalUpdateNotPossible("node set", RefusalReason.UNSUPP
     (
         ({"node_set": ["updated-group"]}, _NODE_SET_CHANGE),
         ({"data": DataItem(data="new content", label="renamed")}, None),
-        ({"graph_model": type("CustomGraph", (), {})}, None),
-        ({"custom_prompt": "Extract only explicitly stated facts."}, None),
+        ({"graph_model": _CustomGraph}, _OTHER_SETTINGS),
+        ({"custom_prompt": "Extract only explicitly stated facts."}, _OTHER_SETTINGS),
         ({"vector_db_config": {"vector_db_provider": "custom"}}, None),
         ({"graph_db_config": {"graph_database_provider": "custom"}}, None),
         ({"chunk_level_diff": False}, None),
@@ -260,21 +275,24 @@ async def test_every_full_rebuild_route_keeps_the_recorded_chunk_budget(
     assert result["status"] == "full_rebuild"
     assert incremental.await_count == (1 if engine_refusal else 0)
     assert cognify.await_args.kwargs["chunk_size"] == 60
+    # The rebuild processes this document, not the dataset's other ones.
+    assert cognify.await_args.kwargs["data"] == [data_id]
 
 
-@pytest.mark.parametrize(
-    "config_kwargs",
-    (
-        {"graph_model": type("CustomGraph", (), {})},
-        {"custom_prompt": "Extract only explicitly stated facts."},
-    ),
+_CUSTOM_SETTINGS = (
+    {"graph_model": _CustomGraph},
+    {"custom_prompt": "Extract only explicitly stated facts."},
 )
-async def test_custom_extraction_config_skips_the_incremental_path(config_kwargs):
-    data_id, dataset_id = uuid4(), uuid4()
-    incremental = AsyncMock()
-    full_result = _full_result(dataset_id)
 
-    with _patches(data_id, incremental, full_result):
+
+@pytest.mark.parametrize("config_kwargs", _CUSTOM_SETTINGS)
+async def test_a_custom_model_or_prompt_goes_to_the_engine(config_kwargs):
+    """A custom graph model or prompt no longer rules the chunk-level path out:
+    the engine compares it with what the document records it was extracted with."""
+    data_id, dataset_id = uuid4(), uuid4()
+    incremental = AsyncMock(return_value=_engine_summary())
+
+    with _patches(data_id, incremental, _full_result(dataset_id)):
         result = await update_module.update(
             data_id=data_id,
             data="new content",
@@ -283,9 +301,105 @@ async def test_custom_extraction_config_skips_the_incremental_path(config_kwargs
             **config_kwargs,
         )
 
-    incremental.assert_not_called()
+    assert result["status"] == "incremental"
+    assert incremental.await_args.kwargs["graph_model"] is config_kwargs.get(
+        "graph_model", KnowledgeGraph
+    )
+    assert incremental.await_args.kwargs["custom_prompt"] == config_kwargs.get("custom_prompt")
+
+
+@pytest.mark.parametrize("config_kwargs", _CUSTOM_SETTINGS)
+async def test_other_settings_than_the_documents_are_refused_and_rebuilt(config_kwargs):
+    data_id, dataset_id = uuid4(), uuid4()
+    incremental = AsyncMock(side_effect=_OTHER_SETTINGS)
+    cognify = AsyncMock(return_value=_full_result(dataset_id))
+
+    with _patches(data_id, incremental, _full_result(dataset_id), cognify=cognify):
+        result = await update_module.update(
+            data_id=data_id,
+            data="new content",
+            dataset_id=dataset_id,
+            user=SimpleNamespace(id=uuid4()),
+            **config_kwargs,
+        )
+
     assert result["status"] == "full_rebuild"
     assert result["fallback"]["reason"] is RefusalReason.CUSTOM_EXTRACTION_CONFIG
+    # The rebuild extracts with the settings the call resolved.
+    assert cognify.await_args.kwargs["graph_model"] is config_kwargs.get(
+        "graph_model", KnowledgeGraph
+    )
+    assert cognify.await_args.kwargs["custom_prompt"] == config_kwargs.get("custom_prompt")
+
+
+async def test_the_datasets_saved_settings_apply_to_both_paths():
+    """What the call leaves out is resolved once, from the dataset's saved
+    settings, and both the engine and the rebuild get that."""
+    data_id, dataset_id = uuid4(), uuid4()
+    incremental = AsyncMock(side_effect=_OTHER_SETTINGS)
+    cognify = AsyncMock(return_value=_full_result(dataset_id))
+    resolve = AsyncMock(return_value=(_CustomGraph, "saved prompt"))
+
+    with (
+        _patches(data_id, incremental, _full_result(dataset_id), cognify=cognify),
+        patch.object(update_module, "resolve_extraction_settings", resolve),
+    ):
+        await update_module.update(
+            data_id=data_id,
+            data="new content",
+            dataset_id=dataset_id,
+            user=SimpleNamespace(id=uuid4()),
+        )
+
+    resolve.assert_awaited_once_with(dataset_id, None, None)
+    for call in (incremental, cognify):
+        assert call.await_args.kwargs["graph_model"] is _CustomGraph
+        assert call.await_args.kwargs["custom_prompt"] == "saved prompt"
+
+
+async def test_gliner_reads_no_prompt_so_a_saved_one_is_not_compared():
+    """cognify() records no prompt for GLiNER. Comparing the saved one here would
+    refuse every edit and rebuild the document each time."""
+    data_id, dataset_id = uuid4(), uuid4()
+    incremental = AsyncMock(return_value=_engine_summary())
+    resolve = AsyncMock(return_value=(KnowledgeGraph, "saved prompt"))
+
+    with (
+        _patches(data_id, incremental, _full_result(dataset_id), extractor="gliner_demo"),
+        patch.object(update_module, "resolve_extraction_settings", resolve),
+    ):
+        result = await update_module.update(
+            data_id=data_id,
+            data="new content",
+            dataset_id=dataset_id,
+            user=SimpleNamespace(id=uuid4()),
+        )
+
+    assert result["status"] == "incremental"
+    assert incremental.await_args.kwargs["custom_prompt"] is None
+
+
+async def test_a_model_gliner_cannot_use_is_refused_before_the_document_changes():
+    """cognify() refuses a custom model with GLiNER. The rebuild used to drop the
+    document's memory first and only then run into that refusal."""
+    data_id, dataset_id = uuid4(), uuid4()
+    incremental = AsyncMock(return_value=_engine_summary())
+    resolve = AsyncMock(return_value=(_CustomGraph, None))
+
+    with (
+        _patches(data_id, incremental, _full_result(dataset_id), extractor="gliner_demo"),
+        patch.object(update_module, "resolve_extraction_settings", resolve),
+    ):
+        with pytest.raises(ValueError, match="custom graph_model is only supported"):
+            await update_module.update(
+                data_id=data_id,
+                data="new content",
+                dataset_id=dataset_id,
+                user=SimpleNamespace(id=uuid4()),
+            )
+        update_module.forget.assert_not_awaited()
+
+    incremental.assert_not_awaited()
 
 
 async def test_multi_item_input_is_rejected_not_multiplied():

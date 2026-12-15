@@ -86,3 +86,30 @@ async def test_an_empty_selection_runs_nothing_instead_of_the_whole_dataset(run)
 
     run.whole.assert_not_awaited()
     assert run.events == ["selected", ("tasks", [])]
+
+
+@pytest.mark.asyncio
+async def test_before_selection_runs_under_the_lock_before_the_rows_are_read(run):
+    """cognify() clears the stamps of documents to extract again there: the read
+    that follows must see them, and no other run may get in between."""
+    seen = []
+
+    async def before_selection(dataset, user):
+        seen.append((dataset, run.dataset.id in held_datasets.get()))
+        run.events.append("before_selection")
+
+    await run.go(data=None, incremental_loading=True, before_selection=before_selection)
+
+    assert seen == [(run.dataset, True)]
+    assert run.events == ["before_selection", "whole", ("tasks", ["every row"])]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_before_selection_stops_the_run_before_any_row_is_read(run):
+    async def before_selection(dataset, user):
+        raise RuntimeError("no delete permission")
+
+    with pytest.raises(RuntimeError, match="no delete permission"):
+        await run.go(data=["row a"], before_selection=before_selection)
+
+    assert run.events == []

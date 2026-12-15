@@ -57,7 +57,10 @@ async def test_data_is_passed_to_the_pipeline(
     dataset_id = uuid4()
     rows = [_row()]
 
-    await cognify_module.cognify(datasets=dataset_id, data=rows, extractor="llm")
+    # The dataset is not in the database: nothing is saved for it.
+    nothing_saved = AsyncMock(side_effect=lambda datasets, *_: [(datasets, None, None)])
+    with patch.object(cognify_module, "_extraction_settings_groups", nothing_saved):
+        await cognify_module.cognify(datasets=dataset_id, data=rows, extractor="llm")
 
     assert executor.await_args.kwargs["data"] is rows
     assert executor.await_args.kwargs["datasets"] == [dataset_id]
