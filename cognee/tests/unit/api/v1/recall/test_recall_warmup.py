@@ -316,6 +316,37 @@ async def test_ttl_cache_caches_warm_verdicts_too(monkeypatch, graph_warmup_mod,
 
 
 @pytest.mark.asyncio
+async def test_a_staging_only_warm_is_not_cached_so_a_started_build_is_seen(
+    monkeypatch, graph_warmup_mod, recall_config_mod
+):
+    """Staged data reads warm through the fail-safe; once cognify starts, the next recall must see it.
+
+    A cached fail-safe warm would answer "run cognify" for the length of the TTL
+    while the build is already running.
+    """
+    _use_config(monkeypatch, recall_config_mod)
+    probes = iter(
+        [
+            graph_warmup_mod.WarmupProbe(graph_warmup_mod.STATE_WARM, 5, staged_only=True),
+            graph_warmup_mod.WarmupProbe(graph_warmup_mod.STATE_NEVER_BUILT, 0),
+        ]
+    )
+
+    async def probe_stub(user, dataset_ids):
+        return next(probes)
+
+    monkeypatch.setattr(graph_warmup_mod, "get_graph_build_status", probe_stub)
+    graph_warmup_mod.clear_warmup_cache()
+    user = _make_user()
+
+    first = await graph_warmup_mod.assess_memory_readiness(user, None)
+    second = await graph_warmup_mod.assess_memory_readiness(user, None)
+
+    assert first.is_warm and first.staged_only
+    assert second.state == graph_warmup_mod.STATE_NEVER_BUILT
+
+
+@pytest.mark.asyncio
 async def test_expired_ttl_re_queries(monkeypatch, graph_warmup_mod, recall_config_mod):
     # TTL of 0 makes every cached (warm) verdict already expired.
     _use_config(monkeypatch, recall_config_mod, recall_warmup_cache_ttl=0.0)
@@ -654,6 +685,42 @@ async def test_build_failed_returns_diagnostic_marker(
 
 
 @pytest.mark.asyncio
+async def test_nothing_added_returns_the_empty_marker_without_waiting_text(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+):
+    """A fresh install or an empty dataset says memory_empty, not warming up.
+
+    Nothing is building there, so a client that waits on ``memory_warming_up``
+    would wait forever; the marker says to add data and run cognify.
+    """
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_probe(
+        monkeypatch, graph_warmup_mod, graph_warmup_mod.WarmupProbe(graph_warmup_mod.STATE_EMPTY, 0)
+    )
+    graph_warmup_mod.clear_warmup_cache()
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        auto_route=False,
+        user=_make_user(),
+    )
+
+    assert len(out) == 1
+    assert out[0].status == "memory_empty"
+    assert "nothing has been added" in out[0].text
+    assert "warming up" not in out[0].text
+    assert stubbed_graph_lane == []
+
+
+@pytest.mark.asyncio
 async def test_cold_states_are_not_cached_but_warm_is(
     monkeypatch, graph_warmup_mod, recall_config_mod
 ):
@@ -986,11 +1053,64 @@ async def test_a_graph_the_probe_calls_warm_but_the_search_finds_empty_returns_t
     marker = out[0]
     assert isinstance(marker, ResponseMarkerEntry)
     assert marker.source == "system"
-    assert marker.status == "memory_warming_up"
+    assert marker.status == "memory_staged"
     assert marker.datapoint_count == 0
     assert marker.text.startswith("No searchable memory in dataset 'agent_sessions_0'")
     assert "holds 3 data item(s)" in marker.text
     assert "run cognify" in marker.text
+
+
+@pytest.mark.asyncio
+async def test_a_search_that_finds_nothing_added_returns_the_empty_status(
+    monkeypatch,
+    api_recall_mod,
+    graph_warmup_mod,
+    recall_config_mod,
+    no_remote_client,
+    stub_dataset_auth,
+    stubbed_graph_lane,
+):
+    """Nothing was added: no cognify will build anything, so the marker says
+    ``memory_empty``, the state the memory status endpoint reports, not a wait."""
+    _use_config(monkeypatch, recall_config_mod)
+    _stub_count(monkeypatch, graph_warmup_mod, 1)
+    graph_warmup_mod.clear_warmup_cache()
+    _search_finds_no_memory(monkeypatch, [True], data_item_count=0)
+
+    out = await api_recall_mod.recall(
+        query_text="q",
+        query_type=SearchType.GRAPH_COMPLETION,
+        dataset_ids=[uuid4()],
+        auto_route=False,
+        user=_make_user(),
+    )
+
+    assert [marker.status for marker in out] == ["memory_empty"]
+
+
+def test_the_empty_graph_status_is_staged_when_any_searched_dataset_holds_data(api_recall_mod):
+    """One dataset with data that was never built is enough to say run cognify; no
+    dataset at all, or only datasets with nothing added, is empty."""
+
+    def searched(*item_counts):
+        from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+
+        search_mod = importlib.import_module("cognee.modules.search.methods.search")
+        return search_mod.NoSearchableMemoryError(
+            [
+                search_mod.DatasetNoDataError(
+                    types.SimpleNamespace(name=f"d{index}", id=uuid4(), tenant_id=None),
+                    NoDataError("The knowledge graph is empty."),
+                    graph_is_empty=True,
+                    data_item_count=count,
+                )
+                for index, count in enumerate(item_counts)
+            ]
+        )
+
+    assert api_recall_mod._empty_graph_status(searched()) == "memory_empty"
+    assert api_recall_mod._empty_graph_status(searched(0, 0)) == "memory_empty"
+    assert api_recall_mod._empty_graph_status(searched(0, 4)) == "memory_staged"
 
 
 @pytest.mark.asyncio
@@ -1190,5 +1310,5 @@ def test_empty_graph_http_contract_through_real_exception_handler(
         else:
             marker = response.json()[0]
             assert marker["source"] == "system"
-            assert marker["status"] == "memory_warming_up"
+            assert marker["status"] == "memory_staged"
             assert "run cognify" in marker["text"]

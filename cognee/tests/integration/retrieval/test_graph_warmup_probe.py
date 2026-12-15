@@ -25,6 +25,7 @@ from cognee.modules.pipelines.models import PipelineRun
 from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
 from cognee.modules.recall.methods.graph_warmup import (
     STATE_BUILD_FAILED,
+    STATE_EMPTY,
     STATE_NEVER_BUILT,
     STATE_PARTIAL,
     STATE_WARM,
@@ -115,6 +116,19 @@ async def test_errored_staging_run_keeps_failsafe_warm(clean_test_environment, m
 
     probe = await get_graph_build_status(_USER, [dataset_id])
     assert probe.state == STATE_WARM
+    assert probe.staged_only
+
+
+@pytest.mark.asyncio
+async def test_a_user_who_can_read_no_dataset_has_nothing_to_wait_for(
+    clean_test_environment, monkeypatch
+):
+    """No readable dataset, or ids the user cannot read, read as empty, not as a build."""
+    other_dataset = uuid4()
+    _permit(monkeypatch, [])
+
+    assert (await get_graph_build_status(_USER, None)).state == STATE_EMPTY
+    assert (await get_graph_build_status(_USER, [other_dataset])).state == STATE_EMPTY
 
 
 @pytest.mark.asyncio
@@ -145,7 +159,7 @@ async def test_operation_record_does_not_make_unbuilt_dataset_warm(
     assert operation_row.status is None
 
     probe = await get_graph_build_status(_USER, [dataset_id])
-    assert probe.state == STATE_NEVER_BUILT
+    assert probe.state == STATE_EMPTY
 
 
 @pytest.mark.asyncio
@@ -155,9 +169,9 @@ async def test_errored_graph_write_flags_build_failed_until_a_build_completes(
     dataset_id = uuid4()
     _permit(monkeypatch, [dataset_id])
 
-    # No runs at all: never_built.
+    # No runs at all: nothing was added.
     probe = await get_graph_build_status(_USER, [dataset_id])
-    assert probe.state == STATE_NEVER_BUILT
+    assert probe.state == STATE_EMPTY
 
     # A staged add() plus an ERRORED graph-writing attempt: build_failed,
     # carrying the classified root cause.
@@ -183,6 +197,7 @@ async def test_errored_graph_write_flags_build_failed_until_a_build_completes(
 
     probe = await get_graph_build_status(_USER, [dataset_id])
     assert probe.state == STATE_WARM
+    assert not probe.staged_only
 
 
 @pytest.mark.asyncio

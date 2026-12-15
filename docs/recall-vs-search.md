@@ -34,11 +34,13 @@ Source of truth: `cognee/api/v1/recall/recall.py` and `cognee/api/v1/search/sear
    (nothing added, or added and never cognified), `search()` with a type that needs the graph
    raises `NoDataError` (HTTP 404) naming each dataset and what to run. A graph-only
    `recall()` returns one `source="system"` marker instead: `status="build_failed"` with the
-   failure when the last build failed, otherwise `"memory_warming_up"`, whose text names each
-   dataset and what to run when the search, rather than the readiness check, found the graph
-   empty. A multi-source or `only_context` recall gets no graph results; such a caller reads
-   `GET /api/v1/datasets/status/memory` (`cognee.datasets.get_memory_status()`), where `empty`
-   means add data and `staged` means run cognify. A populated graph its retriever cannot
+   failure when the last build failed, `"memory_empty"` when nothing was added (no dataset, or
+   no pipeline ever ran), `"memory_warming_up"` while the readiness check sees a build that has
+   indexed nothing yet, and `"memory_staged"` (run cognify) or `"memory_empty"` when the search,
+   rather than the readiness check, found the graph empty, its text naming each dataset and
+   what to run. A multi-source or `only_context` recall gets no graph results; such a caller
+   reads `GET /api/v1/datasets/status/memory` (`cognee.datasets.get_memory_status(dataset_ids)`),
+   where `empty` means add data and `staged` means run cognify. A populated graph its retriever cannot
    search, such as one missing a collection, still raises. `RECALL_WARMUP_SHORTCIRCUIT=false`
    restores the 404.
 

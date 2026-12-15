@@ -152,7 +152,7 @@ and appends hits with `source="skills"`. Disable with
 
 - **Permissions change what you get back.** With no `datasets`, recall
   searches only datasets the user can read, so a user without grants gets
-  one `source="system"` `memory_warming_up` marker from a graph-only recall
+  one `source="system"` marker (`memory_warming_up`, `memory_staged` or `memory_empty`) from a graph-only recall
   (with `only_context=True` or `RECALL_WARMUP_SHORTCIRCUIT=false` it gets
   `[]`; with session sources included only the graph lane is empty, and
   session and trace hits still come back). Asking for a dataset **id** the user cannot read raises
@@ -162,11 +162,14 @@ and appends hits with `source="skills"`. Disable with
   datasets. See the `cognee-permissions` skill.
 - **"Memory warming up".** On an empty graph, a graph-only recall (no
   session sources, not `only_context`) returns one `source="system"` item
-  with `status="memory_warming_up"` (or `"build_failed"` plus
-  `error_message`) instead of results; when data was added but never
-  cognified, its `text` names each dataset and says to run cognify. A
-  multi-source or `only_context` recall just returns no graph results;
-  `cognee.datasets.get_memory_status()` says why (`empty` or `staged`).
+  with `status="memory_empty"` when nothing was added (add data and run
+  cognify), `"memory_warming_up"` while a build has indexed nothing yet, or
+  `"build_failed"` plus `error_message`, instead of results; when the search
+  found the graph empty the status is `memory_staged` (data added, never
+  cognified: run cognify) or `memory_empty`, and its `text` names each
+  dataset. A multi-source or `only_context` recall just returns no graph
+  results; `cognee.datasets.get_memory_status(dataset_ids)` says why (`empty`
+  or `staged`).
   Wait for the remember to finish, or check why it failed. `search()`
   raises `NoDataError` (HTTP 404) for the same state, and so does recall
   with `RECALL_WARMUP_SHORTCIRCUIT=false`.

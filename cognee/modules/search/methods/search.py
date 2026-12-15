@@ -708,6 +708,7 @@ class DatasetNoDataError(NoDataError):
     ):
         self.dataset = dataset
         self.graph_is_empty = graph_is_empty
+        self.data_item_count = data_item_count
         # recall retries a routed guess on some retriever errors (BroadNoTextError).
         self.retriever_error = error
         self.reason = _no_data_reason(error, graph_is_empty, data_item_count)

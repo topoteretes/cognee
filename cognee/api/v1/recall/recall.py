@@ -14,6 +14,7 @@ from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
 from cognee.memory.entries import normalize_scope
+from cognee.modules.cognify.memory_status import MEMORY_EMPTY, MEMORY_STAGED
 from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.engine.models.node_set import NodeSet
@@ -31,6 +32,7 @@ from cognee.modules.observability import (
 from cognee.modules.operations import get_current_operation, record_operation
 from cognee.modules.recall.methods.graph_warmup import (
     STATE_BUILD_FAILED,
+    STATE_EMPTY,
     STATE_NEVER_BUILT,
     STATE_PARTIAL,
     WarmupProbe,
@@ -193,7 +195,8 @@ _CHUNK_LEVEL_TYPES = frozenset(
 def _warmup_marker(probe, recall_config) -> ResponseMarkerEntry:
     """The ``source="system"`` item recall returns instead of searching a memory with no graph.
 
-    ``build_failed`` names the failure of the last build; otherwise the memory
+    ``build_failed`` names the failure of the last build; ``memory_empty`` says
+    nothing was added (no dataset, or no pipeline ever ran); otherwise the memory
     is still warming up.
     """
     if probe.state == STATE_BUILD_FAILED:
@@ -205,6 +208,12 @@ def _warmup_marker(probe, recall_config) -> ResponseMarkerEntry:
             "Memory build failed: the last ingestion for the requested "
             f"datasets ended in an error ({failure_desc}). Fix the cause "
             "and re-run remember() or cognify()."
+        )
+    elif probe.state == STATE_EMPTY:
+        status = f"memory_{MEMORY_EMPTY}"
+        text = (
+            "No searchable memory: nothing has been added for the requested "
+            "datasets; add data and run cognify before searching."
         )
     else:
         status = "memory_warming_up"
@@ -221,6 +230,18 @@ def _warmup_marker(probe, recall_config) -> ResponseMarkerEntry:
         error_class=probe.error_class,
         error_message=probe.error_message,
     )
+
+
+def _empty_graph_status(error: NoSearchableMemoryError) -> str:
+    """The ``memory_<state>`` status for searched graphs that are all empty.
+
+    ``memory_staged`` when any searched dataset holds data items that were never
+    built (run cognify), else ``memory_empty`` (nothing was added, or there is no
+    dataset): the states ``GET /api/v1/datasets/status/memory`` reports, so a client
+    that waits on ``memory_warming_up`` never waits on data that nothing is building.
+    """
+    staged = any(dataset_error.data_item_count for dataset_error in error.dataset_errors)
+    return f"memory_{MEMORY_STAGED if staged else MEMORY_EMPTY}"
 
 
 def _partial_memory_marker(probe, recall_config) -> ResponseMarkerEntry:
@@ -637,14 +658,15 @@ async def recall(
 
     Memory that is not fully built is reported instead of answered from. If a dataset's
     graph is still cold or its last build failed, a graph-only recall returns one
-    ``source="system"`` marker that names the state; when the search rather than the
-    readiness check finds every searched graph empty (data added, never cognified), the
-    marker's text is the search's reason for each dataset. If chunks are indexed but the
+    ``source="system"`` marker that names the state (``memory_empty`` when nothing was
+    added); when the search rather than the readiness check finds every searched graph
+    empty (``memory_staged`` or ``memory_empty``), the marker's text is the search's reason
+    for each dataset. If chunks are indexed but the
     graph is not yet built, a marker saying so is appended to the graph results, and an
     unpinned recall that picked a graph-based type answers from the chunks with
     RAG_COMPLETION. ``RECALL_WARMUP_*`` settings control this. ``only_context=True``
     skips the readiness check and never gets a marker: an empty graph contributes
-    nothing, and ``cognee.datasets.get_memory_status()`` says why.
+    nothing, and ``cognee.datasets.get_memory_status(dataset_ids)`` says why.
 
     When ``"graph"`` is among the sources and one dataset is targeted, a
     procedural-looking query also starts a metadata-only SKILLS lookup alongside the
@@ -1263,7 +1285,12 @@ async def recall(
                         lane = _graph_lane_without_memory(
                             _warmup_marker(
                                 WarmupProbe(STATE_NEVER_BUILT, 0), recall_config
-                            ).model_copy(update={"text": error.message}),
+                            ).model_copy(
+                                update={
+                                    "status": _empty_graph_status(error),
+                                    "text": error.message,
+                                }
+                            ),
                             sources=sources,
                             only_context=only_context,
                         )

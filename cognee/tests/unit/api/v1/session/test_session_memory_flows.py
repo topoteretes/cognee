@@ -1284,7 +1284,7 @@ class TestRecallRoutedConfig:
         )
 
         assert [(result.source, result.status) for result in results] == [
-            ("system", "memory_warming_up")
+            ("system", "memory_staged")
         ]
 
     @pytest.mark.asyncio

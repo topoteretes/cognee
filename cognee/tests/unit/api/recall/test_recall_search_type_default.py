@@ -434,7 +434,10 @@ def _every_searched_graph_empty():
     return search_methods.NoSearchableMemoryError(
         [
             search_methods.DatasetNoDataError(
-                dataset, NoDataError("The knowledge graph is empty."), graph_is_empty=True
+                dataset,
+                NoDataError("The knowledge graph is empty."),
+                graph_is_empty=True,
+                data_item_count=2,
             )
         ]
     )
@@ -443,7 +446,7 @@ def _every_searched_graph_empty():
 @pytest.mark.parametrize(
     ("only_context", "expected"),
     [
-        pytest.param(False, ["memory_warming_up"], id="graph-only-gets-the-marker"),
+        pytest.param(False, ["memory_staged"], id="graph-only-gets-the-marker"),
         pytest.param(True, [], id="only-context-gets-no-items"),
     ],
 )
@@ -469,7 +472,7 @@ def test_an_existing_dataset_with_an_empty_graph_answers_200(retry_client, only_
 @pytest.mark.parametrize(
     ("only_context", "expected"),
     [
-        pytest.param(False, ["memory_warming_up"], id="graph-only-gets-the-marker"),
+        pytest.param(False, ["memory_empty"], id="graph-only-gets-the-marker"),
         pytest.param(True, [], id="only-context-gets-no-items"),
     ],
 )
