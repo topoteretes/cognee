@@ -245,7 +245,8 @@ async def ensure_extractor_runtime(extractor: str, config: CognifyConfig) -> Non
     blocking install runs in a worker thread and is awaited, so the event loop keeps
     serving other work while this caller waits for it. Raises
     ``KeylessExtractorNotInstalledError`` when ``GLINER_AUTO_INSTALL`` is off and
-    ``GlinerInstallError`` when the install fails.
+    ``GlinerInstallError`` when the install fails, or when the runtime is present with
+    a transformers an earlier cognee release installed and this one cannot use.
     """
     import asyncio
     import concurrent.futures
@@ -255,12 +256,14 @@ async def ensure_extractor_runtime(extractor: str, config: CognifyConfig) -> Non
         GlinerInstallError,
         gliner_runtime_installed,
         install_gliner_runtime,
+        require_current_transformers,
     )
     from cognee.tasks.graph.gliner_demo.remote.settings import remote_gliner_configured
 
-    if extractor != GLINER_DEMO_EXTRACTOR or gliner_runtime_installed():
+    if extractor != GLINER_DEMO_EXTRACTOR or remote_gliner_configured():
         return
-    if remote_gliner_configured():
+    if gliner_runtime_installed():
+        require_current_transformers()
         return
     if not config.gliner_auto_install:
         raise KeylessExtractorNotInstalledError()

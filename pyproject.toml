@@ -38,11 +38,17 @@ dependencies = [
     # uses only FileLock (OS locks), and filelock 4.x is picked up as soon as litellm allows it.
     "filelock>=3.12.0",
     "packaging>=24.0",  # requirement parsing for the GLiNER runtime install
-    # gliner2 needs transformers<5, and transformers 4.x needs these two ranges. Pinned
-    # in core (the lockfile already resolves inside them) so the GLiNER runtime installed
-    # at first use never has to change a package the running process has imported.
-    "huggingface-hub>=0.34,<1",
-    "tokenizers>=0.22,<=0.23.0",
+    # The ranges the transformers release behind the GLiNER runtime needs. Pinned in core
+    # (the lockfile already resolves inside them) so the runtime installed at first use
+    # never has to change a package the running process has imported.
+    # Python 3.11+: transformers 5.23+, the first release that loads DeBERTa-v2 (the GLiNER
+    # encoder) on torch 2.16, which removed torch.jit.script.
+    # Python 3.10: transformers 4.x. transformers 5.21+ needs Python 3.11, and torch has no
+    # Python 3.10 wheels past 2.14, so torch.jit.script is always there.
+    "huggingface-hub>=0.34,<1 ; python_version < '3.11'",
+    "huggingface-hub>=1.31,<3 ; python_version >= '3.11'",
+    "tokenizers>=0.22,<=0.23.0 ; python_version < '3.11'",
+    "tokenizers>=0.23.1,<0.24 ; python_version >= '3.11'",
     "tiktoken>=0.8.0,<1.0.0",
     # >=1.102.2: earlier releases carry security advisories fixed in 1.100.4 and 1.102.2.
     # 1.97.0 through 1.100.x do not import on Python 3.10 (BerriAI/litellm#38202, fixed in
@@ -92,7 +98,8 @@ dependencies = [
     # Local CPU embeddings (onnxruntime, ~65 MB): the embedder cognee runs on when no
     # LLM key and no EMBEDDING_* settings are configured, so a bare install can ingest.
     # 0.9.1 is the first release that admits Pillow 13 (3.11+; Pillow 13 dropped 3.10).
-    "fastembed>=0.9.1,<0.10",
+    # 0.10 (Python 3.11+) is the first that admits huggingface-hub 2.x.
+    "fastembed>=0.9.1,<0.11",
     # onnxruntime 1.23.2 is the last release with cp310 wheels (1.24-1.30 still claim
     # >=3.10 in metadata, so the resolver needs telling), and the last with a wheel
     # for macOS 13 (Darwin 22): from 1.24.1 the only macOS wheel is macosx_14_0_arm64,
@@ -302,7 +309,16 @@ docling-full = ["docling>=2.116,<3", "transformers>=4.55"]
 # cognee's metadata), taking torch from the PyTorch CPU index. torch is listed explicitly
 # for that (gliner2[local] requires the same range). protobuf + sentencepiece are needed
 # by the DeBERTa tokenizer fallback.
-gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<3", "protobuf>=5.29.6", "sentencepiece>=0.2.0"]
+# transformers>=5.23 on Python 3.11+: earlier releases fail to import DeBERTa-v2 on torch
+# 2.16 ("Could not find DebertaV2Model"), see the huggingface-hub range in the core
+# dependencies. gliner_demo/install.py refuses an installed transformers below it.
+gliner = [
+    "gliner2[local]>=2.0.0,<3",
+    "torch>=2.1,<3",
+    "transformers>=5.23 ; python_version >= '3.11'",
+    "protobuf>=5.29.6",
+    "sentencepiece>=0.2.0",
+]
 # Remote GLiNER worker transports (COGNEE_GLINER_TRANSPORT, gliner_demo/remote). HTTP needs
 # no extra (httpx is a core dependency); neither needs torch or gliner2.
 gliner-remote-grpc = ["grpcio>=1.60,<2", "protobuf>=5.29.6"]
@@ -359,6 +375,15 @@ packages = ["cognee", "cognee_db_workers", "kuzu"]
 [tool.uv]
 # Note: exclude newer packages that are less than 2 days old
 exclude-newer = "2 days"
+# deepeval (the eval framework's extra) caps click below 8.4 in every release, and
+# huggingface-hub 1.16.3+ needs click 8.4.2+. deepeval runs on the newer click, so the cap
+# is overridden where the two meet (Python 3.11+). Python 3.10 keeps deepeval's own range.
+# This reaches uv in this repository only: `pip install "cognee[deepeval]"` resolves on
+# Python 3.10 and not on 3.11+.
+override-dependencies = [
+    "click>=8.4.2 ; python_version >= '3.11'",
+    "click>=8.0.0,<8.3.0 ; python_version < '3.11'",
+]
 # Enola releases are deliberately pinned and validated against the code-graph
 # known answers. Allow a newly pinned release to resolve during that 2-day window.
 exclude-newer-package = { enola-cli = "0 days" }
