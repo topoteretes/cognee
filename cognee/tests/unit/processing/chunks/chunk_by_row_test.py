@@ -113,3 +113,61 @@ def test_chunk_by_row_blank_rows_do_not_leak():
     # Structurally identical rows must have identical sizes (no size leakage
     # from the blank row).
     assert chunks[0]["chunk_size"] == chunks[1]["chunk_size"]
+
+
+class _CharacterTokenizer:
+    """One token per character, so the ", " separators are visibly part of the size."""
+
+    def count_tokens(self, text: str) -> int:
+        return len(text)
+
+
+class _CharacterEngine:
+    tokenizer = _CharacterTokenizer()
+
+
+@pytest.fixture
+def character_tokenizer(monkeypatch):
+    """Pin the embedding engine so the size assertions do not depend on the machine.
+
+    chunk_by_row reads the engine through its own module, and the default engine's
+    tokenizer differs by environment.
+    """
+    import importlib
+    from types import SimpleNamespace
+
+    module = importlib.import_module("cognee.tasks.chunks.chunk_by_row")
+    monkeypatch.setattr(
+        module, "get_embedding_engine", lambda: SimpleNamespace(tokenizer=_CharacterTokenizer())
+    )
+
+
+def test_chunk_size_is_the_size_of_the_chunk_text(character_tokenizer):
+    """The recorded chunk_size must be the size of the text the embedder receives.
+
+    Regression test: the size was the sum of the pairs' own sizes, with the ", "
+    separators the chunk text adds left out, so every chunk holding more than one
+    field was recorded smaller than it is.
+    """
+    row = ", ".join(["ab"] * 40)
+    chunks = list(chunk_by_row(data=row, max_chunk_size=40))
+
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert chunk["chunk_size"] == len(chunk["text"])
+
+
+def test_chunk_text_fits_the_limit_on_a_row_of_short_fields(character_tokenizer):
+    """A row of short fields must not produce a chunk over the limit.
+
+    Regression test: counting only the pairs let a chunk of ten short fields, joined
+    by ", ", reach nearly twice the limit — a chunk recorded as 50 tokens was 108 with
+    the default engine. An oversized chunk is truncated by the embedder, so its tail
+    is silently unsearchable.
+    """
+    row = ", ".join(["ab"] * 40)
+    chunks = list(chunk_by_row(data=row, max_chunk_size=40))
+
+    assert all(len(chunk["text"]) <= 40 for chunk in chunks)
+    # Chunking still tiles the row: joining the chunks back reproduces it exactly.
+    assert ", ".join(chunk["text"] for chunk in chunks) == row

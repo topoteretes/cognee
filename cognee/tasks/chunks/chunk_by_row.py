@@ -5,27 +5,30 @@ from uuid import NAMESPACE_OID, uuid5
 from cognee.infrastructure.databases.vector.embeddings import get_embedding_engine
 
 
-def _get_pair_size(pair_text: str, tokenizer) -> int:
+def _joined_size(pairs: list[str], tokenizer) -> int:
     """
-    Calculate the size of a given text in terms of tokens.
+    Calculate the size of a chunk's text in terms of tokens.
 
-    Counts the pair's tokens with the embedding engine's tokenizer, or counts it as
-    three tokens when the engine has no tokenizer.
+    The chunk text is the row's pairs joined with ", ", and the separators are part of what
+    the embedder reads, so the joined text is what gets counted. Counting the pairs alone
+    undercounts every chunk holding more than one field, and by more than twice on a row of
+    short fields: a chunk recorded as 50 tokens was 108. Without a tokenizer the fallback is
+    three tokens per pair, as before.
 
     Parameters:
     -----------
 
-        - pair_text (str): The key:value pair text for which the token size is to be calculated.
+        - pairs (list[str]): The row's fields, in the order they appear in the chunk.
         - tokenizer: The embedding engine's tokenizer, or None.
 
     Returns:
     --------
 
-        - int: The number of tokens representing the text.
+        - int: The number of tokens representing the chunk text.
     """
     if tokenizer:
-        return tokenizer.count_tokens(pair_text)
-    return 3
+        return tokenizer.count_tokens(", ".join(pairs))
+    return 3 * len(pairs)
 
 
 def chunk_by_row(
@@ -60,8 +63,9 @@ def chunk_by_row(
         pairs_text = line.split(", ")
 
         for pair_text in pairs_text:
-            pair_size = _get_pair_size(pair_text, tokenizer)
-            if current_chunk_size > 0 and (current_chunk_size + pair_size > max_chunk_size):
+            candidate_pairs = [*current_chunk_list, pair_text]
+            candidate_size = _joined_size(candidate_pairs, tokenizer)
+            if current_chunk_size > 0 and candidate_size > max_chunk_size:
                 # Yield current cut chunk
                 current_chunk = ", ".join(current_chunk_list)
                 chunk_dict = {
@@ -74,13 +78,14 @@ def chunk_by_row(
 
                 yield chunk_dict
 
-                # Start new chunk with current pair text
-                current_chunk_list = []
-                current_chunk_size = 0
+                # Start new chunk with the current pair alone. A single pair longer than the
+                # limit cannot be split further, so it goes out on its own.
+                current_chunk_list = [pair_text]
+                current_chunk_size = _joined_size([pair_text], tokenizer)
                 chunk_index += 1
-
-            current_chunk_list.append(pair_text)
-            current_chunk_size += pair_size
+            else:
+                current_chunk_list = candidate_pairs
+                current_chunk_size = candidate_size
 
         # Yield row chunk
         current_chunk = ", ".join(current_chunk_list)
