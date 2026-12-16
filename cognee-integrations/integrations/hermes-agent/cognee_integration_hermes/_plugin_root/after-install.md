@@ -16,7 +16,7 @@ This makes Cognee the memory provider and asks for a mode:
   Claude Code / Codex / OpenClaw cognee plugins, if you use them). You'll be
   asked for an LLM API key, which cognee uses to build the knowledge graph
   (leave it blank to use local models instead), and offered to install the
-  cognee runtime (`cognee==1.6.6`, about 1 GB from
+  cognee runtime (`cognee==1.6.14`, about 1 GB from
   PyPI) into a private environment kept apart from Hermes's own. You can also
   install it later with `hermes cognee install-runtime`.
 

@@ -17,6 +17,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   [topoteretes/cognee](https://github.com/topoteretes/cognee); earlier history is in
   `integrations/hermes-agent` of topoteretes/cognee-integrations. The PyPI package name,
   the entry points and `cognee-hermes-install` are unchanged.
+- **Local mode installs cognee 1.6.14** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
+  keeps local mode off until `hermes cognee install-runtime` upgrades it, and
+  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.14 or newer
+  in Hermes's own environment.
 
 ### Fixed
 - **The local runtime ignores the host's `PYTHONPATH` and `PYTHONHOME` (#6808).** A packaged
