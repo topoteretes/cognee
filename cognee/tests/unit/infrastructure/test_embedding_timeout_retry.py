@@ -10,11 +10,14 @@ import litellm
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer as LocalServer
+from litellm.llms.custom_httpx import http_handler as litellm_http_handler
+from openai import _base_client as openai_base_client
 from tenacity import stop_after_attempt, wait_none
 
 from cognee.exceptions.remediation import find_remediation
 from cognee.infrastructure.databases.exceptions import EmbeddingException
 from cognee.infrastructure.databases.vector.embeddings import retry_config
+from cognee.infrastructure.databases.vector.embeddings.config import get_embedding_config
 from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine import (
     LiteLLMEmbeddingEngine,
 )
@@ -223,3 +226,49 @@ async def test_a_request_sent_late_from_the_pool_keeps_its_read_timeout(engine_t
             await asyncio.sleep(pool_timeout * 0.9)
         result = await asyncio.wait_for(pending, timeout=5)
         assert result == [[1.0, 0.0]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_type", [LiteLLMEmbeddingEngine, OpenAICompatibleEmbeddingEngine])
+async def test_more_requests_than_the_client_pool_all_succeed(engine_type, monkeypatch):
+    # The engines' own clients (LiteLLM's aiohttp transport, AsyncOpenAI's httpx pool), uncapped,
+    # so requests past the connection limit queue in the pool. The limit is lowered from
+    # 500 and 1000 to stay under a local accept backlog (128 on macOS).
+    pool_size = 20
+    service_time = 1.0
+    monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", str(service_time * 1.5))
+    monkeypatch.setenv("EMBEDDING_MAX_CONCURRENT_REQUESTS", "0")
+    monkeypatch.setattr(retry_config, "EMBEDDING_POOL_TIMEOUT_SECONDS", service_time * 1.6)
+    monkeypatch.setattr(litellm_http_handler, "AIOHTTP_CONNECTOR_LIMIT_PER_HOST", pool_size)
+    monkeypatch.setattr(
+        openai_base_client,
+        "DEFAULT_CONNECTION_LIMITS",
+        httpx.Limits(max_connections=pool_size, max_keepalive_connections=pool_size),
+    )
+    get_embedding_config.cache_clear()
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    in_flight = peak = 0
+
+    async def embed(request):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(service_time)
+        in_flight -= 1
+        return _vectors()
+
+    try:
+        async with _engine(engine_type, embed) as engine:
+            engine._embed_request = engine._embed_request.retry_with(
+                stop=stop_after_attempt(1)
+            ).__get__(engine)
+            results = await asyncio.gather(
+                *(engine.embed_text([f"text {i}"]) for i in range(pool_size + 5)),
+                return_exceptions=True,
+            )
+    finally:
+        get_embedding_config.cache_clear()
+        litellm.in_memory_llm_clients_cache.flush_cache()
+    failures = [result for result in results if isinstance(result, BaseException)]
+    assert failures == []
+    assert peak == pool_size
