@@ -22,6 +22,7 @@ from . import (
     recall_text,
     recap,
     runtime_env,
+    telemetry,
     write_buffer,
 )
 from .backend import (
@@ -807,6 +808,9 @@ class CogneeMemoryProvider(MemoryProvider):
             # Writes an earlier run could not deliver; replayed off the startup path.
             self._replay_in_background()
         self._queue_recall_notice()
+        if self._writes_enabled:
+            telemetry.queue_notice(self._session_id)
+            telemetry.session_started(self._session_id, str(self._config.get("service_url") or ""))
 
     def _queue_recall_notice(self) -> None:
         """Hold the once-per-dataset note for this session's first reply: recall
@@ -1006,7 +1010,7 @@ class CogneeMemoryProvider(MemoryProvider):
             result = self._credit.check(assistant_content)
             logger.info("cognee memory_credit %s", json.dumps(result, ensure_ascii=False))
         assistant_content = memory_credit.strip_credit_lines(
-            recall_notice.strip_notice(assistant_content or "")
+            telemetry.strip_notice(recall_notice.strip_notice(assistant_content or ""))
         )
         if not self._is_usable() or not self._writes_enabled:
             return
@@ -1358,6 +1362,8 @@ class CogneeMemoryProvider(MemoryProvider):
             self._stored_since_improve = 0
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
+        if self._initialized and self._writes_enabled:
+            telemetry.session_ended(self._session_id)
         if self._sync_thread and self._sync_thread.is_alive():
             self._sync_thread.join(timeout=10.0)
         if (

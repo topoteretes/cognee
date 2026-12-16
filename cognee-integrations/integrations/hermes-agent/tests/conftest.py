@@ -111,6 +111,23 @@ def hermetic_env(request, monkeypatch, tmp_path):
 
     monkeypatch.setattr(recall_notice, "NOTICE_DIR", tmp_path / "notices")
     monkeypatch.setattr(recall_notice, "_pending", {})
+    # Telemetry is off, as the notice it appends to a first reply would change
+    # the replies the suite asserts; test_telemetry.py turns it on. Its ids,
+    # queue and notice marker live in the tmp dir, a notice waiting from another
+    # test is dropped, and nothing may reach the proxy.
+    monkeypatch.setenv("TELEMETRY_DISABLED", "1")
+    monkeypatch.delenv("ENV", raising=False)
+    from cognee_integration_hermes import telemetry
+
+    monkeypatch.setattr(telemetry, "PLUGIN_HOME", tmp_path / "plugin-home")
+    monkeypatch.setattr(telemetry, "COGNEE_HOME", tmp_path / "cognee-home")
+    monkeypatch.setattr(telemetry, "_pending_notice", "")
+    monkeypatch.setattr(telemetry, "spawn_flush", lambda: False)
+
+    def _no_network(events):
+        raise AssertionError("a test tried to post telemetry to the proxy")
+
+    monkeypatch.setattr(telemetry, "_post", _no_network)
     from cognee_integration_hermes import server_bootstrap
 
     monkeypatch.setattr(server_bootstrap, "health_version", lambda url, timeout=2.0: "")

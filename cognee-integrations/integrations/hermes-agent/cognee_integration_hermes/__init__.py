@@ -15,10 +15,17 @@ def register(ctx) -> None:
 
 def transform_llm_output(response_text="", platform="", session_id="", **_kwargs):
     """Draw the answer's ``> Cognee:`` credit for the chat's platform, and append a
-    waiting one-time recall note (recall_notice). None: unchanged."""
+    waiting one-time recall note (recall_notice) and telemetry notice (telemetry).
+    None: unchanged."""
     from .memory_credit import render_credit
     from .recall_notice import append_pending
+    from .telemetry import append_notice
 
     rendered = render_credit(response_text, platform)
-    noted = append_pending(response_text if rendered is None else rendered, session_id)
+    current = response_text if rendered is None else rendered
+    noted = append_pending(current, session_id)
+    current = current if noted is None else noted
+    told = append_notice(current)
+    if told is not None:
+        return told
     return rendered if noted is None else noted

@@ -782,10 +782,13 @@ straight to the queue.
   process that closes the session if Hermes cannot. The server gets its
   settings from Hermes (the active profile's secrets and environment), not from a
   `.env` in the directory you start Hermes from; the watcher gets the API key
-  from the plugin when it starts and reads no key file.
+  from the plugin when it starts and reads no key file. A short-lived detached
+  process posts queued telemetry events (see below).
 - **Stores locally**: `~/.cognee/` (the shared cognee data, unless you move it),
   and under `~/.cognee-plugin/hermes/`: the write queue, dataset
-  switches, indexed code graphs, exit-watcher state and the update-check cache.
+  switches, indexed code graphs, exit-watcher state, the update-check cache and
+  the telemetry queue (`telemetry/`). Shared with Cognee's other plugins:
+  `~/.cognee-plugin/.plugin_id` and `.session_secret` (telemetry ids).
   Plugin settings are in `$HERMES_HOME/cognee.json`.
 - **Sends** to the cognee server it is configured for (local, or
   `COGNEE_BASE_URL`): each turn and its tool calls (after the capture policy and
@@ -793,8 +796,20 @@ straight to the queue.
   what you ask it to remember, forget or index, and `improve()` at session end
   and before each context compression. The server, not the plugin, calls your LLM and embedding
   providers; what else the cognee server sends is governed by its own settings.
-  The plugin's only other request is the CLI's update check, which asks PyPI
-  for the latest release version at most once an hour.
+  The plugin's other requests are the CLI's update check, which asks PyPI for
+  the latest release version at most once an hour, and usage telemetry.
+- **Usage telemetry**, as Cognee's other plugins and the cognee SDK send it:
+  a `Plugin Session Started` and a `Plugin Session Ended` event per session, to
+  Cognee's analytics proxy (`https://test.prometh.ai`). An event carries the
+  plugin version, the operating system and Python version, local or cloud mode,
+  a random id of your Cognee plugins, a token for the session that cannot be
+  turned back into its id, and the cognee SDK's machine id
+  (`~/.cognee/.persistent_id`) when the SDK created one. Never a prompt, an
+  answer, a tool call, a path, a dataset or session name, memory text or a key.
+  Nothing is sent before you are told: a notice is added once to the first
+  reply, and that session sends nothing. `TELEMETRY_DISABLED=1` in
+  `~/.hermes/.env` or your shell turns it off (it also turns off the cognee
+  SDK's own telemetry on a local server the plugin starts after you set it).
 
 ### Server settings and `.env` files
 
