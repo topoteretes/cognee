@@ -229,7 +229,7 @@ MIGRATIONS: list[Migration] = [
     # nodes that are gone.
     Migration(
         slug="drop_stale_chunk_evidence",
-        cognee_version="1.6.13",
+        cognee_version="1.6.15",
         up=drop_stale_chunk_evidence,
         down_revision="drop_name_keyed_dlt_staging",
         down=drop_stale_chunk_evidence_down,
