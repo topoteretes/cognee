@@ -12,6 +12,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [1.4.4]
 
 ### Changed
+- **A shorter README opening (SDK-2157).** The README starts with what the plugin does
+  in plain text, which the Hermes marketplace shows (it drops the HTML header), and
+  Features lists outcomes plus a table of the six tools. The recall-mode and
+  `cognee_switch_dataset` details moved to
+  [Recall mode and dataset switching](README.md#recall-mode-and-dataset-switching).
 - **The plugin's source moved to the cognee repository (SDK-1489).** It now lives in
   `cognee-integrations/integrations/hermes-agent` in
   [topoteretes/cognee](https://github.com/topoteretes/cognee); earlier history is in
