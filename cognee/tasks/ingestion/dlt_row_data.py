@@ -1,5 +1,6 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass
@@ -16,6 +17,10 @@ class DltRowData:
     foreign_keys: list
     dlt_db_name: str
     dataset_name: str
+    # Set for a row of a table source read through its row state (``dlt_row_state``): the
+    # row's key and the hash of its staged cells, both as the staging database computes them.
+    row_key: str | None = None
+    detection_hash: str | None = None
 
 
 class DltRows(list[DltRowData]):
@@ -26,6 +31,11 @@ class DltRows(list[DltRowData]):
     emptied by a successful hard-delete merge.
     """
 
-    def __init__(self, rows: Iterable[DltRowData], *, loaded_tables: Iterable[str]):
+    def __init__(
+        self, rows: Iterable[DltRowData], *, loaded_tables: Iterable[str], changes: Any = None
+    ):
         super().__init__(rows)
         self.loaded_tables = frozenset(loaded_tables)
+        # For a table source read through its row state (``dlt_row_state.SourceChanges``):
+        # what the rows are, the whole source or its changes, and what was found with them.
+        self.changes = changes

@@ -65,7 +65,10 @@ class DltCsvLoader(LoaderInterface):
             csv_source_name,
         )
         from cognee.tasks.ingestion.ingest_dlt_source import ingest_dlt_source
-        from cognee.tasks.ingestion.resolve_dlt_sources import _build_source_manifest_item
+        from cognee.tasks.ingestion.resolve_dlt_sources import (
+            _build_source_manifest_item,
+            stored_table_manifest,
+        )
 
         if dataset_name is None or dataset_id is None or user is None:
             raise IngestionError(
@@ -87,6 +90,17 @@ class DltCsvLoader(LoaderInterface):
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
+            stored_manifest=await stored_table_manifest(
+                source_name,
+                dataset_name,
+                dataset_id,
+                user,
+                primary_key=primary_key,
+                column_value_columns=column_value_columns,
+                temporal_columns=temporal_columns,
+                row_text_columns=row_text_columns,
+                source_label=None,
+            ),
         )
 
         manifest_item = await _build_source_manifest_item(

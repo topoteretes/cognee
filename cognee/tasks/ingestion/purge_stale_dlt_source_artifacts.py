@@ -16,9 +16,14 @@ the revision of what was emitted for them (``manifest_row_revision``):
 * every other row of the manifest is emitted by the tasks that follow, which also write
   again the foreign-key edges of kept rows that point at a row emitted now.
 
-The graph is the record of what was applied: nothing else is kept that could disagree
-with it. A run that failed after this task deleted rows leaves them absent and pending,
-and the next run emits them; a row forgotten from the graph is emitted again.
+The graph is the record of what was applied. A run that failed after this task deleted
+rows leaves them absent and pending, and the next run emits them; a row forgotten from
+the graph is emitted again.
+
+A manifest of changes (version 2, ``dlt_row_state``) shows only the rows that changed
+since the manifest it is built on, the unchanged rows linked with them, and the nodes to
+delete. Those are then all that is compared (``_examined_rows``): the rest of the source
+is neither read from the graph nor touched.
 
 Value nodes belong to the source, not to its rows, so a value many rows share carries
 one owner. The ones the deleted rows pointed at are noted, and those no row points at any
@@ -61,13 +66,73 @@ async def purge_stale_dlt_source_artifacts(
 
     for doc in manifest_docs:
         manifest = await load_dlt_manifest(doc.raw_data_location)
-        applied = await _applied_rows(ctx.dataset.id, doc.id)
+        if "base" in manifest:
+            applied = await _examined_rows(doc, manifest, ctx)
+        else:
+            applied = await _applied_rows(ctx.dataset.id, doc.id)
         if applied is None:
             await _purge_whole_source(doc, ctx)
             continue
         await _replace_changed_rows(doc, manifest, applied, ctx)
 
     return documents
+
+
+async def _examined_rows(
+    doc: DltSourceDocument, manifest: dict, ctx: "PipelineContext"
+) -> dict[str, str | None]:
+    """For a manifest of changes: the revision of each row it names that the graph holds
+    for the source, by node id. The rows it shows and the nodes it deletes are all it
+    says of the source, so nothing else of the source is read or touched.
+
+    Such a manifest is built on the source as an earlier one left it in the graph. A graph
+    that no longer holds the source (it was pruned, or keeps no ownership) cannot take
+    it: the stored manifest is marked so the next sync reads the source whole, and the
+    run fails.
+    """
+    from cognee.infrastructure.databases.graph import get_graph_engine
+    from cognee.infrastructure.databases.provenance import make_chunk_source_ref_key
+    from cognee.infrastructure.databases.provenance.markers import stores_provenance_in_graph
+    from cognee.infrastructure.databases.unified import get_unified_engine
+    from cognee.tasks.ingestion.exceptions.exceptions import DLTIngestionError
+
+    graph = await get_graph_engine()
+    unified = await get_unified_engine()
+    if (
+        not unified.supports_graph_provenance_delete()
+        or not await stores_provenance_in_graph(graph)
+        or await graph.get_node(str(doc.id)) is None
+    ):
+        await _ask_for_whole_source(doc.id)
+        raise DLTIngestionError(
+            message=(
+                f"The graph does not hold DLT source '{manifest.get('source_name')}' as its "
+                "last sync left it, so the changes of this sync cannot be applied to it. "
+                "Add the source again to build it whole."
+            )
+        )
+
+    named = [row["node_id"] for row in manifest.get("rows", [])] + manifest.get("removed", [])
+    found = await graph.get_node_delete_data(named)
+    return {
+        node_id: data.node_properties.get("row_revision")
+        for node_id, data in found.items()
+        if data.node_type == "DltRow"
+        and make_chunk_source_ref_key(ctx.dataset.id, doc.id, UUID(node_id)) in data.source_ref_keys
+    }
+
+
+async def _ask_for_whole_source(data_id: UUID) -> None:
+    """Mark a stored manifest so the next sync of its source reads it whole."""
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+    from cognee.tasks.ingestion.dlt_row_state import REBUILD_KEY
+
+    async with get_relational_engine().get_async_session() as session:
+        stored = await session.get(Data, data_id)
+        if stored is not None:
+            stored.system_metadata = {**(stored.system_metadata or {}), REBUILD_KEY: True}
+            await session.commit()
 
 
 async def _applied_rows(dataset_id: UUID, data_id: UUID) -> dict[str, str | None] | None:
@@ -156,7 +221,9 @@ async def _replace_changed_rows(
         for row in manifest.get("rows", [])
     }
     stale = sorted(
-        node_id for node_id, revision in applied.items() if wanted.get(node_id) != revision
+        node_id
+        for node_id, revision in applied.items()
+        if node_id not in wanted or wanted[node_id] != revision
     )
     kept = set(applied) - set(stale)
 
@@ -193,6 +260,11 @@ async def _replace_changed_rows(
         for column, value in (row.get("column_values") or {}).items()
     )
 
+    if "base" in manifest:
+        ctx.extras["dlt_emitted_value_node_ids"].update(
+            await _values_the_source_holds(doc, manifest, kept, ctx)
+        )
+
     emitted = len(wanted) - len(kept)
     if stale and not emitted:
         # No row follows to carry the tables through the tasks after this one, and a
@@ -205,6 +277,32 @@ async def _replace_changed_rows(
         len(stale),
         emitted,
     )
+
+
+async def _values_the_source_holds(
+    doc: DltSourceDocument, manifest: dict, kept: set[str], ctx: "PipelineContext"
+) -> set:
+    """The value nodes of the rows a manifest of changes emits that the source already
+    owns in the graph: rows the manifest does not show hold them, so they are neither
+    written nor embedded again."""
+    from cognee.infrastructure.databases.graph import get_graph_engine
+    from cognee.infrastructure.databases.provenance import make_source_ref_key
+    from cognee.tasks.ingestion.dlt_schema_graph import column_value_node_id
+
+    value_ids = {
+        column_value_node_id(row["table_name"], column, value)
+        for row in manifest.get("rows", [])
+        if row["node_id"] not in kept
+        for column, value in (row.get("column_values") or {}).items()
+    }
+    if not value_ids:
+        return set()
+    by_text = {str(value_id): value_id for value_id in value_ids}
+    source_key = make_source_ref_key(ctx.dataset.id, doc.id)
+    found = await (await get_graph_engine()).get_node_delete_data(sorted(by_text))
+    return {
+        by_text[node_id] for node_id, data in found.items() if source_key in data.source_ref_keys
+    }
 
 
 async def _invalidate_sessions(ctx: "PipelineContext", node_ids, edge_ids) -> None:
