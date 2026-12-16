@@ -1,4 +1,4 @@
-"""review_conflicts on a graph that records its writes in the relational ledger, on SQLite.
+"""Conflict review with relational rollback and chunk evidence on SQLite.
 
 A graph that held data before its first provenance-aware write (one created before
 cognee 1.5), or a backend without ``set_graph_metadata`` (Turso), keeps its
@@ -35,6 +35,7 @@ from cognee.modules.graph.utils.fact_conflicts import (
     CONFLICT_CITES,
     CONFLICT_VALUE,
 )
+from cognee.modules.provenance.edge_evidence import ProvenanceEdgeEvidence
 from cognee.tasks.memify.review_conflicts.schema import ReportedConflict, ReviewResponse
 from cognee.tests.journeys import mock_ai
 
@@ -198,3 +199,77 @@ async def test_review_conflicts_records_conflict_edges_in_the_ledger(ledger_env)
         CONFLICT_VALUE: 2,
         CONFLICT_CITES: 2,
     }
+
+
+@pytest.mark.asyncio
+async def test_review_cites_only_current_chunks_after_incremental_update(ledger_env):
+    """CLO-2078: another document keeps the old fact alive after its summary changes."""
+    original = DOCUMENTS["rh1 timer"] + " Session summary."
+    updated = DOCUMENTS["rh1 timer upgrade"] + " Session summary."
+    summary = await cognee.add(original, dataset_name=DATASET, node_set=["session_summaries"])
+    await cognify_conflicting_documents()
+
+    change = await cognee.update(
+        data_id=summary.data_ids[0], data=updated, dataset_id=summary.dataset_id
+    )
+    assert change["status"] == "incremental"
+    assert change["deleted_chunks"] == change["added_chunks"] == 1
+
+    result = await cognee.improve(
+        dataset=DATASET, review_conflicts=True, build_global_context_index=False
+    )
+    review = find_stage(result, "review_conflicts")
+    assert review.status == "completed", review.error
+
+    graph = await get_graph_engine()
+    nodes, edges = await graph.get_graph_data()
+    chunks = {props["text"]: str(uid) for uid, props in nodes if props["type"] == "DocumentChunk"}
+    assert set(chunks) == {*DOCUMENTS.values(), updated}
+    assert {str(target) for _, target, rel, *_ in edges if rel == CONFLICT_CITES} == set(
+        chunks.values()
+    )
+    async with get_relational_engine().get_async_session() as session:
+        evidence = await session.scalars(
+            select(ProvenanceEdgeEvidence.chunk_id).where(
+                ProvenanceEdgeEvidence.dataset_id == summary.dataset_id,
+                ProvenanceEdgeEvidence.data_id == summary.data_ids[0],
+            )
+        )
+        assert {str(chunk_id) for chunk_id in evidence} == {chunks[updated]}
+
+
+@pytest.mark.asyncio
+async def test_memory_only_forget_that_cannot_delete_evidence_fails_instead_of_review(
+    ledger_env,
+):
+    """F8 of CLO-2078: a memory-only forget keeps the Data row, so evidence it fails to
+    delete stays readable. The forget must fail and be retried; a forget that reports
+    success leaves every later review citing a chunk that is gone."""
+    from cognee.modules.provenance.edge_evidence import cleanup
+
+    summary = await cognee.add(
+        DOCUMENTS["rh1 timer"] + " Session summary.",
+        dataset_name=DATASET,
+        node_set=["session_summaries"],
+    )
+    await cognify_conflicting_documents()
+
+    def relational_down(*args, **kwargs):
+        raise RuntimeError("relational database is down")
+
+    with (
+        patch.object(cleanup, "evidence_delete_statement", relational_down),
+        pytest.raises(RuntimeError),
+    ):
+        await cognee.forget(
+            dataset_id=summary.dataset_id, data_id=summary.data_ids[0], memory_only=True
+        )
+
+    await cognee.forget(
+        dataset_id=summary.dataset_id, data_id=summary.data_ids[0], memory_only=True
+    )
+    result = await cognee.improve(
+        dataset=DATASET, review_conflicts=True, build_global_context_index=False
+    )
+    review = find_stage(result, "review_conflicts")
+    assert review.status == "completed", review.error

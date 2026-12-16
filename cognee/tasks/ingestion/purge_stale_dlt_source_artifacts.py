@@ -43,6 +43,7 @@ async def purge_stale_dlt_source_artifacts(
     from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
         delete_data_nodes_and_edges,
     )
+    from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 
     for doc in manifest_docs:
         # Document.id IS the manifest's Data id (classify_documents builds it
@@ -51,6 +52,9 @@ async def purge_stale_dlt_source_artifacts(
         # fresh, which is worse than a failed run. Reprocessing a changed DLT
         # source therefore requires delete permission on the dataset.
         deleted_elements = await delete_data_nodes_and_edges(ctx.dataset.id, doc.id, ctx.user.id)
+        # After the authorized graph delete. The Data row stays, so evidence lookups
+        # would still cite the purged chunks; a retry purges by data id again.
+        await delete_edge_evidence(ctx.dataset.id, doc.id)
         # Session answers that used the purged elements would replay the stale
         # content after the re-emission (the "revise" contamination of COG-5835);
         # invalidate them best-effort.

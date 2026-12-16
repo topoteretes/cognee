@@ -1,0 +1,120 @@
+"""The stale chunk evidence migration, on a real SQLite table and a fake graph."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from cognee.modules.migrations.migration import MigrationContext
+from cognee.modules.migrations.versions import drop_stale_chunk_evidence as migration
+from cognee.modules.provenance.edge_evidence.models import ProvenanceEdgeEvidence
+
+
+class _Relational:
+    def __init__(self, engine):
+        self._sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def get_async_session(self):
+        async with self._sessions() as session:
+            yield session
+
+
+class _Graph:
+    def __init__(self, node_ids, fail=False):
+        self.node_ids = {str(node_id) for node_id in node_ids}
+        self.fail = fail
+        self.reads = []
+
+    async def get_filtered_graph_data(self, attribute_filters, *, include_edges=True):
+        if self.fail:
+            raise RuntimeError("graph not reachable")
+        assert include_edges is False
+        ids = attribute_filters[0]["id"]
+        self.reads.append(ids)
+        return [(node_id, {}) for node_id in ids if node_id in self.node_ids], []
+
+
+def _row(dataset_id, chunk_id):
+    return ProvenanceEdgeEvidence(
+        user_id=uuid4(),
+        dataset_id=dataset_id,
+        data_id=uuid4(),
+        chunk_id=chunk_id,
+        edge_id=uuid4(),
+        source_node_id=uuid4(),
+        destination_node_id=uuid4(),
+        relationship_name="has_ceo",
+    )
+
+
+async def _run(monkeypatch, rows, graph, dataset_id):
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as connection:
+        await connection.run_sync(ProvenanceEdgeEvidence.__table__.create)
+    relational = _Relational(engine)
+    async with relational.get_async_session() as session:
+        session.add_all(rows)
+        await session.commit()
+    monkeypatch.setattr(
+        "cognee.infrastructure.databases.relational.get_relational_engine", lambda: relational
+    )
+    try:
+        await migration.migrate(MigrationContext(graph, None, dataset_id))
+    finally:
+        async with relational.get_async_session() as session:
+            left = (
+                await session.execute(
+                    select(ProvenanceEdgeEvidence.dataset_id, ProvenanceEdgeEvidence.chunk_id)
+                )
+            ).all()
+        await engine.dispose()
+    return sorted(left)
+
+
+def test_rows_of_missing_chunks_go_and_the_rest_of_the_database_stays(monkeypatch):
+    dataset, other_dataset = uuid4(), uuid4()
+    live, retired = uuid4(), uuid4()
+    rows = [
+        _row(dataset, live),
+        _row(dataset, live),
+        _row(dataset, retired),
+        _row(other_dataset, retired),
+    ]
+
+    left = asyncio.run(_run(monkeypatch, rows, _Graph([live]), dataset))
+
+    assert left == sorted([(dataset, live), (dataset, live), (other_dataset, retired)])
+
+
+def test_global_mode_checks_every_dataset(monkeypatch):
+    live, retired = uuid4(), uuid4()
+    rows = [_row(uuid4(), live), _row(uuid4(), retired)]
+
+    left = asyncio.run(_run(monkeypatch, rows, _Graph([live]), None))
+
+    assert [chunk_id for _, chunk_id in left] == [live]
+
+
+def test_a_failing_graph_stops_the_upgrade_and_deletes_nothing(monkeypatch):
+    dataset, chunk = uuid4(), uuid4()
+    with pytest.raises(RuntimeError):
+        asyncio.run(_run(monkeypatch, [_row(dataset, chunk)], _Graph([], fail=True), dataset))
+
+
+def test_chunks_are_read_in_batches_and_an_empty_table_reads_nothing(monkeypatch):
+    dataset = uuid4()
+    chunks = [uuid4() for _ in range(migration._FROZEN_BATCH_SIZE + 1)]
+    graph = _Graph(chunks)
+
+    left = asyncio.run(_run(monkeypatch, [_row(dataset, c) for c in chunks], graph, dataset))
+
+    assert len(left) == len(chunks)
+    assert [len(ids) for ids in graph.reads] == [migration._FROZEN_BATCH_SIZE, 1]
+
+    empty = _Graph([])
+    assert asyncio.run(_run(monkeypatch, [], empty, dataset)) == []
+    assert empty.reads == []

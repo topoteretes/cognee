@@ -21,6 +21,12 @@ from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
 from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
     migrate as drop_name_keyed_dlt_staging,
 )
+from cognee.modules.migrations.versions.drop_stale_chunk_evidence import (
+    downgrade as drop_stale_chunk_evidence_down,
+)
+from cognee.modules.migrations.versions.drop_stale_chunk_evidence import (
+    migrate as drop_stale_chunk_evidence,
+)
 from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import (
     downgrade as ladybug_graph_provenance_columns_down,
 )
@@ -216,6 +222,17 @@ MIGRATIONS: list[Migration] = [
         up=drop_name_keyed_dlt_staging,
         down_revision="pgvector_bit_indexes",
         down=drop_name_keyed_dlt_staging_down,
+    ),
+    # CLO-2078: incremental updates deleted retired chunks and kept their edge evidence,
+    # so conflict review cited missing nodes and failed. Deletes the evidence rows whose
+    # chunk the graph no longer holds. Reverting restores nothing: those rows cite
+    # nodes that are gone.
+    Migration(
+        slug="drop_stale_chunk_evidence",
+        cognee_version="1.6.13",
+        up=drop_stale_chunk_evidence,
+        down_revision="drop_name_keyed_dlt_staging",
+        down=drop_stale_chunk_evidence_down,
     ),
 ]
 

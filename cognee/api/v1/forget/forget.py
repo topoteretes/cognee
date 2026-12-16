@@ -542,7 +542,8 @@ async def _forget_dataset_memory(dataset_ref: str | UUID, user: Any) -> dict:
             )
 
         # 1c. The edges are gone, so the evidence rows describing them are stale;
-        # the next cognify recaptures them under its own run (non-fatal).
+        # the Data rows stay, so a row left here would be cited by conflict review.
+        # A failure fails the forget, which can be retried.
         from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 
         await delete_edge_evidence(dataset_id)
