@@ -2028,6 +2028,11 @@ class LanceDBAdapter(VectorDBInterface):
 
             async with self.VECTOR_DB_LOCK:
                 try:
+                    # Open under the lock, as create_data_points does: the handle opened
+                    # above reads the table as it was then, and the rows are deleted and
+                    # added again from what is read here, so a tag another writer has
+                    # committed since would be dropped with them.
+                    collection = await connection.open_table(collection_name)
                     rows = await collection.query().where(where_clause).to_list()
                 except Exception as e:
                     logger.debug(

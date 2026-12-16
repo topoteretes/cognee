@@ -175,3 +175,49 @@ async def test_update_payload_reads_latest_rows_from_a_concurrent_writer(tmp_pat
             delayed.cancel()
             await asyncio.gather(delayed, return_exceptions=True)
         await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_LANCEDB, reason="lancedb not installed")
+@pytest.mark.parametrize("backend", ["local", "subprocess"])
+async def test_remove_belongs_to_set_tags_keeps_a_tag_from_a_concurrent_writer(tmp_path, backend):
+    """The removal deletes the rows it read and adds them again without the tag. Read
+    through a handle opened before the lock, a row another writer had since tagged was
+    added again from the stale copy, without that writer's tag."""
+    adapter = _make_adapter(tmp_path, _DelayedEmbedding(), backend)
+    removal = None
+
+    async def write(tags):
+        point = IndexSchema(id=POINT_ID, text="same", belongs_to_set=tags)
+        await adapter.create_data_points("Example", [point])
+
+    try:
+        await write(["removed", "kept"])
+        connection = await adapter.get_connection()
+        open_table = connection.open_table
+        opened, release = asyncio.Event(), asyncio.Event()
+
+        async def gated_open_table(*args, **kwargs):
+            table = await open_table(*args, **kwargs)
+            if asyncio.current_task().get_name() == "removal":
+                opened.set()
+                await asyncio.wait_for(release.wait(), 30)
+            return table
+
+        connection.open_table = gated_open_table
+        removal = asyncio.create_task(
+            adapter.remove_belongs_to_set_tags(["removed"]), name="removal"
+        )
+        await asyncio.wait_for(opened.wait(), 30)
+        await write(["added"])
+        release.set()
+        await removal
+        assert set((await _read_payload(adapter, "Example"))["belongs_to_set"]) == {
+            "kept",
+            "added",
+        }
+    finally:
+        if removal is not None:
+            removal.cancel()
+            await asyncio.gather(removal, return_exceptions=True)
+        await adapter.close()
