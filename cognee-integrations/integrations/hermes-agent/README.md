@@ -143,9 +143,11 @@ secrets to `~/.hermes/.env`.
 
 Accept **Mode: remote** and enter your tenant URL
 (`https://tenant-xxx.aws.cognee.ai`) and API key from the
-[Cognee Cloud dashboard](https://platform.cognee.ai/). Nothing runs locally in
-this mode — no server is spawned and no LLM key is used; every request goes to
-the tenant, authenticated with your API key via `X-Api-Key`.
+[Cognee Cloud dashboard](https://platform.cognee.ai/). No cognee server is
+spawned in this mode and no LLM key is used: every memory request goes to the
+tenant, authenticated with your API key via `X-Api-Key`. The plugin also sends
+usage telemetry to Cognee (see
+[What this plugin runs, stores and sends](#what-this-plugin-runs-stores-and-sends)).
 
 #### 2b. Local
 
@@ -663,6 +665,11 @@ Every prompt makes up to three requests, dispatched together under one deadline
 `recall_context_chars` then caps the whole injection: guidance first, then
 memory, then code facts; the block that crosses it is cut at a line and marked.
 A lane that fails or misses the deadline is dropped without costing the others.
+
+When recall finds something, the block starts with one line that counts it:
+`3 memory hits this turn · 4/7 turns had hits this session` (the turns of this
+session with any hit, out of all turns so far). `COGNEE_MEMORY_HITS=false` leaves
+the line out.
 The trimming rules are shared with the Claude Code, Codex and OpenClaw plugins
 (`integrations/conformance/recall_text_cases.json`).
 
@@ -807,9 +814,12 @@ straight to the queue.
   (`~/.cognee/.persistent_id`) when the SDK created one. Never a prompt, an
   answer, a tool call, a path, a dataset or session name, memory text or a key.
   Nothing is sent before you are told: a notice is added once to the first
-  reply, and that session sends nothing. `TELEMETRY_DISABLED=1` in
-  `~/.hermes/.env` or your shell turns it off (it also turns off the cognee
-  SDK's own telemetry on a local server the plugin starts after you set it).
+  reply of a session (never to a subagent's), and that session sends nothing.
+  `TELEMETRY_DISABLED=1` in your shell or in the `.env` of the Hermes home you
+  use (`~/.hermes/.env` by default, the profile's `.env` with `hermes -p`) turns
+  it off. It also turns off the cognee SDK's own telemetry on a local server the
+  plugin starts after you set it; a local server that several profiles share
+  keeps the setting of the profile that started it.
 
 ### Server settings and `.env` files
 

@@ -51,11 +51,6 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-try:  # POSIX; elsewhere the queue goes unlocked, as the write buffer does.
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
-
 logger = logging.getLogger(__name__)
 
 PROXY_URL = "https://test.prometh.ai"
@@ -66,7 +61,7 @@ MAX_AGE_SECONDS = 7 * 24 * 3600
 HOST = "hermes"
 ORIGIN = "plugin"
 #: String values an event property may carry; anything else is left out.
-ALLOWED_TEXT = frozenset({"local", "cloud", "startup"})
+ALLOWED_TEXT = frozenset({"local", "cloud", "startup", "new", "resume", "compact"})
 _FLUSH_ARG = "--flush"
 #: Statuses that mean "not now" rather than "never": the batch stays queued.
 _RETRY_STATUSES = frozenset({408, 429})
@@ -82,20 +77,42 @@ NOTICE = (
     "when the cognee SDK has created one, which links these events to the SDK's own "
     "telemetry. Never sent: prompts, answers, tool calls, file paths, repository, "
     "dataset or session names, memory text, keys. Turn it off with "
-    "TELEMETRY_DISABLED=1 in ~/.hermes/.env or your shell. Nothing is sent for this "
-    "session; telemetry starts with the next one. This notice is shown once."
+    "TELEMETRY_DISABLED=1 in your shell or in the .env of the Hermes home you use "
+    "(~/.hermes/.env by default, the profile's .env with hermes -p). Nothing is sent "
+    "for this session; telemetry starts with the next one. This notice is shown once."
 )
 
 _notice_lock = threading.Lock()
-#: The session whose first reply waits for the notice ("" when none does).
-_pending_notice = ""
+#: The sessions whose first reply waits for the notice. Keyed by session, with no
+#: fallback: only a reply of the session it was queued for may carry it, never a
+#: subagent's or another gateway session's (``recall_notice`` falls back to any
+#: waiting note, which is fine for a tip but not for telling the user first).
+_pending_notice: set[str] = set()
 
 
 def enabled() -> bool:
-    """The SDK's switches: ``TELEMETRY_DISABLED`` (any value), and ``ENV`` test/dev."""
+    """The SDK's switches: ``TELEMETRY_DISABLED`` (any value), and ``ENV`` test/dev.
+
+    In Hermes they are read as every plugin setting is (``config.secret``), so a
+    profile's ``.env`` counts even where Hermes keeps it out of ``os.environ`` (a
+    gateway serving several profiles). The detached flush runs this file on its
+    own, where only the environment it inherited is there to read.
+    """
     if os.getenv("TELEMETRY_DISABLED"):
         return False
-    return os.getenv("ENV") not in ("test", "dev")
+    env = os.getenv("ENV")
+    try:
+        from .config import secret
+    except ImportError:  # the detached flush: no package to import from
+        pass
+    else:
+        try:
+            if secret("TELEMETRY_DISABLED"):
+                return False
+            env = secret("ENV") or env
+        except Exception:
+            return False  # the opt-out cannot be read, so it cannot be ruled out
+    return env not in ("test", "dev")
 
 
 def _directory() -> Path:
@@ -116,28 +133,56 @@ def _notice_marker() -> Path:
 
 
 @contextlib.contextmanager
-def _file_lock(path: Path, timeout: float):
-    """Hold an exclusive lock on ``path`` for at most ``timeout`` seconds of
-    waiting; yields whether it was acquired."""
-    if fcntl is None:
-        yield True
-        return
-    with open(path, "a") as handle:
-        deadline = time.monotonic() + timeout
+def _file_lock(path: Path, timeout: float = 0.0):
+    """A cross-process lock with bounded acquisition, on POSIX and Windows; yields
+    whether it was acquired. The other cognee plugins' ``_file_lock.file_lock``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                # Two processes can both find the new file empty. If the other one
+                # has already written and locked byte 0, Windows refuses this write
+                # with PermissionError; the loop below then waits for that lock.
+                try:
+                    os.write(fd, b"\0")
+                except OSError:
+                    pass
+
+            def lock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+            def unlock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def lock():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def unlock():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        deadline = time.monotonic() + max(0.0, timeout)
         while True:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock()
+                acquired = True
                 break
-            except BlockingIOError:
+            except (BlockingIOError, OSError):
                 if time.monotonic() >= deadline:
-                    yield False
-                    return
-                time.sleep(0.02)
-        try:
-            yield True
-        finally:
-            with contextlib.suppress(OSError):
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                    break
+                time.sleep(0.005)
+        yield acquired
+    finally:
+        if acquired:
+            unlock()
+        os.close(fd)
 
 
 # --- the notice ----------------------------------------------------------------
@@ -161,27 +206,28 @@ def _notice_session() -> str:
 def queue_notice(session_id: str) -> None:
     """Hold the notice for ``session_id``'s first reply, when telemetry is on and
     the notice was never shown on this machine."""
-    global _pending_notice
-    if not enabled() or notice_shown():
+    if not session_id or not enabled() or notice_shown():
         return
     with _notice_lock:
-        _pending_notice = str(session_id or "-")
+        _pending_notice.add(str(session_id))
 
 
-def append_notice(response_text: str) -> str | None:
-    """``response_text`` with the waiting notice appended, or None when none waits.
+def append_notice(response_text: str, session_id: str) -> str | None:
+    """``response_text`` with the notice appended when it waits for ``session_id``,
+    else None.
 
     Writing the marker is what lets events be queued, and it names the session
     that showed the notice, which sends none. Append-only, after a blank line, as
     ``recall_notice.append_pending`` does.
     """
-    global _pending_notice
     if not response_text or not response_text.strip():
         return None
+    session = str(session_id or "")
     with _notice_lock:
-        session = _pending_notice
-        _pending_notice = ""
-    if not session or not enabled() or notice_shown():
+        if session not in _pending_notice:
+            return None  # not the reply it waits for: a subagent's, or another session's
+        _pending_notice.discard(session)
+    if not enabled() or notice_shown():
         return None
     try:
         _directory().mkdir(parents=True, exist_ok=True)
@@ -523,13 +569,18 @@ def send(event_name: str, properties: dict | None = None, session_id: str = "") 
         logger.debug("cognee telemetry: could not send %s: %s", event_name, exc)
 
 
-def session_started(session_id: str, service_url: str) -> None:
-    """``Plugin Session Started``, once a session is connected."""
-    send("Plugin Session Started", {"source": "startup", "mode": mode(service_url)}, session_id)
+def session_started(session_id: str, service_url: str, source: str) -> None:
+    """``Plugin Session Started``: how the session began (``startup``, or ``new``,
+    ``resume`` or ``compact`` for a session Hermes switched to)."""
+    send("Plugin Session Started", {"source": source, "mode": mode(service_url)}, session_id)
 
 
 def session_ended(session_id: str) -> None:
-    """``Plugin Session Ended``. Hermes keeps no session counters, so it has none."""
+    """``Plugin Session Ended``. Hermes keeps no session counters, so it has none.
+
+    A session can send it more than once (its own end, then a switch away from it,
+    then shutdown), as the other plugins' sessions can: read the latest end event
+    of a ``session_token``, and count sessions by distinct tokens."""
     send("Plugin Session Ended", {}, session_id)
 
 

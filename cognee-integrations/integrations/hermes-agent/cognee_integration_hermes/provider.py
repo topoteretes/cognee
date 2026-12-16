@@ -374,6 +374,11 @@ class CogneeMemoryProvider(MemoryProvider):
         self._injected_backend = backend
         self._backend: MemoryBackend = backend or default_backend()
         self._initialized = False
+        # Usage telemetry (telemetry.py): the Hermes session a start event was
+        # sent for ("" when none), and whether shutdown() ran, after which a
+        # background start that finishes late sends nothing.
+        self._telemetry_session = ""
+        self._shut_down = False
         # Set while a local server that was still starting is waited for in the
         # background; _start_error holds why that wait gave up.
         self._starting = False
@@ -808,9 +813,9 @@ class CogneeMemoryProvider(MemoryProvider):
             # Writes an earlier run could not deliver; replayed off the startup path.
             self._replay_in_background()
         self._queue_recall_notice()
-        if self._writes_enabled:
+        if self._writes_enabled and not self._shut_down:
             telemetry.queue_notice(self._session_id)
-            telemetry.session_started(self._session_id, str(self._config.get("service_url") or ""))
+            self._telemetry_start("startup")
 
     def _queue_recall_notice(self) -> None:
         """Hold the once-per-dataset note for this session's first reply: recall
@@ -1012,6 +1017,9 @@ class CogneeMemoryProvider(MemoryProvider):
         assistant_content = memory_credit.strip_credit_lines(
             telemetry.strip_notice(recall_notice.strip_notice(assistant_content or ""))
         )
+        # A subagent's reply reaches here as the user side of a delegated turn
+        # (on_delegation): its notes are not part of what to store either.
+        user_content = telemetry.strip_notice(recall_notice.strip_notice(user_content or ""))
         if not self._is_usable() or not self._writes_enabled:
             return
         settings = capture_policy.policy_from_config(self._config)
@@ -1361,9 +1369,25 @@ class CogneeMemoryProvider(MemoryProvider):
         with self._stored_lock:
             self._stored_since_improve = 0
 
+    def _telemetry_start(self, source: str) -> None:
+        """One start event per Hermes session: a session already started (an
+        in-place compression, ``/undo``) sends none."""
+        if self._telemetry_session == self._session_id:
+            return
+        self._telemetry_session = self._session_id
+        telemetry.session_started(
+            self._session_id, str(self._config.get("service_url") or ""), source
+        )
+
+    def _telemetry_end(self) -> None:
+        """The end event of the started session, if one was started. It may be
+        sent more than once (session end, then a switch away, then shutdown);
+        whoever reads the events takes the latest end of a session token."""
+        if self._telemetry_session:
+            telemetry.session_ended(self._telemetry_session)
+
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
-        if self._initialized and self._writes_enabled:
-            telemetry.session_ended(self._session_id)
+        self._telemetry_end()
         if self._sync_thread and self._sync_thread.is_alive():
             self._sync_thread.join(timeout=10.0)
         if (
@@ -1524,6 +1548,8 @@ class CogneeMemoryProvider(MemoryProvider):
     ) -> None:
         if self._sync_thread and self._sync_thread.is_alive():
             self._sync_thread.join(timeout=5.0)
+        if new_session_id != self._telemetry_session:
+            self._telemetry_end()  # /resume and /branch run no on_session_end first
         self._session_id = new_session_id
         # A different conversation means its own dataset override (or none) and
         # its own switch counter — never the previous conversation's.
@@ -1534,6 +1560,12 @@ class CogneeMemoryProvider(MemoryProvider):
         self._session_cognee_id = self._build_cognee_session_id(new_session_id, **kwargs)
         self._reset_stored()
         self._apply_dataset_override()
+        if self._initialized and self._writes_enabled and not self._shut_down:
+            if kwargs.get("reason") == "compression":
+                source = "compact"
+            else:
+                source = "new" if reset else "resume"
+            self._telemetry_start(source)
         if self._watcher_state_path is not None and not self._close_handed_off:
             # Re-point the crash insurance at the new session (and re-enable the
             # improve half in case a previous session end disabled it). Skipped
@@ -1615,6 +1647,8 @@ class CogneeMemoryProvider(MemoryProvider):
         self.sync_turn(content, "", session_id=self._session_id)
 
     def shutdown(self) -> None:
+        self._shut_down = True
+        self._telemetry_end()
         for thread in (self._prefetch_thread, self._sync_thread, self._pre_compress_thread):
             if thread and thread.is_alive():
                 thread.join(timeout=5.0)

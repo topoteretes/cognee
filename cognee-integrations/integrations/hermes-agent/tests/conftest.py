@@ -121,7 +121,7 @@ def hermetic_env(request, monkeypatch, tmp_path):
 
     monkeypatch.setattr(telemetry, "PLUGIN_HOME", tmp_path / "plugin-home")
     monkeypatch.setattr(telemetry, "COGNEE_HOME", tmp_path / "cognee-home")
-    monkeypatch.setattr(telemetry, "_pending_notice", "")
+    monkeypatch.setattr(telemetry, "_pending_notice", set())
     monkeypatch.setattr(telemetry, "spawn_flush", lambda: False)
 
     def _no_network(events):

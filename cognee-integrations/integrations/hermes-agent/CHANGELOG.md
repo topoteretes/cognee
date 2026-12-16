@@ -11,6 +11,22 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.4.4]
 
+### Added
+- **Usage telemetry, as the other cognee plugins send it (SDK-2157).** The plugin posts
+  `Plugin Session Started` and `Plugin Session Ended` events to Cognee's analytics proxy
+  (`https://test.prometh.ai`, the cognee SDK's), with the plugin version, the operating
+  system and Python version, local or cloud mode, a random id of your Cognee plugins
+  (`~/.cognee-plugin/.plugin_id`), a token for the session that no one can turn back into
+  its id, and the cognee SDK's machine id when the SDK created one. Never a prompt, an
+  answer, a tool call, a path, a dataset or session name, memory text or a key. Nothing is
+  sent before the user is told: a notice is added once to the first reply of a session
+  (never to a subagent's), and that session sends nothing. Each Hermes session, including
+  one `/new`, `/resume` or compression switches to, sends one start event.
+  `TELEMETRY_DISABLED=1` in the shell or in the `.env` of the Hermes home in use (the
+  profile's `.env` with `hermes -p`) turns it off. Events are queued in
+  `~/.cognee-plugin/hermes/telemetry` and posted by a detached process, so Hermes never
+  waits on the network.
+
 ### Changed
 - **A shorter README opening (SDK-2157).** The README starts with what the plugin does
   in plain text, which the Hermes marketplace shows (it drops the HTML header), and
@@ -46,19 +62,6 @@ project adheres to [Semantic Versioning](https://semver.org/).
   A runtime that pip built (no `uv` on PATH) while `PYTHONPATH` was set can be missing
   packages the host already had: rebuild it with `hermes cognee remove-runtime`, then
   `hermes cognee install-runtime`.
-
-### Added
-- **Usage telemetry, as the other cognee plugins send it (SDK-2157).** The plugin posts
-  `Plugin Session Started` and `Plugin Session Ended` events to Cognee's analytics proxy
-  (`https://test.prometh.ai`, the cognee SDK's), with the plugin version, the operating
-  system and Python version, local or cloud mode, a random id of your Cognee plugins
-  (`~/.cognee-plugin/.plugin_id`), a token for the session that no one can turn back into
-  its id, and the cognee SDK's machine id when the SDK created one. Never a prompt, an
-  answer, a tool call, a path, a dataset or session name, memory text or a key. Nothing is
-  sent before the user is told: a notice is added once to the first reply, and that
-  session sends nothing. `TELEMETRY_DISABLED=1` (in `~/.hermes/.env` or the shell) turns
-  it off. Events are queued in `~/.cognee-plugin/hermes/telemetry` and posted by a
-  detached process, so Hermes never waits on the network.
 
 ## [1.4.3]
 

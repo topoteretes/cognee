@@ -25,7 +25,7 @@ def transform_llm_output(response_text="", platform="", session_id="", **_kwargs
     current = response_text if rendered is None else rendered
     noted = append_pending(current, session_id)
     current = current if noted is None else noted
-    told = append_notice(current)
+    told = append_notice(current, session_id)
     if told is not None:
         return told
     return rendered if noted is None else noted
