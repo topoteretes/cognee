@@ -146,3 +146,22 @@ def test_each_delete_filters_on_the_dataset_also_in_global_mode(monkeypatch):
     assert left == []
     assert len(deletes) == 2
     assert all("dataset_id = " in sql for sql in deletes)
+
+
+def test_the_log_counts_deleted_rows_and_names_the_scope(monkeypatch):
+    """One chunk cited by two rows is two rows; a clean run still says it ran."""
+    logged = []
+    monkeypatch.setattr(
+        migration.logger, "info", lambda message, *args: logged.append(message % args)
+    )
+    dataset, retired = uuid4(), uuid4()
+
+    asyncio.run(
+        _run(monkeypatch, [_row(dataset, retired), _row(dataset, retired)], _Graph([]), dataset)
+    )
+    asyncio.run(_run(monkeypatch, [_row(dataset, retired)], _Graph([retired]), None))
+
+    assert logged == [
+        f"Deleted 2 edge-evidence rows citing chunks no longer in the graph (dataset {dataset})",
+        "Deleted 0 edge-evidence rows citing chunks no longer in the graph (all datasets)",
+    ]

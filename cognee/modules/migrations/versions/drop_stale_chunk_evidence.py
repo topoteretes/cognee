@@ -67,15 +67,13 @@ async def migrate(context: MigrationContext) -> None:
     for dataset_id, chunk_id in cited:
         if str(chunk_id) not in present:
             missing_by_dataset.setdefault(dataset_id, []).append(chunk_id)
-    if not missing_by_dataset:
-        return
-
-    # Deleted per dataset, so the delete filters on the leading column of
-    # ix_prov_evidence_source also when one run covers every dataset.
+    # Deleted per dataset, so each delete scans one dataset's rows of
+    # ix_prov_evidence_source, not the whole table, also when one run covers every dataset.
+    deleted_rows = 0
     async with engine.get_async_session() as session:
         for dataset_id, missing in missing_by_dataset.items():
             for start in range(0, len(missing), _FROZEN_BATCH_SIZE):
-                await session.execute(
+                result = await session.execute(
                     delete(_frozen_evidence).where(
                         _frozen_evidence.c.dataset_id == dataset_id,
                         _frozen_evidence.c.chunk_id.in_(
@@ -83,12 +81,13 @@ async def migrate(context: MigrationContext) -> None:
                         ),
                     )
                 )
+                deleted_rows += result.rowcount
         await session.commit()
 
     logger.info(
-        "Deleted the edge evidence of %d chunks no longer in the graph (dataset %s)",
-        len({chunk_id for missing in missing_by_dataset.values() for chunk_id in missing}),
-        context.dataset_id,
+        "Deleted %d edge-evidence rows citing chunks no longer in the graph (%s)",
+        deleted_rows,
+        f"dataset {context.dataset_id}" if context.dataset_id else "all datasets",
     )
 
 
