@@ -33,6 +33,7 @@ from cognee.modules.pipelines.operations.get_pipeline_status import (
     get_pipeline_progress,
     get_pipeline_status,
 )
+from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 from cognee.modules.provenance.tombstones import tombstone_data_item, tombstone_dataset
 from cognee.modules.users.exceptions import PermissionDeniedError
 from cognee.modules.users.methods import get_default_user
@@ -844,6 +845,11 @@ class datasets:
                             # data: it is a document that was never cognified,
                             # so there is nothing in the graph to delete.
                             deleted_elements = DeletedGraphElements()
+
+                    # The document's evidence goes before decisions are re-read: the
+                    # Data row deleted below still makes it readable, and conflict
+                    # review refuses evidence citing a chunk the delete above removed.
+                    await delete_edge_evidence(dataset_id, data_id)
 
                     await _invalidate_sessions_for_deleted_data_nonfatal(
                         dataset.id,

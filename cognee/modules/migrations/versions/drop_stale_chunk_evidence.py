@@ -8,13 +8,15 @@ the chunks; this removes the rows earlier releases left.
 A chunk counts as present when a by-id graph read returns it. That read raises when
 the graph fails, so a failing store stops the upgrade instead of reading as empty and
 deleting every row. Rows of other databases are not touched: in access-control mode
-only the context's dataset is read. Reverting restores nothing: the rows cited
+only the context's dataset is read, and a global run skips the datasets that have
+their own graph (a ``dataset_database`` row), whose chunks the shared graph never
+holds; their own run covers them. Reverting restores nothing: the rows cited
 nodes that are gone, and the previous release reads the table without them.
 """
 
 from uuid import UUID
 
-from sqlalchemy import Uuid, column, delete, select, table
+from sqlalchemy import Uuid, column, delete, exists, select, table
 
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.shared.logging_utils import get_logger
@@ -27,11 +29,15 @@ _frozen_evidence = table(
     column("dataset_id", Uuid),
     column("chunk_id", Uuid),
 )
+_frozen_dataset_database = table("dataset_database", column("dataset_id", Uuid))
 
 
 def _scoped(statement, dataset_id: UUID | None):
     if dataset_id is None:
-        return statement
+        # Only the datasets whose chunks live in the shared graph this run reads.
+        return statement.where(
+            ~exists().where(_frozen_dataset_database.c.dataset_id == _frozen_evidence.c.dataset_id)
+        )
     return statement.where(_frozen_evidence.c.dataset_id == dataset_id)
 
 

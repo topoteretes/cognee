@@ -1363,6 +1363,7 @@ async def _delete_dlt_orphans(
     from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
         delete_data_nodes_and_edges,
     )
+    from cognee.modules.provenance.edge_evidence import delete_edge_evidence
     from cognee.modules.provenance.tombstones import tombstone_data_items
     from cognee.modules.users.exceptions import PermissionDeniedError
 
@@ -1442,6 +1443,10 @@ async def _delete_dlt_orphans(
                 # relational ledger (the function handles both paths and no-ops
                 # when nothing is related).
                 deleted_elements = await delete_data_nodes_and_edges(dataset.id, orphan.id, user.id)
+                # Before decisions are re-read below: the orphan's Data row keeps its
+                # evidence readable, and conflict review refuses evidence citing a
+                # chunk the delete above removed.
+                await delete_edge_evidence(dataset.id, orphan.id)
                 purged.append((orphan, deleted_elements))
             except Exception:
                 failed.append(orphan.id)

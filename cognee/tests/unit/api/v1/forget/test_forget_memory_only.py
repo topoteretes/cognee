@@ -36,6 +36,21 @@ DATA_ID_A = uuid4()
 DATA_ID_B = uuid4()
 USER = SimpleNamespace(id=uuid4())
 
+authorized_dataset_module = importlib.import_module(
+    "cognee.modules.data.methods.get_authorized_dataset"
+)
+
+
+@pytest.fixture(autouse=True)
+def _delete_allowed(monkeypatch):
+    """delete_data_memory checks the delete permission; these tests are about what
+    follows it."""
+    monkeypatch.setattr(
+        authorized_dataset_module,
+        "get_authorized_dataset",
+        AsyncMock(return_value=SimpleNamespace(id=DATASET_ID)),
+    )
+
 
 def _make_data_record(data_id, pipeline_status=None):
     """Create a fake Data record with mutable pipeline_status."""
@@ -510,6 +525,41 @@ async def test_forget_data_memory_keeps_the_graph_when_evidence_cannot_be_delete
         await forget_module._forget_data_memory(DATA_ID_A, str(DATASET_ID), USER)
 
     assert steps == [("routing", [DATA_ID_A])]
+
+
+@pytest.mark.asyncio
+async def test_delete_data_memory_removes_nothing_without_the_delete_permission(monkeypatch):
+    """judge_stored_lessons reaches this with only write: nothing may go before the
+    check, not the routing rows, not the evidence, not the graph."""
+    from cognee.modules.users.exceptions import PermissionDeniedError
+
+    removed = []
+    routing = importlib.import_module("cognee.modules.search.dataset_routing")
+    edge_evidence = importlib.import_module("cognee.modules.provenance.edge_evidence")
+
+    async def record(name):
+        async def step(*args, **kwargs):
+            removed.append(name)
+            return DeletedGraphElements()
+
+        return step
+
+    monkeypatch.setattr(routing, "remove_dataset_routes", await record("routing"))
+    monkeypatch.setattr(edge_evidence, "delete_edge_evidence", await record("evidence"))
+    monkeypatch.setattr(
+        delete_data_nodes_and_edges_module, "delete_data_nodes_and_edges", await record("graph")
+    )
+    monkeypatch.setattr(
+        authorized_dataset_module,
+        "get_authorized_dataset",
+        AsyncMock(side_effect=PermissionDeniedError("no delete")),
+    )
+    _stub_context(monkeypatch)
+
+    with pytest.raises(PermissionDeniedError):
+        await forget_module.delete_data_memory(DATASET_ID, DATA_ID_A, USER)
+
+    assert removed == []
 
 
 # ---------------------------------------------------------------------------

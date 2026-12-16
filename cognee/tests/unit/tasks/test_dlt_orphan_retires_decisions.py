@@ -14,7 +14,7 @@ resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
 
 
 @contextmanager
-def _patches(dataset, orphan, retire, delete, invalidate):
+def _patches(dataset, orphan, retire, delete, invalidate, evidence=None):
     @asynccontextmanager
     async def context(*args):
         yield
@@ -36,6 +36,10 @@ def _patches(dataset, orphan, retire, delete, invalidate):
             new=AsyncMock(return_value=SimpleNamespace(node_ids={"n1"}, edge_ids={"e1"})),
         ),
         patch("cognee.modules.conflicts.methods.retire_forgotten_decisions", new=retire),
+        patch(
+            "cognee.modules.provenance.edge_evidence.delete_edge_evidence",
+            new=evidence or AsyncMock(),
+        ),
         patch.object(
             importlib.import_module("cognee.modules.data.methods.delete_data"),
             "delete_data",
@@ -147,3 +151,25 @@ async def test_orphan_cleanup_raises_when_the_tombstones_cannot_be_written():
         pytest.raises(RuntimeError, match="ledger down"),
     ):
         await _cleanup(user)
+
+
+@pytest.mark.asyncio
+async def test_orphan_evidence_is_deleted_before_decisions_are_reread():
+    """The orphan's Data row keeps its evidence readable; review refuses evidence
+    citing the chunks the graph delete removed, which would fail every retry."""
+    dataset, user, orphan = _fixture()
+    order = []
+
+    async def evidence(dataset_id, data_id):
+        order.append(("evidence", data_id))
+
+    async def retire(retire_dataset, retire_user):
+        order.append(("retire", None))
+        return set()
+
+    with _patches(
+        dataset, orphan, AsyncMock(side_effect=retire), AsyncMock(), AsyncMock(), evidence
+    ):
+        await _cleanup(user)
+
+    assert order == [("evidence", orphan.id), ("retire", None)]

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from cognee.modules.migrations.migration import MigrationContext
@@ -58,7 +59,7 @@ def _row(dataset_id, chunk_id):
     )
 
 
-async def _run(monkeypatch, rows, graph, dataset_id, statements=None):
+async def _run(monkeypatch, rows, graph, dataset_id, statements=None, isolated_datasets=()):
     engine = create_async_engine("sqlite+aiosqlite://")
     if statements is not None:
         event.listen(
@@ -68,6 +69,12 @@ async def _run(monkeypatch, rows, graph, dataset_id, statements=None):
         )
     async with engine.begin() as connection:
         await connection.run_sync(ProvenanceEdgeEvidence.__table__.create)
+        await connection.execute(sql_text("CREATE TABLE dataset_database (dataset_id CHAR(32))"))
+        for isolated in isolated_datasets:
+            await connection.execute(
+                sql_text("INSERT INTO dataset_database (dataset_id) VALUES (:d)"),
+                {"d": isolated.hex},
+            )
     relational = _Relational(engine)
     graph.relational = relational
     async with relational.get_async_session() as session:
@@ -165,3 +172,15 @@ def test_the_log_counts_deleted_rows_and_names_the_scope(monkeypatch):
         f"Deleted 2 edge-evidence rows citing chunks no longer in the graph (dataset {dataset})",
         "Deleted 0 edge-evidence rows citing chunks no longer in the graph (all datasets)",
     ]
+
+
+def test_a_global_run_keeps_the_evidence_of_datasets_with_their_own_graph(monkeypatch):
+    """Built with access control on, upgraded with it off: the shared graph never holds
+    an isolated dataset's chunks, so they must not read as missing."""
+    isolated, shared = uuid4(), uuid4()
+    isolated_chunk, retired = uuid4(), uuid4()
+    rows = [_row(isolated, isolated_chunk), _row(shared, retired)]
+
+    left = asyncio.run(_run(monkeypatch, rows, _Graph([]), None, isolated_datasets=[isolated]))
+
+    assert left == [(isolated, isolated_chunk)]
