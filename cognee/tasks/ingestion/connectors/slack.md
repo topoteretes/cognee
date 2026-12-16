@@ -518,8 +518,9 @@ naming who can. A thread's first message taken out leaves its replies in memory.
 - **State size** grows with the channel: about 34 bytes of dlt state per top-level message,
   plus 17 bytes per day that has a day row (G7, computed from the JSON, not measured). Measured on a synthetic channel of 100,000 roots (30% with replies, 10% edited): 3.4 MB
   of state JSON (`state.json` in the dlt working directory) and a 0.94 MB compressed row in
-  `_dlt_pipeline_state`. dlt appends such a row for every run that changes the state; an idle
-  run changes nothing and appends nothing.
+  `_dlt_pipeline_state`. dlt appends such a row for every run that changes the state (an idle
+  run changes nothing and appends nothing), and after each load cognee deletes the pipeline's
+  rows other than the one dlt restores from, so one row is kept.
 - **What the text leaves out** (decided before the first release, since changing the rendered
   text re-cognifies every synced channel): two people with one full name still merge into one
   entity (G8).

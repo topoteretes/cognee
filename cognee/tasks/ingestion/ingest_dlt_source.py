@@ -423,6 +423,13 @@ async def stage_dlt_source(
                     f"could not be deleted for dataset '{original_dataset_name}'; "
                     f"forget it again: {e}"
                 ) from e
+        try:
+            await asyncio.to_thread(_prune_pipeline_state, pipeline)
+        except Exception as e:
+            raise DLTIngestionError(
+                message=f"The dlt load for dataset '{original_dataset_name}' finished but its "
+                f"older pipeline state rows could not be deleted: {e}"
+            ) from e
         key_hints = _dlt_key_hints(_source_tables(pipeline, dlt_source))
 
         # An incremental source can emit no rows (or only update its cursor),
@@ -526,7 +533,7 @@ def _purge_forgotten_table(pipeline, owner_name: str, destination, scope: str) -
         _empty_tables(client, tables)
         with client.with_staging_dataset():
             _empty_tables(client, tables)
-        _delete_state_rows(client, {pipeline.pipeline_name, owner_name})
+        _keep_restorable_state_row(client, {pipeline.pipeline_name, owner_name})
 
 
 def _empty_tables(client, tables: list[str]) -> None:
@@ -535,30 +542,37 @@ def _empty_tables(client, tables: list[str]) -> None:
         client.truncate_tables(*present)
 
 
-def _delete_state_rows(client, pipeline_names: set[str]) -> None:
-    """Delete the state rows that may hold text; dlt has no API for it.
+def _keep_restorable_state_row(client, pipeline_names: set[str]) -> None:
+    """Delete every state row of the pipelines but the one dlt restores from; dlt has no API
+    for it.
 
-    dlt keeps a state row per state-changing load and restores from the destination the row of
-    the highest load id (``get_stored_state``), and only one at least as new as a worker's local
-    copy. Each pipeline therefore keeps that row, the cleared state its last load wrote: a worker
-    with its own pipeline directory must find it, or it keeps its old cursor and the re-selected
-    table stays empty.
+    dlt adds a state row per state-changing load and never deletes one, so the table grows
+    with every run, and a source that keeps text in its state leaves it in every older row.
+    dlt restores from the destination the row of the newest completed load
+    (``get_stored_state`` joins ``_dlt_loads`` on status 0), and only one at least as new as a
+    worker's local copy. Each pipeline keeps that row: a worker with its own pipeline directory
+    must find it, or it keeps its old cursor. A row of a load that did not complete is never
+    restored, so it goes too, and with no completed load every row does.
     """
     if not _table_exists(client, "_dlt_pipeline_state"):
         return
     state = client.make_qualified_table_name("_dlt_pipeline_state")
+    loads = client.make_qualified_table_name("_dlt_loads")
     for name in sorted(pipeline_names):
-        rows = client.execute_sql(
-            f"SELECT _dlt_load_id FROM {state} WHERE pipeline_name = %s "
-            "ORDER BY _dlt_load_id DESC LIMIT 1",
+        client.execute_sql(
+            f"DELETE FROM {state} WHERE pipeline_name = %s AND _dlt_load_id NOT IN ("
+            f"SELECT restored.load_id FROM (SELECT MAX(s._dlt_load_id) AS load_id "
+            f"FROM {state} s JOIN {loads} l ON l.load_id = s._dlt_load_id "
+            "WHERE s.pipeline_name = %s AND l.status = 0) restored "
+            "WHERE restored.load_id IS NOT NULL)",
+            name,
             name,
         )
-        if rows:
-            client.execute_sql(
-                f"DELETE FROM {state} WHERE pipeline_name = %s AND _dlt_load_id <> %s",
-                name,
-                rows[0][0],
-            )
+
+
+def _prune_pipeline_state(pipeline) -> None:
+    with pipeline.sql_client() as client:
+        _keep_restorable_state_row(client, {pipeline.pipeline_name})
 
 
 def _table_exists(client, table: str) -> bool:
