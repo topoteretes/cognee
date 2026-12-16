@@ -276,10 +276,6 @@ def _spawn(port, data_root, system_root, log_path, python=None):
     # user for all of them. claude-code/codex/antigravity pass the same literals.
     # COGNEE_USER_* only selects which (already existing) user the login uses.
     # setdefault keeps an operator's own DEFAULT_USER_* export authoritative.
-    # ACCEPT_LOCAL_FILE_PATH / ALLOW_HTTP_REQUESTS: `hermes cognee index-repo`
-    # sends a local repo path or a git URL in raw_data. Left unset, cognee 1.6.13
-    # refuses both to an HTTP caller (400 / 403; 1.6.6 allowed them). This server
-    # listens on 127.0.0.1 only and indexes the user's own checkouts.
     for key, value in (
         ("CACHING", "true"),
         ("AUTO_FEEDBACK", "true"),
@@ -288,8 +284,6 @@ def _spawn(port, data_root, system_root, log_path, python=None):
         ("COGNEE_IMPROVE_SUBMIT_TIMEOUT", "420"),
         ("DEFAULT_USER_EMAIL", DEFAULT_USER_EMAIL),
         ("DEFAULT_USER_PASSWORD", DEFAULT_USER_PASSWORD),
-        ("ACCEPT_LOCAL_FILE_PATH", "true"),
-        ("ALLOW_HTTP_REQUESTS", "true"),
     ):
         env.setdefault(key, value)
     # A local Ollama embedder inherits a token ceiling far above its real

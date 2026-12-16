@@ -239,18 +239,6 @@ class TestSpawnEnvironment(unittest.TestCase):
     def test_an_explicit_user_value_wins(self):
         self.assertEqual(self._spawn_env(CACHING="false")["CACHING"], "false")
 
-    def test_repo_indexing_inputs_are_accepted(self):
-        # index-repo sends a local path or a git URL in raw_data; unset, cognee
-        # 1.6.13 refuses both to HTTP callers (400 / 403).
-        env = self._spawn_env()
-        self.assertEqual(env["ACCEPT_LOCAL_FILE_PATH"], "true")
-        self.assertEqual(env["ALLOW_HTTP_REQUESTS"], "true")
-
-    def test_an_explicit_refusal_of_repo_inputs_wins(self):
-        env = self._spawn_env(ACCEPT_LOCAL_FILE_PATH="false", ALLOW_HTTP_REQUESTS="false")
-        self.assertEqual(env["ACCEPT_LOCAL_FILE_PATH"], "false")
-        self.assertEqual(env["ALLOW_HTTP_REQUESTS"], "false")
-
     def test_data_roots_are_passed_through_when_given(self):
         captured = {}
 

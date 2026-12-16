@@ -828,9 +828,14 @@ hermes cognee index-repo ~/work/my-service --wait 120 # block until queryable
 Each repository gets its own `codebase-<repo>-<digest>` dataset. Indexing is
 deterministic — no LLM or embedding calls on either side (add semantic search
 over code entities with `--index-vectors`). Requires a cognee server >= 1.5.4.
-The local server the plugin starts accepts both forms. A server you run yourself
-needs `ACCEPT_LOCAL_FILE_PATH=true` for a local path (otherwise HTTP 400) and
-`ALLOW_HTTP_REQUESTS=true` for a URL (otherwise HTTP 403).
+From cognee 1.6.13 on, the server, including the local one the plugin starts,
+refuses a local path (HTTP 400) unless it runs with `ACCEPT_LOCAL_FILE_PATH=true`,
+and a URL (HTTP 403) unless it runs with `ALLOW_HTTP_REQUESTS=true`. The plugin
+sets neither, like the other cognee plugins: with them, any client of that server
+can make it read a path on this disk or fetch a URL.
+`COGNEE_ALLOWED_LOCAL_FILE_ROOTS` limits the folders a client can name. To index
+repositories, put the settings you need in `~/.hermes/.env`; they apply to the next
+local server the plugin starts.
 
 Once indexed, two things light up in a Hermes session:
 

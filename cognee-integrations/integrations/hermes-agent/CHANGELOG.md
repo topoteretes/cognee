@@ -24,10 +24,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `perplexity-ai/pplx-embed-v1-0.6b` (about 710 MB, downloaded on first use) instead of
   bge-small (67 MB), and re-embeds the datasets bge-small built once, when the server starts
   (see the README's keyless section).
-- **The local server accepts `hermes cognee index-repo` input again.** Left unset, cognee 1.6.13
-  refuses a local repository path (HTTP 400) and a git URL (HTTP 403) from an HTTP caller. The
-  server the plugin starts now sets `ACCEPT_LOCAL_FILE_PATH=true` and `ALLOW_HTTP_REQUESTS=true`,
-  as cognee 1.6.6 defaulted to; a value you set yourself still wins.
+- **`hermes cognee index-repo` needs two server settings on cognee 1.6.13.** Left unset, cognee
+  1.6.13 refuses a local repository path (HTTP 400) unless the server runs with
+  `ACCEPT_LOCAL_FILE_PATH=true`, and a git URL (HTTP 403) unless it runs with
+  `ALLOW_HTTP_REQUESTS=true`; 1.6.6 allowed both. Like the other cognee plugins, this one sets
+  neither on the local server it starts: with them, any client of that server can make it read
+  a path on this disk or fetch a URL. Set them in `~/.hermes/.env` to index repositories.
 
 ### Fixed
 - **The local runtime ignores the host's `PYTHONPATH` and `PYTHONHOME` (#6808).** A packaged
