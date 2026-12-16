@@ -187,3 +187,12 @@ async def test_the_code_docs_pipeline_cuts_with_the_same_default(monkeypatch):
         assert await code_docs._default_chunk_budget() == BUILT_IN_DEFAULT_CHUNK_SIZE
         use_default(monkeypatch, "300")
         assert await code_docs._default_chunk_budget() == 300
+
+
+@pytest.mark.asyncio
+async def test_the_code_docs_pipeline_refuses_an_invalid_default(monkeypatch):
+    code_docs = importlib.import_module("cognee.tasks.code_docs.extract_code_docs")
+
+    use_default(monkeypatch, "0")
+    with pytest.raises(ValidationError, match="default_chunk_size"):
+        await code_docs._default_chunk_budget()
