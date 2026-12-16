@@ -475,6 +475,43 @@ async def test_forget_data_memory_removes_the_routing_row_before_deleting_memory
     assert steps == [("routing", [DATA_ID_A]), ("memory", DATA_ID_A)]
 
 
+@pytest.mark.asyncio
+async def test_forget_data_memory_keeps_the_graph_when_evidence_cannot_be_deleted(monkeypatch):
+    """A retry's graph delete must still find the elements whose sessions it invalidates."""
+    steps = []
+    routing = importlib.import_module("cognee.modules.search.dataset_routing")
+    edge_evidence = importlib.import_module("cognee.modules.provenance.edge_evidence")
+
+    async def remove_dataset_routes(dataset_id, document_ids):
+        steps.append(("routing", list(document_ids)))
+
+    async def delete_evidence(dataset_id, data_id):
+        raise OSError("relational store unreachable")
+
+    async def delete_memory(dataset_id, data_id, user_id):
+        steps.append(("memory", data_id))
+        return DeletedGraphElements()
+
+    monkeypatch.setattr(routing, "remove_dataset_routes", remove_dataset_routes)
+    monkeypatch.setattr(edge_evidence, "delete_edge_evidence", delete_evidence)
+    _stub_context(monkeypatch)
+    session = _FakeSession([_make_data_record(DATA_ID_A, {})])
+
+    with (
+        patch.object(
+            delete_data_nodes_and_edges_module, "delete_data_nodes_and_edges", delete_memory
+        ),
+        patch(
+            "cognee.infrastructure.databases.relational.get_relational_engine",
+            return_value=_FakeEngine(session),
+        ),
+        pytest.raises(OSError),
+    ):
+        await forget_module._forget_data_memory(DATA_ID_A, str(DATASET_ID), USER)
+
+    assert steps == [("routing", [DATA_ID_A])]
+
+
 # ---------------------------------------------------------------------------
 # Tests for forget() routing with memory_only
 # ---------------------------------------------------------------------------

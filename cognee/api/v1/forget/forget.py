@@ -612,10 +612,12 @@ async def delete_data_memory(dataset_id: UUID, data_id: UUID, user: Any):
         # for a retry.
         await remove_dataset_routes(dataset_id, [data_id])
 
-        deleted_elements = await delete_data_nodes_and_edges(dataset_id, data_id, user.id)
-
-        # The item's edge evidence goes with its edges.
+        # The item's edge evidence goes before its edges: a failure here leaves the
+        # graph in place, so a retry still finds the elements whose sessions it
+        # invalidates. Evidence gone first only hides facts from review until then.
         await delete_edge_evidence(dataset_id, data_id)
+
+        deleted_elements = await delete_data_nodes_and_edges(dataset_id, data_id, user.id)
 
         # The index: the item's bucket and the dataset's root, which names the
         # item, go by their derived ids (the memory delete above does not reach

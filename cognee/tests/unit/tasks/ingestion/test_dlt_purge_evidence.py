@@ -1,4 +1,5 @@
-"""A purged dlt source loses its edge evidence after its authorized graph delete."""
+"""A purged dlt source loses its edge evidence after its authorized graph delete
+and after the sessions that used its elements are invalidated."""
 
 import importlib
 from types import SimpleNamespace
@@ -21,13 +22,13 @@ def _patch(monkeypatch, order, graph_error=None):
         order.append(("graph", data_id))
         if graph_error:
             raise graph_error
-        return SimpleNamespace(node_ids=[], edge_ids=[])
+        return SimpleNamespace(node_ids=["n1"], edge_ids=[])
 
     async def _delete_evidence(dataset_id, data_id):
         order.append(("evidence", data_id))
 
-    async def _invalidate(*args, **kwargs):
-        return None
+    async def _invalidate(dataset_id, node_ids, edge_ids, user_id):
+        order.append(("sessions", node_ids))
 
     # The package re-exports the function under the module's name, so patch the module.
     graph_module = importlib.import_module(
@@ -44,14 +45,14 @@ def _patch(monkeypatch, order, graph_error=None):
 
 
 @pytest.mark.asyncio
-async def test_evidence_of_a_purged_source_is_deleted_after_its_graph(monkeypatch):
+async def test_evidence_of_a_purged_source_is_deleted_after_its_graph_and_sessions(monkeypatch):
     order = []
     _patch(monkeypatch, order)
     doc = DltSourceDocument.model_construct(id=uuid4())
 
     await purge_stale_dlt_source_artifacts([doc], ctx=_ctx())
 
-    assert order == [("graph", doc.id), ("evidence", doc.id)]
+    assert order == [("graph", doc.id), ("sessions", ["n1"]), ("evidence", doc.id)]
 
 
 @pytest.mark.asyncio
@@ -65,3 +66,23 @@ async def test_a_refused_graph_delete_leaves_the_evidence(monkeypatch):
         await purge_stale_dlt_source_artifacts([doc], ctx=_ctx())
 
     assert order == [("graph", doc.id)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_evidence_delete_still_invalidates_the_sessions(monkeypatch):
+    """A retry's graph delete finds nothing, so only this run has the ids."""
+    order = []
+    _patch(monkeypatch, order)
+
+    async def _failing_evidence(dataset_id, data_id):
+        raise OSError("relational store unreachable")
+
+    monkeypatch.setattr(
+        "cognee.modules.provenance.edge_evidence.delete_edge_evidence", _failing_evidence
+    )
+    doc = DltSourceDocument.model_construct(id=uuid4())
+
+    with pytest.raises(OSError):
+        await purge_stale_dlt_source_artifacts([doc], ctx=_ctx())
+
+    assert order == [("graph", doc.id), ("sessions", ["n1"])]

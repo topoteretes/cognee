@@ -21,11 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.modules.data.methods.get_existing_data_ids import id_batches
-from cognee.shared.logging_utils import get_logger
 
 from .models import ProvenanceEdgeEvidence
-
-logger = get_logger("provenance.cleanup")
 
 
 def evidence_delete_statement(dataset_id: UUID, data_id: UUID | None = None):

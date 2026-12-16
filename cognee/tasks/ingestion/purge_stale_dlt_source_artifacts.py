@@ -52,9 +52,6 @@ async def purge_stale_dlt_source_artifacts(
         # fresh, which is worse than a failed run. Reprocessing a changed DLT
         # source therefore requires delete permission on the dataset.
         deleted_elements = await delete_data_nodes_and_edges(ctx.dataset.id, doc.id, ctx.user.id)
-        # After the authorized graph delete. The Data row stays, so evidence lookups
-        # would still cite the purged chunks; a retry purges by data id again.
-        await delete_edge_evidence(ctx.dataset.id, doc.id)
         # Session answers that used the purged elements would replay the stale
         # content after the re-emission (the "revise" contamination of COG-5835);
         # invalidate them best-effort.
@@ -73,6 +70,10 @@ async def purge_stale_dlt_source_artifacts(
             logger.warning(
                 "Session invalidation after DLT purge failed (non-fatal): %s", error, exc_info=True
             )
+        # After the authorized graph delete and the invalidation, which uses the ids
+        # only this delete returns. The Data row stays, so evidence lookups would
+        # still cite the purged chunks; a retry purges by data id again.
+        await delete_edge_evidence(ctx.dataset.id, doc.id)
         logger.info(
             "Purged prior derived artifacts of DLT source data item %s before re-emission.",
             doc.id,

@@ -7,7 +7,7 @@ from urllib.parse import unquote
 from uuid import UUID
 
 from sqlalchemy import MetaData, NullPool, Table, delete, event, func, inspect, or_, select, text
-from sqlalchemy.exc import NoResultFound, SQLAlchemyError
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import joinedload
 
@@ -413,23 +413,15 @@ class SQLAlchemyAdapter:
             original_data_location = data_entity.original_data_location
 
             await session.execute(delete(Data).where(Data.id == data_id))
-            await session.commit()
-
-        # Edge-evidence rows have no foreign key to Data, so they are swept here.
-        # The Data row is already gone and lookups inner-join it, so a failed sweep
-        # leaves unread rows: it must not fail the delete.
-        from cognee.modules.provenance.edge_evidence.cleanup import delete_edge_evidence
-
-        try:
-            await delete_edge_evidence(dataset_id, data_id)
-        except SQLAlchemyError as error:
-            logger.warning(
-                "Unable to remove edge evidence for dataset %s data %s: %s",
-                dataset_id,
-                data_id,
-                error,
-                exc_info=True,
+            # Edge-evidence rows have no foreign key to Data, so they go in the same
+            # transaction: a failed sweep rolls the Data delete back and the delete
+            # can be retried, instead of leaving rows a later review would cite.
+            from cognee.modules.provenance.edge_evidence.cleanup import (
+                evidence_delete_statement,
             )
+
+            await session.execute(evidence_delete_statement(dataset_id, data_id))
+            await session.commit()
 
         # Storage cleanup runs after the commit so the reference count reflects
         # the deletion. Both the derived text (raw_data_location) and the
