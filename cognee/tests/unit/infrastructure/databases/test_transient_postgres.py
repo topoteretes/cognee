@@ -1,9 +1,11 @@
 import asyncio
 import errno
+import socket
 from unittest.mock import AsyncMock
 
 import pytest
 
+from cognee.infrastructure.databases.exceptions import EmbeddingException
 from cognee.infrastructure.databases.postgres import transient
 from cognee.modules.graph.cognee_graph.CogneeGraph import CogneeGraph
 from cognee.modules.retrieval.utils.brute_force_triplet_search import get_memory_fragment
@@ -84,3 +86,48 @@ async def test_unavailable_graph_is_not_reported_as_empty(monkeypatch, neighborh
             relevant_ids_to_filter=["seed"] if neighborhood else None,
         )
     assert project.await_count == 3
+
+
+class DriverError(Exception):
+    def __init__(self, message="", sqlstate=None):
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+def _through_driver(error):
+    from sqlalchemy.exc import DBAPIError
+
+    return DBAPIError(None, None, error)
+
+
+@pytest.mark.parametrize(
+    ("error", "transient_error"),
+    [
+        (DriverError(sqlstate="08006"), True),
+        (DriverError(sqlstate="57P03"), True),
+        (DriverError("authentication timed out", sqlstate="08P01"), True),
+        (DriverError("protocol violation", sqlstate="08P01"), False),
+        (DriverError("authentication timed out", sqlstate="28000"), False),
+        (DriverError(sqlstate="23505"), False),
+        (_through_driver(socket.gaierror(socket.EAI_AGAIN, "try again")), True),
+        (_through_driver(socket.gaierror(socket.EAI_NONAME, "unknown host")), False),
+        (_through_driver(OSError(errno.ECONNREFUSED, "refused")), True),
+        (_through_driver(OSError(errno.ENOENT, "missing")), False),
+        (socket.gaierror(socket.EAI_AGAIN, "try again"), False),
+        (ValueError("invalid query"), False),
+    ],
+)
+def test_only_connection_failures_are_transient(error, transient_error):
+    assert transient.is_transient_postgres_error(error) is transient_error
+
+
+@pytest.mark.asyncio
+async def test_a_failed_embedding_is_never_replayed():
+    # Replaying would send, and bill, the same embedding request again.
+    error = EmbeddingException("provider failed")
+    error.__cause__ = DriverError(sqlstate="08006")
+    assert transient.is_transient_postgres_error(error) is False
+    operation = AsyncMock(side_effect=error)
+    with pytest.raises(EmbeddingException):
+        await transient.retry_postgres(operation)
+    operation.assert_awaited_once()
