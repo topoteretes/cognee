@@ -1322,6 +1322,33 @@ def test_sync_creator_does_not_wait_for_a_close_on_a_closed_loop(monkeypatch):
     assert "k" not in cache._closing
 
 
+def test_a_pending_close_may_be_resolved_by_more_than_one_waiter(monkeypatch):
+    """Lookups in different threads can find the same abandoned close and each
+    resolve it. Whichever comes second must proceed, not raise
+    ``InvalidStateError``."""
+    cache = ClosingLRUCache(maxsize=8)
+    pending = cache._register_pending_close("k")
+
+    # A resolver that asks ``done()`` first is overtaken right after asking:
+    # the other waiter resolves the close before this one does.
+    real_done = pending.done
+
+    def unresolved_until_the_other_waiter_resolves():
+        was_done = real_done()
+        if not was_done:
+            pending.set_result(None)
+        return was_done
+
+    monkeypatch.setattr(pending, "done", unresolved_until_the_other_waiter_resolves)
+
+    cache._resolve_pending_close("k", pending)
+    # And a waiter that arrives once the close is resolved.
+    cache._resolve_pending_close("k", pending)
+
+    assert pending.result(timeout=0) is None
+    assert "k" not in cache._closing
+
+
 # -- Exception surfacing: unexpected failures must never be silent -----------
 
 _CACHE_LOGGER = "cognee.infrastructure.databases.utils.closing_lru_cache"

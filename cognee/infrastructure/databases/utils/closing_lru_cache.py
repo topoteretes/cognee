@@ -531,8 +531,13 @@ class ClosingLRUCache:
         self._drop_pending_close(key, pending)
         # Resolve outside the lock: done-callbacks run synchronously in the
         # resolving thread and may re-enter the cache.
-        if not pending.done():
+        try:
             pending.set_result(None)
+        except concurrent.futures.InvalidStateError:
+            # Already resolved. Several waiters can resolve one abandoned
+            # close (``_resolve_if_close_abandoned``); ``set_result`` lets
+            # only the first through, and the others have nothing left to do.
+            pass
 
     def _drop_pending_close(self, key, pending) -> None:
         """Forget a pending close without resolving it. Used on bounded-wait
