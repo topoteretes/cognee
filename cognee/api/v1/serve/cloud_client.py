@@ -376,6 +376,8 @@ class CloudClient:
             payload["code_query"] = kwargs["code_query"]
         if kwargs.get("max_routed_datasets") is not None:
             payload["max_routed_datasets"] = kwargs["max_routed_datasets"]
+        if kwargs.get("retriever_specific_config") is not None:
+            payload["retriever_specific_config"] = kwargs["retriever_specific_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/recall",
@@ -407,6 +409,8 @@ class CloudClient:
             payload["review_conflicts"] = kwargs["review_conflicts"]
         if kwargs.get("feedback_alpha") is not None:
             payload["feedback_alpha"] = kwargs["feedback_alpha"]
+        if kwargs.get("checkout"):
+            payload["checkout"] = kwargs["checkout"]
         # Deprecated custom tasks (SDK-1115): the /improve DTO takes registry task
         # names, a data string and node_name. Task objects and the other scoping
         # options cannot cross the wire, so they fail loudly instead of the
@@ -962,6 +966,8 @@ class CloudClient:
             payload["codeQuery"] = kwargs["code_query"]
         if kwargs.get("max_routed_datasets") is not None:
             payload["maxRoutedDatasets"] = kwargs["max_routed_datasets"]
+        if kwargs.get("retriever_specific_config") is not None:
+            payload["retrieverSpecificConfig"] = kwargs["retriever_specific_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/search",

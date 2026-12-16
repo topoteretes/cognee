@@ -79,6 +79,7 @@ from cognee.modules.users.models import User
 from cognee.shared.async_utils import gather_with_concurrency_limit
 from cognee.shared.logging_utils import get_logger
 
+from .lesson_gate import GATE_PASSED, LessonGate, judge_statement
 from .lesson_store import (
     LessonDocument,
     find_lessons_by_state_key,
@@ -93,6 +94,7 @@ from .models import (
     CODING_WRITER_STYLE_LINE,
     CURATOR_BLOCKS_PER_BATCH,
     CURATOR_CONCURRENCY,
+    GATE_WRITER_STYLE_LINE,
     GLOSSARY_ENTITIES_PER_LESSON,
     MAX_CANDIDATE_CHARS,
     MAX_QA_ANSWER_CHARS,
@@ -118,7 +120,14 @@ class DistillationCallsFailedError(RuntimeError):
 
     Entries of completed curator batches are sealed; entries of failed batches are
     left for the next run. Lessons lost to failed writer calls are not retried.
+    ``stored`` and ``rejected`` report the lessons of the calls that survived, as on
+    ``DistillationResult``.
     """
+
+    def __init__(self, message: str, stored: list[dict], rejected: list[dict]):
+        super().__init__(message)
+        self.stored = stored
+        self.rejected = rejected
 
 
 @dataclass
@@ -148,8 +157,11 @@ CODING_PROMPT_DIR = "coding"
 STATE_KEY_RE = re.compile(r"^\s*\[state-key:\s*([^\]]+?)\s*\]\s*")
 
 
-def distillation_prompt_file(name: str, coding: bool) -> str:
-    """The prompt file for the mode: the coding copy lives under ``prompts/coding/``."""
+def distillation_prompt_file(name: str, coding: bool, gate: bool = False) -> str:
+    """The prompt file for the mode: the coding copy lives under ``prompts/coding/``,
+    and a run under the quality gate reads the gate's copy of it."""
+    if gate:
+        name = name.replace("_system.txt", "_gate_system.txt")
     return f"{CODING_PROMPT_DIR}/{name}" if coding else name
 
 
@@ -188,6 +200,8 @@ class SessionDistillationScope:
         status: str,
         documents: list[str] | None = None,
         uncurated_entries: int = 0,
+        stored: list[dict] | None = None,
+        rejected: list[dict] | None = None,
     ) -> DistillationResult:
         return DistillationResult(
             session_id=self.session_id,
@@ -195,6 +209,8 @@ class SessionDistillationScope:
             status=status,
             documents=documents or [],
             uncurated_entries=uncurated_entries,
+            stored=stored or [],
+            rejected=rejected or [],
         )
 
 
@@ -472,8 +488,10 @@ def _pinned_curator_batches(
     return batches
 
 
-async def curate_batch(batch_text: str, *, coding: bool = False) -> list[ProposedLesson] | None:
-    """One curator call over one batch slice.
+async def curate_batch(
+    batch_text: str, *, coding: bool = False, gate: bool = False
+) -> list[ProposedLesson] | None:
+    """One curator call over one batch slice; ``gate`` selects the quality gate's prompt.
 
     ``None`` means the call FAILED (missing prompt, LLM error) — distinct from
     ``[]``, the curator deciding nothing in the batch is durable. The caller
@@ -481,7 +499,7 @@ async def curate_batch(batch_text: str, *, coding: bool = False) -> list[Propose
     exhausted LLM budget is raised, not swallowed: every later call would fail
     the same way, and improve stops the run on it.
     """
-    prompt_file = distillation_prompt_file(CURATOR_PROMPT_FILE, coding)
+    prompt_file = distillation_prompt_file(CURATOR_PROMPT_FILE, coding, gate)
     system_prompt = read_query_prompt(prompt_file)
     if not system_prompt:
         logger.warning("Distillation curator prompt not found: %s", prompt_file)
@@ -631,6 +649,7 @@ async def propose_lessons(
     context_entries: list[SessionContextEntry],
     *,
     coding: bool = False,
+    gate: bool = False,
 ) -> CuratorRun:
     """Pack session inputs into curator batches, then flatten proposed lessons.
 
@@ -651,7 +670,7 @@ async def propose_lessons(
         if budget_exhausted:
             return None
         try:
-            return await curate_batch(batch.text, coding=coding)
+            return await curate_batch(batch.text, coding=coding, gate=gate)
         except LLMPaymentRequiredError:
             budget_exhausted = True
             return None
@@ -758,6 +777,7 @@ def build_writer_input(
     glossary: list[str],
     *,
     coding: bool = False,
+    gate: bool = False,
 ) -> str:
     sections = [f"PROPOSED LESSON:\n{lesson.working_statement}"]
     state_key = getattr(lesson, "state_key", "") if coding else ""
@@ -778,7 +798,7 @@ def build_writer_input(
     if glossary:
         sections.append("ENTITY GLOSSARY:\n" + "\n".join(f"- {name}" for name in glossary))
     if coding:
-        sections.append(CODING_WRITER_STYLE_LINE)
+        sections.append(GATE_WRITER_STYLE_LINE if gate else CODING_WRITER_STYLE_LINE)
     return "\n\n".join(sections)
 
 
@@ -789,20 +809,24 @@ async def write_or_reject(
     glossary: list[str],
     *,
     coding: bool = False,
+    gate: bool = False,
 ) -> WrittenLesson | None:
-    """One writer/rejecter call for one proposed lesson.
+    """One writer/rejecter call for one proposed lesson; ``gate`` selects the quality
+    gate's prompt, which also judges its second part.
 
     ``None`` means the call FAILED (missing prompt, LLM error); a rejection is
     a ``WrittenLesson`` with ``accept=False``. The caller counts failures so a
     writer outage is never mistaken for "every lesson rejected".
     """
-    prompt_file = distillation_prompt_file(WRITER_PROMPT_FILE, coding)
+    prompt_file = distillation_prompt_file(WRITER_PROMPT_FILE, coding, gate)
     system_prompt = read_query_prompt(prompt_file)
     if not system_prompt:
         logger.warning("Distillation writer prompt not found: %s", prompt_file)
         return None
 
-    text_input = build_writer_input(lesson, members, prior_lessons, glossary, coding=coding)
+    text_input = build_writer_input(
+        lesson, members, prior_lessons, glossary, coding=coding, gate=gate
+    )
     try:
         return await LLMGateway.acreate_structured_output(
             text_input=text_input,
@@ -930,6 +954,26 @@ def lesson_turn_context(members: list[SessionContextEntry], qa_rows: list[dict])
     return parse_qa_context(newest.get("context") if newest else "")
 
 
+def lesson_qa_ids(members: list[SessionContextEntry], qa_rows: list[dict]) -> list[str]:
+    """The ids of the turns the lesson's members name as their source, oldest first,
+    each once.
+
+    Only the turns the members name count (``source_qa_ids``): a lesson whose members
+    name none has no recorded source, and the list is empty. ``entry_turns`` is not
+    used here, because it falls back to the session's newest turn, which is right for
+    the writer's context and wrong for a source.
+    """
+    rows_by_id = {str(row.get("qa_id") or ""): row for row in qa_rows}
+    rows = [
+        rows_by_id[qa_id]
+        for member in members
+        for qa_id in member.source_qa_ids
+        if qa_id and qa_id in rows_by_id
+    ]
+    rows.sort(key=lambda row: row.get("time") or "")
+    return list(dict.fromkeys(str(row["qa_id"]) for row in rows))
+
+
 async def evaluate_proposed_lesson(
     vector_engine,
     lesson: ProposedLesson,
@@ -937,7 +981,18 @@ async def evaluate_proposed_lesson(
     *,
     coding: bool = False,
     qa_rows: list[dict] | None = None,
+    gate: LessonGate | None = None,
+    session_id: str = "",
 ) -> WrittenLesson | None:
+    """The writer's decision on one proposed lesson, with what the run knows attached.
+
+    In coding mode the lesson gets the context and ids of its turns. Under the quality
+    gate an accepted lesson is also put through the gate's first part, with the
+    session and its turns as its source. A statement the writer did not write (the
+    curator's working statement that ``keep_state_key_update`` restores) is put
+    through the gate's second part too (``judge_statement``), which the writer call
+    covers for every other lesson.
+    """
     members = [
         entries_by_id[entry_id] for entry_id in lesson.member_entry_ids if entry_id in entries_by_id
     ]
@@ -956,10 +1011,23 @@ async def evaluate_proposed_lesson(
             query_text=lesson.working_statement,
         ),
     )
-    written = await write_or_reject(lesson, members, prior_lessons, glossary, coding=coding)
+    written = await write_or_reject(
+        lesson, members, prior_lessons, glossary, coding=coding, gate=gate is not None
+    )
     if coding and isinstance(written, CodingWrittenLesson):
-        written = apply_evidence_rules(keep_state_key_update(lesson, written, members), members)
-        return written.with_turn_context(lesson_turn_context(members, qa_rows or []))
+        kept = keep_state_key_update(lesson, written, members)
+        restored = kept is not written
+        written = apply_evidence_rules(kept, members)
+        qa_ids = lesson_qa_ids(members, qa_rows or [])
+        written = written.with_turn_context(lesson_turn_context(members, qa_rows or []), qa_ids)
+        if gate is not None and written.accept and written.statement.strip():
+            check = await gate.check_statement(
+                written.statement, has_source=bool(session_id and qa_ids)
+            )
+            reason = check.reason
+            if reason is None and restored:
+                reason = await judge_statement(written.statement)
+            written = written.with_gate_check(reason, check.stamps)
     return written
 
 
@@ -970,11 +1038,16 @@ async def accept_proposed_lessons(
     *,
     coding: bool = False,
     qa_rows: list[dict] | None = None,
+    gate: LessonGate | None = None,
+    rejected: list[dict] | None = None,
 ) -> tuple[list[WrittenLesson], int]:
     """Returns ``(accepted lessons, failed writer calls)`` — see write_or_reject.
 
     In coding mode ``qa_rows`` are the turns the entries were learned in; each
     accepted lesson gets the context of its turn (``CodingWrittenLesson.turn_context``).
+    With ``gate`` a lesson the writer accepted must also pass the quality gate's first
+    part. Every lesson the writer or the gate rejected is appended to ``rejected`` as
+    ``{"statement", "reason"}``.
     Raises ``LLMPaymentRequiredError`` once a writer call reports an exhausted
     budget; the remaining calls are skipped, not made.
     """
@@ -987,7 +1060,13 @@ async def accept_proposed_lessons(
             return None
         try:
             return await evaluate_proposed_lesson(
-                vector_engine, lesson, entries_by_id, coding=coding, qa_rows=qa_rows
+                vector_engine,
+                lesson,
+                entries_by_id,
+                coding=coding,
+                qa_rows=qa_rows,
+                gate=gate,
+                session_id=scope.session_id,
             )
         except LLMPaymentRequiredError:
             budget_exhausted = True
@@ -1005,11 +1084,21 @@ async def accept_proposed_lessons(
             f"session {scope.session_id}: LLM budget exhausted while writing lessons"
         )
 
-    accepted = [
-        lesson
-        for lesson in decisions
-        if lesson is not None and lesson.accept and lesson.statement.strip()
-    ]
+    accepted = []
+    for proposal, lesson in zip(proposed, decisions, strict=True):
+        if lesson is None:
+            continue
+        gate_reason = getattr(lesson, "gate_reason", None)
+        if lesson.accept and lesson.statement.strip() and not gate_reason:
+            accepted.append(lesson)
+        elif rejected is not None and (gate_reason or not lesson.accept):
+            rejected.append(
+                {
+                    "statement": lesson.statement.strip()
+                    or strip_state_key(proposal.working_statement),
+                    "reason": gate_reason or lesson.reason,
+                }
+            )
     failed_calls = sum(1 for lesson in decisions if lesson is None)
     return accepted, failed_calls
 
@@ -1057,7 +1146,11 @@ def lesson_metadata(
         "git_branch": str(qa_context.get("branch") or ""),
         "files": mentioned_files(lesson.statement),
         "project_node_sets": list(project_node_sets(node_set or [])),
+        "qa_ids": list(lesson.qa_ids),
     }
+    if lesson.gate_checked:
+        metadata["gate_status"] = GATE_PASSED
+        metadata["stamps"] = list(lesson.stamps)
     if seen is not None:
         metadata["seen_sessions"] = list(seen)
         metadata["seen_in_sessions"] = len(seen)
@@ -1109,6 +1202,7 @@ async def build_coding_lesson_documents(
                 text=text,
                 metadata=lesson_metadata(lesson, scope, lesson.turn_context, seen, node_set),
                 data_id=lesson_data_id(scope.dataset.id, text),
+                statement=lesson.statement.strip(),
             )
         )
     return documents
@@ -1130,8 +1224,12 @@ async def publish_distilled_lessons(
     accepted: list[WrittenLesson],
     *,
     coding: bool = False,
+    stored: list[dict] | None = None,
 ) -> list[str]:
     """Store the accepted lessons as documents.
+
+    Each coding lesson that is added is appended to ``stored`` as ``{"data_id",
+    "statement", "lesson_type"}``.
 
     Coding lessons are added as ``DataItem``s with their metadata and a deterministic
     id, and once they are in the graph the lessons of the same project scope with one
@@ -1173,6 +1271,15 @@ async def publish_distilled_lessons(
         for lesson in lessons
     ]
     await add(items, dataset_id=scope.dataset.id, user=scope.user, node_set=node_set)
+    if stored is not None:
+        stored.extend(
+            {
+                "data_id": str(lesson.data_id),
+                "statement": lesson.statement,
+                "lesson_type": lesson.metadata["lesson_type"],
+            }
+            for lesson in lessons
+        )
     hook_error: AfterRunHookError | None = None
     try:
         await cognify(datasets=[scope.dataset.id], user=scope.user)
@@ -1231,6 +1338,7 @@ async def distill_session(
     dataset: str | UUID,
     user: User | None = None,
     max_batches: int | None = None,
+    gate: LessonGate | None = None,
 ) -> DistillationResult:
     """Distill one finished session's distillable learnings into its dataset's knowledge graph.
 
@@ -1244,7 +1352,15 @@ async def distill_session(
     Returns a ``DistillationResult`` whose ``status`` is ``no_gated_entries``,
     ``no_new_entries``, ``no_proposed_lessons``, ``no_accepted_lessons`` or
     ``completed`` (with the published ``documents``); ``uncurated_entries`` counts the
-    entries a batch cap sealed without curation. Raises ``DistillationCallsFailedError``
+    entries a batch cap sealed without curation. In coding mode ``stored`` and
+    ``rejected`` list the lessons the run stored and rejected, each rejection with its
+    reason.
+
+    ``gate`` is the quality gate of the project's checkout (``lesson_gate.open_gate``),
+    which a run over several sessions opens once. In coding mode the run is then held
+    to it: the curator and the writer ask for instructions, each lesson must pass the
+    gate's tests, and it is stored with the stamps of the code it names. Without a
+    gate the run is as before. Raises ``DistillationCallsFailedError``
     when curator or writer calls failed (after publishing what survived) and
     ``LLMPaymentRequiredError`` when the LLM budget ran out, sealing nothing.
 
@@ -1295,7 +1411,8 @@ async def distill_session(
             max_batches,
             uncurated,
         )
-    run = await propose_lessons(qa_rows, curated_entries, coding=coding)
+    gate = gate if coding else None
+    run = await propose_lessons(qa_rows, curated_entries, coding=coding, gate=gate is not None)
     if run.budget_exhausted:
         # Nothing was written for the completed batches either, and every later
         # call would fail the same way: seal nothing, let improve stop the run.
@@ -1311,9 +1428,17 @@ async def distill_session(
 
     accepted: list[WrittenLesson] = []
     writer_failures = 0
+    stored: list[dict] = []
+    rejected: list[dict] = []
     if run.proposed:
         accepted, writer_failures = await accept_proposed_lessons(
-            scope, run.proposed, curated_entries, coding=coding, qa_rows=qa_rows
+            scope,
+            run.proposed,
+            curated_entries,
+            coding=coding,
+            qa_rows=qa_rows,
+            gate=gate,
+            rejected=rejected if coding else None,
         )
 
     documents: list[str] = []
@@ -1323,7 +1448,9 @@ async def distill_session(
         # are date-free, so a re-run re-accepting the same lesson dedups in add()
         # instead of duplicating.
         try:
-            documents = await publish_distilled_lessons(scope, accepted, coding=coding)
+            documents = await publish_distilled_lessons(
+                scope, accepted, coding=coding, stored=stored
+            )
         except AfterRunHookError as error:
             # The lessons landed; only the step after their cognify failed. The
             # watermark still moves below, so the curator and writer calls are not
@@ -1348,7 +1475,9 @@ async def distill_session(
             f"session {scope.session_id}: {run.failed_batches} curator batch(es) and "
             f"{writer_failures} writer call(s) failed; {len(run.curated_entry_ids)} entries "
             f"of completed batches sealed, the rest left for the next run "
-            f"({len(accepted)} lesson document(s) from surviving calls were published)"
+            f"({len(accepted)} lesson document(s) from surviving calls were published)",
+            stored,
+            rejected,
         ) from hook_error
 
     await advance_distillation_watermark(scope, context_entries)
@@ -1358,10 +1487,18 @@ async def distill_session(
         raise DistillationCallsFailedError(
             f"session {scope.session_id}: {writer_failures} writer call(s) failed; every "
             f"curated entry sealed, the lost lessons are not retried "
-            f"({len(accepted)} lesson document(s) from surviving calls were published)"
+            f"({len(accepted)} lesson document(s) from surviving calls were published)",
+            stored,
+            rejected,
         ) from hook_error
     if hook_error is not None:
         raise hook_error
     if not accepted:
-        return scope.result("no_accepted_lessons", uncurated_entries=uncurated)
-    return scope.result("completed", documents=documents, uncurated_entries=uncurated)
+        return scope.result("no_accepted_lessons", uncurated_entries=uncurated, rejected=rejected)
+    return scope.result(
+        "completed",
+        documents=documents,
+        uncurated_entries=uncurated,
+        stored=stored,
+        rejected=rejected,
+    )

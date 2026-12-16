@@ -75,6 +75,25 @@ async def count_dataset_data(dataset_id: UUID) -> int:
         return result.scalar_one()
 
 
+async def count_datasets_data(dataset_ids: list[UUID]) -> dict[UUID, int]:
+    """Count the data rows of several datasets in one query; a dataset without rows maps to 0.
+
+    For callers that need many counts at once, where a ``count_dataset_data``
+    call per dataset would cost a round trip each.
+    """
+    db_engine = get_relational_engine()
+
+    async with db_engine.get_async_session() as session:
+        result = await session.execute(
+            select(Data.dataset_id, func.count())
+            .where(Data.dataset_id.in_(dataset_ids))
+            .group_by(Data.dataset_id)
+        )
+        counts = {dataset_id: count for dataset_id, count in result.all()}
+
+    return {dataset_id: counts.get(dataset_id, 0) for dataset_id in dataset_ids}
+
+
 def pending_data_condition(dataset_id: UUID, pipeline_name: str):
     """SQL equivalent of is_data_item_completed, including legacy/dict slots.
 

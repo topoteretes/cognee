@@ -361,7 +361,7 @@ async def apply_session_turn_analysis(
     previous_qa_id: str | None,
     served_ids: list[str],
 ) -> list[str]:
-    """Persist turn evidence, apply candidate updates, and bump helpful/harmful counters."""
+    """Persist turn evidence, bump helpful/harmful counters, and apply candidate updates."""
     # A rating is only evidence when there is a previous turn it can refer to.
     # It is persisted whenever the analysis produced one: the row is the
     # signal, and which consumers read it (personalization, feedback weights)
@@ -394,21 +394,22 @@ async def apply_session_turn_analysis(
             session_id=session_id,
         )
 
-        touched_ids = await apply_candidate_updates(
-            session_manager=session_manager,
-            user_id=user_id,
-            session_id=session_id,
-            source_id=feedback_entry.id,
-            candidates=candidates,
-        )
-
+        # Ratings first: they refer to entries served before this turn, and a candidate
+        # the cache does not store raises, which must not take the ratings with it.
         await apply_served_context_ratings(
             session_manager,
             user_id=user_id,
             session_id=session_id,
             ratings=ratings,
         )
-        return touched_ids
+
+        return await apply_candidate_updates(
+            session_manager=session_manager,
+            user_id=user_id,
+            session_id=session_id,
+            source_id=feedback_entry.id,
+            candidates=candidates,
+        )
     except Exception as e:
         logger.warning("Session turn: feedback application failed: %s", e, exc_info=True)
         return []
