@@ -318,3 +318,15 @@ async def test_a_remote_worker_skips_the_local_runtime_install(remote_env):
     ):
         await cognify_config_module.ensure_extractor_runtime("gliner_demo", config)
     run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_remote_worker_skips_the_local_transformers_check(remote_env):
+    """A local runtime an earlier release left behind is not used, so it is not checked."""
+    config = cognify_config_module.CognifyConfig()
+    with (
+        patch.object(install, "gliner_runtime_installed", return_value=True),
+        patch.object(install, "require_current_transformers") as check,
+    ):
+        await cognify_config_module.ensure_extractor_runtime("gliner_demo", config)
+    check.assert_not_called()

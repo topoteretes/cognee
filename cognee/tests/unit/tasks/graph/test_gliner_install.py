@@ -1,6 +1,7 @@
 """The GLiNER runtime install: torch (CPU build) only when missing, then the gliner extra."""
 
 import asyncio
+import importlib.metadata
 import logging
 import sys
 import tempfile
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from packaging.requirements import Requirement
 
 from cognee.modules.cognify import config as cognify_config_module
 from cognee.tasks.graph.gliner_demo import install
@@ -37,6 +39,73 @@ def test_the_real_gliner_extra_declares_torch():
     torch, rest = install.gliner_extra()
     assert torch.startswith("torch")
     assert any(requirement.startswith("gliner2") for requirement in rest)
+
+
+def test_the_real_gliner_extra_asks_for_transformers_5_23_on_python_3_11():
+    """torch 2.16 removed torch.jit.script, and transformers before 5.23 cannot import
+    DeBERTa-v2, the model's encoder, without it. Python 3.10 has no torch past 2.14."""
+    _, rest = install.gliner_extra()
+    transformers = [line for line in rest if Requirement(line).name == "transformers"]
+    if sys.version_info < (3, 11):
+        assert transformers == []
+        return
+    (line,) = transformers
+    assert not Requirement(line).specifier.contains("5.22.0")
+    assert Requirement(line).specifier.contains("5.23.0")
+
+
+REQUIRES_TRANSFORMERS = [*COGNEE_REQUIRES, 'transformers>=5.23; extra == "gliner"']
+
+
+def test_a_transformers_from_an_earlier_release_is_refused_with_the_extra_as_the_fix():
+    """An upgraded cognee next to the runtime an earlier release installed."""
+    with (
+        patch("importlib.metadata.requires", return_value=REQUIRES_TRANSFORMERS),
+        patch("importlib.metadata.version", return_value="4.57.6"),
+        pytest.raises(
+            install.GlinerInstallError, match="transformers 4.57.6 is installed"
+        ) as raised,
+    ):
+        install.require_current_transformers()
+    assert "needs transformers>=5.23" in str(raised.value)
+    assert raised.value.step == "outdated"
+    assert raised.value.remediation.startswith(
+        'Install cognee with the GLiNER extra: pip install "cognee[gliner]"'
+    )
+
+
+@pytest.mark.parametrize("installed", ["5.23.0", "5.27.1"])
+def test_a_transformers_inside_the_range_passes(installed):
+    with (
+        patch("importlib.metadata.requires", return_value=REQUIRES_TRANSFORMERS),
+        patch("importlib.metadata.version", return_value=installed),
+    ):
+        install.require_current_transformers()
+
+
+def test_transformers_is_not_checked_where_the_extra_names_none():
+    """Python 3.10: the extra has no transformers requirement, and 4.x is what works there."""
+    with (
+        patch("importlib.metadata.requires", return_value=COGNEE_REQUIRES),
+        patch("importlib.metadata.version", return_value="4.57.6"),
+    ):
+        install.require_current_transformers()
+
+
+def test_transformers_is_not_checked_when_cognee_runs_from_a_source_tree():
+    """No installed cognee distribution: there is no metadata to compare with."""
+    not_found = importlib.metadata.PackageNotFoundError("cognee")
+    with patch("importlib.metadata.requires", side_effect=not_found):
+        install.require_current_transformers()
+
+
+def test_transformers_is_not_checked_when_none_is_installed():
+    not_found = importlib.metadata.PackageNotFoundError("transformers")
+    with (
+        patch("importlib.metadata.requires", return_value=REQUIRES_TRANSFORMERS),
+        patch("importlib.metadata.version", side_effect=not_found),
+    ):
+        install.require_current_transformers()
 
 
 def test_an_incomplete_extra_raises_with_the_extra_as_the_fix():
@@ -317,10 +386,27 @@ def events(monkeypatch):
 async def test_ensure_is_a_no_op_for_the_llm_extractor_and_a_present_runtime(events):
     with patch.object(install, "install_gliner_runtime") as run:
         await cognify_config_module.ensure_extractor_runtime("llm", _config())
-        with patch.object(install, "gliner_runtime_installed", return_value=True):
+        with (
+            patch.object(install, "gliner_runtime_installed", return_value=True),
+            patch.object(install, "require_current_transformers"),
+        ):
             await cognify_config_module.ensure_extractor_runtime("gliner_demo", _config())
     run.assert_not_called()
     assert events == []
+
+
+@pytest.mark.asyncio
+async def test_ensure_refuses_a_present_runtime_with_an_outdated_transformers(events):
+    """Before the pipeline starts, not as an ImportError in the middle of a cognify."""
+    outdated = install.GlinerInstallError("transformers 4.57.6 is installed", "outdated")
+    with (
+        patch.object(install, "gliner_runtime_installed", return_value=True),
+        patch.object(install, "require_current_transformers", side_effect=outdated),
+        patch.object(install, "install_gliner_runtime") as run,
+        pytest.raises(install.GlinerInstallError, match="transformers 4.57.6"),
+    ):
+        await cognify_config_module.ensure_extractor_runtime("gliner_demo", _config())
+    run.assert_not_called()
 
 
 @pytest.mark.asyncio

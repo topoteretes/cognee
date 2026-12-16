@@ -78,7 +78,7 @@ class GlinerInstallError(CogneeConfigurationError):
     """The GLiNER runtime is missing and could not be installed automatically.
 
     ``step`` names where it failed (lock, metadata, installer, torch, gliner2,
-    verify) and ``installer`` which installer was chosen, for telemetry.
+    verify, outdated) and ``installer`` which installer was chosen, for telemetry.
     """
 
     def __init__(self, message: str, step: str, installer: str | None = None):
@@ -103,24 +103,59 @@ def gliner_runtime_installed() -> bool:
     return _installed("gliner2") and _installed("torch")
 
 
-def gliner_extra() -> tuple[str, list[str]]:
-    """The ``gliner`` extra from cognee's installed metadata: (torch requirement, the rest)."""
-    torch, rest = None, []
+def _extra_requirements() -> list[Requirement]:
+    """The ``gliner`` extra's requirements that apply to this environment."""
+    requirements = []
     for line in importlib.metadata.requires("cognee") or []:
         requirement = Requirement(line)
         marker = requirement.marker
         if marker and "extra" in str(marker) and marker.evaluate({"extra": GLINER_EXTRA}):
             requirement.marker = None
-            if requirement.name == "torch":
-                torch = str(requirement)
-            else:
-                rest.append(str(requirement))
+            requirements.append(requirement)
+    return requirements
+
+
+def gliner_extra() -> tuple[str, list[str]]:
+    """The ``gliner`` extra from cognee's installed metadata: (torch requirement, the rest)."""
+    torch, rest = None, []
+    for requirement in _extra_requirements():
+        if requirement.name == "torch":
+            torch = str(requirement)
+        else:
+            rest.append(str(requirement))
     if torch is None or not rest:
         raise GlinerInstallError(
             f"cognee's installed metadata has no complete `{GLINER_EXTRA}` extra.",
             "metadata",
         )
     return torch, rest
+
+
+def require_current_transformers() -> None:
+    """Raise when the installed transformers is outside the ``gliner`` extra's range.
+
+    A runtime installed by an earlier cognee release stays importable after cognee is
+    upgraded, while core's huggingface-hub and tokenizers ranges move on: that
+    transformers then refuses to import, and the model fails to load in the middle
+    of a cognify. An installed package is never replaced here, so the fix is the extra.
+    """
+    try:
+        requirements = _extra_requirements()
+    except importlib.metadata.PackageNotFoundError:
+        return  # cognee imported from a source tree: no metadata to compare with
+    for requirement in requirements:
+        if requirement.name != "transformers":
+            continue
+        try:
+            installed = importlib.metadata.version("transformers")
+        except importlib.metadata.PackageNotFoundError:
+            return
+        if not requirement.specifier.contains(installed, prereleases=True):
+            raise GlinerInstallError(
+                f"transformers {installed} is installed and this cognee release needs "
+                f"{requirement}; an installed package is never replaced.",
+                "outdated",
+            )
 
 
 def installed_pins() -> list[str]:
