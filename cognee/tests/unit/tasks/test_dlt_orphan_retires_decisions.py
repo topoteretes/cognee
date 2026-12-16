@@ -14,7 +14,7 @@ resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
 
 
 @contextmanager
-def _patches(dataset, orphan, retire, delete, invalidate, evidence=None):
+def _patches(dataset, orphan, retire, delete, invalidate, evidence=None, graph=None):
     @asynccontextmanager
     async def context(*args):
         yield
@@ -33,11 +33,11 @@ def _patches(dataset, orphan, retire, delete, invalidate, evidence=None):
         patch.object(
             importlib.import_module("cognee.modules.graph.methods.delete_data_nodes_and_edges"),
             "delete_data_nodes_and_edges",
-            new=AsyncMock(return_value=SimpleNamespace(node_ids={"n1"}, edge_ids={"e1"})),
+            new=graph or AsyncMock(return_value=SimpleNamespace(node_ids={"n1"}, edge_ids={"e1"})),
         ),
         patch("cognee.modules.conflicts.methods.retire_forgotten_decisions", new=retire),
         patch(
-            "cognee.modules.provenance.edge_evidence.delete_edge_evidence",
+            "cognee.modules.provenance.edge_evidence.delete_documents_evidence",
             new=evidence or AsyncMock(),
         ),
         patch.object(
@@ -154,22 +154,48 @@ async def test_orphan_cleanup_raises_when_the_tombstones_cannot_be_written():
 
 
 @pytest.mark.asyncio
-async def test_orphan_evidence_is_deleted_before_decisions_are_reread():
-    """The orphan's Data row keeps its evidence readable; review refuses evidence
-    citing the chunks the graph delete removed, which would fail every retry."""
+async def test_orphan_evidence_is_deleted_in_one_call_before_the_graph():
+    """Before the graph, so a failure leaves it for the retry's session invalidation;
+    before decisions are re-read, which refuse evidence citing a removed chunk."""
     dataset, user, orphan = _fixture()
     order = []
 
-    async def evidence(dataset_id, data_id):
-        order.append(("evidence", data_id))
+    async def evidence(dataset_id, data_ids):
+        order.append(("evidence", list(data_ids)))
+
+    async def graph(dataset_id, data_id, user_id):
+        order.append(("graph", data_id))
+        return SimpleNamespace(node_ids={"n1"}, edge_ids={"e1"})
 
     async def retire(retire_dataset, retire_user):
         order.append(("retire", None))
         return set()
 
     with _patches(
-        dataset, orphan, AsyncMock(side_effect=retire), AsyncMock(), AsyncMock(), evidence
+        dataset, orphan, AsyncMock(side_effect=retire), AsyncMock(), AsyncMock(), evidence, graph
     ):
         await _cleanup(user)
 
-    assert order == [("evidence", orphan.id), ("retire", None)]
+    assert order == [("evidence", [orphan.id]), ("graph", orphan.id), ("retire", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_orphan_evidence_delete_keeps_every_graph():
+    dataset, user, orphan = _fixture()
+    graph = AsyncMock()
+
+    with (
+        _patches(
+            dataset,
+            orphan,
+            AsyncMock(return_value=set()),
+            AsyncMock(),
+            AsyncMock(),
+            AsyncMock(side_effect=RuntimeError("relational down")),
+            graph,
+        ),
+        pytest.raises(RuntimeError, match="relational down"),
+    ):
+        await _cleanup(user)
+
+    graph.assert_not_called()

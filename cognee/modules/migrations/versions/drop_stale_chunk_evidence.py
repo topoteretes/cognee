@@ -16,7 +16,7 @@ nodes that are gone, and the previous release reads the table without them.
 
 from uuid import UUID
 
-from sqlalchemy import Uuid, and_, column, delete, exists, or_, select, table
+from sqlalchemy import Uuid, column, delete, exists, select, table, tuple_
 
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.shared.logging_utils import get_logger
@@ -27,6 +27,7 @@ _FROZEN_BATCH_SIZE = 500
 _frozen_evidence = table(
     "provenance_edge_evidence",
     column("dataset_id", Uuid),
+    column("data_id", Uuid),
     column("chunk_id", Uuid),
 )
 _frozen_dataset_database = table("dataset_database", column("dataset_id", Uuid))
@@ -50,44 +51,46 @@ async def migrate(context: MigrationContext) -> None:
     from cognee.infrastructure.databases.relational import get_relational_engine
 
     engine = get_relational_engine()
-    cited = (_frozen_evidence.c.dataset_id, _frozen_evidence.c.chunk_id)
+    # The columns of ix_prov_evidence_source, in its order, so every page is one range
+    # read of that index and the next page starts where it stopped.
+    cited = (
+        _frozen_evidence.c.dataset_id,
+        _frozen_evidence.c.data_id,
+        _frozen_evidence.c.chunk_id,
+    )
     deleted_rows = 0
     last = None
-    # One page of cited (dataset, chunk) pairs at a time, in key order: memory stays one
-    # page, and a page's stale rows are gone before the next is read, so an upgrade
-    # stopped half way keeps what it deleted and a rerun goes on from there.
+    # One page at a time: memory stays one page, and a page's stale rows are gone
+    # before the next is read, so an upgrade stopped half way keeps what it deleted
+    # and a rerun goes on from there.
     while True:
         # Read, then close: the graph is checked outside any relational transaction, so
         # no connection sits idle in one for the length of the graph reads.
         async with engine.get_async_session() as session:
             query = _scoped(select(*cited).distinct(), context.dataset_id)
             if last is not None:
-                query = query.where(
-                    or_(cited[0] > last[0], and_(cited[0] == last[0], cited[1] > last[1]))
-                )
+                query = query.where(tuple_(*cited) > tuple_(*last))
             page = (await session.execute(query.order_by(*cited).limit(_FROZEN_BATCH_SIZE))).all()
         if not page:
             break
-        last = page[-1]
+        last = tuple(page[-1])
 
         present = await _present_chunk_ids(
-            context.graph_engine, sorted({str(chunk_id) for _, chunk_id in page})
+            context.graph_engine, sorted({str(chunk_id) for _, _, chunk_id in page})
         )
-        missing_by_dataset: dict[UUID, list[UUID]] = {}
-        for dataset_id, chunk_id in page:
-            if str(chunk_id) not in present:
-                missing_by_dataset.setdefault(dataset_id, []).append(chunk_id)
-        if not missing_by_dataset:
+        missing = [row for row in page if str(row[2]) not in present]
+        if not missing:
             continue
-        # Deleted per dataset, so each delete scans one dataset's rows of
-        # ix_prov_evidence_source, not the whole table, also when one run covers every
-        # dataset.
+        by_document: dict[tuple[UUID, UUID], list[UUID]] = {}
+        for dataset_id, data_id, chunk_id in missing:
+            by_document.setdefault((dataset_id, data_id), []).append(chunk_id)
         async with engine.get_async_session() as session:
-            for dataset_id, missing in missing_by_dataset.items():
+            for (dataset_id, data_id), chunk_ids in by_document.items():
                 result = await session.execute(
                     delete(_frozen_evidence).where(
                         _frozen_evidence.c.dataset_id == dataset_id,
-                        _frozen_evidence.c.chunk_id.in_(missing),
+                        _frozen_evidence.c.data_id == data_id,
+                        _frozen_evidence.c.chunk_id.in_(chunk_ids),
                     )
                 )
                 deleted_rows += result.rowcount

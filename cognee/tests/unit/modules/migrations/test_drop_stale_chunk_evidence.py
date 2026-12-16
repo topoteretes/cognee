@@ -49,11 +49,11 @@ class _Graph:
         return [(node_id, {}) for node_id in ids if node_id in self.node_ids], []
 
 
-def _row(dataset_id, chunk_id):
+def _row(dataset_id, chunk_id, data_id=None):
     return ProvenanceEdgeEvidence(
         user_id=uuid4(),
         dataset_id=dataset_id,
-        data_id=uuid4(),
+        data_id=data_id or uuid4(),
         chunk_id=chunk_id,
         edge_id=uuid4(),
         source_node_id=uuid4(),
@@ -155,7 +155,7 @@ def test_each_delete_filters_on_the_dataset_also_in_global_mode(monkeypatch):
     deletes = [sql for sql in statements if sql.startswith("DELETE")]
     assert left == []
     assert len(deletes) == 2
-    assert all("dataset_id = " in sql for sql in deletes)
+    assert all("dataset_id = " in sql and "data_id = " in sql for sql in deletes)
 
 
 def test_the_log_counts_deleted_rows_and_names_the_scope(monkeypatch):
@@ -191,14 +191,45 @@ def test_a_global_run_keeps_the_evidence_of_datasets_with_their_own_graph(monkey
 
 def test_each_page_is_deleted_before_the_next_is_read(monkeypatch):
     """Memory stays one page, and an upgrade stopped half way keeps what it deleted."""
-    dataset = uuid4()
+    dataset, document = uuid4(), uuid4()
     chunks = [uuid4() for _ in range(migration._FROZEN_BATCH_SIZE + 1)]
     graph = _Graph([])
     log = []
     graph.log = log
+    rows = [_row(dataset, c, document) for c in chunks]
 
-    left = asyncio.run(_run(monkeypatch, [_row(dataset, c) for c in chunks], graph, dataset, log))
+    left = asyncio.run(_run(monkeypatch, rows, graph, dataset, log))
 
     steps = [entry.split()[0] for entry in log if entry.split()[0] in ("GRAPH", "DELETE")]
     assert left == []
     assert steps == ["GRAPH", "DELETE", "GRAPH", "DELETE"]
+
+
+def test_every_page_is_a_range_read_of_the_source_index(monkeypatch):
+    """A page that does not follow ix_prov_evidence_source sorts the rest of the
+    table again for every page: quadratic on the startup path."""
+    plans = []
+
+    def explain(conn, cursor, sql, params, context, many):
+        if sql.startswith("SELECT DISTINCT"):
+            plan = conn.connection.cursor()
+            plan.execute("EXPLAIN QUERY PLAN " + sql, params)
+            plans.append([row[3] for row in plan.fetchall()])
+
+    original = event.listen
+
+    def listen(target, name, fn, *args, **kwargs):
+        original(target, name, fn, *args, **kwargs)
+        if name == "before_cursor_execute":
+            original(target, name, explain)
+
+    monkeypatch.setattr(event, "listen", listen)
+    dataset = uuid4()
+    chunks = [uuid4() for _ in range(migration._FROZEN_BATCH_SIZE + 1)]
+
+    asyncio.run(_run(monkeypatch, [_row(dataset, c) for c in chunks], _Graph([]), dataset, []))
+
+    assert len(plans) == 3  # two full pages' worth and the empty read that ends it
+    for plan in plans:
+        assert any("ix_prov_evidence_source" in step for step in plan), plan
+        assert not any("TEMP B-TREE" in step for step in plan), plan

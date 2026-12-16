@@ -42,6 +42,15 @@ async def delete_edge_evidence(dataset_id: UUID, data_id: UUID | None = None) ->
         return result.rowcount or 0
 
 
+async def delete_documents_evidence(dataset_id: UUID, data_ids: list[UUID]) -> None:
+    """Remove the evidence rows of several documents of a dataset in one commit."""
+    statement = evidence_delete_statement(dataset_id)
+    async with get_relational_engine().get_async_session() as session:
+        for batch in id_batches(data_ids):
+            await session.execute(statement.where(ProvenanceEdgeEvidence.data_id.in_(batch)))
+        await session.commit()
+
+
 async def delete_chunk_evidence(dataset_id: UUID, data_id: UUID, chunk_ids: list[UUID]) -> None:
     """Remove only the retired chunks' evidence, including support for shared edges."""
     statement = evidence_delete_statement(dataset_id, data_id)

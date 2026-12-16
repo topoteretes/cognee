@@ -407,4 +407,50 @@ async def test_api_delete_data_deletes_evidence_before_rereading_decisions():
     ):
         await datasets_module.datasets.delete_data(dataset_id, data_id, user)
 
-    assert order == ["graph", "evidence", "retire"]
+    assert order == ["evidence", "graph", "retire"]
+
+
+async def test_api_delete_data_keeps_the_graph_when_the_evidence_delete_fails():
+    """A retry still finds the graph, so it gets the deleted elements its session
+    invalidation needs."""
+    dataset_id, data_id, user_id = uuid4(), uuid4(), uuid4()
+    user = SimpleNamespace(id=user_id)
+    dataset = SimpleNamespace(id=dataset_id, owner_id=uuid4())
+    data = SimpleNamespace(id=data_id, dataset_id=dataset_id)
+    order = []
+
+    async def graph_delete(*args):
+        order.append("graph")
+        return DeletedGraphElements()
+
+    async def evidence(*args):
+        order.append("evidence")
+        raise RuntimeError("relational down")
+
+    async def retire(*args):
+        order.append("retire")
+        return set()
+
+    with (
+        patch.object(datasets_module, "get_authorized_dataset", AsyncMock(return_value=dataset)),
+        patch.object(data_methods_module, "get_data", AsyncMock(return_value=data)),
+        patch.object(datasets_module, "has_data", AsyncMock(return_value=False)),
+        patch.object(
+            datasets_module,
+            "set_database_global_context_variables",
+            lambda *_args, **_kwargs: _context(),
+        ),
+        patch.object(datasets_module, "has_data_related_nodes", AsyncMock(return_value=True)),
+        patch.object(datasets_module, "delete_data_nodes_and_edges", graph_delete),
+        patch.object(datasets_module, "delete_edge_evidence", evidence),
+        patch.object(datasets_module, "retire_forgotten_decisions", retire),
+        patch.object(
+            datasets_module, "_invalidate_sessions_for_deleted_data_nonfatal", AsyncMock()
+        ),
+        patch.object(data_methods_module, "delete_data", AsyncMock()),
+        patch.object(data_methods_module, "delete_dataset", AsyncMock()),
+        pytest.raises(RuntimeError, match="relational down"),
+    ):
+        await datasets_module.datasets.delete_data(dataset_id, data_id, user)
+
+    assert order == ["evidence"]
