@@ -44,36 +44,52 @@ async def migrate(context: MigrationContext) -> None:
     from cognee.infrastructure.databases.relational import get_relational_engine
 
     engine = get_relational_engine()
+    # Read, then close: the graph is checked outside any relational transaction, so
+    # no connection sits idle in one for the length of the graph reads.
     async with engine.get_async_session() as session:
         cited = (
             await session.execute(
-                _scoped(select(_frozen_evidence.c.chunk_id).distinct(), context.dataset_id)
-            )
-        ).scalars()
-        cited = sorted(str(chunk_id) for chunk_id in cited)
-
-        missing: list[UUID] = []
-        for start in range(0, len(cited), _FROZEN_BATCH_SIZE):
-            batch = cited[start : start + _FROZEN_BATCH_SIZE]
-            present = await _present_chunk_ids(context.graph_engine, batch)
-            missing.extend(UUID(chunk_id) for chunk_id in batch if chunk_id not in present)
-
-        for start in range(0, len(missing), _FROZEN_BATCH_SIZE):
-            batch = missing[start : start + _FROZEN_BATCH_SIZE]
-            await session.execute(
                 _scoped(
-                    delete(_frozen_evidence).where(_frozen_evidence.c.chunk_id.in_(batch)),
+                    select(_frozen_evidence.c.dataset_id, _frozen_evidence.c.chunk_id).distinct(),
                     context.dataset_id,
                 )
             )
+        ).all()
+
+    chunk_ids = sorted({str(chunk_id) for _, chunk_id in cited})
+    present: set[str] = set()
+    for start in range(0, len(chunk_ids), _FROZEN_BATCH_SIZE):
+        present |= await _present_chunk_ids(
+            context.graph_engine, chunk_ids[start : start + _FROZEN_BATCH_SIZE]
+        )
+
+    missing_by_dataset: dict[UUID, list[UUID]] = {}
+    for dataset_id, chunk_id in cited:
+        if str(chunk_id) not in present:
+            missing_by_dataset.setdefault(dataset_id, []).append(chunk_id)
+    if not missing_by_dataset:
+        return
+
+    # Deleted per dataset, so the delete filters on the leading column of
+    # ix_prov_evidence_source also when one run covers every dataset.
+    async with engine.get_async_session() as session:
+        for dataset_id, missing in missing_by_dataset.items():
+            for start in range(0, len(missing), _FROZEN_BATCH_SIZE):
+                await session.execute(
+                    delete(_frozen_evidence).where(
+                        _frozen_evidence.c.dataset_id == dataset_id,
+                        _frozen_evidence.c.chunk_id.in_(
+                            missing[start : start + _FROZEN_BATCH_SIZE]
+                        ),
+                    )
+                )
         await session.commit()
 
-    if missing:
-        logger.info(
-            "Deleted the edge evidence of %d chunks no longer in the graph (dataset %s)",
-            len(missing),
-            context.dataset_id,
-        )
+    logger.info(
+        "Deleted the edge evidence of %d chunks no longer in the graph (dataset %s)",
+        len({chunk_id for missing in missing_by_dataset.values() for chunk_id in missing}),
+        context.dataset_id,
+    )
 
 
 async def downgrade(context: MigrationContext) -> None:

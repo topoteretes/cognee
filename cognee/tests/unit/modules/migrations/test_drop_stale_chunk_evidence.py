@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from cognee.modules.migrations.migration import MigrationContext
@@ -16,11 +16,16 @@ from cognee.modules.provenance.edge_evidence.models import ProvenanceEdgeEvidenc
 class _Relational:
     def __init__(self, engine):
         self._sessions = async_sessionmaker(engine, expire_on_commit=False)
+        self.open_sessions = 0
 
     @asynccontextmanager
     async def get_async_session(self):
-        async with self._sessions() as session:
-            yield session
+        self.open_sessions += 1
+        try:
+            async with self._sessions() as session:
+                yield session
+        finally:
+            self.open_sessions -= 1
 
 
 class _Graph:
@@ -28,11 +33,13 @@ class _Graph:
         self.node_ids = {str(node_id) for node_id in node_ids}
         self.fail = fail
         self.reads = []
+        self.relational = None
 
     async def get_filtered_graph_data(self, attribute_filters, *, include_edges=True):
         if self.fail:
             raise RuntimeError("graph not reachable")
         assert include_edges is False
+        assert self.relational.open_sessions == 0, "graph read inside a relational session"
         ids = attribute_filters[0]["id"]
         self.reads.append(ids)
         return [(node_id, {}) for node_id in ids if node_id in self.node_ids], []
@@ -51,11 +58,18 @@ def _row(dataset_id, chunk_id):
     )
 
 
-async def _run(monkeypatch, rows, graph, dataset_id):
+async def _run(monkeypatch, rows, graph, dataset_id, statements=None):
     engine = create_async_engine("sqlite+aiosqlite://")
+    if statements is not None:
+        event.listen(
+            engine.sync_engine,
+            "before_cursor_execute",
+            lambda conn, cursor, sql, params, context, many: statements.append(sql),
+        )
     async with engine.begin() as connection:
         await connection.run_sync(ProvenanceEdgeEvidence.__table__.create)
     relational = _Relational(engine)
+    graph.relational = relational
     async with relational.get_async_session() as session:
         session.add_all(rows)
         await session.commit()
@@ -118,3 +132,17 @@ def test_chunks_are_read_in_batches_and_an_empty_table_reads_nothing(monkeypatch
     empty = _Graph([])
     assert asyncio.run(_run(monkeypatch, [], empty, dataset)) == []
     assert empty.reads == []
+
+
+def test_each_delete_filters_on_the_dataset_also_in_global_mode(monkeypatch):
+    """ix_prov_evidence_source leads with dataset_id; a chunk_id-only delete scans."""
+    retired = uuid4()
+    rows = [_row(uuid4(), retired), _row(uuid4(), retired)]
+    statements = []
+
+    left = asyncio.run(_run(monkeypatch, rows, _Graph([]), None, statements))
+
+    deletes = [sql for sql in statements if sql.startswith("DELETE")]
+    assert left == []
+    assert len(deletes) == 2
+    assert all("dataset_id = " in sql for sql in deletes)
