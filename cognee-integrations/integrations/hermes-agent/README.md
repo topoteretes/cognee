@@ -248,8 +248,10 @@ A server that reports no version is used.
 
 **Without an LLM key**, cognee builds memory with local models: the GLiNER
 extractor for the graph and a local fastembed embedder
-(`perplexity-ai/pplx-embed-v1-0.6b`, about 0.7 GB; `BAAI/bge-small-en-v1.5` in
-earlier cognee releases). The
+(`perplexity-ai/pplx-embed-v1-0.6b`, about 0.7 GB; `BAAI/bge-small-en-v1.5`, 67 MB,
+before cognee 1.6.11). A keyless store built with bge-small is re-embedded with
+the new model once, when the upgraded server first starts, which takes longer on
+a large store. The
 first graph build installs CPU PyTorch and `gliner2` into the runtime (about
 800 MB more) and downloads the GLiNER model (about 750 MB); later builds take
 seconds. Recall then returns the stored text that matches rather than a
