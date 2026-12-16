@@ -91,14 +91,16 @@ def test_one_folder_continues_after_token_expiry_without_losing_rows_or_cursor(
     renew.assert_not_called()
     assert requests == []
 
-    def listing(*args):
+    def listing(*args, **kwargs):
         for index, metadata in enumerate(_files()):
             if index == 1:
                 clock.now += timedelta(hours=2)
             yield metadata
 
     monkeypatch.setattr(drive, "_list_files_in_scope", listing)
-    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args: "cursor-before-listing")
+    monkeypatch.setattr(
+        drive, "_get_start_page_token", lambda *args, **kwargs: "cursor-before-listing"
+    )
     state, stats = {}, {}
     rows = list(drive._iter_rows(service, _config(), state, stats))
 
@@ -123,13 +125,13 @@ def test_refresh_failure_is_an_auth_cut_and_keeps_partial_progress(
         refresh_access_token=renew if renewable else None,
     )
 
-    def listing(*args):
+    def listing(*args, **kwargs):
         yield _files()[0]
         clock.now += timedelta(hours=2)
         yield _files()[1]
 
     monkeypatch.setattr(drive, "_list_files_in_scope", listing)
-    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args: "not-committed")
+    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args, **kwargs: "not-committed")
     state, stats = {}, {}
     rows = list(drive._iter_rows(service, _config(), state, stats))
 
@@ -155,8 +157,8 @@ def test_an_expired_token_before_the_first_row_is_a_typed_auth_error(monkeypatch
     service = ingestion.build_service(
         "google_drive", "old-token", expires_at=clock.now - timedelta(seconds=1)
     )
-    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args: iter(_files()))
-    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args: "cursor")
+    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args, **kwargs: iter(_files()))
+    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args, **kwargs: "cursor")
     with pytest.raises(drive.DriveAuthError):
         list(drive._iter_rows(service, _config(), {}))
 
@@ -197,8 +199,8 @@ def test_a_host_that_returns_the_same_token_after_a_401_ends_the_run_as_auth(
         return httplib2.Response({"status": "401"}), b""
 
     service.http.http.request = always_rejected
-    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args: iter(_files()))
-    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args: "cursor")
+    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args, **kwargs: iter(_files()))
+    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args, **kwargs: "cursor")
     state, stats = {}, {}
     with pytest.raises(drive.DriveAuthError):
         list(drive._iter_rows(service, _config(), state, stats))
@@ -217,8 +219,8 @@ def test_401_without_refresh_material_stops_as_auth_instead_of_skipping_files(
         return httplib2.Response({"status": status}), b"document text"
 
     service.http.http.request = rejected_after_first_file
-    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args: iter(_files()))
-    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args: "cursor")
+    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args, **kwargs: iter(_files()))
+    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args, **kwargs: "cursor")
     state, stats = {}, {}
     rows = list(drive._iter_rows(service, _config(), state, stats))
     assert [row["id"] for row in rows] == ["f0"]
@@ -242,7 +244,7 @@ def test_auth_cut_and_resume_preserve_rows_through_a_real_dlt_pipeline(
         pipelines_dir=str(tmp_path / "pipelines"),
     )
 
-    def interrupted_listing(*args):
+    def interrupted_listing(*args, **kwargs):
         yield _files()[0]
         clock.now += timedelta(hours=2)
         yield from _files()[1:]
@@ -260,7 +262,7 @@ def test_auth_cut_and_resume_preserve_rows_through_a_real_dlt_pipeline(
     with pipeline.sql_client() as sql:
         assert sql.execute_sql("SELECT id FROM folder_rows") == [("f0",)]
 
-    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args: iter(_files()))
+    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args, **kwargs: iter(_files()))
 
     def resumed_source():
         return drive.google_drive_source(
