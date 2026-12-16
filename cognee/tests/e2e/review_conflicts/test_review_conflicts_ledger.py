@@ -273,3 +273,33 @@ async def test_memory_only_forget_that_cannot_delete_evidence_fails_instead_of_r
     )
     review = find_stage(result, "review_conflicts")
     assert review.status == "completed", review.error
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_document_whose_fact_backs_a_user_decision_completes(ledger_env):
+    """CLO-2078 review: the delete re-reads user decisions before the Data row goes, and
+    review refuses evidence citing a chunk the graph delete removed. A document sharing
+    the chosen fact with another one used to fail that delete and every retry."""
+    summary = await cognee.add(
+        DOCUMENTS["rh1 timer"] + " Session summary.",
+        dataset_name=DATASET,
+        node_set=["session_summaries"],
+    )
+    await cognify_conflicting_documents()
+    result = await cognee.improve(
+        dataset=DATASET, review_conflicts=True, build_global_context_index=False
+    )
+    review = find_stage(result, "review_conflicts")
+    assert review.status == "completed", review.error
+
+    [conflict] = await cognee.list_conflicts(summary.dataset_id)
+    chosen = next(fact for fact in conflict.facts if "4.4.0" in fact.text)
+    await cognee.resolve_conflict(
+        conflict.id, dataset_id=summary.dataset_id, selected_fact_id=chosen.id
+    )
+
+    receipt = await cognee.datasets.delete_data(summary.dataset_id, summary.data_ids[0])
+
+    assert receipt["status"] == "success"
+    [kept] = await cognee.list_conflicts(summary.dataset_id)
+    assert (kept.resolution_source, kept.selected_fact_id) == ("user", chosen.id)
