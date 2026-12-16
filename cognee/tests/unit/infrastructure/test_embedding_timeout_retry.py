@@ -12,6 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer as LocalServer
 from tenacity import stop_after_attempt, wait_none
 
+from cognee.exceptions.remediation import find_remediation
 from cognee.infrastructure.databases.exceptions import EmbeddingException
 from cognee.infrastructure.databases.vector.embeddings import retry_config
 from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine import (
@@ -46,6 +47,14 @@ def test_a_slow_endpoint_can_extend_its_read_timeout_without_changing_the_pool(m
     timeout = get_embedding_http_timeout()
     assert timeout.read == 180
     assert timeout.pool == 600
+
+
+def test_the_timeout_error_names_the_setting_and_its_value(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", "45")
+    message = retry_config.embedding_timeout_message(get_embedding_http_timeout())
+    assert "EMBEDDING_ATTEMPT_TIMEOUT=45s" in message
+    assert "600s" in message
+    assert find_remediation(message) is not None
 
 
 def _vectors():

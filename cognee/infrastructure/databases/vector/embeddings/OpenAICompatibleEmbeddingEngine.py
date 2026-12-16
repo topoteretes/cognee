@@ -51,6 +51,7 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
     embedding_retry_stop_condition,
+    embedding_timeout_message,
     get_embedding_http_timeout,
 )
 from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
@@ -135,10 +136,11 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
             base = base[: -len("/embeddings")]
         if not base.endswith("/v1"):
             base = base + "/v1"
+        self.http_timeout = get_embedding_http_timeout()
         self._client = AsyncOpenAI(
             api_key=self.api_key,
             base_url=base,
-            timeout=get_embedding_http_timeout(),
+            timeout=self.http_timeout,
             max_retries=0,
         )
 
@@ -288,9 +290,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                     "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,
                 )
-                raise EmbeddingException(
-                    "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
-                ) from error
+                raise EmbeddingException(embedding_timeout_message(self.http_timeout)) from error
 
             if isinstance(error, httpx.ConnectError):
                 logger.error(

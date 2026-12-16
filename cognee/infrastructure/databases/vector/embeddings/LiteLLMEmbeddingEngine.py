@@ -39,6 +39,7 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
     embedding_retry_stop_condition,
+    embedding_timeout_message,
     get_embedding_http_timeout,
 )
 from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
@@ -449,9 +450,7 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                 "Verify that the endpoint is reachable and correct.",
                 str(self.endpoint),
             )
-            raise EmbeddingException(
-                "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
-            ) from e
+            raise EmbeddingException(embedding_timeout_message(self.http_timeout)) from e
 
         except httpx.ConnectError as e:
             logger.error(

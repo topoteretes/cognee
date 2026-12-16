@@ -61,6 +61,15 @@ def get_embedding_http_timeout() -> httpx.Timeout:
     return httpx.Timeout(timeout, pool=EMBEDDING_POOL_TIMEOUT_SECONDS)
 
 
+def embedding_timeout_message(timeout: httpx.Timeout) -> str:
+    """Name the setting a slow endpoint needs, next to the connectivity check."""
+    return (
+        f"Embedding request timed out (no response within EMBEDDING_ATTEMPT_TIMEOUT="
+        f"{timeout.read:g}s, or no free connection within {timeout.pool:g}s). Check "
+        "EMBEDDING_ENDPOINT connectivity, or raise EMBEDDING_ATTEMPT_TIMEOUT for a slow endpoint."
+    )
+
+
 def is_missing_package_error(error: BaseException) -> bool:
     """Whether *error* failed on a package that is not installed.
 
