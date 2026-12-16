@@ -1206,6 +1206,7 @@ async def test_only_context_on_an_empty_graph_does_not_read_the_memory_status(
     assert status_reads == []
 
 
+@pytest.mark.asyncio
 async def test_only_context_multi_source_on_an_empty_graph_gets_no_marker(
     monkeypatch,
     api_recall_mod,
