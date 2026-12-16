@@ -100,8 +100,14 @@ def test_split_schema_and_table(qualified, expected):
 
 
 def _install_fake_sql_database(monkeypatch):
-    """Stub dlt so the connection-string helper can be tested without the extra."""
+    """Stub dlt and the engine so the connection-string helper can be tested
+    without the dlt extra or a database driver."""
     mock_sql = MagicMock(return_value=MagicMock(name="source"))
+    monkeypatch.setattr("sqlalchemy.create_engine", MagicMock(name="engine"))
+    # Resolving the runner's own hostname takes 35 seconds on macOS CI.
+    monkeypatch.setattr(
+        "cognee.tasks.ingestion.create_dlt_source._this_machine_addresses", frozenset
+    )
     fake_sql_database = ModuleType("dlt.sources.sql_database")
     fake_sql_database.sql_database = mock_sql
     monkeypatch.setitem(sys.modules, "dlt", ModuleType("dlt"))

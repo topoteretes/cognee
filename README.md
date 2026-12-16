@@ -57,22 +57,15 @@
   <a href="https://www.readme-i18n.com/topoteretes/cognee?lang=zh">中文</a>
   </p>
 
-<table align="center" width="100%">
-  <tr>
-    <!-- Column widths match the GIF shapes (3:1 and 16:9) so both render at the same height. -->
-    <td width="63%" valign="top" align="center">
-      <img src="assets/cognee-demo.gif" alt="Claude Code alone next to Claude Code with the Cognee plugin, answering the same prompt" width="100%" />
-      <br /><sub><b>1. With the Cognee plugin, Claude Code answers from memory instead of starting over</b></sub>
-    </td>
-    <td width="37%" valign="top" align="center">
-      <img src="assets/auto-ontology-demo.gif" alt="The Cognee graph before and after an auto-ontology change proposed in the ontology editor" width="100%" />
-      <br /><sub><b>2. Auto-ontology maps that memory; the plugin uses the map to fix the agent's behaviour</b></sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="assets/cognee-memory-demo.gif" alt="A Claude Code session where the Cognee plugin surfaces a colleague's conflicting change and a Queue rule from the ontology, followed by the ontology editor applying the change the plugin proposed" width="100%" />
+</p>
 </div>
 
-📄 Read the research: [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410) — Santi et al., 2026 · [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478) — Markovic et al., 2025
+**Research behind Cognee**
+
+- [Graph-free Retrieval with Graph-Modified Embeddings](https://arxiv.org/abs/2610.18410), Santi et al., 2026
+- [Optimizing the Interface Between Knowledge Graphs and LLMs for Complex Reasoning](https://arxiv.org/abs/2505.24478), Markovic et al., 2025
 
 ## When to use Cognee
 

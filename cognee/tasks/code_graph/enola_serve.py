@@ -2,11 +2,15 @@
 
 The hooks of the Cognee plugin ask enola about a checkout on every read and
 edit of a file. Each checkout has its own process, which answers from an index
-that it keeps in memory. Two routes reach this module:
+that it keeps in memory. Three routes reach this module:
 
 - ``POST /api/v1/enola/call`` passes one tool call to enola (``call_tool``).
 - ``POST /api/v1/enola/refresh`` asks for a new index of a checkout after an
   edit (``request_refresh``).
+- ``POST /api/v1/enola/refresh/status`` says which content of each given file
+  the index holds, and whether a refresh is under way (``index_state``). A
+  caller compares the SHA-256 of a file on disk with the one the index holds,
+  and so learns whether an answer already covers its latest edit.
 
 Nothing starts before the first call. The first question or refresh for a
 checkout starts its process and loads the checkout. A question waits for this
@@ -23,13 +27,18 @@ import asyncio
 import json
 import os
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
 
 from cognee.base_config import get_base_config
-from cognee.infrastructure.files.utils.local_path_safety import resolve_local_path
+from cognee.infrastructure.files.utils.local_path_safety import (
+    get_cognee_internal_roots,
+    is_within_roots,
+    resolve_local_path,
+)
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.code_graph.enola import (
     _SUBPROCESS_ENV_OVERRIDES,
@@ -64,6 +73,16 @@ class _Checkout:
     load_task: asyncio.Task | None = None
     refresh_requested: bool = False
     refresh_task: asyncio.Task | None = None
+    # The files (``_list_files``) the index was last built from. A new index brings a
+    # new dict.
+    indexed_files: dict[str, tuple[int, int]] | None = None
+    # When the build of that index started, in seconds since the epoch.
+    indexed_at: float | None = None
+    # The SHA-256 of each file in the index that enola answers from, by its path
+    # relative to the checkout. None until the first index is built.
+    file_hashes: dict[str, str] | None = None
+    # Why the last load or refresh failed. Cleared by the next one that succeeds.
+    last_error: str | None = None
 
 
 _checkouts: dict[Path, _Checkout] = {}
@@ -82,9 +101,45 @@ def _write_shared_file(file: Path, text: str) -> None:
         file.write_text(text)
 
 
+def _find_output_folder() -> Path:
+    """The folder that every enola process writes to (``--output-root``)."""
+    return Path(get_base_config().system_root_directory) / "enola_serve"
+
+
+def _find_snapshot_meta(path: Path) -> Path | None:
+    """Return the file in which enola describes the last snapshot of the checkout.
+
+    enola writes the snapshot of a checkout under the output folder, at the
+    checkout's absolute path without its root: ``/repo/x`` goes to
+    ``<output>/repo/x/.enola/``. Should a platform lay it out otherwise, the file
+    whose ``repo_path`` names the checkout is used.
+    """
+    folder = _find_output_folder()
+    expected = folder.joinpath(*path.parts[1:], ".enola", "snapshot.meta.json")
+    if expected.is_file():
+        return expected
+    for candidate in folder.rglob("snapshot.meta.json"):
+        try:
+            repo_path = json.loads(candidate.read_text()).get("repo_path", "")
+        except (OSError, ValueError):
+            continue
+        if repo_path and os.path.normcase(repo_path) == os.path.normcase(str(path)):
+            return candidate
+    return None
+
+
+def _read_file_hashes(path: Path) -> dict[str, str]:
+    """Read the SHA-256 of every file in the checkout's last snapshot, by relative path."""
+    meta_file = _find_snapshot_meta(path)
+    if meta_file is None:
+        raise EnolaUnavailableError(f"enola wrote no snapshot description for {path}.")
+    entries = json.loads(meta_file.read_text()).get("file_hashes") or []
+    return {entry["path"]: entry["hash"] for entry in entries if "path" in entry}
+
+
 async def _start_process(path: Path) -> _Process:
     """Start enola for this checkout and return when it listens."""
-    folder = Path(get_base_config().system_root_directory) / "enola_serve"
+    folder = _find_output_folder()
     folder.mkdir(parents=True, exist_ok=True)
     token_file = folder / "token"
     _write_shared_file(token_file, _TOKEN)
@@ -100,12 +155,16 @@ async def _start_process(path: Path) -> _Process:
     # Port 0 makes enola pick a free port. With a session timeout of one year,
     # a session ends only with the process.
     command += ["--http", "127.0.0.1:0", "--session-timeout", "8760h"]
-    subprocess = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=folder,
-        env={**os.environ, **_SUBPROCESS_ENV_OVERRIDES},
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        subprocess = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=folder,
+            env={**os.environ, **_SUBPROCESS_ENV_OVERRIDES},
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as error:
+        # Windows does not name the file that is missing.
+        raise OSError(f"enola serve did not start ({command[0]}): {error}") from error
     lines = []
     try:
         while True:
@@ -201,23 +260,81 @@ async def _call_tool_in_session(record: _Checkout, tool: str, arguments: dict) -
     return {"is_error": bool(result.get("isError")), "text": text}
 
 
-async def _load_checkout(record: _Checkout) -> None:
-    """Build the checkout's index. Start the process and open the session if they are missing."""
-    if record.process is None or record.process.subprocess.returncode is not None:
-        record.session_id = None
-        record.process = await _start_process(record.path)
-    # enola keeps a session until the process ends, so a load after a failed
-    # load uses the session again.
-    if record.session_id is None:
-        client = {"name": "cognee", "version": get_cognee_version()}
-        params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
-        await _send_rpc_message(record, "initialize", params)
-        await _send_rpc_message(record, "notifications/initialized", {})
+def _list_files(path: Path) -> dict[str, tuple[int, int]]:
+    """The checkout's files: the size and change time of each, by its path inside the
+    checkout (with ``/``, as enola writes it).
+
+    It reads no file content, so it is cheap enough to compute before a question.
+    """
+    from cognee.tasks.code_graph.code_repo import walk_repo_files
+
+    files, _skipped = walk_repo_files(path)
+    listed = {}
+    for file in files:
+        stat = file.stat()
+        listed[file.relative_to(path).as_posix()] = (stat.st_size, stat.st_mtime_ns)
+    return listed
+
+
+async def _generate_snapshot(record: _Checkout) -> dict:
+    """Build the checkout's index from its files and remember the files, the time and
+    the SHA-256 of each file that enola indexed (``index_state``).
+
+    The files are listed, and the time taken, before enola reads them, so an edit
+    made while the index is built still counts as a change afterwards. A build
+    that finds the same content still moves the time, although enola keeps the
+    date of its receipt.
+    """
+    started = time.time()
+    files = await asyncio.to_thread(_list_files, record.path)
     answer = await _call_tool_in_session(
         record, "generate_snapshot", {"repo_path": str(record.path)}
     )
     if answer["is_error"]:
-        raise EnolaUnavailableError(answer["text"])
+        # enola still answers from the old index, so its files, time and hashes stay.
+        record.last_error = answer["text"]
+        return answer
+    try:
+        # The file lists every file of the checkout, which is large for a large
+        # repository, so it is read outside the event loop.
+        file_hashes = await asyncio.to_thread(_read_file_hashes, record.path)
+        last_error = None
+    except (OSError, ValueError, KeyError, EnolaUnavailableError) as error:
+        # enola already answers from the new index, so the old hashes would be wrong.
+        file_hashes = None
+        last_error = f"cannot read the files of the new index: {error}"
+        logger.warning("enola: %s", last_error)
+    # Set together, with no await between them, so that index_state never gives the
+    # time of one index with the hashes of another.
+    record.indexed_files = files
+    record.indexed_at = started
+    record.file_hashes = file_hashes
+    record.last_error = last_error
+    return answer
+
+
+async def _load_checkout(record: _Checkout) -> None:
+    """Build the checkout's index. Start the process and open the session if they are missing.
+
+    A failure is kept in ``last_error``, whichever step fails.
+    """
+    try:
+        if record.process is None or record.process.subprocess.returncode is not None:
+            record.session_id = None
+            record.process = await _start_process(record.path)
+        # enola keeps a session until the process ends, so a load after a failed
+        # load uses the session again.
+        if record.session_id is None:
+            client = {"name": "cognee", "version": get_cognee_version()}
+            params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client}
+            await _send_rpc_message(record, "initialize", params)
+            await _send_rpc_message(record, "notifications/initialized", {})
+        answer = await _generate_snapshot(record)
+        if answer["is_error"]:
+            raise EnolaUnavailableError(answer["text"])
+    except Exception as error:
+        record.last_error = str(error) or type(error).__name__
+        raise
 
 
 async def _ensure_checkout_loaded(path: Path) -> _Checkout:
@@ -235,8 +352,12 @@ async def _ensure_checkout_loaded(path: Path) -> _Checkout:
     return record
 
 
-def _resolve_checkout_path(checkout: str) -> Path:
-    """Return the folder of a checkout that this server may read."""
+def resolve_checkout_path(checkout: str) -> Path:
+    """Return the folder of a checkout a caller named, when this server may read it.
+
+    cognee's own storage folders are refused, as ingestion refuses them as a source:
+    they hold the data of every user.
+    """
     if not local_file_paths_accepted():
         raise EnolaUnavailableError(
             "This server does not accept local file paths. Set ACCEPT_LOCAL_FILE_PATH=true "
@@ -246,6 +367,23 @@ def _resolve_checkout_path(checkout: str) -> Path:
         path = resolve_local_path(checkout)
     except ValueError as error:
         raise EnolaUnavailableError(str(error)) from error
+    if is_within_roots(path, get_cognee_internal_roots()):
+        raise EnolaUnavailableError(f"{path} is inside cognee's own storage.")
+    return _existing_folder(path)
+
+
+def recorded_checkout_path(path: str | Path) -> Path:
+    """Return the folder of a checkout whose path cognee recorded itself.
+
+    Only for a path read from cognee's own records (the ``code_repo`` row of a
+    repository that was added), never for a path from a request: the caller's
+    path was checked when the repository was added, so the check for caller
+    paths (``resolve_checkout_path``) does not apply again.
+    """
+    return _existing_folder(Path(os.path.realpath(path)))
+
+
+def _existing_folder(path: Path) -> Path:
     # enola does not start when its root is not a folder.
     if not path.is_dir():
         raise EnolaUnavailableError(f"{path} is not a folder.")
@@ -253,18 +391,74 @@ def _resolve_checkout_path(checkout: str) -> Path:
 
 
 async def call_tool(checkout: str, tool: str, arguments: dict) -> dict:
-    """Pass one question to enola. Return {"is_error": bool, "text": str}."""
-    record = await _ensure_checkout_loaded(_resolve_checkout_path(checkout))
-    return await _call_tool_in_session(record, tool, arguments)
+    """Pass one question a caller asks about a checkout to enola.
+
+    Return {"is_error": bool, "text": str, "indexed_at": float}.
+    """
+    return await call_tool_at(resolve_checkout_path(checkout), tool, arguments)
+
+
+async def call_tool_at(path: Path, tool: str, arguments: dict) -> dict:
+    """Pass one question to enola for a folder that ``resolve_checkout_path`` or
+    ``recorded_checkout_path`` returned.
+
+    Return {"is_error": bool, "text": str, "indexed_at": float}: ``indexed_at`` is
+    when the build of the index started (``_generate_snapshot``). It is read before
+    the question, so an answer from a newer index gets the older time, never the
+    reverse.
+    """
+    record = await _ensure_checkout_loaded(path)
+    indexed_at = record.indexed_at
+    answer = await _call_tool_in_session(record, tool, arguments)
+    return {**answer, "indexed_at": indexed_at}
 
 
 def request_refresh(checkout: str) -> None:
     """Ask for a refresh of the checkout's index. Return at once."""
-    path = _resolve_checkout_path(checkout)
+    _start_refresh(resolve_checkout_path(checkout))
+
+
+def _start_refresh(path: Path) -> _Checkout:
     record = _checkouts.setdefault(path, _Checkout(path))
     record.refresh_requested = True
     if record.refresh_task is None or record.refresh_task.done():
         record.refresh_task = asyncio.create_task(_refresh_index(record))
+    return record
+
+
+async def ensure_index_current(path: Path) -> None:
+    """Wait until the index of the folder is built from the files as this call finds them.
+
+    ``path`` is a folder that ``resolve_checkout_path`` or ``recorded_checkout_path``
+    returned. A refresh that is running is awaited; when the files changed since
+    the index was built, a refresh is started and awaited too. A file that changes
+    again while enola builds that index is not waited for: in a checkout where a
+    file changes all the time, such as the ``db.sqlite3`` of a running server, no
+    index would ever match the files. Raises ``EnolaUnavailableError`` when enola
+    built no new index.
+    """
+    record = await _ensure_checkout_loaded(path)
+    if record.refresh_task is not None and not record.refresh_task.done():
+        await asyncio.shield(record.refresh_task)
+    if await asyncio.to_thread(_list_files, path) == record.indexed_files:
+        return
+    indexed = record.indexed_files
+    await asyncio.shield(_start_refresh(path).refresh_task)
+    if record.indexed_files is indexed:
+        raise EnolaUnavailableError(f"enola did not refresh its index of {path}.")
+
+
+async def files_changed_since_index(path: Path) -> set[str]:
+    """The files of the folder that were added, changed or deleted since enola built
+    its index, by their path inside the folder; empty when the index is current.
+
+    ``path`` is a folder that ``resolve_checkout_path`` or ``recorded_checkout_path``
+    returned. Does not wait for a refresh: enola answers from the index it has.
+    """
+    record = await _ensure_checkout_loaded(path)
+    files = await asyncio.to_thread(_list_files, path)
+    indexed = record.indexed_files or {}
+    return {file for file in files.keys() | indexed.keys() if files.get(file) != indexed.get(file)}
 
 
 async def _refresh_index(record: _Checkout) -> None:
@@ -284,10 +478,39 @@ async def _refresh_index(record: _Checkout) -> None:
             # A load that started for this refresh has built the index from
             # the current files, so a second snapshot would repeat its work.
             if record.load_task is load:
-                answer = await _call_tool_in_session(
-                    record, "generate_snapshot", {"repo_path": str(record.path)}
-                )
+                answer = await _generate_snapshot(record)
                 if answer["is_error"]:
                     logger.warning("enola did not refresh %s: %s", record.path, answer["text"])
-        except Exception:
+        except Exception as error:
+            record.last_error = str(error) or type(error).__name__
             logger.warning("enola did not refresh %s", record.path, exc_info=True)
+
+
+def index_state(checkout: str, files: list[str]) -> dict:
+    """Say which content of each file the checkout's index holds. Start nothing.
+
+    Return ``{"hashes": {file: sha256 or None}, "indexed_at": float or None,
+    "refreshing": bool, "last_error": str or None}``. ``files`` are paths relative to
+    the checkout, with forward slashes, as enola lists them. A hash is None for a file
+    the index does not hold, and for every file of a checkout that has no index yet.
+    ``indexed_at`` is the time ``call_tool_at`` gives with its answers, so a caller
+    can tell that both describe the same index. ``refreshing`` is true while a load
+    or refresh runs or is asked for. A failed refresh keeps the old hashes and sets
+    ``last_error``. A refresh whose hashes cannot be read leaves every hash None,
+    because enola already answers from the new index.
+    """
+    path = resolve_checkout_path(checkout)
+    record = _checkouts.get(path)
+    held = (record.file_hashes if record else None) or {}
+    building = record is not None and (
+        record.refresh_requested
+        or any(
+            task is not None and not task.done() for task in (record.load_task, record.refresh_task)
+        )
+    )
+    return {
+        "hashes": {file: held.get(file) for file in files},
+        "indexed_at": record.indexed_at if record else None,
+        "refreshing": building,
+        "last_error": record.last_error if record else None,
+    }

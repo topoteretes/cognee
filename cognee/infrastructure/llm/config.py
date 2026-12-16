@@ -346,11 +346,17 @@ class LLMConfig(BaseSettings):
 
             raw_options = {
                 "model": self.baml_llm_model,
-                "temperature": self.baml_llm_temperature,
                 "api_key": self.baml_llm_api_key,
                 "base_url": self.baml_llm_endpoint,
                 "api_version": self.baml_llm_api_version,
             }
+            # The same gate as fold_sampling_params_into_llm_args: an unset
+            # temperature is not sent, because the default model family rejects
+            # any temperature other than the provider default.
+            if "baml_llm_temperature" in self.model_fields_set or is_local_llm(
+                self.baml_llm_provider, self.baml_llm_model
+            ):
+                raw_options["temperature"] = self.baml_llm_temperature
 
             # Note: keep the item only when the value is not None or an empty string (they would override baml default values)
             options = {k: v for k, v in raw_options.items() if v not in (None, "")}

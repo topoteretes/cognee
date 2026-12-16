@@ -200,11 +200,9 @@ async def test_api_diagnostics_are_scoped_and_bounded(state):
             )
         assert request.url.path.endswith("/status/progress")
         assert request.url.params.get_list("dataset") == ["target"]
-        assert set(request.url.params.get_list("pipeline")) == {
-            "add_pipeline",
-            "cognify_pipeline",
-            "code_graph_pipeline",
-        }
+        # Not the deprecated code_graph_pipeline alias: the server answers it with
+        # the cognify run, which would count one build twice and drop the tick.
+        assert request.url.params.get_list("pipeline") == ["add_pipeline", "cognify_pipeline"]
         status = (
             "DATASET_PROCESSING_STARTED" if state == "indexing" else "DATASET_PROCESSING_COMPLETED"
         )
@@ -263,7 +261,7 @@ async def test_direct_diagnostics_read_through_the_sdk(monkeypatch):
     assert (await client.get_recall_state(["project"])).state == "indexing"
 
     sdk_datasets.get_progress.assert_awaited_once_with(
-        [target], ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+        [target], ["add_pipeline", "cognify_pipeline"]
     )
     # The graph traversal is gone: locally it was a full per-dataset walk on the
     # first empty recall after a cognify, and it only served the four-way split.

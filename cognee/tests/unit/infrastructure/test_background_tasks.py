@@ -94,7 +94,7 @@ async def test_drain_with_nothing_registered_returns_immediately():
 
 
 @pytest.mark.asyncio
-async def test_remember_registers_its_background_tasks(monkeypatch):
+async def test_remember_registers_its_background_tasks(monkeypatch, stub_run_reservation):
     """remember() anchors its tasks in the shared registry, so the drain sees them."""
     remember_module = importlib.import_module("cognee.api.v1.remember.remember")
     release = asyncio.Event()
