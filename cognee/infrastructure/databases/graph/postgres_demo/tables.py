@@ -153,6 +153,9 @@ Index("kg_node_type_idx", _node_table.c.type)
 # Which nodes use a stamp, so a forget can remove the stamps it left unused.
 Index("kg_node_stamp_idx", _node_table.c.stamp)
 Index("kg_edge_target_idx", _edge_table.c.target_id)
+# Feedback writes find an edge by its object id. A graph created before this index
+# gets it from the ``postgres_graph_edge_object_ids`` migration.
+Index("kg_edge_object_id_idx", _edge_table.c.props["edge_object_id"].astext)
 Index("kg_node_ref_source_idx", _node_ref_table.c.source)
 Index("kg_node_ref_run_idx", _node_ref_table.c.run)
 Index("kg_edge_ref_source_idx", _edge_ref_table.c.source)
