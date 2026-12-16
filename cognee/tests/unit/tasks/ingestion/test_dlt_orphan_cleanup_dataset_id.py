@@ -13,6 +13,13 @@ from uuid import uuid4
 
 import pytest
 
+from cognee.tasks.ingestion.dlt_utils import (
+    DLT_CLEANUP_COMPLETED,
+    DLT_CLEANUP_INCOMPLETE,
+    DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
+    worst_dlt_cleanup,
+)
+
 resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
 # The package re-exports get_dataset_data under the same name as its submodule, so
 # a dotted patch() target resolves to the function on Python 3.10 (mock walks the
@@ -68,9 +75,34 @@ async def test_orphan_cleanup_skips_without_delete_permission():
         ),
         patch.object(get_dataset_data_module, "get_dataset_data", new=AsyncMock()) as dataset_data,
     ):
-        await resolve._delete_dlt_orphans("notes", user, set(), dataset_id=uuid4())
+        outcome = await resolve._delete_dlt_orphans("notes", user, set(), dataset_id=uuid4())
 
     dataset_data.assert_not_awaited()
+    assert outcome == DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION
+
+
+@pytest.mark.asyncio
+async def test_orphan_cleanup_with_nothing_to_delete_is_completed():
+    with patch(
+        "cognee.modules.data.methods.get_authorized_existing_datasets",
+        new=AsyncMock(return_value=[]),
+    ):
+        outcome = await resolve._delete_dlt_orphans(
+            "notes", SimpleNamespace(id=uuid4()), set(), dataset_id=uuid4()
+        )
+
+    assert outcome == DLT_CLEANUP_COMPLETED
+
+
+def test_an_add_with_several_sources_reports_the_worst_cleanup():
+    assert worst_dlt_cleanup(DLT_CLEANUP_COMPLETED, DLT_CLEANUP_COMPLETED) == DLT_CLEANUP_COMPLETED
+    assert (
+        worst_dlt_cleanup(DLT_CLEANUP_COMPLETED, DLT_CLEANUP_INCOMPLETE) == DLT_CLEANUP_INCOMPLETE
+    )
+    assert (
+        worst_dlt_cleanup(DLT_CLEANUP_INCOMPLETE, DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION)
+        == DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION
+    )
 
 
 @pytest.mark.asyncio
@@ -93,7 +125,7 @@ async def test_resolve_dlt_sources_cleanup_passes_dataset_id_through():
 
     user = SimpleNamespace(id=uuid4())
     shared_dataset_id = uuid4()
-    orphans = AsyncMock()
+    orphans = AsyncMock(return_value=DLT_CLEANUP_COMPLETED)
 
     with (
         patch.object(resolve, "_delete_dlt_orphans", new=orphans),

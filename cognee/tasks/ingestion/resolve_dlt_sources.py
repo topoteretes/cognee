@@ -38,12 +38,16 @@ from .data_item import DataItem
 from .dlt_row_data import DltRowData
 from .dlt_temporal import temporal_cells
 from .dlt_utils import (
+    DLT_CLEANUP_COMPLETED,
+    DLT_CLEANUP_INCOMPLETE,
+    DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
     NODE_SET_COLUMN,
     SOURCE_LABEL_ATTR,
     STRUCTURE_COLUMN,
     column_selected,
     document_source_tag,
     document_write_disposition,
+    worst_dlt_cleanup,
 )
 from .ingest_dlt_source import (
     DocumentRead,
@@ -135,9 +139,15 @@ async def resolve_dlt_sources(
     ``orphan_cleanup`` is an async callable the caller must await *after* the
     fresh rows are committed: it deletes dlt rows no longer in the source and
     records the dlt loads each document source committed, so its next sync reads
-    only what changed. ``None`` when there is no manifest to clean and no
-    document source. Skipping it (as a background add does) loses neither data:
+    only what changed. It returns what became of the deleting, one of the
+    ``DLT_CLEANUP_*`` outcomes (``dlt_utils``). ``None`` when there is no manifest to
+    clean and no document source. Skipping it (as a background add does) loses neither data:
     the next sync deletes those rows and reads every staged row again.
+
+    A relational source whose tables loaded and hold no row is a confirmed empty
+    snapshot: its manifest is forgotten by ``orphan_cleanup``, like a document whose
+    row left its source. A source that raises while it is read fails the add before
+    anything is deleted, and one that staged no table changes nothing.
     """
     # Lazy-import DLT types so the dlt package is not a hard dependency
     try:
@@ -255,6 +265,11 @@ async def resolve_dlt_sources(
     # --- Relational sources: one manifest DataItem per source -----------
     expanded_items: list[DataItem] = []
     manifest_data_ids: set[UUID] = set()
+    # Sources whose tables loaded and hold no row: a confirmed empty snapshot, so the
+    # source's manifest is forgotten like any other record that left its source. A run
+    # that staged no table (an incremental source with nothing new, a source that has
+    # never loaded) is not one, and changes nothing.
+    emptied_source_names: set[str] = set()
     for dlt_item in relational_items:
         rows = await ingest_dlt_source(
             dlt_item,
@@ -265,6 +280,9 @@ async def resolve_dlt_sources(
             max_rows_per_table=max_rows_per_table,
         )
         source_name = getattr(dlt_item, "name", None) or dataset_name
+        if not rows and rows.loaded_tables:
+            emptied_source_names.add(source_name)
+            continue
         item = await _build_source_manifest_item(
             rows,
             source_name,
@@ -315,23 +333,31 @@ async def resolve_dlt_sources(
     # Each document source's loads are recorded last, once its rows are committed and
     # its stale documents handled: a failed add leaves them to be read again
     # (_settle_document_syncs).
-    do_manifest_cleanup = write_disposition != "append" and bool(manifest_data_ids)
+    do_manifest_cleanup = write_disposition != "append" and bool(
+        manifest_data_ids or emptied_source_names
+    )
     do_document_cleanup = bool(document_syncs)
 
     orphan_cleanup: Callable[[], Any] | None = None
     if do_manifest_cleanup or do_document_cleanup:
 
-        async def _after_commit() -> None:
+        async def _after_commit() -> str:
+            outcomes = [DLT_CLEANUP_COMPLETED]
             if do_manifest_cleanup:
-                await _delete_dlt_orphans(
-                    dataset_name,
-                    user,
-                    manifest_data_ids,
-                    manifest_source_names=ingested_source_names,
-                    dataset_id=dataset_id,
+                outcomes.append(
+                    await _delete_dlt_orphans(
+                        dataset_name,
+                        user,
+                        manifest_data_ids,
+                        manifest_source_names=ingested_source_names | emptied_source_names,
+                        dataset_id=dataset_id,
+                    )
                 )
             if do_document_cleanup:
-                await _settle_document_syncs(document_syncs, dataset_name, user, dataset_id)
+                outcomes.append(
+                    await _settle_document_syncs(document_syncs, dataset_name, user, dataset_id)
+                )
+            return worst_dlt_cleanup(*outcomes)
 
         orphan_cleanup = _after_commit
 
@@ -749,8 +775,9 @@ def _document_read(
 
 async def _settle_document_syncs(
     syncs: list[_DocumentSync], dataset_name: str, user: User, dataset_id: UUID
-) -> None:
-    """Forget the stale documents of committed syncs, then record their loads.
+) -> str:
+    """Forget the stale documents of committed syncs, then record their loads. Returns what
+    became of the forgetting (``_delete_dlt_orphans``).
 
     A sync's loads are recorded only while every document it saw is still stored, less the
     stale ones it forgot; otherwise another sync's sweep took one, and recording would hide
@@ -761,12 +788,13 @@ async def _settle_document_syncs(
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.infrastructure.locks import dataset_lock
 
+    outcome = DLT_CLEANUP_COMPLETED
     async with dataset_lock(dataset_id):
         stale_ids = {data_id for sync in syncs for data_id in sync.stale_ids}
         fresh_ids = {data_id for sync in syncs for data_id in sync.fresh_ids}
         if stale_ids:
             scopes = {scope for sync in syncs for scope in sync.scopes}
-            await _delete_dlt_orphans(
+            outcome = await _delete_dlt_orphans(
                 dataset_name,
                 user,
                 fresh_ids,
@@ -792,6 +820,7 @@ async def _settle_document_syncs(
                 len(relied_on - stored),
             )
             await record_committed_document_loads(sync.staged, dataset_id, frozenset())
+    return outcome
 
 
 def _replaced_or_gone(table_keys: dict | None, table: str, key: str | None, read_keys: set) -> bool:
@@ -1322,9 +1351,12 @@ async def _delete_dlt_orphans(
     document_scopes: set[tuple[str, str]] | None = None,
     dataset_id: UUID | None = None,
     candidate_ids: set[UUID] | None = None,
-) -> None:
+) -> str:
     """Delete dlt-sourced Data records (and their graph/vector artifacts) that
     are no longer present in the freshly-ingested dlt sources.
+
+    Returns what became of it, one of the ``DLT_CLEANUP_*`` outcomes: completed, skipped
+    for want of delete permission, or incomplete when a record could not be deleted.
 
     ``candidate_ids`` limits the records considered to these, read by id, instead of
     every record of the dataset: a document sync already knows which stored documents
@@ -1384,9 +1416,9 @@ async def _delete_dlt_orphans(
             "so rows deleted upstream stay in the dataset.",
             dataset_name,
         )
-        return
+        return DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION
     if not existing_datasets:
-        return
+        return DLT_CLEANUP_COMPLETED
 
     dataset = existing_datasets[0]
     all_data: list = (
@@ -1413,7 +1445,7 @@ async def _delete_dlt_orphans(
             orphans.append(data_item)
 
     if not orphans:
-        return
+        return DLT_CLEANUP_COMPLETED
 
     logger.info(
         "Deleting %d orphaned dlt row(s) from dataset '%s'.",
@@ -1541,3 +1573,5 @@ async def _delete_dlt_orphans(
             dataset_name,
             ", ".join(str(i) for i in failed),
         )
+        return DLT_CLEANUP_INCOMPLETE
+    return DLT_CLEANUP_COMPLETED

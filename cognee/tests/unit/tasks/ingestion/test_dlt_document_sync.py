@@ -24,7 +24,11 @@ from cognee.infrastructure.databases.relational.sqlalchemy.SqlAlchemyAdapter imp
 )
 from cognee.modules.data.methods.get_existing_data_ids import DATA_ID_BATCH_SIZE
 from cognee.modules.data.models import Data
-from cognee.tasks.ingestion.dlt_utils import DOCUMENT_SOURCE_ATTR
+from cognee.tasks.ingestion.dlt_utils import (
+    DLT_CLEANUP_COMPLETED,
+    DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
+    DOCUMENT_SOURCE_ATTR,
+)
 
 ingest = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
 resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
@@ -81,6 +85,7 @@ async def sync(tmp_path, monkeypatch):
         sweeps.append({"fresh": set(fresh_data_ids), "candidates": set(candidate_ids), **kwargs})
         forgotten.append(set(candidate_ids))
         await _forget(engine, candidate_ids)
+        return DLT_CLEANUP_COMPLETED
 
     monkeypatch.setattr(resolve, "_delete_dlt_orphans", record_sweep)
 
@@ -440,7 +445,7 @@ async def test_a_stale_document_that_survives_the_sweep_costs_one_key_not_the_ta
     await sync([_row("a", "v2")])
 
     async def no_permission(*_args, **_kwargs):
-        return None
+        return DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION
 
     monkeypatch.setattr(resolve, "_delete_dlt_orphans", no_permission)
     await sync([_row("a", "v3")])

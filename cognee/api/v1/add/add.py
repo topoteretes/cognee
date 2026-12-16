@@ -25,6 +25,7 @@ from cognee.modules.pipelines.layers.resolve_authorized_user_dataset import (
 from cognee.modules.pipelines.models.PipelineRunInfo import (
     PipelineRunAlreadyCompleted,
     PipelineRunCompleted,
+    PipelineRunInfo,
 )
 from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.users.models import User
@@ -38,6 +39,10 @@ from cognee.tasks.code_graph.config import (
 from cognee.tasks.ingestion import ingest_data, resolve_data_directories
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.dlt_config import resolve_dlt_options, with_csv_loader_options
+from cognee.tasks.ingestion.dlt_utils import (
+    DLT_CLEANUP_SKIPPED_BACKGROUND,
+    DLT_CLEANUP_SKIPPED_RUN_NOT_COMPLETED,
+)
 from cognee.tasks.ingestion.refuse_changed_existing_documents import (
     refuse_changed_existing_documents,
 )
@@ -277,6 +282,14 @@ async def add(
               a directory yields one id per file, and duplicates and items that
               failed are left out. ``None`` with ``run_in_background=True``,
               since the items are not stored yet when ``add()`` returns
+            - ``dlt_cleanup``, for a dlt source only (a connector, a database, a CSV
+              file): what became of forgetting the records that left the source.
+              ``"completed"``, or the reason data removed upstream is still in the
+              dataset: ``"skipped_background"`` (sync again in the foreground),
+              ``"skipped_run_not_completed"`` (fix the failure and sync again),
+              ``"skipped_no_delete_permission"`` (sync as a user who may delete from
+              the dataset) or ``"incomplete"`` (some records could not be deleted;
+              the next sync retries them)
             - Execution timestamps and metadata
 
     Next Steps:
@@ -554,10 +567,12 @@ async def add(
 
     # Background runs must not depend on caller/request-scoped stream lifetimes.
     # Materialize stream-like inputs into owned in-memory buffers up front.
+    dlt_cleanup: str | None = None
     if run_in_background:
         # The detached pipeline has not committed when this call returns.
         # Never delete the previous data without proof its replacement succeeded.
         if orphan_cleanup is not None:
+            dlt_cleanup = DLT_CLEANUP_SKIPPED_BACKGROUND
             logger.warning(
                 "Skipping DLT orphan cleanup for background ingestion: upstream deletions are "
                 "not propagated and document syncs record no committed loads, so the next sync "
@@ -595,10 +610,13 @@ async def add(
 
     # Executors may return an error result rather than raise. Only a successful
     # foreground completion proves it is safe to remove the previous records.
-    if orphan_cleanup is not None and isinstance(
-        result, (PipelineRunCompleted, PipelineRunAlreadyCompleted)
-    ):
-        await orphan_cleanup()
+    if orphan_cleanup is not None:
+        if isinstance(result, (PipelineRunCompleted, PipelineRunAlreadyCompleted)):
+            dlt_cleanup = await orphan_cleanup()
+        else:
+            dlt_cleanup = DLT_CLEANUP_SKIPPED_RUN_NOT_COMPLETED
+    if dlt_cleanup is not None and isinstance(result, PipelineRunInfo):
+        result.dlt_cleanup = dlt_cleanup
 
     _duration_ms = (_time.monotonic_ns() - _add_start_ns) / 1_000_000
     _attrs = {
