@@ -259,6 +259,7 @@ async def resolve_dlt_sources(
         rows = await ingest_dlt_source(
             dlt_item,
             dataset_name,
+            dataset_id,
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
@@ -673,7 +674,9 @@ async def _sync_document_source(
     was read again. A table holding a document with no external id is compared whole.
     """
     source_tag = document_source_tag(dlt_item)
-    staged = await stage_dlt_source(dlt_item, dataset_name, primary_key, write_disposition)
+    staged = await stage_dlt_source(
+        dlt_item, dataset_name, dataset_id, primary_key, write_disposition
+    )
     if not staged.schema:
         return _DocumentSync([], set(), set(), set(), staged, loads=None)
     committed = await committed_document_loads(staged, dataset_id)

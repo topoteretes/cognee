@@ -2,6 +2,8 @@ import asyncio
 import os
 from unittest.mock import patch
 
+import pytest
+
 from cognee.infrastructure.llm.config import (
     get_llm_config,
 )
@@ -11,6 +13,7 @@ from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.ll
 from cognee.shared.logging_utils import get_logger
 
 
+@pytest.mark.asyncio
 async def test_rate_limiting_realistic():
     """
     Test the rate limiting feature with a smaller limit to demonstrate

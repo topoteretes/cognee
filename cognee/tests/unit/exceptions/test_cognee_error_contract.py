@@ -66,6 +66,15 @@ SAMPLE_ARGUMENTS = {
         name="sample_dataset", id="sample-dataset-id", tenant_id="sample-tenant-id"
     ),
     "error": NoDataError("sample reason"),
+    # NoSearchableMemoryError: the DatasetNoDataError of every searched dataset.
+    "dataset_errors": [
+        SimpleNamespace(
+            dataset=SimpleNamespace(name="sample_dataset", id="sample-dataset-id"),
+            reason="sample reason",
+            graph_is_empty=True,
+            status_code=404,
+        )
+    ],
     "candidates": [
         {
             "dataset_id": "sample-dataset-id",
@@ -111,6 +120,9 @@ SAMPLE_ARGUMENTS = {
     "installed": "0.7.4",
     "required": "0.8.0",
     "value": 1,
+    # PipelineRunNotStartedError: the reserved run's pipeline and what stopped it.
+    "pipeline_name": "cognify_pipeline",
+    "cause": ValueError("sample reason"),
 }
 
 

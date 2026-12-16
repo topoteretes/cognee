@@ -49,6 +49,9 @@ async def env(tmp_path, monkeypatch):
     from cognee.modules.users.methods import create_user, get_default_user
     from cognee.modules.users.permissions.methods import give_permission_on_dataset
 
+    cache_factory = importlib.import_module(
+        "cognee.infrastructure.databases.cache.get_cache_engine"
+    )
     monkeypatch.setenv("CACHING", "true")
     monkeypatch.setenv("CACHE_BACKEND", "sqlite")
     cognee.config.data_root_directory(str(tmp_path / "data"))
@@ -64,6 +67,12 @@ async def env(tmp_path, monkeypatch):
     await give_permission_on_dataset(member, shared.id, "write")
 
     yield SimpleNamespace(owner=owner, member=member, outsider=outsider, shared=shared)
+    # The SQLite session cache pools a connection whose worker thread outlives this
+    # test's event loop unless the engine is closed; left open, it raises "Event
+    # loop is closed" during whichever test runs when it is collected.
+    cache_engine = cache_factory.get_cache_engine()
+    if cache_engine is not None:
+        await cache_engine.close()
     await _reset_engines()
 
 

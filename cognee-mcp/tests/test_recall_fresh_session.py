@@ -75,12 +75,10 @@ async def test_a_session_the_caller_sends_is_kept(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unscoped_call_still_falls_back_to_all_datasets(monkeypatch):
-    # No dataset and no session from the caller: the existing fallback to every dataset
-    # still applies, and the fresh session is added on top.
+async def test_unscoped_fresh_session_leaves_dataset_routing_to_server(monkeypatch):
     monkeypatch.setenv("COGNEE_MCP_RECALL_FRESH_SESSION", "true")
     sent = await _api_payloads([{}], datasets_listed=[{"name": "a"}, {"name": "b"}])
-    assert sent[0]["datasets"] == ["a", "b"]
+    assert "datasets" not in sent[0]
     assert sent[0]["session_id"].startswith("mcp-recall-")
 
 

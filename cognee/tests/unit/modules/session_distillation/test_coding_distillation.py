@@ -539,6 +539,7 @@ def test_lesson_metadata_reads_the_plugins_qa_context():
         "git_branch": "dev",
         "files": ["cli/tasks.py"],
         "project_node_sets": [],
+        "qa_ids": [],
     }
     bare = lesson_metadata(_written("pitfall", "pitfall:Bash:x:cat"), scope, {}, ["s-0", "s-1"])
     assert bare["session_date"] == "" and bare["git_commit"] == ""
@@ -815,7 +816,7 @@ async def test_distill_session_in_coding_mode_judges_each_candidate_by_its_turn(
     monkeypatch.setattr(distill_module, "get_authorized_existing_datasets", fake_datasets)
     seen = {}
 
-    async def fake_propose(qa_rows, context_entries, *, coding=False):
+    async def fake_propose(qa_rows, context_entries, *, coding=False, gate=False):
         seen["propose"] = (qa_rows, coding)
         return distill_module.CuratorRun(
             proposed=[CodingProposedLesson(working_statement="x", member_entry_ids=["c1"])],
@@ -823,11 +824,13 @@ async def test_distill_session_in_coding_mode_judges_each_candidate_by_its_turn(
             curated_entry_ids={"c1"},
         )
 
-    async def fake_accept(scope, proposed, context_entries, *, coding=False, qa_rows=None):
+    async def fake_accept(
+        scope, proposed, context_entries, *, coding=False, qa_rows=None, gate=None, rejected=None
+    ):
         seen["accept"] = (coding, [row["qa_id"] for row in qa_rows])
         return [_written("location")], 0
 
-    async def fake_publish(scope, accepted, *, coding=False):
+    async def fake_publish(scope, accepted, *, coding=False, stored=None):
         seen["publish"] = coding
         return ["doc"]
 
@@ -877,7 +880,7 @@ def _curator_fake(monkeypatch, per_batch, groups=()):
     batch_calls, merge_calls = [], []
     outputs = iter(per_batch)
 
-    async def fake_curate(batch_text, *, coding=False):
+    async def fake_curate(batch_text, *, coding=False, gate=False):
         batch_calls.append(batch_text)
         return next(outputs)
 

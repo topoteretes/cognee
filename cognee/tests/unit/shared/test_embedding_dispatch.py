@@ -294,8 +294,8 @@ async def test_simulated_overload_through_an_engine_warns_once_paces_and_lapses(
         pass
 
     # The engine's real retry, without its backoff sleeps.
-    embed_text = type(engine).embed_text.retry_with(sleep=no_sleep)
-    await embed_text(engine, ["hello"])
+    engine._embed_request = type(engine)._embed_request.retry_with(sleep=no_sleep).__get__(engine)
+    await engine.embed_text(["hello"])
     assert len(warnings) == 1  # one throttling period, one warning
     assert seam.spy.entered == 2  # both retried attempts were paced
     assert policy.is_paced() is True

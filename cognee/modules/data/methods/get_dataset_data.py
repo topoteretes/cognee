@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from typing import Literal
 from uuid import UUID
 
@@ -13,9 +14,10 @@ async def get_dataset_data(
     offset: int = 0,
     *,
     order_by: Literal["size", "created_at"] = "size",
+    data_ids: Collection[UUID] | None = None,
     pending_pipeline: str | None = None,
 ) -> list[Data]:
-    """Return a dataset's data rows.
+    """Return a dataset's data rows (only those among ``data_ids`` when given).
 
     ``pending_pipeline`` excludes rows already completed by that pipeline, in SQL.
 
@@ -34,7 +36,10 @@ async def get_dataset_data(
         ordering = Data.data_size.desc()
     else:
         raise ValueError(f"Unsupported dataset data ordering: {order_by}")
-    query = select(Data).filter(Data.dataset_id == dataset_id).order_by(ordering, Data.id)
+    query = select(Data).filter(Data.dataset_id == dataset_id)
+    if data_ids is not None:
+        query = query.filter(Data.id.in_(list(data_ids)))
+    query = query.order_by(ordering, Data.id)
 
     if pending_pipeline is not None:
         query = query.where(pending_data_condition(dataset_id, pending_pipeline))
@@ -68,6 +73,25 @@ async def count_dataset_data(dataset_id: UUID) -> int:
         )
 
         return result.scalar_one()
+
+
+async def count_datasets_data(dataset_ids: list[UUID]) -> dict[UUID, int]:
+    """Count the data rows of several datasets in one query; a dataset without rows maps to 0.
+
+    For callers that need many counts at once, where a ``count_dataset_data``
+    call per dataset would cost a round trip each.
+    """
+    db_engine = get_relational_engine()
+
+    async with db_engine.get_async_session() as session:
+        result = await session.execute(
+            select(Data.dataset_id, func.count())
+            .where(Data.dataset_id.in_(dataset_ids))
+            .group_by(Data.dataset_id)
+        )
+        counts = {dataset_id: count for dataset_id, count in result.all()}
+
+    return {dataset_id: counts.get(dataset_id, 0) for dataset_id in dataset_ids}
 
 
 def pending_data_condition(dataset_id: UUID, pipeline_name: str):

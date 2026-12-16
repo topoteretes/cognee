@@ -191,6 +191,16 @@ class RecallPayloadDTO(InDTO):
             "server-side."
         ),
     )
+    max_routed_datasets: int | None = Field(
+        default=None,
+        ge=1,
+        examples=[None],
+        description=(
+            "How many datasets a recall that names no dataset is routed to, for this request "
+            "only. Omit to use the server's DATASET_ROUTING_TOP_K (default 3); rejected "
+            "together with datasets or dataset_ids."
+        ),
+    )
     retriever_specific_config: RetrieverSpecificConfig = None
 
 
@@ -289,6 +299,9 @@ def get_recall_router() -> APIRouter:
         - **code_query** (Optional[dict]): "code" scope only — operation and arguments
           for the code-graph query (same format as /v1/search code_query); omit for
           the default "explore" with the query text as seed
+        - **max_routed_datasets** (Optional[int]): How many datasets a recall that names
+          no dataset is routed to, for this request only (>= 1; default: the server's
+          DATASET_ROUTING_TOP_K). Rejected with datasets or dataset_ids
         - **response_schema** (Optional[dict]): JSON Schema for structured
           completion output; validated results land in each result's
           ``structured`` field. 422 on schemas outside the supported subset.
@@ -366,6 +379,7 @@ def get_recall_router() -> APIRouter:
                 tools_trigger=payload.tools_trigger,
                 code_query=payload.code_query,
                 retriever_specific_config=payload.retriever_specific_config,
+                max_routed_datasets=payload.max_routed_datasets,
             )
 
         streaming = wants_event_stream(request.headers.get("accept"), payload.stream)

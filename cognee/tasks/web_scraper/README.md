@@ -135,7 +135,7 @@ await cognee.cognify()
 
 **Optional:**
 - `protego>=0.1` - robots.txt parsing
-- `playwright>=1.9.0` - JS rendering
+- `playwright>=1.48.0` - JS rendering
 - `tavily-python>=0.7.0` - Tavily API
 - `APScheduler>=3.10` - Cron scheduling
 
