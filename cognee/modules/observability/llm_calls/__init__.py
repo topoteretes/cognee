@@ -41,6 +41,7 @@ from cognee.shared.logging_utils import get_logger
 
 from .config import LLMCallCaptureConfig, get_llm_call_capture_config
 from .record import SCHEMA_VERSION, LLMCallRecord, build_llm_call_record
+from .scrubber import scrub_llm_call_content
 from .writer import JsonlWriter
 
 logger = get_logger("llm_call_capture")
@@ -94,8 +95,10 @@ def _as_text(output: Any) -> str | None:
 
 
 def _record_json(record: LLMCallRecord) -> str:
-    """The record as one JSON line, without ``chunk_id`` or ``caller`` when not supplied."""
+    """The record as one JSON line, omitting optional fields when unused."""
     omitted = {name for name in ("chunk_id", "caller") if getattr(record, name) is None}
+    if not record.content_scrubbed:
+        omitted.add("content_scrubbed")
     return record.model_dump_json(exclude=omitted or None)
 
 
@@ -127,34 +130,60 @@ def capture_llm_call(
         from cognee.context_global_variables import current_caller, current_pipeline_stage
         from cognee.modules.operations.usage_accumulator import get_parent_run_id
 
-        record = build_llm_call_record(
-            include_content=config.include_content,
-            system_prompt=system_prompt,
-            text_input=text_input,
-            output=_as_text(output),
-            started_at=started_at,
-            duration_ms=duration_ms,
-            stage=current_pipeline_stage.get(),
-            caller=current_caller.get(),
-            run_id=get_parent_run_id(),
-            chunk_id=current_chunk_id.get(),
-            model=model,
-            framework=framework,
-            response_type=response_type,
-            status=status,
-            error_class=error_class,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
+        stage = current_pipeline_stage.get()
+        caller = current_caller.get()
+        run_id = get_parent_run_id()
+        chunk_id = current_chunk_id.get()
+        include_content = config.include_content
+        scrub_content = include_content and config.scrub_content
+
+        def render_record() -> str:
+            output_text = _as_text(output)
+            record = build_llm_call_record(
+                include_content=include_content and not scrub_content,
+                system_prompt=system_prompt,
+                text_input=text_input,
+                output=output_text,
+                started_at=started_at,
+                duration_ms=duration_ms,
+                stage=stage,
+                caller=caller,
+                run_id=run_id,
+                chunk_id=chunk_id,
+                model=model,
+                framework=framework,
+                response_type=response_type,
+                status=status,
+                error_class=error_class,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+            )
+            if scrub_content:
+                try:
+                    scrubbed = scrub_llm_call_content(system_prompt, text_input, output_text)
+                    record = record.model_copy(
+                        update={"content_included": True, "content_scrubbed": True, **scrubbed}
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "LLM call content scrubbing failed, recording metadata only",
+                        exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
+                    )
+            return _record_json(record)
+
+        item = render_record if scrub_content else render_record()
+        _get_writer(config.directory).put(item)
+    except Exception as error:
+        logger.warning(
+            "LLM call capture failed, the call itself is unaffected",
+            exc_info=(RuntimeError, RuntimeError(type(error).__name__), None),
         )
-        _get_writer(config.directory).put(_record_json(record))
-    except Exception:
-        logger.warning("LLM call capture failed; the call itself is unaffected", exc_info=True)
 
 
 def flush_llm_call_capture(timeout: float = 5.0) -> bool:
     """Wait until every captured record is on disk (scripts and tests).
 
-    True once they are; False on timeout or after a write error lost records.
+    True once they are; False on timeout or if serialization or writing lost a record.
     """
     return True if _writer is None else _writer.flush(timeout)
 
