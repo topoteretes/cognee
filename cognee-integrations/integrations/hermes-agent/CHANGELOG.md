@@ -17,10 +17,16 @@ project adheres to [Semantic Versioning](https://semver.org/).
   [topoteretes/cognee](https://github.com/topoteretes/cognee); earlier history is in
   `integrations/hermes-agent` of topoteretes/cognee-integrations. The PyPI package name,
   the entry points and `cognee-hermes-install` are unchanged.
-- **Local mode installs cognee 1.6.14** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
+- **Local mode installs cognee 1.6.13** (was 1.6.6, SDK-2152). A runtime installed for 1.6.6
   keeps local mode off until `hermes cognee install-runtime` upgrades it, and
-  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.14 or newer
-  in Hermes's own environment.
+  `hermes cognee status` shows it as outdated. Embedded mode now needs cognee 1.6.13 or newer
+  in Hermes's own environment. Without an LLM key, cognee 1.6.13 embeds with
+  `perplexity-ai/pplx-embed-v1-0.6b` (about 710 MB, downloaded on first use) instead of
+  bge-small (67 MB), and re-embeds the datasets bge-small built once, when the server starts.
+- **The local server accepts `hermes cognee index-repo` input again.** Left unset, cognee 1.6.13
+  refuses a local repository path (HTTP 400) and a git URL (HTTP 403) from an HTTP caller. The
+  server the plugin starts now sets `ACCEPT_LOCAL_FILE_PATH=true` and `ALLOW_HTTP_REQUESTS=true`,
+  as cognee 1.6.6 defaulted to; a value you set yourself still wins.
 
 ### Fixed
 - **The local runtime ignores the host's `PYTHONPATH` and `PYTHONHOME` (#6808).** A packaged
