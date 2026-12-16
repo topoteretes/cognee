@@ -181,7 +181,7 @@ the tenant, authenticated with your API key via `X-Api-Key`.
 Type **local** at the mode prompt and paste your LLM API key when asked, or leave
 it blank to run without one (below). If the
 cognee runtime is not installed yet, the wizard offers to install it:
-`cognee==1.6.6` and its dependencies, about 1 GB from PyPI, into
+`cognee==1.6.13` and its dependencies, about 1 GB from PyPI, into
 `~/.cognee-plugin/hermes/runtime/venv`. With uv on your PATH that takes under a
 minute; without it, pip takes a few. Choosing local also clears a Cognee Cloud
 URL and key saved by an earlier remote setup.
@@ -248,8 +248,10 @@ A server that reports no version is used.
 
 **Without an LLM key**, cognee builds memory with local models: the GLiNER
 extractor for the graph and a local fastembed embedder
-(`perplexity-ai/pplx-embed-v1-0.6b`, about 0.7 GB; `BAAI/bge-small-en-v1.5` in
-earlier cognee releases). The
+(`perplexity-ai/pplx-embed-v1-0.6b`, about 0.7 GB; `BAAI/bge-small-en-v1.5`, 67 MB,
+before cognee 1.6.11). A keyless store built with bge-small is re-embedded with
+the new model once, when the upgraded server first starts, which takes longer on
+a large store. The
 first graph build installs CPU PyTorch and `gliner2` into the runtime (about
 800 MB more) and downloads the GLiNER model (about 750 MB); later builds take
 seconds. Recall then returns the stored text that matches rather than a
@@ -500,17 +502,17 @@ LLM_API_KEY=sk-...
 ```
 
 Embedded mode, and the `sdk` transport (`COGNEE_TRANSPORT=sdk`), run cognee inside
-the Hermes process, so they need `cognee==1.6.6` in Hermes's own Python environment.
+the Hermes process, so they need `cognee==1.6.13` in Hermes's own Python environment.
 The plugin cannot declare it (its dependencies conflict with Hermes's, which is
 why local mode uses a private runtime), and the private runtime does not help here.
 You can install it into Hermes's venv yourself
-(`uv pip install --python <hermes venv python> cognee==1.6.6`), but this is
+(`uv pip install --python <hermes venv python> cognee==1.6.13`), but this is
 fragile: Hermes rebuilds its environment from its own lock whenever it updates or
 the enabled plugins change, which removes it, and cognee's pins may not resolve
 against your Hermes build at all. Prefer local mode unless you specifically need
 no server. With an older cognee there (such as the 1.6.5 that 1.3.x installed),
 embedded mode is unavailable, and Hermes's warning names the found version and
-the command that upgrades it (`<Hermes's python> -m pip install cognee==1.6.6`);
+the command that upgrades it (`<Hermes's python> -m pip install cognee==1.6.13`);
 `install-runtime` does not help embedded mode. Unset `COGNEE_EMBEDDED` to use
 local mode instead.
 
@@ -826,6 +828,14 @@ hermes cognee index-repo ~/work/my-service --wait 120 # block until queryable
 Each repository gets its own `codebase-<repo>-<digest>` dataset. Indexing is
 deterministic — no LLM or embedding calls on either side (add semantic search
 over code entities with `--index-vectors`). Requires a cognee server >= 1.5.4.
+From cognee 1.6.13 on, the server, including the local one the plugin starts,
+refuses a local path (HTTP 400) unless it runs with `ACCEPT_LOCAL_FILE_PATH=true`,
+and a URL (HTTP 403) unless it runs with `ALLOW_HTTP_REQUESTS=true`. The plugin
+sets neither, like the other cognee plugins: with them, any client of that server
+can make it read a path on this disk or fetch a URL.
+`COGNEE_ALLOWED_LOCAL_FILE_ROOTS` limits the folders a client can name. To index
+repositories, put the settings you need in `~/.hermes/.env`; they apply to the next
+local server the plugin starts.
 
 Once indexed, two things light up in a Hermes session:
 
