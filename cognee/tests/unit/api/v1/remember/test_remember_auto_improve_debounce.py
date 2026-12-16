@@ -22,6 +22,11 @@ from cognee.modules.improve import (
 from cognee.modules.improve.config import ImproveConfig
 from cognee.modules.improve.result import ImproveResult
 
+# Datasets in this module are stand-ins that exist in no database; entering their
+# database context and resolving a session's dataset (which remember's session
+# writes now do) are stubbed.
+pytestmark = pytest.mark.usefixtures("stub_dataset_context", "stub_session_dataset")
+
 remember_module = importlib.import_module("cognee.api.v1.remember.remember")
 debounce_module = importlib.import_module("cognee.api.v1.remember.auto_improve_debounce")
 improve_pkg = importlib.import_module("cognee.api.v1.improve")
@@ -44,6 +49,10 @@ class FakeSessionManager:
     async def get_session(self, *, user_id, session_id=None, **kwargs):
         self.reads += 1
         return [SimpleNamespace(answer=a) for a in self.qa.get((user_id, session_id), [])]
+
+    async def get_qa_count(self, *, user_id, session_id):
+        self.reads += 1
+        return len(self.qa.get((user_id, session_id), []))
 
     async def get_session_context_entries(self, *, user_id, session_id=None):
         self.reads += 1

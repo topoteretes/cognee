@@ -59,12 +59,9 @@ async def _reset_engines_and_prune() -> None:
     await cognee.prune.prune_system(metadata=True)
 
 
-@pytest.fixture(scope="module")
-def event_loop():
-    """Module-scoped event loop so all tests and the env fixture share one loop."""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
+# Every test and the env fixture share one module-scoped event loop: the env's
+# engines are created on it and must be used on it.
+LOOP = "module"
 
 
 class _InMemoryRedisList:
@@ -91,6 +88,16 @@ class _InMemoryRedisList:
 
     async def lset(self, key: str, idx: int, val: str):
         self.data[key][idx] = val
+
+    async def lrem(self, key: str, count: int, val: str):
+        """Only count=0, every occurrence, is used; an emptied list disappears as in Redis."""
+        lst = self.data.get(key, [])
+        kept = [item for item in lst if item != val]
+        if kept:
+            self.data[key] = kept
+        else:
+            self.data.pop(key, None)
+        return len(lst) - len(kept)
 
     async def delete(self, key: str):
         return 1 if self.data.pop(key, None) is not None else 0
@@ -129,8 +136,8 @@ def _document_chunk_texts(nodes) -> list[str]:
     return texts
 
 
-@pytest_asyncio.fixture(scope="module")
-async def session_persistence_env(event_loop):
+@pytest_asyncio.fixture(scope="module", loop_scope=LOOP)
+async def session_persistence_env():
     """Clean cognee env with one dataset (add + cognify); shared by all tests in this module."""
     with (
         patch.dict(
@@ -138,7 +145,7 @@ async def session_persistence_env(event_loop):
             # Skipping the provider probe only applies to a configured LLM: with no
             # key it would also switch off the keyless defaults (fork PRs).
             {
-                "CACHE_BACKEND": "fs",
+                "CACHE_BACKEND": "sqlite",
                 **({"COGNEE_SKIP_CONNECTION_TEST": "true"} if llm_available() else {}),
             },
             clear=False,
@@ -183,30 +190,14 @@ async def session_persistence_env(event_loop):
             _reset_cache_backend_caches()
 
 
-@pytest.fixture(params=["fs", "redis", "sqlite"])
-def session_manager_with_qa(request):
+@pytest_asyncio.fixture(params=["redis", "sqlite"], loop_scope=LOOP)
+async def session_manager_with_qa(request):
     """
-    SessionManager backed by FsCache, in-memory Redis, or SQL (aiosqlite).
+    SessionManager backed by in-memory Redis or SQL (aiosqlite).
     Tests run once per backend.
     """
     backend = request.param
-    if backend == "fs":
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            patch(
-                "cognee.infrastructure.databases.cache.fscache.FsCacheAdapter.get_storage_config",
-                return_value={"data_root_directory": tmpdir},
-            ),
-        ):
-            from cognee.infrastructure.databases.cache.fscache.FsCacheAdapter import (
-                FSCacheAdapter,
-            )
-
-            adapter = FSCacheAdapter()
-            sm = SessionManager(cache_engine=adapter)
-            yield sm, adapter
-            adapter.cache.close()
-    elif backend == "redis":
+    if backend == "redis":
         store = _InMemoryRedisList()
         patch_mod = "cognee.infrastructure.databases.cache.redis.RedisAdapter"
         with (
@@ -229,10 +220,10 @@ def session_manager_with_qa(request):
             adapter = SqlCacheAdapter(f"sqlite+aiosqlite:///{tmpdir}/cache.db")
             sm = SessionManager(cache_engine=adapter)
             yield sm, adapter
-            asyncio.run(adapter.close())
+            await adapter.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_sessions_in_knowledge_graph_uses_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -279,7 +270,7 @@ async def test_persist_sessions_in_knowledge_graph_uses_session_manager(
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_sessions_multiple_sessions_via_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -323,7 +314,7 @@ async def test_persist_sessions_multiple_sessions_via_session_manager(
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_feedbacks_in_knowledge_graph_uses_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -372,7 +363,7 @@ async def test_persist_agent_trace_feedbacks_in_knowledge_graph_uses_session_man
     assert nodes or edges
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_return_values_in_knowledge_graph_uses_session_manager(
     session_persistence_env,
     session_manager_with_qa,
@@ -422,7 +413,7 @@ async def test_persist_agent_trace_return_values_in_knowledge_graph_uses_session
     assert nodes or edges
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_return_values_skips_empty_return_values(
     session_persistence_env,
     session_manager_with_qa,
@@ -472,7 +463,7 @@ async def test_persist_agent_trace_return_values_skips_empty_return_values(
     assert edges == []
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_feedbacks_attaches_content_to_requested_node_set(
     session_persistence_env,
     session_manager_with_qa,
@@ -513,7 +504,7 @@ async def test_persist_agent_trace_feedbacks_attaches_content_to_requested_node_
     assert _count_document_chunks(nodes) >= 1
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_agent_trace_feedbacks_skips_empty_feedbacks(
     session_persistence_env,
     session_manager_with_qa,
@@ -564,7 +555,7 @@ async def test_persist_agent_trace_feedbacks_skips_empty_feedbacks(
     assert edges == []
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope=LOOP)
 async def test_persist_sessions_watermark_ingests_everything_exactly_once(
     session_persistence_env,
 ):
@@ -582,18 +573,10 @@ async def test_persist_sessions_watermark_ingests_everything_exactly_once(
     user = await get_default_user()
     user_id = str(user.id)
 
-    with (
-        tempfile.TemporaryDirectory() as tmpdir,
-        patch(
-            "cognee.infrastructure.databases.cache.fscache.FsCacheAdapter.get_storage_config",
-            return_value={"data_root_directory": tmpdir},
-        ),
-    ):
-        from cognee.infrastructure.databases.cache.fscache.FsCacheAdapter import (
-            FSCacheAdapter,
-        )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        from cognee.infrastructure.databases.cache.sql.SqlCacheAdapter import SqlCacheAdapter
 
-        adapter = FSCacheAdapter()
+        adapter = SqlCacheAdapter(f"sqlite+aiosqlite:///{tmpdir}/cache.db")
         session_manager = SessionManager(cache_engine=adapter)
 
         await session_manager.add_qa(

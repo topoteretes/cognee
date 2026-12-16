@@ -2,7 +2,9 @@
 
 Currently holds the warm-up short-circuit: when a recall targets datasets
 whose knowledge graph has never been built, the graph lane returns a cheap
-"memory warming up" marker instead of spinning up search machinery.
+"memory warming up" marker instead of spinning up search machinery, and when
+the search finds every searched graph empty, recall answers with that state
+instead of NoDataError.
 """
 
 from functools import lru_cache
@@ -12,7 +14,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class RecallConfig(BaseSettings):
     # Kill switch for the graph-lane warm-up short-circuit. When off,
-    # recall's graph lane behaves exactly as before.
+    # recall's graph lane behaves exactly as before: an empty graph raises
+    # NoDataError (404).
     recall_warmup_shortcircuit: bool = True
 
     # Minimum graph datapoint count considered "warm". Default 1: only

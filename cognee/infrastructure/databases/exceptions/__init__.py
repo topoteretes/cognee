@@ -10,6 +10,8 @@ from .exceptions import (
     UnsupportedGraphOperation,
     UnsupportedProvenanceCapability,
     DatabaseNotCreatedError,
+    DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
     EmbeddingContextWindowTooSmallError,
     EmbeddingCredentialsError,
     EmbeddingEncodingError,
@@ -21,5 +23,8 @@ from .exceptions import (
     SessionParameterValidationError,
     DatabaseCredentialsError,
     Neo4jMultiDatabaseSupportError,
+    PostgresGraphLayoutError,
+    PostgresGraphPreviousLayoutError,
     TursoDatabaseInUseError,
+    DatabaseOnObjectStoreError,
 )

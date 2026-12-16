@@ -4,8 +4,13 @@ from uuid import UUID
 from sqlalchemy import select
 
 from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.infrastructure.utils.run_cpu_bound import run_cpu_bound
 from cognee.modules.chunking.Chunker import Chunker
-from cognee.modules.chunking.TextChunker import TextChunker
+from cognee.modules.chunking.chunker_registry import (
+    chunker_for_document,
+    resolve_chunker,
+    stamp_chunk,
+)
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
 from cognee.modules.engine.utils.temporal_hints import hint_lines
@@ -33,7 +38,8 @@ async def update_document_token_count(document_id: UUID, token_count: int) -> No
 async def extract_chunks_from_documents(
     documents: list[Document],
     max_chunk_size: int,
-    chunker: Chunker = TextChunker,
+    chunker: type[Chunker] | None = None,
+    temporal_hints: bool = True,
 ) -> AsyncGenerator:
     """
     Extracts chunks of data from a list of documents based on the specified chunking parameters.
@@ -41,7 +47,11 @@ async def extract_chunks_from_documents(
     Notes:
         - The `read` method of the `Document` class must be implemented to support the chunking operation.
         - The `chunker` parameter determines the chunking logic and should align with the document type.
+        - `temporal_hints` attaches the date hints graph extraction puts in its prompt. The
+          indexing pipeline turns it off: its chunks are only stored and embedded, the hints
+          are never persisted, and the dateparser pass costs more than cutting the chunks.
     """
+    chunker = resolve_chunker(chunker)
     if not isinstance(max_chunk_size, int) or max_chunk_size <= 0:
         raise InvalidChunkSizeError(max_chunk_size)
     if not isinstance(chunker, type):
@@ -57,14 +67,20 @@ async def extract_chunks_from_documents(
         # (the same pass ``document_temporal_hints`` runs over a text list).
         temporal_base = None
 
+        # A per-type rule may cut this document with another chunker than the run's.
+        document_chunker = chunker_for_document(document, chunker)
         async for document_chunk in document.read(
-            max_chunk_size=max_chunk_size, chunker_cls=chunker
+            max_chunk_size=max_chunk_size, chunker_cls=document_chunker
         ):
+            stamp_chunk(document_chunker, document_chunk)
             document_token_count += document_chunk.chunk_size
             document_chunk.belongs_to_set = document.belongs_to_set
-            document_chunk._temporal_hints, temporal_base = hint_lines(
-                document_chunk.text, temporal_base
-            )
+            if temporal_hints:
+                # dateparser's search is CPU-bound and costs more than cutting the chunks
+                # did, so like the chunker it runs on the shared CPU worker.
+                document_chunk._temporal_hints, temporal_base = await run_cpu_bound(
+                    hint_lines, document_chunk.text, temporal_base
+                )
             yield document_chunk
 
         await update_document_token_count(document.id, document_token_count)

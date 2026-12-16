@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from cognee.exceptions import CogneeApiError
+from cognee.modules.integrations.agent_identity import PLUGIN_EMAIL_TAG
 from cognee.modules.users.methods.get_authenticated_user import get_authenticated_user
 from cognee.modules.users.methods.get_visible_user_ids import get_visible_user_ids
 from cognee.modules.users.models import User
@@ -46,13 +47,21 @@ def get_activity_router() -> APIRouter:
                 "unrelated operation records."
             ),
         ),
+        session_id: str | None = Query(
+            None,
+            description=(
+                "Return only rows that belong to this session-cache id: the operation "
+                "record of a session-bound call (e.g. an improve given one or more "
+                "sessions) and the pipeline runs it launched."
+            ),
+        ),
         limit: int = Query(50, ge=1, le=500, description="Page size (max 500)."),
         offset: int = Query(0, ge=0, description="Rows to skip for pagination."),
         user: User = Depends(get_authenticated_user),
     ):
         """Recent `pipeline_runs` rows, newest first, with dataset owner info.
 
-        The table records both pipeline runs and — since SDK-399 — one row per
+        The table records both pipeline runs and one row per
         non-pipeline operation (`search`, `recall`, `remember`, `forget`,
         `delete`, `prune`). Use the **kind** field to tell them apart:
 
@@ -64,6 +73,15 @@ def get_activity_router() -> APIRouter:
         - **dataset_id** (Optional[UUID]): Restrict to one dataset (403 if not readable).
         - **pipeline_name** (Optional[str]): Exact-match filter; also excludes
           operation records, which have no `pipeline_name`.
+        - **session_id** (Optional[str]): Rows that belong to this session-cache
+          id. Pipeline runs inherit their sessions from the operation that
+          launched them, so `pipeline_name=memify_pipeline&session_id=…` lists
+          every memify run of each improve given that session: the stages that
+          bridge the session and the graph-wide stages (conflict review, the
+          global context index) alike, and an improve over several sessions is
+          listed under each of them. Each row lists its sessions in
+          `session_ids`. Rows written before that inheritance carry it on the
+          operation record only.
         - **limit** (int): Page size, 1-500 (default: 50).
         - **offset** (int): Rows to skip for pagination (default: 0).
 
@@ -81,9 +99,10 @@ def get_activity_router() -> APIRouter:
         ## Response
         A JSON array. Alongside the original `id`, `pipeline_name`, `status`,
         `dataset_id`, `dataset_name`, `owner_id`, `owner_email`, `created_at`
-        and `pipeline_run_id` keys, each row carries the SDK-399 operation
-        columns. **Every one of them is nullable**: rows written before SDK-399
-        were not backfilled, and each writer sets only the subset it knows.
+        and `pipeline_run_id` keys, each row carries the operation columns
+        below. **Every one of them is nullable** except `kind` and
+        `session_ids`: rows written before these columns existed were not
+        backfilled, and each writer sets only the subset it knows.
 
         - **kind** (str): `"pipeline"` or `"operation"` (never null).
         - **operation_name** (str|null): Operation name; for pipeline rows this
@@ -98,12 +117,29 @@ def get_activity_router() -> APIRouter:
         - **background** (bool|null): True when the call launched background work.
           NULL means not applicable / not recorded.
         - **error_class** (str|null): Exception class name when `outcome="failed"`.
+        - **error_message** (str|null): The failure's message when `outcome="failed"`.
+          Emails, secret-like tokens, home-directory user names and long digit runs
+          are replaced with `[email]`, `[secret]`, `[user]` and `[number]`, and the
+          text is cut to 512 characters. It can name the dataset's content, so it is
+          withheld, like `dataset_name`, on a row whose dataset the caller cannot read.
+        - **lessons** (dict|null): On `improve` and `first_lessons` rows of a dataset
+          the caller can read (the key is absent on every other row): the coding
+          lessons the run stored and rejected. An improve row has the lessons of its
+          `distill_sessions` stage, as `{"stored": [{session_id, data_id, statement,
+          lesson_type}], "rejected": [{session_id, statement, reason}]}`; NULL when
+          the run did not distill in coding mode. A `first_lessons` row has the
+          lessons written from a repository's Markdown files, as `{"stored": [{data_id,
+          statement, lesson_type, source_file}], "rejected": [{statement, reason}]}`;
+          NULL when the run was skipped.
         - **tokens_in** / **tokens_out** (int|null): Provider-billed LLM token counts.
           NULL means *not measured*; `0` means *measured zero* — do not conflate.
         - **embedding_tokens** (int|null): Embedding token count, same NULL/0 convention.
         - **started_at** / **ended_at** (str|null): ISO-8601 timestamps.
         - **user_id** (str|null): Triggering user.
-        - **session_id** (str|null): Session-cache id; joins `session_model_usage`.
+        - **session_ids** (list[str]): Every session-cache id the row belongs to:
+          one for a session-bound search, recall or remember, several for an
+          improve or remember given several sessions, `[]` for most rows.
+          Never null. Replaces the former single `session_id` field.
         - **parent_operation_id** (str|null): Parent's `pipeline_run_id`.
 
         ## Aggregation caveats (append-only table)
@@ -120,7 +156,14 @@ def get_activity_router() -> APIRouter:
 
         from cognee.infrastructure.databases.relational import get_relational_engine
         from cognee.modules.data.models.Dataset import Dataset
+        from cognee.modules.improve.result import LESSONS_RUN_INFO_KEY
+        from cognee.modules.improve.watermarks import IMPROVE_OPERATION_NAME
         from cognee.modules.pipelines.models import PipelineRun
+        from cognee.modules.pipelines.operations.run_sessions import (
+            get_run_session_ids,
+            rows_of_session,
+        )
+        from cognee.modules.session_distillation.first_lessons import FIRST_LESSONS_OPERATION
         from cognee.modules.users.models import User
 
         if dataset_id is not None:
@@ -170,9 +213,19 @@ def get_activity_router() -> APIRouter:
             )
             if pipeline_name is not None:
                 stmt = stmt.where(PipelineRun.pipeline_name == pipeline_name)
+            if session_id is not None:
+                stmt = stmt.where(PipelineRun.id.in_(rows_of_session(session_id)))
 
             result = await session.execute(stmt)
             rows = result.all()
+
+        sessions_by_row = await get_run_session_ids(run.id for run, *_ in rows)
+
+        def run_lessons(run) -> dict | None:
+            run_info = run.run_info or {}
+            if run.operation_name == IMPROVE_OPERATION_NAME:
+                return run_info.get(LESSONS_RUN_INFO_KEY)
+            return (run_info.get(FIRST_LESSONS_OPERATION) or {}).get("lessons")
 
         return [
             {
@@ -204,6 +257,12 @@ def get_activity_router() -> APIRouter:
                 # accepted-and-started, not finished. See docstring.
                 "background": run.background,
                 "error_class": run.error_class,
+                # Scrubbed when stored (modules/operations/scrub_error.py).
+                # Read-gated like dataset_name: the message can name the
+                # dataset's content (a file, a repository path).
+                "error_message": run.error_message
+                if run.dataset_id is None or run.dataset_id in permitted_dataset_id_set
+                else None,
                 # Passed through untouched: 0 is "measured zero" and NULL is
                 # "not measured", so a truthiness check would destroy the
                 # distinction the schema deliberately encodes.
@@ -213,10 +272,22 @@ def get_activity_router() -> APIRouter:
                 "started_at": run.started_at.isoformat() if run.started_at else None,
                 "ended_at": run.ended_at.isoformat() if run.ended_at else None,
                 "user_id": str(run.user_id) if run.user_id else None,
-                "session_id": run.session_id,
+                # Every session the row belongs to: one for a session-bound
+                # search or recall, several for an improve over several
+                # sessions, none for most rows. Stored in pipeline_run_sessions.
+                "session_ids": sessions_by_row.get(run.id, []),
                 "parent_operation_id": str(run.parent_operation_id)
                 if run.parent_operation_id
                 else None,
+                # The lessons an improve or first-lessons run stored and rejected.
+                # They are the dataset's content, so they are read-gated like
+                # dataset_name.
+                **(
+                    {"lessons": run_lessons(run)}
+                    if run.operation_name in (IMPROVE_OPERATION_NAME, FIRST_LESSONS_OPERATION)
+                    and run.dataset_id in permitted_dataset_id_set
+                    else {}
+                ),
             }
             for run, ds_name, owner_id, owner_email in rows
         ]
@@ -374,7 +445,10 @@ def get_activity_router() -> APIRouter:
             # Parse agent type from email
             # Internal email format: "sanitized-name+{parent_user_id}@cognee.agent"
             # The +{parent_user_id} suffix ensures uniqueness across users but
-            # must be stripped for display purposes.
+            # must be stripped for display purposes. An agent the plugin
+            # provision route minted carries "+plugin.{parent_user_id}" instead
+            # (see cognee.modules.integrations.agent_identity); the tag is
+            # not part of the id.
             # Legacy agents used "-" throughout, so we fall back to rsplit("-", 1)
             # when no "+" is present and the suffix looks like a hex UUID fragment.
             if is_agent:
@@ -382,6 +456,7 @@ def get_activity_router() -> APIRouter:
                 if "+" in local_part:
                     # Current format: name+user_id
                     display_name, agent_short_id = local_part.rsplit("+", 1)
+                    agent_short_id = agent_short_id.removeprefix(PLUGIN_EMAIL_TAG)
                 elif "-" in local_part:
                     # Legacy format: name-part-of-uuid — strip UUID suffix
                     prefix, suffix = local_part.rsplit("-", 1)

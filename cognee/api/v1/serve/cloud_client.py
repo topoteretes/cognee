@@ -1,5 +1,6 @@
 """Remote HTTP client that proxies V2 operations to a Cognee Cloud instance."""
 
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -8,8 +9,11 @@ from uuid import UUID
 
 import aiohttp
 
+from cognee.modules.conflicts.models import ConflictDetail
 from cognee.modules.ingestion.data_types.TextData import create_text_data
+from cognee.modules.pipelines.models.PipelineRun import PipelineRunStatus
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.code_graph.config import add_codegraph_options
 
 logger = get_logger("serve.cloud_client")
 
@@ -26,6 +30,38 @@ def _text_upload_filename(text: str) -> str:
     return create_text_data(text).get_metadata()["name"]
 
 
+def remote_graph_schema(graph_model: Any) -> dict | None:
+    """The ``graph_model`` a remote remember or cognify sends: the model as the JSON
+    schema the server rebuilds with ``graph_schema_to_graph_model``, typed ``Edge`` and
+    ``FromIdentity`` fields included, or None for the server's default ``KnowledgeGraph``.
+    A schema dict is sent as the caller gave it: a class rebuilt from it would serialize
+    to a different document.
+
+    A model the LLM extraction could not fill raises here, before anything is uploaded.
+    """
+    from cognee.shared.data_models import KnowledgeGraph
+    from cognee.shared.graph_model_utils import graph_model_to_graph_schema
+
+    if graph_model is None or graph_model is KnowledgeGraph:
+        return None
+    if isinstance(graph_model, dict):
+        return graph_model
+    return graph_model_to_graph_schema(graph_model)
+
+
+def _node_type_name(node_type: Any) -> str | None:
+    """The ``node_type`` wire form: the class name, or None for the NodeSet default.
+
+    Omitting the field is how the server is told "node-set tags", so the default
+    travels as nothing and only a typed graph scope names its class.
+    """
+    from cognee.modules.engine.models.node_set import NodeSet
+
+    if node_type is None or node_type is NodeSet:
+        return None
+    return node_type.__name__
+
+
 def _failed_update_result(body: str) -> dict | None:
     """Parse a 500 body as an update result when it is one with status "failed"."""
     from cognee.api.v1.update.result import UpdateResult
@@ -37,6 +73,21 @@ def _failed_update_result(body: str) -> dict | None:
     if isinstance(payload, dict) and payload.get("status") == "failed" and "data_id" in payload:
         return UpdateResult.model_validate(payload).model_dump()
     return None
+
+
+def _parse_status_tree(value):
+    """Turn a status route's JSON back into the local return types.
+
+    The routes serialize ``PipelineRunStatus`` to its string value; the local
+    ``datasets.get_status`` / ``get_progress`` return the enum members. Handles a
+    bare status, a progress entry ``{status, progress}`` and the per-pipeline
+    nesting. An unknown status string raises ``ValueError``.
+    """
+    if isinstance(value, str):
+        return PipelineRunStatus(value)
+    if "status" in value:
+        return {**value, "status": PipelineRunStatus(value["status"])}
+    return {name: _parse_status_tree(entry) for name, entry in value.items()}
 
 
 class CloudClient:
@@ -146,10 +197,14 @@ class CloudClient:
 
     async def remember(self, data: Any, dataset_name: str = "main_dataset", **kwargs) -> dict:
         """POST /api/v1/remember — ingest data and build knowledge graph."""
+        # Resolved first: a model the route cannot carry raises before any upload.
+        graph_schema = remote_graph_schema(kwargs.get("graph_model"))
         session = await self._get_session()
 
         form = aiohttp.FormData()
         form.add_field("datasetName", dataset_name)
+        if graph_schema is not None:
+            form.add_field("graph_model", json.dumps(graph_schema))
 
         if kwargs.get("dataset_id"):
             form.add_field("datasetId", str(kwargs["dataset_id"]))
@@ -170,12 +225,19 @@ class CloudClient:
             form.add_field("content_type", str(content_type_kw))
         if kwargs.get("import_mode") is not None:
             form.add_field("import_mode", str(kwargs["import_mode"]))
+        codegraph_config = kwargs.get("codegraph_config") or {}
+        codegraph_field = await self._codegraph_config_field(codegraph_config)
+        if codegraph_field is not None:
+            form.add_field("codegraph_config", codegraph_field)
+        declares_repositories = content_type_kw == "code" or bool(
+            codegraph_config.get("treat_as_repository")
+        )
 
         # Code repos travel as spec strings in the 'raw_data' form field —
         # the server clones git URLs itself and reads local paths from its own
         # filesystem (only useful when it shares the caller's filesystem).
         # Nothing is uploaded.
-        if content_type_kw == "code":
+        if declares_repositories:
             specs = data if isinstance(data, list) else [data]
             for spec in specs:
                 form.add_field("raw_data", str(spec))
@@ -204,21 +266,11 @@ class CloudClient:
                 form.add_field("data", skill_path.open("rb"), filename=rel)
         # Handle data — string or file-like objects
         elif isinstance(data, str):
-            form.add_field(
-                "data",
-                io.BytesIO(data.encode("utf-8")),
-                filename=_text_upload_filename(data),
-                content_type="text/plain",
-            )
+            self._add_string_field(form, data, codegraph_config)
         elif isinstance(data, list):
             for item in data:
                 if isinstance(item, str):
-                    form.add_field(
-                        "data",
-                        io.BytesIO(item.encode("utf-8")),
-                        filename=_text_upload_filename(item),
-                        content_type="text/plain",
-                    )
+                    self._add_string_field(form, item, codegraph_config)
                 elif hasattr(item, "read"):
                     name = getattr(item, "name", "upload")
                     form.add_field("data", item, filename=name)
@@ -231,7 +283,7 @@ class CloudClient:
         # large repos regardless.
         timeout = (
             self.UPLOAD_TIMEOUT
-            if kwargs.get("content_type") in ("cogx-archive", "code")
+            if kwargs.get("content_type") == "cogx-archive" or declares_repositories
             else self.DEFAULT_TIMEOUT
         )
         async with session.post(
@@ -293,6 +345,11 @@ class CloudClient:
             payload["top_k"] = kwargs["top_k"]
         if kwargs.get("system_prompt"):
             payload["system_prompt"] = kwargs["system_prompt"]
+        node_type_name = await self._node_type_payload(
+            kwargs.get("node_type"), kwargs.get("node_name")
+        )
+        if node_type_name is not None:
+            payload["node_type"] = node_type_name
         if kwargs.get("node_name"):
             payload["node_name"] = kwargs["node_name"]
         if kwargs.get("only_context"):
@@ -305,6 +362,8 @@ class CloudClient:
             payload["scope"] = kwargs["scope"]
         if kwargs.get("context_profile") is not None:
             payload["context_profile"] = kwargs["context_profile"]
+        if kwargs.get("record_context_usage"):
+            payload["record_context_usage"] = True
         if kwargs.get("include_references") is not None:
             payload["include_references"] = kwargs["include_references"]
         if kwargs.get("response_schema") is not None:
@@ -315,6 +374,10 @@ class CloudClient:
             payload["tools_trigger"] = kwargs["tools_trigger"]
         if kwargs.get("code_query") is not None:
             payload["code_query"] = kwargs["code_query"]
+        if kwargs.get("max_routed_datasets") is not None:
+            payload["max_routed_datasets"] = kwargs["max_routed_datasets"]
+        if kwargs.get("retriever_specific_config") is not None:
+            payload["retriever_specific_config"] = kwargs["retriever_specific_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/recall",
@@ -342,10 +405,12 @@ class CloudClient:
             payload["build_global_context_index"] = True
         if kwargs.get("build_truth_subspace"):
             payload["build_truth_subspace"] = True
-        if kwargs.get("review_conflicts"):
-            payload["review_conflicts"] = True
+        if kwargs.get("review_conflicts") is not None:
+            payload["review_conflicts"] = kwargs["review_conflicts"]
         if kwargs.get("feedback_alpha") is not None:
             payload["feedback_alpha"] = kwargs["feedback_alpha"]
+        if kwargs.get("checkout"):
+            payload["checkout"] = kwargs["checkout"]
         # Deprecated custom tasks (SDK-1115): the /improve DTO takes registry task
         # names, a data string and node_name. Task objects and the other scoping
         # options cannot cross the wire, so they fail loudly instead of the
@@ -386,23 +451,23 @@ class CloudClient:
 
         form = aiohttp.FormData()
         form.add_field("datasetName", dataset_name)
+        codegraph_config = kwargs.get("codegraph_config") or {}
+        codegraph_field = await self._codegraph_config_field(codegraph_config)
+        if codegraph_field is not None:
+            form.add_field("codegraph_config", codegraph_field)
 
-        if isinstance(data, str):
-            form.add_field(
-                "data",
-                io.BytesIO(data.encode("utf-8")),
-                filename=_text_upload_filename(data),
-                content_type="text/plain",
-            )
+        if codegraph_config.get("treat_as_repository"):
+            # Declared repositories travel as spec strings: the server clones git
+            # URLs itself and reads local paths from its own filesystem. Uploaded
+            # as text they would be documents.
+            for spec in data if isinstance(data, list) else [data]:
+                form.add_field("raw_data", str(spec))
+        elif isinstance(data, str):
+            self._add_string_field(form, data, codegraph_config)
         elif isinstance(data, list):
             for item in data:
                 if isinstance(item, str):
-                    form.add_field(
-                        "data",
-                        io.BytesIO(item.encode("utf-8")),
-                        filename=_text_upload_filename(item),
-                        content_type="text/plain",
-                    )
+                    self._add_string_field(form, item, codegraph_config)
                 elif hasattr(item, "read"):
                     name = getattr(item, "name", "upload")
                     form.add_field("data", item, filename=name)
@@ -484,10 +549,18 @@ class CloudClient:
             # UUIDs as UUID objects, the fallback reason as its enum member.
             return UpdateResult.model_validate(await resp.json()).model_dump()
 
-    # Set when the server's listing route has been probed for ``content_hash``;
-    # a class default so instances built without ``__init__`` (tests) start
-    # unknown too.
+    # Feature probes. The connect-time checks (/health, an authenticated GET) say
+    # the server is up and the key works, not which fields its routes know, so a
+    # feature a server predates is detected from its OpenAPI schema. The schema is
+    # fetched once per client; each probe caches its own answer. Class defaults so
+    # instances built without ``__init__`` (tests) start unknown too.
+    _openapi: dict | None = None
     _content_hash_lookup_supported: bool | None = None
+    _node_type_supported: bool | None = None
+
+    # The schema is a few hundred KiB; its own timeout keeps a slow docs route
+    # from holding a probe under the 600 s request timeout.
+    SCHEMA_PROBE_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
     _CONTENT_HASH_UNSUPPORTED = (
         "Remote server does not support content_hash lookup on "
@@ -496,30 +569,76 @@ class CloudClient:
         "rest of the dataset. Upgrade the server to use find_data() over serve()."
     )
 
+    _NODE_TYPE_UNSUPPORTED = (
+        "Remote server does not take node_type on POST /api/v1/search and "
+        "POST /api/v1/recall: it predates the field and would read node_name as node-set "
+        "tags, returning results for the wrong scope without an error. Upgrade the server "
+        "to use a typed node_type over serve(); node_name alone (node-set tags) still works."
+    )
+
+    _CODEGRAPH_CONFIG_UNSUPPORTED = (
+        "Remote server does not take codegraph_config on POST /api/v1/add, /cognify and "
+        "/remember: it predates the field (or its schema, GET /openapi.json, could not be "
+        "read), and would ignore it and ingest the data its own way without an error. "
+        "Upgrade the server, or call cognee.disconnect() to use codegraph_config locally."
+    )
+
+    _NODE_TYPE_UNKNOWN = (
+        "Could not read the remote server's schema (GET /openapi.json), so whether it "
+        "takes node_type on POST /api/v1/search and POST /api/v1/recall is unknown. A "
+        "server that predates the field would read node_name as node-set tags and return "
+        "results for the wrong scope without an error, so the typed scope is not sent. "
+        "Make /openapi.json reachable from this client; node_name alone (node-set tags) "
+        "still works."
+    )
+
+    async def _server_openapi(self) -> dict | None:
+        """The server's OpenAPI document, fetched once per client.
+
+        ``None`` means it could not be read (no schema served, not JSON, or the
+        read ran past ``SCHEMA_PROBE_TIMEOUT``) and is not cached, so a later call
+        can still find out.
+        """
+        if self._openapi is not None:
+            return self._openapi
+        try:
+            session = await self._get_session()
+            async with session.get(
+                f"{self.service_url}/openapi.json", timeout=self.SCHEMA_PROBE_TIMEOUT
+            ) as resp:
+                if resp.status >= 400:
+                    return None
+                schema = await resp.json()
+        # A total-timeout is a bare asyncio.TimeoutError (the builtin on 3.11+), not
+        # a ClientError: only a connect-phase timeout is one.
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
+            logger.warning("could not read the server schema from /openapi.json")
+            return None
+        if not isinstance(schema, dict):
+            return None
+        self._openapi = schema
+        return schema
+
     async def supports_content_hash_lookup(self) -> bool | None:
         """Whether the server's dataset listing takes a ``content_hash`` query param.
 
         FastAPI drops an unknown query param without an error, so a server
         older than the content-hash lookup answers ``?content_hash=`` with the
         whole dataset listing, which ``find_data()`` would then hand back as
-        matches. Probed once per client from ``/openapi.json`` (the check the
-        MCP server makes for ``QAEntry.node_set``). ``None`` means unknown (no
-        schema served, or no listing route in it) and is not cached, so a
-        later call can still find out; the row-level check in ``list_data``
-        fails closed either way.
+        matches. ``None`` means unknown (no schema served, or no listing route in
+        it) and is not cached; the row-level check in ``list_data`` fails closed
+        either way, so an unknown server is still asked.
         """
         if self._content_hash_lookup_supported is not None:
             return self._content_hash_lookup_supported
+        schema = await self._server_openapi()
+        if schema is None:
+            return None
         try:
-            session = await self._get_session()
-            async with session.get(f"{self.service_url}/openapi.json") as resp:
-                if resp.status >= 400:
-                    return None
-                schema = await resp.json()
             parameters = schema["paths"]["/api/v1/datasets/{dataset_id}/data"]["get"].get(
                 "parameters", []
             )
-        except (aiohttp.ClientError, ValueError, KeyError, TypeError, AttributeError):
+        except (KeyError, TypeError, AttributeError):
             logger.warning(
                 "find_data: could not read the server schema to check content_hash support"
             )
@@ -536,6 +655,97 @@ class CloudClient:
                 "lookups over serve() are refused until it is upgraded"
             )
         return self._content_hash_lookup_supported
+
+    @staticmethod
+    def _add_string_field(form: aiohttp.FormData, text: str, codegraph_config: dict) -> None:
+        """One string of the call's data: a text upload, or a repository spec.
+
+        A string is uploaded as a text document. With options for a repository's
+        add (``include_documents=False``, ``repo_credentials``) the server has to
+        see a repository URL as the caller wrote it, in ``raw_data``, to detect
+        the repository those options are for: uploaded, it would be a document
+        holding a URL.
+        """
+        from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
+
+        if add_codegraph_options(codegraph_config) and code_repo_clone_url(text) is not None:
+            form.add_field("raw_data", text)
+            return
+        form.add_field(
+            "data",
+            io.BytesIO(text.encode("utf-8")),
+            filename=_text_upload_filename(text),
+            content_type="text/plain",
+        )
+
+    async def _codegraph_config_field(self, codegraph_config: dict | None) -> str | None:
+        """The ``codegraph_config`` to send as a JSON string, or None when there is none.
+
+        A request ignores a field the server does not know, so a server older than
+        the field would drop the options without an error. One schema read decides
+        for the three routes, which take the field together: the cognify body is the
+        one of them with a named schema.
+        """
+        if not codegraph_config:
+            return None
+        schema = await self._server_openapi()
+        try:
+            properties = schema["components"]["schemas"]["CognifyPayloadDTO"]["properties"]
+        except (KeyError, TypeError):
+            properties = {}
+        if "codegraphConfig" not in properties:
+            raise ValueError(self._CODEGRAPH_CONFIG_UNSUPPORTED)
+        return json.dumps(codegraph_config)
+
+    async def supports_node_type(self) -> bool | None:
+        """Whether the server's search and recall request bodies take ``nodeType``.
+
+        Request bodies ignore unknown fields, so a server older than the field
+        accepts the body and reads ``nodeName`` as node-set tags: no error, and
+        results for the wrong scope. ``None`` means unknown (no schema served) and
+        is not cached, so a later call can still find out.
+        """
+        if self._node_type_supported is not None:
+            return self._node_type_supported
+        schema = await self._server_openapi()
+        if schema is None:
+            return None
+        try:
+            schemas = schema["components"]["schemas"]
+            self._node_type_supported = all(
+                "nodeType" in schemas.get(name, {}).get("properties", {})
+                for name in ("SearchPayloadDTO", "RecallPayloadDTO")
+            )
+        except (KeyError, TypeError, AttributeError):
+            logger.warning("could not read the server schema to check node_type support")
+            return None
+        if not self._node_type_supported:
+            logger.warning(
+                "the remote server predates node_type on search and recall; "
+                "typed scopes over serve() are refused until it is upgraded"
+            )
+        return self._node_type_supported
+
+    async def _node_type_payload(self, node_type: Any, node_name: Any) -> str | None:
+        """The ``node_type`` to send: None for the node-set default, else the class name.
+
+        ``node_type`` only changes what ``node_name`` means, so without names the
+        field has no effect and goes to any server unprobed. With names a typed
+        scope is sent only to a server known to read it: an old server would apply
+        the wrong scope, and a response carries nothing that would show it, so a
+        server whose schema cannot be read is refused too. Dropping the type or the
+        names instead would return results the caller did not ask for, with nothing
+        to tell them.
+        """
+        node_type_name = _node_type_name(node_type)
+        if node_type_name is None or not node_name:
+            return node_type_name
+        supported = await self.supports_node_type()
+        if supported is None:
+            raise RuntimeError(self._NODE_TYPE_UNKNOWN)
+        if not supported:
+            raise RuntimeError(self._NODE_TYPE_UNSUPPORTED)
+        return node_type_name
 
     async def list_data(self, dataset_id: UUID, *, content_hash: str | None = None) -> list:
         """Traverse bounded pages, deduplicating overlaps during concurrent ingest.
@@ -609,6 +819,49 @@ class CloudClient:
                 matches.append(row)
         return matches
 
+    async def list_datasets(self) -> list:
+        """GET /api/v1/datasets/ — every dataset the caller can read."""
+        session = await self._get_session()
+        # The collection route has a trailing slash; the slash-less form
+        # 307-redirects (and has downgraded to http:// behind proxies).
+        async with session.get(f"{self.service_url}/api/v1/datasets/") as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote list_datasets failed ({resp.status}): {body}")
+            return await resp.json()
+
+    async def get_status(
+        self, dataset_ids: list[UUID], pipeline_names: list[str] | None = None
+    ) -> dict:
+        """GET /api/v1/datasets/status — same shape and value types as ``datasets.get_status``."""
+        return await self._dataset_status("status", dataset_ids, pipeline_names)
+
+    async def get_progress(
+        self, dataset_ids: list[UUID], pipeline_names: list[str] | None = None
+    ) -> dict:
+        """GET /api/v1/datasets/status/progress — same shape and value types as
+        ``datasets.get_progress``."""
+        return await self._dataset_status("status/progress", dataset_ids, pipeline_names)
+
+    async def _dataset_status(
+        self, route: str, dataset_ids: list[UUID], pipeline_names: list[str] | None
+    ) -> dict:
+        # The route reads an empty dataset list as "every readable dataset";
+        # the local call reports nothing for it, so keep the local meaning.
+        if not dataset_ids:
+            return {}
+        params = [("dataset", str(dataset_id)) for dataset_id in dataset_ids]
+        params.extend(("pipeline", name) for name in pipeline_names or [])
+        session = await self._get_session()
+        async with session.get(
+            f"{self.service_url}/api/v1/datasets/{route}", params=params
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote dataset {route} failed ({resp.status}): {body}")
+            payload = await resp.json()
+        return {dataset_id: _parse_status_tree(value) for dataset_id, value in payload.items()}
+
     async def sparql(
         self,
         dataset_id: UUID,
@@ -635,9 +888,12 @@ class CloudClient:
 
     async def cognify(self, datasets: Any = None, **kwargs) -> dict:
         """POST /api/v1/cognify — build the knowledge graph."""
+        graph_schema = remote_graph_schema(kwargs.get("graph_model"))
         session = await self._get_session()
 
         payload: dict = {}
+        if graph_schema is not None:
+            payload["graph_model"] = graph_schema
         if datasets:
             payload["datasets"] = (
                 [str(d) for d in datasets] if isinstance(datasets, list) else [str(datasets)]
@@ -650,6 +906,8 @@ class CloudClient:
             payload["chunk_size"] = kwargs["chunk_size"]
         if kwargs.get("chunks_per_batch") is not None:
             payload["chunks_per_batch"] = kwargs["chunks_per_batch"]
+        if await self._codegraph_config_field(kwargs.get("codegraph_config")) is not None:
+            payload["codegraph_config"] = kwargs["codegraph_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/cognify",
@@ -679,6 +937,11 @@ class CloudClient:
             payload["topK"] = kwargs["top_k"]
         if kwargs.get("system_prompt"):
             payload["systemPrompt"] = kwargs["system_prompt"]
+        node_type_name = await self._node_type_payload(
+            kwargs.get("node_type"), kwargs.get("node_name")
+        )
+        if node_type_name is not None:
+            payload["nodeType"] = node_type_name
         if kwargs.get("node_name"):
             payload["nodeName"] = kwargs["node_name"]
         if kwargs.get("only_context") is not None:
@@ -701,6 +964,10 @@ class CloudClient:
             payload["includeReferences"] = kwargs["include_references"]
         if kwargs.get("code_query") is not None:
             payload["codeQuery"] = kwargs["code_query"]
+        if kwargs.get("max_routed_datasets") is not None:
+            payload["maxRoutedDatasets"] = kwargs["max_routed_datasets"]
+        if kwargs.get("retriever_specific_config") is not None:
+            payload["retrieverSpecificConfig"] = kwargs["retriever_specific_config"]
 
         async with session.post(
             f"{self.service_url}/api/v1/search",
@@ -737,3 +1004,58 @@ class CloudClient:
                 body = await resp.text()
                 raise RuntimeError(f"Remote forget failed ({resp.status}): {body}")
             return await resp.json()
+
+    async def list_conflicts(
+        self, dataset_id: UUID, *, status: str | None = None
+    ) -> list[ConflictDetail]:
+        """GET /api/v1/conflicts — a dataset's conflicts with their competing facts."""
+        session = await self._get_session()
+
+        params = {"dataset_id": str(dataset_id)}
+        if status:
+            params["status"] = status
+
+        async with session.get(
+            f"{self.service_url}/api/v1/conflicts",
+            params=params,
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote list_conflicts failed ({resp.status}): {body}")
+            payload = await resp.json()
+        if not isinstance(payload, list):
+            raise RuntimeError("Remote list_conflicts returned an invalid conflict list")
+        return [ConflictDetail.model_validate(item) for item in payload]
+
+    async def resolve_conflict(
+        self,
+        conflict_id: UUID,
+        *,
+        dataset_id: UUID,
+        selected_fact_id: UUID | None = None,
+        reason: str | None = None,
+        explanation: str | None = None,
+        fact_ids: list[UUID] | None = None,
+    ) -> ConflictDetail:
+        """POST /api/v1/conflicts/{conflict_id}/resolve — accept one competing fact, or
+        explain why the listed facts stand."""
+        session = await self._get_session()
+
+        payload: dict = {"datasetId": str(dataset_id)}
+        if selected_fact_id is not None:
+            payload["selectedFactId"] = str(selected_fact_id)
+        if reason is not None:
+            payload["reason"] = reason
+        if explanation is not None:
+            payload["explanation"] = explanation
+        if fact_ids is not None:
+            payload["factIds"] = [str(fact_id) for fact_id in fact_ids]
+
+        async with session.post(
+            f"{self.service_url}/api/v1/conflicts/{conflict_id}/resolve",
+            json=payload,
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"Remote resolve_conflict failed ({resp.status}): {body}")
+            return ConflictDetail.model_validate(await resp.json())

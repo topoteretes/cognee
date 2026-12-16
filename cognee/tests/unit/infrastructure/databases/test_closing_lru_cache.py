@@ -25,6 +25,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _frozen_heap():
+    """Keep the tests' gc.collect() calls cheap. A full collection scans every live
+    object, and in a CI shard the earlier tests leave over a million: the 100-cycle
+    test then spent minutes collecting. Frozen objects are skipped, so each collection
+    scans only what the test itself created."""
+    gc.freeze()
+    yield
+    gc.unfreeze()
+
+
 class _Closeable:
     """Stub with a sync close() that records calls."""
 
@@ -1014,6 +1025,39 @@ def test_name_bound_pin_predicate_resolves_parameter():
     assert create.cache_info().currsize == 2
 
 
+@pytest.mark.parametrize(
+    ("queue_enabled", "access_control", "pinned"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_default_store_is_pinned_under_access_control(queue_enabled, access_control, pinned):
+    """An empty database name is the deployment's default store: no dataset slot
+    ever covers it, yet prune and dataset routing use it outside any slot, so
+    the queue pins it under access control and the idle reaper leaves it alone."""
+    from unittest.mock import MagicMock, patch
+
+    from cognee.infrastructure.databases.dataset_queue.pinning import dataset_queue_pin_predicate
+
+    predicate = dataset_queue_pin_predicate("db_name")
+    predicate.bind_signature({"provider": 0, "db_name": 1})
+
+    fake_queue = MagicMock()
+    fake_queue.enabled = queue_enabled
+    fake_queue.active_dataset_ids.return_value = set()
+    with (
+        patch(
+            "cognee.infrastructure.databases.dataset_queue.dataset_queue",
+            return_value=fake_queue,
+        ),
+        patch(
+            "cognee.context_global_variables.backend_access_control_enabled",
+            return_value=access_control,
+        ),
+    ):
+        assert predicate(("lancedb", "")) is pinned
+        # A dataset store is still pinned by its slot alone.
+        assert predicate(("lancedb", "dataset-1.lance.db")) is False
+
+
 def test_name_bound_pin_predicate_rejects_unknown_parameter():
     """A typo'd parameter name fails at decoration time, not silently at runtime."""
     import pytest
@@ -1211,6 +1255,98 @@ def test_wait_for_pending_close_is_bounded(monkeypatch):
     assert new_value.name == "new"
     assert lost.done() is False  # we gave up waiting; the future is not resolved...
     assert "k" not in cache._closing  # ...but it is dropped, so no repeated waits
+
+
+class _SlowAsyncClose:
+    """Async close() that is still running after one loop iteration, like a
+    real engine dispose."""
+
+    def __init__(self, name):
+        self.name = name
+
+    async def close(self):
+        import asyncio
+
+        await asyncio.sleep(0.05)
+
+
+def _evict_on_a_loop_that_then_closes(cache):
+    """Evict inside a coroutine, then close its loop the way pytest-asyncio
+    0.26 ends a test: no cancellation, so the close task never runs again."""
+    import asyncio
+
+    async def evict():
+        cache.get_or_create("k", lambda: _SlowAsyncClose("old"))
+        assert cache.evict("k") is True
+
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(evict())
+    loop.run_until_complete(loop.shutdown_asyncgens())
+    loop.close()
+    assert "k" in cache._closing  # the close is registered and will never finish
+
+
+def test_async_creator_does_not_wait_for_a_close_on_a_closed_loop(monkeypatch):
+    """A close abandoned on a closed loop is not waited on: the next async
+    creator proceeds at once instead of after ``PENDING_CLOSE_WAIT_SECONDS``."""
+    import asyncio
+
+    from cognee.infrastructure.databases.utils import closing_lru_cache as cache_module
+
+    monkeypatch.setattr(cache_module, "PENDING_CLOSE_WAIT_SECONDS", 60)
+    cache = ClosingLRUCache(maxsize=8, lease=True)
+    _evict_on_a_loop_that_then_closes(cache)
+
+    async def recreate():
+        return await asyncio.wait_for(
+            cache.aget_or_create("k", lambda: _SlowAsyncClose("new")), timeout=5
+        )
+
+    assert asyncio.run(recreate()).name == "new"
+    assert "k" not in cache._closing
+
+
+def test_sync_creator_does_not_wait_for_a_close_on_a_closed_loop(monkeypatch):
+    """The sync path (no running loop) skips an abandoned close the same way."""
+    import time
+
+    from cognee.infrastructure.databases.utils import closing_lru_cache as cache_module
+
+    monkeypatch.setattr(cache_module, "PENDING_CLOSE_WAIT_SECONDS", 5)
+    cache = ClosingLRUCache(maxsize=8, lease=False)
+    _evict_on_a_loop_that_then_closes(cache)
+
+    started = time.monotonic()
+    assert cache.get_or_create("k", lambda: _SlowAsyncClose("new")).name == "new"
+    assert time.monotonic() - started < 1
+    assert "k" not in cache._closing
+
+
+def test_a_pending_close_may_be_resolved_by_more_than_one_waiter(monkeypatch):
+    """Lookups in different threads can find the same abandoned close and each
+    resolve it. Whichever comes second must proceed, not raise
+    ``InvalidStateError``."""
+    cache = ClosingLRUCache(maxsize=8)
+    pending = cache._register_pending_close("k")
+
+    # A resolver that asks ``done()`` first is overtaken right after asking:
+    # the other waiter resolves the close before this one does.
+    real_done = pending.done
+
+    def unresolved_until_the_other_waiter_resolves():
+        was_done = real_done()
+        if not was_done:
+            pending.set_result(None)
+        return was_done
+
+    monkeypatch.setattr(pending, "done", unresolved_until_the_other_waiter_resolves)
+
+    cache._resolve_pending_close("k", pending)
+    # And a waiter that arrives once the close is resolved.
+    cache._resolve_pending_close("k", pending)
+
+    assert pending.result(timeout=0) is None
+    assert "k" not in cache._closing
 
 
 # -- Exception surfacing: unexpected failures must never be silent -----------

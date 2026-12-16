@@ -9,24 +9,37 @@ This module provides a unified interface for interacting with Cognee, supporting
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import mimetypes
 import os
 import sys
-import tempfile
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from urllib.parse import quote
+from uuid import UUID, uuid4
 
 import httpx
+from starlette.datastructures import UploadFile
 
 from cognee.shared.logging_utils import get_logger
 
 try:
-    from .server_utils import RecallState, classify_recall_state, normalize_delete_mode
+    from .server_utils import (
+        RecallState,
+        classify_recall_state,
+        normalize_delete_mode,
+        validate_top_k,
+    )
 except ImportError:
-    from server_utils import RecallState, classify_recall_state, normalize_delete_mode
+    from server_utils import (
+        RecallState,
+        classify_recall_state,
+        normalize_delete_mode,
+        validate_top_k,
+    )
 
 try:
     from .retrieval_utils import get_chunk_neighbors_from_graph, get_document_from_graph
@@ -39,6 +52,86 @@ logger = get_logger()
 # 300s client timeout intended for long POSTs like cognify: a hung or black-holed
 # GET would otherwise freeze the caller for a full 5 minutes.
 READ_TIMEOUT_SECONDS = 30.0
+# Session writes (a Q&A turn is embedded on the way in, a deletion clears the
+# session's vectors) are quick but not as quick as a read.
+SESSION_WRITE_TIMEOUT_SECONDS = 60.0
+# The time windows GET /api/v1/sessions takes as `range`; "all" has no start.
+SESSION_RANGES = {"24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30)}
+
+
+class CogneeRequestError(httpx.HTTPStatusError):
+    """A Cognee API answered with an error, with the server's own reason.
+
+    An ``httpx.HTTPStatusError``, like ``raise_for_status()``'s, so callers that
+    handle those keep working (the hosted server resets a stale tenant on them);
+    its message adds the reason ``raise_for_status()`` leaves out.
+    """
+
+    def __init__(self, message: str, response: httpx.Response):
+        super().__init__(message, request=response.request, response=response)
+
+    @property
+    def status_code(self) -> int:
+        return self.response.status_code
+
+
+def _raise_for_status(response: httpx.Response, action: str) -> None:
+    """Raise ``CogneeRequestError`` for a non-2xx answer, quoting its reason."""
+    if response.is_success:
+        return
+    try:
+        body: Any = response.json()
+    except ValueError:
+        body = response.text
+    detail: Any = body
+    if isinstance(body, dict):
+        detail = body.get("error") or body.get("detail") or body.get("message") or ""
+    if not isinstance(detail, str):
+        detail = json.dumps(detail, default=str)
+    detail = " ".join(detail.split())[:300]
+    reason = f": {detail}" if detail else ""
+    raise CogneeRequestError(f"{action} failed (HTTP {response.status_code}){reason}", response)
+
+
+def _detail_404(response: httpx.Response) -> Any:
+    """The JSON ``detail`` of a 404, or None for any other answer."""
+    if response.status_code != 404:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("detail") if isinstance(body, dict) else None
+
+
+def _is_missing_route(response: httpx.Response) -> bool:
+    """A 404 from routing (FastAPI's bare "Not Found"): a server without the
+    sessions API, not a session that does not exist."""
+    return _detail_404(response) == "Not Found"
+
+
+def _is_no_such_session(response: httpx.Response) -> bool:
+    """The sessions endpoints' own 404 for a session the caller does not have.
+
+    Any other 404 (a gateway's for a tenant that is gone, with an empty body) is
+    an error, not an answer: it must raise rather than read as "no session".
+    """
+    return _detail_404(response) == "session not found"
+
+
+def _session_path(session_id: str) -> str:
+    return f"/api/v1/sessions/{quote(session_id, safe='')}"
+
+
+def _status_values(tree: Any) -> Any:
+    """Replace the SDK's ``PipelineRunStatus`` members with their string values.
+
+    API mode receives these values as strings over HTTP. Direct mode returns the
+    same form, so callers such as ``classify_recall_state`` see one shape.
+    """
+    if isinstance(tree, dict):
+        return {key: _status_values(value) for key, value in tree.items()}
+    return getattr(tree, "value", tree)
 
 
 def _default_recall_system_prompt() -> str | None:
@@ -67,6 +160,95 @@ def _default_recall_system_prompt() -> str | None:
         if text:
             return text
     return None
+
+
+def _default_recall_search_type() -> str | None:
+    """Return the server-side default search type for recall, if configured.
+
+    Opt-in via COGNEE_MCP_RECALL_SEARCH_TYPE, for example
+    HYBRID_COMPLETION_DECOMPOSITION. Used only when the caller names no
+    search type and sends no session_id, so clients that cannot be told which
+    search type to use (chat apps where the model writes the tool call) still
+    get it. A call with a session_id is left alone: core reads the session
+    cache only when no search type is given, so filling one in would silently
+    turn off session recall for that caller.
+    Returns None when unset, leaving auto-routing in place.
+    """
+    value = (os.environ.get("COGNEE_MCP_RECALL_SEARCH_TYPE") or "").strip()
+    return value.upper() or None
+
+
+def _default_recall_top_k() -> int:
+    """Return the default top_k for recall: COGNEE_MCP_RECALL_TOP_K, else 15.
+
+    An unusable value is logged and ignored rather than failing every recall.
+    """
+    raw = (os.environ.get("COGNEE_MCP_RECALL_TOP_K") or "").strip()
+    if raw:
+        try:
+            return validate_top_k(raw)
+        except ValueError as error:
+            logger.warning("Ignoring COGNEE_MCP_RECALL_TOP_K=%r: %s", raw, error)
+    return 15
+
+
+def _fresh_recall_session_id() -> str | None:
+    """Return a new session id for one recall call, if COGNEE_MCP_RECALL_FRESH_SESSION is on.
+
+    A recall without a session_id runs in the tenant's default session, which every
+    call made with the same API key shares, so earlier questions and answers come
+    back as conversation history. With the setting on, a call that sends no
+    session_id gets a session of its own. Off (the default) leaves requests unchanged.
+    """
+    flag = (os.environ.get("COGNEE_MCP_RECALL_FRESH_SESSION") or "").strip().lower()
+    if flag in {"1", "true", "yes", "on"}:
+        return f"mcp-recall-{uuid4().hex}"
+    return None
+
+
+def _default_recall_retriever_config() -> dict | None:
+    """Return the server-side default retriever_specific_config for recall, if configured.
+
+    Opt-in via environment:
+      COGNEE_MCP_RECALL_RETRIEVER_CONFIG       inline JSON object
+      COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE  path to a JSON file holding the object
+
+    The object is the retriever_specific_config that /api/v1/recall and
+    cognee.recall() take, for example {"max_subqueries": 4, "chunks_top_k": 20}.
+    A "decomposition_system_prompt_file" key is read (relative to the JSON file
+    when given in the file form) and sent as "decomposition_system_prompt", so a
+    long planning prompt can live in its own text file. Keys the chosen search
+    type does not read are ignored by cognee.
+
+    Returns None when neither is set or the configuration cannot be read.
+    """
+    inline = (os.environ.get("COGNEE_MCP_RECALL_RETRIEVER_CONFIG") or "").strip()
+    path = (os.environ.get("COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE") or "").strip()
+    if not inline and not path:
+        return None
+    source = (
+        "COGNEE_MCP_RECALL_RETRIEVER_CONFIG"
+        if inline
+        else "COGNEE_MCP_RECALL_RETRIEVER_CONFIG_FILE"
+    )
+    try:
+        if inline:
+            config, base = json.loads(inline), None
+        else:
+            file = Path(path).expanduser()
+            config, base = json.loads(file.read_text(encoding="utf-8")), file.parent
+        if not isinstance(config, dict):
+            raise ValueError("expected a JSON object")
+        prompt_file = config.pop("decomposition_system_prompt_file", None)
+        if prompt_file:
+            prompt_path = Path(str(prompt_file)).expanduser()
+            if not prompt_path.is_absolute() and base is not None:
+                prompt_path = base / prompt_path
+            config["decomposition_system_prompt"] = prompt_path.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError) as error:  # json.JSONDecodeError is a ValueError
+        logger.warning("Ignoring %s: %s", source, error)
+        return None
+    return config or None
 
 
 class CogneeClient:
@@ -215,20 +397,21 @@ class CogneeClient:
         """
         if content_base64:
             return CogneeClient._file_upload(filename, content_base64)
-        if isinstance(data, (str, Path)) and os.path.isfile(data):
+        if isinstance(data, (str, Path)):
             # The file is read here, on the MCP host, so it has to pass the same
-            # guards direct-mode ingestion applies to this string: a path outside
-            # COGNEE_ALLOWED_LOCAL_FILE_ROOTS is stored as text, and with
-            # ACCEPT_LOCAL_FILE_PATH=false a local file is refused outright.
-            from cognee.modules.ingestion.exceptions import IngestionError
+            # guards direct-mode ingestion applies to this string. With the gate
+            # closed, screen_server_paths refuses a server path without a lookup
+            # and anything else is text; open, an existing file inside
+            # COGNEE_ALLOWED_LOCAL_FILE_ROOTS is uploaded as the file.
             from cognee.tasks.ingestion.save_data_item_to_storage import (
                 _resolve_local_file_uri,
-                settings,
+                local_file_paths_accepted,
             )
+            from cognee.tasks.ingestion.screen_server_paths import screen_server_paths
 
-            if _resolve_local_file_uri(data) is not None:
-                if not settings.accept_local_file_path:
-                    raise IngestionError(message="Local files are not accepted.")
+            if not local_file_paths_accepted():
+                screen_server_paths(data)
+            elif os.path.isfile(data) and _resolve_local_file_uri(data) is not None:
                 return CogneeClient._path_upload(data)
         return CogneeClient._text_upload(data)
 
@@ -362,16 +545,8 @@ class CogneeClient:
             # API mode: Make HTTP request
             endpoint = f"{self.api_url}/api/v1/search"
             payload = {"query": query_text, "search_type": query_type.upper(), "top_k": top_k}
-            if not datasets:
-                # Cloud search with no dataset targets the (usually empty) default
-                # dataset and 404s with NoDataError. Default to every dataset the
-                # caller can see so an unscoped query ("what do you know?") searches
-                # real memory instead of nothing. Unauthorized/empty datasets are
-                # filtered server-side, so passing them all is safe. A failure to
-                # list datasets (e.g. the cloud is unreachable) is left to
-                # propagate: it means the search would fail anyway, and surfacing
-                # it beats silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
+            # Omitted scope is resolved by the server, including shared datasets.
+            # Converting its dataset list back to names loses owner-only resolution.
             if datasets:
                 payload["datasets"] = datasets
             if system_prompt:
@@ -523,12 +698,17 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_status
-
+            # Direct mode: the SDK reads the local store, or the remote
+            # instance when the server was started with a serve URL. It is the
+            # lookup the status endpoint uses, so the deprecated
+            # code_graph_pipeline alias behaves as in API mode. No name
+            # means the SDK default, as API mode leaves it to the server.
+            # Ids from list_datasets() arrive as strings; the SDK takes UUIDs.
             with redirect_stdout(sys.stderr):
-                status = await get_pipeline_status(dataset_ids, pipeline_name)
-                return status
+                status = await self.cognee.datasets.get_status(
+                    [UUID(str(d)) for d in dataset_ids], [pipeline_name] if pipeline_name else None
+                )
+            return _status_values(status)
 
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """
@@ -560,13 +740,10 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: Call cognee directly
-            from cognee.modules.data.methods import get_datasets
-            from cognee.modules.users.methods import get_default_user
-
+            # Direct mode: every dataset the default user can read, as in API
+            # mode. The SDK routes to the remote instance under a serve URL.
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
-                datasets = await get_datasets(user.id)
+                datasets = await self.cognee.datasets.list_datasets()
                 return [
                     {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
                     for d in datasets
@@ -697,34 +874,14 @@ class CogneeClient:
                 # Session mode: POST a JSON QAEntry so the backend receives
                 # real text, not a multipart-file placeholder that triggers
                 # the _SESSION_PLACEHOLDER_PREFIXES skip in _add_to_session.
-                endpoint = f"{self.api_url}/api/v1/remember/entry"
-                payload = {
-                    "entry": {
-                        "type": "qa",
-                        "question": "",
-                        "answer": str(data),
-                        "context": "",
-                    },
-                    "dataset_name": dataset_name,
-                    "session_id": session_id,
-                }
-                if node_set:
-                    if await self._server_takes_entry_node_set() is False:
-                        raise ValueError(
-                            "This Cognee server does not support node_set on session "
-                            "entries and would store the entry untagged. Upgrade the "
-                            "server, or omit node_set."
-                        )
-                    payload["entry"]["node_set"] = list(node_set)
-                if not self_improvement:
-                    payload["self_improvement"] = False
-                response = await self.client.post(
-                    endpoint,
-                    json=payload,
-                    headers=self._get_headers(),
+                return await self._post_qa_entry(
+                    session_id=session_id,
+                    question="",
+                    answer=str(data),
+                    dataset_name=dataset_name,
+                    node_set=node_set,
+                    self_improvement=self_improvement,
                 )
-                response.raise_for_status()
-                return response.json()
 
             endpoint = f"{self.api_url}/api/v1/remember"
             files = self._build_upload(data, filename, content_base64)
@@ -749,8 +906,6 @@ class CogneeClient:
             with redirect_stdout(sys.stderr):
                 ontology_config = None
                 if ontology_keys:
-                    from io import StringIO
-
                     from cognee.api.v1.ontologies.ontologies import OntologyService
                     from cognee.modules.engine.operations.setup import setup
                     from cognee.modules.ontology.rdf_xml.RDFLibOntologyResolver import (
@@ -767,20 +922,19 @@ class CogneeClient:
                     # remember() is careful to initialise before resolving a user.
                     await setup()
                     user = await get_default_user()
-                    contents = OntologyService().get_ontology_contents(ontology_keys, user)
+                    # Same loader as the REST cognify/remember routers: the stored
+                    # upload keeps its detected format, filename and content type,
+                    # so Turtle/JSON-LD ontologies are parsed with the right parser.
+                    ontology_files = await OntologyService().get_ontology_files(ontology_keys, user)
                     ontology_config = {
-                        "ontology_resolver": RDFLibOntologyResolver(
-                            ontology_file=[StringIO(content) for content in contents]
-                        )
+                        "ontology_resolver": RDFLibOntologyResolver(ontology_file=ontology_files)
                     }
 
-                tmp_dir = None
                 if content_base64:
+                    # An upload, like the API's: never a path on this server,
+                    # which a network caller (sse/http) would be refused.
                     safe_name, raw_bytes = self._decode_upload(filename, content_base64)
-                    tmp_dir = tempfile.mkdtemp(prefix="cognee_upload_")
-                    remember_data = os.path.join(tmp_dir, safe_name)
-                    with open(remember_data, "wb") as f:
-                        f.write(raw_bytes)
+                    remember_data = UploadFile(file=io.BytesIO(raw_bytes), filename=safe_name)
                 else:
                     remember_data = data
 
@@ -799,18 +953,7 @@ class CogneeClient:
                 if node_set:
                     kwargs["node_set"] = list(node_set)
 
-                try:
-                    result = await self.cognee.remember(**kwargs)
-                finally:
-                    if tmp_dir is not None:
-                        try:
-                            os.unlink(remember_data)
-                        except OSError:
-                            pass
-                        try:
-                            os.rmdir(tmp_dir)
-                        except OSError:
-                            pass
+                result = await self.cognee.remember(**kwargs)
 
                 return {
                     "status": getattr(result, "status", "completed"),
@@ -840,19 +983,21 @@ class CogneeClient:
                 return None
             return max(minimum, deadline - asyncio.get_running_loop().time())
 
-        pipelines = ["add_pipeline", "cognify_pipeline", "code_graph_pipeline"]
+        # Not code_graph_pipeline: code repositories are built under
+        # cognify_pipeline, and the server answers that deprecated name with the
+        # same cognify run, so asking for both would count one build twice.
+        pipelines = ["add_pipeline", "cognify_pipeline"]
+        hop = remaining()
+        visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
+        selected = (
+            visible
+            if not datasets
+            else [d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets]
+        )
+        if not selected:
+            return RecallState("none")
+
         if self.use_api:
-            hop = remaining()
-            visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
-            selected = (
-                visible
-                if not datasets
-                else [
-                    d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
-                ]
-            )
-            if not selected:
-                return RecallState("none")
             params = [("dataset", str(d["id"])) for d in selected]
             params.extend(("pipeline", pipeline) for pipeline in pipelines)
             response = await self.client.get(
@@ -864,20 +1009,12 @@ class CogneeClient:
             response.raise_for_status()
             return classify_recall_state(response.json())
 
-        from cognee.modules.data.methods import get_authorized_existing_datasets
-        from cognee.modules.pipelines.operations.get_pipeline_status import get_pipeline_progress
-        from cognee.modules.users.methods import get_default_user
-
-        user = await get_default_user()
-        selected = await get_authorized_existing_datasets(datasets, "read", user)
-        if not selected:
-            return RecallState("none")
-        ids = [dataset.id for dataset in selected]
-        progress = {str(dataset.id): {} for dataset in selected}
-        for pipeline in pipelines:
-            for dataset_id, run in (await get_pipeline_progress(ids, pipeline)).items():
-                progress[str(dataset_id)][pipeline] = run
-        return classify_recall_state(progress)
+        # Direct mode: the SDK reads the local store, or the remote instance
+        # when the server was started with a serve URL.
+        progress = await self.cognee.datasets.get_progress(
+            [UUID(d["id"]) for d in selected], pipelines
+        )
+        return classify_recall_state(_status_values(progress))
 
     async def recall(
         self,
@@ -886,32 +1023,42 @@ class CogneeClient:
         datasets: list[str] | None = None,
         session_id: str | None = None,
         system_prompt: str | None = None,
-        top_k: int = 15,
+        top_k: int | None = None,
         scope: list[str] | str | None = None,
         code_query: dict | None = None,
         include_references: bool = False,
+        only_context: bool = False,
+        retriever_specific_config: dict | None = None,
     ) -> Any:
-        """Search memory via recall() with auto-routing and session awareness."""
+        """Search memory via recall() with auto-routing and session awareness.
+
+        Server-side defaults (COGNEE_MCP_RECALL_*) fill in what the caller leaves
+        out; retriever_specific_config keys sent by the caller override the
+        configured ones.
+        """
         if not system_prompt:
             system_prompt = _default_recall_system_prompt()
+        if not search_type and not session_id:
+            search_type = _default_recall_search_type()
+        if top_k is None:
+            top_k = _default_recall_top_k()
+        default_config = _default_recall_retriever_config()
+        if default_config or retriever_specific_config:
+            retriever_specific_config = {
+                **(default_config or {}),
+                **(retriever_specific_config or {}),
+            }
+        # Only for a call that sends no session of its own.
+        fresh_session_id = None if session_id else _fresh_recall_session_id()
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/recall"
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
             if search_type:
                 payload["search_type"] = search_type.upper()
-            if not datasets and not session_id:
-                # A bare recall (no dataset and no session) targets the empty
-                # default dataset and 404s ("Recall prerequisites not met"). Fall
-                # back to every dataset the caller can see so an unscoped
-                # "what do you know?" recalls from real memory. A session-scoped
-                # recall is left untouched so it can search the session cache. A
-                # failure to list datasets (e.g. the cloud is unreachable) is left
-                # to propagate rather than silently retrying the same query unscoped.
-                datasets = [d["name"] for d in await self.list_datasets() if d.get("name")]
             if datasets:
                 payload["datasets"] = datasets
-            if session_id:
-                payload["session_id"] = session_id
+            if session_id or fresh_session_id:
+                payload["session_id"] = session_id or fresh_session_id
             if system_prompt:
                 payload["system_prompt"] = system_prompt
             if scope:
@@ -920,6 +1067,10 @@ class CogneeClient:
                 payload["code_query"] = code_query
             if include_references:
                 payload["include_references"] = True
+            if only_context:
+                payload["only_context"] = True
+            if retriever_specific_config:
+                payload["retriever_specific_config"] = retriever_specific_config
             response = await self.client.post(endpoint, json=payload, headers=self._get_headers())
             response.raise_for_status()
             return response.json()
@@ -932,8 +1083,8 @@ class CogneeClient:
                     kwargs["query_type"] = SearchType[search_type.upper()]
                 if datasets:
                     kwargs["datasets"] = datasets
-                if session_id:
-                    kwargs["session_id"] = session_id
+                if session_id or fresh_session_id:
+                    kwargs["session_id"] = session_id or fresh_session_id
                 if system_prompt:
                     kwargs["system_prompt"] = system_prompt
                 if scope:
@@ -942,6 +1093,10 @@ class CogneeClient:
                     kwargs["code_query"] = code_query
                 if include_references:
                     kwargs["include_references"] = True
+                if only_context:
+                    kwargs["only_context"] = True
+                if retriever_specific_config:
+                    kwargs["retriever_specific_config"] = retriever_specific_config
                 return await self.cognee.recall(query_text=query_text, **kwargs)
 
     async def forget(
@@ -989,8 +1144,13 @@ class CogneeClient:
         session_ids: list[str] | None = None,
         build_global_context_index: bool = False,
         build_truth_subspace: bool = False,
+        dataset_id: UUID | None = None,
+        run_in_background: bool = False,
     ) -> dict[str, Any]:
         """Run the improve loop and return the ImproveResult as a JSON-shaped dict.
+
+        ``dataset_id`` takes precedence over ``dataset_name``. ``run_in_background``
+        returns the result as ``running`` while the stages go on.
 
         Both modes return the same shape: ``status`` plus one ``stages`` entry
         per stage (name, status, reason, counts). An older server that still
@@ -999,30 +1159,497 @@ class CogneeClient:
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/improve"
             payload: dict[str, Any] = {"dataset_name": dataset_name}
+            if dataset_id:
+                payload["dataset_id"] = str(dataset_id)
             if session_ids:
                 payload["session_ids"] = session_ids
             if build_global_context_index:
                 payload["build_global_context_index"] = True
             if build_truth_subspace:
                 payload["build_truth_subspace"] = True
+            if run_in_background:
+                payload["run_in_background"] = True
             response = await self.client.post(endpoint, json=payload, headers=self._get_headers())
             response.raise_for_status()
             return response.json()
         else:
             with redirect_stdout(sys.stderr):
-                kwargs: dict[str, Any] = {"dataset": dataset_name}
+                kwargs: dict[str, Any] = {"dataset": dataset_id or dataset_name}
                 if session_ids:
                     kwargs["session_ids"] = session_ids
                 if build_global_context_index:
                     kwargs["build_global_context_index"] = True
                 if build_truth_subspace:
                     kwargs["build_truth_subspace"] = True
+                if run_in_background:
+                    kwargs["run_in_background"] = True
                 result = await self.cognee.improve(**kwargs)
                 if hasattr(result, "model_dump"):
                     return result.model_dump(mode="json")
                 return {"status": "completed", "result": str(result)}
 
+    # -- Sessions -----------------------------------------------------------
+    #
+    # The session memory the Claude Code plugin keeps: typed Q&A turns and
+    # feedback go through POST /api/v1/remember/entry, sessions are read and
+    # deleted through /api/v1/sessions. Direct mode runs the SDK in-process,
+    # except under cognee.serve(): the SDK sends typed entries to the remote
+    # instance but has no remote form of the session reads, so those use the
+    # serve connection's URL and key over HTTP, exactly as API mode does.
+
+    def _serve_connection(self) -> Any:
+        """The ``cognee.serve()`` connection direct mode routes to, else None."""
+        if self.use_api:
+            return None
+        from cognee.api.v1.serve.state import get_remote_client
+
+        return get_remote_client()
+
+    async def _service_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: list[tuple[str, Any]] | None = None,
+        timeout: float = READ_TIMEOUT_SECONDS,
+    ) -> httpx.Response | None:
+        """Send one request to the Cognee API behind this client.
+
+        API mode uses the client's own connection and headers; direct mode
+        under ``cognee.serve()`` uses the serve connection. Local direct mode
+        has no API to call: the result is None and the caller runs the SDK.
+        """
+        if self.use_api:
+            return await self.client.request(
+                method,
+                f"{self.api_url}{path}",
+                json=json_body,
+                params=params,
+                headers=self._get_headers(),
+                timeout=timeout,
+            )
+        remote = self._serve_connection()
+        if remote is None:
+            return None
+        return await self._serve_http_client().request(
+            method,
+            f"{str(remote.service_url).rstrip('/')}{path}",
+            json=json_body,
+            params=params,
+            headers={"X-Api-Key": remote.api_key},
+            timeout=timeout,
+        )
+
+    def _serve_http_client(self) -> httpx.AsyncClient:
+        """The one HTTP client for requests to the serve connection, closed by ``close()``.
+
+        Made on first use, not in ``__init__``: only direct mode under
+        ``cognee.serve()`` needs it. The URL and key go on each request, so a
+        new serve connection reuses it.
+        """
+        client = self.__dict__.get("_serve_http")
+        if client is None:
+            # follow_redirects as in API mode; trust_env as the SDK's own client does.
+            client = httpx.AsyncClient(follow_redirects=True, trust_env=True)
+            self.__dict__["_serve_http"] = client
+        return client
+
+    async def _post_qa_entry(
+        self,
+        *,
+        session_id: str,
+        question: str,
+        answer: str,
+        context: str = "",
+        dataset_name: str,
+        dataset_id: str | None = None,
+        node_set: list[str] | None = None,
+        self_improvement: bool = True,
+    ) -> dict[str, Any]:
+        """POST one typed QA entry to /api/v1/remember/entry (API mode).
+
+        The one place that builds the entry's wire format, for ``remember``
+        with a session and for ``remember_turn``. Returns the server's reply.
+        """
+        entry: dict[str, Any] = {
+            "type": "qa",
+            "question": question,
+            "answer": answer,
+            "context": context,
+        }
+        if node_set:
+            if await self._server_takes_entry_node_set() is False:
+                raise ValueError(
+                    "This Cognee server does not support node_set on session "
+                    "entries and would store the entry untagged. Upgrade the "
+                    "server, or omit node_set."
+                )
+            entry["node_set"] = list(node_set)
+        payload: dict[str, Any] = {
+            "entry": entry,
+            "dataset_name": dataset_name,
+            "session_id": session_id,
+        }
+        if dataset_id:
+            payload["dataset_id"] = str(dataset_id)
+        if not self_improvement:
+            payload["self_improvement"] = False
+        response = await self._service_request(
+            "POST",
+            "/api/v1/remember/entry",
+            json_body=payload,
+            timeout=SESSION_WRITE_TIMEOUT_SECONDS,
+        )
+        _raise_for_status(response, "Storing the session entry")
+        return self._json_or_success(response)
+
+    async def remember_turn(
+        self,
+        *,
+        session_id: str,
+        question: str,
+        answer: str,
+        context: str = "",
+        dataset_name: str = "main_dataset",
+        dataset_id: str | None = None,
+        node_set: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Store one question/answer turn in a session, as a typed QA entry.
+
+        Returns ``status``, ``qa_id`` (the id ``add_feedback`` takes),
+        ``dataset_name``, ``dataset_id``, ``session_id`` and ``error``. A
+        session is bound to a dataset by its first write; the server refuses a
+        later turn that names another one. ``dataset_id`` addresses the dataset
+        by id and takes precedence over the name. ``node_set`` pins the
+        session's node set like ``remember``'s does.
+        """
+        if self.use_api:
+            result = await self._post_qa_entry(
+                session_id=session_id,
+                question=question,
+                answer=answer,
+                context=context or "",
+                dataset_name=dataset_name,
+                dataset_id=dataset_id,
+                node_set=node_set,
+            )
+        else:
+            # The SDK sends a typed entry to the remote instance under serve().
+            from cognee.memory import QAEntry
+
+            with redirect_stdout(sys.stderr):
+                remembered = await self.cognee.remember(
+                    QAEntry(
+                        question=question,
+                        answer=answer,
+                        context=context or "",
+                        node_set=list(node_set) if node_set else None,
+                    ),
+                    dataset_name=dataset_name,
+                    session_id=session_id,
+                    **({"dataset_id": UUID(str(dataset_id))} if dataset_id else {}),
+                )
+            to_dict = getattr(remembered, "to_dict", None)
+            result = to_dict() if callable(to_dict) else dict(remembered or {})
+        return {
+            "status": result.get("status", "session_stored"),
+            "qa_id": result.get("entry_id"),
+            "dataset_name": result.get("dataset_name") or dataset_name,
+            "dataset_id": result.get("dataset_id"),
+            "session_id": session_id,
+            "error": result.get("error"),
+        }
+
+    async def caller_user_id(self) -> str | None:
+        """The id of the user this client acts as, or None when it cannot be told.
+
+        Session reads show the sessions the caller may see, which include its
+        agents' (the Claude Code plugin writes as an agent of the user on
+        Cognee Cloud) and those in datasets shared with it; writes and deletes
+        only ever reach the caller's own. This id tells the two apart.
+        """
+        cached = self.__dict__.get("_caller_user_id")
+        if cached:
+            return cached
+        user_id = None
+        response = await self._service_request("GET", "/api/v1/users/me")
+        if response is not None:
+            if response.is_success:
+                body = response.json()
+                user_id = body.get("id") if isinstance(body, dict) else None
+            else:
+                logger.warning("Could not read the caller's user (HTTP %s)", response.status_code)
+        else:
+            from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
+            from cognee.modules.users.exceptions.exceptions import UserNotFoundError
+            from cognee.modules.users.methods import get_default_user
+
+            with redirect_stdout(sys.stderr):
+                try:
+                    user_id = (await get_default_user()).id
+                except (DatabaseNotCreatedError, UserNotFoundError):
+                    user_id = None
+        if user_id:
+            # Lazily, not in __init__: the hosted server builds its own client
+            # without calling it, and one client always acts as one user.
+            self.__dict__["_caller_user_id"] = str(user_id)
+            return str(user_id)
+        return None
+
+    def _mark_owner(self, record: dict[str, Any], caller: str | None) -> dict[str, Any]:
+        owner = record.get("user_id")
+        record["owned_by_caller"] = (str(owner) == caller) if owner and caller else None
+        return record
+
+    async def add_feedback(
+        self,
+        *,
+        session_id: str,
+        qa_id: str,
+        score: int,
+        comment: str | None = None,
+        dataset_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Rate one answer of the caller's session (1 worst, 5 best).
+
+        Returns ``updated`` (False when the session has no such answer) and the
+        server's ``error`` text. Look the session up with ``get_session`` first
+        and call this only for an existing session of the caller's, passing its
+        ``dataset_id``: in API and serve mode a feedback entry for a session the
+        server does not know still binds that session to a dataset (creating
+        main_dataset if needed) before finding no answer.
+        """
+        # "" rather than None: cognee reads None as "keep the stored text", and a
+        # new rating should not keep the comment of the one it replaces.
+        feedback_text = comment or ""
+        if self.use_api or self._serve_connection() is not None:
+            payload: dict[str, Any] = {
+                "entry": {
+                    "type": "feedback",
+                    "qa_id": qa_id,
+                    "feedback_text": feedback_text,
+                    "feedback_score": score,
+                },
+                "session_id": session_id,
+            }
+            if dataset_id:
+                payload["dataset_id"] = str(dataset_id)
+            response = await self._service_request(
+                "POST",
+                "/api/v1/remember/entry",
+                json_body=payload,
+                timeout=SESSION_WRITE_TIMEOUT_SECONDS,
+            )
+            _raise_for_status(response, "Saving the feedback")
+            result = self._json_or_success(response)
+            errored = result.get("status") == "errored"
+            return {"updated": not errored, "error": result.get("error") if errored else None}
+
+        # Local: the session API rates the answer in place and binds nothing.
+        with redirect_stdout(sys.stderr):
+            updated = await self.cognee.session.add_feedback(
+                session_id=session_id,
+                qa_id=qa_id,
+                feedback_text=feedback_text,
+                feedback_score=score,
+            )
+        return {"updated": bool(updated), "error": None}
+
+    async def list_sessions(
+        self,
+        *,
+        time_range: str = "7d",
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Sessions the caller can see, last activity first.
+
+        Same envelope in every mode: ``sessions`` (session records with their
+        ``effective_status`` and ``owned_by_caller``), ``total``, ``limit``,
+        ``offset``, ``has_more``.
+        """
+        params: list[tuple[str, Any]] = [
+            ("range", time_range),
+            ("limit", limit),
+            ("offset", offset),
+        ]
+        if status:
+            params.append(("status", status))
+        response = await self._service_request("GET", "/api/v1/sessions", params=params)
+        if response is not None:
+            if _is_missing_route(response):
+                raise CogneeRequestError(
+                    "This Cognee server has no sessions API (GET /api/v1/sessions); update it.",
+                    response,
+                )
+            _raise_for_status(response, "Listing sessions")
+            page = response.json()
+            caller = await self.caller_user_id() if page.get("sessions") else None
+            for record in page.get("sessions") or []:
+                if isinstance(record, dict):
+                    self._mark_owner(record, caller)
+            return page
+
+        from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
+        from cognee.modules.session_lifecycle.metrics import list_session_rows
+        from cognee.modules.users.exceptions.exceptions import UserNotFoundError
+        from cognee.modules.users.methods import get_default_user, get_visible_user_ids
+        from cognee.modules.users.permissions.methods import get_permitted_dataset_ids
+
+        empty = {"sessions": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
+        window = SESSION_RANGES.get(time_range)
+        with redirect_stdout(sys.stderr):
+            try:
+                user = await get_default_user()
+            except (DatabaseNotCreatedError, UserNotFoundError):
+                return empty  # nothing was ever stored, so there are no sessions
+            # The visibility the sessions API applies: the caller's sessions, its
+            # agents', and those in datasets it may read.
+            page = await list_session_rows(
+                user_ids=await get_visible_user_ids(user.id),
+                permitted_dataset_ids=await get_permitted_dataset_ids(user.id),
+                since=datetime.now(timezone.utc) - window if window else None,
+                status_filter=status,
+                limit=limit,
+                offset=offset,
+            )
+        return {
+            "sessions": [self._mark_owner(row.to_dict(), str(user.id)) for row in page.sessions],
+            "total": page.total,
+            "limit": page.limit,
+            "offset": page.offset,
+            "has_more": page.has_more,
+        }
+
+    async def get_session(self, session_id: str, *, last_n: int = 10) -> dict[str, Any] | None:
+        """One session the caller can see, with its latest turns, or None.
+
+        The record carries ``qas`` (each with its ``qa_id`` and any feedback),
+        ``traces``, the session's ``dataset_id`` and ``owned_by_caller``
+        (False for an agent's or another user's session, which can be read but
+        not written to; None when the caller's id cannot be told). An API also
+        returns ``label``, ``msg_count`` and ``tool_calls``, and at most the last
+        20 turns.
+
+        ``last_n=0`` is the lookup the write tools make before a write: it asks
+        for the session record only (``include_entries=false``), so the server
+        does not read the session's turns. A server without that parameter
+        ignores it and sends them anyway.
+        """
+        response = await self._service_request(
+            "GET",
+            _session_path(session_id),
+            params=None if last_n > 0 else [("include_entries", "false")],
+        )
+        if response is not None:
+            if _is_missing_route(response):
+                raise CogneeRequestError(
+                    "This Cognee server has no sessions API (GET /api/v1/sessions/{id}); "
+                    "update it.",
+                    response,
+                )
+            if _is_no_such_session(response):
+                return None
+            _raise_for_status(response, "Reading the session")
+            record = response.json()
+            if not isinstance(record, dict):
+                raise CogneeRequestError(
+                    "Reading the session failed: the server did not return a session record",
+                    response,
+                )
+            for key in ("qas", "traces"):
+                entries = record.get(key)
+                if isinstance(entries, list):
+                    record[key] = entries[-last_n:] if last_n > 0 else []
+            if isinstance(record.get("owned_by_caller"), bool):
+                return record  # the server compared the session's user with the caller
+            # A server older than owned_by_caller: compare the ids here.
+            return self._mark_owner(record, await self.caller_user_id())
+
+        from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
+        from cognee.infrastructure.session.get_session_manager import get_session_manager
+        from cognee.modules.session_lifecycle.metrics import get_session_row
+        from cognee.modules.users.exceptions.exceptions import UserNotFoundError
+        from cognee.modules.users.methods import get_default_user, get_visible_user_ids
+        from cognee.modules.users.permissions.methods import get_permitted_dataset_ids
+
+        with redirect_stdout(sys.stderr):
+            try:
+                user = await get_default_user()
+            except (DatabaseNotCreatedError, UserNotFoundError):
+                return None
+            # The same id may also exist under an agent of the caller's;
+            # get_session_row returns the caller's own session when there is one.
+            row = await get_session_row(
+                session_id=session_id,
+                user_id=user.id,
+                user_ids=await get_visible_user_ids(user.id),
+                permitted_dataset_ids=await get_permitted_dataset_ids(user.id),
+            )
+            if row is None:
+                return None
+            # Read under the session's owner, as the sessions API does: the cache
+            # is keyed by the user who wrote the session.
+            owner = str(row.user_id)
+            qas: list = []
+            traces: list = []
+            if last_n > 0:
+                manager = get_session_manager()
+                qas = await manager.get_session(
+                    user_id=owner, session_id=session_id, last_n=last_n, formatted=False
+                )
+                try:
+                    traces = await manager.get_agent_trace_session(
+                        user_id=owner, session_id=session_id
+                    )
+                except Exception:
+                    logger.debug(
+                        "Trace steps unavailable for session %s", session_id, exc_info=True
+                    )
+        record = row.to_dict()
+        record["qas"] = [
+            entry.model_dump(mode="json") if hasattr(entry, "model_dump") else entry
+            for entry in (qas or [])[-last_n:]
+        ]
+        record["traces"] = (
+            [
+                step.model_dump(mode="json") if hasattr(step, "model_dump") else step
+                for step in (traces or [])[-last_n:]
+            ]
+            if last_n > 0
+            else []
+        )
+        return self._mark_owner(record, str(user.id))
+
+    async def delete_session(self, session_id: str) -> bool:
+        """Delete one of the caller's own sessions; False when it has none.
+
+        Removes its turns, trace steps, session context and usage rows. Lessons
+        an ``improve`` already distilled from it stay in the graph.
+        """
+        response = await self._service_request(
+            "DELETE", _session_path(session_id), timeout=SESSION_WRITE_TIMEOUT_SECONDS
+        )
+        if response is not None:
+            if _is_missing_route(response):
+                raise CogneeRequestError(
+                    "This Cognee server cannot delete sessions "
+                    "(DELETE /api/v1/sessions/{id}); update it.",
+                    response,
+                )
+            if _is_no_such_session(response):
+                return False
+            _raise_for_status(response, "Deleting the session")
+            return True
+        with redirect_stdout(sys.stderr):
+            return bool(await self.cognee.session.delete_session(session_id))
+
     async def close(self):
-        """Close the HTTP client if in API mode."""
+        """Close the HTTP clients: API mode's, and the serve connection's if one was made."""
         if self.use_api and hasattr(self, "client"):
             await self.client.aclose()
+        serve_http = self.__dict__.pop("_serve_http", None)
+        if serve_http is not None:
+            await serve_http.aclose()

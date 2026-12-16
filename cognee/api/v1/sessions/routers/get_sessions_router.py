@@ -30,6 +30,7 @@ from cognee.modules.users.methods import get_authenticated_user, get_visible_use
 from cognee.modules.users.models import User
 from cognee.modules.users.permissions.methods import get_permitted_dataset_ids
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import require_session_id
 
 logger = get_logger("sessions_api")
 
@@ -393,9 +394,10 @@ def get_sessions_router() -> APIRouter:
         caller, their child agents, and dataset-shared sessions. On top
         of that base scope, a tenant owner/admin (same check
         ``GET /tenants/{id}/users`` uses) additionally sees every
-        member's spend. A regular member — or anyone with no tenant,
-        i.e. single-user/local mode — just keeps the base scope rather
-        than being denied outright.
+        member's spend on the tenant's own datasets; a member's sessions
+        in another tenant, or with no dataset, do not appear. A regular
+        member — or anyone with no tenant, i.e. single-user/local mode —
+        just keeps the base scope rather than being denied outright.
 
         ## Query Parameters
         - **range** (Literal['24h', '7d', '30d', 'all']): Time window filtered on last_activity_at:
@@ -414,8 +416,8 @@ def get_sessions_router() -> APIRouter:
             logger.exception("cost_by_user_agent failed")
             return JSONResponse(status_code=500, content={"error": "aggregation failed"})
 
-    @router.get("/{session_id}")
-    async def get_session_detail(
+    @router.delete("/{session_id}")
+    async def delete_session_endpoint(
         session_id: str = Path(
             ...,
             description=(
@@ -426,12 +428,70 @@ def get_sessions_router() -> APIRouter:
         ),
         user: User = Depends(get_authenticated_user),
     ):
-        """Get session detail — GET /api/v1/sessions/{session_id}.
+        """Delete one of the caller's sessions — DELETE /api/v1/sessions/{session_id}.
+
+        Removes the session's Q&A turns, agent traces, session context and
+        watermarks, its Q&A vectors, and its dashboard and usage rows. Only the
+        caller's own sessions: read access to a session through a dataset grant
+        does not allow deleting it. Lessons already distilled from the session
+        into a dataset stay; delete them with POST /api/v1/forget and their data id.
+
+        ## Path Parameters
+        - **session_id** (str): The session to delete.
+
+        ## Response
+        `{"session_id": ..., "deleted": true}`; 404 when the caller has no such
+        session; 422 when session memory is disabled (CACHING=false).
+        """
+        from cognee.modules.session_lifecycle.delete_session import delete_session
+
+        session_id = require_session_id(session_id)
+        if not await delete_session(user.id, session_id):
+            raise HTTPException(status_code=404, detail="session not found")
+        return {"session_id": session_id, "deleted": True}
+
+    @router.get("/{session_id}")
+    async def get_session_detail(
+        session_id: str = Path(
+            ...,
+            description=(
+                "Client-supplied session identifier; the same value passed as session_id "
+                "to POST /api/v1/remember."
+            ),
+            examples=["claude-code-1718000000"],
+        ),
+        include_entries: bool = Query(
+            True,
+            description=(
+                "Set to false to get only the session record and owned_by_caller, without "
+                "reading the session's Q&As and trace steps."
+            ),
+        ),
+        user: User = Depends(get_authenticated_user),
+    ):
+        """Get one session with its recent Q&As and trace steps.
+
+        Returns the session record, owned_by_caller (true when the caller is the user the
+        session is stored under; writes and deletes reach only such sessions), label (first
+        question cut to 120 characters, else the first trace's origin function, else null),
+        msg_count and tool_calls (counts over all Q&As and trace steps), and qas and traces
+        trimmed to the last 20 entries.
+        A session is visible when the caller or one of their child agents owns it, or when
+        its dataset is readable by the caller; otherwise 404. When the session cache is
+        unavailable, qas and traces are empty, label is null and both counts are 0; when only
+        the trace read fails, qas are still returned.
 
         ## Path Parameters
         - **session_id** (str): Client-supplied session identifier; the same value passed as
           session_id to POST /api/v1/remember.
+
+        ## Query Parameters
+        - **include_entries** (bool): When false, the session cache is not read and the
+          response is the session record and owned_by_caller only, with no label, msg_count,
+          tool_calls, qas or traces. Use it to look up a session's owner and dataset
+          (default: true).
         """
+        session_id = require_session_id(session_id)
         permitted = await get_permitted_dataset_ids(user.id)
         visible_ids = await get_visible_user_ids(user.id)
         row = await get_session_row(
@@ -442,6 +502,11 @@ def get_sessions_router() -> APIRouter:
         )
         if row is None:
             raise HTTPException(status_code=404, detail="session not found")
+
+        record = row.to_dict()
+        record["owned_by_caller"] = row.user_id == user.id
+        if not include_entries:
+            return jsonable_encoder(record)
 
         # Pull the rich content (QAs + trace steps) from the session cache.
         # Important: cache entries are keyed by the session's OWNER, not
@@ -468,7 +533,6 @@ def get_sessions_router() -> APIRouter:
                     "Ignoring exception in get_sessions_router.get_session_detail", exc_info=True
                 )
 
-        record = row.to_dict()
         # Label = first QA's question, else first trace's origin_function
         # (so trace-only sessions — the plugin case — still have a label).
         label = None

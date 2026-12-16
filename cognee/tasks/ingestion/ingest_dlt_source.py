@@ -1,24 +1,40 @@
 import asyncio
+import contextvars
 import hashlib
 import json
 import os
 import re
+import threading
 from collections import Counter
+from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
 
-from sqlalchemy import URL, text
+from sqlalchemy import URL, bindparam, inspect, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from cognee.infrastructure.databases.postgres.admin import create_pg_database_if_not_exists
+from cognee.infrastructure.databases.postgres.admin import (
+    create_pg_database_if_not_exists,
+    drop_pg_database_if_exists,
+)
 from cognee.infrastructure.databases.relational.config import get_relational_config
 from cognee.infrastructure.locks.loop_agnostic_lock import LoopAgnosticLock
 from cognee.modules.data.models import Data
+from cognee.modules.graph.methods.sanitize_relational_payload import sanitize_relational_payload
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.dlt_row_data import DltRowData, DltRows
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_COLUMN_HINTS,
+    FORGET_TABLE_ATTR,
     NODE_SET_COLUMN,
     STRUCTURE_COLUMN,
+    UNSCOPED_PIPELINE_NAME,
+    apply_dlt_runtime_defaults,
     document_source_tag,
+    pipeline_name_for_scope,
     pipeline_name_for_source,
 )
 from cognee.tasks.ingestion.exceptions.exceptions import (
@@ -35,20 +51,196 @@ except ImportError:
 
 logger = get_logger("ingest_dlt_source")
 
-# Serializes dlt staging runs: one shared pipeline name means one shared dlt
-# working directory, which concurrent runs corrupt (see the lock's use below).
-# Loop-agnostic: module-level, so it outlives any single event loop.
-_staging_lock = LoopAgnosticLock()
+# dlt staging locks, one per pipeline and one per staging dataset. Loop-agnostic and
+# module-level, so they outlive any single event loop. One entry per pipeline or dataset
+# name this process staged, never evicted: a lock dropped while another run holds or waits
+# for it would let a third run in.
+_staging_locks: dict[str, LoopAgnosticLock] = {}
+_staging_locks_mutex = threading.Lock()
+
+
+def _staging_lock(key: str) -> LoopAgnosticLock:
+    with _staging_locks_mutex:
+        return _staging_locks.setdefault(key, LoopAgnosticLock())
+
+
+@asynccontextmanager
+async def _staging(pipeline_name: str, dlt_db_name: str) -> AsyncIterator[None]:
+    """Exclusive use of one staging dataset and one dlt pipeline's working directory.
+
+    A staging dataset is one database (``dlt_staging_db_name``) every pipeline of that
+    dataset loads into, and that a drop removes. A pipeline's working directory is not
+    safe for concurrent runs: normalize's package cleanup deletes folders under the other
+    run's feet. Runs on other datasets and pipelines go on meanwhile, so a connector that
+    waits on its provider (Slack's rate limits) holds up only its own dataset. Taken
+    dataset first, then pipeline, by every caller: waiting for a busy dataset holds no
+    pipeline, so a drop queued behind a run never keeps the pipeline every CSV and
+    database source shares.
+    """
+    async with (
+        _staging_lock(f"dataset:{dlt_db_name}"),
+        _staging_lock(f"pipeline:{pipeline_name}"),
+    ):
+        yield
+
+
+# The staging databases whose lock the current execution holds for a delete
+# (``claim_dlt_staging``), so the delete's own ``drop_dlt_dataset`` does not meet it.
+# Same pattern as ``held_datasets`` of the dataset lock.
+_claimed_staging: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "claimed_dlt_staging", default=frozenset()
+)
+
+
+@asynccontextmanager
+async def claim_dlt_staging(dataset_id: UUID) -> AsyncIterator[None]:
+    """Hold the staging of dataset ``dataset_id`` for a delete, after any dlt run on it.
+
+    A delete enters this before it removes anything and stays in it until the dataset is
+    gone. A dlt run on the dataset holds the same lock, so the delete queues behind it, as
+    it queues behind a pipeline run on the dataset; once in, no run can start on the
+    staging the delete is about to drop.
+
+    A run holds the lock for its whole walk, which a connector's provider can stretch to
+    many minutes. The delete has removed nothing while it waits, so one that is cancelled
+    meanwhile leaves the dataset whole. It needs no database context: a caller waits here
+    before it takes a dataset queue slot, and after the dataset's lock, the order a CSV
+    load takes the two in.
+
+    Re-entrant per execution context, like ``dataset_lock``: ``drop_dlt_dataset`` under a
+    delete that holds the claim runs in it.
+    """
+    db_name = dlt_staging_db_name(dataset_id)
+    if db_name in _claimed_staging.get():
+        yield
+        return
+
+    async with _staging_lock(f"dataset:{db_name}"):
+        token = _claimed_staging.set(_claimed_staging.get() | {db_name})
+        try:
+            yield
+        finally:
+            _claimed_staging.reset(token)
+
+
+# The threads dlt walks run on. A walk holds a thread for its whole length and bridges back
+# to the event loop on every row (``extraction_checkpoint``), where the coroutine may need
+# the loop's default executor (``getaddrinfo`` for a new Postgres connection). On the
+# default executor, walks on enough datasets took every thread that coroutine needs and the
+# process wedged; on threads of their own they never can. A walk works on one dataset, so
+# the pool is as large as the number of datasets this process works on at once
+# (``DATASET_QUEUE_MAX_CONCURRENT``). A walk waiting for a thread holds only its own
+# dataset's and pipeline's staging locks, which nothing else but work on them needs.
+_walk_pool: ThreadPoolExecutor | None = None
+_walk_pool_mutex = threading.Lock()
+
+
+def _walk_executor() -> ThreadPoolExecutor:
+    global _walk_pool
+    with _walk_pool_mutex:
+        if _walk_pool is None:
+            from cognee.infrastructure.databases.dataset_queue.queue import (
+                get_dataset_queue_settings,
+            )
+
+            size = max(1, int(get_dataset_queue_settings().max_concurrent))
+            _walk_pool = ThreadPoolExecutor(max_workers=size, thread_name_prefix="cognee-dlt-walk")
+            logger.info("dlt walks run on a pool of %s threads", size)
+        return _walk_pool
+
+
+def reset_walk_pool() -> None:
+    """Drop the walk pool, so the next walk builds one from the current settings. Walks in
+    flight finish on the old pool."""
+    global _walk_pool
+    with _walk_pool_mutex:
+        pool, _walk_pool = _walk_pool, None
+    if pool is not None:
+        pool.shutdown(wait=False)
+
+
+async def _run_walk(pipeline, dlt_source, run_kwargs: dict) -> Any:
+    """``pipeline.run`` on a walk thread, with the caller's context, as ``to_thread`` gives.
+
+    A thread cannot be stopped, so a cancelled caller waits for a walk that already started
+    before it lets the cancellation through: the staging locks around this call then live as
+    long as the walk does, and no second run starts on its pipeline meanwhile. A walk still
+    waiting for a thread is dropped at once.
+    """
+    context = contextvars.copy_context()
+    walk = _walk_executor().submit(context.run, pipeline.run, dlt_source, **run_kwargs)
+    try:
+        return await asyncio.shield(asyncio.wrap_future(walk))
+    except asyncio.CancelledError:
+        if not walk.cancel():
+            finished = asyncio.wrap_future(walk)
+            while not walk.done():
+                try:
+                    await asyncio.wait({finished})
+                except asyncio.CancelledError:
+                    pass  # cancelled again: the walk still has to end first
+        raise
+
+
+# Marks a resource whose rows already pass through the NUL step, so staging it again does not
+# add the step a second time.
+_NUL_STRIPPED_ATTR = "cognee_nul_stripped"
 
 # Strict identifier pattern — only allow alphanumerics, underscores, dots, and hyphens
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 
+def strip_nul_from_rows(dlt_source) -> None:
+    """Remove NUL characters from every row a document source yields, before dlt stages it.
+
+    PostgreSQL rejects NUL in text, so one document with it fails the load of its whole dlt
+    package, and every retry of that pending package. Every document connector emits the same
+    row contract and is staged here, so the rule lives here once, and it is the one the graph
+    and vector adapters use: the character is removed, not replaced.
+    """
+    resources = getattr(dlt_source, "resources", None)
+    for resource in resources.values() if resources is not None else [dlt_source]:
+        if not getattr(resource, _NUL_STRIPPED_ATTR, False):
+            resource.add_map(sanitize_relational_payload)
+            setattr(resource, _NUL_STRIPPED_ATTR, True)
+
+
+VALID_WRITE_DISPOSITIONS = ("merge", "append", "replace")
+
+
+_STAGING_DB_PREFIX = "dlt_database_"
+
+
+def dlt_staging_db_name(dataset_id: UUID) -> str:
+    """The staging database of one dataset: a Postgres database, or the SQLite file dlt
+    attaches its ``__<dataset>`` and ``__<dataset>_staging`` files to.
+
+    Keyed by the dataset id, never by its name: a name is unique only per owner, so two
+    users' ``main_dataset`` would stage same-named tables in one database and each would
+    read the other's rows back.
+    """
+    if not isinstance(dataset_id, UUID):
+        raise InvalidDLTArgumentError(
+            message="dlt ingestion needs the id (a UUID) of the dataset it stages for, "
+            f"got {type(dataset_id).__name__}."
+        )
+    return f"{_STAGING_DB_PREFIX}{dataset_id.hex}"
+
+
+def require_valid_write_disposition(write_disposition) -> None:
+    if write_disposition not in VALID_WRITE_DISPOSITIONS:
+        raise InvalidDLTArgumentError(
+            message=f"Invalid write_disposition '{write_disposition}'. "
+            f"Must be one of: {VALID_WRITE_DISPOSITIONS}"
+        )
+
+
 async def ingest_dlt_source(
     dlt_source,
     dataset_name: str,
+    dataset_id: UUID,
     primary_key: str | None = None,
-    write_disposition: str = "replace",
+    write_disposition: str | None = "replace",
     max_rows_per_table: int | None = None,
 ) -> DltRows:
     """
@@ -60,38 +252,100 @@ async def ingest_dlt_source(
 
     Parameters:
         dlt_source: The dlt resource or source to ingest.
-        dataset_name: The name of the dataset.
+        dataset_name: The name of the dataset. Names the dlt dataset inside the staging
+                      database (on Postgres its schema), so it stays part of a staged
+                      table's name.
+        dataset_id: The id of the dataset. Keys the staging database and the dlt
+                    pipeline, so datasets that share a name never share staging.
         primary_key: Optional primary key column name. If not provided, auto-detected
                      from schema or defaults to 'id' or first column.
         write_disposition: DLT write disposition. One of:
-            - "merge" (default): Upsert rows by primary key. Existing rows with the same
+            - "replace" (default): Drop and recreate the table on each run.
+            - "merge": Upsert rows by primary key. Existing rows with the same
               PK are updated; new rows are inserted.
             - "append": Always insert new rows without deduplication.
-            - "replace": Drop and recreate the table on each run.
+            - None: each resource runs under the disposition it declares. For
+              sources whose resources declare "merge" (see
+              ``document_write_disposition``).
     Returns:
         List[DltRowData]: Per-row data objects for downstream processing.
     """
+    staged = await stage_dlt_source(
+        dlt_source, dataset_name, dataset_id, primary_key, write_disposition
+    )
 
-    valid_dispositions = ("merge", "append", "replace")
-    if write_disposition not in valid_dispositions:
-        raise InvalidDLTArgumentError(
-            message=f"Invalid write_disposition '{write_disposition}'. Must be one of: {valid_dispositions}"
+    from cognee.tasks.ingestion.config import get_ingestion_config
+
+    default_max_rows = get_ingestion_config().dlt_max_rows_per_table
+    effective_max_rows = max_rows_per_table if max_rows_per_table is not None else default_max_rows
+    try:
+        row_data_list = await _read_rows_from_tables(
+            dlt_db_name=staged.dlt_db_name,
+            dataset_name=staged.dataset_name,
+            schema=staged.schema,
+            primary_key=primary_key,
+            relational_config=staged.relational_config,
+            max_rows_per_table=effective_max_rows,
         )
+    except Exception as e:
+        raise DLTIngestionError(
+            message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {e}"
+        ) from e
+
+    return DltRows(row_data_list, loaded_tables=staged.schema)
+
+
+async def _require_dataset(dataset_id: UUID) -> None:
+    """Raise ``DatasetNotFoundError`` when no dataset has the id ``dataset_id``.
+
+    A load is started for a dataset that exists (``add`` resolves or creates it first),
+    so one that is missing was deleted while the load waited for its staging lock.
+    """
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.exceptions import DatasetNotFoundError
+    from cognee.modules.data.models import Dataset
+
+    async with get_relational_engine().get_async_session() as session:
+        found = await session.scalar(select(Dataset.id).where(Dataset.id == dataset_id))
+    if found is None:
+        raise DatasetNotFoundError(
+            message=f"Dataset {dataset_id} was deleted while a load into it waited to start."
+        )
+
+
+@dataclass(frozen=True)
+class StagedSource:
+    """Where a dlt run staged a source, and the tables it scoped the source to."""
+
+    dlt_db_name: str
+    dataset_name: str
+    pipeline_name: str
+    schema: dict
+    relational_config: Any
+
+
+async def stage_dlt_source(
+    dlt_source,
+    dataset_name: str,
+    dataset_id: UUID,
+    primary_key: str | None,
+    write_disposition: str | None,
+) -> StagedSource:
+    """Run the dlt pipeline on a (re)source into the dataset's staging database.
+
+    ``schema`` holds the tables the source loaded this run, plus, for a document source,
+    the tables of its current resources (``ingest_dlt_source`` describes the arguments).
+    """
+    apply_dlt_runtime_defaults()
+
+    if write_disposition is not None:
+        require_valid_write_disposition(write_disposition)
 
     original_dataset_name = dataset_name
     dataset_name = _to_safe_ident(dataset_name)
 
     relational_config = get_relational_config()
-    dlt_db_name = f"dlt_database_{dataset_name}"
-
-    if relational_config.db_provider == "postgres":
-        await create_pg_database_if_not_exists(
-            db_name=dlt_db_name,
-            host=relational_config.db_host,
-            port=relational_config.db_port,
-            username=relational_config.db_username,
-            password=relational_config.db_password,
-        )
+    dlt_db_name = dlt_staging_db_name(dataset_id)
 
     destination = get_dlt_destination(dlt_db_name=dlt_db_name)
     if destination is None:
@@ -100,13 +354,15 @@ async def ingest_dlt_source(
             "Only 'sqlite' and 'postgres' are supported."
         )
 
-    # Build run kwargs based on disposition
-    run_kwargs = {
-        "write_disposition": write_disposition,
-    }
+    # Build run kwargs based on disposition. A disposition passed to run()
+    # overrides the one every resource declares, so None passes nothing.
+    run_kwargs = {}
+    if write_disposition is not None:
+        run_kwargs["write_disposition"] = write_disposition
     # Only pass primary_key for merge disposition (required for upsert).
     # When the user didn't provide an explicit primary_key, omit it so dlt
-    # can auto-detect PKs from the source schema per table.
+    # can auto-detect PKs from the source schema per table. Resources running
+    # under their own disposition (None) keep their own key too.
     if write_disposition == "merge" and primary_key:
         run_kwargs["primary_key"] = primary_key
     if document_source_tag(dlt_source):
@@ -114,26 +370,60 @@ async def ingest_dlt_source(
         # stored as json on the row; without the hint dlt normalizes it into a
         # child table or flattened columns.
         run_kwargs["columns"] = DOCUMENT_COLUMN_HINTS
+        strip_nul_from_rows(dlt_source)
 
-    # Every staging run shares one dlt pipeline name, and dlt's working
-    # directory for a pipeline is NOT safe for concurrent runs: normalize's
-    # package cleanup deletes folders under the other run's feet. The add
-    # pipeline processes items concurrently (two CSVs in one add() reach the
-    # dlt_csv_loader in parallel), so staging must serialize here.
-    async with _staging_lock:
+    # The add pipeline processes items concurrently (two CSVs in one add() reach the
+    # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
+    pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
+    async with _staging(pipeline_name, dlt_db_name):
+        # A delete of the dataset holds this lock from its first step to its last
+        # (claim_dlt_staging), so a run that waited for it gets here with the dataset
+        # gone. Staged now, its rows would outlive the dataset, and a dataset created
+        # again under the same name and owner, which has the same id, would read them
+        # back. Nothing is created before this: the staging database neither.
+        await _require_dataset(dataset_id)
+        if relational_config.db_provider == "postgres":
+            await create_pg_database_if_not_exists(
+                db_name=dlt_db_name,
+                host=relational_config.db_host,
+                port=relational_config.db_port,
+                username=relational_config.db_username,
+                password=relational_config.db_password,
+            )
         pipeline = dlt.pipeline(
-            pipeline_name=pipeline_name_for_source(dlt_source, original_dataset_name),
+            pipeline_name=pipeline_name,
             destination=destination,
             dataset_name=dataset_name,
         )
         try:
             # dlt's pipeline.run() is synchronous and potentially long-running;
-            # run it in a thread to avoid blocking the async event loop.
-            load_info = await asyncio.to_thread(pipeline.run, dlt_source, **run_kwargs)
+            # run it on a walk thread to avoid blocking the async event loop.
+            load_info = await _run_walk(pipeline, dlt_source, run_kwargs)
         except Exception as e:
             raise DLTIngestionError(
                 message=f"DLT pipeline execution failed for dataset '{original_dataset_name}': {e}"
             ) from e
+        forgotten = getattr(dlt_source, FORGET_TABLE_ATTR, None)
+        if forgotten:
+            scope = forgotten.removeprefix(f"{original_dataset_name}.")
+            owner_name = pipeline_name_for_scope(scope, dataset_id)
+            try:
+                async with AsyncExitStack() as stack:
+                    if owner_name != pipeline_name:
+                        # <dataset>.<table> loads a pipeline of its own; the bare table's
+                        # pipeline may be loading it right now. The dataset lock is already
+                        # held, so only the pipeline's is taken, in the documented order.
+                        await stack.enter_async_context(_staging_lock(f"pipeline:{owner_name}"))
+                    await asyncio.to_thread(
+                        _purge_forgotten_table, pipeline, owner_name, destination, scope
+                    )
+            except Exception as e:
+                raise DLTIngestionError(
+                    message=f"Table '{forgotten}' was emptied but its staging copy or state "
+                    f"could not be deleted for dataset '{original_dataset_name}'; "
+                    f"forget it again: {e}"
+                ) from e
+        key_hints = _dlt_key_hints(_source_tables(pipeline, dlt_source))
 
         # An incremental source can emit no rows (or only update its cursor),
         # so its load package need not contain a table job. Its previously
@@ -152,8 +442,9 @@ async def ingest_dlt_source(
             }
 
     # Scope the read-back to the tables this source actually loaded. The
-    # staging DB is shared per dataset, so it can still hold tables from other
-    # sources ingested earlier; reading those would leak rows across sources.
+    # staging DB is shared by the sources of one dataset, so it can still hold
+    # tables from other sources ingested earlier; reading those would leak rows
+    # across sources.
     # Completed jobs identify tables written this time; document sources also
     # reconcile their own retained tables on a zero-change run (above).
     loaded_tables: set = set(retained_tables)
@@ -185,27 +476,99 @@ async def ingest_dlt_source(
         raise DLTIngestionError(
             message=f"Failed to extract schema from DLT database '{dlt_db_name}': {e}"
         ) from e
+    _apply_key_hints(filtered_schema, key_hints)
 
-    # Read rows from each table and produce DltRowData objects
-    from cognee.tasks.ingestion.config import get_ingestion_config
+    return StagedSource(
+        dlt_db_name=dlt_db_name,
+        dataset_name=dataset_name,
+        pipeline_name=pipeline_name,
+        schema=filtered_schema,
+        relational_config=relational_config,
+    )
 
-    default_max_rows = get_ingestion_config().dlt_max_rows_per_table
-    effective_max_rows = max_rows_per_table if max_rows_per_table is not None else default_max_rows
-    try:
-        row_data_list = await _read_rows_from_tables(
-            dlt_db_name=dlt_db_name,
-            dataset_name=dataset_name,
-            schema=filtered_schema,
-            primary_key=primary_key,
-            relational_config=relational_config,
-            max_rows_per_table=effective_max_rows,
+
+def _purge_forgotten_table(pipeline, owner_name: str, destination, scope: str) -> None:
+    """Empty a forgotten table everywhere dlt keeps its text, and reset its state.
+
+    That is its rows and nested tables in the dataset and in ``<dataset>_staging`` (a merge
+    load never truncates it), and the ``_dlt_pipeline_state`` rows of its pipeline. Cloud
+    spells the table ``<dataset>.<table>``, which loads a pipeline of its own: the bare
+    table's pipeline (``owner_name``, named by the raw ``scope``) then supplies the nested
+    tables, restored from the destination when this process has no copy of it, and loses its
+    cursor and state.
+    """
+    import dlt
+    from dlt.common.schema.utils import get_nested_tables
+
+    owner = pipeline
+    if owner_name != pipeline.pipeline_name:
+        owner = dlt.pipeline(
+            pipeline_name=owner_name,
+            destination=destination,
+            dataset_name=pipeline.dataset_name,
         )
-    except Exception as e:
-        raise DLTIngestionError(
-            message=f"Failed to read rows from DLT database '{dlt_db_name}': {e}"
-        ) from e
 
-    return DltRows(row_data_list, loaded_tables=filtered_schema)
+        # The owner never loaded the empty table, so give it the cleared state row itself:
+        # a worker with its own copy of the owner's directory restores only a newer row.
+        # ``run`` restores the owner from the destination first, which is also what supplies
+        # its schema on a pod without a local copy.
+        @dlt.resource(name=scope, write_disposition="replace")
+        def cleared():
+            dlt.current.resource_state().clear()
+            yield []
+
+        owner.run(cleared())
+    table = pipeline.default_schema.naming.normalize_table_identifier(scope)
+    nested = get_nested_tables(owner.default_schema.tables, table) if owner.schema_names else []
+    tables = [t["name"] for t in nested] or [table]
+
+    with pipeline.sql_client() as client:
+        _empty_tables(client, tables)
+        with client.with_staging_dataset():
+            _empty_tables(client, tables)
+        _delete_state_rows(client, {pipeline.pipeline_name, owner_name})
+
+
+def _empty_tables(client, tables: list[str]) -> None:
+    present = [table for table in tables if _table_exists(client, table)]
+    if present:
+        client.truncate_tables(*present)
+
+
+def _delete_state_rows(client, pipeline_names: set[str]) -> None:
+    """Delete the state rows that may hold text; dlt has no API for it.
+
+    dlt keeps a state row per state-changing load and restores from the destination the row of
+    the highest load id (``get_stored_state``), and only one at least as new as a worker's local
+    copy. Each pipeline therefore keeps that row, the cleared state its last load wrote: a worker
+    with its own pipeline directory must find it, or it keeps its old cursor and the re-selected
+    table stays empty.
+    """
+    if not _table_exists(client, "_dlt_pipeline_state"):
+        return
+    state = client.make_qualified_table_name("_dlt_pipeline_state")
+    for name in sorted(pipeline_names):
+        rows = client.execute_sql(
+            f"SELECT _dlt_load_id FROM {state} WHERE pipeline_name = %s "
+            "ORDER BY _dlt_load_id DESC LIMIT 1",
+            name,
+        )
+        if rows:
+            client.execute_sql(
+                f"DELETE FROM {state} WHERE pipeline_name = %s AND _dlt_load_id <> %s",
+                name,
+                rows[0][0],
+            )
+
+
+def _table_exists(client, table: str) -> bool:
+    from dlt.destinations.exceptions import DatabaseUndefinedRelation
+
+    try:
+        client.execute_sql(f"SELECT 1 FROM {client.make_qualified_table_name(table)} LIMIT 1")
+    except DatabaseUndefinedRelation:
+        return False
+    return True
 
 
 async def _extract_dlt_schema(
@@ -263,6 +626,130 @@ async def _extract_dlt_schema(
         )
 
     return schema, filtered_schema
+
+
+def _loaded_schema(pipeline, dlt_source):
+    """The dlt schema holding the tables this run loaded.
+
+    Unscoped sources share one pipeline, and dlt keeps the first schema that
+    pipeline ever saw as its default. A source carries its own schema (a SQL
+    database's is ``sql_database``), so its tables live there, not in the
+    default; a bare resource (a CSV) joins the default schema.
+    """
+    from dlt.extract.source import DltSource
+
+    if isinstance(dlt_source, DltSource):
+        return pipeline.schemas[dlt_source.schema.name]
+    return pipeline.default_schema
+
+
+def _source_tables(pipeline, dlt_source) -> list:
+    """The table hints of the resources this run loaded, named as dlt staged them.
+
+    Read from the resources, never from the pipeline's schema: unscoped sources
+    share one pipeline, and dlt merges each run's tables into its schema without
+    ever removing a reference, so that schema still holds the keys of every source
+    an earlier run staged under the same table name.
+
+    Resource hints carry the source's own spelling; the loaded schema's naming
+    convention gives the names the staging tables and columns were created with.
+    A resource whose table name depends on its items has no static hints, so its
+    tables get no keys; that is said once per resource.
+    """
+    from dlt.common.schema.utils import normalize_table_identifiers
+    from dlt.extract.source import DltSource
+
+    if isinstance(dlt_source, DltSource):
+        resources = list(dlt_source.resources.selected.values())
+    else:
+        resources = [dlt_source]
+    naming = _loaded_schema(pipeline, dlt_source).naming
+
+    tables = []
+    for resource in resources:
+        if resource.has_dynamic_table_name:
+            logger.warning(
+                "Resource %r names its tables per item, so dlt has no key hints for them: "
+                "its rows get no foreign key edges.",
+                resource.name,
+            )
+            continue
+        tables.append(normalize_table_identifiers(resource.compute_table_schema(), naming))
+    return tables
+
+
+def _dlt_key_hints(tables) -> dict[str, dict]:
+    """Each table's primary and foreign keys, as dlt's table hints record them.
+
+    dlt creates its staging tables without key constraints, so reflecting them finds
+    none; the source's keys survive only as hints. ``references`` holds one entry
+    per referenced table, merging every foreign key to it into two aligned column
+    lists, which are paired back into one entry per column, in order. A composite
+    key's columns stay next to each other; ``_resolve_fk_references`` groups them.
+    """
+    return {
+        table["name"]: {
+            "primary_key": [
+                name
+                for name, column in table.get("columns", {}).items()
+                if column.get("primary_key")
+            ],
+            "foreign_keys": [
+                {"column": column, "ref_table": ref["referenced_table"], "ref_column": ref_column}
+                for ref in table.get("references") or []
+                if _aligned_reference(table["name"], ref)
+                for column, ref_column in zip(ref["columns"], ref["referenced_columns"])
+            ],
+        }
+        for table in tables
+    }
+
+
+def _aligned_reference(table_name: str, ref: dict) -> bool:
+    """Whether a reference pairs each of its columns with one referenced column."""
+    if len(ref["columns"]) == len(ref["referenced_columns"]):
+        return True
+    logger.warning(
+        "Foreign key hint %s(%s) -> %s(%s) is skipped: its column lists differ in length.",
+        table_name,
+        ", ".join(ref["columns"]),
+        ref["referenced_table"],
+        ", ".join(ref["referenced_columns"]),
+    )
+    return False
+
+
+def _apply_key_hints(schema: dict, key_hints: dict[str, dict]) -> None:
+    """Set each reflected table's keys from dlt's hints.
+
+    Postgres names tables "<dataset>.<table>", so a foreign key's target gets the
+    same prefix to match the row lookup.
+
+    Every foreign key is kept, so the table describes all its keys, including one
+    to a table this run did not load (a single-table ``query``, or an empty table
+    dlt wrote no job for). Which of them can find a row is decided per row by
+    ``_resolve_fk_references``; a key whose target has no loaded rows creates no
+    edge and is reported there.
+
+    A table without a hint keeps its reflected keys: a missing hint must never fail
+    the add.
+    """
+    for qualified_name, table_info in schema.items():
+        table_name = qualified_name.split(".")[-1]
+        prefix = qualified_name[: -len(table_name)]
+        hints = key_hints.get(table_name)
+        if hints is None:
+            continue
+        if hints["primary_key"]:
+            table_info["primary_key"] = hints["primary_key"]
+        table_info["foreign_keys"] = [
+            {**fk, "ref_table": prefix + fk["ref_table"]} for fk in hints["foreign_keys"]
+        ]
+
+
+def _is_dlt_column(name: str) -> bool:
+    """dlt's bookkeeping columns, ``_dlt_id`` and ``_dlt_load_id``."""
+    return "_dlt_" in name
 
 
 def _is_dlt_internal_table(qualified_name: str) -> bool:
@@ -332,6 +819,236 @@ def _compute_schema_hash(schema_info) -> str:
     return hashlib.md5(json.dumps(normalized, sort_keys=True).encode()).hexdigest()
 
 
+def _staging_url(relational_config, dlt_db_name: str, dataset_name: str):
+    """The URL of the database a staging dataset's tables live in."""
+    if relational_config.db_provider == "sqlite":
+        # DLT creates a separate SQLite file: {db_name}__{dataset_name}
+        dlt_sqlite_db_name = f"{dlt_db_name}__{dataset_name}"
+        return f"sqlite+aiosqlite:///{os.path.join(relational_config.db_path, dlt_sqlite_db_name)}"
+    return URL.create(
+        "postgresql+asyncpg",
+        username=relational_config.db_username,
+        password=relational_config.db_password,
+        host=relational_config.db_host,
+        port=int(relational_config.db_port),
+        database=dlt_db_name,
+    )
+
+
+def _qualified_table(relational_config, table_name: str) -> str:
+    """A staged table's name for SQL: schema-qualified on PostgreSQL, bare on SQLite."""
+    if relational_config.db_provider == "sqlite":
+        return _quote_identifier(table_name)
+    schema_name, table_name_only = table_name.split(".", 1)
+    return f"{_quote_identifier(schema_name)}.{_quote_identifier(table_name_only)}"
+
+
+@asynccontextmanager
+async def _staging_connection(staged: StagedSource) -> AsyncIterator[Any]:
+    engine = create_async_engine(
+        _staging_url(staged.relational_config, staged.dlt_db_name, staged.dataset_name)
+    )
+    try:
+        async with engine.begin() as conn:
+            yield conn
+    finally:
+        await engine.dispose()
+
+
+# A document's id in its source: ``external_id`` on its Data row, the key a document
+# sync matches staged rows and stored documents by.
+DOCUMENT_ID_COLUMN = "id"
+# cognee's own table in a staging dataset: per pipeline and cognee dataset, the dlt loads
+# whose rows cognee committed. It lives with the staging copy it describes, like dlt's
+# _dlt_pipeline_state, and goes when that copy is dropped; dlt never reads it. Not on the
+# Data rows, which would need a write for every re-sent unchanged row, and not on the
+# add's operation row, which does not know the pipeline. A dataset-keyed state table
+# (the one cognee/modules/improve/watermarks.py asks for) would be its lasting home.
+# It is a cache: dropped, the next sync reads every staged row once. Change its shape by
+# dropping it; there is no migration to write.
+_DOCUMENT_LOADS_TABLE = "_cognee_document_loads"
+# How cognee turns a staged row into a document: its Data id (``_dlt_row_identifier``), its
+# text and metadata (``_build_document_data_item``) and its content hash
+# (``_row_content_hash``). Rows of a committed load are not read again, so bump this with
+# any change to that mapping: pairs recorded under another version count as not committed,
+# and the next sync reads every staged row once and sweeps the documents it replaces.
+DOCUMENT_MAPPING_VERSION = 1
+_DLT_LOAD_ID_COLUMN = "_dlt_load_id"
+
+
+async def staged_document_keys(staged: StagedSource) -> dict[str, dict[str, tuple] | None]:
+    """Each staged row's id and ``_dlt_load_id``, by table, without the row's content.
+
+    ``{table: {str(id): (id, load_id)}}``. ``None`` for a table whose rows can only be told
+    apart by reading them: no id column, no load id (a nested table), an id a document
+    stores no ``external_id`` for (NULL, 0, ""), or an id two rows share (a merge key other
+    than the id). Read under the staging locks, so no load of the pipeline is half visible.
+    """
+    keys: dict[str, dict[str, tuple] | None] = {}
+    columns_read = f"{_quote_identifier(DOCUMENT_ID_COLUMN)}, {_DLT_LOAD_ID_COLUMN}"
+    async with (
+        _staging(staged.pipeline_name, staged.dlt_db_name),
+        _staging_connection(staged) as conn,
+    ):
+        for table_name, table_info in staged.schema.items():
+            columns = table_info.get("columns", [])
+            names = [c["name"] for c in columns] if isinstance(columns, list) else columns
+            if DOCUMENT_ID_COLUMN not in names or _DLT_LOAD_ID_COLUMN not in names:
+                keys[table_name] = None
+                continue
+            table = _qualified_table(staged.relational_config, table_name)
+            rows = (await conn.execute(text(f"SELECT {columns_read} FROM {table}"))).all()
+            table_keys = {str(row[0]): (row[0], row[1]) for row in rows}
+            unkeyed = len(table_keys) != len(rows) or any(not row[0] for row in rows)
+            keys[table_name] = None if unkeyed else table_keys
+    return keys
+
+
+@dataclass(frozen=True)
+class DocumentRead:
+    """The staged rows of one table to read: those of ``loads``, and those with ``ids``.
+
+    By load, one scan of the table per batch of loads; by id, one per batch of ids, since
+    dlt indexes neither column. The two must not overlap: ``ids`` only of committed loads.
+    """
+
+    loads: list[str]
+    ids: list[Any]
+
+
+async def read_staged_documents(
+    staged: StagedSource, reads: dict[str, DocumentRead | None], primary_key: str
+) -> DltRows:
+    """The staged rows each table's ``DocumentRead`` names; ``None`` reads the whole table.
+
+    A batch of values per query (``id_batches``). Each row's ``primary_key_value``
+    comes from ``primary_key``, the caller's key its Data id derives from.
+    """
+    from cognee.modules.data.methods.get_existing_data_ids import id_batches
+
+    rows: list[DltRowData] = []
+    async with _staging_connection(staged) as conn:
+        for table_name, read in reads.items():
+            filters = (
+                [None]
+                if read is None
+                else [
+                    (column, batch)
+                    for column, values in (
+                        (_DLT_LOAD_ID_COLUMN, read.loads),
+                        (DOCUMENT_ID_COLUMN, read.ids),
+                    )
+                    for batch in id_batches(values)
+                ]
+            )
+            for column_in in filters:
+                rows.extend(
+                    await _read_single_table(
+                        conn=conn,
+                        table_name=table_name,
+                        table_info=staged.schema[table_name],
+                        primary_key=primary_key,
+                        dataset_name=staged.dataset_name,
+                        dlt_db_name=staged.dlt_db_name,
+                        relational_config=staged.relational_config,
+                        column_in=column_in,
+                    )
+                )
+    return DltRows(rows, loaded_tables=staged.schema)
+
+
+def _document_loads_schema(staged: StagedSource) -> str | None:
+    """The schema dlt staged the source's tables in (PostgreSQL); None on SQLite.
+
+    Read from a staged table's name: dlt normalizes the dataset name its own way, which
+    ``_to_safe_ident`` does not reproduce (``a__b`` becomes ``a_b``).
+    """
+    if staged.relational_config.db_provider == "sqlite":
+        return None
+    return next(iter(staged.schema)).split(".", 1)[0]
+
+
+def _document_loads_table(staged: StagedSource) -> str:
+    schema_name = _document_loads_schema(staged)
+    table = _quote_identifier(_DOCUMENT_LOADS_TABLE)
+    return table if schema_name is None else f"{_quote_identifier(schema_name)}.{table}"
+
+
+async def committed_document_loads(staged: StagedSource, dataset_id: UUID) -> set[tuple[str, str]]:
+    """The (table, dlt load) pairs of this pipeline whose rows cognee committed into the dataset
+    under the current ``DOCUMENT_MAPPING_VERSION``."""
+    schema_name = _document_loads_schema(staged)
+    async with _staging_connection(staged) as conn:
+        exists = await conn.run_sync(
+            lambda sync_conn: inspect(sync_conn).has_table(
+                _DOCUMENT_LOADS_TABLE, schema=schema_name
+            )
+        )
+        if not exists:
+            return set()
+        result = await conn.execute(
+            text(
+                f"SELECT table_name, load_id FROM {_document_loads_table(staged)} "
+                "WHERE pipeline_name = :name AND dataset_id = :dataset "
+                "AND mapping_version = :version"
+            ),
+            {
+                "name": staged.pipeline_name,
+                "dataset": str(dataset_id),
+                "version": DOCUMENT_MAPPING_VERSION,
+            },
+        )
+        return {(row[0], row[1]) for row in result}
+
+
+async def record_committed_document_loads(
+    staged: StagedSource, dataset_id: UUID, loads: frozenset[tuple[str, str]]
+) -> None:
+    """Record the (table, dlt load) pairs the staged rows of this sync's tables carry.
+
+    They replace the previous pairs of those tables only, whatever mapping version those
+    were recorded under: one dlt load writes several tables, and a sync reads just the
+    tables of its selected resources. Every pair was
+    read and committed by this sync or an earlier one; a load that lands after this sync
+    read the keys is not among them, so the next sync reads it, whatever its id's order.
+    """
+    table = _document_loads_table(staged)
+    params = {"name": staged.pipeline_name, "dataset": str(dataset_id)}
+    async with _staging_connection(staged) as conn:
+        await conn.execute(
+            text(
+                f"CREATE TABLE IF NOT EXISTS {table} (pipeline_name VARCHAR NOT NULL, "
+                "dataset_id VARCHAR NOT NULL, table_name VARCHAR NOT NULL, "
+                "load_id VARCHAR NOT NULL, mapping_version INTEGER NOT NULL, "
+                "PRIMARY KEY (pipeline_name, dataset_id, table_name, load_id, mapping_version))"
+            )
+        )
+        await conn.execute(
+            text(
+                f"DELETE FROM {table} WHERE pipeline_name = :name AND dataset_id = :dataset "
+                "AND table_name IN :tables"
+            ).bindparams(bindparam("tables", value=list(staged.schema), expanding=True)),
+            params,
+        )
+        if loads:
+            await conn.execute(
+                text(
+                    f"INSERT INTO {table} "
+                    "(pipeline_name, dataset_id, table_name, load_id, mapping_version) "
+                    "VALUES (:name, :dataset, :table_name, :load_id, :version)"
+                ),
+                [
+                    {
+                        **params,
+                        "table_name": table_name,
+                        "load_id": load_id,
+                        "version": DOCUMENT_MAPPING_VERSION,
+                    }
+                    for table_name, load_id in sorted(loads)
+                ],
+            )
+
+
 async def _read_rows_from_tables(
     dlt_db_name: str,
     dataset_name: str,
@@ -341,22 +1058,7 @@ async def _read_rows_from_tables(
     max_rows_per_table: int = 0,
 ) -> list[DltRowData]:
     """Read rows from the dlt database tables and return DltRowData objects."""
-    if relational_config.db_provider == "sqlite":
-        # DLT creates a separate SQLite file: {db_name}__{dataset_name}
-        dlt_sqlite_db_name = f"{dlt_db_name}__{dataset_name}"
-        db_path = os.path.join(relational_config.db_path, dlt_sqlite_db_name)
-        async_url = f"sqlite+aiosqlite:///{db_path}"
-    else:
-        async_url = URL.create(
-            "postgresql+asyncpg",
-            username=relational_config.db_username,
-            password=relational_config.db_password,
-            host=relational_config.db_host,
-            port=int(relational_config.db_port),
-            database=dlt_db_name,
-        )
-
-    async_engine = create_async_engine(async_url)
+    async_engine = create_async_engine(_staging_url(relational_config, dlt_db_name, dataset_name))
     row_data_list = []
 
     try:
@@ -397,78 +1099,77 @@ async def _read_single_table(
     dlt_db_name: str,
     relational_config,
     max_rows: int = 0,
+    column_in: tuple[str, list] | None = None,
 ) -> list[DltRowData]:
     """Read rows from a single table and return DltRowData objects.
 
     At most ``max_rows`` rows are read.  Pass 0 or a negative value to
-    read all rows (no limit).
+    read all rows (no limit). With ``column_in`` (column, values), only the
+    rows whose column holds one of the values.
     """
-    raw_columns = table_info.get("columns", [])
     foreign_keys = table_info.get("foreign_keys", [])
 
     # extract_schema() returns columns as a list of dicts for SQLite
-    # (e.g. [{"name": "col", "type": "TEXT"}, ...]) or a dict for Postgres
+    # (e.g. [{"name": "col", "type": "TEXT"}, ...]) or a dict for Postgres.
+    # dlt's bookkeeping columns are left out, as they are from the row data.
+    raw_columns = table_info.get("columns", [])
     if isinstance(raw_columns, list):
+        raw_columns = [c for c in raw_columns if not _is_dlt_column(c["name"])]
         column_names = [c["name"] for c in raw_columns]
     else:
+        raw_columns = {k: v for k, v in raw_columns.items() if not _is_dlt_column(k)}
         column_names = list(raw_columns.keys())
 
     # Auto-detect primary key with validation
-    pk_col = _resolve_primary_key(primary_key, table_info, column_names, table_name)
+    pk_columns = _resolve_primary_key(primary_key, table_info, column_names, table_name)
 
     # Compute schema hash for evolution detection
     schema_hash = _compute_schema_hash(raw_columns)
 
     # For PostgreSQL, dlt uses dataset_name as schema prefix;
     # for SQLite, dlt uses a separate database file and tables have no prefix.
-    if relational_config.db_provider == "sqlite":
-        quoted_table = _quote_identifier(table_name)
-        query = f"SELECT * FROM {quoted_table}"
-    else:
-        schema_name, table_name_only = table_name.split(".", 1)
-        quoted_schema = _quote_identifier(schema_name)
-        quoted_tbl = _quote_identifier(table_name_only)
-        query = f"SELECT * FROM {quoted_schema}.{quoted_tbl}"
-
+    query = f"SELECT * FROM {_qualified_table(relational_config, table_name)}"
+    if column_in is not None:
+        query += f" WHERE {_quote_identifier(column_in[0])} IN :values"
     if max_rows > 0:
         query += f" LIMIT {int(max_rows)}"
+    statement = text(query)
+    if column_in is not None:
+        statement = statement.bindparams(
+            bindparam("values", value=list(column_in[1]), expanding=True)
+        )
 
-    result = await conn.execute(text(query))
+    result = await conn.execute(statement)
     rows = result.mappings().all()
 
     # Validate PK uniqueness
     if rows:
-        pk_values = [str(row.get(pk_col, "")) for row in rows]
+        pk_values = [_key_value(row, pk_columns) for row in rows]
         pk_counts = Counter(pk_values)
         duplicates = {v: c for v, c in pk_counts.items() if c > 1}
         if duplicates:
             dup_sample = dict(list(duplicates.items())[:5])
             logger.warning(
-                "Table '%s': primary key column '%s' has %d duplicate values "
+                "Table '%s': primary key '%s' has %d duplicate values "
                 "(sample: %s). Rows with duplicate PKs will overwrite each other "
                 "during upsert. Consider specifying a unique primary_key.",
                 table_name,
-                pk_col,
+                ", ".join(pk_columns),
                 len(duplicates),
                 dup_sample,
             )
 
     row_data_list = []
     for row in rows:
-        row_dict = {k: v for k, v in row.items()}
-        pk_value = str(row_dict.get(pk_col, ""))
-
-        row_keys = list(row_dict.keys())
-        for k in row_keys:
-            if "_dlt_" in k:
-                row_dict.pop(k)
+        row_dict = {k: v for k, v in row.items() if not _is_dlt_column(k)}
+        pk_value = _key_value(row_dict, pk_columns)
 
         content_hash = _row_content_hash(row_dict)
 
         row_data_list.append(
             DltRowData(
                 table_name=table_name,
-                primary_key_column=pk_col,
+                primary_key_columns=pk_columns,
                 primary_key_value=pk_value,
                 row_data=row_dict,
                 content_hash=content_hash,
@@ -488,10 +1189,13 @@ def _resolve_primary_key(
     table_info: dict,
     column_names: list,
     table_name: str = "",
-) -> str:
-    """Resolve the primary key column for a table with validation and logging."""
+) -> list[str]:
+    """Resolve a table's primary key columns with validation and logging.
+
+    A composite key is every one of its columns; the fallbacks are one column.
+    """
     if provided_pk and provided_pk in column_names:
-        return provided_pk
+        return [provided_pk]
 
     if provided_pk and provided_pk not in column_names:
         logger.warning(
@@ -505,15 +1209,12 @@ def _resolve_primary_key(
     # Check schema-level primary_key
     schema_pk = table_info.get("primary_key")
     if schema_pk:
-        if isinstance(schema_pk, list) and len(schema_pk) > 0:
-            return schema_pk[0]
-        if isinstance(schema_pk, str):
-            return schema_pk
+        return list(schema_pk) if isinstance(schema_pk, list) else [schema_pk]
 
     # Fallback to 'id' column
     if "id" in column_names:
         logger.info("Table '%s': no explicit primary key found, using 'id' column.", table_name)
-        return "id"
+        return ["id"]
 
     # Last resort: first column (with warning)
     if column_names:
@@ -524,9 +1225,14 @@ def _resolve_primary_key(
             table_name,
             column_names[0],
         )
-        return column_names[0]
+        return [column_names[0]]
 
-    return "id"
+    return ["id"]
+
+
+def _key_value(row, key_columns: list[str]) -> str:
+    """A row's primary key value: its key columns' values, joined with ":"."""
+    return ":".join(str(row[column]) for column in key_columns)
 
 
 # Identity map over the identifier alphabet. Rebuilding the sanitized name from
@@ -536,12 +1242,143 @@ def _resolve_primary_key(
 _SAFE_IDENT_CHARS = {c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789_"}
 
 
+async def drop_dlt_dataset(dataset_id: UUID) -> None:
+    """Delete everything dlt keeps of the dataset ``dataset_id``, for a dataset deleted for good.
+
+    Called by ``delete_dataset``, so a deleted dataset leaves no staging copy: the staging
+    database (``dlt_staging_db_name``, on SQLite with its attached ``__<dataset>`` and
+    ``__<dataset>_staging`` files) and, under dlt's pipelines directory, the working
+    directory of every pipeline that loaded into it (state, schemas and completed load
+    packages, which hold the rendered text of every row). A later sync would read the
+    staged rows back. Taken under the dataset's staging lock, so no dlt run is mid-write.
+    A dataset no dlt source wrote into has none of these, and nothing is deleted: on
+    Postgres no maintenance connection is opened for it.
+
+    Runs under ``claim_dlt_staging``, which waits for a dlt run on this dataset to finish.
+    A delete claims the staging before it removes anything (``datasets.empty_dataset``,
+    ``datasets.delete_data``), so that wait comes while the dataset is whole, and this
+    drop, inside that claim, does not wait again. Another dataset's load is never waited
+    for.
+
+    Staging is keyed by dataset id, so another dataset of the same name keeps its staging
+    database, pipeline state and sync cursors. Staging written before it was keyed by id
+    (``dlt_database_<dataset name>``) may hold several owners' tables; the migration
+    ``drop_name_keyed_dlt_staging`` deletes it as a whole, never this.
+
+    Sources with no pipeline scope (database and CSV sources) share the one
+    ``ingest_dlt_source`` directory across datasets. It is removed only when its last
+    load was into this dataset; otherwise what it holds of this dataset stays. It also
+    stays while a load is running in it: this dataset's staging lock is held here, so that
+    load is into another dataset, and its run makes the directory that dataset's.
+    """
+    apply_dlt_runtime_defaults()
+
+    db_name = dlt_staging_db_name(dataset_id)
+    relational_config = get_relational_config()
+    async with claim_dlt_staging(dataset_id):
+        if relational_config.db_provider == "postgres":
+            if await _pg_staging_exists(db_name):
+                await drop_pg_database_if_exists(
+                    db_name=db_name,
+                    host=relational_config.db_host,
+                    port=relational_config.db_port,
+                    username=relational_config.db_username,
+                    password=relational_config.db_password,
+                )
+            staging_dir = None
+        else:
+            staging_dir = relational_config.db_path
+        await asyncio.to_thread(_delete_dlt_files, db_name, staging_dir)
+        # Every CSV and database load holds the unscoped pipeline's lock for its whole run,
+        # whatever its dataset: taken only when free, so a delete never queues behind one.
+        unscoped_pipeline = _staging_lock(f"pipeline:{UNSCOPED_PIPELINE_NAME}")
+        if unscoped_pipeline.try_acquire():
+            try:
+                await asyncio.to_thread(_delete_pipeline_dirs, db_name, unscoped=True)
+            finally:
+                unscoped_pipeline.release()
+
+
+async def _pg_staging_exists(db_name: str) -> bool:
+    """Whether the staging database exists, asked of the relational database cognee is
+    already connected to. Dropping needs a connection to the server's ``postgres``
+    database, which a role or pooler limited to cognee's own database cannot open."""
+    from cognee.infrastructure.databases.relational import get_relational_engine
+
+    async with get_relational_engine().engine.connect() as connection:
+        return bool(
+            await connection.scalar(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": db_name}
+            )
+        )
+
+
+def _delete_dlt_files(db_name: str, staging_dir: str | None) -> None:
+    """Remove a dataset's SQLite staging files (``staging_dir``) and the directories of the
+    pipelines that are its own."""
+    from pathlib import Path
+
+    if staging_dir is not None:
+        # The database and every dataset dlt attached to it (``__<dataset>``,
+        # ``__<dataset>_staging``). The name ends in the dataset id, so the prefix matches
+        # no other dataset's files.
+        Path(staging_dir, db_name).unlink(missing_ok=True)
+        for attached in Path(staging_dir).glob(f"{db_name}__*"):
+            attached.unlink()
+
+    _delete_pipeline_dirs(db_name, unscoped=False)
+
+
+def _delete_pipeline_dirs(db_name: str, *, unscoped: bool) -> None:
+    """Remove the working directories of the pipelines that load into ``db_name``: the one
+    every source without a scope shares (``unscoped``, under that pipeline's lock), or the
+    ones of this dataset alone (under the dataset's)."""
+    import shutil
+    from pathlib import Path
+
+    if dlt is None:
+        return  # without the dlt extra no pipeline ran here, and its directory is unknown
+    from dlt.common.pipeline import get_dlt_pipelines_dir
+
+    # Only the directories pipeline_name_for_source names: dlt's pipelines directory is
+    # shared with the host's own pipelines. A pipeline's state names the destination it
+    # loads into, which get_dlt_destination names after the staging database.
+    pipelines = Path(get_dlt_pipelines_dir())
+    for pipeline_dir in pipelines.glob("ingest_dlt_*"):
+        if (pipeline_dir.name == UNSCOPED_PIPELINE_NAME) != unscoped:
+            continue
+        state_path = pipeline_dir / "state.json"
+        if state_path.is_file() and _pipeline_destination(state_path) == db_name:
+            shutil.rmtree(pipeline_dir)
+
+
+def _pipeline_destination(state_path) -> str | None:
+    """The destination a dlt pipeline loads into, or ``None`` for a state dlt did not write.
+
+    dlt writes its state atomically, so a file that cannot be read as a state object
+    (truncated, not UTF-8, unreadable) is not a pipeline of ours and is skipped.
+    """
+    try:
+        state = json.loads(state_path.read_text())
+    except (ValueError, OSError):
+        return None
+    return state.get("destination_name") if isinstance(state, dict) else None
+
+
 def _to_safe_ident(s: str) -> str:
     s = re.sub(r"[^A-Za-z0-9_]+", "_", s).strip("_").lower()
     s = "".join(_SAFE_IDENT_CHARS.get(ch, "_") for ch in s)
     if not s:
         raise InvalidDLTArgumentError(message="Invalid dataset name given for dlt ingestion.")
-    if s[0].isdigit():
+    # dlt uses this name as its staging dataset, which on Postgres is a schema,
+    # and Postgres reserves the ``pg_`` prefix for system schemas. A merge load
+    # also writes to a ``<name>_staging`` schema, so the bare name ``pg`` is
+    # reserved too. ``information_schema`` exists in every Postgres database and
+    # belongs to the bootstrap superuser: dlt sees the schema and creates the
+    # dataset's tables inside it, which a non-superuser role is denied. Such a
+    # name is prefixed like one that starts with a digit, on every destination,
+    # so a dataset stages under one name whatever the relational provider.
+    if s[0].isdigit() or s == "pg" or s.startswith("pg_") or s == "information_schema":
         s = f"d_{s}"
     return s[:63]
 

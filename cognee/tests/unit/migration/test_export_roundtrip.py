@@ -15,12 +15,19 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from cognee.modules.migration import loader
+from cognee.modules.migration import export, loader
 from cognee.modules.migration.archive import pack_archive, unpack_archive
 from cognee.modules.migration.cogx import COGX_VERSION, read_archive, read_manifest
-from cognee.modules.migration.export import _write_cogx
 from cognee.modules.migration.loader import translate_records
 from cognee.modules.migration.sources.cogx_archive import COGXArchiveSource
+
+
+def _write_cogx(nodes, edges, destination, dataset_name, **kwargs):
+    """The real export mapping over a graph with no recorded edge evidence and
+    no resolvable users, which is what these graph-only tests describe."""
+    no_facts = export.ExportFacts(edge_support={}, actors={})
+    export._write_cogx(nodes, edges, destination, dataset_name, no_facts, **kwargs)
+
 
 ALICE_ID = "11111111-1111-4111-8111-111111111111"
 BERLIN_ID = "22222222-2222-4222-8222-222222222222"
@@ -76,6 +83,20 @@ def _all_nodes(result):
 
 def _all_edges(result):
     return [edge for batch in result.graph_batches for edge in batch["edges"]]
+
+
+def _export_entity(node, destination):
+    """Export a graph holding only ``node`` and return its entity record."""
+    _write_cogx([node], [], destination, "main_dataset")
+    (record,) = [record for record in read_archive(destination) if record.kind == "entity"]
+    return record
+
+
+def _imported_node(destination):
+    """Import the archive and return its one entity as a graph node, as re-export reads it."""
+    (entity,) = _all_nodes(translate_records(read_archive(destination), "preserve"))
+    properties = {"type": "Entity", "name": entity.name, "description": entity.description}
+    return str(entity.id), {**properties, "omp_header": entity.omp_header}
 
 
 class TestPreserveRoundTrip:
@@ -161,6 +182,21 @@ class TestReExport:
         result = translate_records(read_archive(destination), "preserve")
         assert result.skipped_facts == 0
         assert len(_all_edges(result)) == 5
+
+
+class TestEntityDescription:
+    @pytest.mark.parametrize("missing", [{"description": ""}, {}], ids=["empty", "absent"])
+    def test_reexport_keeps_content_hash_without_description(self, tmp_path, missing):
+        """The import fills a missing description with the name; the export must too."""
+        node = (ALICE_ID, {"type": "Entity", "name": "Alice", **missing})
+        first = _export_entity(node, tmp_path / "first")
+        second = _export_entity(_imported_node(tmp_path / "first"), tmp_path / "second")
+        assert second.content_hash == first.content_hash
+        assert first.description == "Alice"
+
+    def test_export_keeps_stated_description(self, tmp_path):
+        node = (ALICE_ID, {"type": "Entity", "name": "Alice", "description": "A person"})
+        assert _export_entity(node, tmp_path / "archive").description == "A person"
 
 
 class TestBatchingBounds:

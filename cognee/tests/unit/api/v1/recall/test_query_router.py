@@ -24,6 +24,8 @@ ROUTABLE_TYPES = {
     SearchType.HYBRID_COMPLETION,
     SearchType.CHUNKS_LEXICAL,
     SearchType.CODING_RULES,
+    SearchType.CODE,
+    SearchType.BROAD,
     SearchType.TEMPORAL,
 }
 
@@ -34,10 +36,57 @@ GOLDEN = [
     ("What coding rules apply to error handling?", SearchType.CODING_RULES),
     ("Show me the code review guidelines", SearchType.CODING_RULES),
     ("What coding rules apply to gate.py?", SearchType.CODING_RULES),
+    # code_question: code phrasing with an identifier right next to the code word
+    ("Where is parse_config defined?", SearchType.CODE),
+    ("WHERE IS parse_config DEFINED?", SearchType.CODE),
+    ("Where is the add_data_points function defined?", SearchType.CODE),
+    ("What calls route_query?", SearchType.CODE),
+    ("Who imports CodeRetriever?", SearchType.CODE),
+    ("Which classes inherit from BaseRetriever?", SearchType.CODE),
+    ("What does getUser depend on?", SearchType.CODE),
+    ("Show the callers of foo()", SearchType.CODE),
+    ("List the usages of DEFAULT_TIMEOUT", SearchType.CODE),
+    # one code signal alone stays on the default
+    ("What calls the billing service?", SearchType.HYBRID_COMPLETION),
+    ("What did Alice say about parse_config?", SearchType.HYBRID_COMPLETION),
+    ("Which customers use acme.com?", SearchType.HYBRID_COMPLETION),
+    # `use` is not code phrasing: brand names look like CamelCase identifiers
+    ("Which teams use PowerPoint?", SearchType.HYBRID_COMPLETION),
+    ("Who uses McDonald's coupons?", SearchType.HYBRID_COMPLETION),
+    # a code word not right next to the identifier is a noun or prose
+    ("What is the call schedule for JohnSmith?", SearchType.HYBRID_COMPLETION),
+    ("Which reference letters mention PayPal?", SearchType.HYBRID_COMPLETION),
+    ("What imports did China make from LinkedIn?", SearchType.HYBRID_COMPLETION),
+    ("Who calls the shots at YouTube?", SearchType.HYBRID_COMPLETION),
+    ("Which customers call support about their MacBook?", SearchType.HYBRID_COMPLETION),
+    # count_question: a count across records
+    ("How many customers churned?", SearchType.BROAD),
+    ("how many rows are in table 2024_sales?", SearchType.BROAD),
+    ("What is the total number of open tickets?", SearchType.BROAD),
+    # aggregate-looking words that are often prose or a stated value stay on the default
+    ("We found a number of issues in the audit", SearchType.HYBRID_COMPLETION),
+    ("How much does the premium plan cost?", SearchType.HYBRID_COMPLETION),
+    ("What is the average response time?", SearchType.HYBRID_COMPLETION),
+    ("Is the whole more than the sum of its parts?", SearchType.HYBRID_COMPLETION),
+    ("Who wrote The Count of Monte Cristo?", SearchType.HYBRID_COMPLETION),
+    # a count phrase that does not open the question is prose or a title
+    ("I don't know how many people came, what did Alice say?", SearchType.HYBRID_COMPLETION),
+    ("Tell me about the movie How Many Kinds of Love", SearchType.HYBRID_COMPLETION),
+    # list_question: a request that opens by asking for every record
+    ("List all scientists", SearchType.BROAD),
+    ("list every open ticket", SearchType.BROAD),
+    ("Please enumerate each failed deployment", SearchType.BROAD),
+    ("Name all the customers in Berlin", SearchType.BROAD),
+    ("Give me a complete list of suppliers", SearchType.BROAD),
+    ("Show the full list of releases", SearchType.BROAD),
+    # a list that is not asked for whole is often a summary
+    ("List the main risks of the plan", SearchType.HYBRID_COMPLETION),
+    ("Give me a list of ideas for the offsite", SearchType.HYBRID_COMPLETION),
+    # a list phrase that does not open the question is prose
+    ("We should list all options first, what did Bob propose?", SearchType.HYBRID_COMPLETION),
     # default
     ("Who won Nobel Prizes?", SearchType.HYBRID_COMPLETION),
     ("What did Einstein discover?", SearchType.HYBRID_COMPLETION),
-    ("List all scientists", SearchType.HYBRID_COMPLETION),
     ("Tell me something interesting", SearchType.HYBRID_COMPLETION),
     ("What is the return policy?", SearchType.HYBRID_COMPLETION),
     ("How do I reset my password?", SearchType.HYBRID_COMPLETION),
@@ -91,7 +140,6 @@ GOLDEN = [
     ("What was the 1990s policy on remote work?", SearchType.HYBRID_COMPLETION),
     ("Open ticket 2048", SearchType.HYBRID_COMPLETION),
     ("Error 1045 in the logs", SearchType.HYBRID_COMPLETION),
-    ("How many rows are in table 2024_sales?", SearchType.HYBRID_COMPLETION),
     ("Which version shipped in Q4 2024?", SearchType.HYBRID_COMPLETION),
     ("What did Alice say in 2 meetings?", SearchType.HYBRID_COMPLETION),
     ("What is the budget for 2000 users?", SearchType.HYBRID_COMPLETION),
@@ -150,6 +198,26 @@ def test_shape_rules_win_over_intent_rules():
     assert route_query('"coding rules"').rule == "quoted_phrase"
 
 
+def test_code_wins_over_count():
+    """BROAD reads document text and code has none, so a counting code question is CODE's."""
+    assert route_query("How many callers of parse_config are there?").rule == "code_question"
+
+
+def test_count_wins_over_temporal():
+    """TEMPORAL only reranks HYBRID's top results, so a dated count is BROAD's."""
+    assert route_query("How many incidents happened in 2019?").rule == "count_question"
+
+
+def test_code_wins_over_list():
+    """BROAD reads document text and code has none, so a code question that lists is CODE's."""
+    assert route_query("List all callers of parse_config").rule == "code_question"
+
+
+def test_list_wins_over_temporal():
+    """TEMPORAL only reranks HYBRID's top results, so a dated complete list is BROAD's."""
+    assert route_query("List every incident in 2019").rule == "list_question"
+
+
 class TestRouteDecision:
     def test_default_rule_name(self):
         decision = route_query("Tell me something")
@@ -158,6 +226,15 @@ class TestRouteDecision:
     def test_matching_rule_name(self):
         assert route_query('"polonium and radium"').rule == "quoted_phrase"
         assert route_query("Show me the coding rules").rule == "coding_rules_intent"
+
+    def test_code_route_asks_about_the_identifiers_only(self):
+        decision = route_query("What calls parse_config and getUser?")
+        assert decision.rule == "code_question"
+        assert decision.retriever_config == {"operation": "ask", "question": "parse_config getUser"}
+
+    def test_code_route_asks_about_each_name_once_without_parentheses(self):
+        decision = route_query("Who calls foo() besides the callers of foo()?")
+        assert decision.retriever_config == {"operation": "ask", "question": "foo"}
 
     def test_whitespace_is_ignored(self):
         assert route_query('   "polonium and radium"  ').search_type == SearchType.CHUNKS_LEXICAL
@@ -255,6 +332,16 @@ class TestRoutingConstraints:
         )
         assert default_route(RoutingConstraints(llm_available=False)) == decision
 
+    @pytest.mark.parametrize("llm_available", [True, False])
+    def test_deployment_constraints_preserve_a_context_only_decision(self, llm_available):
+        decision = RouteDecision(
+            search_type=SearchType.HYBRID_COMPLETION,
+            rule="quoted_phrase",
+            only_context=True,
+            retriever_config={"include_external_metadata": True},
+        )
+        assert constrain(decision, RoutingConstraints(llm_available=llm_available)) == decision
+
     def test_no_llm_keeps_llm_free_rules_as_they_are(self):
         no_llm = RoutingConstraints(llm_available=False)
         assert route_query('"polonium and radium"', no_llm) == RouteDecision(
@@ -262,6 +349,11 @@ class TestRoutingConstraints:
         )
         assert route_query("show me the coding rules", no_llm) == RouteDecision(
             search_type=SearchType.CODING_RULES, rule="coding_rules_intent"
+        )
+        assert route_query("What calls parse_config?", no_llm) == RouteDecision(
+            search_type=SearchType.CODE,
+            rule="code_question",
+            retriever_config={"operation": "ask", "question": "parse_config"},
         )
 
     @pytest.mark.parametrize("search_type", sorted(COMPLETION_ONLY_TYPES, key=lambda s: s.value))
@@ -278,6 +370,21 @@ class TestRoutingConstraints:
         decision = route_query("What happened in 1898?", RoutingConstraints(llm_available=False))
         assert decision == RouteDecision(
             search_type=ROUTER_FALLBACK_TYPE, rule="time_scoped_question", only_context=True
+        )
+
+    @pytest.mark.parametrize(
+        "query, rule",
+        [
+            ("How many tickets are open?", "count_question"),
+            ("List all open tickets", "list_question"),
+        ],
+    )
+    def test_no_llm_sends_a_broad_pick_to_the_fallback(self, query, rule):
+        """BROAD writes its answer with an LLM, so with no LLM a count or a complete list
+        resolves to the fallback too."""
+        decision = route_query(query, RoutingConstraints(llm_available=False))
+        assert decision == RouteDecision(
+            search_type=ROUTER_FALLBACK_TYPE, rule=rule, only_context=True
         )
 
     @pytest.mark.parametrize("search_type", sorted(CYPHER_TYPES, key=lambda s: s.value))
@@ -299,10 +406,10 @@ class TestRoutingConstraints:
 
     def test_constraints_come_from_the_shared_predicates(self, monkeypatch):
         from cognee.modules import preflight
-        from cognee.modules.search.methods import get_search_type_retriever_instance as factory
+        from cognee.modules.search import search_type_policy
 
         monkeypatch.setattr(preflight, "llm_available", lambda _config: False)
-        monkeypatch.setattr(factory, "cypher_queries_allowed", lambda: False)
+        monkeypatch.setattr(search_type_policy, "cypher_queries_allowed", lambda: False)
 
         assert RoutingConstraints.from_config(None) == RoutingConstraints(
             llm_available=False, cypher_allowed=False
@@ -320,4 +427,100 @@ class TestRoutingConstraints:
         )
         assert pinned_route(SearchType.HYBRID_COMPLETION, RoutingConstraints()) == RouteDecision(
             search_type=SearchType.HYBRID_COMPLETION, rule="pinned"
+        )
+
+
+class TestNodeNameScopedRouting:
+    """With a node_name filter the router picks only types that apply it."""
+
+    @staticmethod
+    def _node_set_scoped(**kwargs) -> RoutingConstraints:
+        from cognee.modules.engine.models.node_set import NodeSet
+        from cognee.modules.search.methods.node_name_scope import lucky_search_types
+
+        return RoutingConstraints(scoped_types=lucky_search_types(NodeSet, ["proj"]), **kwargs)
+
+    @pytest.mark.parametrize(
+        "query, rule",
+        [
+            ("What calls parse_config?", "code_question"),
+            ("How many tickets are open?", "count_question"),
+            ("List all open tickets", "list_question"),
+        ],
+    )
+    def test_a_type_that_cannot_apply_the_filter_resolves_to_the_fallback(self, query, rule):
+        assert route_query(query, self._node_set_scoped()) == RouteDecision(
+            search_type=ROUTER_FALLBACK_TYPE, rule=rule
+        )
+
+    @pytest.mark.parametrize("llm_available", [True, False])
+    def test_a_scoped_quoted_phrase_returns_hybrid_context(self, llm_available):
+        """Hybrid applies the scope and covers DLT rows without generating an answer."""
+        assert route_query(
+            '"polonium and radium"', self._node_set_scoped(llm_available=llm_available)
+        ) == RouteDecision(
+            search_type=SearchType.HYBRID_COMPLETION, rule="quoted_phrase", only_context=True
+        )
+
+    def test_a_lexical_pick_that_applies_the_filter_keeps_its_route(self):
+        constraints = RoutingConstraints(scoped_types=frozenset({SearchType.CHUNKS_LEXICAL}))
+        assert route_query('"radium"', constraints) == RouteDecision(
+            search_type=SearchType.CHUNKS_LEXICAL, rule="quoted_phrase"
+        )
+
+    @pytest.mark.parametrize(
+        "query, search_type",
+        [
+            ("show me the coding rules", SearchType.CODING_RULES),
+            ("What happened in 1898?", SearchType.TEMPORAL),
+            ("Where was Marie Curie born?", SearchType.HYBRID_COMPLETION),
+        ],
+    )
+    def test_a_type_that_applies_the_filter_keeps_its_route(self, query, search_type):
+        assert route_query(query, self._node_set_scoped()).search_type is search_type
+
+    def test_every_routable_type_left_honours_the_filter(self):
+        """The fallback itself must apply every scope, or the guard only moves the error."""
+        from cognee.modules.search.methods.node_name_scope import SUPPORTED_SCOPES, NodeNameScope
+
+        assert set(SUPPORTED_SCOPES[ROUTER_FALLBACK_TYPE]) == set(NodeNameScope)
+
+    def test_composes_with_no_llm(self):
+        """Both the scoped lexical pick and the count return hybrid context with no LLM."""
+        assert route_query('"radium"', self._node_set_scoped(llm_available=False)) == RouteDecision(
+            search_type=ROUTER_FALLBACK_TYPE, rule="quoted_phrase", only_context=True
+        )
+        assert route_query(
+            "How many tickets are open?", self._node_set_scoped(llm_available=False)
+        ) == RouteDecision(
+            search_type=ROUTER_FALLBACK_TYPE, rule="count_question", only_context=True
+        )
+
+    def test_no_filter_means_no_scope_constraint(self, monkeypatch):
+        from cognee.modules import preflight
+        from cognee.modules.search import search_type_policy
+
+        monkeypatch.setattr(preflight, "llm_available", lambda _config: True)
+        monkeypatch.setattr(search_type_policy, "cypher_queries_allowed", lambda: True)
+
+        assert RoutingConstraints.from_config(None).scoped_types is None
+        assert RoutingConstraints.from_config(None, node_name=[]).scoped_types is None
+        scoped = RoutingConstraints.from_config(None, node_name=["proj"]).scoped_types
+        assert SearchType.HYBRID_COMPLETION in scoped
+        assert SearchType.CHUNKS_LEXICAL not in scoped
+
+    def test_names_with_an_explicit_none_type_are_refused_before_routing(self, monkeypatch):
+        from cognee.modules import preflight
+        from cognee.modules.retrieval.exceptions.exceptions import QueryValidationError
+        from cognee.modules.search import search_type_policy
+
+        monkeypatch.setattr(preflight, "llm_available", lambda _config: True)
+        monkeypatch.setattr(search_type_policy, "cypher_queries_allowed", lambda: True)
+
+        with pytest.raises(QueryValidationError):
+            RoutingConstraints.from_config(None, node_type=None, node_name=["proj"])
+
+    def test_a_pinned_type_is_not_rerouted_by_the_filter(self):
+        assert pinned_route(SearchType.CHUNKS_LEXICAL, self._node_set_scoped()) == RouteDecision(
+            search_type=SearchType.CHUNKS_LEXICAL, rule="pinned"
         )

@@ -46,10 +46,10 @@ await cognee.wait_for_background_tasks()  # before a script exits
 | Read a session | `cognee.session.get_session(session_id, last_n=...)` |
 
 Requirements: `CACHING=true` (default). The cache backend is
-`CACHE_BACKEND`, one of `sqlite` (default), `postgres`, `redis`, `fs`,
+`CACHE_BACKEND`, one of `sqlite` (default), `postgres`, `redis`,
 `tapes`. Sessions expire after `SESSION_TTL_SECONDS` (default 7 days).
 
-### What improve() does: nine stages, in order
+### What improve() does: ten stages, in order
 
 Every run goes through the same ordered stages
 (`cognee/modules/improve/registry.py`). Each stage checks a gate before it
@@ -64,11 +64,12 @@ spends any LLM or embedding cost, and reports one `StageResult`.
 | 5 | `distill_sessions` | Distills session learnings into the graph | `session_ids`, an LLM |
 | 6 | `update_user_preferences` | Folds rated turns into per-user preferences | `session_ids`, `PERSONALIZATION_ENABLED=true` (default false) |
 | 7 | `build_truth_subspace` | Builds the truth subspace from distilled learnings | `session_ids`, `build_truth_subspace=True`, a Ladybug graph |
-| 8 | `review_conflicts` | Reviews dated source facts, stores conflicts and rewrites Entity descriptions | `review_conflicts=True` or `IMPROVE_REVIEW_CONFLICTS=true`, an LLM, edge evidence |
-| 9 | `global_context_index` | Bucket and root summaries for global questions | `build_global_context_index=True` |
+| 8 | `judge_stored_lessons` | Marks the project's stored coding lessons as passed or failed by the quality gate | `session_ids`, `DISTILLATION_MODE=coding`, a `checkout` (SDK and HTTP API only), an LLM |
+| 9 | `review_conflicts` | Reviews dated source facts and stores conflicts | on by default (`review_conflicts=False` or `IMPROVE_REVIEW_CONFLICTS=false` turns it off), an LLM, edge evidence |
+| 10 | `global_context_index` | Bucket and root summaries for global questions; also the rows dataset routing scores an unscoped search on | on by default (`build_global_context_index=False` or `IMPROVE_GLOBAL_CONTEXT_INDEX=false` turns it off) |
 
-Stages 1–7 need `session_ids`; 8–9 work on the graph alone. The order
-matters: 4 feeds 5, 5 feeds 7, and 7 runs before 8.
+Stages 1–8 need `session_ids`; 9–10 work on the graph alone. The order
+matters: 4 feeds 5, 5 feeds 7, and 7 runs before 9.
 
 `extraction_tasks` / `enrichment_tasks` are deprecated and removed in the next
 release: they still run, as a `custom_tasks` stage after the others, scoped by
@@ -95,7 +96,8 @@ CLI, and `RememberResult.improve`.
 |---|---|
 | `no_session_ids` | Session stage, no `session_ids` passed |
 | `disabled_by_config` | Listed in `IMPROVE_STAGES_DISABLED` |
-| `opt_in_disabled` | Pass `build_truth_subspace=True` / `review_conflicts=True` / `build_global_context_index=True` |
+| `opt_in_disabled` | Pass `build_truth_subspace=True` |
+| `turned_off` | An on-by-default stage was switched off: conflict review by `review_conflicts=False` or `IMPROVE_REVIEW_CONFLICTS=false`, the global context index by `build_global_context_index=False` or `IMPROVE_GLOBAL_CONTEXT_INDEX=false` |
 | `personalization_disabled` | Set `PERSONALIZATION_ENABLED=true` |
 | `auto_feedback_disabled` | Stage 4 needs `CACHING=true` and `AUTO_FEEDBACK=true` |
 | `no_llm_configured` | Stages 4, 5, 8 draft text with an LLM; none configured |
@@ -133,7 +135,7 @@ CLI, and `RememberResult.improve`.
 | `IMPROVE_DEBOUNCE_SECONDS` | `0` | ...or this many seconds since the last one. Seconds alone (entries left at 1) means time-only |
 | `IMPROVE_STAGES_DISABLED` | empty | CSV of stage names to skip |
 | `IMPROVE_FEEDBACK_ALPHA` | `0.1` | Feedback learning rate, in (0, 1] |
-| `IMPROVE_REVIEW_CONFLICTS` | `false` | Review fact conflicts, including automatic improve |
+| `IMPROVE_REVIEW_CONFLICTS` | `true` | Review fact conflicts, including automatic improve; an explicit `review_conflicts` argument overrides it |
 | `IMPROVE_EFFECTIVE_DATE_KEY` | `effective_date` | Document metadata key holding the source date |
 
 There is no debounce timer: held-back entries wait for the next
@@ -142,7 +144,7 @@ There is no debounce timer: held-back entries wait for the next
 ## Pitfalls
 
 - **A plain `improve(dataset)` often does nothing.** Without `session_ids`,
-  only stages 8–9 can run, and both are off by default. Result: every
+  only stages 9–10 can run, and both are off by default. Result: every
   stage `skipped`. That is expected, not an error.
 - **A session's node set is pinned once.** The first write carrying
   `node_set` fixes it for the session; a different set is a 409, start a
@@ -150,6 +152,22 @@ There is no debounce timer: held-back entries wait for the next
   preferences never do. The guarantee holds within one worker process (an
   in-process lock); with several workers, send a session's writes to one.
   Example: `examples/guides/session_node_sets.py`.
+- **A session belongs to one dataset.** Its first write (plain text, a
+  typed entry, or a recall that records a turn) binds it to that write's
+  dataset. Every later `remember(..., session_id=...)` goes to the bound
+  dataset; naming another one (`dataset_id`, or a `dataset_name` other than
+  the `main_dataset` default) raises `ValueError` (HTTP 409 on
+  `POST /api/v1/remember`, 400 on `/remember/entry`). Start a new session
+  for another dataset. The turn's Q&A vector is written to that dataset's own
+  vector store, where its recalls read it.
+- **Session writes go through the dataset's databases.** With backend
+  access control on, a session write enters its dataset's database context,
+  like a recall turn: it takes a dataset queue slot
+  (`DATASET_QUEUE_MAX_CONCURRENT`, default 6, per process), so it waits
+  while that many datasets are busy, and the first write to a new dataset
+  provisions the dataset's databases (one database per dataset on
+  pgvector/Postgres, a container with `neo4j_community`). If those
+  databases cannot be bound, the write raises instead of storing the turn.
 - **Typed entries do not auto-improve.** `remember(QAEntry/TraceEntry/
   FeedbackEntry, session_id=...)` stores the entry but never starts an
   improve. Call `improve(session_ids=[...])` yourself.
@@ -192,7 +210,7 @@ Watermarks keep repeat runs cheap:
 
 - Session stages track how many entries were already persisted, per user
   and session.
-- Conflict review uses its last succeeded stamp to select touched entities,
+- Conflict review uses the stamp of its last completed review to select touched entities,
   and retries conflicts with missing citations or pending writes. Source dates
   come from document metadata; session windows use their last entry time.
   Fixed attributes remain disputed even when one document is newer.
@@ -204,7 +222,7 @@ stage errored (a retry is never gated off), `noop` if nothing ran.
   `routers/get_improve_router.py`; CLI: `cognee/cli/commands/improve_command.py`)
 - Stages, registry, results: `cognee/modules/improve/` (`stages.py`,
   `registry.py`, `stage.py`, `result.py`, `inputs.py`, `capabilities.py`,
-  `config.py`, `graph_changes.py`, `constants.py`)
+  `config.py`, `watermarks.py`, `constants.py`)
 - Lock: `cognee/infrastructure/locks/session_lock.py`
 - Session store and watermarks: `cognee/infrastructure/session/`
   (`session_manager.py`, `session_persist_watermark.py`,
@@ -234,6 +252,6 @@ Adding a stage:
    update it deliberately.
 3. If it can re-run cheaply, give it a watermark so a repeat run reports
    `already_completed` (graph-wide stages can stamp the improve row with the
-   helpers in `graph_changes.py`, as conflict review does).
+   helpers in `watermarks.py`, as conflict review does).
 4. Tests: `cognee/tests/unit/modules/improve/` (gates, results, config) and
    `cognee/tests/unit/api/v1/improve/` (orchestration, queue, router).

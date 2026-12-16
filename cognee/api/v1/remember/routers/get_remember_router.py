@@ -8,6 +8,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, WithJsonSchema
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import (
+    CODEGRAPH_CONFIG_DESCRIPTION,
+    parse_codegraph_config,
+)
 from cognee.api.upload_fields import OptionalUploadFile, drop_blank_uploads
 from cognee.exceptions import CogneeApiError
 from cognee.memory import FeedbackEntry, QAEntry, SkillRunEntry, TraceEntry
@@ -123,10 +127,18 @@ def get_remember_router() -> APIRouter:
             examples=[[]],
             description=(
                 "Data given as strings instead of uploads, one entry each: raw text to "
-                "remember, a local file or directory path on the server's filesystem "
-                "(requires ACCEPT_LOCAL_FILE_PATH), a web URL to fetch (requires "
-                "ALLOW_HTTP_REQUESTS), or a GitHub/GitLab repository URL, which is "
-                "shallow-cloned and indexed as a code graph. Combined with 'data': "
+                "remember, a local file or directory path on the server's filesystem or an "
+                "s3:// object read with the server's AWS credentials (both refused "
+                "over HTTP unless the server sets ACCEPT_LOCAL_FILE_PATH=true), a web URL "
+                "to fetch, a GitHub/GitLab repository URL, "
+                "which is shallow-cloned and indexed as a code graph (both require "
+                "ALLOW_HTTP_REQUESTS=true on the server), or a database connection "
+                "string (postgresql://, mysql://, sqlite:///, ...), refused over the "
+                "API with 422 DatabaseIngestionDisabled unless the server sets "
+                "ALLOW_DATABASE_INGESTION=true, and then only for a database on a "
+                "public server, or on a private address when the server also sets "
+                "ALLOW_PRIVATE_DATABASE_HOSTS=true (422 DatabaseSourceRefused "
+                "otherwise). Combined with 'data': "
                 "uploads come first, then these entries; labels and external_metadata "
                 "pair with that combined order. Empty entries are ignored. With "
                 "content_type='code' every entry is a repository spec (git URL or "
@@ -145,8 +157,9 @@ def get_remember_router() -> APIRouter:
                 "equivalently (it is what Swagger UI sends when you type a JSON array "
                 "here), so labels cannot contain commas unless the client sends real "
                 "JSON. Stored on each file's data record and returned when listing "
-                "dataset data. Only supported for normal ingestion — rejected when combined "
-                "with session_id or content_type."
+                "dataset data. A declared repository (content_type='code' or "
+                "'treat_as_repository') pairs it with its raw_data entry and gives it to "
+                "every record it produces. Rejected with session_id or any other content_type."
             ),
         ),
         external_metadata: str | None = Form(
@@ -158,8 +171,8 @@ def get_remember_router() -> APIRouter:
                 "the Nth entry applies to the Nth uploaded file (null or {} skips that "
                 "file), and one entry per file is required when any is given. Merged into "
                 "the file's stored external_metadata (your keys win over loader-derived "
-                "ones; 'node_set' is reserved). Only supported for normal ingestion — "
-                "rejected when combined with session_id or content_type."
+                "ones; 'node_set' is reserved). Declared repositories pair it like labels. "
+                "Rejected with session_id or any other content_type."
             ),
         ),
         datasetName: str | None = Form(
@@ -292,13 +305,23 @@ def get_remember_router() -> APIRouter:
             ),
         ),
         index_vectors: bool | None = Form(
-            default=False,
+            default=None,
             description=(
                 "content_type='code' only: also embed the extracted code facts so "
                 "semantic/completion retrievers can see them (requires an embedding "
                 "provider). Default false — the code graph pipeline is deterministic "
                 "and makes no LLM or embedding calls, and SearchType.CODE uses graph "
                 "indexes only."
+            ),
+        ),
+        codegraph_config: str | None = Form(
+            default=None,
+            examples=[""],
+            description=(
+                CODEGRAPH_CONFIG_DESCRIPTION + " With 'treat_as_repository' the call takes "
+                "repository specs in 'raw_data' and no file uploads, and each repository is "
+                "one data item, its id on the result item. Normal ingestion only: rejected "
+                "with session_id, and with any content_type but 'code'."
             ),
         ),
         user: User = Depends(get_authenticated_user),
@@ -312,21 +335,35 @@ def get_remember_router() -> APIRouter:
         ## Request Parameters
         - **data** (List[UploadFile]): Files to upload and process.
         - **raw_data** (Optional[List[str]]): String inputs, one entry each: raw text, a
-          local file or directory path on the server (requires ACCEPT_LOCAL_FILE_PATH), a
-          web URL fetched as a page (requires ALLOW_HTTP_REQUESTS), or a GitHub/GitLab
-          repository URL, shallow-cloned and indexed as a code graph. Uploads come first,
+          local file or directory path on the server or an s3:// object read with the
+          server's AWS credentials (both refused over HTTP unless the server sets
+          ACCEPT_LOCAL_FILE_PATH=true), a web URL fetched as a page, a GitHub/GitLab
+          repository URL, shallow-cloned and indexed as a code graph (both require ALLOW_HTTP_REQUESTS=true on the server), or a database
+          connection string (postgresql://, mysql://, sqlite:///, ...). Database
+          ingestion is disabled over the API by default: the request fails with
+          422 DatabaseIngestionDisabled unless the server sets
+          ALLOW_DATABASE_INGESTION=true (the SDK, CLI and MCP server ingest databases
+          without the setting). With the setting on, the API admits only a database
+          on a public server: a host that is, or resolves to, a loopback, private or
+          otherwise non-public address fails with 422 DatabaseSourceRefused, unless
+          the server also sets ALLOW_PRIVATE_DATABASE_HOSTS=true, which admits
+          loopback and private addresses. Cognee's
+          own databases are refused either way, and a sqlite:/// path must be an
+          existing file. Uploads come first,
           then raw_data entries; labels and external_metadata pair with that combined
           order. Normal ingestion only — rejected with content_type. At least one of data
           or raw_data is required for normal ingestion.
         - **labels** (Optional[str]): JSON array of per-file labels, e.g.
           ["finance", "people", ""], paired positionally with the uploaded files (one
           entry per file; an empty entry skips that file). Stored on each file's data
-          record. Normal ingestion only — rejected with session_id or content_type.
+          record. A declared repository (content_type='code' or `treat_as_repository`)
+          pairs it with its raw_data entry and gives it to every record it produces.
+          Rejected with session_id or any other content_type.
         - **external_metadata** (Optional[str]): JSON array of per-file metadata objects,
           e.g. [{"source": "crm"}, null], paired positionally with the uploaded files
           (one entry per file; null or {} skips that file). Merged into each file's
-          stored external_metadata. Normal ingestion only — rejected with session_id
-          or content_type.
+          stored external_metadata. Declared repositories pair it like labels.
+          Rejected with session_id or any other content_type.
         - **datasetName** (Optional[str]): Name of the target dataset.
         - **datasetId** (Optional[UUID]): UUID of an existing dataset.
         - **session_id** (Optional[str]): Session to attribute this memory to. When set,
@@ -345,9 +382,14 @@ def get_remember_router() -> APIRouter:
         - **content_type** (Optional[str]): Set to "skills" to ingest SKILL.md files as
           Skill nodes, or "code" to index whole repositories — each raw_data entry is
           then a git URL or server-local repo path and one code graph is built per
-          entry (poll progress via GET /v1/datasets/status?pipeline=code_graph_pipeline);
+          entry (poll progress via GET /v1/datasets/status?pipeline=cognify_pipeline);
           each repository is one data item, its id on the result item;
           omit for normal ingestion.
+        - **codegraph_config** (Optional[str]): JSON object of options for code repositories:
+          `include_documents`, `treat_as_repository`, `repo_credentials`, `index_vectors`,
+          `batch_size`. With `treat_as_repository` each raw_data entry is a git URL or
+          server-local repo path. `content_type="code"` is a deprecated spelling of
+          `{"treat_as_repository": true, "include_documents": false}`.
         - **index_vectors** (Optional[bool]): content_type="code" only — also embed the
           extracted code facts for semantic retrievers (default false, no LLM/embedding
           calls otherwise).
@@ -366,8 +408,14 @@ def get_remember_router() -> APIRouter:
         - **400 Bad Request**: Neither datasetId nor datasetName provided, unsupported
           content_type, invalid graph_model JSON/schema, or invalid code-ingestion
           combination (no raw_data repository specs, file uploads or session_id with
-          content_type="code", index_vectors without it, or local repo paths while
-          ACCEPT_LOCAL_FILE_PATH=false)
+          content_type="code", index_vectors without it, or local repo paths unless
+          the server sets ACCEPT_LOCAL_FILE_PATH=true)
+        - **422 Unprocessable Content**: A database connection string in raw_data while
+          ALLOW_DATABASE_INGESTION is unset or false (DatabaseIngestionDisabled), or one
+          that names cognee's own storage or a server that is not public
+          (DatabaseSourceRefused, SqliteSourceRefused)
+        - **403 Forbidden**: A server-side path in raw_data while ACCEPT_LOCAL_FILE_PATH is
+          unset or false (IngestionError naming the setting)
         - **409 Conflict**: Error during processing
         """
         # Swagger UI submits an untouched file list as one blank part; treat it
@@ -397,6 +445,25 @@ def get_remember_router() -> APIRouter:
         # paths never run string inputs through add(), so they would be
         # silently dropped there — reject instead.
         raw_items = [item.strip() for item in (raw_data or []) if item and item.strip()]
+        code_options = parse_codegraph_config(codegraph_config)
+        if code_options and (session_id or (content_type and content_type != "code")):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "codegraph_config is only supported for normal ingestion — remove "
+                    "session_id and content_type to use it."
+                ),
+            )
+        # A call that declares its repositories, by either spelling: raw_data holds
+        # the repository specs, and nothing is uploaded.
+        declares_repositories = content_type == "code" or bool(
+            code_options.get("treat_as_repository")
+        )
+        declared_by = (
+            "content_type='code'"
+            if content_type == "code"
+            else "codegraph_config 'treat_as_repository'"
+        )
         if raw_items and content_type and content_type != "code":
             raise HTTPException(
                 status_code=400,
@@ -409,25 +476,25 @@ def get_remember_router() -> APIRouter:
         # None (not []) when nothing was sent: the skills and archive paths
         # below distinguish "no uploads" by falsiness either way, and
         # remember() sees the same value it always did.
-        if content_type != "code":
+        if not declares_repositories:
             data = [*(data or []), *raw_items] or None
 
         # Invalid JSON raises a CogneeApiError (400) via the global handler.
         parsed_labels = parse_labels(labels)
         parsed_metadata = parse_external_metadata(external_metadata)
 
-        # Labels and metadata live on the Data records that normal add+cognify
-        # ingestion creates. The session-cache, skills, and archive paths never
-        # create those records, so they would be silently dropped — reject
-        # instead.
+        # Labels and metadata live on the Data records that add+cognify ingestion
+        # creates, declared repositories included (content_type='code'). The
+        # session-cache, skills, and archive paths never create those records, so
+        # they would be silently dropped — reject instead.
         if (any(parsed_labels or []) or any(entry for entry in (parsed_metadata or []))) and (
-            session_id or content_type
+            session_id or (content_type and content_type != "code")
         ):
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "labels and external_metadata are only supported for normal ingestion — "
-                    "remove session_id and content_type to use them."
+                    "labels and external_metadata are only supported for normal ingestion "
+                    "and declared repositories — remove session_id and content_type to use them."
                 ),
             )
 
@@ -448,7 +515,9 @@ def get_remember_router() -> APIRouter:
         # Labels and metadata ride on DataItems, which ingestion unwraps to
         # store them on each file's Data record. A count mismatch raises a
         # CogneeApiError (400), returned by the global handler.
-        data = pair_labels_with_data(data, parsed_labels, parsed_metadata)
+        # Declared repositories pair theirs with the specs, below.
+        if not declares_repositories:
+            data = pair_labels_with_data(data, parsed_labels, parsed_metadata)
 
         if content_type == "cogx-archive":
             if not data:
@@ -481,7 +550,7 @@ def get_remember_router() -> APIRouter:
                 detail="index_vectors is only supported with content_type='code'.",
             )
 
-        if content_type == "code":
+        if declares_repositories:
             if session_id:
                 raise HTTPException(
                     status_code=400,
@@ -494,45 +563,47 @@ def get_remember_router() -> APIRouter:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        "content_type='code' does not accept file uploads — pass repository "
+                        f"{declared_by} does not accept file uploads — pass repository "
                         "paths or git URLs via 'raw_data'. To ingest individual code "
-                        "files, upload them under their real filename without content_type."
+                        "files, upload them under their real filename without it."
                     ),
                 )
-            # For code, the raw_data entries are the repository specs.
-            repo_specs = raw_items
-            if not repo_specs:
+            # The raw_data entries are the repository specs.
+            if not raw_items:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        "content_type='code' requires at least one repository path or "
+                        f"{declared_by} requires at least one repository path or "
                         "git URL in 'raw_data'."
                     ),
                 )
 
             from cognee.tasks.code_graph.resolve_repo import is_remote_repo
             from cognee.tasks.ingestion.save_data_item_to_storage import (
-                settings as save_data_settings,
+                local_file_paths_accepted,
             )
 
             # Local paths are read from the server's own filesystem. That is the
             # intended setup for a local server sharing the caller's checkout, but
             # a server that disables local file ingestion must not hand out a
             # read-any-directory primitive through this route either.
-            if not save_data_settings.accept_local_file_path and any(
-                not is_remote_repo(spec) for spec in repo_specs
+            if not local_file_paths_accepted() and any(
+                not is_remote_repo(spec) for spec in raw_items
             ):
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        "Local repository paths are disabled on this server "
-                        "(ACCEPT_LOCAL_FILE_PATH=false) — pass a git URL instead."
+                        "Local repository paths are not accepted over HTTP on this server "
+                        "(set ACCEPT_LOCAL_FILE_PATH=true to allow them) — pass a git URL instead."
                     ),
                 )
+            # Each spec carries its own label and metadata, which go on every record
+            # its repository produces. A count mismatch raises a CogneeApiError (400).
+            repo_specs = pair_labels_with_data(raw_items, parsed_labels, parsed_metadata)
 
         # After the field-specific checks above, so a misused code-only field
         # is reported as such rather than as "nothing to ingest".
-        if not content_type and not data:
+        if not content_type and not declares_repositories and not data:
             raise HTTPException(
                 status_code=400,
                 detail="Provide at least one file in 'data' or one entry in 'raw_data'.",
@@ -546,11 +617,11 @@ def get_remember_router() -> APIRouter:
 
         from cognee.api.v1.ontologies.ontologies import OntologyService
         from cognee.api.v1.remember import remember as cognee_remember
-        from cognee.shared.graph_model_utils import graph_schema_to_graph_model
 
-        # Validate graph_model before the generic try/except so failures
-        # surface as a clear 400 instead of being swallowed into a 409.
-        graph_model_parsed = None
+        # Only the form field's JSON text is parsed here. remember() checks the schema
+        # before storing anything and raises a CogneeValidationError (400) for a bad one,
+        # which the handler below re-raises to the app-level handler.
+        graph_model_schema = None
         if graph_model:
             try:
                 graph_model_schema = json.loads(graph_model)
@@ -559,17 +630,6 @@ def get_remember_router() -> APIRouter:
                     status_code=400,
                     detail=f"graph_model is not valid JSON: {parse_err}",
                 )
-            try:
-                graph_model_parsed = graph_schema_to_graph_model(graph_model_schema)
-            except Exception as parse_err:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"graph_model could not be converted to a graph model schema: {parse_err}. "
-                        "Expected the same dict format as the cognify endpoint, "
-                        "including a top-level 'title' key."
-                    ),
-                ) from parse_err
 
         try:
             config_to_use = None
@@ -577,16 +637,15 @@ def get_remember_router() -> APIRouter:
             ontology_keys = [key for key in (ontology_key or []) if key]
             if ontology_keys:
                 ontology_service = OntologyService()
-                ontology_contents = ontology_service.get_ontology_contents(ontology_keys, user)
-
-                from io import StringIO
+                # File objects keep the upload's filename and content type so the
+                # resolver can pick the right RDF parser (Turtle, JSON-LD, ...).
+                ontology_streams = await ontology_service.get_ontology_files(ontology_keys, user)
 
                 from cognee.modules.ontology.ontology_config import Config
                 from cognee.modules.ontology.rdf_xml.RDFLibOntologyResolver import (
                     RDFLibOntologyResolver,
                 )
 
-                ontology_streams = [StringIO(content) for content in ontology_contents]
                 config_to_use: Config = {
                     "ontology_config": {
                         "ontology_resolver": RDFLibOntologyResolver(ontology_file=ontology_streams)
@@ -594,8 +653,8 @@ def get_remember_router() -> APIRouter:
                 }
 
             result = await cognee_remember(
-                # For code, the payload is the repo specs — there are no uploads.
-                repo_specs if content_type == "code" else data,
+                # Declared repositories are the payload: there are no uploads.
+                repo_specs if declares_repositories else data,
                 dataset_name=datasetName,
                 session_id=session_id or None,
                 user=user,
@@ -612,10 +671,17 @@ def get_remember_router() -> APIRouter:
                 skills_text=skills_text or None,
                 skill_name=skill_name or None,
                 # index_vectors may only reach remember() for code — it raises
-                # for any other content_type, including None.
-                **({"index_vectors": bool(index_vectors)} if content_type == "code" else {}),
+                # for any other content_type, including None. Only when sent: an
+                # omitted field must not read as False against a codegraph_config
+                # that sets the key.
+                **(
+                    {"index_vectors": index_vectors}
+                    if content_type == "code" and index_vectors is not None
+                    else {}
+                ),
+                **({"codegraph_config": code_options} if code_options else {}),
                 **({"config": config_to_use} if config_to_use else {}),
-                **({"graph_model": graph_model_parsed} if graph_model_parsed else {}),
+                **({"graph_model": graph_model_schema} if graph_model else {}),
                 # HTTP contract: an errored blocking run is reported as the 409
                 # body below, not as an exception.
                 raise_on_error=False,
@@ -675,12 +741,17 @@ def get_remember_router() -> APIRouter:
         self_improvement: bool | None = Field(
             default=None,
             description=(
-                "Forwarded to remember for compatibility. Typed session entries do not "
-                "run automatic graph improvement, regardless of this value. "
+                "Accepted for compatibility and ignored: no typed entry, skill_run "
+                "included, runs automatic graph improvement. "
                 "This does not control explicit skill_improvement."
             ),
         )
         skill_improvement: dict | None = None
+
+        client_event_id: UUID | None = Field(
+            default=None,
+            description="Stable capture event ID for QA/trace retries. Requires capture_idempotency_v1.",
+        )
 
     @router.post(
         "/entry",
@@ -705,13 +776,33 @@ def get_remember_router() -> APIRouter:
         - **dataset_name** (str): Name of the target dataset. Defaults to 'main_dataset'.
         - **entry** (Union[QAEntry, TraceEntry, FeedbackEntry, SkillRunEntry]): Typed memory
           entry (qa, trace, feedback, or skill_run) to store, dispatched by its type field.
+        - **self_improvement** (Optional[bool]): Accepted for compatibility and ignored: no typed
+          entry, skill_run included, runs automatic graph improvement. This does not control
+          explicit skill_improvement.
         - **session_id** (Optional[str]): Required for qa/trace/feedback entries; optional for
           skill_run entries.
         - **skill_improvement** (Optional[dict]): Skill improvement details forwarded to
           remember when recording a skill run.
 
+        - **client_event_id** (Optional[UUID]): Stable event UUID for QA/trace capture retries.
+          Requires a SQL cache, an existing writable dataset, and a session bound to that dataset.
+          Use different IDs for separate events, even if their payloads are identical.
+          Cannot be combined with skill_improvement.
+
         ## Response
-        The returned ``RememberResult`` includes ``entry_type`` and
+        With client_event_id, returns a stable receipt containing ``status=session_stored``,
+        resolved ``dataset_name``, ``dataset_id``, ``session_ids``, ``entry_type``, ``entry_id``,
+        ``client_event_id`` and ``payload_hash``. It has no pipeline_run_id, items_processed or
+        elapsed_seconds. Authenticated retries return their own original receipt even after
+        dataset/session deletion; receipts attest to past acceptance, not current existence.
+        Reusing an event ID with different content returns HTTP 409 / capture_payload_conflict.
+        A node_set different from the one pinned on the session returns HTTP 409 /
+        session_node_set_conflict; start a new session for a different node_set.
+        HTTP 400 codes include capture_session_dataset_mismatch, capture_invalid_entry and
+        capture_skill_improvement_unsupported. A temporarily unavailable binding/cache returns 503.
+        Admission requires write permission (403); unknown dataset names return 404 without creation.
+
+        Without client_event_id, the returned ``RememberResult`` includes ``entry_type`` and
         ``entry_id`` — the ``qa_id``/``trace_id`` returned by the cache
         (or the ``qa_id`` a feedback was attached to). Use this to chain
         feedback to a freshly stored QA.
@@ -729,6 +820,42 @@ def get_remember_router() -> APIRouter:
         from cognee.api.v1.remember import remember as cognee_remember
 
         try:
+            if payload.client_event_id is not None:
+                from cognee.infrastructure.databases.cache.sql.capture import CaptureConflictError
+                from cognee.infrastructure.session.capture import (
+                    CaptureRequestError,
+                    remember_capture,
+                )
+
+                if payload.skill_improvement is not None:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "skill_improvement is not supported for idempotent capture",
+                            "code": "capture_skill_improvement_unsupported",
+                        },
+                    )
+                try:
+                    return await remember_capture(
+                        entry=payload.entry,
+                        client_event_id=payload.client_event_id,
+                        dataset_name=payload.dataset_name,
+                        dataset_id=payload.dataset_id,
+                        session_id=payload.session_id,
+                        user=user,
+                    )
+                except CaptureRequestError as error:
+                    return JSONResponse(
+                        status_code=400, content={"error": str(error), "code": error.code}
+                    )
+                except CaptureConflictError:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "client_event_id already belongs to another payload",
+                            "code": "capture_payload_conflict",
+                        },
+                    )
             result = await cognee_remember(
                 payload.entry,
                 dataset_name=payload.dataset_name,

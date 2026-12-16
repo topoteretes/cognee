@@ -7,10 +7,11 @@ improve lock, then run in the foreground or detach as one background task.
 
 Two contracts shape everything here. First, the row contract: stages may
 stamp durable facts onto the ``record_operation`` row
-(``StageResult.run_info_stamp``), and stamp readers trust only rows whose
-outcome describes a finished, honest run — so a run with an errored stage
-records ``failed``, a run in which nothing executed records ``noop``, and a
-background run defers the row close to the detached task. Second, the run
+(``StageResult.run_info_stamp``), each only once its own work is done, and the
+row's outcome describes the run honestly — a run with an errored stage records
+``failed`` and keeps the stamps of the stages that completed, a run in which
+nothing executed records ``noop``, and a background run defers the row close
+to the detached task. Second, the run
 fails open: every stage failure is recorded and the next stage still runs —
 except the one ``fatal`` stage, ``persist_session_qa``, where losing session
 Q&A would be data loss: it stops the run and raises, carrying the partial
@@ -69,8 +70,10 @@ from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
     resolve_authorized_user_datasets,
 )
+from cognee.modules.session_lifecycle.usage_tracking import track_session_usage
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id
 from cognee.shared.utils import send_telemetry
 
 logger = get_logger("improve")
@@ -85,7 +88,13 @@ LEGACY_SCOPE_OPTIONS = ("data", "node_type", "vector_db_config", "graph_db_confi
 
 
 class ImproveKwargs(TypedDict, total=False):
-    """Power-user overrides for improve(). Most users never need these."""
+    """Power-user overrides for improve(). Most users never need these.
+
+    ``user`` runs the call as that user instead of the default user; it must be
+    allowed to write the dataset. ``feedback_alpha`` overrides
+    ``IMPROVE_FEEDBACK_ALPHA``, the learning rate of the ``feedback_weights``
+    stage, for this call.
+    """
 
     user: object
     feedback_alpha: float
@@ -144,26 +153,46 @@ async def improve(
     run_in_background: bool = False,
     node_name: list[str] | None = None,
     session_ids: list[str] | None = None,
-    build_global_context_index: bool = False,
+    build_global_context_index: bool | None = None,
     build_truth_subspace: bool = False,
-    review_conflicts: bool = False,
+    review_conflicts: bool | None = None,
+    checkout: str | None = None,
     **kwargs: Unpack[ImproveKwargs],
 ) -> ImproveResult:
     """Run the self-improvement loop over a dataset and report what each stage did.
 
+    This is how short-lived session memory and usage signals become durable,
+    searchable knowledge. Given ``session_ids``, it cognifies the sessions' Q&A
+    and agent traces into the dataset's graph, distills them into lessons and,
+    with ``PERSONALIZATION_ENABLED``, user preferences, and moves
+    ``feedback_weight`` on the graph elements that rated answers used, which
+    ``recall()`` / ``search()`` use for ranking when their
+    ``feedback_influence`` is above 0 (the default is 0). Without sessions it still reviews changed
+    dated facts for conflicts (with an LLM) and refreshes the global context
+    index that dataset routing reads. ``remember()`` calls it automatically by
+    default (``self_improvement=True``); ``IMPROVE_AUTO_ENABLED=false`` turns that
+    off, and the host's admission check or the session debounce can skip a
+    call. Call it directly to bridge sessions on your own schedule or to refresh
+    a dataset after other writes. The caller
+    supplies only the dataset and, optionally, session ids: dataset
+    resolution and write authorization, locking against concurrent writes in
+    this process, watermarks that keep already-bridged content from being bridged again,
+    and per-stage gating are handled here.
+
     The stages are ``cognee.modules.improve.DEFAULT_STAGES``, in order:
     ``feedback_weights``, ``persist_session_qa``, ``persist_agent_traces``,
     ``extract_agent_context``, ``distill_sessions``, ``update_user_preferences``,
-    ``build_truth_subspace``, ``review_conflicts``, ``global_context_index``.
+    ``build_truth_subspace``, ``judge_stored_lessons``, ``review_conflicts``,
+    ``global_context_index``.
     Each stage first *gates* — declines work it cannot do under the current
     settings, with zero LLM calls — and only then runs. That registry is the
     authoritative description of what runs.
 
-    The first seven stages are session-fed and are skipped with
+    The first eight stages are session-fed and are skipped with
     ``no_session_ids`` when no ``session_ids`` were given. Stages named in
     ``IMPROVE_STAGES_DISABLED`` are skipped with ``disabled_by_config``. The
     stages that draft text with an LLM (``extract_agent_context``,
-    ``distill_sessions``, ``review_conflicts``) are skipped with
+    ``distill_sessions``, ``judge_stored_lessons``, ``review_conflicts``) are skipped with
     ``no_llm_configured`` when no usable LLM is configured, so a keyless
     install still bridges sessions and traces into the graph. A run holds the
     dataset's lock from start to finish, like a pipeline run: improves,
@@ -196,14 +225,36 @@ async def improve(
             ``dataset_name`` — is not re-bridged into this call's dataset;
             those stages then report nothing new. (Distillation is
             per-dataset and unaffected.)
-        build_global_context_index: Opt in to ``global_context_index``.
+        build_global_context_index: Run ``global_context_index``. ``None`` (the
+            default) follows ``IMPROVE_GLOBAL_CONTEXT_INDEX`` (default true: the
+            index is LLM-free and dataset routing reads it); ``False``
+            skips the stage for this call.
         build_truth_subspace: Opt in to ``build_truth_subspace``.
-        review_conflicts: Review dated source facts and update conflict descriptions.
-            Also enabled by ``IMPROVE_REVIEW_CONFLICTS=true``.
+        review_conflicts: Review dated source facts and store their conflicts.
+            ``True``/``False`` override ``IMPROVE_REVIEW_CONFLICTS``; ``None``
+            (default) follows it (default true). Skipped without an LLM.
+        checkout: The folder of the project's checkout on the machine that runs the
+            stages. With ``DISTILLATION_MODE=coding``, when enola can read it, the
+            lessons of this run are held to the quality gate and stored with stamps
+            of the code they name, and the project's stored lessons are judged by the
+            gate; ``distill_sessions`` then reports the stored and rejected lessons in
+            ``StageResult.lessons``. Without it, or when enola cannot read the folder
+            (a server reads a caller's path only with ``ACCEPT_LOCAL_FILE_PATH=true``),
+            the run is as without the gate.
         **kwargs: Additional options — see ``ImproveKwargs``.
 
     Returns:
-        ``ImproveResult`` with one ``StageResult`` per stage, in order.
+        ``ImproveResult`` with one ``StageResult`` per stage, in order. The
+        same type is returned when a configured remote server runs the call.
+
+    Raises:
+        When ``persist_session_qa`` fails: its error, or a synthetic one when
+        its pipeline reported failure without raising
+        (``LLMPaymentRequiredError`` for an exhausted budget), carrying the
+        partial ``ImproveResult`` as ``improve_result``. In background mode
+        this lands on ``result.error`` instead. A missing or unauthorized
+        dataset UUID, and an ``IMPROVE_STAGES_DISABLED`` naming an unknown
+        stage or ``persist_session_qa``, raise before any stage runs.
 
     Example::
 
@@ -223,9 +274,14 @@ async def improve(
         if inputs.legacy_memify is not None:
             # Deprecated custom tasks run last, under the same lock and result.
             stages.append(LegacyCustomTasksStage())
+        # A single-session run bills its session-fed stages to that session.
+        # Dataset-wide stages and multi-session runs stay unattributed.
+        usage_session = inputs.session_ids[0] if len(inputs.session_ids) == 1 else None
         try:
             for index, stage in enumerate(stages):
-                stage_result = await execute_stage(stage, inputs)
+                usage_target = usage_session if stage.needs_sessions else None
+                async with track_session_usage(usage_target, inputs.user.id):
+                    stage_result = await execute_stage(stage, inputs)
                 result.record(stage_result)
                 if stage_result.run_info_stamp:
                     # The stage decides when and what it stamps; the row's
@@ -270,8 +326,8 @@ async def improve(
 
             if result.status == "errored":
                 # A non-fatal errored stage exits this block cleanly; the row
-                # must still say "failed" — conservative: it invalidates any
-                # stamp this run wrote (row contract, module docstring).
+                # must still say "failed". The stamps of the stages that
+                # completed stay valid (row contract, module docstring).
                 operation.set_outcome(OperationOutcome.FAILED)
             elif result.status == "skipped":
                 # Nothing ran: record that truthfully, and keep the stamp-less
@@ -280,15 +336,19 @@ async def improve(
             await release_improve_lock_many(lock_keys)
 
     kwargs, legacy_memify = _split_legacy_options(node_name, kwargs)
-    session_ids = [session_id for session_id in (session_ids or []) if session_id]
+    session_ids = [s for s in map(normalize_session_id, session_ids or []) if s]
+
+    # The remote path forwards the raw values: a server applies its own env.
+    resolved_global_context_index = _resolve_global_context_index(build_global_context_index)
+    resolved_review_conflicts = _resolve_review_conflicts(review_conflicts)
     _send_improve_telemetry(
         dataset,
         session_ids,
         user=kwargs.get("user", "sdk"),
         run_in_background=run_in_background,
-        build_global_context_index=build_global_context_index,
+        build_global_context_index=resolved_global_context_index,
         build_truth_subspace=build_truth_subspace,
-        review_conflicts=review_conflicts,
+        review_conflicts=resolved_review_conflicts,
     )
 
     with _improve_span(dataset, session_ids) as report:
@@ -302,6 +362,7 @@ async def improve(
                 build_truth_subspace=build_truth_subspace,
                 review_conflicts=review_conflicts,
                 run_in_background=run_in_background,
+                checkout=checkout,
                 overrides={**kwargs, **(legacy_memify or {})},
             )
             return report(remote_result)
@@ -315,9 +376,10 @@ async def improve(
                 dataset=dataset,
                 session_ids=session_ids,
                 run_in_background=run_in_background,
-                build_global_context_index=build_global_context_index,
+                build_global_context_index=resolved_global_context_index,
                 build_truth_subspace=build_truth_subspace,
-                review_conflicts=review_conflicts,
+                review_conflicts=resolved_review_conflicts,
+                checkout=checkout,
                 overrides=kwargs,
                 legacy_memify=legacy_memify,
             )
@@ -418,6 +480,20 @@ def _improve_span(
             raise
 
 
+def _resolve_review_conflicts(review_conflicts: bool | None) -> bool:
+    """An explicit argument wins; None follows IMPROVE_REVIEW_CONFLICTS."""
+    if review_conflicts is None:
+        return get_improve_config().review_conflicts
+    return review_conflicts
+
+
+def _resolve_global_context_index(build_global_context_index: bool | None) -> bool:
+    """An explicit argument wins; None follows IMPROVE_GLOBAL_CONTEXT_INDEX."""
+    if build_global_context_index is None:
+        return get_improve_config().global_context_index
+    return build_global_context_index
+
+
 async def _resolve_inputs(
     operation: Any,
     *,
@@ -427,6 +503,7 @@ async def _resolve_inputs(
     build_global_context_index: bool,
     build_truth_subspace: bool,
     review_conflicts: bool,
+    checkout: str | None,
     overrides: dict,
     legacy_memify: dict | None = None,
 ) -> ImproveRunInputs:
@@ -443,8 +520,7 @@ async def _resolve_inputs(
         user = await get_default_user()
     operation.set_user(user)
     operation.set_background(run_in_background)
-    if len(session_ids) == 1:
-        operation.set_session_id(session_ids[0])
+    operation.set_session_ids(session_ids)
 
     # The run-log writers INSERT the operation-record columns, so the database
     # must be at the current Alembic head before the first write — same gate
@@ -468,8 +544,6 @@ async def _resolve_inputs(
     feedback_alpha = overrides.get("feedback_alpha")
     if feedback_alpha is None:
         feedback_alpha = config.feedback_alpha
-    # Argument and IMPROVE_REVIEW_CONFLICTS are both opt-ins: either turns the stage on.
-    review_conflicts = review_conflicts or config.review_conflicts
     if legacy_memify is not None:
         from cognee.api.v1.memify.memify import resolve_memify_tasks
 
@@ -492,6 +566,7 @@ async def _resolve_inputs(
         build_global_context_index=build_global_context_index,
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
+        checkout=checkout,
         legacy_memify=legacy_memify,
     )
 
@@ -632,10 +707,11 @@ async def _improve_remotely(
     dataset: str | UUID,
     *,
     session_ids: list[str],
-    build_global_context_index: bool,
+    build_global_context_index: bool | None,
     build_truth_subspace: bool,
-    review_conflicts: bool,
+    review_conflicts: bool | None,
     run_in_background: bool,
+    checkout: str | None,
     overrides: dict,
 ) -> ImproveResult:
     """Forward every option to the configured server, which runs the same
@@ -653,6 +729,7 @@ async def _improve_remotely(
         build_truth_subspace=build_truth_subspace,
         review_conflicts=review_conflicts,
         run_in_background=run_in_background,
+        checkout=checkout,
         **overrides,
     )
     return ImproveResult.from_remote_payload(payload, session_ids)

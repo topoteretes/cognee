@@ -11,8 +11,9 @@ from starlette.status import (
 )
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import checked_codegraph_config
 from cognee.api.DTO import ErrorResponse, InDTO
-from cognee.exceptions import CogneeApiError
+from cognee.exceptions import CogneeApiError, CogneeValidationError
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.modules.data.exceptions.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_dataset
@@ -31,8 +32,6 @@ from cognee.modules.pipelines.queues.pipeline_run_info_queues import (
 )
 from cognee.modules.users.methods import get_authenticated_user, get_authenticated_websocket_user
 from cognee.modules.users.models import User
-from cognee.shared.data_models import KnowledgeGraph
-from cognee.shared.graph_model_utils import graph_schema_to_graph_model
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.usage_logger import log_usage
 from cognee.shared.utils import send_telemetry
@@ -57,6 +56,23 @@ class CognifyPayloadDTO(InDTO):
         description=(
             "Dataset UUIDs to process (required for datasets shared with you). "
             "Takes precedence over the datasets name list when both are provided."
+        ),
+    )
+    data_ids: list[UUID] | None = Field(
+        default=None,
+        description=(
+            "Build only these data items in exactly one dataset. An empty selection, or "
+            "an id that is not a data item of that dataset, is rejected with HTTP 422."
+        ),
+    )
+    codegraph_config: dict | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Options for the code files and repositories this run builds: 'index_vectors' "
+            "(also embed the code facts; default false, since code search reads the graph) "
+            "and 'batch_size' (nodes per graph write, default 2000). The keys the add route "
+            "reads are accepted and ignored. An unknown key or a mistyped value is a 400."
         ),
     )
     run_in_background: bool | None = Field(
@@ -205,51 +221,58 @@ def get_cognify_router() -> APIRouter:
                 ).model_dump(),
             )
 
+        # Outside the try below: an invalid config is the caller's 400.
+        code_options = checked_codegraph_config(payload.codegraph_config)
+
         from cognee.api.v1.cognify import cognify as cognee_cognify
         from cognee.api.v1.ontologies.ontologies import OntologyService
 
         try:
             datasets = payload.dataset_ids if payload.dataset_ids else payload.datasets
+            if payload.data_ids is not None and (not payload.data_ids or len(datasets) != 1):
+                # cognify() raises ValueError for both, which this route answers with the
+                # 409 of a missing ontology key: a rejected selection is a 422.
+                raise CogneeValidationError(
+                    "data_ids requires exactly one dataset and at least one data item."
+                )
             config_to_use = None
 
             if payload.ontology_key:
                 ontology_service = OntologyService()
-                ontology_contents = ontology_service.get_ontology_contents(
+                # File objects keep the upload's filename and content type so the
+                # resolver can pick the right RDF parser (Turtle, JSON-LD, ...).
+                ontology_streams = await ontology_service.get_ontology_files(
                     payload.ontology_key, user
                 )
-
-                from io import StringIO
 
                 from cognee.modules.ontology.ontology_config import Config
                 from cognee.modules.ontology.rdf_xml.RDFLibOntologyResolver import (
                     RDFLibOntologyResolver,
                 )
 
-                ontology_streams = [StringIO(content) for content in ontology_contents]
                 config_to_use: Config = {
                     "ontology_config": {
                         "ontology_resolver": RDFLibOntologyResolver(ontology_file=ontology_streams)
                     }
                 }
 
-            graph_model_schema = payload.graph_model
             custom_prompt = payload.custom_prompt
-
-            if not graph_model_schema:
-                graph_model = KnowledgeGraph
-            else:
-                graph_model = graph_schema_to_graph_model(graph_model_schema)
 
             cognify_run = await cognee_cognify(
                 datasets,
                 user,
-                graph_model=graph_model,
+                # The schema as sent; cognify() builds the class. This route has always
+                # read an empty object as "omitted": the argument is then left out, like
+                # on the remember route, and cognify() uses its own default.
+                **({"graph_model": payload.graph_model} if payload.graph_model else {}),
                 config=config_to_use,
                 run_in_background=payload.run_in_background,
                 custom_prompt=custom_prompt,
                 chunk_size=payload.chunk_size,
                 chunks_per_batch=payload.chunks_per_batch,
                 data_per_batch=payload.data_per_batch,
+                data=payload.data_ids,
+                **({"codegraph_config": code_options} if code_options else {}),
                 # HTTP contract: clients poll run status from the returned run
                 # info (and /datasets/status); an errored run is a valid
                 # response body here, not an exception.

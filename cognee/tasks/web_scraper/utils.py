@@ -10,6 +10,7 @@ import os
 import httpx
 
 from cognee.shared.logging_utils import get_logger
+from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed
 from cognee.tasks.web_scraper.types import UrlsToHtmls
 
 from .config import DefaultCrawlerConfig, KeenableConfig, TavilyConfig
@@ -50,6 +51,7 @@ async def fetch_page_content(
         ValueError: If an unknown preferred_tool is given.
         ImportError: If required dependencies (e.g., tavily-python) are not installed.
     """
+    require_http_requests_allowed()
     url_list = [urls] if isinstance(urls, str) else urls
 
     if preferred_tool is None:
@@ -86,6 +88,8 @@ async def fetch_page_content(
             retry_delay_factor=default_crawler_config.retry_delay_factor,
             headers=default_crawler_config.headers,
             robots_cache_ttl=default_crawler_config.robots_cache_ttl,
+            proxy_url=default_crawler_config.proxy_url,
+            ca_bundle=default_crawler_config.ca_bundle,
         )
         try:
             logger.info(

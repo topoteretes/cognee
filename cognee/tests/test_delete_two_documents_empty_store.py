@@ -38,11 +38,11 @@ from cognee.modules.engine.operations.setup import setup
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.data_models import Edge, KnowledgeGraph, Node, SummarizedContent
 from cognee.shared.logging_utils import get_logger
-from cognee.tests.utils.assert_edges_vector_index_present import assert_edges_vector_index_present
 from cognee.tests.utils.assert_graph_edges_not_present import assert_graph_edges_not_present
 from cognee.tests.utils.assert_graph_edges_present import assert_graph_edges_present
 from cognee.tests.utils.assert_graph_nodes_not_present import assert_graph_nodes_not_present
 from cognee.tests.utils.assert_graph_nodes_present import assert_graph_nodes_present
+from cognee.tests.utils.assert_no_edge_text_vectors import assert_no_edge_text_vectors
 from cognee.tests.utils.assert_nodes_vector_index_not_present import (
     assert_nodes_vector_index_not_present,
 )
@@ -303,7 +303,8 @@ async def main(mock_create_structured_output: AsyncMock):
     await assert_graph_nodes_present(doc2_data + shared_entities)
     await assert_nodes_vector_index_present(doc2_data + shared_entities)
     await assert_graph_edges_present(doc2_relationships + shared_relationships)
-    await assert_edges_vector_index_present(doc2_relationships)
+    # Edges are not embedded.
+    await assert_no_edge_text_vectors()
 
     # Only doc1-exclusive artifacts removed.
     await assert_graph_nodes_not_present(doc1_data)

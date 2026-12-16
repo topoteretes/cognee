@@ -28,8 +28,8 @@ class OperationOutcome(str, enum.Enum):
     FAILED = "failed"
     # A terminal row for a call that ran nothing: improve records it when a
     # lost lock claim (or an all-skipped run) means no stage executed, so
-    # readers that gate on "succeeded" — the stage-8 improve watermark —
-    # never treat the no-op as work that happened.
+    # readers of improve rows — the stage watermarks — never treat the
+    # no-op as work that happened.
     NOOP = "noop"
 
 
@@ -82,7 +82,6 @@ class PipelineRun(Base):
     tokens_out = Column(Integer)
     embedding_tokens = Column(Integer)  # same convention; never part of tokens_in
     origin = Column(String)  # initiating surface: "sdk" / "api" / "cli" / "mcp" / "background"
-    session_id = Column(String, index=True)  # session-cache id; joins SessionModelUsage
     # Parent operation's pipeline_run_id — makes remember → add/cognify/improve
     # nesting a queryable tree (token totals chain to parents; never SUM across levels).
     parent_operation_id = Column(Uuid, index=True)

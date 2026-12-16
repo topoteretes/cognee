@@ -61,13 +61,89 @@ def test_partition_buckets(tmp_path):
     # Prose stays in the document pipeline, individually.
     assert document_names == {"README.md", "notes.txt"}
     # Dotfiles (secrets), caches, and binaries are never ingested — so one
-    # .pyc can no longer abort a directory add.
+    # .pyc can no longer abort a directory add. A cache folder is not walked at
+    # all, so its files are listed nowhere.
     assert skipped_names == {
         ".env",
-        "__pycache__/app.cpython-311.pyc",
         "model.bin",
         "logo-loop.mp4",
     }
+
+
+def test_skipped_folders_are_not_walked_and_the_files_are_the_same(tmp_path, monkeypatch):
+    """``.git``, ``.venv`` and ``node_modules`` can hold more files than the project.
+    They are left out of the walk itself; the covered files and the documents are
+    what a walk of the whole tree gave."""
+    import os
+
+    repo = _make_repo(tmp_path)
+    for folder in (".git/objects", ".venv/lib", "node_modules/pkg", "lib/__pycache__", "lib/dist"):
+        (repo / folder).mkdir(parents=True)
+        (repo / folder / "inside.py").write_text("def inside():\n    pass\n")
+        (repo / folder / "INSIDE.md").write_text("# Inside\n")
+    (repo / "lib" / "notes.md").write_text("# Notes\n")
+    (repo / "linked").symlink_to(repo / "lib", target_is_directory=True)
+    (repo / "linked.py").symlink_to(repo / "app.py")
+    walked = []
+    walk = os.walk
+
+    def watching_walk(directory):
+        for folder, folder_names, file_names in walk(directory):
+            walked.append(Path(folder).relative_to(repo).as_posix())
+            yield folder, folder_names, file_names
+
+    monkeypatch.setattr(os, "walk", watching_walk)
+
+    covered, documents, skipped = partition_repo_files(repo)
+
+    assert sorted(path.relative_to(repo).as_posix() for path in covered) == [
+        "app.py",
+        "lib/util.py",
+        "pyproject.toml",
+    ]
+    assert sorted(path.relative_to(repo).as_posix() for path in documents) == [
+        "README.md",
+        "lib/notes.md",
+        "notes.txt",
+    ]
+    assert sorted(walked) == [".", "lib"]
+    # A symlink is listed as skipped, never followed.
+    assert {"linked", "linked.py"} <= {path.relative_to(repo).as_posix() for path in skipped}
+
+
+def test_lfs_pointers_of_documents_are_skipped(tmp_path):
+    """git runs with LFS downloads off, so an LFS document arrives as its pointer;
+    the pointer text must not be ingested as if it were the document."""
+    repo = _make_repo(tmp_path)
+    # Git stores pointers with LF endings; newline="\n" keeps Windows from writing CRLF.
+    (repo / "manual.pdf").write_text(
+        f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a' * 64}\nsize 2048000\n",
+        newline="\n",
+    )
+    (repo / "deck.pptx").write_text(
+        "version https://git-lfs.github.com/spec/v1\n"
+        f"ext-0-foo sha256:{'b' * 64}\noid sha256:{'a' * 64}\nsize 12",
+        newline="\n",
+    )
+    # Prose that merely quotes the pointer header stays, short or long.
+    (repo / "lfs-notes.md").write_text(
+        "version https://git-lfs.github.com/spec/v1 is the pointer header.\n" + "x" * 2000,
+        newline="\n",
+    )
+    (repo / "lfs-short.md").write_text(
+        "version https://git-lfs.github.com/spec/v1 is the pointer header.\n", newline="\n"
+    )
+    (repo / "lfs-almost.md").write_text(
+        f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a' * 64}\nsize 12\nmore prose\n",
+        newline="\n",
+    )
+
+    _covered, documents, skipped = partition_repo_files(repo)
+
+    document_names = {path.relative_to(repo).as_posix() for path in documents}
+    skipped_names = {path.relative_to(repo).as_posix() for path in skipped}
+    assert {"manual.pdf", "deck.pptx"} <= skipped_names
+    assert {"lfs-notes.md", "lfs-short.md", "lfs-almost.md"} <= document_names
 
 
 def test_manifest_hash_tracks_code_content(tmp_path):
@@ -94,8 +170,12 @@ async def test_directory_with_project_resolves_to_repo_item_plus_documents(tmp_p
 
     resolved = await resolve_data_directories([str(repo)])
 
-    manifest_items = [item for item in resolved if isinstance(item, DataItem)]
-    file_items = [item for item in resolved if isinstance(item, str)]
+    manifest_items = [
+        item for item in resolved if isinstance(item, DataItem) and not item.cognee_path
+    ]
+    # The project's documents are cognee-produced paths, marked so the
+    # server-path gate does not apply to them.
+    file_items = [item.data for item in resolved if isinstance(item, DataItem) and item.cognee_path]
     assert len(manifest_items) == 1
     assert manifest_items[0].system_metadata["source"] == "code_repo"
     assert manifest_items[0].system_metadata["file_count"] == 3
@@ -132,7 +212,7 @@ async def test_documents_excluded_without_llm_api_key(tmp_path, monkeypatch):
 
     assert manifest_item.system_metadata["source"] == "code_repo"
     assert documents == []
-    assert skip_count == 6  # .env, pyc, bin, mp4 + README.md + notes.txt
+    assert skip_count == 5  # .env, bin, mp4 + README.md + notes.txt
 
 
 @pytest.mark.asyncio
@@ -150,7 +230,7 @@ async def test_documents_kept_with_llm_api_key(tmp_path, monkeypatch):
     _manifest_item, documents, skip_count = await resolve_code_repository(repo)
 
     assert {path.name for path in documents} == {"README.md", "notes.txt"}
-    assert skip_count == 4
+    assert skip_count == 3
 
 
 @pytest.mark.asyncio
@@ -168,95 +248,6 @@ async def test_documents_omitted_for_a_code_graph_only_caller(tmp_path, llm_key_
 
     assert documents == []
     assert manifest_item.system_metadata["file_count"] == 3
-
-
-@pytest.mark.asyncio
-async def test_add_code_repository_stores_the_pinned_repo_item(tmp_path, monkeypatch):
-    """The Data row remember(content_type="code") needs is the same pinned manifest
-    item add(<repo>) ingests, added without its documents and returned by id."""
-    import importlib
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from uuid import uuid4
-
-    from cognee.tasks.code_graph.code_repo import add_code_repository
-
-    # importlib, not `import a.b as m`: these packages re-export a function under
-    # the submodule's own name, which the attribute lookup would bind instead.
-    add_module = importlib.import_module("cognee.api.v1.add")
-    data_methods_module = importlib.import_module("cognee.modules.data.methods")
-    unique_id_module = importlib.import_module("cognee.modules.data.methods.get_unique_data_id")
-
-    repo = _make_repo(tmp_path)
-    user = SimpleNamespace(id=uuid4())
-    dataset = SimpleNamespace(id=uuid4(), name="my_code")
-    pinned_id = uuid4()
-    data_row = SimpleNamespace(id=pinned_id)
-
-    monkeypatch.setattr(unique_id_module, "get_unique_data_id", AsyncMock(return_value=pinned_id))
-    calls = []
-    reset_mock = AsyncMock(side_effect=lambda *_args, **_kwargs: calls.append("reset"))
-    monkeypatch.setattr(data_methods_module, "reset_data_pipeline_status", reset_mock)
-    add_mock = AsyncMock(side_effect=lambda *_args, **_kwargs: calls.append("add"))
-    monkeypatch.setattr(add_module, "add", add_mock)
-    get_data_mock = AsyncMock(return_value=data_row)
-    monkeypatch.setattr(data_methods_module, "get_data", get_data_mock)
-
-    stored = await add_code_repository(
-        repo, user=user, dataset=dataset, source_url="https://github.com/org/repo"
-    )
-
-    assert stored is data_row
-    # Only the pinned row's add stamp is cleared before add(), or its
-    # incremental check would skip a changed repo's manifest as already added;
-    # the cognify stamps stay for ingestion's content comparison to decide.
-    reset_mock.assert_awaited_once_with(pinned_id, dataset.id, pipeline_names=("add_pipeline",))
-    assert calls == ["reset", "add"]
-    manifest_item = add_mock.await_args.args[0]
-    assert manifest_item.data_id == pinned_id
-    assert manifest_item.system_metadata["source"] == "code_repo"
-    assert manifest_item.system_metadata["repo_url"] == "https://github.com/org/repo"
-    assert add_mock.await_args.kwargs["dataset_id"] == dataset.id
-    assert add_mock.await_args.kwargs["user"] is user
-    get_data_mock.assert_awaited_once_with(user.id, pinned_id, dataset.id)
-
-
-@pytest.mark.asyncio
-async def test_add_code_repository_surfaces_an_errored_ingest(tmp_path, monkeypatch):
-    """With RAISE_INCREMENTAL_LOADING_ERRORS=false add() returns an errored run
-    instead of raising; the caller must see its cause, not a missing row."""
-    import importlib
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from uuid import uuid4
-
-    from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunErrored
-    from cognee.tasks.code_graph.code_repo import add_code_repository
-    from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
-
-    add_module = importlib.import_module("cognee.api.v1.add")
-    data_methods_module = importlib.import_module("cognee.modules.data.methods")
-    unique_id_module = importlib.import_module("cognee.modules.data.methods.get_unique_data_id")
-
-    dataset = SimpleNamespace(id=uuid4(), name="my_code")
-    monkeypatch.setattr(unique_id_module, "get_unique_data_id", AsyncMock(return_value=uuid4()))
-    monkeypatch.setattr(data_methods_module, "reset_data_pipeline_status", AsyncMock())
-    errored = PipelineRunErrored(
-        pipeline_run_id=uuid4(),
-        dataset_id=dataset.id,
-        dataset_name=dataset.name,
-        error_class="IngestionError",
-        error_message="disk full",
-    )
-    monkeypatch.setattr(add_module, "add", AsyncMock(return_value=errored))
-    get_data_mock = AsyncMock()
-    monkeypatch.setattr(data_methods_module, "get_data", get_data_mock)
-
-    with pytest.raises(CodeRepositoryError, match="disk full"):
-        await add_code_repository(
-            _make_repo(tmp_path), user=SimpleNamespace(id=uuid4()), dataset=dataset
-        )
-    get_data_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -321,20 +312,22 @@ async def test_repository_url_is_cloned_and_resolved_like_a_project(
 
     # The clone gets the normalised URL, not the browser one, and the branch asked for.
     assert cloned_specs == [("https://github.com/org/repo", "dev")]
-    manifest_items = [item for item in resolved if isinstance(item, DataItem)]
+    manifest_items = [
+        item for item in resolved if isinstance(item, DataItem) and not item.cognee_path
+    ]
     assert len(manifest_items) == 1
     manifest = manifest_items[0]
     assert manifest.system_metadata["source"] == "code_repo"
     assert manifest.system_metadata["repo_path"] == str(clone)
     assert manifest.system_metadata["repo_url"] == "https://github.com/org/repo"
     assert manifest.system_metadata["file_count"] == 3
-    # The repo's documents ride along individually; unrelated items pass through.
-    string_items = [item for item in resolved if isinstance(item, str)]
-    assert {Path(item).name for item in string_items if item != "plain text note"} == {
-        "README.md",
-        "notes.txt",
-    }
-    assert "plain text note" in string_items
+    # The repo's documents ride along individually, as cognee-produced paths
+    # the server-path gate does not apply to; unrelated items pass through.
+    document_items = [
+        item.data for item in resolved if isinstance(item, DataItem) and item.cognee_path
+    ]
+    assert {Path(item).name for item in document_items} == {"README.md", "notes.txt"}
+    assert "plain text note" in resolved
 
 
 @pytest.mark.asyncio
@@ -429,3 +422,111 @@ async def test_resolve_code_repository_url_rejects_non_repository_specs():
 
     with pytest.raises(ValueError, match="not a repository URL"):
         await resolve_code_repository_url("https://github.com/org/repo/blob/main/README.md")
+
+
+@pytest.mark.asyncio
+async def test_a_repository_url_clones_with_the_credentials_and_leaves_out_documents(
+    tmp_path, monkeypatch
+):
+    import cognee.tasks.code_graph.code_repo as code_repo_module
+
+    clone = _make_repo(tmp_path)
+    seen = {}
+
+    async def fake_resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        seen.update(spec=spec, credentials=credentials, branch=branch)
+        return clone
+
+    monkeypatch.setattr(code_repo_module, "resolve_repo_source", fake_resolve_repo_source)
+    manifest, documents, _skipped = await code_repo_module.resolve_code_repository_url(
+        "https://github.com/org/repo.git",
+        credentials="tok",
+        include_documents=False,
+        branch="dev",
+    )
+
+    assert seen == {
+        "spec": "https://github.com/org/repo.git",
+        "credentials": "tok",
+        "branch": "dev",
+    }
+    assert documents == []
+    assert manifest.system_metadata["repo_url"] == "https://github.com/org/repo.git"
+    assert "tok" not in str(manifest.system_metadata)
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_repository_url_passes_the_options_to_the_clone(
+    tmp_path, monkeypatch, llm_key_set
+):
+    """The token reaches the clone, and include_documents=False leaves the docs out."""
+    import cognee.tasks.code_graph.code_repo as code_repo_module
+    from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+
+    clone = _make_repo(tmp_path)
+    seen = []
+
+    async def fake_resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        seen.append(credentials)
+        return clone
+
+    monkeypatch.setattr(code_repo_module, "resolve_repo_source", fake_resolve_repo_source)
+
+    resolved = await resolve_data_directories(
+        ["https://github.com/org/repo"], credentials="tok", include_documents=False
+    )
+
+    assert seen == ["tok"]
+    assert not [item for item in resolved if isinstance(item, str)]
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_local_project_honours_include_documents(tmp_path, llm_key_set):
+    from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+
+    project = _make_repo(tmp_path)
+
+    resolved = await resolve_data_directories([str(project)], include_documents=False)
+
+    assert not [item for item in resolved if isinstance(item, str)]
+
+
+@pytest.mark.asyncio
+async def test_a_repository_url_is_cloned_outside_the_dataset_lock_and_stamped_under_it(
+    tmp_path, monkeypatch
+):
+    """The clone must not block the dataset's other runs; the stamp reset is a
+    read-modify-write of the row, which only the dataset lock protects."""
+    from unittest.mock import AsyncMock, Mock
+    from uuid import uuid4
+
+    import cognee.tasks.code_graph.code_repo as code_repo_module
+    from cognee.infrastructure.locks import held_datasets
+
+    dataset_id = uuid4()
+    held = {}
+
+    async def fake_resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        held["clone"] = dataset_id in held_datasets.get()
+        return _make_repo(tmp_path)
+
+    async def fake_reset(*_args, **_kwargs):
+        held["reset"] = dataset_id in held_datasets.get()
+
+    monkeypatch.setattr(code_repo_module, "resolve_repo_source", fake_resolve_repo_source)
+    monkeypatch.setattr(
+        importlib.import_module("cognee.modules.data.methods"),
+        "reset_data_pipeline_status",
+        fake_reset,
+    )
+    monkeypatch.setattr(
+        importlib.import_module("cognee.modules.data.methods.get_unique_data_id"),
+        "get_unique_data_id",
+        AsyncMock(return_value=uuid4()),
+    )
+
+    await code_repo_module.resolve_code_repository_url(
+        "https://github.com/org/repo", user=Mock(), dataset_id=dataset_id
+    )
+
+    assert held == {"clone": False, "reset": True}
