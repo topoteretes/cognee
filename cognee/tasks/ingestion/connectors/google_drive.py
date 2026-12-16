@@ -786,6 +786,8 @@ def _iter_rows(
         raise ValueError(
             "Unsupported Google Drive format_version in sync state; check SDK version."
         )
+    if state.get("v", STATE_VERSION) != STATE_VERSION:
+        raise ValueError("Unsupported Google Drive state version in sync state; check SDK version.")
     page_token = state.get("page_token")
     # A cursor only covers the scope it was taken for; a widened scope needs a full listing.
     scope = [config.folder_id, config.shared_drive_id, config.include_subfolders]

@@ -1901,3 +1901,11 @@ def test_unknown_format_state_fails_before_reading_or_mutating(version):
     with pytest.raises(ValueError, match="format_version"):
         list(gd_source._iter_rows(object(), _config(), state))
     assert state == {"page_token": "t0", "format_version": version}
+
+
+@pytest.mark.parametrize("version", ["1", gd_source.STATE_VERSION + 1])
+def test_unknown_state_version_fails_before_reading_or_mutating(version):
+    state = {"page_token": "t0", "v": version}
+    with pytest.raises(ValueError, match="state version"):
+        list(gd_source._iter_rows(object(), _config(), state))
+    assert state == {"page_token": "t0", "v": version}
