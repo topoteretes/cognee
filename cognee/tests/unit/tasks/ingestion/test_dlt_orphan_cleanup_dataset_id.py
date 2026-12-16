@@ -131,16 +131,18 @@ async def test_resolve_dlt_sources_cleanup_passes_dataset_id_through():
         patch.object(resolve, "_delete_dlt_orphans", new=orphans),
         patch.object(
             resolve,
-            "_stable_row_ids",
-            new=AsyncMock(side_effect=lambda rows, *_: [uuid4() for _ in rows]),
+            "_document_identities",
+            new=AsyncMock(
+                side_effect=lambda rows, *_: [resolve._DocumentIdentity(uuid4()) for _ in rows]
+            ),
         ),
-        patch.object(resolve, "_refresh_row_structure", new=AsyncMock()),
+        patch.object(resolve, "_refresh_row_metadata", new=AsyncMock()),
         # A stored document whose row is no longer staged gives the document sync
         # something to clean up.
         patch.object(
             resolve,
             "_stored_documents",
-            new=AsyncMock(return_value={("pages", "gone"): [uuid4()]}),
+            new=AsyncMock(return_value={("pages", "gone"): [resolve._StoredDocument(uuid4())]}),
         ),
     ):
         _, cleanup = await resolve.resolve_dlt_sources(

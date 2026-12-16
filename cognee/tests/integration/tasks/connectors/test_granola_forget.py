@@ -212,7 +212,8 @@ async def test_the_scenario_replays_end_to_end(memory):
     _now(fake)
     fake.edit(note_id(2), summary_markdown=f"{BRAVO} postponed")
     await _sync(fake)
-    assert (await _documents())[note_id(2)] != first[note_id(2)]
+    assert await _documents() == first, "an edited note keeps its document"
+    assert await _entity(BRAVO)
 
     fake.move(note_id(1), OTHER)
     await _sync(fake)

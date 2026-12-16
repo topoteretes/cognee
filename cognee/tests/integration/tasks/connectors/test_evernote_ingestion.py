@@ -17,6 +17,7 @@ from cognee.modules.data.models import Data
 from cognee.modules.users.methods import get_default_user
 from cognee.tasks.ingestion.connectors import evernote_source
 from cognee.tasks.ingestion.connectors.evernote import CHUNK_SIZE, EvernoteRateLimitError
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_revisions
 from cognee.tests.unit.tasks.connectors.fake_evernote import account
 
 DATASET = "evernote_integration_test"
@@ -91,10 +92,10 @@ async def test_an_edit_replaces_only_that_notes_document(clean_environment):
     await _sync(fake)
     after = await _ids()
 
-    assert after["n2"] != before["n2"]
-    assert {k: v for k, v in after.items() if k != "n2"} == {
-        k: v for k, v in before.items() if k != "n2"
-    }
+    assert after == before
+    waiting = await waiting_revisions(DATASET)
+    assert set(waiting) == {before["n2"]}
+    assert "Rewritten body" in waiting[before["n2"]].data
 
 
 @pytest.mark.asyncio

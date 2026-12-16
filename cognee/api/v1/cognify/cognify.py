@@ -1,5 +1,6 @@
 import asyncio
 import warnings
+from functools import partial
 from typing import Any, Literal
 from uuid import UUID
 
@@ -148,6 +149,108 @@ def raise_if_cognify_errored(result) -> None:
 def _as_dataset_list(datasets) -> list:
     """``datasets`` as the list of names or ids it denotes (a bare name or id is one)."""
     return [datasets] if isinstance(datasets, (str, UUID)) else datasets
+
+
+async def _apply_pending_revisions(
+    dataset,
+    user: User,
+    *,
+    data,
+    graph_model: type[BaseModel],
+    custom_prompt: str | None,
+    chunker,
+    extractor: str,
+    vector_db_config: dict | None,
+    graph_db_config: dict | None,
+    failures: list[Exception],
+) -> None:
+    """Build the revisions that wait for the dataset's dlt documents.
+
+    A connector document keeps its id when its record is edited: the sync marks it with the
+    revision that waits in dlt staging and stores nothing (``pending_document_revisions``).
+    Here each such document gets that revision, as ``update()`` would give it: only the
+    chunks the edit touched are replaced where that is possible, and otherwise its memory
+    is dropped and its content replaced, so the run that follows finds it pending and
+    extracts it. Until then the revision before stays searchable. With ``data`` only the
+    selected documents are considered.
+
+    Runs as the cognify run's ``before_selection``: under the dataset lock, so no
+    sync marks a document and no other run processes it meanwhile. A document whose
+    revision cannot be built keeps its mark, and the next cognify tries again. One such
+    document must not stop the run for the others, so its error is logged and collected in
+    ``failures`` for the caller to raise once the run is over; a row that left staging is
+    logged only, since only another sync of its source can bring it back.
+    """
+    from cognee.api.v1.update.incremental import IncrementalUpdateNotPossible, incremental_update
+    from cognee.api.v1.update.update import replace_document_content
+    from cognee.modules.data.methods import get_authorized_dataset
+    from cognee.modules.data.methods.get_selected_dataset_data import get_selected_dataset_data
+    from cognee.modules.users.exceptions import PermissionDeniedError
+    from cognee.tasks.ingestion.pending_document_revisions import (
+        pending_document_revisions,
+        publish_document_revision,
+    )
+
+    selected = None
+    if data is not None:
+        await get_selected_dataset_data(dataset.id, data)
+        selected = [item.id if isinstance(item, Data) else item for item in data]
+    pending = await pending_document_revisions(dataset, selected)
+    if not pending:
+        return
+    if await get_authorized_dataset(user, dataset.id, "delete") is None:
+        raise PermissionDeniedError(
+            message=(
+                f"{len(pending)} document(s) of dataset {dataset.id} were edited in their "
+                "source. Building the new revision replaces their graph, which needs delete "
+                "permission on the dataset."
+            )
+        )
+    for revision in pending:
+        if revision.item is None:
+            logger.warning(
+                "Dataset %r: the staged row that waits for document %s cannot be read; the "
+                "document keeps its revision until its source is synced again.",
+                dataset.name,
+                revision.data_id,
+            )
+            continue
+        try:
+            try:
+                await incremental_update(
+                    data_id=revision.data_id,
+                    data=revision.item,
+                    dataset_id=dataset.id,
+                    user=user,
+                    graph_model=graph_model,
+                    custom_prompt=custom_prompt,
+                    chunker=chunker,
+                    extractor=extractor,
+                )
+            except IncrementalUpdateNotPossible as refusal:
+                logger.info(
+                    "Dataset %r: document %s is rebuilt whole from its new revision (%s).",
+                    dataset.name,
+                    revision.data_id,
+                    refusal,
+                )
+                await replace_document_content(
+                    revision.data_id,
+                    revision.item,
+                    dataset.id,
+                    user,
+                    vector_db_config=vector_db_config,
+                    graph_db_config=graph_db_config,
+                )
+            await publish_document_revision(revision.data_id, dataset.id, revision.item)
+        except Exception as error:
+            failures.append(error)
+            logger.exception(
+                "Dataset %r: the new revision of document %s could not be built; it stays "
+                "pending and the next cognify tries again.",
+                dataset.name,
+                revision.data_id,
+            )
 
 
 def _pending_items_are_code_only(items, dataset_id, incremental_loading) -> bool:
@@ -1130,6 +1233,21 @@ async def cognify(
 
         run_extras = {"graph_extractor": resolved_extractor}
 
+        # Errors of documents whose new revision could not be built: raised once the run
+        # is over, as a failed item's is.
+        revision_failures: list[Exception] = []
+        apply_pending_revisions = partial(
+            _apply_pending_revisions,
+            failures=revision_failures,
+            data=data,
+            graph_model=graph_model_class,
+            custom_prompt=custom_prompt,
+            chunker=chunker,
+            extractor=resolved_extractor,
+            vector_db_config=vector_db_config,
+            graph_db_config=graph_db_config,
+        )
+
         try:
             # One executor call drives both runs (see
             # cognee.modules.cognify.memory_pipelines): blocking mode still
@@ -1138,6 +1256,7 @@ async def cognify(
             result = await pipeline_executor_func(
                 pipeline=run_memory_pipelines,
                 indexing_tasks=resolve_indexing_tasks,
+                before_selection=apply_pending_revisions,
                 datasets=datasets,
                 data=data,
                 tasks=resolve_cognify_tasks,
@@ -1163,6 +1282,10 @@ async def cognify(
                 # bloated store drains over several cognify runs.
                 after_run_completed=compact_vector_store,
             )
+            if revision_failures and raise_on_error and not run_in_background:
+                # The run is over and what it could store is stored; the documents whose
+                # revision failed keep the one before and stay pending.
+                raise revision_failures[0]
         except AfterRunHookError as error:
             # Every run completed and its data is stored; only the step after it
             # failed. raise_on_error=False reports that on the runs, like an

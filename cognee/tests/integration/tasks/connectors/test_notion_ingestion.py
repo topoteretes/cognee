@@ -24,6 +24,7 @@ from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.users.methods import get_default_user
 from cognee.tasks.ingestion.connectors import notion_source
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_revisions
 
 DATASET_NAME = "notion_integration_test"
 WORKSPACE_A = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -438,8 +439,12 @@ async def test_editing_a_parent_in_notion_keeps_the_edges_of_its_unchanged_child
     fake.pages[ROOT]["last_edited_time"] = "2026-02-01T00:00:00.000Z"
     await _sync_and_cognify(fake)
 
-    # The parent was extracted again under a new document id; the children were not.
-    assert (await _notion_data())[ROOT].id != root_id
+    # The parent keeps its document, now at its new revision; the children were not touched.
+    parent = (await _notion_data())[ROOT]
+    assert parent.id == root_id
+    assert "pending_revision" not in parent.system_metadata
+    with open(parent.raw_data_location.removeprefix("file://"), encoding="utf-8") as stored:
+        assert "Q5 moves orders to Redis." in stored.read()
     assert await _page_tree() == before
 
 
@@ -677,16 +682,15 @@ async def test_unsupported_children_sync_and_recover_without_page_edit(
     failures["blocked"] = False
     await _sync(fake)
     recovered = await _notion_data()
-    assert recovered[ROOT].id != first[ROOT].id
-    assert recovered[CHILD].id == first[CHILD].id
-    with open(
-        recovered[ROOT].raw_data_location.removeprefix("file://"), encoding="utf-8"
-    ) as document:
-        assert "Recovered content." in document.read()
-    await _sync(fake)
-    assert {key: record.id for key, record in (await _notion_data()).items()} == {
-        key: record.id for key, record in recovered.items()
+    assert {key: record.id for key, record in recovered.items()} == {
+        key: record.id for key, record in first.items()
     }
+    # The page keeps its document, which waits for the revision with the recovered content.
+    waiting = await waiting_revisions(DATASET_NAME)
+    assert set(waiting) == {first[ROOT].id}
+    assert "Recovered content." in waiting[first[ROOT].id].data
+    await _sync(fake)
+    assert await waiting_revisions(DATASET_NAME) == waiting
 
 
 @pytest.mark.asyncio
@@ -715,7 +719,7 @@ async def test_unsupported_subtree_keeps_previous_pages_until_it_reads_completel
     kept = await _notion_data()
     assert set(kept) == {ROOT, CHILD}
     assert kept[CHILD].id == original[CHILD].id
-    assert kept[ROOT].id != original[ROOT].id
+    assert set(await waiting_revisions(DATASET_NAME)) == {original[ROOT].id}
 
     failures["blocked"] = False
     await _sync(fake)

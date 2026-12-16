@@ -16,6 +16,7 @@ from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.users.methods import get_default_user
 from cognee.tasks.ingestion.connectors import obsidian_source
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_revisions
 
 DATASET = "obsidian_integration_test"
 TABLE = "obsidian_test"
@@ -116,9 +117,10 @@ async def test_an_edit_replaces_only_that_notes_document(clean_environment, tmp_
     await _sync(vault)
     after = await _documents()
 
-    assert after["obsidian:Inbox.md"].id != before["obsidian:Inbox.md"]
-    assert "Call Ben instead." in _stored_text(after["obsidian:Inbox.md"])
-    assert after["obsidian:Projects/Plan.md"].id == before["obsidian:Projects/Plan.md"]
+    assert _ids(after) == before
+    waiting = await waiting_revisions(DATASET)
+    assert set(waiting) == {before["obsidian:Inbox.md"]}
+    assert "Call Ben instead." in waiting[before["obsidian:Inbox.md"]].data
 
 
 @pytest.mark.asyncio

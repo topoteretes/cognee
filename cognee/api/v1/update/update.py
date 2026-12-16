@@ -375,41 +375,20 @@ async def update(
         dataset = await get_authorized_dataset(user, dataset_id, "write")
         await check_dlt_replacement(replacement, pinned_id, dataset.name, user)
 
-    # The rebuild never deletes the document. Its memory (graph nodes, edges,
-    # vectors) is dropped while the row and its stored files stay; the pinned
-    # re-add then refreshes the row in place with the new content, name and
-    # metadata, and cognify rebuilds the graph. A re-add that fails leaves a
-    # document with no graph that the next cognify() rebuilds from its stored
-    # content, not a document that is gone. The row keeps its id, owner and
-    # pre-fork legacy id by construction.
-    await forget(data_id=pinned_id, dataset_id=dataset_id, memory_only=True, user=user)
-    # forget() clears the cognify stamp; the add stamp must go too, or the
-    # pinned re-add is skipped as already added and the row is never refreshed.
-    await reset_data_pipeline_status(pinned_id, dataset_id)
-
-    if isinstance(data, DataItem):
-        data.data_id = pinned_id
-        pinned_item = data
-    else:
-        pinned_item = DataItem(data=data, data_id=pinned_id)
-
-    try:
-        await add(
-            data=pinned_item,
-            dataset_id=dataset_id,
-            user=user,
-            node_set=node_set,
-            vector_db_config=vector_db_config,
-            graph_db_config=graph_db_config,
-            preferred_loaders=preferred_loaders,
-            incremental_loading=incremental_loading,
-            data_cache=data_cache,
-        )
-    except StoredFileNotRemovedError as error:
-        # The re-add stored the new content and then could not remove a file
-        # the row left. The memory dropped above is not rebuilt yet, so the
-        # error states that, not just that the content was stored.
-        raise StoredFileNotRemovedError(error.not_removed, REBUILD_INTERRUPTED) from error
+    # The rebuild never deletes the document: its memory is dropped and its row
+    # refreshed in place, then cognify rebuilds the graph.
+    await replace_document_content(
+        pinned_id,
+        data,
+        dataset_id,
+        user,
+        node_set=node_set,
+        vector_db_config=vector_db_config,
+        graph_db_config=graph_db_config,
+        preferred_loaders=preferred_loaders,
+        incremental_loading=incremental_loading,
+        data_cache=data_cache,
+    )
 
     cognify_runs = await cognify(
         datasets=[dataset_id],
@@ -443,6 +422,60 @@ async def update(
         else None,
         after_run_error=getattr(run, "after_run_error", None),
     ).model_dump()
+
+
+async def replace_document_content(
+    data_id: UUID,
+    data: Any,
+    dataset_id: UUID,
+    user: User,
+    *,
+    node_set: list[str] | None = None,
+    vector_db_config: dict | None = None,
+    graph_db_config: dict | None = None,
+    preferred_loaders: Any = None,
+    incremental_loading: bool = True,
+    data_cache: bool = True,
+) -> None:
+    """Replace a document's content in place and leave it for cognify to build again.
+
+    Its memory (graph nodes, edges, vectors) is dropped while the row and its stored files
+    stay; a re-add pinned to ``data_id`` then refreshes the row with the new content, name
+    and metadata. A re-add that fails leaves a document with no graph that the next
+    cognify() rebuilds from its stored content, not a document that is gone. The row keeps
+    its id, owner and pre-fork legacy id by construction.
+    """
+    from cognee.modules.data.methods import reset_data_pipeline_status
+    from cognee.tasks.ingestion.data_item import DataItem
+
+    await forget(data_id=data_id, dataset_id=dataset_id, memory_only=True, user=user)
+    # forget() clears the cognify stamp; the add stamp must go too, or the
+    # pinned re-add is skipped as already added and the row is never refreshed.
+    await reset_data_pipeline_status(data_id, dataset_id)
+
+    if isinstance(data, DataItem):
+        data.data_id = data_id
+        pinned_item = data
+    else:
+        pinned_item = DataItem(data=data, data_id=data_id)
+
+    try:
+        await add(
+            data=pinned_item,
+            dataset_id=dataset_id,
+            user=user,
+            node_set=node_set,
+            vector_db_config=vector_db_config,
+            graph_db_config=graph_db_config,
+            preferred_loaders=preferred_loaders,
+            incremental_loading=incremental_loading,
+            data_cache=data_cache,
+        )
+    except StoredFileNotRemovedError as error:
+        # The re-add stored the new content and then could not remove a file
+        # the row left. The memory dropped above is not rebuilt yet, so the
+        # error states that, not just that the content was stored.
+        raise StoredFileNotRemovedError(error.not_removed, REBUILD_INTERRUPTED) from error
 
 
 def _full_rebuild_reason(

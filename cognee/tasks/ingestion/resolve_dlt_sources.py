@@ -9,13 +9,14 @@ into the document path — each row becomes a text document that flows through
 normal cognify — by declaring a document-source tag (see
 dlt_utils.document_source_tag)."""
 
+import hashlib
 import json
 import os
 import shutil
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NoReturn
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -665,6 +666,82 @@ def _dlt_row_identifier(row: DltRowData) -> str:
     return f"dlt:{row.table_name}:{row.primary_key_value}:{row.content_hash}"
 
 
+def _document_identifier(source_tag: str, row: DltRowData) -> str:
+    """Identifier of a document by the record it renders, with no content in it.
+
+    The source, its table, the record's key (the caller's ``primary_key``) and its own id:
+    an edited record is the same document, and two sources that stage the same table name
+    and key are two documents. Both the key and the id, because either alone can repeat in
+    a table: the id under another merge key, the key when it fell back to a column that is
+    not one.
+    """
+    return f"dlt_document:{source_tag}:{row.table_name}:{row.primary_key_value}:{_external_id(row)}"
+
+
+def document_revision(item: DataItem) -> str:
+    """Hash of what cognee renders from a document row: its text, its url and its node sets.
+
+    Not the row's content hash, which covers every column: a column cognee does not render
+    (a new field of a connector, a first non-null value) changes nothing about the
+    document, so it must not make the document look edited. The place of the row in its
+    source's tree is left out too: a moved row is the same revision (``_refresh_row_metadata``
+    writes the new place).
+    """
+    rendered = {
+        "text": item.data,
+        "url": item.system_metadata.get("url"),
+        "node_set": sorted(item.node_set or []),
+    }
+    return hashlib.sha256(json.dumps(rendered, sort_keys=True).encode()).hexdigest()
+
+
+def _external_id(row: DltRowData) -> str | None:
+    """The record id a document stores as ``external_id``; None for a row that has none."""
+    return str(row.row_data["id"]) if row.row_data.get("id") else None
+
+
+# ``system_metadata`` keys of a document-source row. The record key is the row's key under
+# the caller's ``primary_key``, which says which record a stored document renders. The
+# revision is the hash of what cognee renders from the row the document was built from
+# (``document_revision``), kept apart from the document's id. The pending revision is that
+# hash of a newer row that waits in staging: the document still holds the revision before,
+# and the next cognify builds the new one from the staged row
+# (``pending_document_revisions``).
+RECORD_KEY = "record_key"
+REVISION_KEY = "revision"
+PENDING_REVISION_KEY = "pending_revision"
+
+
+@dataclass(frozen=True)
+class _StoredDocument:
+    """A stored document of a source: its id, the record it renders, the revision of that
+    record's row it holds and the one that waits for it.
+
+    ``record_key`` and ``revision`` are None for a document stored before they were
+    recorded; its id then says which content it holds (``_dlt_row_identifier``).
+    """
+
+    id: UUID
+    record_key: str | None = None
+    revision: str | None = None
+    pending_revision: str | None = None
+
+
+@dataclass(frozen=True)
+class _DocumentIdentity:
+    """The id a staged row is stored under, and how the row stands to the document stored
+    there.
+
+    ``pending``: the document holds another revision, so the row is not added and waits as
+    the document's pending revision. ``withdrawn``: the document holds the row's revision
+    and another one waits for it (an edit undone before it was built), which no longer does.
+    """
+
+    data_id: UUID
+    pending: bool = False
+    withdrawn: bool = False
+
+
 @dataclass(frozen=True)
 class _DocumentSync:
     """One document source's part of an add: what to store, and what it replaced or lost.
@@ -672,6 +749,8 @@ class _DocumentSync:
     ``loads`` are the (table, dlt load) pairs its staged rows carry, recorded once the add
     committed; None when the source staged no table, so there is nothing to record.
     ``seen`` are the ids of the source's stored documents when the sync resolved.
+    ``revisions`` is the revision of each row the sync resolved, by the id it is stored
+    under.
     """
 
     items: list[DataItem]
@@ -681,6 +760,7 @@ class _DocumentSync:
     staged: StagedSource
     loads: frozenset[tuple[str, str]] | None
     seen: frozenset[UUID] = frozenset()
+    revisions: dict[UUID, str] = field(default_factory=dict)
 
 
 async def _sync_document_source(
@@ -696,8 +776,12 @@ async def _sync_document_source(
 
     Those carry a dlt load cognee has not committed into the dataset, or their key has
     no stored document (forgotten here, an add that failed) or two. The rest were read
-    and committed by an earlier sync. Stale: stored documents whose row left staging or
-    was read again. A table holding a document with no external id is compared whole.
+    and committed by an earlier sync. A row keeps the id of the document stored for its
+    record (``_document_identities``). A row whose document holds another revision is not
+    added: the document is marked as having a pending revision, which the next cognify
+    builds from the staged row, so the revision before stays searchable until then.
+    Stale: stored documents whose row left staging, and any other document of a row read
+    again. A table holding a document with no external id is compared whole.
     """
     source_tag = document_source_tag(dlt_item)
     staged = await stage_dlt_source(
@@ -718,28 +802,39 @@ async def _sync_document_source(
         for table, table_keys in keys.items()
     }
     rows = await read_staged_documents(staged, to_read, primary_key)
-    # Dataset-scoped ids with the pre-scoping adoption probe: rows are
-    # dataset-scoped with id as primary key, so a dataset-free
-    # derivation would pin the same id when one source loads into two
-    # datasets — a hard collision on the foreign-pin guard.
-    row_ids = await _stable_row_ids(rows, user, dataset_id)
-    items = [
-        _build_document_data_item(row, data_id, source_tag) for row, data_id in zip(rows, row_ids)
-    ]
-    await _refresh_row_structure(items, dataset_id)
+    rendered = [_build_document_data_item(row, None, source_tag) for row in rows]
+    revisions = [document_revision(item) for item in rendered]
+    identities = await _document_identities(rows, revisions, stored, source_tag, user, dataset_id)
+    items = []
+    for row, item, revision, identity in zip(rows, rendered, revisions, identities):
+        if identity.pending:
+            continue
+        item.data_id = identity.data_id
+        item.system_metadata[RECORD_KEY] = row.primary_key_value
+        item.system_metadata[REVISION_KEY] = revision
+        items.append(item)
+    await _refresh_row_metadata(items, dataset_id)
+    await _mark_pending_revisions(
+        {
+            identity.data_id: {
+                RECORD_KEY: row.primary_key_value,
+                PENDING_REVISION_KEY: revision if identity.pending else None,
+            }
+            for row, revision, identity in zip(rows, revisions, identities)
+            if identity.pending or identity.withdrawn
+        },
+        dataset_id,
+    )
 
-    fresh_ids = set(row_ids)
+    fresh_ids = {identity.data_id for identity in identities}
     # Keyed as stored documents are (external id), not by the caller's primary key.
-    read_keys = {
-        (item.system_metadata["table_name"], item.system_metadata.get("external_id"))
-        for item in items
-    }
+    read_keys = {(row.table_name, _external_id(row)) for row in rows}
     stale_ids = {
-        data_id
-        for (table, key), data_ids in stored.items()
+        document.id
+        for (table, key), documents in stored.items()
         if _replaced_or_gone(keys[table], table, key, read_keys)
-        for data_id in data_ids
-        if data_id not in fresh_ids
+        for document in documents
+        if document.id not in fresh_ids
     }
     return _DocumentSync(
         items=items,
@@ -753,7 +848,8 @@ async def _sync_document_source(
             if table_keys
             for _, load in table_keys.values()
         ),
-        seen=frozenset(data_id for data_ids in stored.values() for data_id in data_ids),
+        seen=frozenset(document.id for documents in stored.values() for document in documents),
+        revisions={identity.data_id: revision for revision, identity in zip(revisions, identities)},
     )
 
 
@@ -780,8 +876,10 @@ async def _settle_document_syncs(
     became of the forgetting (``_delete_dlt_orphans``).
 
     A sync's loads are recorded only while every document it saw is still stored, less the
-    stale ones it forgot; otherwise another sync's sweep took one, and recording would hide
-    its key from later syncs, so the pairs of the sync's tables are cleared instead. A fresh
+    stale ones it forgot, and every row it resolved is stored, or pending, at the revision it
+    read; otherwise another sync's sweep took a document or another sync resolved a different
+    revision, and recording would hide the key from later syncs, so the pairs of the sync's
+    tables are cleared instead. A fresh
     document that is gone needs no check: the next sync reads its key by id. Under the
     dataset lock, so no other sweep runs between the check and the record.
     """
@@ -809,18 +907,73 @@ async def _settle_document_syncs(
             relied_on = sync.seen - stale_ids
             async with get_relational_engine().get_async_session() as session:
                 stored = await get_existing_data_ids(session, list(relied_on), dataset_id)
-            if relied_on <= stored:
+                stored_revisions = await _stored_revisions(session, sync.revisions, dataset_id)
+            superseded = [
+                data_id
+                for data_id, revisions in stored_revisions.items()
+                if sync.revisions[data_id] not in revisions
+            ]
+            if relied_on <= stored and not superseded:
                 await record_committed_document_loads(sync.staged, dataset_id, sync.loads)
                 continue
             (source_tag,) = {source for source, _ in sync.scopes}
             logger.warning(
                 "Not recording the dlt loads of '%s': %d document(s) its sync relied on are "
-                "gone, so the next sync reads the source's tables again.",
+                "gone and %d hold another revision than it read, so the next sync reads the "
+                "source's tables again.",
                 source_tag,
                 len(relied_on - stored),
+                len(superseded),
             )
             await record_committed_document_loads(sync.staged, dataset_id, frozenset())
     return outcome
+
+
+async def _stored_revisions(session, data_ids, dataset_id: UUID) -> dict[UUID, set]:
+    """The revision each of these documents the dataset holds was built from, and the one
+    that waits for it."""
+    from sqlalchemy import select
+
+    from cognee.modules.data.models import Data
+
+    revisions: dict[UUID, set] = {}
+    for batch in id_batches(list(data_ids)):
+        statement = select(Data.id, Data.system_metadata).where(
+            Data.id.in_(batch), Data.dataset_id == dataset_id
+        )
+        for data_id, meta in await session.execute(statement):
+            meta = meta if isinstance(meta, dict) else {}
+            revisions[data_id] = {meta.get(REVISION_KEY), meta.get(PENDING_REVISION_KEY)}
+    return revisions
+
+
+async def _mark_pending_revisions(pending: dict[UUID, dict], dataset_id: UUID) -> None:
+    """Record on each of these documents the revision of the staged row that waits for it
+    (None: no row waits for it any more), and the record it renders (a document stored
+    before record keys has none)."""
+    if not pending:
+        return
+
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+
+    async with get_relational_engine().get_async_session() as session:
+        for batch in id_batches(list(pending)):
+            rows = await session.execute(
+                select(Data).filter(Data.id.in_(batch), Data.dataset_id == dataset_id)
+            )
+            for data in rows.scalars():
+                marks = pending[data.id]
+                if any(data.system_metadata.get(key) != value for key, value in marks.items()):
+                    data.system_metadata = {
+                        key: value
+                        for key, value in {**data.system_metadata, **marks}.items()
+                        if value is not None
+                    }
+            await session.commit()
+            session.expunge_all()
 
 
 def _replaced_or_gone(table_keys: dict | None, table: str, key: str | None, read_keys: set) -> bool:
@@ -833,7 +986,7 @@ def _replaced_or_gone(table_keys: dict | None, table: str, key: str | None, read
 
 async def _stored_documents(
     dataset_id: UUID | None, source_tag: str, tables: set[str]
-) -> dict[tuple[str, str | None], list[UUID]]:
+) -> dict[tuple[str, str | None], list[_StoredDocument]]:
     """The dataset's documents of one source and its tables, by (table, external id).
 
     Two columns per Data row, filtered here on ``system_metadata``: the keys the orphan
@@ -845,7 +998,7 @@ async def _stored_documents(
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.modules.data.models import Data
 
-    stored: dict[tuple[str, str | None], list[UUID]] = defaultdict(list)
+    stored: dict[tuple[str, str | None], list[_StoredDocument]] = defaultdict(list)
     if dataset_id is None:
         return stored
     scopes = {(source_tag, table) for table in tables}
@@ -853,7 +1006,14 @@ async def _stored_documents(
     async with get_relational_engine().get_async_session() as session:
         for data_id, meta in await session.execute(statement):
             if _metadata_scope(meta) in scopes:
-                stored[(meta["table_name"], meta.get("external_id"))].append(data_id)
+                stored[(meta["table_name"], meta.get("external_id"))].append(
+                    _StoredDocument(
+                        data_id,
+                        meta.get(RECORD_KEY),
+                        meta.get(REVISION_KEY),
+                        meta.get(PENDING_REVISION_KEY),
+                    )
+                )
     return stored
 
 
@@ -869,8 +1029,128 @@ def _metadata_scope(meta: Any) -> tuple[Any, Any] | None:
     return meta.get("source"), meta.get("table_name")
 
 
+async def _document_identities(
+    rows: list[DltRowData],
+    revisions: list[str],
+    stored: dict[tuple[str, str | None], list[_StoredDocument]],
+    source_tag: str,
+    user: User,
+    dataset_id: UUID,
+) -> list[_DocumentIdentity]:
+    """The id each staged row is stored under, and whether the document stored there holds
+    another revision, so that the row waits as its pending revision.
+
+    A row keeps the id of the document stored for its record, whatever content that
+    document holds, so an edited record stays one document. Stored documents are looked up
+    by their external id, and the one of the row's record key is the row's. Its content is
+    the row's when its recorded revision is the row's (``revisions``, one per row);
+    otherwise the row is its pending revision, which replaces one that waited before.
+
+    A document stored before record keys were recorded is the row's when its id is the one
+    the row's content gives (``_stable_row_ids``), and so unchanged. One whose content
+    differs is taken for the row's only when nothing else could claim it: it is the only
+    such document under that external id, and no other row read shares the id. Otherwise
+    the row gets a new id and the caller forgets the old document, as every edit did before.
+
+    A record with no stored document gets an id from the record alone
+    (``_document_identifier``), unless the dataset holds a document under the id its
+    content gives: one stored without the stamps it is looked up by, or by another source
+    that staged the same row, which is adopted as before.
+
+    A row that cannot be told from another by its record (it has no external id, two rows
+    read share table, key and external id, or two stored documents do) has no record to
+    keep an id for: its id follows its content, so an edit of it is a new document, as
+    before.
+    """
+    if not rows:
+        return []
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+
+    content_ids = await _stable_row_ids(rows, user, dataset_id)
+    lookups = [(row.table_name, _external_id(row)) for row in rows]
+    records = [(row.table_name, row.primary_key_value, _external_id(row)) for row in rows]
+    rows_sharing_id: dict = defaultdict(int)
+    rows_of_record: dict = defaultdict(int)
+    for lookup, record in zip(lookups, records):
+        rows_sharing_id[lookup] += 1
+        rows_of_record[record] += 1
+
+    def told_apart(position: int) -> bool:
+        if lookups[position][1] is None or rows_of_record[records[position]] > 1:
+            return False
+        key = rows[position].primary_key_value
+        return sum(doc.record_key == key for doc in stored.get(lookups[position], [])) <= 1
+
+    def stored_for(position: int) -> _StoredDocument | None:
+        """The stored document that renders the row's record, if one can be told."""
+        candidates = stored.get(lookups[position], [])
+        key = rows[position].primary_key_value
+        for document in candidates:
+            if document.record_key == key:
+                return document
+        unkeyed = [document for document in candidates if document.record_key is None]
+        for document in unkeyed:
+            if document.id == content_ids[position]:
+                return document
+        if len(unkeyed) == 1 == rows_sharing_id[lookups[position]]:
+            return unkeyed[0]
+        return None
+
+    def identity_of(document: _StoredDocument, position: int) -> _DocumentIdentity:
+        """How the row stands to the document stored for its record."""
+        revision = revisions[position]
+        if document.pending_revision == revision:
+            return _DocumentIdentity(document.id, pending=True)
+        held = (
+            document.revision == revision
+            if document.revision is not None
+            else document.id == content_ids[position]
+        )
+        if not held:
+            return _DocumentIdentity(document.id, pending=True)
+        return _DocumentIdentity(document.id, withdrawn=document.pending_revision is not None)
+
+    recorded = [told_apart(position) for position in range(len(rows))]
+    matched = [
+        stored_for(position) if recorded[position] else None for position in range(len(rows))
+    ]
+    unmatched = [
+        position
+        for position, document in enumerate(matched)
+        if document is None and recorded[position]
+    ]
+    record_ids: dict[int, UUID] = {}
+    adopted: set[UUID] = set()
+    if unmatched:
+        async with get_relational_engine().get_async_session() as session:
+            minted = await get_unique_data_ids(
+                [_document_identifier(source_tag, rows[position]) for position in unmatched],
+                user,
+                dataset_id,
+                session,
+            )
+            adopted = await get_existing_data_ids(
+                session, [content_ids[position] for position in unmatched], dataset_id
+            )
+        record_ids = dict(zip(unmatched, minted))
+
+    identities: list[_DocumentIdentity] = []
+    for position, document in enumerate(matched):
+        if document is not None:
+            identities.append(identity_of(document, position))
+        elif position not in record_ids or content_ids[position] in adopted:
+            identities.append(_DocumentIdentity(content_ids[position]))
+        else:
+            identities.append(_DocumentIdentity(record_ids[position]))
+    return identities
+
+
 async def _stable_row_ids(rows: list[DltRowData], user: User, dataset_id: UUID) -> list[UUID]:
-    """Dataset-scoped stable ids for dlt rows, adopting pre-scoping rows in place.
+    """Dataset-scoped ids that follow a row's content, adopting pre-scoping rows in place.
+
+    The id of every document stored before a document kept its id across edits
+    (``_document_identities``).
 
     Ids are derived from (dataset, table, pk, content_hash, user), so the same
     source loaded into two datasets yields two independent id families and
@@ -896,14 +1176,21 @@ async def _stable_row_ids(rows: list[DltRowData], user: User, dataset_id: UUID) 
     return [old_id if old_id in adopted else new_id for old_id, new_id in zip(old_ids, new_ids)]
 
 
-async def _refresh_row_structure(items: list[DataItem], dataset_id: UUID) -> None:
-    """Write the tree position onto rows that are already ingested. add() skips a
-    record whose content is unchanged, so a moved row would otherwise keep its old
-    parent. Only the ``structure`` key changes, and only where it differs."""
+async def _refresh_row_metadata(items: list[DataItem], dataset_id: UUID) -> None:
+    """Write the tree position, the record key and the revision onto rows that are already
+    ingested. add() skips a record whose content is unchanged, so a moved row would
+    otherwise keep its old parent, and a document stored before record keys and revisions
+    were recorded would never get them. Only these keys change, and only where they differ."""
     wanted = {
-        item.data_id: item.system_metadata["structure"]
+        item.data_id: refreshed
         for item in items
-        if "structure" in item.system_metadata
+        if (
+            refreshed := {
+                key: item.system_metadata[key]
+                for key in ("structure", RECORD_KEY, REVISION_KEY)
+                if key in item.system_metadata
+            }
+        )
     }
     if not wanted:
         return
@@ -920,8 +1207,9 @@ async def _refresh_row_structure(items: list[DataItem], dataset_id: UUID) -> Non
                 select(Data).filter(Data.id.in_(batch), Data.dataset_id == dataset_id)
             )
             for data in rows.scalars():
-                if data.system_metadata.get("structure") != wanted[data.id]:
-                    data.system_metadata = {**data.system_metadata, "structure": wanted[data.id]}
+                refreshed = wanted[data.id]
+                if any(data.system_metadata.get(key) != value for key, value in refreshed.items()):
+                    data.system_metadata = {**data.system_metadata, **refreshed}
             # One transaction per batch: the first sync after the upgrade touches every row.
             await session.commit()
             session.expunge_all()
