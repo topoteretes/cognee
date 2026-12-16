@@ -33,6 +33,7 @@ from cognee.modules.pipelines.operations.get_pipeline_status import (
     get_pipeline_progress,
     get_pipeline_status,
 )
+from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 from cognee.modules.provenance.tombstones import tombstone_data_item, tombstone_dataset
 from cognee.modules.users.exceptions import PermissionDeniedError
 from cognee.modules.users.methods import get_default_user
@@ -821,6 +822,14 @@ class datasets:
                     _staging_claimed_if_dataset_goes(dataset, delete_dataset_if_empty, data_id),
                     set_database_global_context_variables(dataset_id, dataset.owner_id),
                 ):
+                    # The document's evidence goes first. Decisions are re-read below
+                    # while the Data row still makes it readable, and conflict review
+                    # refuses evidence citing a chunk the graph delete removed. Before
+                    # the graph, so a failure here leaves the graph for a retry, which
+                    # gets the deleted elements its session invalidation needs. The
+                    # delete permission was checked when the dataset was read.
+                    await delete_edge_evidence(dataset_id, data_id)
+
                     # Delete mode is exclusive: ledger rows imply the relational-ledger
                     # path; only ledger-free data probes the graph marker to distinguish
                     # graph-provenance data from legacy data without graph ownership.
