@@ -568,16 +568,16 @@ async def _build_source_manifest_item(
     # The data_id is STABLE — seeded from (dataset, source name) with no
     # content hash — so a changed source updates its Data row in place instead
     # of orphaning it (which left the source absent from the graph between add
-    # and cognify). add() is idempotent: a re-add of the same source — changed
-    # or not — keeps the completed record as-is. Updating an existing source
-    # is update()'s job (explicit UUID), or an explicit re-ingest via
-    # add(..., incremental_loading=False, data_cache=False). Renaming a source (or dataset)
-    # changes this identity and is remove + add — a one-time full rebuild,
-    # by design.
+    # and cognify). A re-add of an unchanged source keeps the completed record
+    # as it is; a changed one replaces its content, so the next cognify builds
+    # the source again (the whole source: its rows are not updated one by one).
+    # Renaming a source (or dataset) changes this identity and is remove + add,
+    # a one-time full rebuild, by design.
     data_id = await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user)
 
     return DataItem(
         data=manifest_text,
+        replaces_stored=await _stored_manifest_differs(data_id, manifest_text),
         label=f"dlt_source:{source_name}",
         system_metadata={
             "source": "dlt_source",
@@ -588,6 +588,21 @@ async def _build_source_manifest_item(
         },
         data_id=data_id,
     )
+
+
+async def _stored_manifest_differs(data_id: UUID, manifest_text: str) -> bool:
+    """Whether a manifest is stored under ``data_id`` with other content than this one.
+
+    The content hash is the one ingestion records for the manifest text, so an unchanged
+    source compares equal and its re-add is skipped as before.
+    """
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.content_hash import compute_content_hash
+    from cognee.modules.data.models import Data
+
+    async with get_relational_engine().get_async_session() as session:
+        stored = await session.get(Data, data_id)
+    return stored is not None and str(stored.content_hash) != compute_content_hash(manifest_text)
 
 
 # ---------------------------------------------------------------------------

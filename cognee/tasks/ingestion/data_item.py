@@ -36,6 +36,11 @@ class DataItem:
     # server-path gate (ACCEPT_LOCAL_FILE_PATH) does not apply: the caller
     # named a URL, never this path. Only ``resolve_data_directories`` sets it.
     cognee_path: bool = False
+    # When True, the caller knows the stored row of ``data_id`` holds other content than
+    # ``data``: the add stores this content in its place even when the row completed the
+    # add pipeline before, which otherwise skips it. Set for the manifest of a dlt table
+    # source whose rows changed (``resolve_dlt_sources``).
+    replaces_stored: bool = False
 
 
 def parse_labels(labels: str | None) -> list[str | None] | None:
