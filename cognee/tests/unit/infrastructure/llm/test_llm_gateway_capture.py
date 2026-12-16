@@ -187,6 +187,12 @@ async def test_a_connection_check_timeout_still_reaches_its_caller_and_is_record
 ):
     llm_utils = sys.modules["cognee.infrastructure.llm.utils"]
     monkeypatch.setattr(llm_utils, "CONNECTION_TEST_TIMEOUT_SECONDS", 0.05)
+    # A hosted provider whatever the environment says: a local one has its own limit.
+    monkeypatch.setattr(
+        sys.modules["cognee.infrastructure.llm.config"],
+        "get_llm_context_config",
+        lambda: SimpleNamespace(llm_provider="openai", llm_model="openai/gpt-5-mini"),
+    )
     directory = gateway(HangingClient(), ENABLED="true")
 
     with pytest.raises(TimeoutError, match="timed out"):
