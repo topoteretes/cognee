@@ -18,6 +18,7 @@ from cognee.tasks.ingestion.create_dlt_source import create_dlt_source_from_conn
 
 TELEMETRY = "RUNTIME__DLTHUB_TELEMETRY"
 DELETE_JOBS = "LOAD__DELETE_COMPLETED_JOBS"
+TRUNCATE_MERGE_COPY = "LOAD__TRUNCATE_STAGING_DATASET"
 
 MINE = UUID("11111111-1111-4111-8111-111111111111")
 OTHER = UUID("22222222-2222-4222-8222-222222222222")
@@ -52,6 +53,32 @@ async def test_a_value_the_user_set_wins(staging, tmp_path, monkeypatch):
 
     assert _completed_jobs(tmp_path / "pipelines") != []
     assert os.environ[TELEMETRY] == "true"
+
+
+def _merge_copy_rows(staging_dir) -> int:
+    """Rows of ``docs`` in the tables a merge load writes first (``<dataset>_staging``)."""
+    (merge_copy,) = staging_dir.glob("dlt_database_*__brain_staging")
+    with sqlite3.connect(merge_copy) as connection:
+        return connection.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+
+
+@pytest.mark.asyncio
+async def test_a_merge_load_leaves_no_second_copy_of_its_rows(staging, tmp_path, monkeypatch):
+    monkeypatch.delenv(TRUNCATE_MERGE_COPY, raising=False)
+
+    rows = await staging("docs", [{"id": "1", "title": "Plan", "content": "Secret launch plan."}])
+
+    assert [row.row_data["content"] for row in rows] == ["Secret launch plan."]
+    assert _merge_copy_rows(tmp_path) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_merge_copy_the_user_asked_to_keep_is_kept(staging, tmp_path, monkeypatch):
+    monkeypatch.setenv(TRUNCATE_MERGE_COPY, "false")
+
+    await staging("docs", [{"id": "1", "title": "Plan", "content": "Kept on purpose."}])
+
+    assert _merge_copy_rows(tmp_path) == 1
 
 
 def test_a_database_source_is_built_with_the_defaults_in_place(tmp_path, monkeypatch):

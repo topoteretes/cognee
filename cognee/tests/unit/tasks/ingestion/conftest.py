@@ -21,7 +21,11 @@ BRAIN_DATASET_ID = UUID("0b0a1e55-0000-4000-8000-00000000b4a1")
 def dlt_settings_restored():
     """``apply_dlt_runtime_defaults`` writes the environment with ``setdefault``, which
     monkeypatch does not undo, so a test's defaults would reach every later test."""
-    names = ("RUNTIME__DLTHUB_TELEMETRY", "LOAD__DELETE_COMPLETED_JOBS")
+    names = (
+        "RUNTIME__DLTHUB_TELEMETRY",
+        "LOAD__DELETE_COMPLETED_JOBS",
+        "LOAD__TRUNCATE_STAGING_DATASET",
+    )
     before = {name: os.environ.get(name) for name in names}
     yield
     for name, value in before.items():
