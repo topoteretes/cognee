@@ -13,7 +13,9 @@ class DltSourceDocument(Document):
     The raw data is a JSON manifest describing every unique row of the source
     (see resolve_dlt_sources._build_source_manifest_item). Skips text chunking
     entirely — yields one DltRow per manifest row so each row remains an
-    individual node in the graph/vector stores. Chunk ids are the stable row
+    individual node in the graph/vector stores. A row the manifest records no text
+    for (its table selects no column for it, ``dlt_row_text_columns``) is a node
+    named by its table and key that is not embedded. Chunk ids are the stable row
     node ids from the manifest, which FK edges reference. The graph structure
     is built deterministically by extract_dlt_source_edges, so no LLM
     extraction is needed.
@@ -29,14 +31,17 @@ class DltSourceDocument(Document):
         manifest = await load_dlt_manifest(self.raw_data_location)
 
         for chunk_index, row in enumerate(manifest.get("rows", [])):
+            name = f"{row['table_name']}:{row['primary_key_value']}"
             text = (row.get("text") or "").strip()
-            if not text:
-                continue
+            # No text: the node carries its name and nothing is embedded for it. Its
+            # foreign-key and value edges still need the node to point at.
+            not_embedded = {} if text else {"metadata": {"index_fields": []}}
 
             yield DltRow(
                 id=UUID(row["node_id"]),
-                name=f"{row['table_name']}:{row['primary_key_value']}",
-                text=text,
+                name=name,
+                text=text or name,
+                **not_embedded,
                 chunk_size=len(text.split()),
                 chunk_index=chunk_index,
                 cut_type="dlt_row",

@@ -225,7 +225,8 @@ async def add(
         dlt_config: Options that apply only to dlt sources (connection strings, dlt
                     resources, CSV files): ``primary_key``, ``write_disposition``,
                     ``query``, ``max_rows_per_table``, ``column_value_columns``,
-                    ``temporal_columns``. See ``cognee.tasks.ingestion.dlt_config``.
+                    ``temporal_columns``, ``row_text_columns``. See
+                    ``cognee.tasks.ingestion.dlt_config``.
                     The same options are still accepted as bare keyword arguments;
                     giving one both ways raises.
         run_in_background: If True, starts ingestion asynchronously and returns immediately.

@@ -42,6 +42,19 @@ class IngestionConfig(BaseSettings):
     # add(..., temporal_columns=...).
     dlt_temporal_columns: dict[str, list[str]] = {"*": ["*"]}
 
+    # The text of a DLT row: maps table name to the columns whose cells make up
+    # the row's text, which is stored on the row's node and embedded for vector
+    # search. Same shape as dlt_column_value_columns; "*" is a wildcard on either
+    # side. Default {"*": ["*"]}: every cell of every table. A vector has a fixed
+    # size whatever its text, so on a large table one vector per row outweighs
+    # the table many times over: narrow the selection to the columns worth
+    # searching by meaning, e.g. {"tickets": ["subject", "body"]}, or give a table
+    # an empty list (or pass {}) so its rows are not embedded at all. Such a row
+    # keeps its node, its foreign-key edges and its value nodes, and is reached
+    # through the graph. Env: DLT_ROW_TEXT_COLUMNS as JSON, or
+    # add(..., row_text_columns=...).
+    dlt_row_text_columns: dict[str, list[str]] = {"*": ["*"]}
+
     model_config = SettingsConfigDict(extra="allow")
 
     def to_dict(self) -> dict:
@@ -50,6 +63,7 @@ class IngestionConfig(BaseSettings):
             "dlt_column_value_columns": self.dlt_column_value_columns,
             "dlt_max_column_value_length": self.dlt_max_column_value_length,
             "dlt_temporal_columns": self.dlt_temporal_columns,
+            "dlt_row_text_columns": self.dlt_row_text_columns,
         }
 
 

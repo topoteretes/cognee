@@ -55,6 +55,7 @@ class DltCsvLoader(LoaderInterface):
         max_rows_per_table: int | None = None,
         column_value_columns: dict | None = None,
         temporal_columns: dict | None = None,
+        row_text_columns: dict | None = None,
         **kwargs: Any,
     ) -> LoaderResult:
         # Task-layer imports are lazy: the loaders package must not depend on
@@ -95,6 +96,7 @@ class DltCsvLoader(LoaderInterface):
             user,
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
+            row_text_columns=row_text_columns,
         )
         if manifest_item is None:
             raise IngestionError(
