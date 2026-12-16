@@ -20,6 +20,11 @@ import pytest
 
 import cognee.modules.graph.methods as graph_methods
 import cognee.tasks.ingestion.dlt_schema_graph as schema_graph_module
+from cognee.infrastructure.databases.provenance import (
+    make_chunk_source_ref_key,
+    make_source_ref_key,
+    parse_source_ref_key,
+)
 from cognee.modules.pipelines.models import PipelineContext
 from cognee.tasks.ingestion.dlt_schema_graph import emit_dlt_schema_graph
 
@@ -83,27 +88,67 @@ def _wire(monkeypatch, graph, provenance_kwargs):
     return upsert_nodes, upsert_edges
 
 
+def _owners(source_key, records):
+    """(the source's key, the key of the one row in ``records``)."""
+    source = parse_source_ref_key(source_key)
+    row_key = make_chunk_source_ref_key(
+        source.dataset_id, source.data_id, UUID(records[0]["source_id"])
+    )
+    return source_key, row_key
+
+
 @pytest.mark.asyncio
 async def test_emit_stamps_writes_and_skips_ledger_on_graph_provenance(monkeypatch):
+    """Nodes are the source's. An edge is owned by the row it starts at, so it goes when
+    the row does, and by the source otherwise."""
     graph = SimpleNamespace(add_nodes=AsyncMock(), add_edges=AsyncMock())
+    source_key = make_source_ref_key(uuid4(), uuid4())
     upsert_nodes, upsert_edges = _wire(
-        monkeypatch, graph, {"source_ref_key": "source-ref", "pipeline_run_id": "run-id"}
+        monkeypatch, graph, {"source_ref_key": source_key, "pipeline_run_id": "run-id"}
     )
+    records = _row_records()
+    source_key, row_key = _owners(source_key, records)
 
-    await emit_dlt_schema_graph(_tables(), _row_records(), _ctx())
+    await emit_dlt_schema_graph(_tables(), records, _ctx())
 
     graph.add_nodes.assert_awaited_once()
     assert graph.add_nodes.await_args.kwargs == {
-        "source_ref_key": "source-ref",
+        "source_ref_key": source_key,
         "pipeline_run_id": "run-id",
     }
-    graph.add_edges.assert_awaited_once()
-    assert graph.add_edges.await_args.kwargs == {
-        "source_ref_key": "source-ref",
-        "pipeline_run_id": "run-id",
+    written = {
+        call.kwargs["source_ref_key"]: {edge[2] for edge in call.args[0]}
+        for call in graph.add_edges.await_args_list
     }
+    assert all(
+        call.kwargs["pipeline_run_id"] == "run-id" for call in graph.add_edges.await_args_list
+    )
+    assert written[row_key] == {"is_row_of", "references_customers", "status"}
+    assert {"has_value", "is_column_of", "has_foreign_key"} <= written[source_key]
+    assert not written[row_key] & written[source_key]
     upsert_nodes.assert_not_awaited()
     upsert_edges.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_emit_writes_every_edge_in_one_call_where_the_graph_takes_an_owner_per_edge(
+    monkeypatch,
+):
+    graph = SimpleNamespace(
+        add_nodes=AsyncMock(), add_edges=AsyncMock(), supports_per_row_source_refs=True
+    )
+    source_key = make_source_ref_key(uuid4(), uuid4())
+    _wire(monkeypatch, graph, {"source_ref_key": source_key, "pipeline_run_id": "run-id"})
+    records = _row_records()
+    source_key, row_key = _owners(source_key, records)
+
+    await emit_dlt_schema_graph(_tables(), records, _ctx())
+
+    graph.add_edges.assert_awaited_once()
+    owners = graph.add_edges.await_args.kwargs["source_ref_key"]
+    by_relationship = {edge[2]: owner for edge, owner in owners.items()}
+    assert by_relationship["is_row_of"] == by_relationship["status"] == row_key
+    assert by_relationship["has_value"] == source_key
 
 
 @pytest.mark.asyncio

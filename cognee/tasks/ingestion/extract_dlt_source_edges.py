@@ -22,6 +22,28 @@ def _get_source_document(data_point: DataPoint):
     return doc if isinstance(doc, DltSourceDocument) else None
 
 
+def manifest_tables(doc_id: str, manifest: dict) -> dict[str, dict]:
+    """The tables of a source manifest, as ``emit_dlt_schema_graph`` takes them. A table's
+    key and size come from its rows, which every manifest carries. Table nodes are scoped
+    to their source document: another source's table of the same name is a different
+    table."""
+    rows_of: dict[str, list[dict]] = {}
+    for row in manifest.get("rows", []):
+        rows_of.setdefault(row["table_name"], []).append(row)
+    return {
+        f"{doc_id}:{table_name}": {
+            "name": table_name,
+            "scope": doc_id,
+            "source_label": manifest.get("source_label"),
+            "schema_info": table_meta.get("schema_info"),
+            "foreign_keys": table_meta.get("foreign_keys", []),
+            "primary_key": rows_of[table_name][0]["primary_key_column"],
+            "row_count": len(rows_of[table_name]),
+        }
+        for table_name, table_meta in manifest.get("tables", {}).items()
+    }
+
+
 async def extract_dlt_source_edges(
     data_points: list[DataPoint],
     ctx: Optional["PipelineContext"] = None,
@@ -83,24 +105,9 @@ async def extract_dlt_source_edges(
     for doc_id, doc in source_docs.items():
         manifest = await load_dlt_manifest(doc.raw_data_location)
 
-        # Emit a doc's schema nodes only once per data item's run. A table's key
-        # and size come from its rows, which every manifest carries. Table nodes
-        # are scoped to their source document: another source's table of the same
-        # name is a different table.
+        # Emit a doc's schema nodes only once per data item's run.
         if doc_id not in emitted_schema_docs:
-            rows_of: dict[str, list[dict]] = {}
-            for row in manifest.get("rows", []):
-                rows_of.setdefault(row["table_name"], []).append(row)
-            for table_name, table_meta in manifest.get("tables", {}).items():
-                tables[f"{doc_id}:{table_name}"] = {
-                    "name": table_name,
-                    "scope": doc_id,
-                    "source_label": manifest.get("source_label"),
-                    "schema_info": table_meta.get("schema_info"),
-                    "foreign_keys": table_meta.get("foreign_keys", []),
-                    "primary_key": rows_of[table_name][0]["primary_key_column"],
-                    "row_count": len(rows_of[table_name]),
-                }
+            tables.update(manifest_tables(doc_id, manifest))
             newly_emitted_doc_ids.append(doc_id)
 
         # Row-level records for the rows in the current batch, plus the FK edges
