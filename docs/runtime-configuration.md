@@ -208,7 +208,7 @@ EMBEDDING_RATE_LIMIT_INTERVAL=60  # Interval in seconds
 
 #### Embedding request timeouts
 
-LiteLLM and OpenAI-compatible embeddings allow 600 seconds per HTTP attempt, including the wait for a free connection. On HTTP transports that support separate timeouts, `EMBEDDING_ATTEMPT_TIMEOUT` sets the connect, write and read timeouts in seconds (default `60`, finite and positive). Increase it for a slow self-hosted endpoint. The 600-second total still applies.
+LiteLLM and OpenAI-compatible embeddings wait up to 600 seconds for a free connection. That wait has its own timeout, so a request that waited long is still sent with its full read timeout. On HTTP transports that support separate timeouts, `EMBEDDING_ATTEMPT_TIMEOUT` sets the connect, write and read timeouts in seconds (default `60`, finite and positive). Increase it for a slow self-hosted endpoint.
 
 For OpenAI, Azure OpenAI and LiteLLM proxy requests, an endpoint that accepts connections but sends no data gets three attempts in about 187 seconds at the defaults, excluding queueing and connection setup. Some adapters apply their own timeouts. For example, LiteLLM 1.105 uses 300 seconds for Gemini batch embeddings. Transient errors are retried until at least three attempts and 128 seconds have elapsed. Authentication and budget errors fail immediately.
 

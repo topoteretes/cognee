@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestServer as LocalServer
 from tenacity import stop_after_attempt, wait_none
 
 from cognee.infrastructure.databases.exceptions import EmbeddingException
+from cognee.infrastructure.databases.vector.embeddings import retry_config
 from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine import (
     LiteLLMEmbeddingEngine,
 )
@@ -178,3 +179,38 @@ async def test_one_litellm_attempt_makes_one_http_request_on_500(provider):
         with pytest.raises(EmbeddingException):
             await asyncio.wait_for(engine.embed_text(["hello"]), timeout=10)
         assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_type", [LiteLLMEmbeddingEngine, OpenAICompatibleEmbeddingEngine])
+async def test_a_request_sent_late_from_the_pool_keeps_its_read_timeout(engine_type, monkeypatch):
+    # Pool wait plus response time exceed the pool timeout; nothing may cancel the sent request.
+    pool_timeout = 1.0
+    monkeypatch.setattr(retry_config, "EMBEDDING_POOL_TIMEOUT_SECONDS", pool_timeout)
+
+    async def embed(request):
+        if (await request.json())["input"] == ["second"]:
+            await asyncio.sleep(READ_TIMEOUT * 0.9)
+        return _vectors()
+
+    async with (
+        _engine(engine_type, embed) as engine,
+        httpx.AsyncClient(limits=httpx.Limits(max_connections=1)) as client,
+    ):
+        if engine_type is LiteLLMEmbeddingEngine:
+            monkeypatch.setattr(litellm, "aclient_session", client)
+        else:
+            original = engine._client
+            engine._client = original.with_options(http_client=client)
+            await original.close()
+        engine._embed_request = engine._embed_request.retry_with(
+            stop=stop_after_attempt(1)
+        ).__get__(engine)
+        async with client.stream(
+            "POST", f"{engine.endpoint}/embeddings", json={"input": ["first"]}
+        ) as first:
+            first.raise_for_status()
+            pending = asyncio.create_task(engine.embed_text(["second"]))
+            await asyncio.sleep(pool_timeout * 0.9)
+        result = await asyncio.wait_for(pending, timeout=5)
+        assert result == [[1.0, 0.0]]

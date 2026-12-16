@@ -49,7 +49,6 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     sane_limit,
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
-    EMBEDDING_ATTEMPT_DEADLINE_SECONDS,
     embedding_retry_condition,
     embedding_retry_stop_condition,
     get_embedding_http_timeout,
@@ -222,10 +221,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                 create_kwargs["extra_body"] = {"input_type": self.input_type}
 
             async with embedding_rate_limiter_context_manager():
-                response = await asyncio.wait_for(
-                    self._client.embeddings.create(**create_kwargs),
-                    timeout=EMBEDDING_ATTEMPT_DEADLINE_SECONDS,
-                )
+                response = await self._client.embeddings.create(**create_kwargs)
             embeddings = [
                 decode_embedding(item.embedding, self.encoding_format) for item in response.data
             ]
@@ -287,7 +283,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                         tokens=left_result.tokens + right_result.tokens,
                     )
 
-            if isinstance(error, (asyncio.TimeoutError, openai.APITimeoutError, httpx.ReadTimeout)):
+            if isinstance(error, (openai.APITimeoutError, httpx.TimeoutException)):
                 logger.error(
                     "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,

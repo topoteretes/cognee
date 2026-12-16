@@ -41,14 +41,15 @@ from cognee.infrastructure.llm.exceptions import (
     is_budget_exhausted_error,
 )
 
-# LiteLLM can queue requests behind 500 connections per host. The pool wait
-# gets the full deadline. Three silent reads plus backoff take about
-# 187 s when there is no queue and the connections open promptly.
-EMBEDDING_ATTEMPT_DEADLINE_SECONDS = 600.0
+# LiteLLM can queue requests behind 500 connections per host. The wait for a
+# connection has its own timeout, so a request that waited long is still sent
+# with its full read timeout. Three silent reads plus backoff take about 187 s
+# when there is no queue and the connections open promptly.
+EMBEDDING_POOL_TIMEOUT_SECONDS = 600.0
 
 
 def get_embedding_http_timeout() -> httpx.Timeout:
-    """Allow a full attempt to acquire a connection, then time out stalled I/O."""
+    """Time out the wait for a connection and stalled I/O separately."""
     try:
         timeout = float(os.getenv("EMBEDDING_ATTEMPT_TIMEOUT", "60"))
     except ValueError as error:
@@ -57,7 +58,7 @@ def get_embedding_http_timeout() -> httpx.Timeout:
         ) from error
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("EMBEDDING_ATTEMPT_TIMEOUT must be a finite positive number of seconds")
-    return httpx.Timeout(timeout, pool=EMBEDDING_ATTEMPT_DEADLINE_SECONDS)
+    return httpx.Timeout(timeout, pool=EMBEDDING_POOL_TIMEOUT_SECONDS)
 
 
 def is_missing_package_error(error: BaseException) -> bool:
