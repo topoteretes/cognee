@@ -242,6 +242,13 @@ async def test_api_delete_data_uses_legacy_when_no_ledger_nodes_and_unmarked_gra
         ) as graph_delete,
         patch.object(datasets_module, "delete_data_nodes_and_edges", AsyncMock()) as ledger_delete,
         patch.object(datasets_module, "legacy_delete", AsyncMock()) as legacy_delete,
+        # The legacy branch asks the engine whether it can walk a document's subgraph;
+        # the real one would start Ladybug and, on a fresh runner, install its extension.
+        patch.object(
+            datasets_module,
+            "get_graph_engine",
+            AsyncMock(return_value=SimpleNamespace(get_document_subgraph=AsyncMock())),
+        ),
         patch.object(datasets_module, "retire_forgotten_decisions", AsyncMock(return_value=set())),
         patch.object(
             datasets_module, "_invalidate_sessions_for_deleted_data_nonfatal", AsyncMock()
