@@ -271,6 +271,10 @@ def _start_close(value) -> concurrent.futures.Future | None:
     # concurrent.futures.Future. A creator awaiting on the same loop via
     # ``asyncio.wrap_future`` yields control so this task can run (no deadlock).
     cf = concurrent.futures.Future()
+    # Waiters check this loop: if it is closed before the task finishes, the
+    # task never runs again and ``cf`` never resolves (see
+    # ``ClosingLRUCache._resolve_if_close_abandoned``).
+    cf.close_loop = loop
     task = loop.create_task(result)
     _PENDING_CLOSE_TASKS.add(task)
 
@@ -552,6 +556,8 @@ class ClosingLRUCache:
         running event loop: block, bounded, and never fail the caller over
         close bookkeeping. Expected exceptions are handled explicitly;
         anything unexpected is surfaced with its traceback."""
+        if self._resolve_if_close_abandoned(key, pending):
+            return
         try:
             pending.result(timeout=PENDING_CLOSE_WAIT_SECONDS)
         except concurrent.futures.TimeoutError:
@@ -601,10 +607,33 @@ class ClosingLRUCache:
             self._resolve_pending_close(key, pending)
             return
 
+        pending.close_loop = getattr(cf, "close_loop", None)
+
         def _on_close_complete(_done_future, _key=key, _pending=pending):
             self._resolve_pending_close(_key, _pending)
 
         cf.add_done_callback(_on_close_complete)
+
+    def _resolve_if_close_abandoned(self, key, pending) -> bool:
+        """Resolve ``pending`` and return True when its close can never finish.
+
+        An async close scheduled on a running loop only completes while that
+        loop runs. If the loop was closed first without cancelling the task
+        (pytest-asyncio closes each test's loop this way, and so can an
+        application managing its own loop), the task never runs again and
+        nothing would resolve ``pending``: every later lookup for the key would
+        wait out ``PENDING_CLOSE_WAIT_SECONDS`` for nothing.
+        """
+        loop = getattr(pending, "close_loop", None)
+        if loop is None or not loop.is_closed() or pending.done():
+            return False
+        logger.warning(
+            "Close for cache key %s was scheduled on an event loop that closed before "
+            "it finished, so it will never run; proceeding without waiting",
+            _key_id(key),
+        )
+        self._resolve_pending_close(key, pending)
+        return True
 
     async def await_pending_closes(self, predicate=None) -> None:
         """Wait until every pending close whose key satisfies ``predicate``
@@ -626,6 +655,8 @@ class ClosingLRUCache:
         """Await one in-flight close, bounded and without ever failing the
         caller over close bookkeeping. Expected exceptions are handled
         explicitly; anything unexpected is surfaced with its traceback."""
+        if self._resolve_if_close_abandoned(key, future):
+            return
         try:
             # ``shield`` so a timeout cancels only this wait, never the
             # registry future other waiters may be watching.
