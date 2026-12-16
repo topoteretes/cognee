@@ -1,7 +1,9 @@
 "use client";
 
-import { useState, type ReactElement } from "react";
+import { useState, type FormEvent, type ReactElement } from "react";
 import { trackEvent } from "@/modules/analytics";
+
+const SUPPORT_EMAIL = "social@cognee.ai";
 
 // Started from the native integrations offered in Claude Desktop's connector
 // directory, so the false-door list measures demand against a set users already
@@ -120,8 +122,97 @@ function ComingSoonModal({
   );
 }
 
+function RequestIntegrationModal({
+  initialName,
+  onClose,
+}: {
+  initialName: string;
+  onClose: () => void;
+}): ReactElement {
+  const [name, setName] = useState(initialName);
+  const [submitted, setSubmitted] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const trimmed = name.trim();
+  const mailtoHref = `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(
+    trimmed ? `Integration request: ${trimmed}` : "Integration request",
+  )}`;
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!trimmed) return;
+    trackEvent({
+      pageName: "Integrations",
+      eventName: "data_source_notify_requested",
+      additionalProperties: { data_source: trimmed },
+    });
+    setSubmitted(true);
+  }
+
+  async function copyEmail() {
+    try {
+      await navigator.clipboard?.writeText(SUPPORT_EMAIL);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Request an integration" onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", backdropFilter: "blur(4px)", WebkitBackdropFilter: "blur(4px)", zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "rgba(15,15,15,0.92)", backdropFilter: "blur(16px)", borderRadius: 14, width: 440, maxWidth: "100%", boxShadow: "0 20px 60px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.1)", overflow: "hidden" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "16px 20px", borderBottom: "1px solid rgba(255,255,255,0.1)" }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 15, fontWeight: 700, color: "#EDECEA", lineHeight: "20px" }}>Request an integration</div>
+            <div style={{ fontSize: 12, color: "rgba(237,236,234,0.45)", marginTop: 1 }}>Tell us which data source to prioritize</div>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close" style={{ background: "none", border: "none", color: "rgba(237,236,234,0.65)", cursor: "pointer", padding: 4, borderRadius: 6, lineHeight: 1 }}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+          </button>
+        </div>
+        <div style={{ padding: "18px 20px 20px" }}>
+          {submitted ? (
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+              <svg width="18" height="18" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0, marginTop: 1 }}><circle cx="8" cy="8" r="7" stroke="#22C55E" strokeWidth="1.3" /><path d="M5 8.2L7 10.2L11 5.8" stroke="#22C55E" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              <p style={{ margin: 0, fontSize: 14, color: "rgba(237,236,234,0.75)", lineHeight: 1.6 }}>
+                Thanks — we’ve recorded your request for <strong style={{ color: "#EDECEA" }}>{trimmed}</strong>.
+              </p>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, color: "rgba(237,236,234,0.75)" }}>
+                Data source name
+                <input
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Airtable, Zendesk, Confluence"
+                  aria-label="Data source name"
+                  style={{ width: "100%", background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.14)", borderRadius: 8, padding: "9px 12px", fontSize: 13.5, color: "#EDECEA", fontFamily: "inherit" }}
+                />
+              </label>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <button type="submit" disabled={!trimmed} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: "#6510F4", opacity: trimmed ? 1 : 0.5, border: "none", borderRadius: 8, padding: "9px 16px", fontSize: 13.5, fontWeight: 600, color: "#fff", cursor: trimmed ? "pointer" : "not-allowed", fontFamily: "inherit" }}>
+                  Send request
+                </button>
+                <button type="button" onClick={copyEmail} style={{ background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 8, padding: "9px 12px", fontSize: 12.5, color: "#EDECEA", cursor: "pointer", fontFamily: "inherit" }}>
+                  {copied ? "Copied email!" : `Copy ${SUPPORT_EMAIL}`}
+                </button>
+                <a href={mailtoHref} style={{ fontSize: 12.5, color: "#BC9BFF", textDecoration: "underline", marginLeft: "auto" }}>
+                  Open email client
+                </a>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function MoreDataSourcesSection(): ReactElement {
   const [activeName, setActiveName] = useState<string | null>(null);
+  const [requestInitialName, setRequestInitialName] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const activeSource = INTEGRATIONS.find((it) => it.name === activeName) ?? null;
 
@@ -203,16 +294,19 @@ export default function MoreDataSourcesSection(): ReactElement {
       ) : (
         <div style={{ textAlign: "center", padding: "28px 16px", fontSize: 13.5, color: "rgba(237,236,234,0.5)", lineHeight: 1.6 }}>
           No data sources match “{query.trim()}”.{" "}
-          <a href={`mailto:social@cognee.ai?subject=${encodeURIComponent(`Integration request: ${query.trim()}`)}`} style={{ color: "#6510F4", textDecoration: "underline" }}>Request it</a> and we’ll consider it next.
+          <button type="button" onClick={() => setRequestInitialName(query.trim())} style={{ background: "none", border: "none", padding: 0, color: "#6510F4", textDecoration: "underline", cursor: "pointer", font: "inherit" }}>Request it</button> and we’ll consider it next.
         </div>
       )}
 
       <p style={{ fontSize: 13, color: "rgba(237,236,234,0.35)", textAlign: "center", margin: 0 }}>
         More integrations on the way.{" "}
-        <a href="mailto:social@cognee.ai?subject=Integration%20request" style={{ color: "#6510F4", textDecoration: "underline" }}>Let us know</a> what to prioritize.
+        <button type="button" onClick={() => setRequestInitialName("")} style={{ background: "none", border: "none", padding: 0, color: "#6510F4", textDecoration: "underline", cursor: "pointer", font: "inherit" }}>Let us know</button> what to prioritize.
       </p>
 
       {activeSource && <ComingSoonModal source={activeSource} onClose={() => setActiveName(null)} />}
+      {requestInitialName !== null && (
+        <RequestIntegrationModal initialName={requestInitialName} onClose={() => setRequestInitialName(null)} />
+      )}
     </div>
   );
 }
