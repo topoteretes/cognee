@@ -29,15 +29,27 @@ FORGET_TABLE_ATTR = "cognee_forget_table"
 SOURCE_LABEL_ATTR = "cognee_source_label"
 
 
-# The one pipeline every source without a scope (database and CSV sources) stages
-# through, whatever its dataset: its working directory is shared across datasets.
+# The pipeline every source without a scope (database and CSV sources) staged through
+# before each got a pipeline of its own dataset: one working directory shared across
+# datasets, whose lock a load held for its whole run, so one long load held up every other
+# such load in the process. Nothing loads through it any more; ``drop_dlt_dataset`` still
+# removes what an earlier release left in it.
 UNSCOPED_PIPELINE_NAME = "ingest_dlt_source"
 
 
 def pipeline_name_for_source(source, dataset_id) -> str:
+    """The dlt pipeline a source stages through: one per scope and dataset.
+
+    A connector names its scope (``PIPELINE_SCOPE_ATTR``). Any other source (a database, a
+    CSV file, a caller's own dlt source) is scoped by its name, the one its manifest is
+    identified by, so two datasets, or two sources of one dataset, never wait for each
+    other's load. A source loaded before this by the shared pipeline starts under its own
+    with no dlt state: a ``replace`` load, the default, has none to lose, and an incremental
+    one reads its source from the start once.
+    """
     scope = getattr(source, PIPELINE_SCOPE_ATTR, None)
     if not isinstance(scope, str) or not scope:
-        return UNSCOPED_PIPELINE_NAME
+        scope = f"source:{getattr(source, 'name', None) or ''}"
     return pipeline_name_for_scope(scope, dataset_id)
 
 
