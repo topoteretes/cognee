@@ -542,7 +542,8 @@ async def _forget_dataset_memory(dataset_ref: str | UUID, user: Any) -> dict:
             )
 
         # 1c. The edges are gone, so the evidence rows describing them are stale;
-        # the next cognify recaptures them under its own run (non-fatal).
+        # the Data rows stay, so a row left here would be cited by conflict review.
+        # A failure fails the forget, which can be retried.
         from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 
         await delete_edge_evidence(dataset_id)
@@ -587,10 +588,12 @@ async def delete_data_memory(dataset_id: UUID, data_id: UUID, user: Any):
     vector embeddings, edge evidence, routing rows and index bucket. The row, its raw
     file and its pipeline status stay.
 
-    Holds the dataset's lock (re-entrant) and database context. Checks no
-    permission: the caller has. Returns the deleted graph elements
+    Holds the dataset's lock (re-entrant) and database context. Checks the user's
+    ``delete`` permission before anything is removed, since callers such as
+    ``judge_stored_lessons`` hold only ``write``. Returns the deleted graph elements
     (``node_ids``, ``edge_ids``).
     """
+    from cognee.modules.data.methods.get_authorized_dataset import get_authorized_dataset
     from cognee.modules.graph.methods.delete_data_nodes_and_edges import (
         delete_data_nodes_and_edges,
     )
@@ -605,16 +608,22 @@ async def delete_data_memory(dataset_id: UUID, data_id: UUID, user: Any):
         dataset_lock(dataset_id),
         set_database_global_context_variables(dataset_id, user.id),
     ):
+        # Before the routing rows and the evidence: the graph delete below checks it
+        # too, but only after those are gone.
+        await get_authorized_dataset(user, dataset_id, "delete")
+
         # The routing rows that mirrored the item's bucket and the dataset's root
         # (its text names the item) go first: they live in the default store, which
         # can be unreachable, and a failure there must leave the memory in place
         # for a retry.
         await remove_dataset_routes(dataset_id, [data_id])
 
-        deleted_elements = await delete_data_nodes_and_edges(dataset_id, data_id, user.id)
-
-        # The item's edge evidence goes with its edges.
+        # The item's edge evidence goes before its edges: a failure here leaves the
+        # graph in place, so a retry still finds the elements whose sessions it
+        # invalidates. Evidence gone first only hides facts from review until then.
         await delete_edge_evidence(dataset_id, data_id)
+
+        deleted_elements = await delete_data_nodes_and_edges(dataset_id, data_id, user.id)
 
         # The index: the item's bucket and the dataset's root, which names the
         # item, go by their derived ids (the memory delete above does not reach
