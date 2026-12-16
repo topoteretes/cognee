@@ -44,6 +44,15 @@ run at the same time.
 Several datasets in one `cognify(datasets=[...])` call run one after
 another, not in parallel.
 
+Chunks held in memory are about `data_per_batch × min(chunks per document,
+chunks_per_batch)` for each run, and runs add up. To bound them with one
+number, set the env var `MAX_CONCURRENT_CHUNKS` (default `0`, no limit): the
+process then holds at most that many chunks at once, over all documents and
+runs. A chunk counts from before it is cut until its batch has been extracted
+and stored, so a document is read only as fast as its chunks are processed. A
+batch is processed short of `chunks_per_batch` when no slot is free, so a low
+limit means smaller batches, not a stalled run. It is per process.
+
 ### 3. LLM throttling and models
 
 | Env var | Default | Notes |
@@ -176,6 +185,7 @@ answer holds its slot until the stream ends).
 - Cognify task list and defaults: `cognee/api/v1/cognify/cognify.py`
 - Concurrency (`data_per_batch` semaphore): `cognee/modules/pipelines/operations/run_tasks.py`
 - Task batching: `cognee/modules/pipelines/tasks/task.py`, `run_tasks_base.py`
+- Chunk limit (`MAX_CONCURRENT_CHUNKS`): `cognee/modules/cognify/chunk_slots.py`, `cognee/modules/pipelines/tasks/bounded_results.py`
 - LLM calls per chunk: `cognee/tasks/graph/extract_graph_and_summarize.py`
 - Chunk-size default: `cognee/infrastructure/llm/utils.py:get_max_chunk_tokens`
 - LLM config, rate limits, stage routing: `cognee/infrastructure/llm/config.py`,

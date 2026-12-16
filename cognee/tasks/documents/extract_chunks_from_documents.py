@@ -11,9 +11,11 @@ from cognee.modules.chunking.chunker_registry import (
     resolve_chunker,
     stamp_chunk,
 )
+from cognee.modules.cognify.chunk_slots import chunk_slots
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
 from cognee.modules.engine.utils.temporal_hints import hint_lines
+from cognee.modules.pipelines.tasks.bounded_results import bounded_by
 from cognee.modules.pipelines.tasks.task import task_summary
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.documents.exceptions import InvalidChunkerError, InvalidChunkSizeError
@@ -35,6 +37,7 @@ async def update_document_token_count(document_id: UUID, token_count: int) -> No
 
 
 @task_summary("Extracted {n} chunk(s)")
+@bounded_by(chunk_slots)
 async def extract_chunks_from_documents(
     documents: list[Document],
     max_chunk_size: int,
@@ -50,6 +53,8 @@ async def extract_chunks_from_documents(
         - `temporal_hints` attaches the date hints graph extraction puts in its prompt. The
           indexing pipeline turns it off: its chunks are only stored and embedded, the hints
           are never persisted, and the dateparser pass costs more than cutting the chunks.
+        - Run as a pipeline task, each chunk holds one of `chunk_slots()` until the tasks
+          after this one have finished with it (MAX_CONCURRENT_CHUNKS).
     """
     chunker = resolve_chunker(chunker)
     if not isinstance(max_chunk_size, int) or max_chunk_size <= 0:

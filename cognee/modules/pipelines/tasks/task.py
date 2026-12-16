@@ -1,7 +1,9 @@
 import inspect
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
+from contextlib import aclosing
 from typing import Any
 
+from cognee.modules.pipelines.tasks.bounded_results import bounded_batches, result_slots
 from cognee.pipelines.types import _Drop
 
 
@@ -391,9 +393,20 @@ class Task:
 
         Generator tasks yield lists of up to ``next_batch_size`` items (default 1);
         function and coroutine tasks yield their single result. ``Drop`` results
-        are skipped.
+        are skipped. The results of a ``bounded_by`` task each hold a slot.
         """
         batch_size = next_batch_size if next_batch_size is not None else 1
 
-        async for result in self._execute_method(args, kwargs, batch_size):
-            yield result
+        slots = result_slots(self.executable)
+        if slots is None:
+            results = self._execute_method(args, kwargs, batch_size)
+        else:
+            results = bounded_batches(self.run(*args, **kwargs), batch_size, slots)
+
+        # Closed with this generator, so held slots are given back then and not
+        # when the abandoned generator is garbage-collected. ``del``: a batch is
+        # not kept in memory while the next one is gathered.
+        async with aclosing(results):
+            async for result in results:
+                yield result
+                del result

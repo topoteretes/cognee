@@ -115,6 +115,8 @@ async def _drain_item_events(
                 _push_stage_progress(item, ctx, tasks, pipeline_run_id, progress_state)
             else:
                 result = item
+            # A yield's payload is not kept in memory while the next one is produced.
+            del item
     return result
 
 
@@ -240,6 +242,8 @@ async def run_tasks_data_item_incremental(
                     dataset_name=dataset.name,
                     payload=result,
                 )
+                # Not kept in memory while the next result is produced.
+                del result
 
         # Update pipeline status for Data element. Fresh content had no row at
         # the pre-check (data_id None); ingestion has created it since — resolve
@@ -458,6 +462,8 @@ async def run_tasks_data_item_regular(
                 dataset_name=dataset.name,
                 payload=result,
             )
+            # Not kept in memory while the next result is produced.
+            del result
 
     if item_is_data_row:
         data_ids = [data_item.id]

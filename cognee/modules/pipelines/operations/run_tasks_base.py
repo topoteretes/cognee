@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import aclosing
 
 from cognee import __version__ as cognee_version
 from cognee.infrastructure.engine import DataPoint
@@ -208,30 +209,46 @@ async def handle_task(
             # DataPoints are skipped in subsequent pipeline stages.
             provenance_visited = ctx._provenance_visited if ctx else None
             _provenance_config = get_provenance_config()
-            async for result_data in running_task.execute(args, kwargs, next_task_batch_size):
-                if isinstance(result_data, list):
-                    result_count += len(result_data)
-                else:
-                    result_count += 1
+            # Two things keep what a task produced from outliving its use, which a
+            # ``bounded_by`` task (chunking under MAX_CONCURRENT_CHUNKS) relies on:
+            # - aclosing, here and around the generators below: when a later task
+            #   fails, the run is cancelled or its reader stops, the task is closed
+            #   now and gives back the slots of the batch it handed over, instead
+            #   of when the generator is garbage-collected.
+            # - ``del`` of a result once it is handed on: a loop variable would keep
+            #   the finished batch in memory until the next one arrives.
+            async with aclosing(
+                running_task.execute(args, kwargs, next_task_batch_size)
+            ) as task_results:
+                async for result_data in task_results:
+                    if isinstance(result_data, list):
+                        result_count += len(result_data)
+                    else:
+                        result_count += 1
 
-                if not _provenance_config.is_disabled():
-                    _stamp_provenance(
-                        result_data,
-                        pipe_name,
-                        task_name,
-                        visited=provenance_visited,
-                        node_set=input_node_set,
-                        user_label=user_label,
-                        content_hash=input_content_hash,
-                        task_index=task_index,
-                    )
+                    if not _provenance_config.is_disabled():
+                        _stamp_provenance(
+                            result_data,
+                            pipe_name,
+                            task_name,
+                            visited=provenance_visited,
+                            node_set=input_node_set,
+                            user_label=user_label,
+                            content_hash=input_content_hash,
+                            task_index=task_index,
+                        )
 
-                try:
-                    async for result in run_tasks_base(leftover_tasks, result_data, user, ctx):
-                        yield result
-                except BaseException:
-                    downstream_failed = True
-                    raise
+                    try:
+                        async with aclosing(
+                            run_tasks_base(leftover_tasks, result_data, user, ctx)
+                        ) as later_results:
+                            async for result in later_results:
+                                yield result
+                                del result
+                    except BaseException:
+                        downstream_failed = True
+                        raise
+                    del result_data
 
             span.set_attribute(COGNEE_RESULT_COUNT, result_count)
             span.set_attribute(
@@ -299,7 +316,9 @@ async def run_tasks_base(
     next_task = leftover_tasks[0] if len(leftover_tasks) > 0 else None
     next_task_batch_size = next_task.task_config["batch_size"] if next_task else 1
 
-    async for result in handle_task(
-        running_task, args, leftover_tasks, next_task_batch_size, user, ctx
-    ):
-        yield result
+    async with aclosing(
+        handle_task(running_task, args, leftover_tasks, next_task_batch_size, user, ctx)
+    ) as results:
+        async for result in results:
+            yield result
+            del result

@@ -183,6 +183,8 @@ async def run_tasks_with_telemetry(
         async with aclosing(run_tasks_base(tasks, data, user, ctx)) as results:
             async for result in results:
                 yield result
+                # Not kept in memory while the next result is produced.
+                del result
 
         logger.info("Pipeline item completed: `%s`", pipeline_name)
         with telemetry_guard():

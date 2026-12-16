@@ -21,6 +21,12 @@ class CognifyConfig(BaseSettings):
     # texts, one per line, no LLM call. "llm": one LLM call per chunk.
     summary_method: Literal["llm", "from_extraction"] = "from_extraction"
     chunks_per_batch: int | None = None
+    # How many chunks this process holds at once, across all its pipeline runs
+    # (env: MAX_CONCURRENT_CHUNKS). A chunk is held from before it is cut until
+    # the batch it is in has been through the rest of its pipeline, so documents
+    # are read no faster than their chunks are stored. A batch is sent on short
+    # of chunks_per_batch when no slot is free. 0 (default): no limit.
+    max_concurrent_chunks: int = Field(default=0, ge=0)
     # The chunker every call that names none uses: cognify(), remember(), update(),
     # the CLI, the API and cognee's own pipelines (env: DEFAULT_CHUNKER). TextChunker,
     # or a name added with register_chunker() in every process that reads it.
@@ -74,6 +80,7 @@ class CognifyConfig(BaseSettings):
             "classification_model": self.classification_model,
             "summarization_model": self.summarization_model,
             "chunks_per_batch": self.chunks_per_batch,
+            "max_concurrent_chunks": self.max_concurrent_chunks,
             "early_chunk_indexing": self.early_chunk_indexing,
             "provenance_tracking": self.provenance_tracking,
             "graph_extractor": self.graph_extractor,
