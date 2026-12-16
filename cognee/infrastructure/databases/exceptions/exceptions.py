@@ -318,6 +318,24 @@ class TursoDatabaseInUseError(CogneeConfigurationError):
         super().__init__(message, name, status_code)
 
 
+class DatabaseOnObjectStoreError(CogneeConfigurationError):
+    """Raised when a database provider cannot use its configured object-store location."""
+
+    def __init__(
+        self,
+        provider: str,
+        location: str,
+        name: str = "DatabaseOnObjectStoreError",
+        status_code: int = status.HTTP_400_BAD_REQUEST,
+    ):
+        message = (
+            f"The {provider} database can't be kept on an object store ({location}). "
+            "Use Postgres, pgvector, Neo4j or LanceDB, or set SYSTEM_ROOT_DIRECTORY "
+            "to a local directory."
+        )
+        super().__init__(message, name, status_code)
+
+
 class DatabaseCredentialsError(CogneeConfigurationError):
     """
     Raised when database credentials are incomplete or invalid.
@@ -357,6 +375,29 @@ class Neo4jMultiDatabaseSupportError(CogneeConfigurationError):
         super().__init__(message, name, status_code)
 
 
+class PostgresGraphPreviousLayoutError(CogneeConfigurationError):
+    """A Postgres graph is still stored in the tables of the previous layout."""
+
+    def __init__(
+        self,
+        name: str = "PostgresGraphPreviousLayoutError",
+        status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+    ):
+        super().__init__(
+            message=(
+                "This Postgres database still holds a graph in the previous layout "
+                "(graph_node, graph_edge and their source-ref tables), which this release "
+                "of cognee neither reads nor writes. It has to be converted before use."
+            ),
+            name=name,
+            status_code=status_code,
+            remediation=(
+                "Run cognee's migrations (cognee.run_migrations() or cognee-cli upgrade), "
+                "which convert the dataset to the current layout."
+            ),
+        )
+
+
 class PostgresGraphLayoutError(CogneeConfigurationError):
     """A Postgres graph still keeps its source refs in the array columns of an earlier release."""
 
@@ -378,4 +419,28 @@ class PostgresGraphLayoutError(CogneeConfigurationError):
                 "If an older migration raised this, upgrade to cognee 1.6.8 first, then to "
                 "the current release."
             ),
+        )
+
+
+class DatasetDatabaseLimitError(CogneeValidationError):
+    """The database provider refused another per-dataset database."""
+
+    def __init__(self):
+        super().__init__(
+            message="The workspace has reached its database limit and cannot create another database.",
+            name="DatasetDatabaseLimitError",
+            status_code=status.HTTP_409_CONFLICT,
+            remediation="Use an existing dataset, remove datasets you no longer need, or contact support to increase workspace capacity.",
+        )
+
+
+class DatasetStorageMissingError(CogneeValidationError):
+    """Registered dataset storage is absent; the registry does not prove it was empty."""
+
+    def __init__(self):
+        super().__init__(
+            message="The dataset's registered storage is missing. Its graph and vectors must be restored or rebuilt before processing can continue.",
+            name="DatasetStorageMissingError",
+            status_code=status.HTTP_409_CONFLICT,
+            remediation="Contact support to restore the missing storage. To rebuild from source instead, keep your original documents, delete this dataset, add the documents again, and run cognify. Adding under the same name without deleting cannot repair the missing storage.",
         )

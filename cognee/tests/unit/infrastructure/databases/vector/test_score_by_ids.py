@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from pydantic import BaseModel
 
@@ -164,3 +166,89 @@ async def test_pgvector_scores_bound_ids_in_batches_without_payload():
     assert all("<=>" in str(query) for query in captured)
     assert all("payload" not in str(query) and "count(" not in str(query) for query in captured)
     assert await adapter.score_by_ids("MissingCollection", [], [1.0, 0.0, 0.0]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subprocess_mode", [False, True])
+async def test_lancedb_scores_every_id_of_a_table_with_repeated_rows(tmp_path, subprocess_mode):
+    """A table can hold several rows for one id (one per write of a shared entity). Scoring
+    must still answer every requested id once, not stop at as many rows as ids."""
+    path = str(tmp_path / "repeated")
+    adapter = (
+        LanceDBAdapter.create_subprocess(path, None, _Embeddings())
+        if subprocess_mode
+        else LanceDBAdapter(path, None, _Embeddings())
+    )
+    collection = "Repeated_text"
+    shared, *others = [str(uuid4()) for _ in range(4)]
+    try:
+        await adapter.upsert_raw_vectors(
+            collection,
+            [{"id": shared, "vector": [1.0, 0.0, 0.0], "payload": {"text": "shared"}}]
+            + [
+                {"id": other, "vector": [0.0, 1.0, 0.0], "payload": {"text": "other"}}
+                for other in others
+            ],
+            payload_schema=_Payload,
+        )
+        table = await adapter.get_collection(collection)
+        stored = await table.to_arrow()
+        repeated = stored.filter(pc.equal(stored.column("id"), shared))
+        for _ in range(4):
+            await table.add(repeated)
+        assert await table.count_rows() == 8
+
+        ids = [shared, *others]
+        scores = await adapter.score_by_ids(collection, ids, [1.0, 0.0, 0.0])
+        assert sorted(str(score.id) for score in scores) == sorted(ids)
+        (batch,) = await adapter.score_by_ids_batch(collection, ids, [[1.0, 0.0, 0.0]])
+        assert sorted(str(score.id) for score in batch) == sorted(ids)
+        assert {str(s.id): s.score for s in batch} == pytest.approx(
+            {str(s.id): s.score for s in scores}, abs=1e-3
+        )
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subprocess_mode", [False, True])
+async def test_lancedb_answers_a_repeated_id_with_its_nearest_row_in_both_methods(
+    tmp_path, subprocess_mode
+):
+    """Two rows of one id with different vectors: scoring one query and scoring a batch
+    give the id the distance of its nearest row, for each query."""
+    path = str(tmp_path / "repeated_vectors")
+    adapter = (
+        LanceDBAdapter.create_subprocess(path, None, _Embeddings())
+        if subprocess_mode
+        else LanceDBAdapter(path, None, _Embeddings())
+    )
+    collection = "Repeated_text"
+    shared = str(uuid4())
+    try:
+        await adapter.upsert_raw_vectors(
+            collection,
+            [{"id": shared, "vector": [1.0, 0.0, 0.0], "payload": {"text": "first"}}],
+            payload_schema=_Payload,
+        )
+        table = await adapter.get_collection(collection)
+        stored = await table.to_arrow()
+        moved = stored.set_column(
+            stored.schema.get_field_index("vector"),
+            stored.schema.field("vector"),
+            pa.array([[0.0, 1.0, 0.0]], type=stored.schema.field("vector").type),
+        )
+        await table.add(moved)
+        assert await table.count_rows() == 2
+
+        for query in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]):
+            (single,) = await adapter.score_by_ids(collection, [shared], query)
+            assert single.score == pytest.approx(0.0, abs=1e-3)
+        first, second = await adapter.score_by_ids_batch(
+            collection, [shared], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        )
+        assert [len(first), len(second)] == [1, 1]
+        assert first[0].score == pytest.approx(0.0, abs=1e-3)
+        assert second[0].score == pytest.approx(0.0, abs=1e-3)
+    finally:
+        await adapter.close()

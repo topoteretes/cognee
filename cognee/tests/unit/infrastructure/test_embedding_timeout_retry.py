@@ -1,272 +1,180 @@
-"""A hung embedding attempt leaves time for another request (CLO-1869)."""
+"""An embedding can wait for a connection longer than it can wait for a response."""
 
 import asyncio
-import importlib
-import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
+import litellm
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer as LocalServer
 from tenacity import stop_after_attempt, wait_none
 
+from cognee.infrastructure.databases.exceptions import EmbeddingException
+from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine import (
+    LiteLLMEmbeddingEngine,
+)
+from cognee.infrastructure.databases.vector.embeddings.OpenAICompatibleEmbeddingEngine import (
+    OpenAICompatibleEmbeddingEngine,
+)
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
-    EMBEDDING_ATTEMPT_TIMEOUT,
-    EMBEDDING_RETRY_WINDOW,
+    get_embedding_http_timeout,
 )
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["LiteLLMEmbeddingEngine", "OpenAICompatibleEmbeddingEngine"])
-async def test_hung_attempt_is_cancelled_before_retry_succeeds(name, monkeypatch):
-    module = importlib.import_module(f"cognee.infrastructure.databases.vector.embeddings.{name}")
-    cls = getattr(module, name)
-    monkeypatch.delenv("MOCK_EMBEDDING", raising=False)
-    monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", "0.01")
-    with patch.object(cls, "get_tokenizer", return_value=SimpleNamespace(count_tokens=lambda t: 1)):
-        engine = cls(
-            model="test-model", dimensions=2, endpoint="http://localhost:1/v1", api_key="test"
-        )
-    cancelled = False
-    calls = 0
-
-    async def request(**kwargs):
-        nonlocal calls, cancelled
-        calls += 1
-        if calls == 1:
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled = True
-        assert cancelled
-        item = (
-            {"embedding": [1.0, 0.0]}
-            if name.startswith("Lite")
-            else SimpleNamespace(embedding=[1.0, 0.0])
-        )
-        return SimpleNamespace(data=[item], usage=SimpleNamespace(prompt_tokens=1))
-
-    if name.startswith("Lite"):
-        monkeypatch.setattr(module.litellm, "aembedding", request)
-    else:
-        monkeypatch.setattr(engine._client.embeddings, "create", request)
-        assert engine._client.max_retries == 0
-    engine.embed_text = engine.embed_text.retry_with(wait=wait_none()).__get__(engine)
-    try:
-        result = await engine.embed_text(["hello"])
-        assert result == [[1.0, 0.0]]
-        assert calls == 2
-    finally:
-        if not name.startswith("Lite"):
-            await engine._client.close()
+READ_TIMEOUT = 0.4
 
 
-def test_timeout_leaves_retry_room_and_bounds_unresponsive_endpoint():
-    assert 2 * EMBEDDING_ATTEMPT_TIMEOUT + 3 < EMBEDDING_RETRY_WINDOW
-    assert EMBEDDING_RETRY_WINDOW + EMBEDDING_ATTEMPT_TIMEOUT < 300
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["LiteLLMEmbeddingEngine", "OpenAICompatibleEmbeddingEngine"])
-async def test_retry_after_hung_http_response_opens_another_connection(name, monkeypatch):
-    """Exercise the real HTTP clients; no provider or real API key is used."""
-    module = importlib.import_module(f"cognee.infrastructure.databases.vector.embeddings.{name}")
-    cls = getattr(module, name)
-    monkeypatch.delenv("MOCK_EMBEDDING", raising=False)
-    monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", "0.2")
-    peers = []
-    writers = []
-    first_closed = asyncio.Event()
-
-    async def serve(reader, writer):
-        writers.append(writer)
-        try:
-            header = await reader.readuntil(b"\r\n\r\n")
-            length = next(
-                int(line.split(b":", 1)[1])
-                for line in header.splitlines()
-                if line.lower().startswith(b"content-length:")
-            )
-            await reader.readexactly(length)
-            peers.append(writer.get_extra_info("peername"))
-            if len(peers) == 1:
-                await reader.read()
-                first_closed.set()
-                return
-            body = json.dumps(
-                {
-                    "object": "list",
-                    "model": "text-embedding-3-small",
-                    "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            ).encode()
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
-                + body
-            )
-            await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    server = await asyncio.start_server(serve, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    with patch.object(cls, "get_tokenizer", return_value=SimpleNamespace(count_tokens=lambda t: 1)):
-        engine = cls(
-            model="text-embedding-3-small",
-            dimensions=2,
-            endpoint=f"http://127.0.0.1:{port}/v1",
-            api_key="local-test",
-        )
-    engine.embed_text = engine.embed_text.retry_with(wait=wait_none()).__get__(engine)
-    try:
-        assert await asyncio.wait_for(engine.embed_text(["hello"]), timeout=5) == [[1.0, 0.0]]
-        await asyncio.wait_for(first_closed.wait(), timeout=1)
-        assert len(peers) == 2
-        assert peers[0] != peers[1]
-    finally:
-        server.close()
-        await server.wait_closed()
-        for writer in writers:
-            writer.close()
-        if not name.startswith("Lite"):
-            await engine._client.close()
+@pytest.fixture(autouse=True)
+def local_endpoint(monkeypatch):
+    monkeypatch.setenv("MOCK_EMBEDDING", "false")
+    monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", str(READ_TIMEOUT))
+    monkeypatch.setenv("AUTO_RATE_LIMIT", "false")
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid", ""])
 def test_invalid_attempt_timeout_is_rejected(value, monkeypatch):
-    from cognee.infrastructure.databases.vector.embeddings.retry_config import (
-        get_embedding_attempt_timeout,
-    )
-
     monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", value)
     with pytest.raises(ValueError, match="EMBEDDING_ATTEMPT_TIMEOUT"):
-        get_embedding_attempt_timeout()
+        get_embedding_http_timeout()
+
+
+def test_a_slow_endpoint_can_extend_its_read_timeout_without_changing_the_pool(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", "180")
+    timeout = get_embedding_http_timeout()
+    assert timeout.read == 180
+    assert timeout.pool == 600
+
+
+def _vectors():
+    return web.json_response(
+        {
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        }
+    )
+
+
+@asynccontextmanager
+async def _engine(engine_type, handler, provider="openai"):
+    app = web.Application()
+    app.router.add_post("/{path:.*}", handler)
+    async with LocalServer(app) as server:
+        options = {}
+        if engine_type is LiteLLMEmbeddingEngine:
+            options = {
+                "provider": provider,
+                "api_version": "2024-02-01" if provider == "azure" else None,
+            }
+        tokenizer = SimpleNamespace(count_tokens=lambda text: 1)
+        with patch.object(engine_type, "get_tokenizer", return_value=tokenizer):
+            engine = engine_type(
+                model=f"{provider}/text-embedding-3-small",
+                dimensions=2,
+                endpoint=str(server.make_url("/v1")),
+                api_key="local-test",
+                **options,
+            )
+        try:
+            yield engine
+        finally:
+            if engine_type is OpenAICompatibleEmbeddingEngine:
+                await engine._client.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["LiteLLMEmbeddingEngine", "OpenAICompatibleEmbeddingEngine"])
-async def test_slow_endpoint_can_override_attempt_timeout(name, monkeypatch):
-    module = importlib.import_module(f"cognee.infrastructure.databases.vector.embeddings.{name}")
-    cls = getattr(module, name)
-    monkeypatch.setenv("EMBEDDING_ATTEMPT_TIMEOUT", "180")
-    monkeypatch.delenv("MOCK_EMBEDDING", raising=False)
-    with patch.object(cls, "get_tokenizer", return_value=SimpleNamespace(count_tokens=lambda t: 1)):
-        engine = cls(
-            model="test-model", dimensions=2, endpoint="http://localhost:1/v1", api_key="test"
-        )
-    assert engine.attempt_timeout == 180
-    observed = []
-    original_wait_for = asyncio.wait_for
+@pytest.mark.parametrize("engine_type", [LiteLLMEmbeddingEngine, OpenAICompatibleEmbeddingEngine])
+async def test_hung_response_retries_on_a_new_connection(engine_type):
+    peers = []
+    disconnected = asyncio.Event()
+    retries = []
 
-    async def wait_for(awaitable, timeout):
-        observed.append(timeout)
-        return await original_wait_for(awaitable, timeout=timeout)
+    async def embed(request):
+        await request.read()
+        peers.append(request.transport.get_extra_info("peername"))
+        if len(peers) == 1:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                disconnected.set()
+        return _vectors()
 
-    async def request(**kwargs):
-        if name.startswith("Lite"):
-            assert kwargs["timeout"] == 180
-        return SimpleNamespace(
-            data=[
-                {"embedding": [1.0, 0.0]}
-                if name.startswith("Lite")
-                else SimpleNamespace(embedding=[1.0, 0.0])
-            ],
-            usage=SimpleNamespace(prompt_tokens=1),
-        )
+    async with _engine(engine_type, embed) as engine:
+        engine._embed_request = engine._embed_request.retry_with(
+            wait=wait_none(), before_sleep=retries.append
+        ).__get__(engine)
+        result = await asyncio.wait_for(engine.embed_text(["hello"]), timeout=5)
+        await asyncio.wait_for(disconnected.wait(), timeout=1)
+        assert result == [[1.0, 0.0]]
+        assert len(retries) == 1
+        assert len(peers) == 2
+        assert peers[0] != peers[1]
 
-    monkeypatch.setattr(module.asyncio, "wait_for", wait_for)
-    if name.startswith("Lite"):
-        monkeypatch.setattr(module.litellm, "aembedding", request)
-    else:
-        assert engine._client.timeout == 180
-        monkeypatch.setattr(engine._client.embeddings, "create", request)
-    try:
-        assert await engine.embed_text(["hello"]) == [[1.0, 0.0]]
-        assert 180 in observed
-    finally:
-        if not name.startswith("Lite"):
-            await engine._client.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_type", [LiteLLMEmbeddingEngine, OpenAICompatibleEmbeddingEngine])
+async def test_waiting_for_a_free_connection_does_not_consume_the_read_timeout(
+    engine_type, monkeypatch
+):
+    received = []
+
+    async def embed(request):
+        received.append((await request.json())["input"])
+        return _vectors()
+
+    async with _engine(engine_type, embed) as engine:
+        started = asyncio.Event()
+
+        async def sending(request):
+            started.set()
+
+        async with httpx.AsyncClient(limits=httpx.Limits(max_connections=1)) as client:
+            # Keep the first response open so the second request has to wait in the pool.
+            if engine_type is LiteLLMEmbeddingEngine:
+                monkeypatch.setattr(litellm, "aclient_session", client)
+            else:
+                original = engine._client
+                engine._client = original.with_options(http_client=client)
+                await original.close()
+            engine._embed_request = engine._embed_request.retry_with(
+                stop=stop_after_attempt(1)
+            ).__get__(engine)
+            async with client.stream(
+                "POST", f"{engine.endpoint}/embeddings", json={"input": ["first"]}
+            ) as first:
+                first.raise_for_status()
+                client.event_hooks["request"].append(sending)
+                pending = asyncio.create_task(engine.embed_text(["second"]))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    done, _ = await asyncio.wait({pending}, timeout=2 * READ_TIMEOUT)
+                    assert not done
+                    assert received == [["first"]]
+                finally:
+                    await first.aclose()
+                    result = await asyncio.wait_for(pending, timeout=5)
+            assert result == [[1.0, 0.0]]
+            assert received == [["first"], ["second"]]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["openai", "azure"])
-async def test_one_litellm_attempt_makes_one_http_request_on_500(provider, monkeypatch):
-    from cognee.infrastructure.databases.exceptions import EmbeddingException
-    from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine import (
-        LiteLLMEmbeddingEngine,
-    )
-
-    monkeypatch.delenv("MOCK_EMBEDDING", raising=False)
+async def test_one_litellm_attempt_makes_one_http_request_on_500(provider):
     requests = []
 
-    async def serve(reader, writer):
-        try:
-            header = await reader.readuntil(b"\r\n\r\n")
-            length = next(
-                int(line.split(b":", 1)[1])
-                for line in header.splitlines()
-                if line.lower().startswith(b"content-length:")
-            )
-            await reader.readexactly(length)
-            requests.append(header.splitlines()[0])
-            body = b'{"error":{"message":"temporary server failure","type":"server_error"}}'
-            writer.write(
-                b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
-                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
-                + body
-            )
-            await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    server = await asyncio.start_server(serve, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    with patch.object(
-        LiteLLMEmbeddingEngine,
-        "get_tokenizer",
-        return_value=SimpleNamespace(count_tokens=lambda text: 1),
-    ):
-        engine = LiteLLMEmbeddingEngine(
-            model=f"{provider}/text-embedding-3-small",
-            provider=provider,
-            dimensions=2,
-            endpoint=f"http://127.0.0.1:{port}/v1",
-            api_key="local-test",
-            api_version="2024-02-01" if provider == "azure" else None,
+    async def fail(request):
+        requests.append(request.path)
+        return web.json_response(
+            {"error": {"message": "temporary server failure", "type": "server_error"}}, status=500
         )
-    engine.embed_text = engine.embed_text.retry_with(
-        stop=stop_after_attempt(1), wait=wait_none()
-    ).__get__(engine)
-    try:
+
+    async with _engine(LiteLLMEmbeddingEngine, fail, provider) as engine:
+        engine._embed_request = engine._embed_request.retry_with(
+            stop=stop_after_attempt(1)
+        ).__get__(engine)
         with pytest.raises(EmbeddingException):
             await asyncio.wait_for(engine.embed_text(["hello"]), timeout=10)
         assert len(requests) == 1
-    finally:
-        server.close()
-        await server.wait_closed()
-
-
-@pytest.mark.parametrize(
-    "elapsed,sleep,timeout,stops",
-    [
-        (60, 3, 60, False),
-        (123, 5, 60, True),
-        (67, 2, 60, True),
-        (180, 2, 180, True),
-        (1, 2, 180, True),
-    ],
-)
-def test_retry_reserves_a_full_attempt(elapsed, sleep, timeout, stops):
-    from cognee.infrastructure.databases.vector.embeddings.retry_config import (
-        stop_before_embedding_attempt,
-    )
-
-    state = SimpleNamespace(
-        args=(SimpleNamespace(attempt_timeout=timeout),),
-        seconds_since_start=elapsed,
-        upcoming_sleep=sleep,
-    )
-    assert stop_before_embedding_attempt(state) is stops

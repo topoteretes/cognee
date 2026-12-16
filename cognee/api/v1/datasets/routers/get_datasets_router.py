@@ -1,21 +1,23 @@
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any
-from urllib.parse import urlparse
+from typing import Annotated, Any, Literal
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from cognee import __version__ as cognee_version
 from cognee import datasets
 from cognee.api.DTO import InDTO, OutDTO
-from cognee.api.v1.datasets.dto import DataDTO, DeleteDataReceiptDTO
+from cognee.api.v1.datasets.datasets import status_pipeline_name
+from cognee.api.v1.datasets.dto import DataDTO, DatasetDTO, DeleteDataReceiptDTO
 from cognee.api.v1.exceptions import DataNotFoundError
 from cognee.exceptions import CogneeApiError
 from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.infrastructure.files.storage.remote_storage import is_remote_path
 from cognee.infrastructure.locks import dataset_schema_lock
 from cognee.modules.data.content_hash import normalize_content_hash
 from cognee.modules.data.methods import (
@@ -61,6 +63,179 @@ class DataCountDTO(OutDTO):
     count: int
 
 
+class LessonsPayloadDTO(InDTO):
+    project_node_sets: list[str] = Field(
+        ...,
+        examples=[["repo:cognee"]],
+        description=(
+            "The project: the node sets its sessions are pinned to. A lesson or to-do "
+            "item belongs to the project when its own project node sets are the same "
+            "set. An empty list is the scope of sessions with no pinned node set."
+        ),
+    )
+    query: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "A text, for example the user's prompt. With it, every lesson of the dataset "
+            "is returned nearest first, each with its distance from the text."
+        ),
+    )
+    checkout: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Path of the project's checkout folder on the server. When enola can read "
+            "it, each lesson of the project says whether the code it names changed."
+        ),
+    )
+    git_branch: str | None = Field(
+        default=None,
+        examples=[None],
+        description="Return only the to-do items of this git branch. Omit for all of them.",
+    )
+    include_failed: bool = Field(
+        default=False, description="Also return the lessons that failed the quality gate."
+    )
+    projects: Literal["all", "own", "others"] = Field(
+        default="all",
+        description=(
+            "With a query: read the lessons of every project (all), of this project only "
+            "(own) or of the other projects only (others)."
+        ),
+    )
+    only_unstamped_from_other_projects: bool = Field(
+        default=False,
+        description=(
+            "With a query: leave out the lessons of other projects that have a stamp, "
+            "since they are about code this project does not have."
+        ),
+    )
+    file: str | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Return only the lessons with a stamp on this file: its path in the "
+            "repository, as the stamps record it."
+        ),
+    )
+    max_distance: float | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "With a query: leave out the lessons farther from the query than this "
+            "distance, and those with no distance."
+        ),
+    )
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        examples=[None],
+        description="Return at most this many lessons, after ordering them. Omit for all.",
+    )
+
+    @model_validator(mode="after")
+    def _query_options_need_a_query(self):
+        if self.query is None and (
+            self.projects != "all"
+            or self.only_unstamped_from_other_projects
+            or self.max_distance is not None
+        ):
+            raise ValueError(
+                "projects, onlyUnstampedFromOtherProjects and maxDistance need a query"
+            )
+        return self
+
+
+class LessonUsePayloadDTO(InDTO):
+    lesson_ids: list[UUID] = Field(
+        ..., description="The data ids of the lessons that were used, each counted once."
+    )
+
+
+class StampDTO(OutDTO):
+    """One stamp of a lesson with its status in the caller's checkout."""
+
+    kind: str = Field(description="`symbol` (a function or class) or `file`.")
+    status: str = Field(
+        description=(
+            "`unchanged`, `changed`, `moved`, `removed`, `several_matches` or "
+            "`not_checked` (the code's file changed after enola's last index)."
+        )
+    )
+    id: str | None = Field(default=None, description="enola's id of the symbol.")
+    name: str | None = Field(default=None, description="The symbol's name.")
+    file: str | None = Field(default=None, description="The file, inside the checkout.")
+    body_hash: str | None = Field(default=None, description="enola's fingerprint of the symbol.")
+    content_hash: str | None = Field(default=None, description="The content hash of the file.")
+    moved_to: str | None = Field(
+        default=None, description="With status `moved`: the file the code is in now."
+    )
+
+
+class LessonDTO(OutDTO):
+    data_id: UUID
+    statement: str
+    origin: str = Field(
+        description=(
+            "`session` for a lesson learned in a session, `markdown` for a first lesson "
+            "written from the repository's own Markdown files."
+        )
+    )
+    project_node_sets: list[str] = Field(
+        description=(
+            "The project the lesson belongs to: the node sets its sessions were pinned "
+            "to. Empty for a lesson of sessions with no pinned node set."
+        )
+    )
+    metadata: dict[str, Any] = Field(
+        description="The lesson's stored metadata, with the keys as they are stored."
+    )
+    gate_status: str = Field(description="`passed`, `failed` or `unjudged`.")
+    gate_reason: str | None = Field(
+        default=None, description="Why the lesson failed the quality gate."
+    )
+    use_count: int
+    distance: float | None = Field(
+        default=None,
+        description=(
+            "With a query: the cosine distance from the query, lower is nearer. Null for "
+            "a lesson with no chunk in the vector store, which is every failed lesson."
+        ),
+    )
+    stamps: list[StampDTO] | None = Field(
+        default=None, description="With `stampsChecked`, for a lesson of the project."
+    )
+    stamp_status: str | None = Field(
+        default=None, description="The one status of a lesson that has stamps."
+    )
+    moved_to: str | None = None
+
+
+class TodoItemDTO(OutDTO):
+    id: str
+    text: str
+    git_branch: str
+    session_id: str
+    updated_at: str
+
+
+class LessonsResponseDTO(OutDTO):
+    dataset_id: UUID
+    project_node_sets: list[str]
+    stamps_checked: bool = Field(description="Whether enola could read the checkout.")
+    total_lessons: int = Field(
+        description="How many lessons the answer would hold without `limit`."
+    )
+    lessons: list[LessonDTO]
+    todo_items: list[TodoItemDTO]
+
+
+class LessonUseResponseDTO(OutDTO):
+    increased: list[UUID] = Field(description="The ids whose count went up by one.")
+    unknown: list[UUID] = Field(description="The ids that are not lessons of the dataset.")
+
+
 # Shared by GET /status and GET /status/progress — both accept the same
 # dataset/pipeline selection, so the query param definitions (alias,
 # description, examples) live here once instead of twice.
@@ -81,10 +256,12 @@ StatusPipelineNamesQuery = Annotated[
     Query(
         alias="pipeline",
         description=(
-            "Pipeline names to check: 'add_pipeline', 'indexing_pipeline',"
-            " 'cognify_pipeline' (the two runs cognify makes, in that order), or"
-            " 'code_graph_pipeline' (code ingestion via remember content_type='code')."
-            " Omit to default to cognify_pipeline. For the folded memory state see"
+            "Pipeline names to check: 'add_pipeline', 'indexing_pipeline' or"
+            " 'cognify_pipeline' (the two runs cognify makes, in that order; code"
+            " repositories are built under cognify_pipeline). Omit to default to"
+            " cognify_pipeline. 'code_graph_pipeline' is a deprecated alias of"
+            " cognify_pipeline, reported under the name asked for. For the folded"
+            " memory state see"
             " GET /v1/datasets/status/memory."
         ),
         examples=[["cognify_pipeline"]],
@@ -143,14 +320,6 @@ class DatasetProcessingStatusDTO(OutDTO):
     items: list[DataItemProcessingStatusDTO] = Field(
         description="One entry per data item, in the same order as GET /datasets/{id}/data"
     )
-
-
-class DatasetDTO(OutDTO):
-    id: UUID
-    name: str
-    created_at: datetime
-    updated_at: datetime | None = None
-    owner_id: UUID
 
 
 class DatasetGraphSummaryDTO(OutDTO):
@@ -858,6 +1027,151 @@ def get_datasets_router() -> APIRouter:
 
         return DataCountDTO(count=await count_dataset_data(dataset_id=dataset[0].id))
 
+    @router.post(
+        "/{dataset_id}/lessons",
+        response_model=LessonsResponseDTO,
+        # A key the answer does not hold stays out: `distance` without a query,
+        # the stamp keys without a checked checkout.
+        response_model_exclude_unset=True,
+        responses={403: {"model": ErrorResponseDTO}},
+    )
+    async def read_dataset_lessons(
+        payload: LessonsPayloadDTO,
+        dataset_id: UUID = PathParam(
+            description="Dataset UUID, the id field from GET /api/v1/datasets (not the name)",
+            examples=["b8a7c3de-4f5a-4b6c-8d9e-0f1a2b3c4d5e"],
+        ),
+        user: User = Depends(get_authenticated_user),
+    ):
+        """
+        Read a project's coding lessons and open to-do items in one response.
+
+        The lessons are the documents coding distillation stored
+        (`DISTILLATION_MODE=coding`). The health endpoint advertises this route and
+        `POST /{dataset_id}/lessons/use` as the `coding_lessons_v1` capability.
+
+        ## Path Parameters
+        - **dataset_id** (UUID): The unique identifier of the dataset
+
+        ## Request Parameters
+        - **projectNodeSets** (List[str]): The project's node sets.
+        - **query** (Optional[str]): Return every lesson of the dataset nearest first,
+          each with its `distance`. Without it the project's lessons come back most
+          used first.
+        - **checkout** (Optional[str]): Path of the project's checkout folder on the
+          server, for the stamp status.
+        - **gitBranch** (Optional[str]): Return only the to-do items of this branch.
+        - **includeFailed** (bool): Also return lessons that failed the quality gate.
+        - **projects** (str): With a query, read the lessons of every project (`all`,
+          the default), of this project only (`own`) or of the other projects only
+          (`others`).
+        - **onlyUnstampedFromOtherProjects** (bool): With a query, leave out the
+          lessons of other projects that have a stamp.
+        - **file** (Optional[str]): Return only the lessons with a stamp on this file,
+          its path in the repository.
+        - **maxDistance** (Optional[float]): With a query, leave out the lessons
+          farther from the query than this distance, and those with no distance.
+        - **limit** (Optional[int]): Return at most this many lessons, after ordering.
+
+        ## Response
+        Keys are camelCase, as in the rest of the API. Only `metadata` keeps the
+        keys of the stored metadata.
+        - **datasetId**, **projectNodeSets**: what was read
+        - **stampsChecked**: whether enola could read the checkout
+        - **totalLessons**: how many lessons the answer would hold without `limit`
+        - **lessons**: each `{"dataId", "statement", "origin", "projectNodeSets",
+          "metadata", "gateStatus", "gateReason", "useCount"}`. `projectNodeSets` is
+          the project the lesson belongs to. `origin` is `session`, or
+          `markdown` for a first lesson, which is the repository's own text.
+          `gateStatus` is `passed`, `failed` or `unjudged`. With a query each has
+          `"distance"` (cosine distance, lower is nearer; null for a lesson with no
+          chunk in the vector store, which is every failed lesson). When
+          `stampsChecked`, a lesson of the project has `"stamps"`, each with its
+          `status`, and one `"stampStatus"`: `unchanged`, `changed`, `moved` (with
+          `"movedTo"`), `removed`, `several_matches` or `not_checked`. A lesson
+          gets `not_checked` when the file of the code it names changed after
+          enola's last index: the request asks for a new index and does not wait
+          for it.
+        - **todoItems**: the items the project's sessions left unfinished, each
+          `{"id", "text", "gitBranch", "sessionId", "updatedAt"}`. Empty for an
+          empty `projectNodeSets`.
+
+        ## Error Codes
+        - **403 Forbidden**: Dataset doesn't exist or user doesn't have read access
+        """
+        send_telemetry(
+            "Datasets API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": f"POST /v1/datasets/{dataset_id!s}/lessons",
+                "dataset_id": str(dataset_id),
+                "cognee_version": cognee_version,
+            },
+        )
+
+        return LessonsResponseDTO.model_validate(
+            await datasets.lessons(
+                dataset_id,
+                payload.project_node_sets,
+                query=payload.query,
+                checkout=payload.checkout,
+                git_branch=payload.git_branch,
+                include_failed=payload.include_failed,
+                projects=payload.projects,
+                only_unstamped_from_other_projects=payload.only_unstamped_from_other_projects,
+                file=payload.file,
+                max_distance=payload.max_distance,
+                limit=payload.limit,
+                user=user,
+            )
+        )
+
+    @router.post(
+        "/{dataset_id}/lessons/use",
+        response_model=LessonUseResponseDTO,
+        responses={403: {"model": ErrorResponseDTO}},
+    )
+    async def increase_dataset_lesson_use(
+        payload: LessonUsePayloadDTO,
+        dataset_id: UUID = PathParam(
+            description="Dataset UUID, the id field from GET /api/v1/datasets (not the name)",
+            examples=["b8a7c3de-4f5a-4b6c-8d9e-0f1a2b3c4d5e"],
+        ),
+        user: User = Depends(get_authenticated_user),
+    ):
+        """
+        Add one use to each named coding lesson of a dataset.
+
+        A client calls it when it showed the lessons to its agent.
+        `POST /{dataset_id}/lessons` returns a project's lessons most used first.
+
+        ## Path Parameters
+        - **dataset_id** (UUID): The unique identifier of the dataset
+
+        ## Request Parameters
+        - **lessonIds** (List[UUID]): The `dataId` of each lesson that was used.
+
+        ## Response
+        - **increased**: the ids whose count went up by one
+        - **unknown**: the ids that are not lessons of the dataset
+
+        ## Error Codes
+        - **403 Forbidden**: Dataset doesn't exist or user doesn't have write access
+        """
+        send_telemetry(
+            "Datasets API Endpoint Invoked",
+            user,
+            additional_properties={
+                "endpoint": f"POST /v1/datasets/{dataset_id!s}/lessons/use",
+                "dataset_id": str(dataset_id),
+                "cognee_version": cognee_version,
+            },
+        )
+
+        return LessonUseResponseDTO.model_validate(
+            await datasets.increase_lesson_use(dataset_id, payload.lesson_ids, user=user)
+        )
+
     @router.get(
         "/status",
         response_model=dict[str, PipelineRunStatus] | dict[str, dict[str, PipelineRunStatus]],
@@ -881,8 +1195,10 @@ def get_datasets_router() -> APIRouter:
           - If omitted, defaults to **cognify_pipeline** (backward-compatible behavior)
           - If one pipeline is provided, response is a flat map
           - If multiple pipelines are provided, response is nested per dataset and pipeline
-          - **Available options: add_pipeline, indexing_pipeline, cognify_pipeline,
-            code_graph_pipeline**
+          - **Available options: add_pipeline, indexing_pipeline, cognify_pipeline**
+            (code repositories are built under cognify_pipeline)
+          - **code_graph_pipeline** is a deprecated alias of cognify_pipeline: it
+            reports that pipeline's run, keyed as requested
           - Note: a background code ingest creates its pipeline run only once the
             repository is cloned — a dataset missing from the response means the run
             has not started yet, not that it failed
@@ -960,9 +1276,9 @@ def get_datasets_router() -> APIRouter:
         ## Query Parameters
         - **dataset** (List[UUID]): Dataset UUIDs to check (from GET /api/v1/datasets). Omit to get
           status for all datasets you can read.
-        - **pipeline** (List[str]): Pipeline names to check: 'add_pipeline', 'indexing_pipeline',
-          'cognify_pipeline', or 'code_graph_pipeline' (code ingestion via remember
-          content_type='code'). Omit to default to cognify_pipeline.
+        - **pipeline** (List[str]): Pipeline names to check: 'add_pipeline', 'indexing_pipeline'
+          or 'cognify_pipeline' (code repositories are built under it). Omit to default to
+          cognify_pipeline. `code_graph_pipeline` is a deprecated alias of cognify_pipeline.
 
         ## Response
         - Single pipeline (default): {dataset_id: {status, progress}}
@@ -1258,13 +1574,14 @@ def get_datasets_router() -> APIRouter:
                             break
                         yield chunk
 
+            encoded_name = quote(download_name, safe="")
             return StreamingResponse(
                 file_iterator(),
                 media_type=media_type,
-                headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
             )
 
-        if parsed_uri.scheme == "s3":
+        if is_remote_path(raw_location):
             return stream_through_storage(Path(parsed_uri.path).name or data.name)
 
         if parsed_uri.scheme in ("file", "") or (
@@ -1409,7 +1726,8 @@ def get_datasets_router() -> APIRouter:
             "cognify_pipeline",
             description=(
                 "Pipeline whose per-item completion to count: 'cognify_pipeline'"
-                " (default), 'add_pipeline', 'indexing_pipeline', or 'code_graph_pipeline'."
+                " (default), 'add_pipeline' or 'indexing_pipeline'. 'code_graph_pipeline'"
+                " is a deprecated alias of cognify_pipeline."
             ),
             examples=["cognify_pipeline"],
         ),
@@ -1471,7 +1789,13 @@ def get_datasets_router() -> APIRouter:
             )
 
         try:
-            return await get_dataset_processing_status(dataset[0].id, pipeline_name=pipeline)
+            resolved = status_pipeline_name(pipeline)
+            # A repository built before SDK-793 is stamped under the old name only.
+            return await get_dataset_processing_status(
+                dataset[0].id,
+                pipeline_name=resolved,
+                legacy_pipeline_name=pipeline if resolved != pipeline else None,
+            )
         except CogneeApiError:
             raise
         except Exception:

@@ -1,8 +1,9 @@
 """Shared tenacity retry policy for embedding calls.
 
 The mirror of ``cognee.infrastructure.llm.retry_config`` for the embedding side:
-each engine keeps its own terminal error classes at the decorator, while the one
-rule every engine needs -- a spend cap cannot clear by retrying -- lives here.
+each engine keeps its own terminal error classes at the decorator, while the rules
+every engine needs -- a spend cap cannot clear by retrying, and when to stop
+retrying -- live here.
 
 Budget exhaustion cannot be recognised by exception class:
 
@@ -32,42 +33,31 @@ looks one ``__context__`` step down at each link, which covers exactly that shap
 import math
 import os
 
-from tenacity import retry_if_exception
+import httpx
+from tenacity import retry_if_exception, stop_after_attempt, stop_after_delay
 
 from cognee.infrastructure.llm.exceptions import (
     LLMPaymentRequiredError,
     is_budget_exhausted_error,
 )
 
-# Reserve a whole HTTP attempt before retrying inside the existing 128s window.
-# With the default timeout, an unresponsive endpoint gets two attempts (~123s),
-# never a third paid request starting near the deadline. The initial attempt
-# always honors a user's longer timeout. Local rate-limiter queueing is outside
-# the HTTP timeout and can still extend total wall time.
-EMBEDDING_ATTEMPT_TIMEOUT = 60.0
-EMBEDDING_RETRY_WINDOW = 128.0
+# LiteLLM can queue requests behind 500 connections per host. The pool wait
+# gets the full deadline. Three silent reads plus backoff take about
+# 187 s when there is no queue and the connections open promptly.
+EMBEDDING_ATTEMPT_DEADLINE_SECONDS = 600.0
 
 
-def stop_before_embedding_attempt(retry_state) -> bool:
-    """Do not start a retry whose complete HTTP deadline cannot fit."""
-    engine = retry_state.args[0]
-    return (
-        retry_state.seconds_since_start + retry_state.upcoming_sleep + engine.attempt_timeout
-        > EMBEDDING_RETRY_WINDOW
-    )
-
-
-def get_embedding_attempt_timeout() -> float:
-    """Read the per-request deadline when an engine is created; reject unbounded values."""
+def get_embedding_http_timeout() -> httpx.Timeout:
+    """Allow a full attempt to acquire a connection, then time out stalled I/O."""
     try:
-        timeout = float(os.getenv("EMBEDDING_ATTEMPT_TIMEOUT", str(EMBEDDING_ATTEMPT_TIMEOUT)))
+        timeout = float(os.getenv("EMBEDDING_ATTEMPT_TIMEOUT", "60"))
     except ValueError as error:
         raise ValueError(
             "EMBEDDING_ATTEMPT_TIMEOUT must be a finite positive number of seconds"
         ) from error
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("EMBEDDING_ATTEMPT_TIMEOUT must be a finite positive number of seconds")
-    return timeout
+    return httpx.Timeout(timeout, pool=EMBEDDING_ATTEMPT_DEADLINE_SECONDS)
 
 
 def is_missing_package_error(error: BaseException) -> bool:
@@ -104,3 +94,14 @@ def embedding_retry_condition(*terminal_types: type[BaseException]) -> retry_if_
         return not (is_budget_exhausted_error(error) or is_missing_package_error(error))
 
     return retry_if_exception(should_retry)
+
+
+EMBEDDING_MIN_RETRY_ATTEMPTS = 3
+EMBEDDING_MIN_RETRY_SECONDS = 128
+
+# Stop retrying only once BOTH floors are met. The wait for a request slot or a rate
+# token happens inside the retried call, so a time floor alone would leave a request
+# that queued past it with a single attempt.
+embedding_retry_stop_condition = stop_after_attempt(
+    EMBEDDING_MIN_RETRY_ATTEMPTS
+) & stop_after_delay(EMBEDDING_MIN_RETRY_SECONDS)

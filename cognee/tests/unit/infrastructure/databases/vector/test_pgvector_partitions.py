@@ -36,12 +36,12 @@ def test_a_partitioned_collection_is_listed_as_its_parent_table_only():
     assert "NOT c.relispartition" in _VECTOR_COLLECTIONS_SQL
 
 
-def test_collections_are_one_table_unless_the_setting_says_otherwise(monkeypatch):
+def test_collections_get_16_partitions_unless_the_setting_says_otherwise(monkeypatch):
     monkeypatch.delenv("PGVECTOR_COLLECTION_PARTITIONS", raising=False)
-    assert VectorConfig().pgvector_collection_partitions == 1
-
-    monkeypatch.setenv("PGVECTOR_COLLECTION_PARTITIONS", "16")
     assert VectorConfig().pgvector_collection_partitions == 16
+
+    monkeypatch.setenv("PGVECTOR_COLLECTION_PARTITIONS", "1")
+    assert VectorConfig().pgvector_collection_partitions == 1
 
 
 @pytest.mark.parametrize("value", ["0", "-4", "many"])

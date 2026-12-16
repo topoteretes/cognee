@@ -10,6 +10,7 @@ from cognee.modules.users.exceptions.exceptions import UserNotFoundError
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.session_id import normalize_session_id, require_session_id
 
 logger = get_logger("session_api_sdk")
 
@@ -84,7 +85,8 @@ async def get_session(
     session.
 
     Args:
-        session_id: Session to read; see above for ``None``.
+        session_id: Session to read; see above for ``None``. An empty or blank value
+            means the same as ``None``; surrounding spaces are removed.
         last_n: If set, return only the latest N entries; otherwise all of them.
         user: User that owns the session. If None, uses session/context user or default user.
 
@@ -92,6 +94,7 @@ async def get_session(
         The session's entries. Empty when the session has no entries or
         caching is disabled. Entries that fail validation are skipped with a warning.
     """
+    session_id = normalize_session_id(session_id)
     resolved_user = await _resolve_user(user)
     user_id = str(resolved_user.id)
 
@@ -145,7 +148,8 @@ async def add_feedback(
     next message.
 
     Args:
-        session_id: Session identifier.
+        session_id: Session identifier; surrounding spaces are removed, and a blank
+            one is refused.
         qa_id: QA entry identifier, as returned in ``get_session`` entries.
         feedback_text: Optional free-text feedback.
         feedback_score: Optional rating from 1 (worst) to 5 (best).
@@ -157,6 +161,7 @@ async def add_feedback(
         caching is disabled. Any other failure (unreachable cache, misconfigured
         backend, invalid parameters) raises instead of being reported as False.
     """
+    session_id = require_session_id(session_id)
     resolved_user = await _resolve_user(user)
     user_id = str(resolved_user.id)
 
@@ -182,7 +187,8 @@ async def delete_feedback(
     are not reverted.
 
     Args:
-        session_id: Session identifier.
+        session_id: Session identifier; surrounding spaces are removed, and a blank
+            one is refused.
         qa_id: QA entry identifier to clear feedback for.
         user: User that owns the session. If None, uses session/context user or default user.
 
@@ -191,6 +197,7 @@ async def delete_feedback(
         caching is disabled. Any other failure (unreachable cache, misconfigured
         backend, invalid parameters) raises instead of being reported as False.
     """
+    session_id = require_session_id(session_id)
     resolved_user = await _resolve_user(user)
     user_id = str(resolved_user.id)
 
@@ -215,7 +222,8 @@ async def delete_session(session_id: str, user: User | None = None) -> bool:
     documents and stay; remove them with ``forget(data_id=...)``.
 
     Args:
-        session_id: The session to delete. Required: there is no default.
+        session_id: The session to delete. Required: there is no default, so a blank
+            one is refused; surrounding spaces are removed.
         user: User that owns the session. If None, uses session/context user or default user.
 
     Returns:
@@ -227,5 +235,6 @@ async def delete_session(session_id: str, user: User | None = None) -> bool:
         delete_session as delete_session_everywhere,
     )
 
+    session_id = require_session_id(session_id)
     resolved_user = await _resolve_user(user)
     return await delete_session_everywhere(cast(UUID, resolved_user.id), session_id)

@@ -1,6 +1,6 @@
 """Unit tests for cognee_connector_slack.cognee_host.adapter.SlackIntegration.
 
-Copied from cognee.tests.unit.modules.integrations.test_slack_adapter (cognee dev, 2026-11-12).
+Copied from cognee.tests.unit.modules.integrations.test_slack_adapter (cognee dev, 2026-12-01).
 
 Covers the field-extraction logic that used to live in persistence.py's
 save_installation() — team vs. enterprise (Grid) routing id, secret/metadata
@@ -103,6 +103,14 @@ def test_the_only_write_scope_is_the_one_answers_need():
     scopes = oauth._BOT_SCOPES.split(",")
     assert [scope for scope in scopes if scope.endswith(":write")] == ["chat:write"]
     assert "commands" in scopes and "channels:read" in scopes
+
+
+def test_the_bot_scopes_include_channels_join():
+    """Without channels:join a saved public channel nobody invited the app to is refused
+    with a reconnect message (``join_channels``)."""
+    from cognee_connector_slack.cognee_host import oauth
+
+    assert "channels:join" in oauth._BOT_SCOPES.split(",")
 
 
 @pytest.mark.asyncio

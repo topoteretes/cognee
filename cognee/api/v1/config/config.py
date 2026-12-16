@@ -558,8 +558,13 @@ class config:
             Valid keys include: embedding_provider, embedding_model,
             embedding_dimensions, embedding_endpoint, embedding_api_key,
             embedding_api_version, embedding_max_completion_tokens,
-            embedding_batch_size, embedding_max_concurrent_data_points,
-            embedding_encoding_format, huggingface_tokenizer.
+            embedding_batch_size, embedding_max_concurrent_requests,
+            embedding_rate_limit_enabled, embedding_rate_limit_requests,
+            embedding_rate_limit_interval, embedding_encoding_format,
+            huggingface_tokenizer. embedding_max_concurrent_requests of 0 means no
+            cap; a negative value raises ValueError. The older
+            embedding_max_concurrent_data_points is translated into a request cap
+            unless embedding_max_concurrent_requests is set, now or earlier.
 
         Example
         -------
@@ -571,6 +576,13 @@ class config:
             })
             ```
         """
+        # _update_config skips field validation, so check the cap here: 0 means no cap.
+        if "embedding_max_concurrent_requests" in config_dict:
+            _coerce_int(
+                config_dict["embedding_max_concurrent_requests"],
+                "embedding_max_concurrent_requests",
+                min_value=0,
+            )
         normalized_config = dict(config_dict)
         if "embedding_dimensions" in normalized_config:
             config.set_embedding_dimensions(normalized_config.pop("embedding_dimensions"))

@@ -1,6 +1,6 @@
 """An in-memory Slack Web API, shaped like the methods ``slack_source`` calls.
 
-Copied from cognee.tests.unit.tasks.connectors.fake_slack (cognee dev, 2026-11-12).
+Copied from cognee.tests.unit.tasks.connectors.fake_slack (cognee dev, 2026-12-01).
 
 It follows Slack's documented behaviour where the source depends on it:
 ``conversations.history`` lists top-level messages (and replies also sent to the
@@ -124,8 +124,53 @@ class FakeSlack:
                 "is_mpim": found.get("is_mpim", False),
                 "is_archived": found.get("is_archived", False),
                 "is_ext_shared": found.get("is_ext_shared", False),
+                "is_pending_ext_shared": found.get("is_pending_ext_shared", False),
             }
         }
+
+    def _conversations_list(
+        self,
+        types: str = "public_channel",
+        exclude_archived: str = "false",
+        limit: int = 100,
+        cursor: str = "",
+    ) -> dict[str, Any]:
+        """Channels of the asked types, a page at a time. A private channel is listed only
+        when the app is in it; docs.slack.dev does not say what else decides that."""
+        wanted = types.split(",")
+        listed = [
+            self._conversations_info(channel_id)["channel"]
+            for channel_id, found in self.channels.items()
+            if (
+                "private_channel" in wanted and found["is_member"]
+                if found.get("is_private")
+                else "public_channel" in wanted
+            )
+            and not (exclude_archived == "true" and found.get("is_archived"))
+        ]
+        start = int(cursor or 0)
+        following = start + self.page_limit
+        next_cursor = str(following) if following < len(listed) else ""
+        return {
+            "channels": listed[start:following],
+            "response_metadata": {"next_cursor": next_cursor},
+        }
+
+    def _conversations_join(self, channel: str) -> dict[str, Any]:
+        """As docs.slack.dev describes it: a member gets ``already_in_channel``, an archived
+        or private channel is refused with Slack's code."""
+        found = self.channels.get(channel)
+        if found is None:
+            raise SlackAPIError("conversations.join", "channel_not_found")
+        if found.get("is_archived"):
+            raise SlackAPIError("conversations.join", "is_archived")
+        if found.get("is_private"):
+            raise SlackAPIError("conversations.join", "method_not_supported_for_channel_type")
+        answer: dict[str, Any] = {"channel": {"id": channel, "name": found["name"]}}
+        if found["is_member"]:
+            answer["warning"] = "already_in_channel"
+        found["is_member"] = True
+        return answer
 
     def _conversations_members(self, channel: str, limit: int, cursor: str = "") -> dict:
         members = self.members.get(channel, [])

@@ -25,6 +25,11 @@ class CognifyConfig(BaseSettings):
     # the CLI, the API and cognee's own pipelines (env: DEFAULT_CHUNKER). TextChunker,
     # or a name added with register_chunker() in every process that reads it.
     default_chunker: str = "TextChunker"
+    # Per-document chunkers by the source file's mime type, as a JSON object of mime
+    # type to registered chunker name (env: CHUNKER_BY_TYPE), e.g.
+    # {"text/markdown": "MarkdownChunker"}. Applies only where a call uses the default
+    # chunker; wins over register_chunker(for_types=...) for a type both set.
+    chunker_by_type: str = ""
     # Write chunks (and their documents) to the graph and vector stores right
     # after chunking, before the LLM extraction (env: EARLY_CHUNK_INDEXING).
     # On (default): chunk-based searches answer while entities are still being
@@ -77,6 +82,7 @@ class CognifyConfig(BaseSettings):
             "gliner_inference_threads": self.gliner_inference_threads,
             "summary_method": self.summary_method,
             "default_chunker": self.default_chunker,
+            "chunker_by_type": self.chunker_by_type,
         }
 
 

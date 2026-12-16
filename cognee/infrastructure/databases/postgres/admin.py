@@ -8,16 +8,26 @@ credentials came from.
 """
 
 import json
+import logging
 import os
 import re
 from uuid import UUID
 
 from sqlalchemy import URL, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
 
+from cognee.infrastructure.databases.exceptions.exceptions import (
+    DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
+)
+
+logger = logging.getLogger(__name__)
+
 _MAINTENANCE_DB_NAME = "postgres"
+_confirmed_databases: set[tuple[str, int, str]] = set()
 
 # Advisory locks that make the create helpers atomic across every process in
 # the cluster: a fixed namespace hash plus the hash of the resource being
@@ -172,6 +182,40 @@ async def create_pg_schema_if_not_exists(
         await engine.dispose()
 
 
+async def drop_pg_schema_tables(engine: AsyncEngine, schema: str) -> None:
+    """Drop every table of ``schema``, one transaction per table.
+
+    A drop locks the table, its indexes and its TOAST table until its transaction ends,
+    and a pgvector collection of 16 partitions is 83 such relations. Dropped in one
+    transaction, a dataset's collections can exceed Postgres' lock table
+    (``max_locks_per_transaction`` times ``max_connections``, 6,400 by default): 100
+    collections of 16 partitions failed with "out of shared memory", where 60 passed.
+    A partitioned table goes with its partitions, so only the parent is named.
+
+    The drop is no longer one atomic step: a failure leaves the tables it had not
+    reached, and running it again drops those.
+    """
+    async with engine.connect() as connection:
+        tables = (
+            (
+                await connection.execute(
+                    text(
+                        "SELECT c.relname FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = :schema AND c.relkind IN ('r', 'p') "
+                        "AND NOT c.relispartition"
+                    ),
+                    {"schema": schema},
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for table in tables:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'DROP TABLE IF EXISTS "{schema}"."{table}" CASCADE'))
+
+
 async def drop_pg_schema_if_exists(
     db_name: str,
     schema: str,
@@ -182,17 +226,56 @@ async def drop_pg_schema_if_exists(
 ) -> None:
     """Drop a dataset schema (and everything in it) from ``db_name``.
 
-    ``DROP SCHEMA ... CASCADE`` removes every table/index the dataset created,
-    giving the shared-database handlers an atomic, single-statement cleanup that
-    mirrors ``drop_pg_database_if_exists`` for the database-per-dataset mode.
+    The schema's tables are dropped first, one transaction each (see
+    ``drop_pg_schema_tables``); ``DROP SCHEMA ... CASCADE`` then removes the schema and
+    whatever else the dataset created in it. This is the shared-database handlers'
+    cleanup, as ``drop_pg_database_if_exists`` is the database-per-dataset mode's.
     """
     engine = create_async_engine(
         _build_db_url(db_name, host, port, username, password),
         connect_args=_admin_connect_args(),
     )
     try:
+        await drop_pg_schema_tables(engine, schema)
         async with engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE;'))
+    finally:
+        await engine.dispose()
+
+
+async def ensure_pg_database_exists(
+    db_name: str,
+    host: str,
+    port: int | str,
+    username: str,
+    password: str,
+    *,
+    use_cache: bool = True,
+) -> None:
+    """Confirm registered storage without recreating it or acquiring a DDL lock.
+
+    Successful checks are memoized per process and invalidated by Cognee's drop
+    helper. This is a provisioning preflight, not continuous drift detection:
+    later external deletion is reported by the normal store connection path.
+    Missing storage and connection failures are never cached. Deletion uses
+    ``use_cache=False`` to detect storage removed outside this process.
+    """
+    key = (_direct_host(host), int(port), db_name)
+    if use_cache and key in _confirmed_databases:
+        return
+    _confirmed_databases.discard(key)
+    engine = create_async_engine(
+        _build_maintenance_url(host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        async with engine.connect() as connection:
+            result = await connection.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :db"), {"db": db_name}
+            )
+            if not result.scalar():
+                raise DatasetStorageMissingError()
+        _confirmed_databases.add(key)
     finally:
         await engine.dispose()
 
@@ -232,7 +315,19 @@ async def create_pg_database_if_not_exists(
                 )
                 if result.scalar():
                     return False
-                await connection.execute(CreateDatabase(db_name))
+                try:
+                    await connection.execute(CreateDatabase(db_name))
+                except DBAPIError as error:
+                    # Neon's control-plane quota arrives through asyncpg as XX000
+                    # (HTTP 422 embedded in its message), not a Postgres quota code.
+                    # Match only this observed provider error; auth/network/SQL errors
+                    # retain their original type and are never reported as capacity.
+                    if "databases limit exceeded" in str(error.orig).lower():
+                        logger.warning(
+                            "Database provider refused CREATE DATABASE: database limit exceeded"
+                        )
+                        raise DatasetDatabaseLimitError() from error
+                    raise
                 return True
             finally:
                 await connection.execute(text(_RELEASE_PROVISIONING_LOCK), {"key": db_name})
@@ -258,6 +353,7 @@ async def drop_pg_database_if_exists(
     superuser sessions. If an unpermitted session still uses the database, DROP
     must fail visibly so cleanup can be retried once that session closes.
     """
+    _confirmed_databases.discard((_direct_host(host), int(port), db_name))
     engine = create_async_engine(
         _build_maintenance_url(host, port, username, password),
         connect_args=_admin_connect_args(),
@@ -283,4 +379,8 @@ async def drop_pg_database_if_exists(
         finally:
             await connection.close()
     finally:
-        await engine.dispose()
+        try:
+            await engine.dispose()
+        finally:
+            # A concurrent check can repopulate this while DROP/close awaits.
+            _confirmed_databases.discard((_direct_host(host), int(port), db_name))

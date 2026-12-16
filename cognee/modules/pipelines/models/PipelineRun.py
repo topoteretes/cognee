@@ -28,8 +28,8 @@ class OperationOutcome(str, enum.Enum):
     FAILED = "failed"
     # A terminal row for a call that ran nothing: improve records it when a
     # lost lock claim (or an all-skipped run) means no stage executed, so
-    # readers that gate on "succeeded" — the stage-8 improve watermark —
-    # never treat the no-op as work that happened.
+    # readers of improve rows — the stage watermarks — never treat the
+    # no-op as work that happened.
     NOOP = "noop"
 
 
