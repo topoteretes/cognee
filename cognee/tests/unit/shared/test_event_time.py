@@ -18,6 +18,11 @@ def test_an_offset_time_is_converted_to_utc():
         # 1..9999, which datetime cannot represent.
         "9999-12-31T23:00:00-05:00",
         "0001-01-01T00:30:00+05:00",
+        # Sub-minute offsets overflow/underflow the same way; pin them so a
+        # future refactor that pre-checks whole hours or years cannot quietly
+        # reintroduce the crash for offsets smaller than an hour.
+        "9999-12-31T23:59:59.999999-00:01",
+        "0001-01-01T00:00:00+00:01",
     ],
 )
 def test_a_time_unrepresentable_in_utc_is_refused_as_a_value_error(value):
