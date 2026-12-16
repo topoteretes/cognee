@@ -15,7 +15,6 @@ they ran out, no batch could fill and nothing would ever give one back.
 import asyncio
 import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import aclosing
 from typing import Any
 
 from cognee.pipelines.types import _Drop
@@ -72,34 +71,33 @@ async def bounded_batches(
         held -= count
 
     try:
-        async with aclosing(results):
-            while True:
-                if batch and slots.locked():
-                    yield batch
-                    give_back(len(batch))
-                    batch = []
-
-                await slots.acquire()
-                held += 1
-                try:
-                    result = await anext(results)
-                except StopAsyncIteration:
-                    give_back(1)
-                    break
-                if isinstance(result, _Drop):
-                    give_back(1)
-                    continue
-                batch.append(result)
-                # Only the batch refers to it, so it goes when the batch does.
-                del result
-
-                if len(batch) == batch_size:
-                    yield batch
-                    give_back(len(batch))
-                    batch = []
-
-            if batch:
+        while True:
+            if batch and slots.locked():
                 yield batch
+                give_back(len(batch))
+                batch = []
+
+            await slots.acquire()
+            held += 1
+            try:
+                result = await anext(results)
+            except StopAsyncIteration:
+                give_back(1)
+                break
+            if isinstance(result, _Drop):
+                give_back(1)
+                continue
+            batch.append(result)
+            # Only the batch refers to it, so it goes when the batch does.
+            del result
+
+            if len(batch) == batch_size:
+                yield batch
+                give_back(len(batch))
+                batch = []
+
+        if batch:
+            yield batch
     finally:
         # Also when the reader failed or was cancelled while it had a batch.
         give_back(held)
