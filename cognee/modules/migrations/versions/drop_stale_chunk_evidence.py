@@ -16,7 +16,7 @@ nodes that are gone, and the previous release reads the table without them.
 
 from uuid import UUID
 
-from sqlalchemy import Uuid, column, delete, exists, select, table
+from sqlalchemy import Uuid, and_, column, delete, exists, or_, select, table
 
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.shared.logging_utils import get_logger
@@ -50,45 +50,48 @@ async def migrate(context: MigrationContext) -> None:
     from cognee.infrastructure.databases.relational import get_relational_engine
 
     engine = get_relational_engine()
-    # Read, then close: the graph is checked outside any relational transaction, so
-    # no connection sits idle in one for the length of the graph reads.
-    async with engine.get_async_session() as session:
-        cited = (
-            await session.execute(
-                _scoped(
-                    select(_frozen_evidence.c.dataset_id, _frozen_evidence.c.chunk_id).distinct(),
-                    context.dataset_id,
-                )
-            )
-        ).all()
-
-    chunk_ids = sorted({str(chunk_id) for _, chunk_id in cited})
-    present: set[str] = set()
-    for start in range(0, len(chunk_ids), _FROZEN_BATCH_SIZE):
-        present |= await _present_chunk_ids(
-            context.graph_engine, chunk_ids[start : start + _FROZEN_BATCH_SIZE]
-        )
-
-    missing_by_dataset: dict[UUID, list[UUID]] = {}
-    for dataset_id, chunk_id in cited:
-        if str(chunk_id) not in present:
-            missing_by_dataset.setdefault(dataset_id, []).append(chunk_id)
-    # Deleted per dataset, so each delete scans one dataset's rows of
-    # ix_prov_evidence_source, not the whole table, also when one run covers every dataset.
+    cited = (_frozen_evidence.c.dataset_id, _frozen_evidence.c.chunk_id)
     deleted_rows = 0
-    async with engine.get_async_session() as session:
-        for dataset_id, missing in missing_by_dataset.items():
-            for start in range(0, len(missing), _FROZEN_BATCH_SIZE):
+    last = None
+    # One page of cited (dataset, chunk) pairs at a time, in key order: memory stays one
+    # page, and a page's stale rows are gone before the next is read, so an upgrade
+    # stopped half way keeps what it deleted and a rerun goes on from there.
+    while True:
+        # Read, then close: the graph is checked outside any relational transaction, so
+        # no connection sits idle in one for the length of the graph reads.
+        async with engine.get_async_session() as session:
+            query = _scoped(select(*cited).distinct(), context.dataset_id)
+            if last is not None:
+                query = query.where(
+                    or_(cited[0] > last[0], and_(cited[0] == last[0], cited[1] > last[1]))
+                )
+            page = (await session.execute(query.order_by(*cited).limit(_FROZEN_BATCH_SIZE))).all()
+        if not page:
+            break
+        last = page[-1]
+
+        present = await _present_chunk_ids(
+            context.graph_engine, sorted({str(chunk_id) for _, chunk_id in page})
+        )
+        missing_by_dataset: dict[UUID, list[UUID]] = {}
+        for dataset_id, chunk_id in page:
+            if str(chunk_id) not in present:
+                missing_by_dataset.setdefault(dataset_id, []).append(chunk_id)
+        if not missing_by_dataset:
+            continue
+        # Deleted per dataset, so each delete scans one dataset's rows of
+        # ix_prov_evidence_source, not the whole table, also when one run covers every
+        # dataset.
+        async with engine.get_async_session() as session:
+            for dataset_id, missing in missing_by_dataset.items():
                 result = await session.execute(
                     delete(_frozen_evidence).where(
                         _frozen_evidence.c.dataset_id == dataset_id,
-                        _frozen_evidence.c.chunk_id.in_(
-                            missing[start : start + _FROZEN_BATCH_SIZE]
-                        ),
+                        _frozen_evidence.c.chunk_id.in_(missing),
                     )
                 )
                 deleted_rows += result.rowcount
-        await session.commit()
+            await session.commit()
 
     logger.info(
         "Deleted %d edge-evidence rows citing chunks no longer in the graph (%s)",

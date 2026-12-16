@@ -35,6 +35,7 @@ class _Graph:
         self.fail = fail
         self.reads = []
         self.relational = None
+        self.log = None
 
     async def get_filtered_graph_data(self, attribute_filters, *, include_edges=True):
         if self.fail:
@@ -43,6 +44,8 @@ class _Graph:
         assert self.relational.open_sessions == 0, "graph read inside a relational session"
         ids = attribute_filters[0]["id"]
         self.reads.append(ids)
+        if self.log is not None:
+            self.log.append(f"GRAPH {len(ids)}")
         return [(node_id, {}) for node_id in ids if node_id in self.node_ids], []
 
 
@@ -184,3 +187,18 @@ def test_a_global_run_keeps_the_evidence_of_datasets_with_their_own_graph(monkey
     left = asyncio.run(_run(monkeypatch, rows, _Graph([]), None, isolated_datasets=[isolated]))
 
     assert left == [(isolated, isolated_chunk)]
+
+
+def test_each_page_is_deleted_before_the_next_is_read(monkeypatch):
+    """Memory stays one page, and an upgrade stopped half way keeps what it deleted."""
+    dataset = uuid4()
+    chunks = [uuid4() for _ in range(migration._FROZEN_BATCH_SIZE + 1)]
+    graph = _Graph([])
+    log = []
+    graph.log = log
+
+    left = asyncio.run(_run(monkeypatch, [_row(dataset, c) for c in chunks], graph, dataset, log))
+
+    steps = [entry.split()[0] for entry in log if entry.split()[0] in ("GRAPH", "DELETE")]
+    assert left == []
+    assert steps == ["GRAPH", "DELETE", "GRAPH", "DELETE"]
