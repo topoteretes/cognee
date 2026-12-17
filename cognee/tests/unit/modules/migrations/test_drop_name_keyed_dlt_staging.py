@@ -17,7 +17,7 @@ import sqlite3
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -97,13 +97,10 @@ def _names(folder) -> list[str]:
 
 
 async def _migrate(
-    monkeypatch,
-    datasets: list[tuple[UUID, str]],
-    dataset_id: UUID | None = DATASET,
-    documents: bool = True,
+    monkeypatch, datasets: list[tuple[UUID, str]], dataset_id: UUID | None = DATASET
 ) -> AsyncMock:
     """Run the entry on ``dataset_id`` in a deployment that holds ``datasets``, each of
-    which imported through dlt: documents of a document source, or only databases."""
+    which imported through dlt."""
 
     async def stored(asked: UUID | None) -> list[tuple[UUID, str]]:
         return [dataset for dataset in datasets if asked is None or dataset[0] == asked]
@@ -111,7 +108,7 @@ async def _migrate(
     # The file-layout tests use empty stand-ins for dlt databases. Who owns staging is
     # exercised below with real Data rows and dlt tables.
     async def owners(ids):
-        return {dataset_id: documents for dataset_id in ids}
+        return set(ids)
 
     monkeypatch.setattr(migration, "_dlt_owners", owners)
     read = AsyncMock(side_effect=stored)
@@ -181,29 +178,21 @@ async def test_a_dataset_named_like_a_dataset_id_keeps_its_staging(staging, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", [DATASET, OTHER_DATASET, None])
-async def test_shared_staging_blocks_its_owners_without_changing_any_files(
+async def test_shared_staging_is_left_in_place_and_the_entry_completes(
     staging, monkeypatch, target
 ):
+    """Whose rows shared staging holds is not known. That is logged with the datasets
+    that share it, and it does not stop their writes."""
     pipelines = _names(staging / "pipelines")
-    with pytest.raises(RuntimeError, match="Multiple datasets claim dlt_database_main_dataset"):
-        await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "Main Dataset!")], target)
+    warned = MagicMock()
+    monkeypatch.setattr(migration.logger, "warning", warned)
+
+    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "Main Dataset!")], target)
 
     assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
     assert _names(staging / "pipelines") == pipelines
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("target", [DATASET, OTHER_DATASET, None])
-async def test_shared_staging_of_database_imports_is_left_and_the_entry_completes(
-    staging, monkeypatch, target
-):
-    """A database or CSV import is not compared with staging, so it loses nothing."""
-    pipelines = _names(staging / "pipelines")
-
-    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "Main Dataset!")], target, documents=False)
-
-    assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
-    assert _names(staging / "pipelines") == pipelines
+    (logged,) = warned.call_args_list
+    assert logged.args[1:] == ("dlt_database_main_dataset", f"{DATASET}, {OTHER_DATASET}")
 
 
 @pytest.mark.asyncio
@@ -352,8 +341,7 @@ async def test_on_postgres_shared_staging_is_neither_dropped_nor_renamed(staging
     monkeypatch.setattr(admin, "drop_pg_database_if_exists", drop)
     monkeypatch.setattr(migration, "_staging_database_exists", AsyncMock(return_value=True))
 
-    with pytest.raises(RuntimeError, match="Multiple datasets claim"):
-        await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "main_dataset")])
+    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "main_dataset")])
 
     drop.assert_not_awaited()
     rename.assert_not_awaited()
@@ -730,9 +718,11 @@ async def test_the_owner_receives_staging_whatever_it_holds(dlt_staging, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_shared_staging_fails_only_the_dataset_that_holds_documents(dlt_staging, monkeypatch):
+async def test_staging_two_datasets_imported_into_keeps_its_rows_and_cursors(
+    dlt_staging, monkeypatch
+):
     """One dataset synced a document source and its namesake imported a database into
-    the same staging. Nobody receives it; only the documents depend on it."""
+    the same staging. Both count as its owners, so neither receives it."""
     pipeline = _name_keyed_pipeline("main_dataset", "pages")
     dlt_staging.sync(pipeline, NAME_KEYED[0], named=False)
     path = dlt_staging.root / "databases" / NAME_KEYED[1]
@@ -741,26 +731,13 @@ async def test_shared_staging_fails_only_the_dataset_that_holds_documents(dlt_st
         dlt_staging.root, monkeypatch, [_document(0), _document(1), _manifest(OTHER_DATASET)]
     )
 
-    await migration.migrate(_context(OTHER_DATASET))
-    for target in (DATASET, None):
-        with pytest.raises(RuntimeError, match="Multiple datasets claim .* left in place"):
-            await migration.migrate(_context(target))
+    for target in (OTHER_DATASET, DATASET, None):
+        await migration.migrate(_context(target))
 
     assert _state_rows(path) == before
     assert dlt_staging.staged(NAME_KEYED[0]) == [0, 1]
+    assert not (dlt_staging.root / "databases" / ID_KEYED).exists()
     assert pipeline in _names(dlt_staging.root / "pipelines")
-
-
-@pytest.mark.asyncio
-async def test_database_imports_that_share_staging_fail_no_dataset(staging, monkeypatch):
-    await _records(staging, monkeypatch, [_manifest(DATASET), _manifest(OTHER_DATASET)])
-    pipelines = _names(staging / "pipelines")
-
-    for target in (DATASET, OTHER_DATASET, None):
-        await migration.migrate(_context(target))
-
-    assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
-    assert _names(staging / "pipelines") == pipelines
 
 
 @pytest.mark.asyncio

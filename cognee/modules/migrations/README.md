@@ -62,22 +62,22 @@ doesn't claim it. The one dataset that claims a database receives it as it is:
 the migration doesn't compare the staged rows with the dataset. Unclaimed
 staging stays in place.
 
-If several datasets claim one database, it stays in place too. Database and CSV
-imports lose nothing by that, so the migration logs a warning and completes. For
-a dataset that holds connector documents, Cognee reports a failed migration: its
-next partial sync into empty staging could delete the documents missing from
-that batch.
+If several datasets claim one database, it stays in place too. The migration
+logs a warning that names them and completes, and each of them stages from the
+beginning under its own UUID. Database and CSV imports are not affected. A
+connector's next partial sync can delete the stored documents missing from that
+batch: to keep them, leave that connector paused and separate each owner's data
+and pipeline state under its own dataset UUID before resuming it. Never assign
+the shared database to one owner.
 
 Forgetting a single document leaves its source row in staging. The row moves
 with the database, and a subsequent connector sync can import the forgotten
 document again.
 
-Run `cognee-cli current` to identify the affected datasets. Correct the role or
-connection problem before retrying `cognee-cli upgrade`. For shared staging,
-separate each owner's data and pipeline state under its own dataset UUID before
-resuming syncs. Never assign the shared database to one owner or stamp past a
-failed migration. Verify the revision and a successful incremental sync before
-restarting workers.
+Run `cognee-cli current` to identify the datasets whose migration failed. Correct
+the role or connection problem before retrying `cognee-cli upgrade`. Never stamp
+past a failed migration. Verify the revision and a successful incremental sync
+before restarting workers.
 
 By default, a failed data migration blocks writes to the affected datasets.
 With access control off it blocks all writes. A deployment that exits when

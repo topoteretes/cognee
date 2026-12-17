@@ -22,10 +22,11 @@ a connector dataset. The owner is the one dataset of the name that holds records
 through dlt, and only its migration moves the database, as it is: what the database holds
 is not compared with the dataset. Unclaimed staging stays in place.
 
-Staging several datasets claim stays in place too, with its pipeline directories. A
-database or CSV import loses nothing by that, so the entry logs it and completes. For a
-dataset that holds documents of a document source the entry fails: its next sync into
-empty staging would forget them.
+Staging several datasets claim stays in place too, with its pipeline directories: whose
+rows it holds is not known, and that is no reason to stop the datasets' writes. The entry
+logs which datasets they are and completes. Each of them stages from the beginning under
+its id. A database or CSV import does not notice; a document source's next sync forgets
+the stored documents it does not stage again.
 
 After a hand-over dlt restores state from the database, so its old working directories
 can go. A dataset that has already staged under its id keeps that copy.
@@ -75,10 +76,9 @@ _FROZEN_STATE_TABLE = "_dlt_pipeline_state"
 # the journal of a write that was cut off. They hold rows the file does not hold yet.
 _SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
 _FROZEN_SAFE_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
-# How a record of a database or CSV import is marked: one manifest per source, or one
-# record per row in the releases before manifests. Any other record that names a staged
-# table is a document of a document source.
-_FROZEN_IMPORT_SOURCES = frozenset({"dlt_source", "dlt"})
+# How the manifest of a database or CSV import is marked. Every other record imported
+# through dlt names the staged table it was read from.
+_FROZEN_MANIFEST_SOURCE = "dlt_source"
 # The longest name Postgres gives a database.
 _POSTGRES_MAX_NAME_LENGTH = 63
 
@@ -116,9 +116,8 @@ async def _datasets(dataset_id: UUID | None) -> list[tuple[UUID, str]]:
         return [(row.id, row.name) for row in await session.execute(query)]
 
 
-async def _dlt_owners(dataset_ids: list[UUID]) -> dict[UUID, bool]:
-    """The datasets of ``dataset_ids`` that hold records imported through dlt; for each,
-    whether any of them is a document of a document source.
+async def _dlt_owners(dataset_ids: list[UUID]) -> set[UUID]:
+    """The datasets of ``dataset_ids`` that hold records imported through dlt.
 
     Read from system metadata, which only cognee writes: external metadata is the user's.
     """
@@ -127,7 +126,7 @@ async def _dlt_owners(dataset_ids: list[UUID]) -> dict[UUID, bool]:
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.modules.data.models import Data
 
-    owners: dict[UUID, bool] = {}
+    owners: set[UUID] = set()
     statement = select(Data.dataset_id, Data.system_metadata).where(
         Data.dataset_id.in_(dataset_ids), Data.system_metadata.is_not(None)
     )
@@ -137,10 +136,8 @@ async def _dlt_owners(dataset_ids: list[UUID]) -> dict[UUID, bool]:
                 meta = json.loads(meta)
             if not isinstance(meta, dict) or not meta.get("source"):
                 continue
-            if meta["source"] in _FROZEN_IMPORT_SOURCES:
-                owners.setdefault(dataset_id, False)
-            elif meta.get("table_name"):
-                owners[dataset_id] = True
+            if meta["source"] == _FROZEN_MANIFEST_SOURCE or meta.get("table_name"):
+                owners.add(dataset_id)
     return owners
 
 
@@ -542,22 +539,15 @@ async def migrate(context: MigrationContext) -> None:
             if context.dataset_id is not None and context.dataset_id not in owners:
                 continue
             if len(owners) > 1:
-                # Whose rows these are is not known, so the staging stays. Only a dataset
-                # that holds documents has something to lose by that (module docstring).
-                holds_documents = (
-                    any(owners.values())
-                    if context.dataset_id is None
-                    else owners[context.dataset_id]
-                )
-                if holds_documents:
-                    raise RuntimeError(
-                        f"Multiple datasets claim {db_name}. Staging was left in place. "
-                        "Resolve ownership before retrying cognee-cli upgrade."
-                    )
+                # Whose rows these are is not known, so nobody receives the staging.
                 logger.warning(
-                    "Multiple datasets claim %s and none of them through a document source. "
-                    "Leaving the staging and pipelines in place.",
+                    "Several datasets of one name imported into the dlt staging %s, so none "
+                    "of them receives it and it is left in place with its pipelines: %s. "
+                    "Each stages from the beginning under its id. Database and CSV imports "
+                    "are not affected. A document source's next sync forgets the stored "
+                    "documents it does not import again.",
                     db_name,
+                    ", ".join(sorted(str(dataset_id) for dataset_id in owners)),
                 )
                 continue
             dataset_id = next(iter(owners))
