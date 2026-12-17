@@ -74,6 +74,8 @@ _LAYOUT_TABLES = text("""
     WHERE n.nspname = current_schema() AND c.relname IN ('graph_node', 'kg_current_layout')
 """)
 _MARK_CURRENT_LAYOUT = text("CREATE TABLE IF NOT EXISTS kg_current_layout ()")
+# The names ``_LAYOUT_TABLES`` asks for.
+_LAYOUT_TABLE_NAMES = frozenset({"graph_node", "kg_current_layout"})
 
 
 async def _require_schema(connection: AsyncConnection, schema: str) -> None:
@@ -86,10 +88,11 @@ async def _require_schema(connection: AsyncConnection, schema: str) -> None:
         )
 
 
-def _graph_tables_exist(connection: Connection) -> bool:
-    """Whether the connection's schema holds every graph table, so none is to be created."""
+def _graph_is_set_up(connection: Connection) -> bool:
+    """Whether the connection's schema holds every graph table and one that tells its
+    layout (``_LAYOUT_TABLES``), so ``initialize`` has nothing to create."""
     existing = set(inspect(connection).get_table_names())
-    return existing.issuperset(_meta.tables)
+    return existing.issuperset(_meta.tables) and not existing.isdisjoint(_LAYOUT_TABLE_NAMES)
 
 
 class NodeType(NamedTuple):
@@ -778,18 +781,18 @@ class PostgresDemoAdapter(GraphDBInterface):
             async with self.engine.begin() as connection:
                 if self.schema:
                     await _require_schema(connection, self.schema)
-                if not await connection.run_sync(_graph_tables_exist):
-                    # checkfirst is not race-free across processes, which each hold their
-                    # own adapter: two that both find a table missing collide on the
-                    # catalog's unique indexes. Locked only here, so opening a graph that
-                    # is set up takes no lock. Keyed by what holds the tables: the
-                    # dataset schema, or else the database.
+                if not await connection.run_sync(_graph_is_set_up):
+                    # Neither checkfirst nor IF NOT EXISTS is race-free across processes,
+                    # which each hold their own adapter: two that both find a table
+                    # missing collide on the catalog's unique indexes. Locked only here,
+                    # so opening a graph that is set up takes no lock. Keyed by what
+                    # holds the tables: the dataset schema, or else the database.
                     await lock_provisioning(connection, self.schema or self.engine.url.database)
                     await connection.run_sync(_meta.create_all, checkfirst=True)
-                # Neither the previous layout's tables nor the mark: a schema this adapter
-                # is the first to open.
-                if not (await connection.execute(_LAYOUT_TABLES)).scalars().all():
-                    await connection.execute(_MARK_CURRENT_LAYOUT)
+                    # Neither the previous layout's tables nor the mark: a schema this
+                    # adapter is the first to open.
+                    if not (await connection.execute(_LAYOUT_TABLES)).scalars().all():
+                        await connection.execute(_MARK_CURRENT_LAYOUT)
             self._initialized = True
 
     async def _require_current_layout(self, session: AsyncSession) -> None:

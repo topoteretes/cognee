@@ -202,9 +202,15 @@ async def test_concurrent_pgvector_dataset_create_installs_the_extension_once(mo
         await vector_engine_cache.aevict_for_database(str(dataset_id))
 
 
+@pytest.mark.parametrize("start", ["database", "schema", "unmarked"])
 @pytest.mark.asyncio
-async def test_concurrent_graph_initialize_creates_the_tables_once():
-    """Two processes that first use a dataset each create its graph tables (CLO-1799)."""
+async def test_concurrent_graph_initialize_sets_the_graph_up_once(start):
+    """Two processes that open a dataset's graph each create what it is missing (CLO-1799).
+
+    ``database`` and ``schema`` start with no tables, in the dataset's own database or
+    in its schema of a shared one. ``unmarked`` holds the graph tables without the
+    layout mark, which is then the one thing left to create.
+    """
     if not await _postgres_reachable():
         pytest.skip("Postgres not reachable")
 
@@ -212,25 +218,46 @@ async def test_concurrent_graph_initialize_creates_the_tables_once():
 
     d = _db()
     creds = {k: d[k] for k in ("host", "port", "username", "password")}
-    db_name = f"clo1799_{uuid.uuid4().hex[:12]}"
-    await create_pg_database_if_not_exists(db_name, **creds)
-    # One adapter per caller, as in separate processes: an adapter's own lock only
-    # serializes the callers that share it.
-    adapters = [PostgresDemoAdapter(_url(db_name)) for _ in range(CONCURRENCY)]
+    name = f"clo1799_{uuid.uuid4().hex[:12]}"
+    if start == "schema":
+        database, schema = d["name"], f"ds_{name}"
+        await create_pg_schema_if_not_exists(database, schema, **creds)
+    else:
+        database, schema = name, ""
+        await create_pg_database_if_not_exists(database, **creds)
+    adapters = []
+
+    def new_adapter() -> PostgresDemoAdapter:
+        # One adapter per caller, as in separate processes: an adapter's own lock only
+        # serializes the callers that share it.
+        adapters.append(PostgresDemoAdapter(_url(database), schema=schema))
+        return adapters[-1]
 
     try:
-        await asyncio.gather(*(adapter.initialize() for adapter in adapters))
+        if start == "unmarked":
+            first = new_adapter()
+            await first.initialize()
+            async with first.engine.begin() as connection:
+                await connection.execute(text("DROP TABLE kg_current_layout"))
+
+        await asyncio.gather(*(new_adapter().initialize() for _ in range(CONCURRENCY)))
 
         assert (
             await _count(
-                db_name, "SELECT count(*) FROM pg_class WHERE relname = 'kg_current_layout'"
+                database,
+                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE c.relname = 'kg_current_layout' AND n.nspname = :schema",
+                schema=schema or "public",
             )
             == 1
         )
     finally:
         for adapter in adapters:
             await adapter.close()
-        await drop_pg_database_if_exists(db_name, **creds)
+        if start == "schema":
+            await drop_pg_schema_if_exists(database, schema, **creds)
+        else:
+            await drop_pg_database_if_exists(database, **creds)
 
 
 @pytest.mark.asyncio
