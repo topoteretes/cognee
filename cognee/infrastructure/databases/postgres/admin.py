@@ -182,6 +182,30 @@ async def create_pg_schema_if_not_exists(
         await engine.dispose()
 
 
+async def create_pg_vector_extension_if_not_exists(
+    db_name: str,
+    host: str,
+    port: int | str,
+    username: str,
+    password: str,
+) -> None:
+    """Install the pgvector extension in ``db_name`` if it is not installed yet.
+
+    Safe to call concurrently: serialized on the provisioning lock of ``db_name``,
+    like ``create_pg_schema_if_not_exists``, since IF NOT EXISTS is not race-free.
+    """
+    engine = create_async_engine(
+        _build_db_url(db_name, host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(_ACQUIRE_PROVISIONING_XACT_LOCK), {"key": db_name})
+            await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
+    finally:
+        await engine.dispose()
+
+
 async def drop_pg_schema_tables(engine: AsyncEngine, schema: str) -> None:
     """Drop every table of ``schema``, one transaction per table.
 

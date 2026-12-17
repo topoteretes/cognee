@@ -1,17 +1,13 @@
 from uuid import UUID
 
-from sqlalchemy import text
-
 from cognee.infrastructure.databases.dataset_database_handler import DatasetDatabaseHandlerInterface
 from cognee.infrastructure.databases.postgres import (
     create_pg_database_if_not_exists,
+    create_pg_vector_extension_if_not_exists,
     drop_pg_database_if_exists,
 )
 from cognee.infrastructure.databases.vector import get_vectordb_config
-from cognee.infrastructure.databases.vector.create_vector_engine import (
-    create_vector_engine,
-    vector_engine_cache,
-)
+from cognee.infrastructure.databases.vector.create_vector_engine import vector_engine_cache
 from cognee.modules.users.models import DatasetDatabase, User
 
 
@@ -38,20 +34,13 @@ class PGVectorDatasetDatabaseHandler(DatasetDatabaseHandlerInterface):
             username=vector_config.vector_db_username,
             password=vector_config.vector_db_password,
         )
-
-        new_vector_engine = create_vector_engine(
-            vector_db_provider=vector_config.vector_db_provider,
-            vector_db_url=vector_config.vector_db_url,
-            vector_db_name=vector_db_name,
-            vector_db_port=vector_config.vector_db_port,
-            vector_db_key="",
-            vector_db_username=vector_config.vector_db_username,
-            vector_db_password=vector_config.vector_db_password,
-            vector_db_host=vector_config.vector_db_host,
-            vector_dataset_database_handler="pgvector",
+        await create_pg_vector_extension_if_not_exists(
+            vector_db_name,
+            host=vector_config.vector_db_host,
+            port=vector_config.vector_db_port,
+            username=vector_config.vector_db_username,
+            password=vector_config.vector_db_password,
         )
-        async with new_vector_engine.engine.begin() as connection:
-            await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
 
         return {
             "vector_database_provider": vector_config.vector_db_provider,
