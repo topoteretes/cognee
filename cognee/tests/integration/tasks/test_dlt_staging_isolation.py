@@ -107,11 +107,7 @@ async def test_the_migration_drops_the_name_keyed_postgres_staging_of_a_dataset_
     monkeypatch.setattr(
         migration, "_datasets", AsyncMock(return_value=[(dataset_id, f"legacy_{suffix}")])
     )
-    monkeypatch.setattr(
-        migration,
-        "_staging_claims",
-        AsyncMock(return_value={dataset_id: migration._StagingClaim()}),
-    )
+    monkeypatch.setattr(migration, "_dlt_owners", AsyncMock(return_value={dataset_id: True}))
     # Staged for dataset ids no dataset row exists for.
     monkeypatch.setattr("cognee.tasks.ingestion.ingest_dlt_source._require_dataset", AsyncMock())
 

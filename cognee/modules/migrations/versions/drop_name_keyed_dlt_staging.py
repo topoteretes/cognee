@@ -18,9 +18,14 @@ global mode), when its stored dlt records identify it as the sole owner:
   file and the dataset files dlt attached to it.
 
 A name match alone establishes no ownership. A plain-text dataset can share a name with
-a connector dataset. Only the owner's migration moves the database. Unclaimed staging
-stays in place. Multiple claimants or inconsistent staged rows stop the migration before
-changing the database or removing the pipeline directories.
+a connector dataset. The owner is the one dataset of the name that holds records imported
+through dlt, and only its migration moves the database, as it is: what the database holds
+is not compared with the dataset. Unclaimed staging stays in place.
+
+Staging several datasets claim stays in place too, with its pipeline directories. A
+database or CSV import loses nothing by that, so the entry logs it and completes. For a
+dataset that holds documents of a document source the entry fails: its next sync into
+empty staging would forget them.
 
 After a hand-over dlt restores state from the database, so its old working directories
 can go. A dataset that has already staged under its id keeps that copy.
@@ -49,8 +54,6 @@ import re
 import shutil
 import sqlite3
 import zlib
-from collections import Counter, defaultdict
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -72,6 +75,12 @@ _FROZEN_STATE_TABLE = "_dlt_pipeline_state"
 # the journal of a write that was cut off. They hold rows the file does not hold yet.
 _SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
 _FROZEN_SAFE_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+# How a record of a database or CSV import is marked: one manifest per source, or one
+# record per row in the releases before manifests. Any other record that names a staged
+# table is a document of a document source.
+_FROZEN_IMPORT_SOURCES = frozenset({"dlt_source", "dlt"})
+# The longest name Postgres gives a database.
+_POSTGRES_MAX_NAME_LENGTH = 63
 
 
 def _frozen_safe_ident(dataset_name: str) -> str | None:
@@ -107,25 +116,18 @@ async def _datasets(dataset_id: UUID | None) -> list[tuple[UUID, str]]:
         return [(row.id, row.name) for row in await session.execute(query)]
 
 
-@dataclass
-class _StagingClaim:
-    """The tables and document keys recorded by one dataset's successful imports."""
+async def _dlt_owners(dataset_ids: list[UUID]) -> dict[UUID, bool]:
+    """The datasets of ``dataset_ids`` that hold records imported through dlt; for each,
+    whether any of them is a document of a document source.
 
-    documents: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
-    databases: set[str] = field(default_factory=set)
-    # A manifest records a single total across its tables. Older imports
-    # stored one Data record per row, so each table has its own count.
-    row_counts: Counter[tuple[str, ...]] = field(default_factory=Counter)
-
-
-async def _staging_claims(dataset_ids: list[UUID]) -> dict[UUID, _StagingClaim]:
-    """Only system metadata is authoritative. External metadata is user-writable."""
+    Read from system metadata, which only cognee writes: external metadata is the user's.
+    """
     from sqlalchemy import select
 
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.modules.data.models import Data
 
-    claims: dict[UUID, _StagingClaim] = defaultdict(_StagingClaim)
+    owners: dict[UUID, bool] = {}
     statement = select(Data.dataset_id, Data.system_metadata).where(
         Data.dataset_id.in_(dataset_ids), Data.system_metadata.is_not(None)
     )
@@ -135,135 +137,11 @@ async def _staging_claims(dataset_ids: list[UUID]) -> dict[UUID, _StagingClaim]:
                 meta = json.loads(meta)
             if not isinstance(meta, dict) or not meta.get("source"):
                 continue
-            table = meta.get("table_name")
-            if meta["source"] == "dlt_source":
-                # A relational source stores one manifest for all its tables.
-                claims[dataset_id].row_counts[tuple(meta["tables"])] += meta["row_count"]
-                claims[dataset_id].databases.add(meta["dlt_db_name"])
-            elif meta["source"] == "dlt":
-                claims[dataset_id].row_counts[(meta["table_name"],)] += 1
-            elif table:
-                claims[dataset_id].documents[table][meta.get("external_id")] += 1
-    return claims
-
-
-async def _verify_staging(
-    config: Any, db_name: str, safe_name: str, dataset_id: UUID, claim: _StagingClaim
-) -> None:
-    """Check the live tables before changing a cursor. Stale staging can outlive its owner.
-
-    The staging schema dlt uses during a merge is a transient copy of the last batch.
-    Only the destination tables represent the complete corpus. PostgreSQL Data rows
-    carry schema-qualified names, SQLite rows carry bare table names.
-    """
-    from sqlalchemy import column, func, inspect, null, select, text
-    from sqlalchemy import table as sql_table
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    if claim.databases - {db_name}:
-        raise RuntimeError(
-            f"Manifest database disagrees with {db_name}. Staging was left in place."
-        )
-    datasets = _staging_dataset_names(safe_name)
-    seen = set()
-    manifest_tables = {name for tables in claim.row_counts for name in tables}
-    counts = {}
-
-    async def check_table(connection, table: str, schema: str | None = None) -> None:
-        name = f"{schema}.{table}" if schema else table
-        if name in seen or (name not in claim.documents and name not in manifest_tables):
-            raise RuntimeError(f"Unclaimed table in {db_name}. Staging was left in place.")
-        seen.add(name)
-        staged = sql_table(table, column("id"), column("_dlt_load_id"), schema=schema)
-        if name in manifest_tables:
-            counts[name] = await connection.scalar(select(func.count()).select_from(staged))
-        if name in claim.documents:
-            # forget(data_id=...) removes a Data row but leaves the source row.
-            # A surviving sibling from that same load identifies its owner. A
-            # different load may belong to a deleted namesake, so never assume it.
-            # Some document tables have no id or load column. They must match
-            # exactly, since a missing identifier cannot establish ownership.
-            columns = await connection.run_sync(
-                lambda conn: {c["name"] for c in inspect(conn).get_columns(table, schema=schema)}
-            )
-            keys = select(
-                staged.c.id if "id" in columns else null(),
-                staged.c["_dlt_load_id"] if "_dlt_load_id" in columns else null(),
-            ).select_from(staged)
-            remaining = claim.documents[name]
-            matched_loads, extra_loads = set(), set()
-            async for key, load in await connection.stream(keys):
-                external_id = str(key) if key else None
-                if remaining[external_id]:
-                    remaining[external_id] -= 1
-                    if external_id is not None and load is not None:
-                        matched_loads.add(load)
-                else:
-                    extra_loads.add(load)
-            if any(remaining.values()):
-                raise RuntimeError(
-                    f"Stored documents are missing from {db_name}, table {name}. "
-                    "Staging was left in place."
-                )
-            if not extra_loads <= matched_loads:
-                raise RuntimeError(
-                    f"Unclaimed document load in {db_name}, table {name}. "
-                    "Staging was left in place."
-                )
-
-    if config.db_provider == "postgres":
-        from cognee.infrastructure.databases.postgres.admin import create_pg_database_engine
-
-        engine = create_pg_database_engine(
-            db_name, config.db_host, config.db_port, config.db_username, config.db_password
-        )
-        try:
-            async with engine.connect() as connection:
-                tables = await connection.execute(
-                    text(
-                        "SELECT table_schema, table_name FROM information_schema.tables "
-                        "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') "
-                        "AND table_type = 'BASE TABLE'"
-                    )
-                )
-                transient = {f"{dataset}_staging" for dataset in datasets}
-                for schema, table in tables:
-                    if not table.startswith("_dlt_") and schema not in transient:
-                        await check_table(connection, table, schema)
-        finally:
-            await engine.dispose()
-    else:
-        # A retry can find an attached file already renamed, with the base file still
-        # under the old name. Inspect that file too.
-        for dataset in datasets:
-            path = Path(config.db_path, f"{db_name}__{dataset}")
-            if not path.is_file():
-                path = Path(
-                    config.db_path, f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}__{dataset}"
-                )
-            if not path.is_file():
-                continue
-            engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
-            try:
-                async with engine.connect() as connection:
-                    tables = await connection.scalars(
-                        text("SELECT name FROM sqlite_master WHERE type='table'")
-                    )
-                    for table in tables:
-                        if not table.startswith(("_dlt_", "sqlite_")):
-                            await check_table(connection, table)
-            finally:
-                await engine.dispose()
-
-    if seen != claim.documents.keys() | manifest_tables:
-        raise RuntimeError(f"Missing imported tables in {db_name}. Staging was left in place.")
-    for tables, expected in claim.row_counts.items():
-        actual = sum(counts[name] for name in tables)
-        if actual != expected:
-            raise RuntimeError(
-                f"Manifest row count disagrees in {db_name} for {tables}. "
-                f"Expected {expected} rows, found {actual}. Staging was left in place."
-            )
+            if meta["source"] in _FROZEN_IMPORT_SOURCES:
+                owners.setdefault(dataset_id, False)
+            elif meta.get("table_name"):
+                owners[dataset_id] = True
+    return owners
 
 
 async def _staging_database_exists(db_name: str) -> bool:
@@ -280,6 +158,10 @@ async def _staging_database_exists(db_name: str) -> bool:
 
     from cognee.infrastructure.databases.relational import get_relational_engine
 
+    # Postgres refuses to look a longer name up, and those releases refused to create a
+    # database under one, so there is no staging of that name.
+    if len(db_name) > _POSTGRES_MAX_NAME_LENGTH:
+        return False
     async with get_relational_engine().engine.connect() as connection:
         return bool(
             await connection.scalar(
@@ -649,26 +531,39 @@ async def migrate(context: MigrationContext) -> None:
                 for dataset_id, name in every_dataset
                 if _frozen_safe_ident(name) == safe_name
             }
-            claims = await _staging_claims(list(sharing))
-            if not claims:
+            owners = await _dlt_owners(list(sharing))
+            if not owners:
                 logger.warning(
                     "No dataset claims %s. Leaving the staging and pipelines in place.", db_name
                 )
                 continue
             # The runner visits every dataset independently. A plain-text namesake
             # must neither move nor clean up the owner's staging, in either order.
-            if context.dataset_id is not None and context.dataset_id not in claims:
+            if context.dataset_id is not None and context.dataset_id not in owners:
                 continue
-            if len(claims) != 1:
-                raise RuntimeError(
-                    f"Multiple datasets claim {db_name}. Staging was left in place. "
-                    "Resolve ownership before retrying cognee-cli upgrade."
+            if len(owners) > 1:
+                # Whose rows these are is not known, so the staging stays. Only a dataset
+                # that holds documents has something to lose by that (module docstring).
+                holds_documents = (
+                    any(owners.values())
+                    if context.dataset_id is None
+                    else owners[context.dataset_id]
                 )
-            dataset_id, claim = next(iter(claims.items()))
+                if holds_documents:
+                    raise RuntimeError(
+                        f"Multiple datasets claim {db_name}. Staging was left in place. "
+                        "Resolve ownership before retrying cognee-cli upgrade."
+                    )
+                logger.warning(
+                    "Multiple datasets claim %s and none of them through a document source. "
+                    "Leaving the staging and pipelines in place.",
+                    db_name,
+                )
+                continue
+            dataset_id = next(iter(owners))
             id_keyed = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
             remove_superseded = await _has_staged_under_id(relational_config, id_keyed)
             if not remove_superseded:
-                await _verify_staging(relational_config, db_name, safe_name, dataset_id, claim)
                 handed_over = await _hand_over_staging(
                     relational_config, db_name, safe_name, sharing[dataset_id], dataset_id
                 )

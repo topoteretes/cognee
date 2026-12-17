@@ -1,5 +1,5 @@
 """The ``drop_name_keyed_dlt_staging`` entry hands a dataset's name-keyed dlt staging over
-to the dataset's id only if that dataset owns its contents.
+to the dataset's id only if that dataset alone imported through dlt.
 
 Staging used to be ``dlt_database_<dataset name>``; it is ``dlt_database_<dataset id>``
 now. Most of these lay both out by hand on SQLite, with the pipeline directories dlt keeps
@@ -97,20 +97,23 @@ def _names(folder) -> list[str]:
 
 
 async def _migrate(
-    monkeypatch, datasets: list[tuple[UUID, str]], dataset_id: UUID | None = DATASET
+    monkeypatch,
+    datasets: list[tuple[UUID, str]],
+    dataset_id: UUID | None = DATASET,
+    documents: bool = True,
 ) -> AsyncMock:
-    """Run the entry on ``dataset_id`` in a deployment that holds ``datasets``."""
+    """Run the entry on ``dataset_id`` in a deployment that holds ``datasets``, each of
+    which imported through dlt: documents of a document source, or only databases."""
 
     async def stored(asked: UUID | None) -> list[tuple[UUID, str]]:
         return [dataset for dataset in datasets if asked is None or dataset[0] == asked]
 
-    # The file-layout tests use empty stand-ins for dlt databases. Ownership and
-    # verification are exercised below with real Data rows and dlt tables.
-    async def claims(ids):
-        return {dataset_id: migration._StagingClaim() for dataset_id in ids}
+    # The file-layout tests use empty stand-ins for dlt databases. Who owns staging is
+    # exercised below with real Data rows and dlt tables.
+    async def owners(ids):
+        return {dataset_id: documents for dataset_id in ids}
 
-    monkeypatch.setattr(migration, "_staging_claims", claims)
-    monkeypatch.setattr(migration, "_verify_staging", AsyncMock())
+    monkeypatch.setattr(migration, "_dlt_owners", owners)
     read = AsyncMock(side_effect=stored)
     monkeypatch.setattr(migration, "_datasets", read)
     await migration.migrate(
@@ -184,6 +187,20 @@ async def test_shared_staging_blocks_its_owners_without_changing_any_files(
     pipelines = _names(staging / "pipelines")
     with pytest.raises(RuntimeError, match="Multiple datasets claim dlt_database_main_dataset"):
         await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "Main Dataset!")], target)
+
+    assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
+    assert _names(staging / "pipelines") == pipelines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [DATASET, OTHER_DATASET, None])
+async def test_shared_staging_of_database_imports_is_left_and_the_entry_completes(
+    staging, monkeypatch, target
+):
+    """A database or CSV import is not compared with staging, so it loses nothing."""
+    pipelines = _names(staging / "pipelines")
+
+    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "Main Dataset!")], target, documents=False)
 
     assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
     assert _names(staging / "pipelines") == pipelines
@@ -340,6 +357,19 @@ async def test_on_postgres_shared_staging_is_neither_dropped_nor_renamed(staging
 
     drop.assert_not_awaited()
     rename.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_on_postgres_a_name_too_long_for_a_database_has_no_staging(monkeypatch):
+    """Postgres raises on the lookup of a name over 63 characters, which failed the entry
+    of every dataset with a long name."""
+
+    def asked():
+        raise AssertionError("Postgres was asked for a name it cannot hold")
+
+    monkeypatch.setattr(relational, "get_relational_engine", asked)
+
+    assert await migration._staging_database_exists(f"dlt_database_{'a' * 51}") is False
 
 
 @pytest.mark.asyncio
@@ -659,108 +689,105 @@ async def test_reused_name_does_not_adopt_forgotten_staging(dlt_staging, monkeyp
     assert _names(dlt_staging.root / "pipelines")
 
 
+def _manifest(dataset_id, row_count=3):
+    """The record of a database or CSV import."""
+    return Data(
+        dataset_id=dataset_id,
+        system_metadata={
+            "source": "dlt_source",
+            "dlt_db_name": NAME_KEYED[0],
+            "tables": ["customers", "orders"],
+            "row_count": row_count,
+        },
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("problem", ["manifest", "extra_table", "extra_row", "missing_row"])
-async def test_inconsistent_staging_keeps_rows_and_cursors(dlt_staging, monkeypatch, problem):
+@pytest.mark.parametrize("difference", ["extra_table", "extra_row", "missing_row"])
+async def test_the_owner_receives_staging_whatever_it_holds(dlt_staging, monkeypatch, difference):
+    """Staging is not compared with the dataset: a forgotten document leaves its row
+    staged, and a difference is no reason to stop the dataset's writes."""
     pipeline = _name_keyed_pipeline("main_dataset", "pages")
     dlt_staging.sync(pipeline, NAME_KEYED[0], named=False)
-    if problem == "extra_row":
-        # An entire new load with no matching documents has no known owner.
+    if difference == "extra_row":
         dlt_staging.sync(pipeline, NAME_KEYED[0], named=False)
-    path = dlt_staging.root / "databases" / NAME_KEYED[1]
-    before = _state_rows(path)
     rows = dlt_staging.staged(NAME_KEYED[0])
     records = [_document(0), _document(1)]
-    if problem == "manifest":
-        records.append(
-            Data(
-                dataset_id=OTHER_DATASET,
-                system_metadata={
-                    "source": "dlt_source",
-                    "tables": ["customers"],
-                    "row_count": 1,
-                    "dlt_db_name": NAME_KEYED[0],
-                },
-            )
-        )
-    elif problem == "extra_table":
+    if difference == "extra_table":
+        path = dlt_staging.root / "databases" / NAME_KEYED[1]
         with contextlib.closing(sqlite3.connect(path)) as conn:
             conn.execute("CREATE TABLE forgotten (id TEXT)")
-    elif problem == "missing_row":
+            conn.commit()
+    elif difference == "missing_row":
         records.append(_document(2))
     await _records(dlt_staging.root, monkeypatch, records)
-    with pytest.raises(RuntimeError, match="Staging was left in place"):
-        await migration.migrate(_context(DATASET))
+
+    await migration.migrate(_context(DATASET))
+
+    assert dlt_staging.staged(ID_KEYED) == rows
+    assert not (dlt_staging.root / "databases" / NAME_KEYED[0]).exists()
+    assert _names(dlt_staging.root / "pipelines") == []
+
+
+@pytest.mark.asyncio
+async def test_shared_staging_fails_only_the_dataset_that_holds_documents(dlt_staging, monkeypatch):
+    """One dataset synced a document source and its namesake imported a database into
+    the same staging. Nobody receives it; only the documents depend on it."""
+    pipeline = _name_keyed_pipeline("main_dataset", "pages")
+    dlt_staging.sync(pipeline, NAME_KEYED[0], named=False)
+    path = dlt_staging.root / "databases" / NAME_KEYED[1]
+    before = _state_rows(path)
+    await _records(
+        dlt_staging.root, monkeypatch, [_document(0), _document(1), _manifest(OTHER_DATASET)]
+    )
+
+    await migration.migrate(_context(OTHER_DATASET))
+    for target in (DATASET, None):
+        with pytest.raises(RuntimeError, match="Multiple datasets claim .* left in place"):
+            await migration.migrate(_context(target))
+
     assert _state_rows(path) == before
-    assert dlt_staging.staged(NAME_KEYED[0]) == rows
+    assert dlt_staging.staged(NAME_KEYED[0]) == [0, 1]
     assert pipeline in _names(dlt_staging.root / "pipelines")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "database, total, error",
-    [
-        (NAME_KEYED[0], 3, None),
-        ("dlt_database_unrelated", 3, "Manifest database"),
-        (NAME_KEYED[0], 2, "Manifest row count"),
-    ],
-)
-async def test_relational_manifest_must_match_staging(staging, monkeypatch, database, total, error):
+async def test_database_imports_that_share_staging_fail_no_dataset(staging, monkeypatch):
+    await _records(staging, monkeypatch, [_manifest(DATASET), _manifest(OTHER_DATASET)])
+    pipelines = _names(staging / "pipelines")
+
+    for target in (DATASET, OTHER_DATASET, None):
+        await migration.migrate(_context(target))
+
+    assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
+    assert _names(staging / "pipelines") == pipelines
+
+
+@pytest.mark.asyncio
+async def test_a_database_import_is_handed_over_whatever_its_manifest_counts(staging, monkeypatch):
+    """The source was added again after its rows changed: three rows are staged and the
+    manifest still counts two."""
     with contextlib.closing(sqlite3.connect(staging / "databases" / NAME_KEYED[1])) as connection:
         connection.execute("CREATE TABLE customers (name TEXT)")
         connection.execute("CREATE TABLE orders (item TEXT)")
         connection.execute("INSERT INTO customers VALUES ('A')")
         connection.execute("INSERT INTO orders VALUES ('B'), ('C')")
         connection.commit()
-    manifest = Data(
-        dataset_id=DATASET,
-        system_metadata={
-            "source": "dlt_source",
-            "dlt_db_name": database,
-            "tables": ["customers", "orders"],
-            "row_count": total,
-        },
+    await _records(
+        staging, monkeypatch, [_manifest(DATASET, row_count=2), Data(dataset_id=OTHER_DATASET)]
     )
-    await _records(staging, monkeypatch, [manifest, Data(dataset_id=OTHER_DATASET)])
-    if error is None:
-        await migration.migrate(_context(DATASET))
-        assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)
-    else:
-        with pytest.raises(RuntimeError, match=error):
-            await migration.migrate(_context(DATASET))
-        assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("staged_rows", [1, 2])
-async def test_legacy_per_row_import_checks_table_size(staging, monkeypatch, staged_rows):
-    with contextlib.closing(sqlite3.connect(staging / "databases" / NAME_KEYED[1])) as connection:
-        connection.execute("CREATE TABLE customers (id INTEGER)")
-        connection.executemany(
-            "INSERT INTO customers VALUES (?)", [(i,) for i in range(staged_rows)]
-        )
-        connection.commit()
-    record = Data(
-        dataset_id=DATASET,
-        system_metadata={"source": "dlt", "table_name": "customers"},
-    )
-    await _records(staging, monkeypatch, [record])
-    if staged_rows == 1:
-        await migration.migrate(_context(DATASET))
-        assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)
-    else:
-        with pytest.raises(RuntimeError, match="Manifest row count"):
-            await migration.migrate(_context(DATASET))
-        assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("columns", ["title TEXT", "title TEXT, id TEXT"])
-async def test_document_table_without_load_ids_requires_exact_match(staging, monkeypatch, columns):
-    with contextlib.closing(sqlite3.connect(staging / "databases" / NAME_KEYED[1])) as conn:
-        conn.execute(f"CREATE TABLE pages ({columns})")
-        conn.execute("INSERT INTO pages (title) VALUES ('Kept')")
-        conn.commit()
-    await _records(staging, monkeypatch, [_document(None)])
     await migration.migrate(_context(DATASET))
+
+    assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)
+
+
+@pytest.mark.asyncio
+async def test_an_import_kept_as_one_record_per_row_claims_its_staging(staging, monkeypatch):
+    """How the releases before manifests kept a database import."""
+    record = Data(dataset_id=DATASET, system_metadata={"source": "dlt", "table_name": "customers"})
+    await _records(staging, monkeypatch, [record])
+
+    await migration.migrate(_context(DATASET))
+
     assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)
