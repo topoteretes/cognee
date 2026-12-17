@@ -1,4 +1,4 @@
-"""Hand a dataset's name-keyed dlt staging over to its id; delete what cannot be handed over.
+"""Hand name-keyed dlt staging to the dataset that imported its rows.
 
 Earlier releases staged a dlt source in ``dlt_database_<dataset name>``, through pipelines
 named after the dataset name, so datasets that shared a name shared both. Staging is now
@@ -9,7 +9,7 @@ document whose row is not staged was deleted at its source, and is forgotten. A 
 imports a part of its documents per sync would stage that part into an empty copy, and the
 rest of the dataset's documents would be forgotten. So the dataset keeps the copy it has,
 and its pipelines their sync cursors. For the dataset the entry runs on (every dataset in
-global mode), when no other dataset shares its name:
+global mode), when its stored dlt records identify it as the sole owner:
 
 - in the staging database of its name, each pipeline's stored state is renamed to the
   pipeline's id-keyed name, which dlt restores it under, so the source's next sync
@@ -17,15 +17,13 @@ global mode), when no other dataset shares its name:
 - that database is renamed to the id-keyed name: on Postgres the database, on SQLite the
   file and the dataset files dlt attached to it.
 
-Deleted, because nothing reads it and it holds the text of staged rows:
+A name match alone establishes no ownership. A plain-text dataset can share a name with
+a connector dataset. Only the owner's migration moves the database. Unclaimed staging
+stays in place. Multiple claimants or inconsistent staged rows stop the migration before
+changing the database or removing the pipeline directories.
 
-- under dlt's pipelines directory, the working directories of the pipelines that loaded
-  into the name-keyed staging (state, schemas and completed load packages). dlt restores
-  a pipeline's state from its staging database;
-- the name-keyed staging that several datasets share. It holds the rows of each of them
-  and a row does not say which: handed to one, that dataset would read the others' rows.
-  Their sources stage again under each dataset's id, from the start;
-- the name-keyed staging of a dataset that has staged under its id since.
+After a hand-over dlt restores state from the database, so its old working directories
+can go. A dataset that has already staged under its id keeps that copy.
 
 The names are derived the way those releases derived them, frozen here. A dataset whose
 name is spelled like a dataset id (32 hex characters) keeps its old staging: its name is
@@ -33,8 +31,8 @@ also the name of an id-keyed staging database. Staging of a dataset deleted befo
 ran has no dataset to be found by, and stays.
 
 ``downgrade`` changes nothing, and is there so that the entries before this one can still
-be reverted: the release before this one stages a source under the dataset name again,
-from the start.
+be reverted. Rolling back to 1.6.12 leaves staging under the id. Its next partial sync
+starts from empty name-keyed staging and can delete previously imported documents.
 
 A hand-over that fails raises and the entry fails, which blocks the dataset's writes until
 a later run completes it: a sync into empty staging would forget the dataset's documents.
@@ -51,6 +49,8 @@ import re
 import shutil
 import sqlite3
 import zlib
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -107,6 +107,130 @@ async def _datasets(dataset_id: UUID | None) -> list[tuple[UUID, str]]:
         return [(row.id, row.name) for row in await session.execute(query)]
 
 
+@dataclass
+class _StagingClaim:
+    """The tables and document keys recorded by one dataset's successful imports."""
+
+    documents: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
+    manifests: set[str] = field(default_factory=set)
+    databases: set[str] = field(default_factory=set)
+
+
+async def _staging_claims(dataset_ids: list[UUID]) -> dict[UUID, _StagingClaim]:
+    """Only system metadata is authoritative. External metadata is user-writable."""
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+
+    claims: dict[UUID, _StagingClaim] = defaultdict(_StagingClaim)
+    statement = select(Data.dataset_id, Data.system_metadata).where(
+        Data.dataset_id.in_(dataset_ids), Data.system_metadata.is_not(None)
+    )
+    async with get_relational_engine().get_async_session() as session:
+        async for dataset_id, meta in await session.stream(statement):
+            if isinstance(meta, str):
+                meta = json.loads(meta)
+            if not isinstance(meta, dict) or not meta.get("source"):
+                continue
+            table = meta.get("table_name")
+            if meta["source"] == "dlt_source":
+                # A relational source stores one manifest for all its tables.
+                claims[dataset_id].manifests.update(meta["tables"])
+                claims[dataset_id].databases.add(meta["dlt_db_name"])
+            elif meta["source"] == "dlt":
+                # Legacy per-row records also count as a claim.
+                claims[dataset_id].manifests.add(meta["table_name"])
+            elif table:
+                claims[dataset_id].documents[table][meta.get("external_id")] += 1
+    return claims
+
+
+async def _verify_staging(
+    config: Any, db_name: str, safe_name: str, dataset_id: UUID, claim: _StagingClaim
+) -> None:
+    """Check the live tables before changing a cursor. Stale staging can outlive its owner.
+
+    The staging schema dlt uses during a merge is a transient copy of the last batch.
+    Only the destination tables represent the complete corpus. PostgreSQL Data rows
+    carry schema-qualified names, SQLite rows carry bare table names.
+    """
+    from sqlalchemy import column, select, text
+    from sqlalchemy import table as sql_table
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    if claim.databases - {db_name}:
+        raise RuntimeError(
+            f"Manifest database disagrees with {db_name}. Staging was left in place."
+        )
+    datasets = _staging_dataset_names(safe_name)
+    seen = set()
+
+    async def check_table(connection, table: str, schema: str | None = None) -> None:
+        name = f"{schema}.{table}" if schema else table
+        if name in seen or (name not in claim.documents and name not in claim.manifests):
+            raise RuntimeError(f"Unclaimed table in {db_name}. Staging was left in place.")
+        seen.add(name)
+        if name in claim.documents:
+            # Use the same external id as the legacy document importer. A missing or
+            # extra key could lose an existing document or restore a forgotten one.
+            remaining = claim.documents[name]
+            staged = sql_table(table, column("id"), schema=schema)
+            async for key in await connection.stream_scalars(select(staged.c.id)):
+                remaining[str(key) if key else None] -= 1
+            if any(remaining.values()):
+                raise RuntimeError(
+                    f"Document keys disagree in {db_name}. Staging was left in place."
+                )
+
+    if config.db_provider == "postgres":
+        from cognee.infrastructure.databases.postgres.admin import create_pg_database_engine
+
+        engine = create_pg_database_engine(
+            db_name, config.db_host, config.db_port, config.db_username, config.db_password
+        )
+        try:
+            async with engine.connect() as connection:
+                tables = await connection.execute(
+                    text(
+                        "SELECT table_schema, table_name FROM information_schema.tables "
+                        "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') "
+                        "AND table_type = 'BASE TABLE'"
+                    )
+                )
+                transient = {f"{dataset}_staging" for dataset in datasets}
+                for schema, table in tables:
+                    if not table.startswith("_dlt_") and schema not in transient:
+                        await check_table(connection, table, schema)
+        finally:
+            await engine.dispose()
+    else:
+        # A retry can find an attached file already renamed, with the base file still
+        # under the old name. Inspect that file too.
+        for dataset in datasets:
+            path = Path(config.db_path, f"{db_name}__{dataset}")
+            if not path.is_file():
+                path = Path(
+                    config.db_path, f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}__{dataset}"
+                )
+            if not path.is_file():
+                continue
+            engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+            try:
+                async with engine.connect() as connection:
+                    tables = await connection.scalars(
+                        text("SELECT name FROM sqlite_master WHERE type='table'")
+                    )
+                    for table in tables:
+                        if not table.startswith(("_dlt_", "sqlite_")):
+                            await check_table(connection, table)
+            finally:
+                await engine.dispose()
+
+    if seen != claim.documents.keys() | claim.manifests:
+        raise RuntimeError(f"Missing imported tables in {db_name}. Staging was left in place.")
+
+
 async def _staging_database_exists(db_name: str) -> bool:
     """Whether Postgres has the staging database, asked of the relational database cognee
     is already connected to.
@@ -129,10 +253,8 @@ async def _staging_database_exists(db_name: str) -> bool:
         )
 
 
-def _staging_file_names(db_name: str, safe_name: str) -> list[str]:
-    """The files of a SQLite staging database: the dataset files dlt attached to it, under
-    the name as staged and as dlt normalizes it, then the database itself. Never by
-    prefix, which would also match a dataset whose name starts with this one."""
+def _staging_dataset_names(safe_name: str) -> list[str]:
+    """The dataset as staged and as dlt normalizes it."""
     datasets = {safe_name}
     try:
         from dlt.common.normalizers.naming.snake_case import NamingConvention
@@ -140,8 +262,15 @@ def _staging_file_names(db_name: str, safe_name: str) -> list[str]:
         pass  # without dlt the name it would normalize to is not known
     else:
         datasets.add(NamingConvention().normalize_identifier(safe_name))
+    return sorted(datasets)
+
+
+def _staging_file_names(db_name: str, safe_name: str) -> list[str]:
+    """The files of a SQLite staging database: the dataset files dlt attached to it, under
+    the name as staged and as dlt normalizes it, then the database itself. Never by
+    prefix, which would also match a dataset whose name starts with this one."""
     names = []
-    for dataset in sorted(datasets):
+    for dataset in _staging_dataset_names(safe_name):
         names += [f"{db_name}__{dataset}", f"{db_name}__{dataset}_staging"]
     return [*names, db_name]
 
@@ -470,40 +599,47 @@ async def migrate(context: MigrationContext) -> None:
         if _FROZEN_ID_KEYED_NAME.fullmatch(safe_name):
             continue
         db_name = f"{_FROZEN_STAGING_DB_PREFIX}{safe_name}"
-        handed_over = []
+        remove_superseded = False
         if await _staging_exists(relational_config, db_name, safe_name):
             if every_dataset is None:
                 every_dataset = await _datasets(None)
-            sharing = [
-                (dataset_id, name)
+            sharing = {
+                dataset_id: name
                 for dataset_id, name in every_dataset
                 if _frozen_safe_ident(name) == safe_name
-            ]
-            if len(sharing) == 1:
-                ((dataset_id, dataset_name),) = sharing
-                id_keyed = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
-                if not await _has_staged_under_id(relational_config, id_keyed):
-                    handed_over = await _hand_over_staging(
-                        relational_config, db_name, safe_name, dataset_name, dataset_id
-                    )
-                    logger.info(
-                        "Handed the dlt staging written under the dataset name '%s' over to "
-                        "the dataset's id: %s",
-                        safe_name,
-                        ", ".join(handed_over),
-                    )
-            else:
+            }
+            claims = await _staging_claims(list(sharing))
+            if not claims:
                 logger.warning(
-                    "%d datasets share the dlt staging written under the dataset name '%s', "
-                    "so it is deleted and not handed to one of them. Their sources stage "
-                    "again from the start, and a document sync forgets the documents its "
-                    "source has not staged again.",
-                    len(sharing),
+                    "No dataset claims %s. Leaving the staging and pipelines in place.", db_name
+                )
+                continue
+            # The runner visits every dataset independently. A plain-text namesake
+            # must neither move nor clean up the owner's staging, in either order.
+            if context.dataset_id is not None and context.dataset_id not in claims:
+                continue
+            if len(claims) != 1:
+                raise RuntimeError(
+                    f"Multiple datasets claim {db_name}. Staging was left in place. "
+                    "Resolve ownership before retrying cognee-cli upgrade."
+                )
+            dataset_id, claim = next(iter(claims.items()))
+            id_keyed = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
+            remove_superseded = await _has_staged_under_id(relational_config, id_keyed)
+            if not remove_superseded:
+                await _verify_staging(relational_config, db_name, safe_name, dataset_id, claim)
+                handed_over = await _hand_over_staging(
+                    relational_config, db_name, safe_name, sharing[dataset_id], dataset_id
+                )
+                logger.info(
+                    "Handed the dlt staging written under the dataset name '%s' over to "
+                    "the dataset's id: %s",
                     safe_name,
+                    ", ".join(handed_over),
                 )
         deleted = []
         try:
-            if not handed_over and await _staging_exists(relational_config, db_name, safe_name):
+            if remove_superseded:
                 deleted += await _delete_staging(relational_config, db_name, safe_name)
             deleted += await asyncio.to_thread(_delete_pipeline_dirs, safe_name)
         except Exception:

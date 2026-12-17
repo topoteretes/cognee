@@ -42,6 +42,42 @@ re-arms the chain for a database whose data drifted from its stamp (restored
 backup, old-code writes after migration), letting the idempotent chain
 converge it on the next upgrade.
 
+## Upgrading connector staging from 1.6.12 and earlier
+
+Pause connector workers, including workers on the old release, before running
+`cognee-cli upgrade`. The `drop_name_keyed_dlt_staging` step moves an existing
+`dlt_database_<normalized name>` to `dlt_database_<dataset UUID in hex>` and
+updates the pipeline names used to restore sync cursors. A dataset that already
+completed this revision skips it. The step cannot recover previously deleted staging.
+
+On PostgreSQL, the migration role must be able to connect directly to the staging
+database and to the `postgres` maintenance database. A non-superuser needs ownership
+of the staging database and `CREATEDB` to rename it. Close other connections first.
+On SQLite, stop other processes using the staging files and allow the migration to
+write to their directory.
+
+Cognee uses system metadata on imported documents and relational manifests to
+identify which dataset used staging. A plain-text dataset with the same name
+doesn't claim it. Unclaimed staging stays in place. When several datasets claim
+one database, or its tables or document keys disagree with the import records,
+Cognee preserves the staging and reports a failed migration.
+
+Run `cognee-cli current` to identify the affected datasets. Correct the role or
+connection problem, or reconcile the staged tables and cursors with their owners
+before retrying `cognee-cli upgrade`. For shared staging, separate each owner's
+data and pipeline state under its own dataset UUID before resuming syncs. Never
+assign the shared database to one owner or stamp past a failed migration.
+Verify the revision and a successful incremental sync before restarting workers.
+
+By default, a failed data migration blocks writes to the affected datasets.
+With access control off it blocks all writes. A deployment that exits when
+`run_migrations()` returns a failure list also loses reads until startup succeeds.
+
+**Rollback warning.** Downgrading does not undo the rename. A 1.6.12 worker
+starts with empty name-keyed staging. Its first partial sync can delete stored
+documents missing from that batch. Keep old workers stopped unless the complete
+name-keyed staging and matching pipeline state have been restored.
+
 ## Authoring contract — read before writing migration #2
 
 1. **Slugs are append-only and immutable.** The slug IS the revision stored in

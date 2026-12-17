@@ -215,9 +215,9 @@ MIGRATIONS: list[Migration] = [
     # dlt staging used to be one database per dataset name, shared by every dataset of
     # that name; it is now one per dataset id. Renames the name-keyed staging database
     # of the dataset, and the pipeline states in it, to their id-keyed names, so its
-    # sources keep their staged rows and sync cursors; deletes the staging several
-    # datasets share and the dlt pipeline directories that loaded into either. Reverting
-    # restores nothing: the previous release stages again under the name.
+    # sources keep their staged rows and sync cursors. Only a verified owner
+    # receives the staging. Ambiguous staging stays in place. A rollback to 1.6.12
+    # can delete stored documents at the next partial sync.
     Migration(
         slug="drop_name_keyed_dlt_staging",
         cognee_version="1.6.12",

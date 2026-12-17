@@ -1,5 +1,5 @@
 """The ``drop_name_keyed_dlt_staging`` entry hands a dataset's name-keyed dlt staging over
-to the dataset's id, and deletes what it cannot hand over.
+to the dataset's id only if that dataset owns its contents.
 
 Staging used to be ``dlt_database_<dataset name>``; it is ``dlt_database_<dataset id>``
 now. Most of these lay both out by hand on SQLite, with the pipeline directories dlt keeps
@@ -25,7 +25,7 @@ import pytest
 from cognee.infrastructure.databases.relational.sqlalchemy.SqlAlchemyAdapter import (
     SQLAlchemyAdapter,
 )
-from cognee.modules.data.models import Dataset
+from cognee.modules.data.models import Data, Dataset
 from cognee.modules.migrations.migration import MigrationContext
 from cognee.tasks.ingestion.dlt_utils import pipeline_name_for_scope
 
@@ -104,6 +104,13 @@ async def _migrate(
     async def stored(asked: UUID | None) -> list[tuple[UUID, str]]:
         return [dataset for dataset in datasets if asked is None or dataset[0] == asked]
 
+    # The file-layout tests use empty stand-ins for dlt databases. Ownership and
+    # verification are exercised below with real Data rows and dlt tables.
+    async def claims(ids):
+        return {dataset_id: migration._StagingClaim() for dataset_id in ids}
+
+    monkeypatch.setattr(migration, "_staging_claims", claims)
+    monkeypatch.setattr(migration, "_verify_staging", AsyncMock())
     read = AsyncMock(side_effect=stored)
     monkeypatch.setattr(migration, "_datasets", read)
     await migration.migrate(
@@ -170,12 +177,16 @@ async def test_a_dataset_named_like_a_dataset_id_keeps_its_staging(staging, monk
 
 
 @pytest.mark.asyncio
-async def test_staging_that_several_datasets_share_is_deleted(staging, monkeypatch):
-    """It holds the rows of each of them, so none of them is handed the others' rows."""
-    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "Main Dataset!")])
+@pytest.mark.parametrize("target", [DATASET, OTHER_DATASET, None])
+async def test_shared_staging_blocks_its_owners_without_changing_any_files(
+    staging, monkeypatch, target
+):
+    pipelines = _names(staging / "pipelines")
+    with pytest.raises(RuntimeError, match="Multiple datasets claim dlt_database_main_dataset"):
+        await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "Main Dataset!")], target)
 
-    assert _names(staging / "databases") == sorted(KEPT_FILES)
-    assert _names(staging / "pipelines") == KEPT_PIPELINES
+    assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
+    assert _names(staging / "pipelines") == pipelines
 
 
 @pytest.mark.asyncio
@@ -255,9 +266,10 @@ async def test_deleted_staging_leaves_no_write_ahead_log_behind(staging, monkeyp
     """The log holds the text of staged rows like the database does."""
     _as_a_killed_writer_left_it(staging / "databases" / NAME_KEYED[1], [1, 2, 3])
 
-    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "main_dataset")])
+    (staging / "databases" / ID_KEYED).touch()
+    await _migrate(monkeypatch, MAIN)
 
-    assert _names(staging / "databases") == sorted(KEPT_FILES)
+    assert _names(staging / "databases") == sorted([ID_KEYED, *KEPT_FILES])
 
 
 @pytest.mark.asyncio
@@ -316,16 +328,17 @@ async def test_on_postgres_the_database_of_the_datasets_name_is_renamed(staging,
 
 
 @pytest.mark.asyncio
-async def test_on_postgres_staging_that_several_datasets_share_is_dropped(staging, monkeypatch):
+async def test_on_postgres_shared_staging_is_neither_dropped_nor_renamed(staging, monkeypatch):
     monkeypatch.setattr(relational, "get_relational_config", lambda: POSTGRES)
     rename, drop = AsyncMock(), AsyncMock()
     monkeypatch.setattr(admin, "rename_pg_database", rename)
     monkeypatch.setattr(admin, "drop_pg_database_if_exists", drop)
     monkeypatch.setattr(migration, "_staging_database_exists", AsyncMock(return_value=True))
 
-    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "main_dataset")])
+    with pytest.raises(RuntimeError, match="Multiple datasets claim"):
+        await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "main_dataset")])
 
-    drop.assert_awaited_once_with(db_name="dlt_database_main_dataset", **POSTGRES_LOGIN)
+    drop.assert_not_awaited()
     rename.assert_not_awaited()
 
 
@@ -385,9 +398,7 @@ async def test_a_database_that_cannot_be_dropped_is_left_and_the_entry_completes
     drop_mock = AsyncMock(side_effect=drop)
     monkeypatch.setattr(admin, "drop_pg_database_if_exists", drop_mock)
     monkeypatch.setattr(migration, "_staging_database_exists", AsyncMock(return_value=True))
-    shared = [*MAIN, (uuid4(), "main_dataset"), (OTHER_DATASET, "other"), (uuid4(), "other")]
-
-    await _migrate(monkeypatch, shared, dataset_id=None)
+    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "other")], dataset_id=None)
 
     assert drop_mock.await_count == 2
     # The failed name's pipeline directories stay; the other name's go.
@@ -407,10 +418,10 @@ async def test_a_staging_file_that_cannot_be_deleted_is_left_and_the_entry_compl
             raise PermissionError("read-only")
         return real_unlink(self, *args, **kwargs)
 
+    (staging / "databases" / ID_KEYED).touch()
+    (staging / "databases" / f"dlt_database_{OTHER_DATASET.hex}").touch()
     monkeypatch.setattr(Path, "unlink", refuse_main)
-    shared = [*MAIN, (uuid4(), "main_dataset"), (OTHER_DATASET, "other"), (uuid4(), "other")]
-
-    await _migrate(monkeypatch, shared, dataset_id=None)
+    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "other")], dataset_id=None)
 
     assert "dlt_database_main_dataset" in _names(staging / "databases")
     assert "dlt_database_other" not in _names(staging / "databases")
@@ -585,16 +596,121 @@ async def test_a_source_continues_from_its_cursor_and_keeps_its_staged_rows(
     assert dlt_staging.staged(ID_KEYED) == [0, 1, 2, 3, 4, 5]
 
 
+async def _records(root, monkeypatch, records):
+    engine = SQLAlchemyAdapter(f"sqlite+aiosqlite:///{root / 'cognee.db'}")
+    await engine.create_database()
+    monkeypatch.setattr(relational, "get_relational_engine", lambda: engine)
+    async with engine.get_async_session() as session:
+        session.add_all(
+            [
+                Dataset(id=DATASET, name="main_dataset", owner_id=uuid4()),
+                Dataset(id=OTHER_DATASET, name="Main Dataset!", owner_id=uuid4()),
+                *records,
+            ]
+        )
+        await session.commit()
+
+
+def _context(dataset_id):
+    return MigrationContext(graph_engine=None, vector_engine=None, dataset_id=dataset_id)
+
+
+def _document(key):
+    return Data(
+        dataset_id=DATASET,
+        system_metadata={
+            "source": "notion",
+            "table_name": "pages",
+            "external_id": str(key) if key else None,
+        },
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_source_of_staging_that_was_not_handed_over_starts_again(dlt_staging, monkeypatch):
-    """What the hand-over prevents. Staging that several datasets share is deleted, so the
-    source starts from its first part in empty staging."""
-    name_keyed = _name_keyed_pipeline("main_dataset", "pages")
-    dlt_staging.sync(name_keyed, "dlt_database_main_dataset", named=False)
-    dlt_staging.sync(name_keyed, "dlt_database_main_dataset", named=False)
+@pytest.mark.parametrize("order", [(OTHER_DATASET, DATASET), (DATASET, OTHER_DATASET), (None,)])
+async def test_plain_namesake_keeps_the_owners_rows_and_cursor(dlt_staging, monkeypatch, order):
+    db_name = NAME_KEYED[0]
+    for _ in range(2):
+        dlt_staging.sync(_name_keyed_pipeline("main_dataset", "pages"), db_name, named=False)
+    # A user's free-form metadata cannot claim another dataset's staging.
+    plain = Data(
+        dataset_id=OTHER_DATASET, external_metadata={"source": "notion", "table_name": "pages"}
+    )
+    await _records(dlt_staging.root, monkeypatch, [plain, *(_document(i) for i in range(4))])
+    for target in order:
+        await migration.migrate(_context(target))
+        if target == OTHER_DATASET and order[0] == OTHER_DATASET:
+            assert dlt_staging.staged(db_name) == [0, 1, 2, 3]
+            assert _names(dlt_staging.root / "pipelines")
 
-    await _migrate(monkeypatch, [*MAIN, (OTHER_DATASET, "main_dataset")])
-
+    assert _names(dlt_staging.root / "pipelines") == []
     dlt_staging.sync(pipeline_name_for_scope("pages", DATASET), ID_KEYED, named=True)
-    assert dlt_staging.emitted == [(0, 2), (2, 4), (0, 2)]
-    assert dlt_staging.staged(ID_KEYED) == [0, 1]
+    assert dlt_staging.emitted == [(0, 2), (2, 4), (4, 6)]
+    assert dlt_staging.staged(ID_KEYED) == [0, 1, 2, 3, 4, 5]
+
+
+@pytest.mark.asyncio
+async def test_reused_name_does_not_adopt_forgotten_staging(dlt_staging, monkeypatch):
+    dlt_staging.sync(_name_keyed_pipeline("main_dataset", "pages"), NAME_KEYED[0], named=False)
+    await _records(dlt_staging.root, monkeypatch, [Data(dataset_id=DATASET)])
+    await migration.migrate(_context(DATASET))
+    assert dlt_staging.staged(NAME_KEYED[0]) == [0, 1]
+    assert not (dlt_staging.root / "databases" / ID_KEYED).exists()
+    assert _names(dlt_staging.root / "pipelines")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["manifest", "extra_table", "extra_row", "missing_row"])
+async def test_inconsistent_staging_keeps_rows_and_cursors(dlt_staging, monkeypatch, problem):
+    pipeline = _name_keyed_pipeline("main_dataset", "pages")
+    dlt_staging.sync(pipeline, NAME_KEYED[0], named=False)
+    path = dlt_staging.root / "databases" / NAME_KEYED[1]
+    before = _state_rows(path)
+    records = [_document(0), _document(1)]
+    if problem == "manifest":
+        records.append(
+            Data(
+                dataset_id=OTHER_DATASET,
+                system_metadata={
+                    "source": "dlt_source",
+                    "tables": ["customers"],
+                    "dlt_db_name": NAME_KEYED[0],
+                },
+            )
+        )
+    elif problem == "extra_table":
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE forgotten (id TEXT)")
+    elif problem == "extra_row":
+        records.pop()
+    else:
+        records.append(_document(2))
+    await _records(dlt_staging.root, monkeypatch, records)
+    with pytest.raises(RuntimeError, match="Staging was left in place"):
+        await migration.migrate(_context(DATASET))
+    assert _state_rows(path) == before
+    assert dlt_staging.staged(NAME_KEYED[0]) == [0, 1]
+    assert pipeline in _names(dlt_staging.root / "pipelines")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", [NAME_KEYED[0], "dlt_database_unrelated"])
+async def test_relational_manifest_must_name_the_staging_database(staging, monkeypatch, database):
+    with contextlib.closing(sqlite3.connect(staging / "databases" / NAME_KEYED[1])) as connection:
+        connection.execute("CREATE TABLE customers (name TEXT)")
+    manifest = Data(
+        dataset_id=DATASET,
+        system_metadata={
+            "source": "dlt_source",
+            "dlt_db_name": database,
+            "tables": ["customers"],
+        },
+    )
+    await _records(staging, monkeypatch, [manifest, Data(dataset_id=OTHER_DATASET)])
+    if database == NAME_KEYED[0]:
+        await migration.migrate(_context(DATASET))
+        assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)
+    else:
+        with pytest.raises(RuntimeError, match="Manifest database"):
+            await migration.migrate(_context(DATASET))
+        assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)

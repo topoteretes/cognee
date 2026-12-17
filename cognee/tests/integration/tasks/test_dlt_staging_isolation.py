@@ -107,6 +107,11 @@ async def test_the_migration_drops_the_name_keyed_postgres_staging_of_a_dataset_
     monkeypatch.setattr(
         migration, "_datasets", AsyncMock(return_value=[(dataset_id, f"legacy_{suffix}")])
     )
+    monkeypatch.setattr(
+        migration,
+        "_staging_claims",
+        AsyncMock(return_value={dataset_id: migration._StagingClaim()}),
+    )
     # Staged for dataset ids no dataset row exists for.
     monkeypatch.setattr("cognee.tasks.ingestion.ingest_dlt_source._require_dataset", AsyncMock())
 
@@ -143,7 +148,6 @@ async def test_the_migration_drops_the_name_keyed_postgres_staging_of_a_dataset_
 @pytest.mark.asyncio
 async def test_the_migration_hands_the_name_keyed_postgres_staging_over_to_its_dataset(
     backend,  # noqa: F811
-    monkeypatch,
 ):
     """A connector that imports its documents in parts was two parts in under the dataset's
     name. The database is renamed to the dataset's id with its rows, and the connector's
@@ -151,11 +155,12 @@ async def test_the_migration_hands_the_name_keyed_postgres_staging_over_to_its_d
     import hashlib
     import importlib
     import json
-    from unittest.mock import AsyncMock
 
     import asyncpg
     import dlt
 
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data, Dataset
     from cognee.modules.migrations.migration import MigrationContext
     from cognee.tasks.ingestion.dlt_utils import pipeline_name_for_scope
     from cognee.tests.integration.tasks.connectors.test_dlt_forget_residue import _pg_admin
@@ -167,9 +172,25 @@ async def test_the_migration_hands_the_name_keyed_postgres_staging_over_to_its_d
         pytest.skip("SQLite staging is covered by the unit tests of the migration")
     dataset_name, dataset_id = f"legacy_{uuid.uuid4().hex[:8]}", uuid.uuid4()
     name_keyed, id_keyed = f"dlt_database_{dataset_name}", dlt_staging_db_name(dataset_id)
-    monkeypatch.setattr(
-        migration, "_datasets", AsyncMock(return_value=[(dataset_id, dataset_name)])
-    )
+    plain_id = uuid.uuid4()
+    engine = get_relational_engine()
+    await engine.create_database()
+    async with engine.get_async_session() as session:
+        for owner in (dataset_id, plain_id):
+            session.add(Dataset(id=owner, name=dataset_name, owner_id=uuid.uuid4()))
+        session.add(Data(dataset_id=plain_id))
+        for number in range(4):
+            session.add(
+                Data(
+                    dataset_id=dataset_id,
+                    system_metadata={
+                        "source": "notion",
+                        "table_name": f"{dataset_name}.pages",
+                        "external_id": str(number) if number else None,
+                    },
+                )
+            )
+        await session.commit()
     emitted: list[tuple[int, int]] = []
 
     def connector():
@@ -220,6 +241,11 @@ async def test_the_migration_hands_the_name_keyed_postgres_staging_over_to_its_d
             await asyncio.to_thread(sync, f"ingest_dlt_{digest}", name_keyed)
         assert await staged(name_keyed) == [0, 1, 2, 3]
 
+        # The plain-text user's migration must leave the other user's cursor intact.
+        await migration.migrate(
+            MigrationContext(graph_engine=None, vector_engine=None, dataset_id=plain_id)
+        )
+        assert await staged(name_keyed) == [0, 1, 2, 3]
         await migration.migrate(
             MigrationContext(graph_engine=None, vector_engine=None, dataset_id=dataset_id)
         )
