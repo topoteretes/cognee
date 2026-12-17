@@ -1,1 +1,2 @@
 from .get_health_router import get_health_router
+from .get_setup_health_router import get_setup_health_router

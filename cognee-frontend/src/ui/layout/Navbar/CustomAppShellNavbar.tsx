@@ -89,6 +89,14 @@ function KeyIcon({ active }: { active: boolean }) {
   );
 }
 
+function HealthIcon({ active }: { active: boolean }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={active ? "#BC9BFF" : "rgba(255,255,255,0.5)"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+    </svg>
+  );
+}
+
 // -- Navigation data --
 
 // Routes that require the tenant pod — dimmed/locked while it provisions.
@@ -123,6 +131,7 @@ const NAV_SECTIONS: NavSection[] = [
       },
       { text: "Graph", link: "/knowledge-graph", icon: GraphIcon },
       { text: "Search", link: "/search", icon: SearchIcon },
+      { text: "Setup & Health", link: "/setup-health", icon: HealthIcon },
     ],
   },
   {

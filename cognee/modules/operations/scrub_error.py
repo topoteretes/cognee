@@ -23,6 +23,8 @@ _SCRUB_WINDOW = ERROR_MESSAGE_MAX_LENGTH * 4
 # Order matters: secret-shaped tokens are redacted before digit runs so a
 # key is reported as one [secret], not a shredded mix of both markers.
 _SCRUB_PATTERNS = [
+    # credentials embedded in connection URLs/DSNs (postgresql://user:password@host)
+    (re.compile(r"(?i)(://[^/@\s:]+:)[^/@\s]+(@)"), r"\1[secret]\2"),
     # email addresses
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "[email]"),
     # bearer tokens and key-prefixed credentials (sk-..., api_key_..., token-...)
