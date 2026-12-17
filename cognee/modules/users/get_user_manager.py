@@ -12,6 +12,7 @@ from fastapi_users import BaseUserManager, UUIDIDMixin, exceptions
 from fastapi_users.db import SQLAlchemyUserDatabase
 from pwdlib.exceptions import UnknownHashError
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from cognee.infrastructure.databases.relational import get_relational_engine
 from cognee.modules.users.api_key.hash_api_key import prepare_api_key
@@ -160,7 +161,21 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
             if user_api_key is None:
                 return None
 
-            user = (await session.execute(select(User).filter_by(id=user_api_key.user_id))).scalar()
+            user = (
+                await session.execute(
+                    select(User)
+                    .options(selectinload(User.roles), selectinload(User.tenants))
+                    .filter_by(id=user_api_key.user_id)
+                )
+            ).scalar()
+
+            if user is None:
+                return None
+
+            # Detach `user` before `_touch_api_key_last_used` calls `session.commit()`
+            # so all loaded columns and relationships stay readable after close.
+            if hasattr(session, "expunge"):
+                session.expunge(user)
 
             # Best-effort "last seen" tracking on the key, throttled to one
             # write per API_KEY_LAST_USED_WRITE_INTERVAL. Reuses the already
