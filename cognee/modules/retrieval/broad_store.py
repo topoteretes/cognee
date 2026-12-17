@@ -14,6 +14,7 @@ import email
 import email.utils
 import io
 import json
+import math
 import re
 import sqlite3
 import time
@@ -96,15 +97,24 @@ class _Built:
 
 
 def _number(value: str) -> int | float | None:
-    """The value as a number, or None. An id with a leading zero ("00123") stays text."""
+    """The value as a number, or None. An id with a leading zero ("00123") stays text.
+
+    Integers parse as integers, never through float, so a value past 2**53
+    keeps every digit. One past SQLite's int64 stays text: stored as an
+    INTEGER it would overflow the insert, and as text its digits survive
+    exactly. A decimal too large for a float likewise stays text, not inf.
+    """
     cleaned = value.strip()
     if not _NUMBER.fullmatch(cleaned):
         return None
     digits = cleaned.lstrip("+-")
     if len(digits) > 1 and digits[0] == "0" and digits[1] != ".":
         return None
+    if "." not in cleaned:
+        integer = int(cleaned.replace(",", ""))
+        return integer if -(2**63) <= integer < 2**63 else None
     number = float(cleaned.replace(",", ""))
-    return int(number) if "." not in cleaned and number.is_integer() else number
+    return number if math.isfinite(number) else None
 
 
 def _column_type(values: list[str]) -> str:
