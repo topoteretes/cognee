@@ -126,6 +126,9 @@ class FakeSessionClient:
         self.calls.append(("list_datasets", kwargs))
         return self.datasets
 
+    async def caller_user_id(self):
+        return CALLER_ID
+
     async def improve(self, **kwargs):
         self.calls.append(("improve", kwargs))
         return {"status": "completed", "session_ids": kwargs.get("session_ids"), "stages": []}
@@ -158,7 +161,7 @@ def restore_tool_mode():
 def test_the_per_turn_loop_is_pinned_and_the_rest_is_searchable():
     pinned = set(server.registry.names_with_tag(DEFAULT_TAG))
     assert {"create_session", "remember_turn", "improve"} <= pinned
-    assert not {"add_feedback", "list_sessions", "get_session", "list_datasets"} & pinned
+    assert not {"add_feedback", "list_sessions", "get_session", "create_dataset"} & pinned
     assert set(server.registry.names_with_tag("session")) == {
         "create_session",
         "remember_turn",
@@ -217,7 +220,7 @@ async def test_the_whole_loop_runs_over_the_protocol_in_default_mode(fake):
         "dataset_id": DATASET_ID,
     }
     assert fake.call("improve")["dataset_id"] == UUID(DATASET_ID)
-    assert improved.content[0].text.startswith("Improve completed for dataset 'cursor_memory'.")
+    assert improved.content[0].text.startswith(f"Improve completed for dataset '{DATASET_ID}'.")
 
 
 # --- create_session ----------------------------------------------------------------
@@ -315,8 +318,22 @@ async def test_remember_turn_adds_to_a_bound_session_in_its_own_dataset(fake):
 
     write = fake.call("remember_turn")
     assert write["dataset_id"] == OTHER_DATASET_ID
-    assert write["dataset_name"] == "cursor_memory"  # ignored server-side next to the id
+    assert write["dataset_name"] is None
     assert text_of(result).startswith("Stored the turn")
+
+
+@pytest.mark.asyncio
+async def test_remember_turn_uses_shared_uuid_and_refuses_to_move_a_session(fake):
+    args = {"session_id": "s", "question": "q", "answer": "a"}
+    await server.remember_turn(**args, dataset_id=OTHER_DATASET_ID)
+    assert fake.call("remember_turn")["dataset_id"] == OTHER_DATASET_ID
+    assert fake.call("remember_turn")["dataset_name"] is None
+
+    fake.calls.clear()
+    fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
+    result = await server.remember_turn(**args, dataset_id=DATASET_ID)
+    assert "belongs to dataset" in text_of(result)
+    assert "remember_turn" not in fake.names()
 
 
 @pytest.mark.asyncio
@@ -324,15 +341,15 @@ async def test_remember_turn_refuses_a_dataset_the_session_does_not_belong_to(fa
     fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
 
     text = text_of(
-        await server.remember_turn(
-            session_id="s", question="q", answer="a", dataset_name="cursor_memory"
-        )
+        await server.remember_turn(session_id="s", question="q", answer="a", dataset_id=DATASET_ID)
     )
 
-    assert text.startswith("Error: session 's' belongs to dataset 'research', not 'cursor_memory'")
+    assert text.startswith(f"Error: session 's' belongs to dataset {OTHER_DATASET_ID}")
     assert "remember_turn" not in fake.names()
 
-    await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="research")
+    await server.remember_turn(
+        session_id="s", question="q", answer="a", dataset_id=OTHER_DATASET_ID
+    )
     assert fake.call("remember_turn")["dataset_id"] == OTHER_DATASET_ID
 
 
@@ -468,20 +485,20 @@ async def test_improve_runs_in_the_dataset_the_sessions_belong_to(fake):
     call = fake.call("improve")
     assert call["dataset_id"] == UUID(OTHER_DATASET_ID)
     assert call["session_ids"] == ["s1", "s2", "never_stored"]
-    assert text.startswith("Improve completed for dataset 'research'.")
+    assert text.startswith(f"Improve completed for dataset '{OTHER_DATASET_ID}'.")
 
 
 @pytest.mark.asyncio
-async def test_improve_keeps_the_default_for_unbound_sessions_and_a_named_dataset(fake):
+async def test_improve_uses_the_default_only_for_unbound_sessions_without_an_id(fake):
     await server.improve(session_ids="new_session")
     assert fake.call("improve")["dataset_id"] is None
     assert fake.call("improve")["dataset_name"] == "cursor_memory"
 
     fake.calls.clear()
     fake.sessions["s1"] = session_record(session_id="s1", dataset_id=OTHER_DATASET_ID)
-    await server.improve(session_ids="s1", dataset_name="cursor_memory")
-    assert fake.names() == ["improve"]  # a named dataset is the caller's choice
-    assert fake.call("improve")["dataset_id"] is None
+    await server.improve(session_ids="s1", dataset_id=OTHER_DATASET_ID)
+    assert str(fake.call("improve")["dataset_id"]) == OTHER_DATASET_ID
+    assert fake.call("improve")["dataset_name"] is None
 
 
 @pytest.mark.asyncio
@@ -490,6 +507,8 @@ async def test_improve_refuses_foreign_or_mixed_sessions(fake):
     fake.sessions["other"] = session_record(session_id="other", dataset_id=OTHER_DATASET_ID)
     fake.sessions["agent"] = session_record(user_id=AGENT_ID, owned_by_caller=False)
 
+    mismatch = text_of(await server.improve(session_ids="mine", dataset_id=OTHER_DATASET_ID))
+    assert f"belong to dataset {DATASET_ID}" in mismatch
     mixed = text_of(await server.improve(session_ids="mine,other"))
     assert mixed.startswith("Error: these sessions belong to different datasets")
 
@@ -620,7 +639,7 @@ async def test_forget_does_not_claim_to_delete_another_identitys_session(fake):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "extra", [{"dataset": "ds"}, {"everything": True}, {"clean_history": True}]
+    "extra", [{"dataset_id": DATASET_ID}, {"everything": True}, {"clean_history": True}]
 )
 async def test_forget_takes_a_session_id_alone(fake, extra):
     text = text_of(await server.forget(session_id="s", **extra))
@@ -635,11 +654,87 @@ async def test_list_datasets_lists_names_and_ids(fake):
         {"id": DATASET_ID, "name": "cursor_memory"},
     ]
     text = text_of(await server.list_datasets())
-    assert text.splitlines() == [
+    assert text.splitlines()[:3] == [
         "2 datasets you can read:",
-        f"- cursor_memory (id {DATASET_ID})",
-        f"- research (id {OTHER_DATASET_ID}), created 2026-12-01 08:00 UTC",
+        f"- cursor_memory (id {DATASET_ID}), ownership unknown",
+        f"- research (id {OTHER_DATASET_ID}), ownership unknown, created 2026-12-01 08:00 UTC",
     ]
+
+
+@pytest.mark.asyncio
+async def test_shared_dataset_is_discoverable_over_mcp_with_an_owned_namesake(monkeypatch):
+    """An agent can look up a shared dataset, read it and write to that same UUID."""
+    sent = []
+
+    def handler(request):
+        if response := me(request):
+            return response
+        if request.url.path == "/api/v1/datasets/":
+            return httpx.Response(
+                200,
+                json=[
+                    {"name": "notes", "id": DATASET_ID, "ownerId": CALLER_ID},
+                    {"name": "notes", "id": OTHER_DATASET_ID, "ownerId": AGENT_ID},
+                ],
+            )
+        sent.append(request)
+        if request.url.path == "/api/v1/recall":
+            return httpx.Response(200, json=[{"text": "shared note"}])
+        return httpx.Response(200, json={"status": "completed"})
+
+    backend = api_client(handler)
+    monkeypatch.setattr(server, "cognee_client", backend)
+    server.apply_tool_mode("default")
+    try:
+        async with Client(server.mcp) as client:
+            assert "list_datasets" in {tool.name for tool in await client.list_tools()}
+            listed = await client.call_tool("list_datasets", {})
+            text = listed.content[0].text
+            assert f"notes (id {DATASET_ID}), owned by you" in text
+            assert f"notes (id {OTHER_DATASET_ID}), shared with you" in text
+            assert AGENT_ID not in text and CALLER_ID not in text
+            assert "dataset_ids with recall" in text and "dataset_id with remember" in text
+            await client.call_tool("recall", {"query": "note", "dataset_ids": OTHER_DATASET_ID})
+            await client.call_tool("remember", {"data": "note", "dataset_id": OTHER_DATASET_ID})
+    finally:
+        await backend.close()
+
+    read, write = sent
+    assert body(read)["dataset_ids"] == [OTHER_DATASET_ID]
+    assert "datasets" not in body(read)
+    assert OTHER_DATASET_ID.encode() in write.content and b"datasetName" not in write.content
+
+
+def test_unknown_caller_does_not_label_other_datasets_as_shared():
+    text = format_dataset_list([{"id": DATASET_ID, "name": "notes", "owner_id": AGENT_ID}])
+    assert "ownership unknown" in text
+    assert "shared with you" not in text
+
+
+@pytest.mark.asyncio
+async def test_sdk_dataset_list_preserves_ownership(monkeypatch):
+    datasets = SimpleNamespace(
+        list_datasets=AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=UUID(DATASET_ID), name="notes", owner_id=UUID(CALLER_ID), created_at=None
+                ),
+                SimpleNamespace(
+                    id=UUID(OTHER_DATASET_ID),
+                    name="notes",
+                    owner_id=UUID(AGENT_ID),
+                    created_at=None,
+                ),
+            ]
+        )
+    )
+    backend = local_client(datasets=datasets)
+    backend.caller_user_id = AsyncMock(return_value=CALLER_ID)
+    monkeypatch.setattr(server, "cognee_client", backend)
+    text = text_of(await server.list_datasets())
+    assert f"(id {DATASET_ID}), owned by you" in text
+    assert f"(id {OTHER_DATASET_ID}), shared with you" in text
+    assert "created None" not in text
 
 
 @pytest.mark.asyncio
@@ -684,33 +779,14 @@ async def test_writes_are_refused_when_the_sessions_owner_is_unknown(fake):
 
 
 @pytest.mark.asyncio
-async def test_remember_turn_does_not_skip_the_dataset_check_when_datasets_are_unreadable(fake):
+async def test_remember_turn_checks_the_bound_uuid_without_a_name_lookup(fake):
     fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
-
-    async def broken(**kwargs):
-        raise RuntimeError("datasets endpoint down")
-
-    fake.list_datasets = broken
+    fake.datasets = []
     text = text_of(
-        await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="x")
+        await server.remember_turn(session_id="s", question="q", answer="a", dataset_id=DATASET_ID)
     )
-    assert text.startswith("Error:") and "datasets endpoint down" in text
-    assert "remember_turn" not in fake.names()
-
-
-@pytest.mark.asyncio
-async def test_remember_turn_refuses_a_named_dataset_it_cannot_match_to_the_session(fake):
-    """The session's dataset is not among the listed ones, so its name is unknown."""
-    fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
-    fake.datasets = [{"id": DATASET_ID, "name": "cursor_memory"}]
-
-    text = text_of(
-        await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="x")
-    )
-    assert text.startswith(
-        f"Error: session 's' belongs to dataset with id {OTHER_DATASET_ID}, not 'x'"
-    )
-    assert "remember_turn" not in fake.names()
+    assert f"belongs to dataset {OTHER_DATASET_ID}" in text
+    assert fake.names() == ["get_session"]
 
 
 @pytest.mark.asyncio
@@ -835,6 +911,7 @@ async def test_api_remember_turn_posts_a_qa_entry():
         "session_id": "s",
     }
     assert body(requests[1])["dataset_id"] == DATASET_ID
+    assert "dataset_name" not in body(requests[1])
     assert result == {
         "status": "session_stored",
         "qa_id": QA_ID,
@@ -1232,6 +1309,7 @@ async def test_local_remember_turn_remembers_a_qa_entry(no_serve):
     assert (entry.question, entry.answer, entry.context, entry.node_set) == ("q", "a", "", ["p"])
     assert first.kwargs == {"dataset_name": "ds", "session_id": "s"}
     assert second.kwargs["dataset_id"] == UUID(DATASET_ID)
+    assert "dataset_name" not in second.kwargs
     assert result["qa_id"] == QA_ID and result["dataset_id"] == DATASET_ID
 
 

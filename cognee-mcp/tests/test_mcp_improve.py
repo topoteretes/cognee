@@ -49,6 +49,9 @@ class RecordingImproveClient:
         self.calls: list[dict] = []
         self._result = result if result is not None else _improve_payload()
 
+    async def get_session(self, session_id, *, last_n):
+        return None
+
     async def improve(self, **kwargs):
         self.calls.append(kwargs)
         return self._result
@@ -65,7 +68,7 @@ async def test_mcp_improve_forwards_every_option(monkeypatch):
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
     await server.improve(
-        dataset_name="ds",
+        dataset_id=DATASET_ID,
         session_ids="s1, s2",
         build_global_context_index=True,
         build_truth_subspace=True,
@@ -74,11 +77,11 @@ async def test_mcp_improve_forwards_every_option(monkeypatch):
 
     assert fake_client.calls == [
         {
-            "dataset_name": "ds",
+            "dataset_name": None,
             "session_ids": ["s1", "s2"],
             "build_global_context_index": True,
             "build_truth_subspace": True,
-            "dataset_id": None,
+            "dataset_id": UUID(DATASET_ID),
             "run_in_background": True,
         }
     ]
@@ -107,10 +110,10 @@ async def test_mcp_improve_summarizes_every_stage(monkeypatch):
 
     monkeypatch.setattr(server, "cognee_client", RecordingImproveClient())
 
-    result = await server.improve(dataset_name="ds")
+    result = await server.improve(dataset_id=DATASET_ID)
 
     text = result[0].text
-    assert text.splitlines()[0] == "Improve completed for dataset 'ds'. Sessions: 1."
+    assert text.splitlines()[0] == f"Improve completed for dataset '{DATASET_ID}'. Sessions: 1."
     assert "- feedback_weights: skipped (no_session_ids)" in text
     assert "- review_conflicts: completed (nodes=3)" in text
 
@@ -130,7 +133,7 @@ async def test_mcp_improve_reports_errored_stages_and_failures(monkeypatch):
         ],
     )
     monkeypatch.setattr(server, "cognee_client", RecordingImproveClient(payload))
-    text = (await server.improve(dataset_name="ds"))[0].text
+    text = (await server.improve(dataset_id=DATASET_ID))[0].text
     assert "Improve errored" in text
     assert "- persist_agent_traces: errored (RuntimeError: boom)" in text
 
@@ -139,7 +142,7 @@ async def test_mcp_improve_reports_errored_stages_and_failures(monkeypatch):
             raise RuntimeError("upstream is down")
 
     monkeypatch.setattr(server, "cognee_client", ExplodingClient())
-    text = (await server.improve(dataset_name="ds"))[0].text
+    text = (await server.improve(dataset_id=DATASET_ID))[0].text
     assert text.startswith("Error: Improve failed")
     assert "upstream is down" in text
 
@@ -245,7 +248,6 @@ async def test_cognee_client_improve_addresses_the_dataset_by_id():
         await client.close()
 
     assert json.loads(requests[0].content.decode()) == {
-        "dataset_name": "ds",
         "dataset_id": DATASET_ID,
     }
 
@@ -318,9 +320,9 @@ async def test_mcp_remember_forwards_self_improvement(monkeypatch):
     fake_client = RecordingRememberClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
-    await server.remember(data="alice prefers async updates", dataset_name="ds")
+    await server.remember(data="alice prefers async updates", dataset_id=DATASET_ID)
     await server.remember(
-        data="alice prefers async updates", dataset_name="ds", self_improvement=False
+        data="alice prefers async updates", dataset_id=DATASET_ID, self_improvement=False
     )
 
     assert fake_client.calls[0]["self_improvement"] is True
@@ -342,7 +344,9 @@ async def test_mcp_remember_background_forwards_self_improvement(monkeypatch):
 
     monkeypatch.setattr(server, "_track_background", track)
 
-    await server.remember(data="note", dataset_name="ds", background=True, self_improvement=False)
+    await server.remember(
+        data="note", dataset_id=DATASET_ID, background=True, self_improvement=False
+    )
 
     assert len(tracked) == 1
     await tracked[0]

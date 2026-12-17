@@ -133,10 +133,13 @@ async def test_successful_recall_never_probes_or_changes_query(monkeypatch):
     payload = [{"source": "session", "answer": "cached memory"}]
     fake = SimpleNamespace(recall=AsyncMock(return_value=payload), get_recall_state=AsyncMock())
     monkeypatch.setattr(server, "cognee_client", fake)
-    result = await server.recall("query", datasets="a,b", session_id="session", top_k=9)
+    first, second = uuid4(), uuid4()
+    result = await server.recall(
+        "query", dataset_ids=f"{first},{second}", session_id="session", top_k=9
+    )
     assert result[0].text == "1 memory found (1 from sessions)\n[session] cached memory"
     fake.get_recall_state.assert_not_awaited()
-    assert fake.recall.call_args.kwargs["datasets"] == ["a", "b"]
+    assert fake.recall.call_args.kwargs["dataset_ids"] == [first, second]
     assert fake.recall.call_args.kwargs["top_k"] == 9
 
 
@@ -148,11 +151,12 @@ async def test_marker_is_not_a_hit_and_indexing_state_is_checked(monkeypatch):
         get_recall_state=AsyncMock(return_value=RecallState("indexing", 12, 40)),
     )
     monkeypatch.setattr(server, "cognee_client", fake)
-    result = await server.recall("query", datasets="project")
+    project = uuid4()
+    result = await server.recall("query", dataset_ids=str(project))
     assert result[0].text.startswith("still indexing — 12/40 items processed")
     assert result[0].text.endswith("[system] Graph warming up")
     # The caller shares its remaining budget so every hop inside is bounded by it.
-    fake.get_recall_state.assert_awaited_once_with(["project"], deadline=ANY)
+    fake.get_recall_state.assert_awaited_once_with(dataset_ids=[project], deadline=ANY)
 
 
 @pytest.mark.asyncio
@@ -315,7 +319,7 @@ async def test_direct_diagnostics_skip_status_without_a_readable_dataset(monkeyp
 async def test_diagnostic_deadline_cancels_probe(monkeypatch):
     cancelled = asyncio.Event()
 
-    async def probe(_datasets, *, deadline=None):
+    async def probe(*, dataset_ids, deadline=None):
         try:
             await asyncio.Event().wait()
         finally:
@@ -345,13 +349,14 @@ async def test_queued_ingestion_is_indexing_before_pipeline_record_exists(monkey
 
     fake.remember = remember
     monkeypatch.setattr(server, "cognee_client", fake)
-    await server.remember("synthetic data", dataset_name="target", background=True)
+    target = str(uuid4())
+    await server.remember("synthetic data", dataset_id=target, background=True)
     tasks = list(server._background_task_datasets)
     try:
-        result = await server.recall("query", datasets="target")
+        result = await server.recall("query", dataset_ids=target)
         assert result[0].text.startswith("still indexing")
         fake.get_recall_state.assert_not_awaited()
-        result = await server.recall("query", datasets="unrelated")
+        result = await server.recall("query", dataset_ids=str(uuid4()))
         assert result[0].text == "no matching memories"
     finally:
         gate.set()
@@ -402,12 +407,13 @@ async def test_ambiguous_name_skips_indexing_hint_and_diagnostics(monkeypatch):
 
     fake.remember = remember
     monkeypatch.setattr(server, "cognee_client", fake)
-    await server.remember("synthetic data", dataset_name="target", background=True)
+    target = str(uuid4())
+    await server.remember("synthetic data", dataset_id=target, background=True)
     tasks = list(server._background_task_datasets)
     try:
         # A queued ingest must not tell the agent to retry the same ambiguous name.
-        for datasets in ("target", "unrelated"):
-            result = await server.recall("query", datasets=datasets)
+        for dataset_id in (target, str(uuid4())):
+            result = await server.recall("query", dataset_ids=dataset_id)
             assert result[0].text.startswith("name is ambiguous — pick a candidate\n[code] ")
             assert result[0].meta["cognee/memory"] == {"count": 0, "state": "ambiguous"}
         fake.get_recall_state.assert_not_awaited()

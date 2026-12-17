@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from fastmcp import Client
@@ -21,16 +22,17 @@ async def test_code_search_forwards_a_code_scoped_structured_query(monkeypatch):
     )
     monkeypatch.setattr(server, "cognee_client", fake)
 
+    dataset_id = uuid4()
     await server.code_search(
         operation="query_facts",
         arguments={"kinds": ["module", "symbol"], "limit": 100},
-        datasets="test-code-dataset",
+        dataset_ids=str(dataset_id),
     )
 
     assert fake.recall.call_args.kwargs == {
         "query_text": "",
         "search_type": "CODE",
-        "datasets": ["test-code-dataset"],
+        "dataset_ids": [dataset_id],
         "session_id": None,
         "system_prompt": None,
         "top_k": 15,
@@ -54,7 +56,10 @@ async def test_code_search_schema_is_available_in_default_mode():
 
     schema = tools["code_search"].input_schema
     properties = schema["properties"]
-    assert {"operation", "arguments", "datasets", "query", "top_k"} <= set(properties)
+    assert {"operation", "arguments", "dataset_ids", "query", "top_k"} <= set(properties)
+    assert "dataset_ids" in tools["recall"].inputSchema["properties"]
+    for name in ("remember", "remember_turn"):
+        assert "dataset_id" in tools[name].inputSchema["properties"]
     assert set(properties["operation"]["enum"]) == {
         "query_facts",
         "explore",

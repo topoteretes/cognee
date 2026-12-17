@@ -1055,8 +1055,8 @@ def test_tool_call_runs_as_the_signed_in_user_and_as_the_api_key_owner(http, mon
     monkeypatch.setattr(server, "cognee_client", recording)
     _, tokens = _sign_in(http)
 
-    _call_tool(http, tokens["access_token"], "remember", {"data": "a", "dataset_name": "d"})
-    _call_tool(http, "bob-api-key", "remember", {"data": "b", "dataset_name": "d"})
+    _call_tool(http, tokens["access_token"], "remember", {"data": "a"})
+    _call_tool(http, "bob-api-key", "remember", {"data": "b"})
 
     assert recording.subjects == [ALICE, BOB]
 
@@ -1068,9 +1068,7 @@ def test_background_work_keeps_the_caller(http, monkeypatch):
     recording = CallerRecordingClient()
     monkeypatch.setattr(server, "cognee_client", recording)
 
-    text = _call_tool(
-        http, "bob-api-key", "remember", {"data": "b", "dataset_name": "d", "background": True}
-    )
+    text = _call_tool(http, "bob-api-key", "remember", {"data": "b", "background": True})
     http.portal.call(asyncio.wait_for, recording.done.wait(), 5)
 
     assert "Background process launched" in text
@@ -1079,10 +1077,11 @@ def test_background_work_keeps_the_caller(http, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_background_errors_are_reported_to_their_caller_only(monkeypatch):
-    """Dataset names repeat across users, and an error message names its data."""
+    """The default dataset's name repeats across users, and an error message names its data."""
     from src import caller, server
 
     monkeypatch.setattr(server, "_task_errors", {})
+    default_dataset = server._agent_scoped_default_dataset()
 
     def as_caller(subject):
         return caller._caller_token.set(
@@ -1091,14 +1090,14 @@ async def test_background_errors_are_reported_to_their_caller_only(monkeypatch):
 
     reset = as_caller(ALICE)
     try:
-        server._record_task_error("notes", "could not read alice-secret.pdf")
-        assert "alice-secret.pdf" in (await server.cognify_status("notes"))[0].text
+        server._record_task_error(default_dataset, "could not read alice-secret.pdf")
+        assert "alice-secret.pdf" in (await server.cognify_status())[0].text
     finally:
         caller._caller_token.reset(reset)
 
     reset = as_caller(BOB)
     try:
-        assert "alice-secret.pdf" not in (await server.cognify_status("notes"))[0].text
+        assert "alice-secret.pdf" not in (await server.cognify_status())[0].text
     finally:
         caller._caller_token.reset(reset)
 
@@ -2253,10 +2252,8 @@ def test_a_tool_call_and_its_background_work_run_as_the_caller(provider, monkeyp
         path = "/sse" if transport == "sse" else "/mcp"
         headers = {"Authorization": "Bearer bob-api-key"}
         async with Client(transport_class(base_url + path, headers=headers)) as client:
-            await client.call_tool("remember", {"data": "b", "dataset_name": "d"})
-            await client.call_tool(
-                "remember", {"data": "b", "dataset_name": "d", "background": True}
-            )
+            await client.call_tool("remember", {"data": "b"})
+            await client.call_tool("remember", {"data": "b", "background": True})
             while len(recording.subjects) < 2:
                 await asyncio.sleep(0.01)
 
@@ -2283,8 +2280,8 @@ class FailingLaterClient:
 
 
 def test_queued_work_and_its_errors_are_shown_to_their_caller_only(http, monkeypatch):
-    """Dataset names repeat across users: another caller's queued remember and
-    its error must not show up under the same name."""
+    """The default dataset's name repeats across users: another caller's queued
+    remember and its error must not show up under the same name."""
     from src import server
 
     failing = FailingLaterClient()
@@ -2292,13 +2289,13 @@ def test_queued_work_and_its_errors_are_shown_to_their_caller_only(http, monkeyp
     monkeypatch.setattr(server, "_task_errors", {})
 
     def status(token):
-        return _call_tool(http, token, "cognify_status", {"dataset_name": "notes"})
+        return _call_tool(http, token, "cognify_status", {})
 
     _call_tool(
         http,
         "alice-api-key",
         "remember",
-        {"data": "alice-secret.pdf", "dataset_name": "notes", "background": True},
+        {"data": "alice-secret.pdf", "background": True},
     )
     assert "queued" in status("alice-api-key")
     assert "queued" not in status("bob-api-key")

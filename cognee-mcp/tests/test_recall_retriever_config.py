@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -56,13 +57,13 @@ async def test_recall_tool_forwards_retriever_specific_config(monkeypatch):
 
     await server.recall(
         "q",
-        datasets="d",
+        dataset_ids=str(uuid4()),
         search_type="HYBRID_COMPLETION_DECOMPOSITION",
         retriever_specific_config=config,
     )
     assert fake.recall.call_args.kwargs["retriever_specific_config"] == config
 
-    await server.recall("q", datasets="d")
+    await server.recall("q", dataset_ids=str(uuid4()))
     assert fake.recall.call_args.kwargs["retriever_specific_config"] is None
     # top_k is left to the client's default when the caller sends none
     assert fake.recall.call_args.kwargs["top_k"] is None
@@ -203,7 +204,7 @@ async def test_recall_tool_checks_the_caller_config_like_the_api(monkeypatch, co
     # Direct mode calls cognee.recall() without the REST checks; the tool applies them itself.
     fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
     monkeypatch.setattr(server, "cognee_client", fake)
-    result = await server.recall("q", datasets="d", retriever_specific_config=config)
+    result = await server.recall("q", dataset_ids=str(uuid4()), retriever_specific_config=config)
     assert result[0].text.startswith("Error:")
     assert message in result[0].text
     fake.recall.assert_not_called()
@@ -215,7 +216,7 @@ async def test_recall_tool_puts_no_upper_bound_on_a_result_size(monkeypatch):
     fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
     monkeypatch.setattr(server, "cognee_client", fake)
     result = await server.recall(
-        "q", datasets="d", retriever_specific_config={"chunks_top_k": 1000000000}
+        "q", dataset_ids=str(uuid4()), retriever_specific_config={"chunks_top_k": 1000000000}
     )
     assert not result[0].text.startswith("Error:")
     assert fake.recall.call_args.kwargs["retriever_specific_config"]["chunks_top_k"] == 1000000000
@@ -226,7 +227,7 @@ async def test_recall_tool_passes_a_valid_config_and_unknown_keys(monkeypatch):
     fake = SimpleNamespace(recall=AsyncMock(return_value=[]), get_recall_state=AsyncMock())
     monkeypatch.setattr(server, "cognee_client", fake)
     config = {"chunks_top_k": 20, "max_subqueries": 4, "some_future_key": True}
-    await server.recall("q", datasets="d", retriever_specific_config=config)
+    await server.recall("q", dataset_ids=str(uuid4()), retriever_specific_config=config)
     assert fake.recall.call_args.kwargs["retriever_specific_config"] == config
 
 

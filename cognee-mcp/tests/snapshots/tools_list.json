@@ -74,7 +74,7 @@
             "default": null,
             "description": "Operation-specific structured arguments. Do not include an \"operation\"\nkey here; select it with the operation parameter."
           },
-          "datasets": {
+          "dataset_ids": {
             "anyOf": [
               {
                 "type": "string"
@@ -84,7 +84,7 @@
               }
             ],
             "default": null,
-            "description": "Comma-separated Cognee dataset names containing indexed code."
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
           },
           "operation": {
             "description": "Code-graph operation: query_facts, explore, traverse, find_path,\nimpact_analysis, insights, architecture, delta, capabilities, search,\nneighbors, subgraph, flows, hubs, or ask.",
@@ -134,11 +134,11 @@
           ]
         }
       },
-      "description": "Check the progress of background ingestion started by remember(background=True). Reports active and completed pipeline jobs for a dataset, including jobs that fail, which a backgrounded call could not return inline.",
+      "description": "Check the progress of background ingestion started by remember(background=True). Reports active and completed pipeline jobs, including failures. Pass the same dataset_id as remember. Omit only for default memory.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "dataset_name": {
+          "dataset_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -147,7 +147,8 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "pipelines": {
             "anyOf": [
@@ -168,6 +169,30 @@
       },
       "name": "cognify_status",
       "title": "Cognify Status"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "datasets"
+          ]
+        }
+      },
+      "description": "Create an empty dataset you own, only when the user requests a new one.\n\nPass a new name without spaces or dots. Existing datasets, including\nshared ones, use the UUID from list_datasets. Never create a copy to\nwork around missing permissions. Use the returned dataset_id for writes.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "create_dataset",
+      "title": "Create Dataset"
     },
     {
       "_meta": {
@@ -196,7 +221,7 @@
           ]
         }
       },
-      "description": "Delete data from memory.\n\nCan target a single data item, a specific dataset (by name or id),\neverything the user owns, or one session. Removes data from the\nrelational DB, graph DB, and vector DB.",
+      "description": "Delete data from memory.\n\nCan target a single data item, a specific dataset by UUID,\neverything the user owns, or one session. Removes data from the\nrelational DB, graph DB, and vector DB.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -215,19 +240,7 @@
               }
             ],
             "default": null,
-            "description": "UUID of a single data item to delete. Must be paired with `dataset`\nor `dataset_id` so the owning dataset is unambiguous. To find both,\ncall `recall` with include_references=true and copy them from the\n`refs:` line of the hit to delete."
-          },
-          "dataset": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Dataset name to delete entirely."
+            "description": "UUID of a single data item to delete. Pair it with dataset_id.\nUse recall with include_references=true to find both IDs."
           },
           "dataset_id": {
             "anyOf": [
@@ -239,7 +252,7 @@
               }
             ],
             "default": null,
-            "description": "UUID of the dataset to delete entirely, or to scope `data_id`."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "everything": {
             "default": false,
@@ -328,19 +341,7 @@
               }
             ],
             "default": null,
-            "description": "UUID of the dataset to process; takes precedence over dataset_name.\nA name resolves only among the datasets you own, so use the id for\na dataset shared with you."
-          },
-          "dataset_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Dataset to process. Defaults to the current MCP client's\nagent-scoped dataset, or \"main_dataset\" if no client identity is\ndetected."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "run_in_background": {
             "default": false,
@@ -369,11 +370,12 @@
       "_meta": {
         "fastmcp": {
           "tags": [
-            "datasets"
+            "datasets",
+            "default"
           ]
         }
       },
-      "description": "List your datasets: the datasets you can read, with their names and ids.\n\nDataset names go to recall's datasets filter and to the dataset_name of\nremember, remember_turn and improve; ids go to improve's and forget's\ndataset_id (needed for a dataset shared with you).",
+      "description": "List the datasets I have access to, including names, UUIDs and ownership.\n\nUse the matching UUID for both owned and shared datasets. Ask which\none if the name is ambiguous. Read access alone does not grant write\naccess. Pass dataset_ids to recall or code_search and dataset_id to\nremember, remember_turn, cognify_status, improve or forget. If\ncreate_dataset is unlisted, find it with search_tools and use call_tool.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -448,7 +450,7 @@
           ]
         }
       },
-      "description": "Search memory with auto-routing and session awareness.\n\nWhen session_id is provided without datasets or search_type,\nsearches session cache first by keyword matching. Falls through\nto the permanent knowledge graph if no session results match.\n\nAuto-routing picks the best search strategy when search_type\nis not specified.",
+      "description": "Search memory with auto-routing and session awareness.\n\nWhen a dataset is mentioned, find its UUID with list_datasets and\npass dataset_ids. Ask which dataset if ambiguous. Never widen a failed\nsearch by dropping the filter. For unlisted tools, use search_tools\nthen call_tool.\n\nWhen session_id is provided without a dataset filter or search_type,\nsearches session cache first by keyword matching. Falls through\nto the permanent knowledge graph if no session results match.\n\nAuto-routing picks the best search strategy when search_type\nis not specified.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -465,7 +467,7 @@
             "default": null,
             "description": "'code' scope only: structured operation and arguments for the\ndeterministic code-graph query, e.g. {\"operation\": \"query_facts\",\n\"property\": \"language\", \"limit\": 500}. Supported operations:\nquery_facts, explore, traverse, find_path, impact_analysis, insights,\narchitecture, delta, capabilities, search, neighbors, subgraph, flows,\nhubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the\nquery text. If an 'explore' name matches several nodes, the result\nlists them as candidates (id, name, kind, file, repo; the 10 most\nreferenced, or every one with \"all_candidates\": true); call again with\n{\"operation\": \"explore\", \"id\": <the id you meant>}. Most operations take exact node names/IDs or structured\nfilters; search and ask take natural-language text."
           },
-          "datasets": {
+          "dataset_ids": {
             "anyOf": [
               {
                 "type": "string"
@@ -475,7 +477,7 @@
               }
             ],
             "default": null,
-            "description": "Comma-separated owned dataset names to search within. When omitted,\nthe server searches memory the caller can read; no default name is added."
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
           },
           "include_references": {
             "default": false,
@@ -582,7 +584,7 @@
           ]
         }
       },
-      "description": "Store data in memory.\n\nTwo modes depending on whether session_id is provided:\n\nWithout session_id (permanent memory): Runs the full add + cognify\npipeline to ingest data and build the knowledge graph, then the\nself-improvement loop (improve) unless self_improvement=False.\n\nWith session_id (session memory): Stores the data in the session\ncache. Direct mode may also bridge it to the graph in the background;\nAPI mode uses typed cache entries and does not bridge to the graph.\nOmit session_id when the content should be stored as permanent graph memory.\n\nPass either `data` (text) or `filename` + `content_base64` (a file\nupload, up to 10 MB), not both. File uploads are permanent-memory\nonly and don't support session_id.",
+      "description": "Store data in memory.\n\nWhen a dataset is mentioned, use list_datasets and pass its UUID as\ndataset_id. If several match, ask which one. Only use create_dataset\nif the user wants a new dataset. Never retry a failed write without its ID.\n\nTwo modes depending on whether session_id is provided:\n\nWithout session_id (permanent memory): Runs the full add + cognify\npipeline to ingest data and build the knowledge graph, then the\nself-improvement loop (improve) unless self_improvement=False.\n\nWith session_id (session memory): Stores the data in the session\ncache. Direct mode may also bridge it to the graph in the background;\nAPI mode uses typed cache entries and does not bridge to the graph.\nOmit session_id when the content should be stored as permanent graph memory.\n\nPass either `data` (text) or `filename` + `content_base64` (a file\nupload, up to 10 MB), not both. File uploads are permanent-memory\nonly and don't support session_id.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -627,7 +629,7 @@
             "default": null,
             "description": "The text content to store. Mutually exclusive with\nfilename/content_base64."
           },
-          "dataset_name": {
+          "dataset_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -637,7 +639,7 @@
               }
             ],
             "default": null,
-            "description": "Target dataset name. Defaults to the current MCP client's\nagent-scoped dataset (e.g. \"cursor_vscode_memory\"), or\n\"main_dataset\" if no client identity is detected."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "filename": {
             "anyOf": [
@@ -729,7 +731,7 @@
             "description": "What the answer was based on, e.g. its sources or the memory it used.",
             "type": "string"
           },
-          "dataset_name": {
+          "dataset_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -739,7 +741,7 @@
               }
             ],
             "default": null,
-            "description": "Dataset the session belongs to. A session belongs to the dataset of\nits first write: omit dataset_name to use that dataset, or for a new\nsession the current MCP client's agent-scoped dataset (e.g.\n\"cursor_vscode_memory\"), the same default improve uses."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "node_set": {
             "anyOf": [
@@ -838,7 +840,7 @@
             "default": null,
             "description": "Operation-specific structured arguments. Do not include an \"operation\"\nkey here; select it with the operation parameter."
           },
-          "datasets": {
+          "dataset_ids": {
             "anyOf": [
               {
                 "type": "string"
@@ -848,7 +850,7 @@
               }
             ],
             "default": null,
-            "description": "Comma-separated Cognee dataset names containing indexed code."
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
           },
           "operation": {
             "description": "Code-graph operation: query_facts, explore, traverse, find_path,\nimpact_analysis, insights, architecture, delta, capabilities, search,\nneighbors, subgraph, flows, hubs, or ask.",
@@ -917,7 +919,7 @@
           ]
         }
       },
-      "description": "Delete data from memory.\n\nCan target a single data item, a specific dataset (by name or id),\neverything the user owns, or one session. Removes data from the\nrelational DB, graph DB, and vector DB.",
+      "description": "Delete data from memory.\n\nCan target a single data item, a specific dataset by UUID,\neverything the user owns, or one session. Removes data from the\nrelational DB, graph DB, and vector DB.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -936,19 +938,7 @@
               }
             ],
             "default": null,
-            "description": "UUID of a single data item to delete. Must be paired with `dataset`\nor `dataset_id` so the owning dataset is unambiguous. To find both,\ncall `recall` with include_references=true and copy them from the\n`refs:` line of the hit to delete."
-          },
-          "dataset": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Dataset name to delete entirely."
+            "description": "UUID of a single data item to delete. Pair it with dataset_id.\nUse recall with include_references=true to find both IDs."
           },
           "dataset_id": {
             "anyOf": [
@@ -960,7 +950,7 @@
               }
             ],
             "default": null,
-            "description": "UUID of the dataset to delete entirely, or to scope `data_id`."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "everything": {
             "default": false,
@@ -1019,19 +1009,7 @@
               }
             ],
             "default": null,
-            "description": "UUID of the dataset to process; takes precedence over dataset_name.\nA name resolves only among the datasets you own, so use the id for\na dataset shared with you."
-          },
-          "dataset_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Dataset to process. Defaults to the current MCP client's\nagent-scoped dataset, or \"main_dataset\" if no client identity is\ndetected."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "run_in_background": {
             "default": false,
@@ -1060,12 +1038,30 @@
       "_meta": {
         "fastmcp": {
           "tags": [
+            "datasets",
+            "default"
+          ]
+        }
+      },
+      "description": "List the datasets I have access to, including names, UUIDs and ownership.\n\nUse the matching UUID for both owned and shared datasets. Ask which\none if the name is ambiguous. Read access alone does not grant write\naccess. Pass dataset_ids to recall or code_search and dataset_id to\nremember, remember_turn, cognify_status, improve or forget. If\ncreate_dataset is unlisted, find it with search_tools and use call_tool.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_datasets",
+      "title": "List Datasets"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
             "default",
             "memory"
           ]
         }
       },
-      "description": "Search memory with auto-routing and session awareness.\n\nWhen session_id is provided without datasets or search_type,\nsearches session cache first by keyword matching. Falls through\nto the permanent knowledge graph if no session results match.\n\nAuto-routing picks the best search strategy when search_type\nis not specified.",
+      "description": "Search memory with auto-routing and session awareness.\n\nWhen a dataset is mentioned, find its UUID with list_datasets and\npass dataset_ids. Ask which dataset if ambiguous. Never widen a failed\nsearch by dropping the filter. For unlisted tools, use search_tools\nthen call_tool.\n\nWhen session_id is provided without a dataset filter or search_type,\nsearches session cache first by keyword matching. Falls through\nto the permanent knowledge graph if no session results match.\n\nAuto-routing picks the best search strategy when search_type\nis not specified.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1082,7 +1078,7 @@
             "default": null,
             "description": "'code' scope only: structured operation and arguments for the\ndeterministic code-graph query, e.g. {\"operation\": \"query_facts\",\n\"property\": \"language\", \"limit\": 500}. Supported operations:\nquery_facts, explore, traverse, find_path, impact_analysis, insights,\narchitecture, delta, capabilities, search, neighbors, subgraph, flows,\nhubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the\nquery text. If an 'explore' name matches several nodes, the result\nlists them as candidates (id, name, kind, file, repo; the 10 most\nreferenced, or every one with \"all_candidates\": true); call again with\n{\"operation\": \"explore\", \"id\": <the id you meant>}. Most operations take exact node names/IDs or structured\nfilters; search and ask take natural-language text."
           },
-          "datasets": {
+          "dataset_ids": {
             "anyOf": [
               {
                 "type": "string"
@@ -1092,7 +1088,7 @@
               }
             ],
             "default": null,
-            "description": "Comma-separated owned dataset names to search within. When omitted,\nthe server searches memory the caller can read; no default name is added."
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
           },
           "include_references": {
             "default": false,
@@ -1199,7 +1195,7 @@
           ]
         }
       },
-      "description": "Store data in memory.\n\nTwo modes depending on whether session_id is provided:\n\nWithout session_id (permanent memory): Runs the full add + cognify\npipeline to ingest data and build the knowledge graph, then the\nself-improvement loop (improve) unless self_improvement=False.\n\nWith session_id (session memory): Stores the data in the session\ncache. Direct mode may also bridge it to the graph in the background;\nAPI mode uses typed cache entries and does not bridge to the graph.\nOmit session_id when the content should be stored as permanent graph memory.\n\nPass either `data` (text) or `filename` + `content_base64` (a file\nupload, up to 10 MB), not both. File uploads are permanent-memory\nonly and don't support session_id.",
+      "description": "Store data in memory.\n\nWhen a dataset is mentioned, use list_datasets and pass its UUID as\ndataset_id. If several match, ask which one. Only use create_dataset\nif the user wants a new dataset. Never retry a failed write without its ID.\n\nTwo modes depending on whether session_id is provided:\n\nWithout session_id (permanent memory): Runs the full add + cognify\npipeline to ingest data and build the knowledge graph, then the\nself-improvement loop (improve) unless self_improvement=False.\n\nWith session_id (session memory): Stores the data in the session\ncache. Direct mode may also bridge it to the graph in the background;\nAPI mode uses typed cache entries and does not bridge to the graph.\nOmit session_id when the content should be stored as permanent graph memory.\n\nPass either `data` (text) or `filename` + `content_base64` (a file\nupload, up to 10 MB), not both. File uploads are permanent-memory\nonly and don't support session_id.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1244,7 +1240,7 @@
             "default": null,
             "description": "The text content to store. Mutually exclusive with\nfilename/content_base64."
           },
-          "dataset_name": {
+          "dataset_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -1254,7 +1250,7 @@
               }
             ],
             "default": null,
-            "description": "Target dataset name. Defaults to the current MCP client's\nagent-scoped dataset (e.g. \"cursor_vscode_memory\"), or\n\"main_dataset\" if no client identity is detected."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "filename": {
             "anyOf": [
@@ -1346,7 +1342,7 @@
             "description": "What the answer was based on, e.g. its sources or the memory it used.",
             "type": "string"
           },
-          "dataset_name": {
+          "dataset_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -1356,7 +1352,7 @@
               }
             ],
             "default": null,
-            "description": "Dataset the session belongs to. A session belongs to the dataset of\nits first write: omit dataset_name to use that dataset, or for a new\nsession the current MCP client's agent-scoped dataset (e.g.\n\"cursor_vscode_memory\"), the same default improve uses."
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
           },
           "node_set": {
             "anyOf": [

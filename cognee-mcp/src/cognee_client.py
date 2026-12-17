@@ -584,6 +584,20 @@ class CogneeClient:
                 await self.cognee.cognify(**kwargs)
                 return {"status": "success", "message": "Cognify completed successfully"}
 
+    def _read_scope(
+        self, datasets: list[str] | None, dataset_ids: list[UUID] | None
+    ) -> dict[str, Any]:
+        """Send one explicit filter, or let Cognee resolve all readable datasets."""
+        if dataset_ids is not None:
+            if not dataset_ids:
+                raise ValueError("dataset_ids must contain at least one UUID.")
+            return {
+                "dataset_ids": [str(value) for value in dataset_ids]
+                if self.use_api
+                else dataset_ids
+            }
+        return {"datasets": datasets} if datasets else {}
+
     async def search(
         self,
         query_text: str,
@@ -591,6 +605,7 @@ class CogneeClient:
         datasets: list[str] | None = None,
         system_prompt: str | None = None,
         top_k: int = 15,
+        dataset_ids: list[UUID] | None = None,
     ) -> Any:
         """
         Search the knowledge graph.
@@ -602,7 +617,9 @@ class CogneeClient:
         query_type : str
             Type of search (e.g., "GRAPH_COMPLETION", "INSIGHTS", etc.)
         datasets : List[str], optional
-            List of datasets to search
+            Names of datasets owned by the caller
+        dataset_ids : List[UUID], optional
+            IDs of readable datasets, including shared ones. Takes precedence over names.
         system_prompt : str, optional
             System prompt for completion searches
         top_k : int
@@ -617,10 +634,7 @@ class CogneeClient:
             # API mode: Make HTTP request
             endpoint = f"{self.api_url}/api/v1/search"
             payload = {"query": query_text, "search_type": query_type.upper(), "top_k": top_k}
-            # Omitted scope is resolved by the server, including shared datasets.
-            # Converting its dataset list back to names loses owner-only resolution.
-            if datasets:
-                payload["datasets"] = datasets
+            payload.update(self._read_scope(datasets, dataset_ids))
             if system_prompt:
                 payload["system_prompt"] = system_prompt
 
@@ -638,8 +652,7 @@ class CogneeClient:
                     "top_k": top_k,
                     **await caller_user_kwargs(),
                 }
-                if datasets:
-                    search_kwargs["datasets"] = datasets
+                search_kwargs.update(self._read_scope(datasets, dataset_ids))
                 if system_prompt:
                     search_kwargs["system_prompt"] = system_prompt
                 results = await self.cognee.search(**search_kwargs)
@@ -816,9 +829,34 @@ class CogneeClient:
             with redirect_stdout(sys.stderr):
                 datasets = await self.cognee.datasets.list_datasets(**await caller_user_kwargs())
                 return [
-                    {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
+                    {
+                        "id": str(d.id),
+                        "name": d.name,
+                        "created_at": str(d.created_at) if d.created_at else None,
+                        "owner_id": str(d.owner_id) if getattr(d, "owner_id", None) else None,
+                    }
                     for d in datasets
                 ]
+
+    async def create_dataset(self, name: str) -> UUID:
+        """Create an empty dataset for this caller and return its UUID."""
+        response = await self._service_request("POST", "/api/v1/datasets", json_body={"name": name})
+        if response is not None:
+            response.raise_for_status()
+            dataset_id = UUID(response.json()["id"])
+            # POST also returns existing rows by owner and name. Only advertise
+            # an ID that the caller can actually see in the active tenant.
+            visible = await self.list_datasets()
+            if not any(str(d["id"]) == str(dataset_id) and d["name"] == name for d in visible):
+                raise ValueError("The returned dataset is not visible in the current tenant.")
+            return dataset_id
+
+        from cognee.modules.data.methods.create_authorized_dataset import create_authorized_dataset
+
+        with redirect_stdout(sys.stderr):
+            # The network caller, or the default user over stdio.
+            dataset = await create_authorized_dataset(name, await get_caller_user())
+            return dataset.id
 
     async def get_document(
         self,
@@ -892,7 +930,7 @@ class CogneeClient:
     async def remember(
         self,
         data: Any,
-        dataset_name: str = "main_dataset",
+        dataset_name: str | None = "main_dataset",
         session_id: str | None = None,
         custom_prompt: str | None = None,
         filename: str | None = None,
@@ -900,8 +938,12 @@ class CogneeClient:
         ontology_key: str | list[str] | None = None,
         self_improvement: bool = True,
         node_set: list[str] | None = None,
+        dataset_id: UUID | None = None,
     ) -> dict[str, Any]:
         """Store data in memory via remember().
+
+        A dataset_id selects an existing writable dataset, including a shared
+        one, and takes precedence over dataset_name.
 
         With session_id: direct mode may bridge cache entries to the graph;
         self_improvement=False disables that bridge. API typed entries stay
@@ -951,13 +993,16 @@ class CogneeClient:
                     question="",
                     answer=str(data),
                     dataset_name=dataset_name,
+                    dataset_id=str(dataset_id) if dataset_id else None,
                     node_set=node_set,
                     self_improvement=self_improvement,
                 )
 
             endpoint = f"{self.api_url}/api/v1/remember"
             files = self._build_upload(data, filename, content_base64)
-            form_data: dict[str, Any] = {"datasetName": dataset_name}
+            form_data: dict[str, Any] = (
+                {"datasetId": str(dataset_id)} if dataset_id else {"datasetName": dataset_name}
+            )
             if custom_prompt:
                 form_data["custom_prompt"] = custom_prompt
             if ontology_keys:
@@ -1010,11 +1055,11 @@ class CogneeClient:
                 else:
                     remember_data = data
 
-                kwargs = {
-                    "data": remember_data,
-                    "dataset_name": dataset_name,
-                    **await caller_user_kwargs(),
-                }
+                kwargs = {"data": remember_data, **await caller_user_kwargs()}
+                if dataset_id:
+                    kwargs["dataset_id"] = dataset_id
+                else:
+                    kwargs["dataset_name"] = dataset_name
                 if ontology_config is not None:
                     kwargs["config"] = {"ontology_config": ontology_config}
                 if session_id:
@@ -1030,12 +1075,19 @@ class CogneeClient:
 
                 return {
                     "status": getattr(result, "status", "completed"),
-                    "dataset_name": dataset_name,
+                    "dataset_name": getattr(result, "dataset_name", None)
+                    if dataset_id
+                    else dataset_name,
+                    **({"dataset_id": str(dataset_id)} if dataset_id else {}),
                     "session_id": session_id,
                 }
 
     async def get_recall_state(
-        self, datasets: list[str] | None = None, *, deadline: float | None = None
+        self,
+        datasets: list[str] | None = None,
+        *,
+        dataset_ids: list[UUID] | None = None,
+        deadline: float | None = None,
     ) -> RecallState:
         """Best-effort empty-result diagnostics; never fetch documents or run an LLM.
 
@@ -1062,11 +1114,15 @@ class CogneeClient:
         pipelines = ["add_pipeline", "cognify_pipeline"]
         hop = remaining()
         visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
-        selected = (
-            visible
-            if not datasets
-            else [d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets]
-        )
+        if dataset_ids is not None:
+            wanted = {str(dataset_id) for dataset_id in dataset_ids}
+            selected = [d for d in visible if str(d.get("id")) in wanted]
+        elif datasets:
+            selected = [
+                d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
+            ]
+        else:
+            selected = visible
         if not selected:
             return RecallState("none")
 
@@ -1102,8 +1158,12 @@ class CogneeClient:
         include_references: bool = False,
         only_context: bool = False,
         retriever_specific_config: dict | None = None,
+        dataset_ids: list[UUID] | None = None,
     ) -> Any:
         """Search memory via recall() with auto-routing and session awareness.
+
+        Use dataset_ids for shared datasets. When both filters are supplied,
+        only the IDs are forwarded.
 
         Server-side defaults (COGNEE_MCP_RECALL_*) fill in what the caller leaves
         out; retriever_specific_config keys sent by the caller override the
@@ -1128,8 +1188,7 @@ class CogneeClient:
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
             if search_type:
                 payload["search_type"] = search_type.upper()
-            if datasets:
-                payload["datasets"] = datasets
+            payload.update(self._read_scope(datasets, dataset_ids))
             if session_id or fresh_session_id:
                 payload["session_id"] = session_id or fresh_session_id
             if system_prompt:
@@ -1154,8 +1213,7 @@ class CogneeClient:
                     from cognee.modules.search.types import SearchType
 
                     kwargs["query_type"] = SearchType[search_type.upper()]
-                if datasets:
-                    kwargs["datasets"] = datasets
+                kwargs.update(self._read_scope(datasets, dataset_ids))
                 if session_id or fresh_session_id:
                     kwargs["session_id"] = session_id or fresh_session_id
                 if system_prompt:
@@ -1216,7 +1274,7 @@ class CogneeClient:
 
     async def improve(
         self,
-        dataset_name: str = "main_dataset",
+        dataset_name: str | None = "main_dataset",
         session_ids: list[str] | None = None,
         build_global_context_index: bool = False,
         build_truth_subspace: bool = False,
@@ -1234,9 +1292,9 @@ class CogneeClient:
         """
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/improve"
-            payload: dict[str, Any] = {"dataset_name": dataset_name}
-            if dataset_id:
-                payload["dataset_id"] = str(dataset_id)
+            payload: dict[str, Any] = (
+                {"dataset_id": str(dataset_id)} if dataset_id else {"dataset_name": dataset_name}
+            )
             if session_ids:
                 payload["session_ids"] = session_ids
             if build_global_context_index:
@@ -1341,7 +1399,7 @@ class CogneeClient:
         question: str,
         answer: str,
         context: str = "",
-        dataset_name: str,
+        dataset_name: str | None,
         dataset_id: str | None = None,
         node_set: list[str] | None = None,
         self_improvement: bool = True,
@@ -1367,11 +1425,12 @@ class CogneeClient:
             entry["node_set"] = list(node_set)
         payload: dict[str, Any] = {
             "entry": entry,
-            "dataset_name": dataset_name,
             "session_id": session_id,
         }
         if dataset_id:
             payload["dataset_id"] = str(dataset_id)
+        elif dataset_name is not None:
+            payload["dataset_name"] = dataset_name
         if not self_improvement:
             payload["self_improvement"] = False
         response = await self._service_request(
@@ -1390,7 +1449,7 @@ class CogneeClient:
         question: str,
         answer: str,
         context: str = "",
-        dataset_name: str = "main_dataset",
+        dataset_name: str | None = "main_dataset",
         dataset_id: str | None = None,
         node_set: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -1425,9 +1484,12 @@ class CogneeClient:
                         context=context or "",
                         node_set=list(node_set) if node_set else None,
                     ),
-                    dataset_name=dataset_name,
                     session_id=session_id,
-                    **({"dataset_id": UUID(str(dataset_id))} if dataset_id else {}),
+                    **(
+                        {"dataset_id": UUID(str(dataset_id))}
+                        if dataset_id
+                        else {"dataset_name": dataset_name}
+                    ),
                     **await caller_user_kwargs(),
                 )
             to_dict = getattr(remembered, "to_dict", None)
@@ -1435,8 +1497,8 @@ class CogneeClient:
         return {
             "status": result.get("status", "session_stored"),
             "qa_id": result.get("entry_id"),
-            "dataset_name": result.get("dataset_name") or dataset_name,
-            "dataset_id": result.get("dataset_id"),
+            "dataset_name": result.get("dataset_name") or (None if dataset_id else dataset_name),
+            "dataset_id": result.get("dataset_id") or dataset_id,
             "session_id": session_id,
             "error": result.get("error"),
         }
