@@ -210,95 +210,6 @@ async def test_documents_omitted_for_a_code_graph_only_caller(tmp_path, llm_key_
 
 
 @pytest.mark.asyncio
-async def test_add_code_repository_stores_the_pinned_repo_item(tmp_path, monkeypatch):
-    """The Data row remember(content_type="code") needs is the same pinned manifest
-    item add(<repo>) ingests, added without its documents and returned by id."""
-    import importlib
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from uuid import uuid4
-
-    from cognee.tasks.code_graph.code_repo import add_code_repository
-
-    # importlib, not `import a.b as m`: these packages re-export a function under
-    # the submodule's own name, which the attribute lookup would bind instead.
-    add_module = importlib.import_module("cognee.api.v1.add")
-    data_methods_module = importlib.import_module("cognee.modules.data.methods")
-    unique_id_module = importlib.import_module("cognee.modules.data.methods.get_unique_data_id")
-
-    repo = _make_repo(tmp_path)
-    user = SimpleNamespace(id=uuid4())
-    dataset = SimpleNamespace(id=uuid4(), name="my_code")
-    pinned_id = uuid4()
-    data_row = SimpleNamespace(id=pinned_id)
-
-    monkeypatch.setattr(unique_id_module, "get_unique_data_id", AsyncMock(return_value=pinned_id))
-    calls = []
-    reset_mock = AsyncMock(side_effect=lambda *_args, **_kwargs: calls.append("reset"))
-    monkeypatch.setattr(data_methods_module, "reset_data_pipeline_status", reset_mock)
-    add_mock = AsyncMock(side_effect=lambda *_args, **_kwargs: calls.append("add"))
-    monkeypatch.setattr(add_module, "add", add_mock)
-    get_data_mock = AsyncMock(return_value=data_row)
-    monkeypatch.setattr(data_methods_module, "get_data", get_data_mock)
-
-    stored = await add_code_repository(
-        repo, user=user, dataset=dataset, source_url="https://github.com/org/repo"
-    )
-
-    assert stored is data_row
-    # Only the pinned row's add stamp is cleared before add(), or its
-    # incremental check would skip a changed repo's manifest as already added;
-    # the cognify stamps stay for ingestion's content comparison to decide.
-    reset_mock.assert_awaited_once_with(pinned_id, dataset.id, pipeline_names=("add_pipeline",))
-    assert calls == ["reset", "add"]
-    manifest_item = add_mock.await_args.args[0]
-    assert manifest_item.data_id == pinned_id
-    assert manifest_item.system_metadata["source"] == "code_repo"
-    assert manifest_item.system_metadata["repo_url"] == "https://github.com/org/repo"
-    assert add_mock.await_args.kwargs["dataset_id"] == dataset.id
-    assert add_mock.await_args.kwargs["user"] is user
-    get_data_mock.assert_awaited_once_with(user.id, pinned_id, dataset.id)
-
-
-@pytest.mark.asyncio
-async def test_add_code_repository_surfaces_an_errored_ingest(tmp_path, monkeypatch):
-    """With RAISE_INCREMENTAL_LOADING_ERRORS=false add() returns an errored run
-    instead of raising; the caller must see its cause, not a missing row."""
-    import importlib
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from uuid import uuid4
-
-    from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunErrored
-    from cognee.tasks.code_graph.code_repo import add_code_repository
-    from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
-
-    add_module = importlib.import_module("cognee.api.v1.add")
-    data_methods_module = importlib.import_module("cognee.modules.data.methods")
-    unique_id_module = importlib.import_module("cognee.modules.data.methods.get_unique_data_id")
-
-    dataset = SimpleNamespace(id=uuid4(), name="my_code")
-    monkeypatch.setattr(unique_id_module, "get_unique_data_id", AsyncMock(return_value=uuid4()))
-    monkeypatch.setattr(data_methods_module, "reset_data_pipeline_status", AsyncMock())
-    errored = PipelineRunErrored(
-        pipeline_run_id=uuid4(),
-        dataset_id=dataset.id,
-        dataset_name=dataset.name,
-        error_class="IngestionError",
-        error_message="disk full",
-    )
-    monkeypatch.setattr(add_module, "add", AsyncMock(return_value=errored))
-    get_data_mock = AsyncMock()
-    monkeypatch.setattr(data_methods_module, "get_data", get_data_mock)
-
-    with pytest.raises(CodeRepositoryError, match="disk full"):
-        await add_code_repository(
-            _make_repo(tmp_path), user=SimpleNamespace(id=uuid4()), dataset=dataset
-        )
-    get_data_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_symlinks_are_not_followed_into_the_manifest(tmp_path):
     """rglob + is_file() both follow symlinks, and read_bytes() would then hash and
     index the TARGET. A repo containing 'creds.py -> ~/.aws/credentials' must not
@@ -470,3 +381,111 @@ async def test_resolve_code_repository_url_rejects_non_repository_specs():
 
     with pytest.raises(ValueError, match="not a repository URL"):
         await resolve_code_repository_url("https://github.com/org/repo/blob/main/README.md")
+
+
+@pytest.mark.asyncio
+async def test_a_repository_url_clones_with_the_credentials_and_leaves_out_documents(
+    tmp_path, monkeypatch
+):
+    import cognee.tasks.code_graph.code_repo as code_repo_module
+
+    clone = _make_repo(tmp_path)
+    seen = {}
+
+    async def fake_resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        seen.update(spec=spec, credentials=credentials, branch=branch)
+        return clone
+
+    monkeypatch.setattr(code_repo_module, "resolve_repo_source", fake_resolve_repo_source)
+    manifest, documents, _skipped = await code_repo_module.resolve_code_repository_url(
+        "https://github.com/org/repo.git",
+        credentials="tok",
+        include_documents=False,
+        branch="dev",
+    )
+
+    assert seen == {
+        "spec": "https://github.com/org/repo.git",
+        "credentials": "tok",
+        "branch": "dev",
+    }
+    assert documents == []
+    assert manifest.system_metadata["repo_url"] == "https://github.com/org/repo.git"
+    assert "tok" not in str(manifest.system_metadata)
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_repository_url_passes_the_options_to_the_clone(
+    tmp_path, monkeypatch, llm_key_set
+):
+    """The token reaches the clone, and include_documents=False leaves the docs out."""
+    import cognee.tasks.code_graph.code_repo as code_repo_module
+    from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+
+    clone = _make_repo(tmp_path)
+    seen = []
+
+    async def fake_resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        seen.append(credentials)
+        return clone
+
+    monkeypatch.setattr(code_repo_module, "resolve_repo_source", fake_resolve_repo_source)
+
+    resolved = await resolve_data_directories(
+        ["https://github.com/org/repo"], credentials="tok", include_documents=False
+    )
+
+    assert seen == ["tok"]
+    assert not [item for item in resolved if isinstance(item, str)]
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_local_project_honours_include_documents(tmp_path, llm_key_set):
+    from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
+
+    project = _make_repo(tmp_path)
+
+    resolved = await resolve_data_directories([str(project)], include_documents=False)
+
+    assert not [item for item in resolved if isinstance(item, str)]
+
+
+@pytest.mark.asyncio
+async def test_a_repository_url_is_cloned_outside_the_dataset_lock_and_stamped_under_it(
+    tmp_path, monkeypatch
+):
+    """The clone must not block the dataset's other runs; the stamp reset is a
+    read-modify-write of the row, which only the dataset lock protects."""
+    from unittest.mock import AsyncMock, Mock
+    from uuid import uuid4
+
+    import cognee.tasks.code_graph.code_repo as code_repo_module
+    from cognee.infrastructure.locks import held_datasets
+
+    dataset_id = uuid4()
+    held = {}
+
+    async def fake_resolve_repo_source(spec, clones_dir=None, credentials=None, branch=None):
+        held["clone"] = dataset_id in held_datasets.get()
+        return _make_repo(tmp_path)
+
+    async def fake_reset(*_args, **_kwargs):
+        held["reset"] = dataset_id in held_datasets.get()
+
+    monkeypatch.setattr(code_repo_module, "resolve_repo_source", fake_resolve_repo_source)
+    monkeypatch.setattr(
+        importlib.import_module("cognee.modules.data.methods"),
+        "reset_data_pipeline_status",
+        fake_reset,
+    )
+    monkeypatch.setattr(
+        importlib.import_module("cognee.modules.data.methods.get_unique_data_id"),
+        "get_unique_data_id",
+        AsyncMock(return_value=uuid4()),
+    )
+
+    await code_repo_module.resolve_code_repository_url(
+        "https://github.com/org/repo", user=Mock(), dataset_id=dataset_id
+    )
+
+    assert held == {"clone": False, "reset": True}

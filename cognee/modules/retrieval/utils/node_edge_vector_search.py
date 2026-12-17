@@ -26,17 +26,19 @@ def engine_supports_id_scoring(engine) -> bool:
 
 
 class NodeEdgeVectorSearch:
-    """Manages vector search and distance retrieval for graph nodes and edges."""
+    """Manages vector search and distance retrieval for graph nodes.
 
-    def __init__(self, edge_collection: str = "EdgeType_relationship_name", vector_engine=None):
-        self.edge_collection = edge_collection
+    Edges have no vectors: graph completion scores them from their endpoints' distances
+    (``CogneeGraph.map_node_distances_to_graph_edges``).
+    """
+
+    def __init__(self, vector_engine=None):
         # ``get_vector_engine_async()`` is async, so this sync ``__init__`` can't
         # eagerly resolve it. Keep the (possibly-None) injected engine and
         # resolve lazily in the first async method via ``_get_vector_engine()``.
         self.vector_engine = vector_engine
         self.query_vector: Any | None = None
         self.node_distances: dict[str, list[Any]] = {}
-        self.edge_distances: list[Any] = []
         self.query_list_length: int | None = None
 
     async def _get_vector_engine(self):
@@ -146,14 +148,10 @@ class NodeEdgeVectorSearch:
     def has_results(self) -> bool:
         """Checks if any collections returned results."""
         if self.query_list_length is None:
-            if self.edge_distances and any(self.edge_distances):
-                return True
             return any(
                 bool(collection_results) for collection_results in self.node_distances.values()
             )
 
-        if self.edge_distances and any(inner_list for inner_list in self.edge_distances):
-            return True
         return any(
             any(results_per_query for results_per_query in collection_results)
             for collection_results in self.node_distances.values()
@@ -202,30 +200,17 @@ class NodeEdgeVectorSearch:
         search_results: list[list[Any]],
         query_list_length: int | None = None,
     ):
-        """Separates search results into node and edge distances with stable shapes.
+        """Stores search results as node distances per collection, with stable shapes.
 
         Ensures all collections are present in the output, even if empty:
         - Batch mode: missing/empty collections become [[]] * query_list_length
         - Single mode: missing/empty collections become []
         """
         self.node_distances = {}
-        self.edge_distances = (
-            [] if query_list_length is None else [[] for _ in range(query_list_length)]
-        )
         for collection, result in zip(collections, search_results):
             if not result:
-                empty_result = (
-                    [] if query_list_length is None else [[] for _ in range(query_list_length)]
-                )
-                if collection == self.edge_collection:
-                    self.edge_distances = empty_result
-                else:
-                    self.node_distances[collection] = empty_result
-            else:
-                if collection == self.edge_collection:
-                    self.edge_distances = result
-                else:
-                    self.node_distances[collection] = result
+                result = [] if query_list_length is None else [[] for _ in range(query_list_length)]
+            self.node_distances[collection] = result
 
     async def _run_batch_search(
         self, collections: list[str], query_batch: list[str]
@@ -267,7 +252,7 @@ class NodeEdgeVectorSearch:
         """Runs single query search and returns flat lists per collection.
 
         Returns a list where each element is a collection's results (flat list).
-        These are stored as flat lists in node_distances/edge_distances for single-query mode.
+        These are stored as flat lists in node_distances for single-query mode.
         """
         await self._embed_query(query)
         vector_engine = await self._get_vector_engine()
@@ -306,11 +291,6 @@ class NodeEdgeVectorSearch:
         node_name_filter_operator: str,
     ):
         """Searches one collection and returns results or empty list if not found."""
-        if collection_name == self.edge_collection:
-            # Edge types are shared vocabulary, not node-set members: they only score
-            # edges the graph projection already scoped, so the node filter never
-            # applies to them (the hybrid retriever does the same).
-            node_name = None
         try:
             return await vector_engine.search(
                 collection_name=collection_name,

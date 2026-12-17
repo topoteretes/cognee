@@ -30,7 +30,7 @@ async def test_cognify_normalizes_skip_config(
     mock_get_default_tasks.return_value = []
     mock_get_pipeline_executor.return_value = AsyncMock(return_value={})
 
-    await cognify_module.cognify(config=input_config)
+    await cognify_module.cognify(config=input_config, extractor="llm")
 
     mock_get_resolver.assert_called_once_with(input_config, ontology_file_path=None)
     mock_get_mode.assert_called_once_with(input_config)
@@ -65,7 +65,7 @@ async def test_cognify_resolves_per_call_ontology_path(
     mock_get_default_tasks.return_value = []
     mock_get_pipeline_executor.return_value = AsyncMock(return_value={})
 
-    await cognify_module.cognify(ontology_file_path="domain.owl")
+    await cognify_module.cognify(ontology_file_path="domain.owl", extractor="llm")
 
     mock_get_resolver.assert_called_once_with(None, ontology_file_path="domain.owl")
     assert mock_get_default_tasks.await_args.kwargs["config"] == {

@@ -219,13 +219,13 @@ async def _run_indexing(
 
 def _log_cognify_event(run_info: PipelineRunInfo, indexed: bool) -> None:
     if isinstance(run_info, PipelineRunCompleted):
-        processed, skipped = _item_counts(run_info)
+        processed, _skipped = _item_counts(run_info)
         logger.info(
             "Dataset %r memory is fully built: entities and relationships extracted for "
-            "%d item(s), %d already were. Chunk and graph searches answer.",
+            "%d item(s) in this run. Previously completed items stay searchable. "
+            "Chunk and graph searches answer.",
             run_info.dataset_name,
             processed,
-            skipped,
         )
     elif isinstance(run_info, PipelineRunErrored):
         still = (
@@ -390,6 +390,11 @@ async def run_memory_pipelines(
     user, datasets = await resolve_authorized_user_datasets(
         cognify_params.get("datasets"), cognify_params.get("user")
     )
+    # Before the first dataset's chain: each chain's run_pipeline sees one dataset
+    # only, and would refuse a reserved run after the datasets before it had run.
+    reserved_run = cognify_params.get("reserved_run")
+    if reserved_run is not None:
+        reserved_run.require_only_dataset(datasets)
 
     # As in run_pipeline: a failed after-run hook of a completed run lets the
     # remaining datasets run, and one AfterRunHookError names them all.

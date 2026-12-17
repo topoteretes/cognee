@@ -42,7 +42,6 @@ def main():
     ds = datasets[args.dataset]
 
     first = {}
-    t0 = time.time()
     while True:
         line = [time.strftime("%H:%M:%S")]
         for p in PIPELINES:

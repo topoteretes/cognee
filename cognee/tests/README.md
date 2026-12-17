@@ -14,7 +14,7 @@
 | `performance/`, `subprocesses/` | Benchmarks and subprocess-engine stress scripts; mostly run by hand or dedicated workflows | varies |
 | `tasks/` | Task-level tests that use `*_test.py` naming (translation) | `LLM_API_KEY` |
 | `test_data/` | Fixtures: documents, the code-repo fixture, frozen schemas | — |
-| `test_*.py` (top level, 72 files) | Scenario tests, most run by their own CI job (16 are referenced by no workflow -- the neptune, remote-kuzu, loader and a few permission/pipeline files): delete semantics (`test_delete_*`), permissions, search DB matrix (`test_search_db.py`), custom models, code graph, usage logging, … | most need `LLM_API_KEY`; the backend ones need that backend |
+| `test_*.py` (top level, 67 files) | Scenario tests, most run by their own CI job (13 are referenced by no workflow -- the remote-kuzu, loader and a few permission/pipeline files): delete semantics (`test_delete_*`), permissions, search DB matrix (`test_search_db.py`), custom models, code graph, usage logging, … | most need `LLM_API_KEY`; the backend ones need that backend |
 
 Test files are named `test_*.py` or `*_test.py` (both are collected). Async tests are
 marked `@pytest.mark.asyncio` (pytest-asyncio in strict mode).
@@ -31,21 +31,21 @@ uv run pytest cognee/tests/test_search_db.py -v --log-level=INFO   # one scenari
 
 A bare `uv run pytest` collects the whole library tree cleanly. Seven modules used to
 fail at collection and abort the run; none was reached by CI, which always passes an
-explicit path. Three things now keep collection safe -- do not remove them:
+explicit path. Two things now keep collection safe -- do not remove them:
 
 - `unit/` and `integration/` are packages, via an `__init__.py` at each level. Without
   them pytest's `prepend` import mode derives a module name from the basename alone, and
   the four basenames present in both trees (`test_get_triplet_datapoints`,
   `test_bm25_retriever`, `test_only_context_prompt`, `test_add_data_points`) collide,
   hiding 81 tests when the two trees are collected in one process.
-- `test_neptune_analytics_graph.py` and `test_neptune_analytics_hybrid.py` build a live
-  adapter, which validates its configuration in `__init__`. Both call
-  `pytest.skip(..., allow_module_level=True)` when `GRAPH_ID` is unset, so collecting
-  them without credentials skips instead of erroring. Running either file directly
-  (`python <file>`) still bypasses that guard and behaves as before.
 - `deployment/conftest.py` imports its sibling `mcp_harness` module by bare name. That
   resolves only because `prepend` mode puts the directory on `sys.path`, which is also
   why `deployment/` must not gain an `__init__.py`. `--import-mode=importlib` breaks it.
+
+The Neptune scenario tests that used to build a live adapter at import were removed
+upstream in v1.6.13 with the Neptune adapters themselves, so the module-level skip
+they needed here is gone with them. `tasks/summarization/summarize_code_test.py`
+remains deleted in this fork for the broken fixture import upstream still carries.
 
 Collecting the whole tree succeeds; running it still needs credentials for the tests
 that exercise real backends, and those skip themselves via `pytest.mark.skipif`.

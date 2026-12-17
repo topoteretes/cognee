@@ -11,8 +11,9 @@ from starlette.status import (
 )
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import checked_codegraph_config
 from cognee.api.DTO import ErrorResponse, InDTO
-from cognee.exceptions import CogneeApiError
+from cognee.exceptions import CogneeApiError, CogneeValidationError
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.modules.cognify.processing_mode import (
     ProcessingMode,
@@ -60,6 +61,23 @@ class CognifyPayloadDTO(InDTO):
         description=(
             "Dataset UUIDs to process (required for datasets shared with you). "
             "Takes precedence over the datasets name list when both are provided."
+        ),
+    )
+    data_ids: list[UUID] | None = Field(
+        default=None,
+        description=(
+            "Build only these data items in exactly one dataset. An empty selection, or "
+            "an id that is not a data item of that dataset, is rejected with HTTP 422."
+        ),
+    )
+    codegraph_config: dict | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Options for the code files and repositories this run builds: 'index_vectors' "
+            "(also embed the code facts; default false, since code search reads the graph) "
+            "and 'batch_size' (nodes per graph write, default 2000). The keys the add route "
+            "reads are accepted and ignored. An unknown key or a mistyped value is a 400."
         ),
     )
     run_in_background: bool | None = Field(
@@ -237,11 +255,20 @@ def get_cognify_router() -> APIRouter:
                 ).model_dump(),
             )
 
+        # Outside the try below: an invalid config is the caller's 400.
+        code_options = checked_codegraph_config(payload.codegraph_config)
+
         from cognee.api.v1.cognify import cognify as cognee_cognify
         from cognee.api.v1.ontologies.ontologies import OntologyService
 
         try:
             datasets = payload.dataset_ids if payload.dataset_ids else payload.datasets
+            if payload.data_ids is not None and (not payload.data_ids or len(datasets) != 1):
+                # cognify() raises ValueError for both, which this route answers with the
+                # 409 of a missing ontology key: a rejected selection is a 422.
+                raise CogneeValidationError(
+                    "data_ids requires exactly one dataset and at least one data item."
+                )
             config_to_use = None
 
             if payload.ontology_key:
@@ -279,6 +306,8 @@ def get_cognify_router() -> APIRouter:
                 chunks_per_batch=payload.chunks_per_batch,
                 data_per_batch=payload.data_per_batch,
                 processing_mode=payload.processing_mode,
+                data=payload.data_ids,
+                **({"codegraph_config": code_options} if code_options else {}),
                 # HTTP contract: clients poll run status from the returned run
                 # info (and /datasets/status); an errored run is a valid
                 # response body here, not an exception.

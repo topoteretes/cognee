@@ -21,6 +21,10 @@ run_presort_module = importlib.import_module("cognee.modules.presort.run_presort
 @pytest.fixture(autouse=True)
 def presort_disabled_by_default(monkeypatch):
     monkeypatch.delenv("PRESORT_FOLDERS_ENABLED", raising=False)
+    # These tests scan tmp_path folders: a developer shell carrying the team
+    # deployment's strict-ingest allowlist must not refuse them as outside roots.
+    monkeypatch.delenv("COGNEE_ALLOWED_LOCAL_FILE_ROOTS", raising=False)
+    monkeypatch.setenv("COGNEE_STRICT_INGEST_PATHS", "false")
 
 
 @pytest.fixture
@@ -266,7 +270,7 @@ async def test_dry_run_true_still_returns_estimate():
         "cognee.modules.cognify.estimator.estimate_remember_dry_run",
         new=AsyncMock(return_value=estimate),
     ) as estimate_mock:
-        result = await remember("some text", dry_run=True)
+        result = await remember("some text", dry_run=True, extractor="llm")
 
     assert result is estimate
     estimate_mock.assert_awaited_once()

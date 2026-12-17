@@ -40,7 +40,7 @@ class MockScoredResult:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batch", [False, True])
-async def test_typed_scope_projects_before_scoring_only_its_node_and_edge_ids(batch):
+async def test_typed_scope_projects_before_scoring_only_its_node_ids(batch):
     graph = CogneeGraph()
     anchor, first, second = [Node(name, {"name": name}) for name in ["anchor", "first", "second"]]
     for node in [anchor, first, second]:
@@ -78,13 +78,11 @@ async def test_typed_scope_projects_before_scoring_only_its_node_and_edge_ids(ba
     assert project.call_args.kwargs["node_name"] == ["table"]
     engine.search.assert_not_awaited()
     engine.batch_search.assert_not_awaited()
+    assert [call.kwargs["collection_name"] for call in engine.score_by_ids.call_args_list] == [
+        "Entity_name"
+    ] * (2 if batch else 1)
     for call in engine.score_by_ids.call_args_list:
-        expected = (
-            list(graph.nodes)
-            if call.kwargs["collection_name"] == "Entity_name"
-            else list(graph.edges_by_distance_key)
-        )
-        assert call.kwargs["data_point_ids"] == expected
+        assert call.kwargs["data_point_ids"] == list(graph.nodes)
     for edges in results if batch else [results]:
         assert [edge.node2.id for edge in edges] == ["first", "second"]
     assert anchor.attributes["vector_distance"] == [6.5] * (2 if batch else 1)
@@ -392,7 +390,6 @@ async def test_brute_force_triplet_search_default_collections():
             "EntityType_name",
             "DocumentChunk_text",
             "DltRow_text",
-            "EdgeType_relationship_name",
         ]
 
         call_collections = [
@@ -420,12 +417,12 @@ async def test_brute_force_triplet_search_custom_collections():
         call_collections = [
             call[1]["collection_name"] for call in mock_vector_engine.search.call_args_list
         ]
-        assert set(call_collections) == set(custom_collections) | {"EdgeType_relationship_name"}
+        assert set(call_collections) == set(custom_collections)
 
 
 @pytest.mark.asyncio
-async def test_brute_force_triplet_search_always_includes_edge_collection():
-    """Test that EdgeType_relationship_name is always searched even when not in collections."""
+async def test_brute_force_triplet_search_never_adds_an_edge_collection():
+    """Edges have no vectors: only the collections asked for are searched."""
     mock_vector_engine = vector_engine_mock()
     mock_vector_engine.embedding_engine = AsyncMock()
     mock_vector_engine.embedding_engine.embed_text = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
@@ -442,19 +439,16 @@ async def test_brute_force_triplet_search_always_includes_edge_collection():
         call_collections = [
             call[1]["collection_name"] for call in mock_vector_engine.search.call_args_list
         ]
-        assert "EdgeType_relationship_name" in call_collections
-        assert set(call_collections) == set(collections_without_edge) | {
-            "EdgeType_relationship_name"
-        }
+        assert "EdgeType_relationship_name" not in call_collections
+        assert set(call_collections) == set(collections_without_edge)
 
 
 @pytest.mark.asyncio
 async def test_brute_force_triplet_search_does_not_mutate_caller_collections():
     """Regression: the caller's collections list must not be mutated.
 
-    The edge collection is appended to a local copy, not to the list the caller
-    passed in (e.g. a context provider's persistent, shared ``self.collections``).
-    The same list is reused across two calls to mimic a caller that runs many
+    The list the caller passed in (e.g. a context provider's persistent, shared
+    ``self.collections``) is copied, never changed. The same list is reused across two calls to mimic a caller that runs many
     searches with one configured list — it must never grow or accumulate
     duplicates.
     """
@@ -473,31 +467,9 @@ async def test_brute_force_triplet_search_does_not_mutate_caller_collections():
         await brute_force_triplet_search(query="test", collections=caller_collections)
         await brute_force_triplet_search(query="test", collections=caller_collections)
 
-    # The edge collection is still searched (added to the internal copy)...
     searched = {call[1]["collection_name"] for call in mock_vector_engine.search.call_args_list}
-    assert "EdgeType_relationship_name" in searched
-    # ...but the caller's own list is left untouched across repeated calls.
-    assert caller_collections == snapshot
-
-
-@pytest.mark.asyncio
-async def test_brute_force_triplet_search_caller_collections_with_edge_not_duplicated():
-    """If the caller already includes the edge collection, the list is neither
-    mutated nor given a duplicate entry."""
-    mock_vector_engine = vector_engine_mock()
-    mock_vector_engine.embedding_engine = AsyncMock()
-    mock_vector_engine.embedding_engine.embed_text = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
-    mock_vector_engine.search = AsyncMock(return_value=[])
-
-    caller_collections = ["Entity_name", "EdgeType_relationship_name"]
-    snapshot = list(caller_collections)
-
-    with patch(
-        "cognee.modules.retrieval.utils.node_edge_vector_search.get_vector_engine_async",
-        return_value=mock_vector_engine,
-    ):
-        await brute_force_triplet_search(query="test", collections=caller_collections)
-
+    assert searched == set(snapshot)
+    # The caller's own list is left untouched across repeated calls.
     assert caller_collections == snapshot
 
 
@@ -599,7 +571,7 @@ async def test_brute_force_triplet_search_extracts_node_ids_global_search():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -624,7 +596,7 @@ async def test_brute_force_triplet_search_reuses_provided_fragment():
     """Test that provided memory fragment is reused instead of creating new one."""
     provided_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -661,7 +633,7 @@ async def test_brute_force_triplet_search_creates_fragment_when_not_provided():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -690,7 +662,7 @@ async def test_brute_force_triplet_search_passes_top_k_to_importance_calculation
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -722,7 +694,7 @@ async def test_brute_force_triplet_search_applies_personal_weights():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
     # apply_personal_weights is a plain (sync) method on CogneeGraph.
@@ -744,7 +716,7 @@ async def test_brute_force_triplet_search_applies_personal_weights():
 
     mock_fragment.apply_personal_weights.assert_called_once_with({"n1": 0.9})
     mock_fragment.map_vector_distances_to_graph_nodes.assert_awaited_once()
-    mock_fragment.map_vector_distances_to_graph_edges.assert_awaited_once()
+    mock_fragment.map_node_distances_to_graph_edges.assert_called_once()
     mock_fragment.calculate_top_triplet_importances.assert_awaited_once()
 
 
@@ -758,7 +730,7 @@ async def test_brute_force_triplet_search_skips_personal_weights_when_absent():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
     mock_fragment.apply_personal_weights = MagicMock()
@@ -898,7 +870,7 @@ async def test_brute_force_triplet_search_deduplicates_node_ids():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -917,50 +889,6 @@ async def test_brute_force_triplet_search_deduplicates_node_ids():
         call_kwargs = mock_get_fragment_fn.call_args[1]
         assert set(call_kwargs["relevant_ids_to_filter"]) == {"node1", "node2", "node3"}
         assert len(call_kwargs["relevant_ids_to_filter"]) == 3
-
-
-@pytest.mark.asyncio
-async def test_brute_force_triplet_search_excludes_edge_collection():
-    """Test that EdgeType_relationship_name collection is excluded from ID extraction."""
-
-    def search_side_effect(*args, **kwargs):
-        collection_name = kwargs.get("collection_name")
-        if collection_name == "Entity_name":
-            return [MockScoredResult("node1", 0.95)]
-        elif collection_name == "EdgeType_relationship_name":
-            return [MockScoredResult("edge1", 0.88)]
-        else:
-            return []
-
-    mock_vector_engine = vector_engine_mock()
-    mock_vector_engine.embedding_engine = AsyncMock()
-    mock_vector_engine.embedding_engine.embed_text = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
-    mock_vector_engine.search = AsyncMock(side_effect=search_side_effect)
-
-    mock_fragment = AsyncMock(
-        map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
-        calculate_top_triplet_importances=AsyncMock(return_value=[]),
-    )
-
-    with (
-        patch(
-            "cognee.modules.retrieval.utils.node_edge_vector_search.get_vector_engine_async",
-            return_value=mock_vector_engine,
-        ),
-        patch(
-            "cognee.modules.retrieval.utils.brute_force_triplet_search.get_memory_fragment",
-            return_value=mock_fragment,
-        ) as mock_get_fragment_fn,
-    ):
-        await brute_force_triplet_search(
-            query="test",
-            node_name=None,
-            collections=["Entity_name", "EdgeType_relationship_name"],
-        )
-
-        call_kwargs = mock_get_fragment_fn.call_args[1]
-        assert call_kwargs["relevant_ids_to_filter"] == ["node1"]
 
 
 @pytest.mark.asyncio
@@ -991,7 +919,7 @@ async def test_brute_force_triplet_search_skips_nodes_without_ids():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -1032,7 +960,7 @@ async def test_brute_force_triplet_search_handles_tuple_results():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -1074,7 +1002,7 @@ async def test_brute_force_triplet_search_mixed_empty_collections():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -1238,7 +1166,7 @@ async def test_brute_force_triplet_search_with_node_name_sets_relevant_ids_to_no
 
     mock_fragment = AsyncMock()
     mock_fragment.map_vector_distances_to_graph_nodes = AsyncMock()
-    mock_fragment.map_vector_distances_to_graph_edges = AsyncMock()
+    mock_fragment.map_node_distances_to_graph_edges = MagicMock()
     mock_fragment.calculate_top_triplet_importances = AsyncMock(return_value=[])
 
     with (
@@ -1271,7 +1199,7 @@ async def test_brute_force_triplet_search_collection_not_found_at_top_level():
 
     mock_fragment = AsyncMock()
     mock_fragment.map_vector_distances_to_graph_nodes = AsyncMock()
-    mock_fragment.map_vector_distances_to_graph_edges = AsyncMock()
+    mock_fragment.map_node_distances_to_graph_edges = MagicMock()
     mock_fragment.calculate_top_triplet_importances = AsyncMock(
         side_effect=CollectionNotFoundError("Collection not found")
     )
@@ -1301,7 +1229,7 @@ async def test_brute_force_triplet_search_single_query_regression():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[]),
     )
 
@@ -1340,7 +1268,7 @@ async def test_brute_force_triplet_search_batch_wiring_happy_path():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[[], []]),
     )
 
@@ -1367,7 +1295,7 @@ async def test_brute_force_triplet_search_batch_wiring_happy_path():
 
 @pytest.mark.asyncio
 async def test_brute_force_triplet_search_shape_propagation_to_graph():
-    """Test that query_list_length is passed through to graph mapping methods."""
+    """Test that query_list_length, and the queries for edge scoring, reach the graph."""
     mock_vector_engine = vector_engine_mock()
     mock_vector_engine.embedding_engine = AsyncMock()
     mock_vector_engine.batch_search = AsyncMock(
@@ -1379,7 +1307,7 @@ async def test_brute_force_triplet_search_shape_propagation_to_graph():
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[[], []]),
     )
 
@@ -1400,10 +1328,8 @@ async def test_brute_force_triplet_search_shape_propagation_to_graph():
         assert "query_list_length" in node_call_kwargs
         assert node_call_kwargs["query_list_length"] == 2
 
-        mock_fragment.map_vector_distances_to_graph_edges.assert_called_once()
-        edge_call_kwargs = mock_fragment.map_vector_distances_to_graph_edges.call_args[1]
-        assert "query_list_length" in edge_call_kwargs
-        assert edge_call_kwargs["query_list_length"] == 2
+        mock_fragment.map_node_distances_to_graph_edges.assert_called_once()
+        assert mock_fragment.map_node_distances_to_graph_edges.call_args.args == (["q1", "q2"],)
 
         mock_fragment.calculate_top_triplet_importances.assert_called_once()
         importance_call_kwargs = mock_fragment.calculate_top_triplet_importances.call_args[1]
@@ -1424,18 +1350,13 @@ async def test_brute_force_triplet_search_batch_path_comprehensive():
                 [MockScoredResult("node1", 0.95)],
                 [MockScoredResult("node2", 0.87)],
             ]
-        elif collection_name == "EdgeType_relationship_name":
-            return [
-                [MockScoredResult("edge1", 0.92)],
-                [MockScoredResult("edge2", 0.88)],
-            ]
         return [[], []]
 
     mock_vector_engine.batch_search = AsyncMock(side_effect=batch_search_side_effect)
 
     mock_fragment = AsyncMock(
         map_vector_distances_to_graph_nodes=AsyncMock(),
-        map_vector_distances_to_graph_edges=AsyncMock(),
+        map_node_distances_to_graph_edges=MagicMock(),
         calculate_top_triplet_importances=AsyncMock(return_value=[[], []]),
     )
 
@@ -1450,7 +1371,7 @@ async def test_brute_force_triplet_search_batch_path_comprehensive():
         ) as mock_get_fragment,
     ):
         result = await brute_force_triplet_search(
-            query_batch=["q1", "q2"], collections=["Entity_name", "EdgeType_relationship_name"]
+            query_batch=["q1", "q2"], collections=["Entity_name"]
         )
 
         assert isinstance(result, list)
@@ -1498,7 +1419,7 @@ async def test_cognee_graph_mapping_batch_shapes():
     graph.add_node(node1)
     graph.add_node(node2)
 
-    edge = Edge(node1, node2, attributes={"edge_text": "relates_to"})
+    edge = Edge(node1, node2, attributes={"edge_text": "relates_to", "relationship_type": "rel"})
     graph.add_edge(edge)
 
     node_distances_batch = {
@@ -1508,23 +1429,15 @@ async def test_cognee_graph_mapping_batch_shapes():
         ]
     }
 
-    edge_1_text = "relates_to"
-    edge_2_text = "relates_to"
-    edge_distances_batch = [
-        [MockScoredResult(EdgeType.id_for(edge_1_text), 0.92, payload={"text": edge_1_text})],
-        [MockScoredResult(EdgeType.id_for(edge_2_text), 0.88, payload={"text": edge_2_text})],
-    ]
-
     await graph.map_vector_distances_to_graph_nodes(
         node_distances=node_distances_batch, query_list_length=2
     )
-    await graph.map_vector_distances_to_graph_edges(
-        edge_distances=edge_distances_batch, query_list_length=2
-    )
+    graph.map_node_distances_to_graph_edges(["q1", "q2"])
 
     assert node1.attributes.get("vector_distance") == [0.95, 6.5]
     assert node2.attributes.get("vector_distance") == [6.5, 0.87]
-    assert edge.attributes.get("vector_distance") == [0.92, 0.88]
+    # Per query, the edge takes the one endpoint distance that query matched.
+    assert edge.attributes.get("vector_distance") == [0.95, 0.87]
 
 
 @pytest.mark.asyncio
@@ -1557,6 +1470,7 @@ async def test_neighborhood_scores_only_expansion_ids(unsupported):
         await _get_top_triplet_importances(
             memory_fragment=None,
             vector_search=search,
+            queries=["q"],
             properties_to_project=None,
             node_type=None,
             node_name=None,

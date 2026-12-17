@@ -54,6 +54,7 @@ def _run(**overrides) -> PipelineRun:
         "ended_at": None,
         "outcome": None,
         "error_class": None,
+        "error_message": None,
         "tokens_in": None,
         "tokens_out": None,
         "embedding_tokens": None,
@@ -218,6 +219,55 @@ def test_own_row_on_an_unreadable_dataset_hides_the_dataset_join_fields(monkeypa
     assert body[0]["owner_email"] is None
 
 
+def test_a_failed_row_carries_its_error_message(monkeypatch):
+    """A failed run says why, not only which exception class: an enola
+    failure is a timeout, a crash, a bad path, a missing facts.jsonl or an
+    unsupported format, and only the message tells them apart."""
+    user_id = uuid4()
+    dataset_id = uuid4()
+    message = "enola timed out after 600.0 seconds on '/Users/[user]/repo'."
+    run = _run(
+        user_id=user_id,
+        pipeline_name="code_graph",
+        dataset_id=dataset_id,
+        outcome="failed",
+        error_class="EnolaSnapshotError",
+        error_message=message,
+    )
+    no_dataset = _run(
+        user_id=user_id, operation_name="recall", outcome="failed", error_message="boom"
+    )
+    _stub_engine(monkeypatch, [_joined(run, "repo"), _joined(no_dataset)])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[dataset_id])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["error_class"] == "EnolaSnapshotError"
+    assert body[0]["error_message"] == message
+    assert body[1]["error_message"] == "boom"
+
+
+def test_own_row_on_an_unreadable_dataset_hides_its_error_message(monkeypatch):
+    """The message can name the dataset's content, so it is read-gated like
+    dataset_name; the class stays, as it names no content."""
+    user_id = uuid4()
+    run = _run(
+        user_id=user_id,
+        pipeline_name="code_graph",
+        dataset_id=uuid4(),
+        outcome="failed",
+        error_class="EnolaSnapshotError",
+        error_message="Repository path '/secret/repo' is not a directory.",
+    )
+    _stub_engine(monkeypatch, [_joined(run, "secret-dataset")])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[uuid4()])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["error_class"] == "EnolaSnapshotError"
+    assert body[0]["error_message"] is None
+
+
 def test_visibility_is_user_only_when_no_dataset_is_readable(monkeypatch):
     """With no readable datasets there is no dataset term to OR in, and the
     predicate must stay a plain user_id filter rather than an ``IN ()`` that
@@ -299,6 +349,7 @@ def test_legacy_row_returns_every_new_column_as_null(monkeypatch):
         "outcome",
         "background",
         "error_class",
+        "error_message",
         "tokens_in",
         "tokens_out",
         "embedding_tokens",

@@ -70,6 +70,8 @@ oauth_config:
       - im:history
       - channels:read
       - channels:history
+      # Joins a public channel when a saved selection adds it.
+      - channels:join
       - groups:read
       - groups:history
       - users:read

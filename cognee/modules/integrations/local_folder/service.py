@@ -1292,7 +1292,7 @@ async def _apply_phases(
                 processing_mode=options.processing_mode,
                 data_per_batch=options.data_per_batch,
                 chunks_per_batch=options.chunks_per_batch,
-                data_ids=to_cognify,
+                data=to_cognify,
                 run_in_background=True,
                 raise_on_error=False,
             )
@@ -1529,7 +1529,7 @@ async def resync_item(credential: IntegrationCredential, data_id: UUID, actor_us
             await cognify(
                 datasets=[dataset_id],
                 user=actor_user,
-                data_ids=[data_id],
+                data=[data_id],
                 processing_mode=options.processing_mode,
                 data_per_batch=options.data_per_batch,
                 chunks_per_batch=options.chunks_per_batch,

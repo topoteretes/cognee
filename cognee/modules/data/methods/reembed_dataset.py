@@ -56,8 +56,10 @@ async def reembed_dataset(
 
     The dataset's routing rows are copies of its vectors: the old ones are removed,
     and they are written again when the new model is the deployment's and the
-    routing collection has its width (after an ``EMBEDDING_MODEL`` change it has
-    the old width until it is dropped, ``prune_dataset_routes``). A failure to
+    routing collection has its configured width. For an explicit shorter routing
+    width, the shared collection is shortened before deleting any routing rows.
+    After an ``EMBEDDING_MODEL`` change the collection can still have the old width
+    until it is dropped (``prune_dataset_routes``). A failure to
     write them is raised with the dataset already converted and without routing
     rows; ``copy_dataset_routes`` writes them later.
 
@@ -197,6 +199,7 @@ async def _reembed(dataset_id: UUID) -> ReembeddedDataset:
     from cognee.infrastructure.databases.vector.embeddings import get_embedding_engine
     from cognee.infrastructure.databases.vector.embeddings.vector_size import engine_vector_size
     from cognee.modules.search.dataset_routing import copy_dataset_routes, remove_dataset_routes
+    from cognee.modules.search.dataset_routing.index import prepare_dataset_route_width
     from cognee.modules.truth_subspace.constants import TRUTH_CENTROID_COLLECTION
     from cognee.tasks.storage.reembed_collections import (
         drop_staging_collections,
@@ -237,6 +240,7 @@ async def _reembed(dataset_id: UUID) -> ReembeddedDataset:
     if collections is None:
         try:
             await _require_embeds_with(vector_engine, embedding_engine)
+            await prepare_dataset_route_width(vector_engine)
             collections = [
                 name
                 for name in await get_reembeddable_collection_names(vector_engine)

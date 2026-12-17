@@ -27,6 +27,12 @@ def load_team_module() -> types.ModuleType:
         keyring_stub.errors.KeyringError = Exception  # type: ignore[attr-defined]
         sys.modules["keyring"] = keyring_stub
         sys.modules["keyring.errors"] = keyring_stub.errors  # type: ignore[attr-defined]
+    # A stub installed by an earlier-loaded deploy test module may lack these.
+    _kr = sys.modules["keyring"]
+    if not hasattr(_kr, "get_password"):
+        _kr.get_password = lambda *a, **k: None  # type: ignore[attr-defined]
+    if not hasattr(_kr, "set_password"):
+        _kr.set_password = lambda *a, **k: None  # type: ignore[attr-defined]
 
     spec = importlib.util.spec_from_file_location("cognee_team_under_test", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None

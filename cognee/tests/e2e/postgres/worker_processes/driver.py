@@ -49,18 +49,21 @@ TOPICS = ["harbours", "rivers", "bridges", "markets", "mills", "orchards", "quar
 # A node or an edge names the documents it is from in one row per source in its
 # source-ref table. These count the ones with no such row.
 WITHOUT_SOURCES = {
-    "graph_node": (
-        "select count(*) from graph_node as node where not exists ("
-        "select 1 from graph_node_source_ref as ref where ref.node_id = node.id)"
+    "kg_node": (
+        "select count(*) from kg_node as node where not exists ("
+        "select 1 from kg_node_ref as ref where ref.node_id = node.id)"
     ),
-    "graph_edge": (
-        "select count(*) from graph_edge as edge where not exists ("
-        "select 1 from graph_edge_source_ref as ref"
-        " where ref.source_id = edge.source_id"
-        " and ref.target_id = edge.target_id"
-        " and ref.relationship_name = edge.relationship_name)"
+    "kg_edge": (
+        "select count(*) from kg_edge as edge where not exists ("
+        "select 1 from kg_edge_ref as ref where ref.edge_id = edge.id)"
     ),
 }
+
+
+# Lookups of the Postgres graph store that record which runs and which source stamps
+# wrote: their rows follow the history of the runs (a lost worker's run stays), not
+# what the graph holds, so they are not compared.
+HISTORY_TABLES = {"kg_run", "kg_stamp"}
 
 
 def texts() -> list[str]:
@@ -89,10 +92,17 @@ async def stored(dataset) -> dict:
             database=database,
         )
         try:
+            # A partitioned vector collection is counted once, as its parent table:
+            # which partition a row is in follows from its id, and ids differ by run.
             tables = await connection.fetch(
-                "select table_name from information_schema.tables where table_schema = 'public'"
+                "select c.relname as table_name from pg_class c "
+                "join pg_namespace n on n.oid = c.relnamespace "
+                "where n.nspname = 'public' and c.relkind in ('r', 'p') "
+                "and not c.relispartition"
             )
             for table in sorted(record["table_name"] for record in tables):
+                if table in HISTORY_TABLES:
+                    continue
                 rows[table] = await connection.fetchval(f'select count(*) from "{table}"')
                 # A graph that keeps its sources in the graph: every node and
                 # edge names the documents it is from.

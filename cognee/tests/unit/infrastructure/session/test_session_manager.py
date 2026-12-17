@@ -1079,8 +1079,14 @@ class TestSessionManager:
         mock_cache.create_qa_entry.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_generate_completion_with_session_available_calls_add_qa(self, sm, mock_cache):
+    async def test_generate_completion_with_session_available_calls_add_qa(
+        self, sm, mock_cache, monkeypatch
+    ):
         """When session available, generate_completion_with_session gets history, generates, saves QA."""
+        # The turn analysis asks the manager's own gate, which reads the live environment
+        # (pinned on above), not the CacheConfig patched below. Left on, the analysis is a
+        # real model call.
+        monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: False)
         with (
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
@@ -1091,6 +1097,10 @@ class TestSessionManager:
                 new_callable=AsyncMock,
                 return_value=("Generated answer", "", None),
             ) as mock_generate,
+            patch(
+                "cognee.infrastructure.session.session_turn.analyze_turn_for_session_context",
+                new_callable=AsyncMock,
+            ) as mock_analysis,
         ):
             mock_user = MagicMock()
             mock_user.id = "u1"
@@ -1112,6 +1122,7 @@ class TestSessionManager:
 
         assert result == "Generated answer"
         mock_generate.assert_awaited_once()
+        mock_analysis.assert_not_awaited()
         mock_cache.create_qa_entry.assert_called_once()
         call_kw = mock_cache.create_qa_entry.call_args.kwargs
         assert call_kw["user_id"] == "u1"
@@ -1246,9 +1257,11 @@ class TestSessionManager:
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_auto_feedback_disabled_add_qa_no_feedback(
-        self, sm, mock_cache
+        self, sm, mock_cache, monkeypatch
     ):
         """When caching True but auto_feedback False: add_qa called, no add_feedback."""
+        # Off at the gate the turn analysis asks: the CacheConfig patched below is not it.
+        monkeypatch.setattr(sm, "is_auto_feedback_enabled", lambda: False)
         with (
             patch(
                 "cognee.infrastructure.session.session_manager.session_user"
@@ -1259,6 +1272,10 @@ class TestSessionManager:
                 new_callable=AsyncMock,
                 return_value=("Generated answer", "", None),
             ),
+            patch(
+                "cognee.infrastructure.session.session_turn.analyze_turn_for_session_context",
+                new_callable=AsyncMock,
+            ) as mock_analysis,
         ):
             mock_user = MagicMock()
             mock_user.id = "u1"
@@ -1277,6 +1294,7 @@ class TestSessionManager:
             )
 
         assert result == "Generated answer"
+        mock_analysis.assert_not_awaited()
         mock_cache.create_qa_entry.assert_called_once()
         mock_cache.update_qa_entry.assert_not_called()
 

@@ -15,6 +15,12 @@ cheap on empty stores; see README.md in this package for the full contract.
 """
 
 from cognee.modules.migrations.migration import Migration, order_migrations
+from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
+    downgrade as drop_name_keyed_dlt_staging_down,
+)
+from cognee.modules.migrations.versions.drop_name_keyed_dlt_staging import (
+    migrate as drop_name_keyed_dlt_staging,
+)
 from cognee.modules.migrations.versions.ladybug_graph_provenance_columns import (
     downgrade as ladybug_graph_provenance_columns_down,
 )
@@ -39,11 +45,20 @@ from cognee.modules.migrations.versions.namespace_entity_type_node_ids import (
 from cognee.modules.migrations.versions.namespace_entity_type_node_ids import (
     migrate as namespace_entity_type_node_ids,
 )
+from cognee.modules.migrations.versions.pgvector_bit_indexes import (
+    downgrade as pgvector_bit_indexes_down,
+)
+from cognee.modules.migrations.versions.pgvector_bit_indexes import (
+    migrate as pgvector_bit_indexes,
+)
 from cognee.modules.migrations.versions.pgvector_hnsw_indexes import (
     downgrade as pgvector_hnsw_indexes_down,
 )
 from cognee.modules.migrations.versions.pgvector_hnsw_indexes import (
     migrate as pgvector_hnsw_indexes,
+)
+from cognee.modules.migrations.versions.postgres_graph_kg_tables import (
+    migrate as postgres_graph_kg_tables,
 )
 from cognee.modules.migrations.versions.postgres_graph_provenance_columns import (
     downgrade as postgres_graph_provenance_columns_down,
@@ -68,6 +83,9 @@ from cognee.modules.migrations.versions.rekey_fork_document_ids import (
 )
 from cognee.modules.migrations.versions.rekey_fork_document_ids import (
     migrate as rekey_fork_document_ids,
+)
+from cognee.modules.migrations.versions.remove_edge_text_vectors import (
+    migrate as remove_edge_text_vectors,
 )
 
 # The vector adapter's storage-schema sync (e.g. LanceDB adding columns) is NOT
@@ -164,13 +182,54 @@ MIGRATIONS: list[Migration] = [
         down_revision="postgres_graph_source_ref_tables",
         down=reembed_local_default_embedding_model_down,
     ),
+    # A Postgres graph moves from graph_node, graph_edge and their source-ref tables
+    # into the kg_* tables of PostgresDemoAdapter, in batches inside Postgres; the old
+    # tables are dropped last, after their row counts are compared. pgvector tables stay
+    # as they are. The runner gives the entries before it the previous layout's graph
+    # adapter. No way back. No-op on every dataset that is not in those tables.
+    Migration(
+        slug="postgres_graph_kg_tables",
+        cognee_version="1.6.12",
+        up=postgres_graph_kg_tables,
+        down_revision="reembed_local_default_embedding_model",
+    ),
+    # Search no longer reads edge-text vectors: drops the
+    # EdgeType_relationship_name collection on every vector store. No way back
+    # (it would mean embedding every edge text again).
+    Migration(
+        slug="remove_edge_text_vectors",
+        cognee_version="1.6.12",
+        up=remove_edge_text_vectors,
+        down_revision="postgres_graph_kg_tables",
+    ),
+    # pgvector collections are searched through a 1-bit index with re-ranking: builds
+    # it on collections created earlier and drops their unused full-precision index.
+    # No-op on every other vector backend.
+    Migration(
+        slug="pgvector_bit_indexes",
+        cognee_version="1.6.12",
+        up=pgvector_bit_indexes,
+        down_revision="remove_edge_text_vectors",
+        down=pgvector_bit_indexes_down,
+    ),
+    # dlt staging used to be one database per dataset name, shared by every dataset of
+    # that name; it is now one per dataset id. Deletes the name-keyed staging database
+    # of the dataset and the dlt pipeline directories that loaded into it. Reverting
+    # restores nothing: the previous release stages again under the name.
+    Migration(
+        slug="drop_name_keyed_dlt_staging",
+        cognee_version="1.6.12",
+        up=drop_name_keyed_dlt_staging,
+        down_revision="pgvector_bit_indexes",
+        down=drop_name_keyed_dlt_staging_down,
+    ),
     # FR-0031: Ladybug provenance moves from four growing STRING columns on every
     # hub row to row-per-ref NodeSourceRef/EdgeSourceRef tables.
     Migration(
         slug="ladybug_graph_source_ref_tables",
         cognee_version="1.7.0",
         up=ladybug_graph_source_ref_tables,
-        down_revision="reembed_local_default_embedding_model",
+        down_revision="drop_name_keyed_dlt_staging",
         down=ladybug_graph_source_ref_tables_down,
     ),
 ]

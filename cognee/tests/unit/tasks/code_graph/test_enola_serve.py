@@ -1,0 +1,322 @@
+"""Tests of the long-running enola processes, against the real enola binary.
+
+The tests are skipped when the binary is not installed.
+"""
+
+import asyncio
+import importlib
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+
+from cognee.base_config import get_base_config
+from cognee.tasks.code_graph import enola_serve
+from cognee.tasks.code_graph.enola import EnolaNotInstalledError, find_enola_binary
+
+storage_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+
+
+def _is_enola_installed() -> bool:
+    try:
+        find_enola_binary()
+        return True
+    except EnolaNotInstalledError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not _is_enola_installed(), reason="enola binary is not installed")
+
+
+@pytest_asyncio.fixture
+async def repos(monkeypatch, tmp_path):
+    """Create two repositories and point the system folder and the home folder into tmp_path."""
+    monkeypatch.setattr(get_base_config(), "system_root_directory", str(tmp_path / "system"))
+    # enola takes the home folder from HOME, and on Windows from USERPROFILE.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", True)
+
+    # The module stores each checkout under its real path, and tmp_path can lie behind a symlink.
+    first = tmp_path.resolve() / "first"
+    (first / "billing").mkdir(parents=True)
+    (first / "orders").mkdir()
+    (first / "billing" / "__init__.py").write_text("")
+    (first / "billing" / "invoice.py").write_text(
+        "def make_invoice(amount):\n    total = amount * 2\n    return total\n"
+    )
+    (first / "orders" / "__init__.py").write_text("")
+    (first / "orders" / "order.py").write_text(
+        "from billing.invoice import make_invoice\n\n\n"
+        "def place_order(amount):\n    return make_invoice(amount)\n"
+    )
+    second = tmp_path.resolve() / "second"
+    second.mkdir()
+    (second / "shipping.py").write_text("def ship_parcel(weight):\n    return weight + 1\n")
+
+    yield first, second
+    await enola_serve.stop()
+
+
+@pytest.fixture
+def snapshot_calls(monkeypatch):
+    """Count the calls of ``generate_snapshot``. A call waits while ``release`` is cleared.
+
+    A call that waits has not reached enola yet. A test that holds a refresh therefore
+    shows what the module does during the refresh, and not what enola does.
+    """
+    state = SimpleNamespace(count=0, entered=asyncio.Event(), release=asyncio.Event())
+    state.release.set()
+    real_call_tool_in_session = enola_serve._call_tool_in_session
+
+    async def count_and_hold_snapshot_call(record, tool, arguments):
+        if tool == "generate_snapshot":
+            state.count += 1
+            state.entered.set()
+            await state.release.wait()
+        return await real_call_tool_in_session(record, tool, arguments)
+
+    monkeypatch.setattr(enola_serve, "_call_tool_in_session", count_and_hold_snapshot_call)
+    return state
+
+
+@pytest.mark.asyncio
+async def test_show_symbol_returns_the_body_of_the_function(repos):
+    first, _ = repos
+
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert answer["is_error"] is False
+    assert "return make_invoice(amount)" in answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_second_checkout_gets_its_own_process_and_the_first_is_not_loaded_again(
+    repos, snapshot_calls
+):
+    first, second = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    first_process = enola_serve._checkouts[first].process
+
+    second_answer = await enola_serve.call_tool(str(second), "show_symbol", {"name": "ship_parcel"})
+    first_answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert enola_serve._checkouts[first].process is first_process
+    assert first_process.subprocess.returncode is None
+    assert enola_serve._checkouts[second].process is not first_process
+    assert snapshot_calls.count == 2
+    assert "return weight + 1" in second_answer["text"]
+    assert "return make_invoice(amount)" in first_answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_second_start_does_not_write_the_shared_files_again(repos, tmp_path):
+    first, second = repos
+    files = [tmp_path / "system" / "enola_serve" / name for name in ("token", "mcp-arch.yaml")]
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    written = [file.stat().st_mtime_ns for file in files]
+
+    await enola_serve.call_tool(str(second), "show_symbol", {"name": "ship_parcel"})
+
+    assert [file.stat().st_mtime_ns for file in files] == written
+
+
+@pytest.mark.asyncio
+async def test_process_refuses_the_folder_of_another_checkout(repos):
+    first, second = repos
+
+    answer = await enola_serve.call_tool(
+        str(first), "generate_snapshot", {"repo_path": str(second)}
+    )
+
+    assert answer["is_error"] is True
+
+
+@pytest.mark.asyncio
+async def test_path_that_is_not_a_folder_raises_and_starts_no_process(repos, tmp_path):
+    with pytest.raises(enola_serve.EnolaUnavailableError):
+        await enola_serve.call_tool(str(tmp_path / "missing"), "show_symbol", {})
+
+    assert not enola_serve._checkouts
+
+
+@pytest.mark.asyncio
+async def test_checkout_raises_when_local_file_paths_are_not_accepted(repos, monkeypatch):
+    first, _ = repos
+    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", False)
+
+    with pytest.raises(enola_serve.EnolaUnavailableError):
+        await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+
+@pytest.mark.asyncio
+async def test_checkout_outside_the_allowed_roots_raises(repos, monkeypatch, tmp_path):
+    first, _ = repos
+    monkeypatch.setenv("COGNEE_ALLOWED_LOCAL_FILE_ROOTS", str(tmp_path / "other"))
+
+    with pytest.raises(enola_serve.EnolaUnavailableError):
+        await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+
+@pytest.mark.asyncio
+async def test_question_after_the_process_was_killed_starts_a_new_process(repos):
+    first, _ = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    killed = enola_serve._checkouts[first].process.subprocess
+    killed.kill()
+    await killed.wait()
+
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert enola_serve._checkouts[first].process.subprocess is not killed
+    assert "return make_invoice(amount)" in answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_question_after_a_failed_load_uses_the_same_session(repos):
+    first, _ = repos
+    intent_file = first / "enola-intent.yaml"
+    intent_file.write_text(": : not yaml [")
+    with pytest.raises(enola_serve.EnolaUnavailableError):
+        await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    session_id = enola_serve._checkouts[first].session_id
+
+    intent_file.unlink()
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert session_id is not None
+    assert enola_serve._checkouts[first].session_id == session_id
+    assert "return make_invoice(amount)" in answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_question_whose_caller_stops_waiting_does_not_cancel_the_load(repos, snapshot_calls):
+    first, _ = repos
+    snapshot_calls.release.clear()
+    question = asyncio.create_task(
+        enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    )
+    await snapshot_calls.entered.wait()
+
+    question.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await question
+    snapshot_calls.release.set()
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert snapshot_calls.count == 1
+    assert "return make_invoice(amount)" in answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_stop_while_enola_starts_ends_the_new_process(repos, monkeypatch):
+    first, _ = repos
+    started = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def start_and_record(*args, **kwargs):
+        started.append(await real_exec(*args, **kwargs))
+        return started[0]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start_and_record)
+    question = asyncio.create_task(enola_serve.call_tool(str(first), "show_symbol", {}))
+    while not started:
+        await asyncio.sleep(0)
+
+    await enola_serve.stop()
+
+    # wait() returns only when the process has ended.
+    await asyncio.wait_for(started[0].wait(), timeout=10)
+    with pytest.raises(asyncio.CancelledError):
+        await question
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_every_process_and_forgets_every_checkout(repos):
+    first, second = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    await enola_serve.call_tool(str(second), "show_symbol", {"name": "ship_parcel"})
+    subprocesses = [record.process.subprocess for record in enola_serve._checkouts.values()]
+
+    await enola_serve.stop()
+
+    assert len(subprocesses) == 2
+    assert all(subprocess.returncode is not None for subprocess in subprocesses)
+    assert not enola_serve._checkouts
+
+
+@pytest.mark.asyncio
+async def test_refresh_of_a_checkout_that_is_not_loaded_builds_the_index_once(
+    repos, snapshot_calls
+):
+    first, _ = repos
+
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    answer = await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+
+    assert snapshot_calls.count == 1
+    assert "return make_invoice(amount)" in answer["text"]
+
+
+@pytest.mark.asyncio
+async def test_two_refresh_requests_within_one_second_lead_to_one_snapshot(repos, snapshot_calls):
+    first, _ = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    assert snapshot_calls.count == 1
+
+    enola_serve.request_refresh(str(first))
+    await asyncio.sleep(0.3)
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+
+    assert snapshot_calls.count == 2
+
+
+@pytest.mark.asyncio
+async def test_question_is_answered_from_the_old_index_while_a_refresh_runs(repos, snapshot_calls):
+    first, _ = repos
+    await enola_serve.call_tool(str(first), "show_symbol", {"name": "place_order"})
+    with open(first / "billing" / "invoice.py", "a") as file:
+        file.write("\n\ndef added(amount):\n    return amount + 41\n")
+
+    snapshot_calls.release.clear()
+    snapshot_calls.entered.clear()
+    enola_serve.request_refresh(str(first))
+    await snapshot_calls.entered.wait()
+    during = await asyncio.wait_for(
+        enola_serve.call_tool(str(first), "show_symbol", {"name": "added"}), timeout=10
+    )
+    enola_serve.request_refresh(str(first))
+    snapshot_calls.release.set()
+    await enola_serve._checkouts[first].refresh_task
+    after = await enola_serve.call_tool(str(first), "show_symbol", {"name": "added"})
+
+    assert 'No symbols matching "added"' in during["text"]
+    assert snapshot_calls.count == 3
+    assert "amount + 41" in after["text"]
+
+
+@pytest.mark.asyncio
+async def test_baseline_and_refresh_report_a_cycle_and_leave_no_enola_folder(repos, tmp_path):
+    first, _ = repos
+    await enola_serve.call_tool(str(first), "set_baseline", {})
+    # enola keeps the baseline on disk, so the test also shows that the
+    # baseline outlasts the end of the process.
+    baseline_process = enola_serve._checkouts[first].process.subprocess
+    baseline_process.kill()
+    await baseline_process.wait()
+    with open(first / "billing" / "invoice.py", "a") as file:
+        file.write(
+            "\n\nfrom orders.order import place_order\n\n\n"
+            "def refund(amount):\n    return place_order(-amount)\n"
+        )
+
+    enola_serve.request_refresh(str(first))
+    await enola_serve._checkouts[first].refresh_task
+    diff = await enola_serve.call_tool(str(first), "diff_snapshot", {})
+
+    assert enola_serve._checkouts[first].process.subprocess is not baseline_process
+    assert "Cyclic dependency" in diff["text"]
+    assert not (first / ".enola").exists()
+    assert not (tmp_path / "home" / ".enola").exists()

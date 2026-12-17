@@ -108,7 +108,7 @@ async def test_dry_run_is_permitted(
     # here would make cognify(..., chunk_attachment="all", dry_run=True) fail where
     # cognify(..., dry_run=True) succeeds.
     result = await cognify_module.cognify(
-        graph_model=_Directory, chunk_attachment="all", dry_run=True
+        graph_model=_Directory, chunk_attachment="all", dry_run=True, extractor="llm"
     )
 
     assert result == {"estimate": "stub"}
@@ -133,7 +133,9 @@ async def test_valid_value_reaches_get_default_tasks_by_name(
     mock_get_default_tasks.return_value = []
     mock_get_pipeline_executor.return_value = AsyncMock(return_value={})
 
-    await cognify_module.cognify(graph_model=_Directory, chunk_attachment="all")
+    await cognify_module.cognify(
+        graph_model=_Directory, chunk_attachment="all", extractor="llm"
+    )
 
     assert mock_get_default_tasks.await_args.kwargs["chunk_attachment"] == "all"
 

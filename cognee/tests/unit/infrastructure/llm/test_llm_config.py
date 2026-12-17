@@ -278,6 +278,60 @@ def test_seed_folds_into_llm_args_and_preserves_existing_keys(monkeypatch):
     assert config.llm_args == {"seed": 42, "max_tokens": 1024}
 
 
+class _RecordingClientRegistry:
+    """Stands in for baml_py.ClientRegistry and records the client options."""
+
+    def __init__(self):
+        self.options = None
+
+    def add_llm_client(self, name, provider, options):
+        self.options = options
+
+    def set_primary(self, name):
+        pass
+
+
+def _build_baml(monkeypatch, **kwargs):
+    """Build a BAML config with the registry recorded and sampling env cleared."""
+    import cognee.infrastructure.llm.config as config_module
+
+    _clear_sampling_env(monkeypatch)
+    for var in ("BAML_LLM_TEMPERATURE", "BAML_LLM_PROVIDER", "BAML_LLM_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(config_module, "ClientRegistry", _RecordingClientRegistry)
+    return LLMConfig(structured_output_framework="BAML", _env_file=None, **kwargs)
+
+
+def test_unset_baml_temperature_is_not_sent(monkeypatch):
+    """
+    An unset baml_llm_temperature must not reach the BAML client: the default
+    model rejects any temperature other than its own default.
+    """
+    config = _build_baml(monkeypatch)
+    assert "temperature" not in config.baml_registry.options
+
+
+def test_explicit_baml_temperature_is_sent(monkeypatch):
+    config = _build_baml(monkeypatch, baml_llm_temperature=0.0)
+    assert config.baml_registry.options["temperature"] == 0.0
+
+
+def test_env_baml_temperature_is_sent(monkeypatch):
+    import cognee.infrastructure.llm.config as config_module
+
+    _clear_sampling_env(monkeypatch)
+    monkeypatch.setenv("BAML_LLM_TEMPERATURE", "0.0")
+    monkeypatch.setattr(config_module, "ClientRegistry", _RecordingClientRegistry)
+
+    config = LLMConfig(structured_output_framework="BAML", _env_file=None)
+    assert config.baml_registry.options["temperature"] == 0.0
+
+
+def test_unset_baml_temperature_is_sent_for_a_local_model(monkeypatch):
+    config = _build_baml(monkeypatch, baml_llm_provider="ollama", baml_llm_model="llama3.1:8b")
+    assert config.baml_registry.options["temperature"] == 0.0
+
+
 def _build_local(monkeypatch, **kwargs):
     """Build a config for a local inference server with sampling env cleared."""
     _clear_sampling_env(monkeypatch)

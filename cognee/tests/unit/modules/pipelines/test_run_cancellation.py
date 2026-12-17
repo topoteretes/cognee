@@ -158,11 +158,8 @@ def blocking_run(monkeypatch):
         "get_relational_engine",
         lambda: SimpleNamespace(get_async_session=lambda: _FakeSession(dataset)),
     )
-    monkeypatch.setattr(
-        run_tasks_module,
-        "get_graph_engine",
-        AsyncMock(return_value=SimpleNamespace(needs_push_to_s3=lambda: False)),
-    )
+    # Upstream removed run_tasks' get_graph_engine use (the unified engine owns
+    # push-to-S3 now), so there is no graph engine left to stub here.
     monkeypatch.setattr(run_tasks_module, "set_database_global_context_variables", _no_op_context)
     monkeypatch.setattr(
         run_tasks_module,

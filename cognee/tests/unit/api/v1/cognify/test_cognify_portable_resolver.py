@@ -68,6 +68,10 @@ async def _indexing_resolver_of(**cognify_kwargs):
 
 async def _pipeline_call_of(**cognify_kwargs):
     """What ``cognify()`` calls the pipeline with, and how the task lists were built."""
+    # Portability does not depend on the extractor, and the GLiNER demo
+    # extractor refuses the custom graph models exercised below before the
+    # mocked builders run — the ``llm`` path is what these tests describe.
+    cognify_kwargs.setdefault("extractor", "llm")
     calls = []
 
     async def fake_executor(**kwargs):
@@ -106,12 +110,12 @@ async def test_the_default_graph_model_is_portable_however_it_is_given(graph_mod
 
 @pytest.mark.asyncio
 async def test_plain_call_is_portable_with_the_settings_it_resolved():
-    resolver, _ = await _resolver_of(chunk_size=1024, early_chunk_indexing=False)
+    resolver, _ = await _resolver_of(chunk_size=256, early_chunk_indexing=False)
 
     name, args = resolver.portable
     assert name == cognify_module.PORTABLE_COGNIFY_RESOLVER
     assert resolver.stays_because is None
-    assert args["chunk_size"] == 1024
+    assert args["chunk_size"] == 256
     # Resolved here, not None: a worker must not resolve them from its own state.
     assert isinstance(args["chunks_per_batch"], int)
     assert args["early_chunk_indexing"] is False
@@ -315,7 +319,7 @@ def _described(tasks):
         {"early_chunk_indexing": True},
         {"summary_method": "llm", "custom_prompt": "be brief"},
         {"extractor": "llm"},
-        {"graph_model": FROM_ITS_SCHEMA, "chunk_attachment": "direct"},
+        {"graph_model": FROM_ITS_SCHEMA, "chunk_attachment": "direct", "extractor": "llm"},
     ],
     ids=str,
 )

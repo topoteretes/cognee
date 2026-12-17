@@ -17,6 +17,13 @@ from hashlib import sha256
 from importlib import import_module
 from typing import Any
 
+# Re-exported so a host reads the failure reason with the other host-facing names. Nothing in
+# this module uses them.
+from cognee.modules.integrations.failure_reasons import (
+    FAILURE_REASONS,
+    FailureReason,
+    failure_reason,
+)
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("integrations_ingestion")

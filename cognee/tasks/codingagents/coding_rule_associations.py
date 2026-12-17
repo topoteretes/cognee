@@ -12,7 +12,7 @@ from cognee.low_level import DataPoint
 from cognee.modules.engine.models import NodeSet
 from cognee.modules.graph.methods import upsert_edges
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.storage import add_data_points, index_graph_edges
+from cognee.tasks.storage import add_data_points
 
 logger = get_logger("coding_rule_association")
 
@@ -148,4 +148,3 @@ async def add_rule_associations(
                 data_id=ctx.data_item.id,
                 pipeline_run_id=getattr(ctx, "pipeline_run_id", None),
             )
-        await index_graph_edges(edges_to_save)

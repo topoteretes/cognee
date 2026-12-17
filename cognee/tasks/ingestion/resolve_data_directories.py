@@ -304,11 +304,71 @@ def _resolve_existing_local_path(item: str) -> Path | None:
         return None
 
 
+async def _resolve_detected_repository(
+    spec: str,
+    attributes: dict,
+    *,
+    include_subdirectories: bool,
+    user,
+    dataset_id,
+    credentials,
+    include_documents: bool,
+    branch,
+) -> list | None:
+    """The items of the repository ``spec`` names, or None when it names none.
+
+    A GitHub/GitLab repository URL is a code project, not a web page: it is cloned
+    and resolved like a local project directory, one code_repo manifest plus the
+    repository's documents. A local directory with a project marker is resolved in
+    place (only when subdirectories are read). ``attributes`` (label,
+    external_metadata, node_set the caller gave the spec) go on every item.
+    Deferred imports: code_repo reaches back into this package (dlt_utils).
+    """
+    from cognee.tasks.code_graph.code_repo import (
+        detect_code_project,
+        repository_document_items,
+        resolve_code_repository,
+        resolve_code_repository_url,
+    )
+    from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
+
+    if code_repo_clone_url(spec) is not None:
+        manifest_item, document_paths, _skipped = await resolve_code_repository_url(
+            spec,
+            user=user,
+            dataset_id=dataset_id,
+            credentials=credentials,
+            include_documents=include_documents,
+            branch=branch,
+            attributes=attributes,
+        )
+        return [manifest_item, *repository_document_items(document_paths, attributes)]
+
+    if not include_subdirectories or urlparse(spec).scheme == "s3":
+        return None
+    # Gated: with the gate closed nothing is looked up, so no directory is listed
+    # and no code project walked.
+    local_path = _resolve_existing_local_path(spec)
+    if local_path is None or not local_path.is_dir() or not detect_code_project(local_path):
+        return None
+    manifest_item, document_paths, _skipped = await resolve_code_repository(
+        local_path,
+        user=user,
+        dataset_id=dataset_id,
+        include_documents=include_documents,
+        attributes=attributes,
+    )
+    return [manifest_item, *repository_document_items(document_paths, attributes)]
+
+
 async def resolve_data_directories(
     data: BinaryIO | list[BinaryIO] | str | list[str],
     include_subdirectories: bool = True,
     user=None,
     dataset_id=None,
+    credentials: str | None = None,
+    include_documents: bool = True,
+    treat_as_repository: bool = False,
     exclude: list[str] | None = None,
     use_default_ignores: bool | None = None,
     documents_only: bool | None = None,
@@ -343,6 +403,10 @@ async def resolve_data_directories(
         include_subdirectories: Whether to include files in subdirectories recursively.
         user: Owner used to pin repo-manifest data ids (optional).
         dataset_id: Dataset used to pin repo-manifest data ids (optional).
+        credentials: Token for cloning private repository URLs (optional).
+        include_documents: Also emit a repository's document files (default True).
+        treat_as_repository: Resolve every item as a declared repository spec
+            (``resolve_declared_repositories``) instead of detecting repositories.
         exclude: Gitignore-style patterns to skip in directory walks, highest precedence.
         use_default_ignores: False disables the built-in default patterns.
         documents_only: Keep only ``.md``/``.mdx``/``.html`` files from directories. When not
@@ -360,6 +424,21 @@ async def resolve_data_directories(
         use_default_ignores = scoped_use_default_ignores
     if documents_only is None:
         documents_only = scoped_documents_only()
+
+    if treat_as_repository:
+        # The caller has declared what these are: nothing is detected, every item
+        # is cloned or used in place. Deferred import: code_repo reaches back into
+        # this package (dlt_utils).
+        from cognee.tasks.code_graph.code_repo import resolve_declared_repositories
+
+        return await resolve_declared_repositories(
+            data,
+            credentials=credentials,
+            include_documents=include_documents,
+            branch=branch,
+            user=user,
+            dataset_id=dataset_id,
+        )
 
     # Ensure `data` is a list
     if not isinstance(data, list):
@@ -379,7 +458,59 @@ async def resolve_data_directories(
             anon=False,
         )
 
+    from cognee.tasks.code_graph.code_repo import refuse_repository_identity, split_repository_spec
+
     for item in data:
+        # A repository spec may come wrapped in a DataItem that carries the caller's
+        # label, external_metadata or node_set; it is still a repository.
+        spec, attributes = split_repository_spec(item)
+        if documents_only and isinstance(item, str) and isinstance(spec, str):
+            # Documents-only ingest (fork strict scope): a repository contributes
+            # only its documents, never a code manifest. Deferred imports:
+            # code_repo reaches back into this package (dlt_utils).
+            from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
+
+            if code_repo_clone_url(spec) is not None:
+                from cognee.tasks.code_graph.resolve_repo import resolve_repo_source
+
+                cloned = await resolve_repo_source(spec, credentials=credentials, branch=branch)
+                resolved_data.extend(
+                    list_repository_documents(
+                        cloned,
+                        include_subdirectories=True,
+                        exclude=exclude,
+                        use_default_ignores=use_default_ignores,
+                    )
+                )
+                continue
+            if include_subdirectories:
+                local_candidate = _resolve_existing_local_path(spec)
+                if local_candidate is not None and local_candidate.is_dir():
+                    resolved_data.extend(
+                        list_repository_documents(
+                            local_candidate,
+                            include_subdirectories=True,
+                            exclude=exclude,
+                            use_default_ignores=use_default_ignores,
+                        )
+                    )
+                    continue
+        if isinstance(spec, str):
+            repository = await _resolve_detected_repository(
+                spec,
+                attributes,
+                include_subdirectories=include_subdirectories,
+                user=user,
+                dataset_id=dataset_id,
+                credentials=credentials,
+                include_documents=include_documents,
+                branch=branch,
+            )
+            if repository is not None:
+                refuse_repository_identity(item)
+                resolved_data.extend(repository)
+                continue
+
         if isinstance(item, str):  # Check if the item is a path
             # S3
             if urlparse(item).scheme == "s3":
@@ -410,37 +541,6 @@ async def resolve_data_directories(
                     raise S3FileSystemNotFoundError()
                 continue
 
-            # A GitHub/GitLab repository URL is a code project, not a web page:
-            # clone it and resolve it like the local project directory below --
-            # one code_repo manifest plus the repo's documents. Deferred import:
-            # code_repo reaches back into this package (dlt_utils).
-            from cognee.tasks.code_graph.resolve_repo import code_repo_clone_url
-
-            if code_repo_clone_url(item) is not None:
-                if documents_only:
-                    from cognee.tasks.code_graph.resolve_repo import resolve_repo_source
-
-                    cloned = await resolve_repo_source(item, branch=branch)
-                    resolved_data.extend(
-                        list_repository_documents(
-                            cloned,
-                            include_subdirectories=True,
-                            exclude=exclude,
-                            use_default_ignores=use_default_ignores,
-                        )
-                    )
-                    continue
-                from cognee.tasks.code_graph.code_repo import resolve_code_repository_url
-
-                manifest_item, document_paths, _skipped = await resolve_code_repository_url(
-                    item, user=user, dataset_id=dataset_id, branch=branch
-                )
-                resolved_data.append(manifest_item)
-                resolved_data.extend(
-                    DataItem(data=str(path), cognee_path=True) for path in document_paths
-                )
-                continue
-
             # Gated: with the gate closed nothing is looked up, so no directory is
             # listed and no code project walked. A string that is not an existing
             # path is text, not a path.
@@ -465,25 +565,8 @@ async def resolve_data_directories(
                             )
                         )
                         continue
-                    # A code project resolves to one repo item + its documents
-                    # instead of a flat file list. Deferred import: code_repo
-                    # reaches back into this package (dlt_utils).
-                    from cognee.tasks.code_graph.code_repo import (
-                        detect_code_project,
-                        resolve_code_repository,
-                    )
-
-                    if detect_code_project(local_path):
-                        manifest_item, document_paths, _skipped = await resolve_code_repository(
-                            local_path, user=user, dataset_id=dataset_id
-                        )
-                        resolved_data.append(manifest_item)
-                        resolved_data.extend(
-                            DataItem(data=str(path), cognee_path=True) for path in document_paths
-                        )
-                        continue
-
-                    # Recursively add all files in the directory and subdirectories
+                    # A code project was resolved above, as one repo item + its
+                    # documents. Recursively add all files in the directory and subdirectories
                     resolved_data.extend(
                         list_local_directory_files(local_path, True, exclude, use_default_ignores)
                     )

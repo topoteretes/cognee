@@ -488,6 +488,20 @@ def remember_pipeline(monkeypatch):
     monkeypatch.setattr("cognee.modules.engine.operations.setup.setup", _noop_setup)
     monkeypatch.setattr("cognee.api.v1.add.add", fake_add)
     monkeypatch.setattr("cognee.api.v1.cognify.cognify", fake_cognify)
+    # Upstream remember() reserves its add/cognify runs and resolves the dataset
+    # before calling add(); with a fake user that lookup would 404. Stub both so
+    # these tests keep pinning only the processing_mode routing.
+    async def _fake_reserve(*args, **kwargs):
+        return SimpleNamespace(pipeline_run_id=uuid4())
+
+    async def _fake_resolve_authorized(**kwargs):
+        return kwargs["user"], SimpleNamespace(id=kwargs.get("dataset_id") or uuid4())
+
+    monkeypatch.setattr(remember_module, "reserve_pipeline_run", _fake_reserve)
+    monkeypatch.setattr(remember_module, "resolve_authorized_user_dataset", _fake_resolve_authorized)
+    monkeypatch.setattr(
+        "cognee.modules.migrations.startup.run_migrations_and_block", AsyncMock()
+    )
     return seen
 
 

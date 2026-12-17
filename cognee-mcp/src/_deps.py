@@ -11,6 +11,9 @@ gets light stand-ins, so the process never imports ``cognee`` (FR-0016):
 - ``JSONEncoder`` is the standard one, because API results come from
   ``response.json()`` and are already plain JSON;
 - remediation hints use the same fallback as cores that predate the table;
+- ``validate_retriever_specific_config`` does nothing, because the API server
+  runs the same checks on ``POST /api/v1/recall`` and returns the same error;
+  direct mode keeps the real checks so a bad config fails before ``recall()``;
 - ``remote_caller_scope`` does nothing, because the server-side path and database
   gates it feeds live in the cognee core and an API-mode process holds none: the
   API server applies its own gates to the request this process forwards.
@@ -69,6 +72,10 @@ def _light_log_usage(
     return decorator
 
 
+def _light_validate_retriever_specific_config(config: Any = None) -> Any:
+    return config
+
+
 def _light_remote_caller_scope() -> contextlib.AbstractContextManager[None]:
     return contextlib.nullcontext()
 
@@ -82,6 +89,7 @@ if API_MODE:
     get_log_file_location = _light_get_log_file_location
     log_usage = _light_log_usage
     remote_caller_scope = _light_remote_caller_scope
+    validate_retriever_specific_config = _light_validate_retriever_specific_config
 else:
     from cognee.modules.storage.utils import JSONEncoder  # type: ignore[assignment]
 
@@ -94,6 +102,7 @@ else:
         REMEDIATION_MARKER = " Fix: "
         find_remediation = _fallback_find_remediation
 
+    from cognee.api.DTO import validate_retriever_specific_config  # type: ignore[assignment]
     from cognee.modules.operations import remote_caller_scope  # type: ignore[assignment]
     from cognee.shared.logging_utils import (  # type: ignore[assignment]
         get_log_file_location,
@@ -112,4 +121,5 @@ __all__ = [
     "log_usage",
     "remote_caller_scope",
     "setup_logging",
+    "validate_retriever_specific_config",
 ]
