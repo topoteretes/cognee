@@ -28,6 +28,14 @@ FORGET_TABLE_ATTR = "cognee_forget_table"
 # database's name), so its table nodes can say which database they belong to.
 SOURCE_LABEL_ATTR = "cognee_source_label"
 
+# The tables of a source that are read by a cursor (``cursor_columns``), each with the
+# resource that reads the keys of all its rows: {table resource name: keys resource name}.
+# A cursor table is staged with the rows that are new since the last sync only, so the
+# rows that left the source are found by their keys.
+CURSOR_TABLES_ATTR = "cognee_cursor_tables"
+# What the staging table of such a keys resource is named, before the table's own name.
+KEYS_TABLE_PREFIX = "cognee_keys_of_"
+
 
 # The pipeline every source without a scope (database and CSV sources) staged through
 # before each got a pipeline of its own dataset: one working directory shared across

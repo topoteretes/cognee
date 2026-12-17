@@ -449,6 +449,109 @@ async def test_composite_keys_empty_cells_and_a_key_to_a_unique_column(
     }
 
 
+LEDGER = """
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers (id), status TEXT,
+    updated_at INTEGER NOT NULL
+);
+INSERT INTO customers VALUES (1, 'Ada'), (2, 'Ben');
+INSERT INTO orders VALUES (10, 1, 'open', 1), (11, 1, 'closed', 2), (12, 2, 'open', 3);
+"""
+BY_CURSOR = {"cursor_columns": {"orders": "updated_at"}}
+
+
+@pytest.fixture
+def staged_orders(monkeypatch):
+    """How many rows of ``orders`` each load that staged the table held."""
+    from sqlalchemy import text
+
+    state_module = importlib.import_module("cognee.tasks.ingestion.dlt_row_state")
+    counts: list[int] = []
+    read = state_module.SourceRead.read
+
+    async def recording(self, staged):
+        for table in staged.schema:
+            if bare(table) == "orders":
+                qualified = ingest_module._qualified_table(staged.relational_config, table)
+                async with ingest_module._staging_connection(staged) as conn:
+                    counts.append(
+                        (await conn.execute(text(f"SELECT COUNT(*) FROM {qualified}"))).scalar()
+                    )
+        return await read(self, staged)
+
+    monkeypatch.setattr(state_module.SourceRead, "read", recording)
+    return counts
+
+
+@pytest.mark.asyncio
+async def test_a_table_read_by_a_cursor_stages_only_its_new_rows(
+    embedded, tmp_path, rows_read, staged_orders
+):
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+    assert staged_orders == [3]
+    assert len(await _rows()) == 5
+    before = await _rows()
+    rows_read.clear()
+    staged_orders.clear()
+
+    source.run(
+        "UPDATE orders SET status = 'shipped', updated_at = 4 WHERE id = 11;"
+        "DELETE FROM orders WHERE id = 12"
+    )
+    await source.sync(**BY_CURSOR)
+
+    assert staged_orders == [1], "only the row past the last value seen was staged"
+    assert rows_read == ["orders:11"]
+    after = await _rows()
+    assert set(after) == set(before) - {"orders:12"}, "the row that left is found by its key"
+    assert after["orders:11"] != before["orders:11"]
+    assert await _references() == {("orders:10", "customers:1"), ("orders:11", "customers:1")}
+    assert "orders:status:shipped" in await _values()
+
+    rows_read.clear()
+    staged_orders.clear()
+    stored = await _manifest()
+    await source.sync(**BY_CURSOR)
+
+    assert staged_orders == [0] and rows_read == []
+    assert await _manifest() == stored
+    assert await _rows() == after, "a table with nothing new is not a table that is gone"
+
+
+@pytest.mark.asyncio
+async def test_a_source_read_whole_forgets_its_cursors(embedded, tmp_path, staged_orders):
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+    await source.sync(**BY_CURSOR)
+    staged_orders.clear()
+
+    # What is emitted for a row changed, so every row is read again.
+    await source.sync(
+        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]},
+        **BY_CURSOR,
+    )
+
+    assert staged_orders == [3], "every row, although none is past the last value seen"
+    assert "base" not in await _manifest()
+    assert len(await _rows()) == 5
+
+    source.run("DELETE FROM orders")
+    await source.sync(
+        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]},
+        **BY_CURSOR,
+    )
+    assert sorted(await _rows()) == ["customers:1", "customers:2"]
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_on_a_column_the_table_lacks_is_refused(embedded, tmp_path):
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    with pytest.raises(Exception, match="orders.touched_at"):
+        await source.sync(cursor_columns={"orders": "touched_at"})
+
+
 @pytest.mark.asyncio
 async def test_an_updated_csv_file_is_read_by_its_changes(embedded, tmp_path, rows_read):
     """add() refuses a changed file; update() keeps the memory of a table source, so its

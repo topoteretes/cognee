@@ -197,7 +197,9 @@ async def resolve_dlt_sources(
     # CSVs are NOT handled here anymore: they route through the loader engine
     # (dlt_csv_loader, registered above csv_loader) inside the ingest
     # pipeline, which owns localization (s3/file://) and manifest emission.
-    data_list = await _normalize_structured_inputs(data_list, query)
+    data_list = await _normalize_structured_inputs(
+        data_list, query, kwargs.get("cursor_columns"), primary_key
+    )
 
     dlt_items = []
     non_dlt_items = []
@@ -380,7 +382,12 @@ async def resolve_dlt_sources(
     return result, orphan_cleanup
 
 
-async def _normalize_structured_inputs(data_list: list, query: str | None) -> list:
+async def _normalize_structured_inputs(
+    data_list: list,
+    query: str | None,
+    cursor_columns: dict[str, str] | None = None,
+    primary_key: str | None = None,
+) -> list:
     """Wrap auto-detected structured inputs in dlt sources.
 
     Connection strings become dlt sql_database sources; everything else
@@ -398,7 +405,13 @@ async def _normalize_structured_inputs(data_list: list, query: str | None) -> li
     for item in data_list:
         if isinstance(item, str) and is_connection_string(item):
             normalized.append(
-                await asyncio.to_thread(create_dlt_source_from_connection_string, item, query=query)
+                await asyncio.to_thread(
+                    create_dlt_source_from_connection_string,
+                    item,
+                    query=query,
+                    cursor_columns=cursor_columns,
+                    primary_key=primary_key,
+                )
             )
         else:
             normalized.append(item)

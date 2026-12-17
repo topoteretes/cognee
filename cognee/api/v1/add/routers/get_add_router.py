@@ -108,7 +108,7 @@ def get_add_router() -> APIRouter:
                 'connection strings), e.g. {"primary_key": "id", "write_disposition": '
                 '"replace"}. Keys: primary_key, write_disposition, query, '
                 "max_rows_per_table, column_value_columns, temporal_columns, "
-                "row_text_columns. Applies to "
+                "row_text_columns, cursor_columns. Applies to "
                 "every table source in the request; an unknown key is rejected."
             ),
         ),

@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -28,8 +28,10 @@ from cognee.modules.graph.methods.sanitize_relational_payload import sanitize_re
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.dlt_row_data import DltRowData, DltRows
 from cognee.tasks.ingestion.dlt_utils import (
+    CURSOR_TABLES_ATTR,
     DOCUMENT_COLUMN_HINTS,
     FORGET_TABLE_ATTR,
+    KEYS_TABLE_PREFIX,
     NODE_SET_COLUMN,
     STRUCTURE_COLUMN,
     UNSCOPED_PIPELINE_NAME,
@@ -290,6 +292,7 @@ async def ingest_dlt_source(
         primary_key,
         effective_max_rows,
         empty_after_read=write_disposition == "replace",
+        has_cursors=bool(getattr(dlt_source, CURSOR_TABLES_ATTR, None)),
     )
     staged, (row_data_list, changes) = await _stage_dlt_source(
         dlt_source, dataset_name, dataset_id, primary_key, write_disposition, reader
@@ -297,16 +300,19 @@ async def ingest_dlt_source(
     return DltRows(row_data_list, loaded_tables=staged.schema, changes=changes)
 
 
-async def _empty_staged_tables(staged: "StagedSource") -> None:
-    """Delete every row of the tables a load staged, and give their space back.
+async def _empty_staged_tables(staged: "StagedSource", names: list[str] | None = None) -> None:
+    """Delete every row of the tables a load staged (or of ``names`` among them, as
+    staged), and give their space back.
 
     Called under the staging locks of the load. On PostgreSQL a truncate returns the
     space at once. On SQLite the deleted rows stay readable in the file's free pages, and
     the file keeps its size, until it is vacuumed.
     """
-    if not staged.schema:
+    if names is None:
+        names = [*staged.schema, *staged.key_tables.values()]
+    if not names:
         return
-    tables = [_qualified_table(staged.relational_config, table) for table in staged.schema]
+    tables = [_qualified_table(staged.relational_config, table) for table in names]
     sqlite = staged.relational_config.db_provider == "sqlite"
     async with _staging_connection(staged) as conn:
         if sqlite:
@@ -358,6 +364,9 @@ class StagedSource:
     pipeline_name: str
     schema: dict
     relational_config: Any
+    # For a table read by a cursor: the staged table that holds the keys of all its rows,
+    # by the table's name as ``schema`` has it. Not part of ``schema``.
+    key_tables: dict = field(default_factory=dict)
 
 
 async def stage_dlt_source(
@@ -430,12 +439,26 @@ async def _stage_dlt_source(
         run_kwargs["columns"] = DOCUMENT_COLUMN_HINTS
         strip_nul_from_rows(dlt_source)
 
-    async def _load(pipeline, dlt_source) -> StagedSource:
-        """Run the pipeline for ``dlt_source`` and say what it staged."""
+    async def _load(pipeline, dlt_source, everything: bool = False) -> StagedSource:
+        """Run the pipeline for ``dlt_source`` and say what it staged. ``everything``
+        makes a table read by a cursor forget the cursor and stage every row."""
+        selected = getattr(getattr(dlt_source, "resources", None), "selected", {})
+        cursors = {table: keys for table, keys in cursor_tables.items() if table in selected}
+        kwargs = dict(run_kwargs)
+        if cursors:
+            # A disposition passed to run() overrides every resource's own. The cursor
+            # tables and their keys declare theirs, so the caller's goes on the rest.
+            disposition = kwargs.pop("write_disposition", None)
+            if disposition is not None:
+                for name, resource in selected.items():
+                    if name not in cursors and name not in cursors.values():
+                        resource.apply_hints(write_disposition=disposition)
+            if everything:
+                kwargs["refresh"] = "drop_data"
         try:
             # dlt's pipeline.run() is synchronous and potentially long-running;
             # run it on a walk thread to avoid blocking the async event loop.
-            load_info = await _run_walk(pipeline, dlt_source, run_kwargs)
+            load_info = await _run_walk(pipeline, dlt_source, kwargs)
         except Exception as e:
             raise DLTIngestionError(
                 message=f"DLT pipeline execution failed for dataset '{original_dataset_name}': {e}"
@@ -492,6 +515,11 @@ async def _stage_dlt_source(
         # Completed jobs identify tables written this time; document sources also
         # reconcile their own retained tables on a zero-change run (above).
         loaded_tables: set = set(retained_tables)
+        # A cursor with nothing new writes no job, and neither does an emptied table's
+        # keys: both tables are still this load's.
+        naming = _loaded_schema(pipeline, dlt_source).naming if cursors else None
+        for name in (*cursors, *cursors.values()):
+            loaded_tables.add(naming.normalize_table_identifier(name))
         if load_info is not None:
             for package in load_info.load_packages:
                 for job in package.jobs.get("completed_jobs", []):
@@ -521,6 +549,13 @@ async def _stage_dlt_source(
                 message=f"Failed to extract schema from DLT database '{dlt_db_name}': {e}"
             ) from e
         _apply_key_hints(filtered_schema, key_hints)
+        key_tables = {}
+        for qualified_name in list(filtered_schema):
+            prefix, _, table_name = qualified_name.rpartition(".")
+            if table_name.startswith(KEYS_TABLE_PREFIX):
+                del filtered_schema[qualified_name]
+                of_table = table_name.removeprefix(KEYS_TABLE_PREFIX)
+                key_tables[f"{prefix}.{of_table}" if prefix else of_table] = qualified_name
 
         staged = StagedSource(
             dlt_db_name=dlt_db_name,
@@ -528,12 +563,14 @@ async def _stage_dlt_source(
             pipeline_name=pipeline_name,
             schema=filtered_schema,
             relational_config=relational_config,
+            key_tables=key_tables,
         )
         return staged
 
     # The add pipeline processes items concurrently (two CSVs in one add() reach the
     # dlt_csv_loader in parallel), so staging is exclusive per pipeline and dataset.
     pipeline_name = pipeline_name_for_source(dlt_source, dataset_id)
+    cursor_tables: dict[str, str] = getattr(dlt_source, CURSOR_TABLES_ATTR, None) or {}
     async with _staging(pipeline_name, dlt_db_name):
         # A delete of the dataset holds this lock from its first step to its last
         # (claim_dlt_staging), so a run that waited for it gets here with the dataset
@@ -559,12 +596,12 @@ async def _stage_dlt_source(
         while True:
             schema: dict = {}
             for part in _load_parts(dlt_source, primary_key):
-                staged = await _load(pipeline, part)
+                staged = await _load(pipeline, part, everything=reader.read_everything)
                 schema.update(staged.schema)
                 if not await reader.read(staged):
                     break
             else:
-                staged = dataclasses.replace(staged, schema=schema)
+                staged = dataclasses.replace(staged, schema=schema, key_tables={})
                 return staged, await reader.finish(staged)
 
 
@@ -586,9 +623,13 @@ def _load_parts(dlt_source, primary_key: str | None) -> list:
 
     if not isinstance(dlt_source, DltSource) or len(dlt_source.resources.selected) < 2:
         return [dlt_source]
+    cursor_tables: dict[str, str] = getattr(dlt_source, CURSOR_TABLES_ATTR, None) or {}
     resource_of: dict[str, str] = {}
     tables = []
     for resource in dlt_source.resources.selected.values():
+        if resource.name in cursor_tables.values():
+            # The keys of a table read by a cursor are staged with the table.
+            continue
         if resource.has_dynamic_table_name:
             return [dlt_source]
         table = normalize_table_identifiers(
@@ -637,7 +678,12 @@ def _load_parts(dlt_source, primary_key: str | None) -> list:
         for root in ready:
             ordered.append(sorted(name for name in keys if find(name) == root))
             del waiting[root]
-    return [dlt_source.with_resources(*(resource_of[name] for name in names)) for names in ordered]
+    parts = []
+    for names in ordered:
+        resources = [resource_of[name] for name in names]
+        resources += [cursor_tables[name] for name in resources if name in cursor_tables]
+        parts.append(dlt_source.with_resources(*resources))
+    return parts
 
 
 def _purge_forgotten_table(pipeline, owner_name: str, destination, scope: str) -> None:

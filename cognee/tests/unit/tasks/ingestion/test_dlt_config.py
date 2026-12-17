@@ -76,6 +76,7 @@ def test_option_names_are_the_model_fields():
         "column_value_columns",
         "temporal_columns",
         "row_text_columns",
+        "cursor_columns",
     }
 
 
