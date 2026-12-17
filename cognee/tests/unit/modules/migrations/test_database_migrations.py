@@ -157,6 +157,7 @@ def test_shipped_slugs_are_pinned():
         "remove_edge_text_vectors",
         "pgvector_bit_indexes",
         "drop_name_keyed_dlt_staging",
+        "drop_stale_chunk_evidence",
     ]
 
 
