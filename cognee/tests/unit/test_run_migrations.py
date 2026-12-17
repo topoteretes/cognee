@@ -16,7 +16,9 @@ import importlib
 import os
 import unittest
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 
 @asynccontextmanager
@@ -245,7 +247,9 @@ class TestStartupMigrationsBootstrap(unittest.TestCase):
             patch.object(startup, "run_relational_migrations", new=AsyncMock()),
             patch(
                 "cognee.modules.migrations.runner.run_database_migrations",
-                new=AsyncMock(return_value=[{"dataset_id": "x", "result": "failed"}]),
+                new=AsyncMock(
+                    return_value=[{"dataset_id": "x", "result": "failed", "error": "boom"}]
+                ),
             ),
         ):
             asyncio.run(startup.run_migrations())
@@ -340,7 +344,7 @@ class TestStartupMigrationsBootstrap(unittest.TestCase):
                 "cognee.modules.migrations.runner.run_database_migrations",
                 new=AsyncMock(
                     return_value=[
-                        {"dataset_id": "ds-1", "result": "failed"},
+                        {"dataset_id": "ds-1", "result": "failed", "error": "boom"},
                         {"dataset_id": "ds-2", "migrations_applied": []},
                     ]
                 ),
@@ -348,6 +352,67 @@ class TestStartupMigrationsBootstrap(unittest.TestCase):
         ):
             failed = asyncio.run(startup.run_migrations())
         self.assertEqual(failed, ["ds-1"])
+
+    def test_a_blocked_write_names_why_the_migration_failed(self):
+        """The error a write gets ends with the migration's own failure, so an
+        unsupported provider reads as that and not only as a failed migration."""
+        startup = importlib.import_module("cognee.modules.migrations.startup")
+        cause = "OSError: Unsupported graph database provider: neptune"
+
+        with (
+            patch.object(startup, "run_relational_migrations", new=AsyncMock()),
+            patch(
+                "cognee.modules.migrations.runner.run_database_migrations",
+                new=AsyncMock(
+                    return_value=[{"database": "global", "result": "failed", "error": cause}]
+                ),
+            ),
+            patch(
+                "cognee.context_global_variables.backend_access_control_enabled",
+                return_value=False,
+            ),
+            self.assertRaises(startup.MigrationError) as raised,
+        ):
+            asyncio.run(startup.run_migrations_and_block(None, None))
+
+        message = str(raised.exception)
+        self.assertIn("failed for the global database (global)", message)
+        self.assertTrue(message.endswith(f"Cause: {cause}"), message)
+
+    def test_a_blocked_dataset_write_names_each_cause_once(self):
+        """Datasets that failed alike name their cause once; a failed dataset
+        the write does not target adds neither its name nor its cause."""
+        startup = importlib.import_module("cognee.modules.migrations.startup")
+        first, second, third, untargeted = (
+            SimpleNamespace(id=uuid4(), name=name) for name in ("a", "b", "c", "d")
+        )
+        failed = {
+            str(first.id): "OSError: store unreachable",
+            str(second.id): "OSError: store unreachable",
+            str(third.id): "ValueError: bad payload",
+            str(untargeted.id): "RuntimeError: someone else's",
+        }
+
+        with (
+            patch(
+                "cognee.context_global_variables.backend_access_control_enabled",
+                return_value=True,
+            ),
+            patch(
+                "cognee.modules.data.methods.get_authorized_existing_datasets",
+                new=AsyncMock(return_value=[first, second, third]),
+            ),
+            self.assertRaises(startup.MigrationError) as raised,
+        ):
+            asyncio.run(startup.abort_write_if_migration_blocked(failed, None, object()))
+
+        message = str(raised.exception)
+        self.assertTrue(
+            message.endswith("Cause: OSError: store unreachable; ValueError: bad payload"),
+            message,
+        )
+        self.assertNotIn(str(untargeted.id), message)
+        self.assertNotIn("someone else's", message)
 
     def test_returns_empty_list_when_all_succeed(self):
         startup = importlib.import_module("cognee.modules.migrations.startup")

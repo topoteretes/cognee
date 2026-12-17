@@ -55,6 +55,7 @@ from cognee.modules.migrations.registry import MIGRATIONS
 from cognee.modules.migrations.versions.adapter_storage_migration import (
     migrate as _run_adapter_storage_migration,
 )
+from cognee.modules.operations.scrub_error import scrub_error_message
 from cognee.modules.users.models import DatasetDatabase
 from cognee.version import get_cognee_version
 
@@ -327,6 +328,17 @@ def _error_text(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"[:500]
 
 
+def _returned_error_text(error: Exception) -> str:
+    """A migration failure as the summaries return it: class and scrubbed message.
+
+    The write paths put it in the error they raise, which the API returns to its client,
+    and an exception message can echo a key, an address or a path. The raw message stays
+    in the log and in the bookkeeping ``cognee-cli current`` prints.
+    """
+    message = scrub_error_message(error)
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
 async def _record_dataset_failure(db_engine, dataset_id: UUID, error: Exception) -> None:
     """Persist why this dataset's migration failed (cleared on next success)."""
     try:
@@ -473,7 +485,7 @@ async def _run_global_migrations(
     except Exception as error:
         logger.exception("Database migrations failed for the global databases.")
         await _record_global_failure(db_engine, error)
-        return [{"database": "global", "result": "failed"}]
+        return [{"database": "global", "result": "failed", "error": _returned_error_text(error)}]
 
     if applied:
         logger.info("Migrated global databases: %s.", applied)
@@ -631,7 +643,8 @@ async def run_database_migrations(target: str = "head") -> list[dict]:
     ``target`` is ``"head"`` (default) or a slug (alembic-style partial
     upgrade up to and including it). Failures for one database are logged and
     skipped so the remaining databases are still migrated. Returns a
-    per-database summary.
+    per-database summary; a failed one carries the failure as ``error``, scrubbed
+    (``_returned_error_text``).
 
     The CALLER must hold the single migration lock (see ``_migration_lock``):
     ``run_migrations`` wraps the relational bootstrap + this call in it,
@@ -701,7 +714,13 @@ async def run_database_migrations(target: str = "head") -> list[dict]:
                 row.dataset_id,
             )
             await _record_dataset_failure(db_engine, row.dataset_id, error)
-            summaries.append({"dataset_id": str(row.dataset_id), "result": "failed"})
+            summaries.append(
+                {
+                    "dataset_id": str(row.dataset_id),
+                    "result": "failed",
+                    "error": _returned_error_text(error),
+                }
+            )
             continue
 
         if summary is None:
