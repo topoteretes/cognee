@@ -137,6 +137,8 @@ class DatasetQueue:
         # release, exactly once per queue instance.
         self._reaper_started: bool = False
         self._reaper_lock = threading.Lock()
+        # Never set: the reaper waits out its timeout between two sweeps.
+        self._reaper_pause = threading.Event()
 
         safe_max = int(max_concurrent)
         if safe_max < 1:
@@ -339,15 +341,15 @@ class DatasetQueue:
         release-time force-close. A sweep failure is surfaced at ERROR and
         the loop continues — a broken sweep must not silently end reaping.
         """
-        import time
-
         from cognee.infrastructure.databases.utils.closing_lru_cache import (
             evict_and_close_idle_all,
         )
 
         interval = max(5.0, min(60.0, self._idle_ttl_seconds / 4))
         while True:
-            time.sleep(interval)
+            # Not time.sleep: where that is replaced for the whole process (tests do, to
+            # skip their own waits), this loop would sweep without a pause.
+            self._reaper_pause.wait(interval)
             try:
                 reaped = evict_and_close_idle_all(self._idle_ttl_seconds)
                 if reaped:
