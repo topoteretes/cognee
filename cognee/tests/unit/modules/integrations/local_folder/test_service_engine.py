@@ -207,7 +207,7 @@ async def test_fixture_preview_apply_and_quiet_reapply(db, world, monkeypatch):
     }
     # Cognify ran only for the new documents (C2, E), in the background.
     assert len(cognify_calls) == 1
-    assert set(cognify_calls[0]["data_ids"]) == {
+    assert set(cognify_calls[0]["data"]) == {
         members["C2.md"].data_id,
         members["E.md"].data_id,
     }

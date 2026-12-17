@@ -150,7 +150,7 @@ async def test_cognify_passes_the_argument_to_get_default_tasks(
 ):
     mock_executor.return_value = AsyncMock(return_value={})
 
-    await cognify_module.cognify(early_chunk_indexing=False)
+    await cognify_module.cognify(early_chunk_indexing=False, extractor="llm")
 
     assert mock_get_default_tasks.await_args.kwargs["early_chunk_indexing"] is False
 

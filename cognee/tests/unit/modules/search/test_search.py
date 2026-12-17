@@ -872,3 +872,24 @@ async def test_other_exceptions_still_fail_the_whole_search(monkeypatch, search_
 
     with pytest.raises(RuntimeError, match="adapter exploded"):
         await _run_fan_out(search_mod, [ok, broken])
+
+
+@pytest.mark.asyncio
+async def test_search_passes_max_routed_datasets_to_authorized_search(monkeypatch, search_mod):
+    seen = {}
+
+    async def dummy_authorized_search(**kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr(search_mod, "authorized_search", dummy_authorized_search)
+
+    await search_mod.search(
+        query_text="q",
+        query_type=SearchType.CHUNKS,
+        dataset_ids=None,
+        user=_make_user(),
+        max_routed_datasets=4,
+    )
+
+    assert seen["max_routed_datasets"] == 4

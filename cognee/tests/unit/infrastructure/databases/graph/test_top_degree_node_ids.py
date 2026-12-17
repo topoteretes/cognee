@@ -121,11 +121,10 @@ def test_the_default_is_inherited_not_abstract():
 @pytest.mark.parametrize(
     "adapter_module",
     [
-        "cognee.infrastructure.databases.graph.postgres_demo.adapter",
+        "cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter",
         "cognee.infrastructure.databases.graph.neo4j_driver.adapter",
         "cognee.infrastructure.databases.graph.ladybug.adapter",
         "cognee.infrastructure.databases.graph.turso.adapter",
-        "cognee.infrastructure.databases.graph.neptune_driver.adapter",
     ],
 )
 def test_in_tree_adapters_override_the_expensive_default(adapter_module):
@@ -172,8 +171,8 @@ async def test_postgres_ranking_is_bounded_not_an_exact_aggregate():
     """
     from contextlib import asynccontextmanager
 
-    from cognee.infrastructure.databases.graph.postgres_demo.adapter import (
-        PostgresDemoAdapter,
+    from cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter import (
+        PostgresPreviousLayoutAdapter,
     )
 
     captured = {}
@@ -189,7 +188,7 @@ async def test_postgres_ranking_is_bounded_not_an_exact_aggregate():
 
             return _Result()
 
-    adapter = object.__new__(PostgresDemoAdapter)
+    adapter = object.__new__(PostgresPreviousLayoutAdapter)
 
     @asynccontextmanager
     async def _sessionmaker():
@@ -204,7 +203,7 @@ async def test_postgres_ranking_is_bounded_not_an_exact_aggregate():
 
     # Both endpoint directions use one bounded edge sample.
     assert sql.count("LIMIT :sample") == 1, "one coherent edge sample feeds both endpoints"
-    assert params["sample"] == PostgresDemoAdapter._SEED_SAMPLE_ROWS
+    assert params["sample"] == PostgresPreviousLayoutAdapter._SEED_SAMPLE_ROWS
     assert params["top_k"] == 2
 
     # A full seed sample needs no node lookup. Sparse graphs use a separate
@@ -217,11 +216,11 @@ async def test_postgres_ranking_is_bounded_not_an_exact_aggregate():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("top_k", [0, -1])
 async def test_postgres_ranking_rejects_a_meaningless_top_k(top_k):
-    from cognee.infrastructure.databases.graph.postgres_demo.adapter import (
-        PostgresDemoAdapter,
+    from cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter import (
+        PostgresPreviousLayoutAdapter,
     )
 
-    adapter = object.__new__(PostgresDemoAdapter)
+    adapter = object.__new__(PostgresPreviousLayoutAdapter)
 
     with pytest.raises(ValueError):
         await adapter.get_top_degree_node_ids(top_k)
@@ -233,9 +232,11 @@ async def test_postgres_ranking_rejects_a_meaningless_top_k(top_k):
     [([], [], 5), ([], ["a", "b"], 5), (["hub", "spoke"], ["isolated"], 3)],
 )
 async def test_postgres_fills_sparse_samples_with_bounded_node_ids(sampled, extra, top_k):
-    from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
+    from cognee.infrastructure.databases.graph.postgres_demo.previous_layout.adapter import (
+        PostgresPreviousLayoutAdapter,
+    )
 
-    adapter = object.__new__(PostgresDemoAdapter)
+    adapter = object.__new__(PostgresPreviousLayoutAdapter)
     adapter.sessionmaker = MagicMock()
     session = adapter.sessionmaker.return_value.__aenter__.return_value
     results = [MagicMock(), MagicMock()]

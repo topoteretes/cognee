@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -12,10 +12,12 @@ from pydantic import BaseModel, Field, ValidationError
 from cognee import __version__ as cognee_version
 from cognee import datasets
 from cognee.api.DTO import InDTO, OutDTO
-from cognee.api.v1.datasets.dto import DataDTO, DeleteDataReceiptDTO
+from cognee.api.v1.datasets.datasets import status_pipeline_name
+from cognee.api.v1.datasets.dto import DataDTO, DatasetDTO, DeleteDataReceiptDTO
 from cognee.api.v1.exceptions import DataNotFoundError
 from cognee.exceptions import CogneeApiError
 from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.infrastructure.files.storage.remote_storage import is_remote_path
 from cognee.infrastructure.locks import dataset_schema_lock
 from cognee.modules.data.content_hash import normalize_content_hash
 from cognee.modules.data.methods import (
@@ -81,10 +83,12 @@ StatusPipelineNamesQuery = Annotated[
     Query(
         alias="pipeline",
         description=(
-            "Pipeline names to check: 'add_pipeline', 'indexing_pipeline',"
-            " 'cognify_pipeline' (the two runs cognify makes, in that order), or"
-            " 'code_graph_pipeline' (code ingestion via remember content_type='code')."
-            " Omit to default to cognify_pipeline. For the folded memory state see"
+            "Pipeline names to check: 'add_pipeline', 'indexing_pipeline' or"
+            " 'cognify_pipeline' (the two runs cognify makes, in that order; code"
+            " repositories are built under cognify_pipeline). Omit to default to"
+            " cognify_pipeline. 'code_graph_pipeline' is a deprecated alias of"
+            " cognify_pipeline, reported under the name asked for. For the folded"
+            " memory state see"
             " GET /v1/datasets/status/memory."
         ),
         examples=[["cognify_pipeline"]],
@@ -164,14 +168,6 @@ class DatasetProcessingStatusDTO(OutDTO):
     items: list[DataItemProcessingStatusDTO] = Field(
         description="One entry per data item, in the same order as GET /datasets/{id}/data"
     )
-
-
-class DatasetDTO(OutDTO):
-    id: UUID
-    name: str
-    created_at: datetime
-    updated_at: datetime | None = None
-    owner_id: UUID
 
 
 class DatasetGraphSummaryDTO(OutDTO):
@@ -907,8 +903,10 @@ def get_datasets_router() -> APIRouter:
           - If omitted, defaults to **cognify_pipeline** (backward-compatible behavior)
           - If one pipeline is provided, response is a flat map
           - If multiple pipelines are provided, response is nested per dataset and pipeline
-          - **Available options: add_pipeline, indexing_pipeline, cognify_pipeline,
-            code_graph_pipeline**
+          - **Available options: add_pipeline, indexing_pipeline, cognify_pipeline**
+            (code repositories are built under cognify_pipeline)
+          - **code_graph_pipeline** is a deprecated alias of cognify_pipeline: it
+            reports that pipeline's run, keyed as requested
           - Note: a background code ingest creates its pipeline run only once the
             repository is cloned — a dataset missing from the response means the run
             has not started yet, not that it failed
@@ -990,9 +988,9 @@ def get_datasets_router() -> APIRouter:
         ## Query Parameters
         - **dataset** (List[UUID]): Dataset UUIDs to check (from GET /api/v1/datasets). Omit to get
           status for all datasets you can read.
-        - **pipeline** (List[str]): Pipeline names to check: 'add_pipeline', 'indexing_pipeline',
-          'cognify_pipeline', or 'code_graph_pipeline' (code ingestion via remember
-          content_type='code'). Omit to default to cognify_pipeline.
+        - **pipeline** (List[str]): Pipeline names to check: 'add_pipeline', 'indexing_pipeline'
+          or 'cognify_pipeline' (code repositories are built under it). Omit to default to
+          cognify_pipeline. `code_graph_pipeline` is a deprecated alias of cognify_pipeline.
 
         ## Response
         - Single pipeline (default): {dataset_id: {status, progress}}
@@ -1296,13 +1294,14 @@ def get_datasets_router() -> APIRouter:
                             break
                         yield chunk
 
+            encoded_name = quote(download_name, safe="")
             return StreamingResponse(
                 file_iterator(),
                 media_type=media_type,
-                headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
             )
 
-        if parsed_uri.scheme == "s3":
+        if is_remote_path(raw_location):
             return stream_through_storage(Path(parsed_uri.path).name or data.name)
 
         if parsed_uri.scheme in ("file", "") or (
@@ -1447,7 +1446,8 @@ def get_datasets_router() -> APIRouter:
             "cognify_pipeline",
             description=(
                 "Pipeline whose per-item completion to count: 'cognify_pipeline'"
-                " (default), 'add_pipeline', 'indexing_pipeline', or 'code_graph_pipeline'."
+                " (default), 'add_pipeline' or 'indexing_pipeline'. 'code_graph_pipeline'"
+                " is a deprecated alias of cognify_pipeline."
             ),
             examples=["cognify_pipeline"],
         ),
@@ -1509,7 +1509,13 @@ def get_datasets_router() -> APIRouter:
             )
 
         try:
-            return await get_dataset_processing_status(dataset[0].id, pipeline_name=pipeline)
+            resolved = status_pipeline_name(pipeline)
+            # A repository built before SDK-793 is stamped under the old name only.
+            return await get_dataset_processing_status(
+                dataset[0].id,
+                pipeline_name=resolved,
+                legacy_pipeline_name=pipeline if resolved != pipeline else None,
+            )
         except CogneeApiError:
             raise
         except Exception:

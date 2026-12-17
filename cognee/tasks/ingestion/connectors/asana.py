@@ -62,7 +62,7 @@ Design
   stops the run cleanly: it keeps what it emitted, queues the rest in ``state["pending"]`` and
   names the stop in ``cognee_sync_stats`` (``failed_rate_limit``, ``failed_budget``,
   ``failed_unavailable``, ``failed_auth``). A budget or token stop that kept nothing raises
-  instead: the next run would stop at the same place. It never sleeps on a 429: dlt drops the
+  instead, counting ``failed_cap`` or ``failed_auth``: the next run would stop at the same place. It never sleeps on a 429: dlt drops the
   state of a failed run and the walk holds its dataset's staging lock.
 * **The listing is a pass that can span runs.** A project whose listing finished, and the events
   and page offset of one cut inside, are kept in ``state["listing"]`` (ids, timestamps and
@@ -1265,7 +1265,8 @@ def new_stats() -> dict[str, int]:
 
     ``unresolved`` counts the projects Asana would not show this run; ``requests`` the requests
     it started. A reason key (``failed_rate_limit``, ``failed_budget``, ``failed_unavailable``,
-    ``failed_auth``) joins them when a run stops for it, see ``_iter_rows``.
+    ``failed_auth``, and ``failed_cap`` on a budget that cannot cover the selection) joins them
+    when a run stops for it, see ``_iter_rows``.
     """
     return dict.fromkeys(
         ("scanned", "skipped", "deleted", "failed", "kept", "pending", "requests", "unresolved"), 0
@@ -1284,8 +1285,8 @@ def _iter_rows(
     """Yield the changed rows of the selected projects. Pure of dlt, so tests drive it with a dict.
 
     A clean stop sets its reason key. A run that raises adds one to ``failed`` and names only a
-    rejected token (``failed_auth``) or a stop that kept nothing (``failed_budget``,
-    ``failed_auth``); the host classifies any other raise. What ``check_active`` raises adds
+    rejected token (``failed_auth``) or a stop that kept nothing (``failed_cap`` for a
+    budget, ``failed_auth``); the host classifies any other raise. What ``check_active`` raises adds
     nothing to ``failed`` and no reason key.
     """
     walker = _Walker(
@@ -1300,12 +1301,16 @@ def _iter_rows(
         yield from walker.rows()
     except _CutShort as cut:
         changed = walker.commit_progress()
-        stats[f"failed_{cut.reason}"] = 1
+        # A budget stop that kept nothing is no wait: the next run stops at the same place, so it
+        # is the limit of this selection (``failed_cap``) and not ``failed_budget``, which says
+        # the next run continues.
+        budget_cannot_cover = cut.reason == "budget" and not changed
+        stats["failed_cap" if budget_cannot_cover else f"failed_{cut.reason}"] = 1
         if isinstance(cut, _AuthCut) and not changed:
             # Nothing was kept, so every later run stops at the same request: the token is
             # rejected, as on a run that is rejected inside its listing.
             raise cut.error from None
-        if cut.reason == "budget" and not changed:
+        if budget_cannot_cover:
             # Nothing was kept, so the next run starts at the same place and spends the same
             # budget the same way: the budget cannot cover this selection. A 429 is not this,
             # it is the provider's own limit and clears with time.

@@ -26,6 +26,18 @@ def test_client():
     from cognee.api.v1.datasets.routers.get_datasets_router import get_datasets_router
 
     app = FastAPI()
+    # Mirror production (cognee/api/client.py): CogneeApiError subclasses are
+    # turned into responses by a registered handler, else they propagate.
+    from fastapi.responses import JSONResponse
+
+    from cognee.exceptions import CogneeApiError
+
+    app.add_exception_handler(
+        CogneeApiError,
+        lambda req, exc: JSONResponse(
+            status_code=exc.status_code or 500, content={"detail": exc.message}
+        ),
+    )
     app.include_router(get_datasets_router(), prefix="/api/v1/datasets")
     with TestClient(app) as c:
         yield c
@@ -104,7 +116,9 @@ def test_processing_status_returns_counts_and_items(authenticated_client, monkey
             {"id": str(pending_id), "name": "fresh.md", "completed": False},
         ],
     }
-    helper.assert_awaited_once_with(dataset_id, pipeline_name="cognify_pipeline")
+    helper.assert_awaited_once_with(
+        dataset_id, pipeline_name="cognify_pipeline", legacy_pipeline_name=None
+    )
 
 
 def test_processing_status_empty_dataset(authenticated_client, monkeypatch):
@@ -134,7 +148,9 @@ def test_processing_status_forwards_pipeline_query_param(authenticated_client, m
     )
 
     assert response.status_code == 200
-    helper.assert_awaited_once_with(dataset_id, pipeline_name="add_pipeline")
+    helper.assert_awaited_once_with(
+        dataset_id, pipeline_name="add_pipeline", legacy_pipeline_name=None
+    )
 
 
 def test_processing_status_unknown_or_unauthorized_dataset_is_404(

@@ -3,7 +3,8 @@
 This register lists every change this fork carries on top of upstream `topoteretes/cognee`, tags
 each work order `proprietary` or `upstream-candidate`, and names the upstream files the fork edits.
 Those edited files are where conflicts appear when merging upstream; the merge workflow is in
-[guides/cognee-fork-upstream-sync.md](guides/cognee-fork-upstream-sync.md).
+a local-only guide (`docs/guides-this-custom-fork/cognee-fork-upstream-sync.md`, kept on team
+clones and not committed).
 
 ## Fork Base
 
@@ -33,6 +34,17 @@ Upstream shipped its own version, so the fork's was dropped (the files now match
 | `python-magic-bin` dependency | Removed upstream (`7f39ed8ff`); nothing in the fork used it |
 | Cognify contradiction-detection settings | Removed upstream; `improve()` reviews conflicts, and `CONTRADICTION_DETECTION` only logs a warning |
 | Telemetry `TELEMETRY_SANITIZED_PROPERTIES` / `fp:` fingerprints | Not adopted: the fork keeps FR-0001 HMAC pseudonyms, so tests expect `hmac:`. Upstream's other telemetry helpers (`telemetry_guard`, `telemetry_on_error`, origin, model label) are kept |
+
+### Fork changes retired by the `v1.6.13` sync
+
+Upstream shipped its own version, so the fork's was dropped (the files now match upstream):
+
+| Fork change | Replaced by |
+| ----------- | ----------- |
+| FR-0025 `cognify(data_ids=[...])` selection (and `_selected_data_rows`) | Upstream's `cognify(data=[Data \| UUID, ...])` (one dataset, re-read under the dataset lock). Fork callers in `update.py` and the local-folder service now pass `data=` |
+| FR-0008 `src/app/api/local-signout/route.ts` (cookie forwarding, relative redirect) and its route test | Upstream's `(auth)/local-signout` page: the browser calls the backend logout directly with credentials, only the backend deletes its own cookies, and the page reports failure instead of redirecting as if signed out |
+| FR-0002 module-level skips in `test_neptune_analytics_graph.py` / `test_neptune_analytics_hybrid.py` | Upstream removed the Neptune adapters from core (`cffae13de`) and deleted both scenario tests; the files are gone, not just guarded |
+| FR-0026 `vector_edges` timing step and the shared indexing budget in `add_data_points` | Upstream dropped edge-text vector indexing (search no longer reads it; `remove_edge_text_vectors` migration). The remaining fork timed steps were reapplied at the new anchors |
 
 Regenerate the file lists below with:
 
@@ -100,12 +112,12 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/cli/config.py` | FR-0001, FR-0025 | `telemetry` command description; `PROCESSING_MODE_CHOICES`, `positive_int` |
 | `cognee/api/v1/improve/improve.py` | FR-0001 | Comment only |
 | `cognee/api/v1/remember/remember.py` | FR-0001, FR-0003 | `exclude` option; comment |
-| `cognee/api/v1/add/add.py` | FR-0003 | `exclude` and `use_default_ignores` options |
+| `cognee/api/v1/add/add.py` | FR-0003 | `exclude`, `use_default_ignores` and `documents_only` options; the ingest ignore scope also wraps upstream's early codegraph repository resolution |
 | `cognee/cli/api_dispatch.py` | FR-0003, FR-0025, FR-0027 | Refuses `--exclude` in `--api-url` mode; forwards `--processing-mode`, `--data-per-batch`; `cancel` dispatcher |
 | `cognee/cli/commands/add_command.py` | FR-0003 | `--exclude`, `--no-default-ignores` |
 | `cognee/cli/commands/remember_command.py` | FR-0003, FR-0025 | `--exclude`, `--no-default-ignores`; `--processing-mode`, `--data-per-batch` |
 | `cognee/cli/commands/cognify_command.py`, `cognee/cli/api_client.py` | FR-0025, FR-0027 | `--processing-mode`, `--data-per-batch`; remote request fields; `cancel_cognify` request |
-| `cognee/api/v1/cognify/cognify.py`, `cognee/api/v1/cognify/routers/get_cognify_router.py` | FR-0025 | `processing_mode`; `data_per_batch` resolves from None (default 20); DTO validation (HTTP 400 via the global handler); `plan_gliner_batch_size` threaded into `build_standard_cognify_tasks` (a different name from `gliner_batch_size`, which stays a refused public argument). The task-resolver path used by other processes keeps the extractor default |
+| `cognee/api/v1/cognify/cognify.py`, `cognee/api/v1/cognify/routers/get_cognify_router.py` | FR-0025 | `processing_mode`; `data_per_batch` resolves from None (default 20); DTO validation (HTTP 400 via the global handler); `plan_gliner_batch_size` threaded into `build_standard_cognify_tasks` (a different name from `gliner_batch_size`, which stays a refused public argument). Its `data_ids` selection was retired at the `v1.6.13` sync in favour of upstream's `data`. The task-resolver path used by other processes keeps the extractor default |
 | `cognee/api/v1/cognify/routers/get_cognify_router.py` | FR-0027 | `POST /{dataset_id}/cancel` (202; 403/404/409 through the global `CogneeApiError` handler) |
 | `cognee/modules/pipelines/layers/pipeline_execution_mode.py` | FR-0027 | The background executor drives each dataset's run in its own task, registered in `run_cancellation`; a cancelled dataset ends alone and the next datasets run; shutdown still cancels the driven run |
 | `cognee/modules/pipelines/operations/run_tasks.py` | FR-0027 | A `CancelledError`/`GeneratorExit` with a requested cancel is recorded as `CancelledPipelineRunError` (a `close_run_with_cause` cause keeps precedence); rollback is upstream's path |
@@ -113,23 +125,23 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/modules/cognify/recovery.py` | FR-0027 | `pipeline_recovery_service` runs the first recovery pass in a background task (upstream awaits it in the lifespan, before `/health` answers) and sets the readiness state |
 | `cognee/api/v1/health/routers/get_health_router.py` | FR-0027 | `readiness` (and `readiness_error`) on `/health` and `/health/detailed`; `GET /health/ready` (503 until ready) |
 | `cognee/api/v1/remember/routers/get_remember_router.py` | FR-0025 | `processing_mode`, `data_per_batch` form fields; `chunks_per_batch` default 36 resolved in parallel mode only |
-| `cognee/api/v1/serve/cloud_client.py` | FR-0025, FR-0027 | Forwards explicit `processing_mode`, `data_per_batch`; `cancel_cognify` |
+| `cognee/api/v1/serve/cloud_client.py` | FR-0025, FR-0027 | Forwards explicit `processing_mode`, `data_per_batch`; `cancel_cognify`; `get_status` forwards `include_error_detail` |
 | `cognee/modules/cognify/config.py` | FR-0025, FR-0026 | `COGNIFY_PROCESSING_MODE` setting; `COGNIFY_SEQUENTIAL_CHUNKS_PER_BATCH` (default 16) |
 | `cognee/modules/pipelines/operations/run_tasks.py`, `run_tasks_data_item.py`, `log_pipeline_run_progress.py`, `get_pipeline_status.py` | FR-0025 | Time-based progress writes, `active_items`/`last_progress_at`, read-time `stalled`. In `run_tasks.py` the item counter lives in an `item_scope` hook on upstream's `DataItemRunner` (one optional field); items run in other processes are not counted |
 | `cognee/api/v1/datasets/routers/get_datasets_router.py` | FR-0025 | Optional `stalled` in `/status/progress` (unset fields excluded) |
 | `cognee/tasks/graph/gliner_demo/schema.py` | FR-0025 | Schema-probe sketch capped at 384 words / 3,000 characters (was 3,000 words / 12,000 characters) |
 | `cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py` | FR-0026 | Step timing only: `lance_embed`, `lance_lock_wait`, `lance_lookup`, `lance_merge` in `create_data_points`. The maintenance counter was retired by the `v1.6.11` sync |
-| `cognee/infrastructure/databases/graph/ladybug/adapter.py`, `cognee/modules/migrations/versions/ladybug_graph_source_ref_tables.py`, `cognee/modules/migrations/registry.py` | FR-0031 | Row-per-ref Ladybug provenance tables, migration, no-op node/edge updates and typed capacity preflight |
+| `cognee/infrastructure/databases/graph/ladybug/adapter.py`, `cognee/modules/migrations/versions/ladybug_graph_source_ref_tables.py`, `cognee/modules/migrations/registry.py` | FR-0031 | Row-per-ref Ladybug provenance tables, migration, no-op node/edge updates and typed capacity preflight. The registry entry was chained after upstream's `drop_name_keyed_dlt_staging` head at the `v1.6.13` sync |
+| `cognee/alembic/versions/b7c9d2e4f013_add_local_folder_tables.py`, `cognee/alembic/versions/dbb27515e42e_merge_local_folder_and_refresh_token.py` | FR-0032 | Local-folder source membership/sync tables. Its original parent (`3cb1c5e71f26`) is unchanged; at the `v1.6.13` sync a merge revision (`dbb27515e42e`, `down_revision = (b7c9d2e4f013, dc20c253a525)`) joins it with upstream's refresh-token revision so the chain keeps one head — deployed databases stamped at `b7c9d2e4f013` upgrade through `dc20c253a525` instead of silently skipping it |
 | `cognee/modules/pipelines/exceptions/exceptions.py`, `cognee/api/v1/cognify/cognify.py` | FR-0031 | Typed Ladybug graph-store capacity error and pre-run pool check |
-| `distributed/deploy/team/cognee_team.py`, `docs/guides/cognee-team-local-deployment.md`, `docs/adr/0003-ladybug-row-per-ref-provenance.md` | FR-0031 | 4 GiB stopgap, graph-size/deployment check guidance and storage-layout ADR |
-| `cognee/shared/step_timing.py`, `cognee/tasks/storage/add_data_points.py` | FR-0026 | Opt-in `COGNEE_STEP_TIMING`: one `add_data_points timing` log line per call with per-stage milliseconds; no-op when off. Upstream now overlaps node-vector and edge writes, so `vector_nodes` and `graph_edges` overlap and their sum can exceed the wall time. The `triplets` step is gone (upstream removed triplet embedding from this task) |
-| `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0003, FR-0026 | `.cogneeignore` filtering in directory walks; ignored directories are pruned, not entered; `documents_only` follows the ingest scope |
+| `distributed/deploy/team/cognee_team.py`, `docs/guides-this-custom-fork/cognee-team-local-deployment.md`, `docs/adr/0003-ladybug-row-per-ref-provenance.md` | FR-0031 | 4 GiB stopgap, graph-size/deployment check guidance and storage-layout ADR |
+| `cognee/shared/step_timing.py`, `cognee/tasks/storage/add_data_points.py` | FR-0026 | Opt-in `COGNEE_STEP_TIMING`: one `add_data_points timing` log line per call with per-stage milliseconds; no-op when off. Upstream now overlaps node-vector and edge writes, so `vector_nodes` and `graph_edges` overlap and their sum can exceed the wall time. The `triplets` step is gone (upstream removed triplet embedding from this task). The `vector_edges` step and indexing budget retired at the `v1.6.13` sync with upstream's edge-text vectors; `lance_embed` timing now wraps upstream's vector shortening |
+| `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0003, FR-0026 | `.cogneeignore` filtering in directory walks; ignored directories are pruned, not entered; `documents_only` follows the ingest scope and intercepts detected repositories at the loop top (upstream moved detection there at the `v1.6.13` sync) |
 | `cognee/tasks/ingestion/refuse_changed_existing_documents.py` | FR-0003 | Passes ignore options through |
 | `cognee/api/client.py` | FR-0006 | Host-header middleware |
 | `cognee-frontend/src/middleware.ts` | FR-0006 | Host allow-list check |
 | `cognee-frontend/src/app/api/{visualize,schema/inventory,schema/provenance,schema-provenance}/route.ts` | FR-0006 | None now: identical to upstream, which removed the server-side default login. Listed so a future upstream change here is checked against FR-0006 |
 | `cognee-frontend/src/app/(auth)/local-login/partials/LocalSignInForm.tsx` | FR-0006 | No prefilled password (upstream still prefills `default_password`) |
-| `cognee-frontend/src/app/api/local-signout/route.ts` | FR-0008 | Forward API cookie deletion; relative `/local-login` redirect |
 | `cognee/infrastructure/files/utils/local_path_safety.py` | FR-0007 | Strict ingest flag, path-shaped classifier, caller-ingest root policy. Managed roots come from upstream's `_storage_root_directories()` through `_canonical_paths()`, so a storage root upstream adds is covered by strict mode too. Upstream's `get_cognee_internal_roots()` (no source inside cognee's own state) is kept |
 | `cognee/tasks/ingestion/save_data_item_to_storage.py` | FR-0007 | Refuse disallowed/path-shaped caller ingest in strict mode (no text fallback), 400; `file://` miss is 400 in strict mode (415 otherwise). Runs on top of upstream's `ACCEPT_LOCAL_FILE_PATH` gate. `enforce_upload_filename_policy` is imported inside the upload branch to avoid an import cycle |
 | `cognee/tasks/ingestion/resolve_data_directories.py` | FR-0007 | Strict named-file built-in+global deny and refuse path-shaped unresolved/outside entries |
@@ -141,14 +153,12 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `distributed/deploy/team/cognee_team.py` | FR-0007, FR-0020, FR-0029 | Check pins for strict ingest and `ACCEPT_LOCAL_FILE_PATH=true`; `up --image`, image precedence, `.env` persistence, teardown placeholder; web UI on by default (`--no-ui` opts out), fork UI image built from `cognee-frontend` when missing, never pulled (human decision, 2026-11-30) |
 | `cognee/tasks/ingestion/strict_ingest_preflight.py` | FR-0019 | New: pre-dataset strict preflight (strings, uploads, code repos) and upload filename policy; skips `DataItem.literal_text` items (text, never a path). Strict mode refuses repositories cognee cloned itself, because clones sit under the managed repos root (also true before the sync) |
 | `cognee/api/v1/add/add.py`, `cognee/api/v1/remember/remember.py` | FR-0019 | Call the strict preflight before dataset resolution |
-| `docs/guides/cognee-team-local-deployment.md` | FR-0007, FR-0019 | Document server-enforced strict boundary, upload coverage, MCP boundary |
-| `cognee-mcp/src/cognee_client.py` | FR-0005, FR-0016 | Sends `dataset_ids`; light imports |
-| `cognee-mcp/src/server.py` | FR-0016 | Imports through `_deps` in API mode, including `remote_caller_scope` (a no-op in API mode) |
+| `docs/guides-this-custom-fork/cognee-team-local-deployment.md` | FR-0007, FR-0019 | Document server-enforced strict boundary, upload coverage, MCP boundary |
+| `cognee-mcp/src/cognee_client.py` | FR-0005, FR-0016 | Sends `dataset_ids`; light imports; recall sends upstream's fresh-session id when the caller brings none |
+| `cognee-mcp/src/server.py` | FR-0016 | Imports through `_deps` in API mode, including `remote_caller_scope` and `validate_retriever_specific_config` (no-ops in API mode) |
 | `cognee-mcp/src/tool_registry.py` | FR-0016 | Imports through `_deps` |
 | `cognee/tests/conftest.py` | FR-0006 | Adds `testserver` to `ALLOWED_HOSTS` for tests |
 | `cognee/tests/README.md` | FR-0002 | Collection notes |
-| `cognee/tests/test_neptune_analytics_graph.py` | FR-0002 | Module-level skip without `GRAPH_ID` |
-| `cognee/tests/test_neptune_analytics_hybrid.py` | FR-0002 | Module-level skip without `GRAPH_ID` |
 | `cognee/tests/tasks/summarization/summarize_code_test.py` | FR-0002 | Deleted (modify/delete conflict if upstream edits it) |
 | `cognee/tests/test_telemetry.py` | FR-0001 | Pseudonym assertions |
 | `cognee/tests/unit/shared/test_telemetry_dataset_names.py` | FR-0001 | Pseudonym assertions |
@@ -169,7 +179,8 @@ Resolve by taking upstream's version and reapplying the change described in the 
 | `cognee/tests/journeys/README.md` | FR-0025 | One row for `test_sequential_processing.py`; conflicts with upstream edits (FR-0029 dry run) |
 | `cognee/tests/unit/infrastructure/files/test_local_path_safety.py`, `cognee/tests/unit/tasks/ingestion/test_save_data_item_to_storage.py` | FR-0007 | Strict-ingest cases (two `test_save_data_item_to_storage` tests already fail on `main`; see FR-0029) |
 | `cognee/tests/unit/tasks/graph/test_gliner_demo_tasks.py` | FR-0025 | Sketch-cap cases: the cap tracks the extraction window, and the schema-probe text stays within it for long-context and small-window models |
-| `cognee/tests/unit/shared/test_step_timing.py`, `cognee/tests/unit/modules/pipelines/test_pipeline_progress_heartbeat.py`, `cognee/tests/unit/shared/test_telemetry_cloud_contract.py`, `cognee/tests/unit/tasks/ingestion/test_strict_ingest_paths.py`, `cognee-mcp/tests/test_recall_references.py`, `cognee-frontend/src/app/api/__tests__/localBackendRoutes.test.ts` | FR-0001, FR-0006, FR-0007, FR-0008, FR-0025, FR-0026 | Expectations adjusted to the fork's behavior after the `v1.6.11` sync (signature lists, `hmac:` pseudonyms, `user=` keyword, dataset stand-in `name`, POST-only recall check, `cache: "no-store"` and the relative `/local-login` redirect) |
+| `cognee/tests/unit/shared/test_step_timing.py`, `cognee/tests/unit/modules/pipelines/test_pipeline_progress_heartbeat.py`, `cognee/tests/unit/shared/test_telemetry_cloud_contract.py`, `cognee/tests/unit/tasks/ingestion/test_strict_ingest_paths.py`, `cognee-mcp/tests/test_recall_references.py`, `cognee-frontend/src/app/api/__tests__/localBackendRoutes.test.ts` | FR-0001, FR-0006, FR-0007, FR-0008, FR-0025, FR-0026 | Expectations adjusted to the fork's behavior after the `v1.6.11` sync (signature lists, `hmac:` pseudonyms, `user=` keyword, dataset stand-in `name`, POST-only recall check; the sign-out route test retired with the route at the `v1.6.13` sync) |
+| `cognee/tests/unit/api/test_dataset_processing_status_router.py`, `cognee/tests/unit/api/test_memory_status_router.py`, `cognee/tests/unit/api/test_status_progress_router.py`, `cognee/tests/unit/modules/integrations/test_get_integrations_router.py`, `cognee/tests/unit/modules/integrations/test_integrations_status.py`, `cognee/tests/unit/exceptions/test_cognee_error_contract.py`, `cognee/tests/unit/modules/pipelines/test_run_cancellation.py`, `cognee/tests/unit/deploy/test_mcp_launcher.py`, `test_cognee_team_checks.py`, `test_cognee_ingest.py`, `cognee/tests/unit/modules/integrations/local_folder/test_service_engine.py`, `cognee/tests/unit/api/v1/test_cognify_sequential_processing.py`, `cognee-mcp/tests/test_recall_only_context.py`, `cognee-mcp/tests/test_recall_retriever_config.py` | FR-0005, FR-0016, FR-0025, FR-0027, chore | Expectations and stubs adjusted at the `v1.6.13` sync: production `CogneeApiError` handler in bare-app auth tests, error-class sample arguments, the removed `get_graph_engine` stub, shared keyring-stub attributes, the `data=` kwarg, reserve-run stubs in the sequential-processing fixture, POST-filtered recall payloads |
 
 ## Fork-Only Files (No Conflict Risk)
 
@@ -182,12 +193,11 @@ These paths do not exist upstream.
 | `scripts/cognee-mcp-launch/` | FR-0004, FR-0015 | Keyring-backed stdio MCP launcher; Windows child-process hand-over (unverified on Windows) |
 | `FORK-SETUP.md` | FR-0022 | Fork-only setup entry point and status matrix |
 | `cognee/tasks/graph/gliner_demo/memory_check.py`, `cognee/modules/cognify/processing_mode.py`, `cognee/modules/pipelines/operations/progress_settings.py` | FR-0025 | New modules: guarded schema-probe memory check shipped in the image, the shared processing-mode resolver, and progress timing settings |
-| `docs/guides/README.md` | FR-0022 | Fork docs index; labels upstream install docs as upstream-only |
+| `docs/guides-this-custom-fork/README.md` | FR-0022 | Fork docs index; labels upstream install docs as upstream-only |
 | `scripts/macos_psycopg2_env.sh`, `scripts/pypdf-search.py` | none | Local helper scripts |
 | `cognee/api/trusted_hosts.py` | FR-0006 | Host-header allow-list |
 | `cognee-frontend/src/modules/config/hostAllowlist.ts` and tests | FR-0006 | UI host allow-list |
 | `cognee-frontend/src/app/api/__tests__/defaultUserLogin.test.ts` | FR-0006 | UI tests: no server-side login in any route; Host-header check |
-| `cognee-frontend/src/app/api/local-signout/__tests__/route.test.ts` | FR-0008 | Logout cookie and redirect tests |
 | `cognee/tasks/ingestion/ignore.py` | FR-0003, FR-0026 | `CogneeIgnore` matcher; `should_prune`, directory-skip summary, `documents_only` in `ingest_ignore_scope` |
 | `cognee/cli/commands/telemetry_command.py` | FR-0001 | `cognee-cli telemetry pseudonym` |
 | `cognee/modules/pipelines/run_cancellation.py`, `cognee/modules/cognify/cancel.py`, `cognee/api/v1/cognify/cancel.py`, `cognee/cli/commands/cancel_command.py` | FR-0027 | Cancel a background cognify run: the process-local registry of driving tasks, the 409 checks, the SDK `cancel_cognify` and `cognee-cli cancel` (`--api-url` only) |
@@ -205,11 +215,10 @@ These paths do not exist upstream.
 | `__init__.py` files under `cognee/tests/unit/` and `cognee/tests/integration/` | FR-0002 | Package markers that prevent basename collisions |
 | `examples/guides/telemetry_pseudonym.py` | FR-0001 | Example |
 | `docs/divergence-register.md` | none | This register |
-| `docs/guides/cognee-team-local-deployment.md` | FR-0004, FR-0008, FR-0025, FR-0027 | Team runbook |
-| `docs/guides/cognee-fork-upstream-sync.md` | none | Upstream merge workflow |
-| `docs/guides/cognee-anthropic-enterprise-api-setup.md` | none | Anthropic key setup |
-| `docs/guides/local-macos-securityreview-setup.md` | none | Optional macOS developer setup (not the team setup) |
-| `docs/guides/integrations/` | FR-0004 | MCP client setup guides |
+| `docs/guides-this-custom-fork/cognee-team-local-deployment.md` | FR-0004, FR-0008, FR-0025, FR-0027 | Team runbook |
+| `docs/guides-this-custom-fork/cognee-anthropic-enterprise-api-setup.md` | none | Anthropic key setup |
+| `docs/guides-this-custom-fork/local-macos-securityreview-setup.md` | none | Optional macOS developer setup (not the team setup) |
+| `docs/guides-this-custom-fork/integrations/` | FR-0004 | MCP client setup guides |
 | `docs/adr/` | none | Fork ADRs |
 | `docs/code-review/cognee-fork-security-review.md` | none | Security review of the import |
 | `work-orders/` | all | Work orders, bug report, MCP test report |

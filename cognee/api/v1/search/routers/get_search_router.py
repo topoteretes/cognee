@@ -149,6 +149,16 @@ class SearchPayloadDTO(InDTO):
             "feature_unavailable) and, when one argument is at fault, its 'param'."
         ),
     )
+    max_routed_datasets: int | None = Field(
+        default=None,
+        ge=1,
+        examples=[None],
+        description=(
+            "How many datasets a search that names no dataset is routed to, for this request "
+            "only. Omit to use the server's DATASET_ROUTING_TOP_K (default 3); rejected "
+            "together with datasets or dataset_ids."
+        ),
+    )
     retriever_specific_config: RetrieverSpecificConfig = None
 
 
@@ -284,7 +294,8 @@ def get_search_router() -> APIRouter:
         - **max_iter** (Optional[int]): Max agentic iterations, must be >= 1 (AGENTIC_COMPLETION only)
         - **include_references** (bool): Attach source references to completion-type results (default: true)
         - **code_query** (Optional[dict]): Structured operation arguments for CODE search
-        - **retriever_specific_config** (Optional[dict]): Options for the retriever behind search_type, as the SDK's `search(retriever_specific_config=...)` takes them; known keys are checked for type and upper bound, and an invalid value or `response_model` is rejected with 400
+        - **max_routed_datasets** (Optional[int]): How many datasets a search that names no dataset is routed to, for this request only (>= 1; default: the server's DATASET_ROUTING_TOP_K). Rejected with datasets or dataset_ids
+        - **retriever_specific_config** (Optional[dict]): Options for the retriever behind search_type, as the SDK's `search(retriever_specific_config=...)` takes them; known keys are checked for type, the token, megabyte and iteration counts also for an upper bound, and an invalid value or `response_model` is rejected with 400
 
         ## Response
         Returns a list of search results containing relevant nodes from the graph.
@@ -361,6 +372,7 @@ def get_search_router() -> APIRouter:
                 include_references=payload.include_references,
                 code_query=payload.code_query,
                 retriever_specific_config=payload.retriever_specific_config,
+                max_routed_datasets=payload.max_routed_datasets,
             )
 
             return jsonable_encoder(results)

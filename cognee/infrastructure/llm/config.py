@@ -1,9 +1,11 @@
 import json
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from cognee.shared.overload_policy import OverloadPolicy, PacingBudget
 
 try:
     from baml_py import ClientRegistry  # ty:ignore[unresolved-import]
@@ -163,6 +165,11 @@ class LLMConfig(BaseSettings):
     # speech. Set it when the base model has no vision capability.
     image_transcribe_model: str = ""
     graph_prompt_path: str = "generate_graph_prompt.txt"
+    # Reasoning effort for graph extraction only; empty sends none. Values are the OpenAI SDK's,
+    # matched after trimming whitespace and lowercasing.
+    graph_extraction_reasoning_effort: Literal[
+        "", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ] = ""
     image_transcription_prompt_path: str = "transcribe_image_prompt.txt"
     image_transcription_max_completion_tokens: int = 1024
     image_transcription_reasoning_effort: str = "low"
@@ -178,8 +185,11 @@ class LLMConfig(BaseSettings):
     # KV-cache self-hosters) are protected by how many requests they hold,
     # not how many start per minute. Opt-in: set it for such backends.
     llm_max_concurrent_requests: int = 0
-    # When the provider reports a rate limit, warn and switch on the RPM limiter
-    # (with the llm_rate_limit_requests/interval budget) for the rest of the process.
+    # When a provider shows overload (rate limit, timeout, HTTP 429/503/529), warn
+    # and throttle that side through its RPM limiter for a throttling period that each
+    # new overload restarts and that lapses after a quiet cooldown (900 s for LLM
+    # calls, 300 s for embedding calls). Covers LLM calls (llm_rate_limit_* budget) and
+    # embedding calls (embedding_rate_limit_* budget), each throttled on its own.
     auto_rate_limit: bool = True
 
     llama_cpp_model_path: str | None = None
@@ -199,6 +209,12 @@ class LLMConfig(BaseSettings):
     baml_registry: Any | None = None
 
     model_config = SettingsConfigDict(extra="allow")
+
+    @field_validator("graph_extraction_reasoning_effort", mode="before")
+    @classmethod
+    def normalize_graph_extraction_reasoning_effort(cls, value: Any) -> Any:
+        """Trim and lowercase, so `` Low `` reads as ``low`` and a blank value as unset."""
+        return value.strip().lower() if isinstance(value, str) else value
 
     @model_validator(mode="before")
     @classmethod
@@ -330,11 +346,17 @@ class LLMConfig(BaseSettings):
 
             raw_options = {
                 "model": self.baml_llm_model,
-                "temperature": self.baml_llm_temperature,
                 "api_key": self.baml_llm_api_key,
                 "base_url": self.baml_llm_endpoint,
                 "api_version": self.baml_llm_api_version,
             }
+            # The same gate as fold_sampling_params_into_llm_args: an unset
+            # temperature is not sent, because the default model family rejects
+            # any temperature other than the provider default.
+            if "baml_llm_temperature" in self.model_fields_set or is_local_llm(
+                self.baml_llm_provider, self.baml_llm_model
+            ):
+                raw_options["temperature"] = self.baml_llm_temperature
 
             # Note: keep the item only when the value is not None or an empty string (they would override baml default values)
             options = {k: v for k, v in raw_options.items() if v not in (None, "")}
@@ -488,6 +510,21 @@ def get_llm_config() -> LLMConfig:
           LLM.
     """
     return LLMConfig()
+
+
+def llm_pacing_budget() -> PacingBudget:
+    """The LLM RPM budget an overload warning names."""
+    llm_config = get_llm_config()
+    return PacingBudget(
+        llm_config.llm_rate_limit_requests,
+        llm_config.llm_rate_limit_interval,
+        "LLM_RATE_LIMIT_REQUESTS",
+        "LLM_RATE_LIMIT_INTERVAL",
+    )
+
+
+# Process-wide overload policy consulted by LLM dispatch; embeddings have their own.
+llm_overload_policy = OverloadPolicy(llm_pacing_budget)
 
 
 def resolve_structured_output_framework(config: LLMConfig) -> str:

@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.vector.compact_vector_store import compact_vector_store
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.engine import DataPoint
@@ -26,7 +27,8 @@ from cognee.modules.cognify.processing_mode import (
     resolve_processing_plan,
 )
 from cognee.modules.cognify.rollback import cognify_rollback_handler
-from cognee.modules.cognify.routing import CognifyRoute, cognify_route_for
+from cognee.modules.cognify.routing import CODE_ROUTES, CognifyRoute, cognify_route_for
+from cognee.modules.data.models import Data
 from cognee.modules.observability import (
     COGNEE_PIPELINE_NAME,
     COGNEE_RESULT_SUMMARY,
@@ -47,6 +49,7 @@ from cognee.modules.ontology.ontology_env_config import get_ontology_env_config
 from cognee.modules.pipelines.exceptions import AfterRunHookError
 from cognee.modules.pipelines.execution import DataItemExecutor, register_task_resolver_factory
 from cognee.modules.pipelines.layers.pipeline_execution_mode import get_pipeline_executor
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.pipelines.tasks.task import Task, pipeline_needs_llm
 from cognee.modules.users.models import User
 from cognee.shared.data_models import KnowledgeGraph
@@ -57,7 +60,7 @@ from cognee.tasks.code_graph.code_repo import get_code_repo_tasks
 from cognee.tasks.code_graph.config import (
     DEFAULT_CODE_GRAPH_BATCH_SIZE,
     CodeGraphConfig,
-    requests_codegraph_options,
+    cognify_codegraph_options,
     validate_codegraph_config,
 )
 from cognee.tasks.documents import (
@@ -163,6 +166,23 @@ def raise_if_cognify_errored(result) -> None:
         )
 
 
+def _as_dataset_list(datasets) -> list:
+    """``datasets`` as the list of names or ids it denotes (a bare name or id is one)."""
+    return [datasets] if isinstance(datasets, (str, UUID)) else datasets
+
+
+def _pending_items_are_code_only(items, dataset_id, incremental_loading) -> bool:
+    """Classify exactly the rows selected under the dataset lock, without another read."""
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+
+    for item in items:
+        if incremental_loading and is_item_stamped(item, COGNIFY_PIPELINE_NAME, dataset_id):
+            continue
+        if cognify_route_for(item) not in CODE_ROUTES:
+            return False
+    return True
+
+
 PORTABLE_COGNIFY_RESOLVER = "cognify"
 PORTABLE_INDEXING_RESOLVER = "cognify_indexing"
 # The routes the cognify run's rebuilt resolver knows: a file, and a DLT source
@@ -212,6 +232,25 @@ class CognifyTaskResolver:
         return cognify_route_for(data_item) in self.portable_routes
 
 
+def check_gliner_demo_arguments(graph_model: BaseModel, custom_prompt: str | None, kwargs) -> None:
+    """Refuse what ``extractor='gliner_demo'`` cannot honour.
+
+    Apart from the task list, so a run that builds none (a code-only run without
+    the GLiNER runtime) still refuses them.
+    """
+    if graph_model is not KnowledgeGraph:
+        raise ValueError(
+            "extractor='gliner_demo' builds the generic KnowledgeGraph; "
+            "a custom graph_model is only supported by the 'llm' extractor."
+        )
+    if custom_prompt:
+        logger.warning("custom_prompt is ignored when extractor='gliner_demo'.")
+    if kwargs:
+        raise ValueError(
+            f"Unsupported arguments for extractor='gliner_demo': {', '.join(sorted(kwargs))}"
+        )
+
+
 async def build_standard_cognify_tasks(
     *,
     user: User | None,
@@ -236,17 +275,7 @@ async def build_standard_cognify_tasks(
     ontology resolver.
     """
     if extractor == GLINER_DEMO_EXTRACTOR:
-        if graph_model is not KnowledgeGraph:
-            raise ValueError(
-                "extractor='gliner_demo' builds the generic KnowledgeGraph; "
-                "a custom graph_model is only supported by the 'llm' extractor."
-            )
-        if custom_prompt:
-            logger.warning("custom_prompt is ignored when extractor='gliner_demo'.")
-        if kwargs:
-            raise ValueError(
-                f"Unsupported arguments for extractor='gliner_demo': {', '.join(sorted(kwargs))}"
-            )
+        check_gliner_demo_arguments(graph_model, custom_prompt, kwargs)
 
         from cognee.tasks.graph.gliner_demo.tasks import get_gliner_demo_tasks
 
@@ -411,21 +440,6 @@ register_task_resolver_factory(PORTABLE_COGNIFY_RESOLVER, build_portable_cognify
 register_task_resolver_factory(PORTABLE_INDEXING_RESOLVER, build_portable_indexing_task_resolver)
 
 
-def _selected_data_rows(data_ids: list[UUID] | None):
-    """Stub ``Data`` rows naming a ``data_ids`` selection for ``run_pipeline(data=...)``.
-
-    Only the id is set: the pipeline re-reads each row under the dataset lock
-    (:func:`get_selected_dataset_data`), which drops rows deleted meanwhile
-    and refuses a row of another dataset. ``None`` selects nothing here and
-    lets the run cover the whole dataset, as before.
-    """
-    if data_ids is None:
-        return None
-    from cognee.modules.data.models import Data
-
-    return [Data(id=data_id) for data_id in data_ids]
-
-
 async def cognify(
     datasets: str | list[str] | list[UUID] | None = None,
     user: User = None,
@@ -453,20 +467,25 @@ async def cognify(
     early_chunk_indexing: bool | None = None,
     data_item_executor: DataItemExecutor | None = None,
     processing_mode: ProcessingMode | None = None,
-    data_ids: list[UUID] | None = None,
+    data: list[Data | UUID] | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
     **kwargs,
 ):
     """
     Transform ingested data into a structured knowledge graph.
 
-    This is the core processing step in Cognee that converts raw text and documents
-    into an intelligent knowledge graph. It analyzes content, extracts entities and
-    relationships, and creates semantic connections for enhanced search and reasoning.
+    This is the step between ``cognee.add()`` and ``cognee.search()``: it chunks the
+    documents of each dataset, extracts entities and relationships into the graph
+    database, and embeds chunks, nodes and summaries into the vector database, so the
+    chunk, graph-completion and summary search types have something to answer from.
+    Each data item is routed to the task list its kind needs (text documents, DLT
+    sources, code files and repositories), and every route runs under the same dataset
+    permissions, per-dataset database context, incremental skipping and error reporting.
 
     Prerequisites:
-        - **LLM_API_KEY**: Must be configured (required for entity extraction and graph generation
-          on the default ``llm`` extractor; ``extractor="gliner_demo"`` extracts the graph
-          and summaries with the local GLiNER demo model instead — see the ``gliner`` extra)
+        - **LLM_API_KEY**: Needed by the ``llm`` extractor. With the default
+          ``GRAPH_EXTRACTOR=auto`` and no usable key, cognify extracts the graph and
+          summaries with the local GLiNER demo model instead (see ``extractor``)
         - **Data Added**: Must have data previously added via `cognee.add()`
         - **Vector Database**: Must be accessible for embeddings storage
         - **Graph Database**: Must be accessible for relationship storage
@@ -507,11 +526,15 @@ async def cognify(
         - **Ontology Integration**: Use `ontology_file_path` for predefined vocabularies
 
     Args:
-        datasets: Dataset name(s) or dataset uuid to process. Processes all available data if None.
+        datasets: Dataset name(s) or dataset uuid to process. Each dataset gets its own run.
             - Single dataset: "my_dataset"
             - Multiple datasets: ["docs", "research", "reports"]
-            - None: Process all datasets for the user
+            - None: Process every dataset the user may write to
         user: User context for authentication and data access. Uses default if None.
+        config: Ontology configuration (resolver, mode, authoritative sources) used during
+                extraction and graph integration. None uses the ontology the environment
+                configures. ``ontology_file_path``, when given, supplies the resolver
+                instead of either.
         graph_model: Pydantic model defining the knowledge graph structure.
                     Defaults to KnowledgeGraph for general-purpose processing (None too).
                     Also accepts the model as a JSON schema dict, the form
@@ -550,8 +573,27 @@ async def cognify(
         graph_db_config: Custom graph database configuration for relationship storage.
         run_in_background: If True, starts processing asynchronously and returns immediately.
                           If False, waits for completion before returning.
-                          Background mode recommended for large datasets (>100MB).
-                          Use pipeline_run_id from return value to monitor progress.
+                          Use each run's pipeline_run_id from the return value to monitor
+                          progress. A failure after a run has started lands on its run
+                          record instead of raising; setup failures (e.g. no write
+                          permission on a named dataset) still raise. With datasets=None
+                          and no dataset the user may write to, it returns an empty dict.
+        incremental_loading: Skip data items this pipeline already completed in the dataset,
+                          so re-running cognify after ``add()`` processes only new or changed
+                          items. ``data_cache`` has the same effect: items are reprocessed
+                          only when both are False.
+        data_per_batch: How many data items run concurrently in this process.
+        llm_config: LLM settings for this run only, applied inside each dataset's database
+                          context instead of the process-wide configuration.
+        embedding_config: Embedding settings for this run only, applied like ``llm_config``.
+        data_cache: See ``incremental_loading``.
+        raise_on_error: True (default) makes a failed foreground run raise
+                          ``CognifyFailedError`` naming the dataset and error, and a failed
+                          step after a completed run raise ``AfterRunHookError``. False
+                          returns errored runs as ``PipelineRunErrored`` and the after-run
+                          failure as ``after_run_error``, and re-raises run-level exceptions
+                          unwrapped. Typed cognee API errors (e.g. no write permission on
+                          a named dataset) raise unchanged either way.
         custom_prompt: Optional custom prompt string to use for entity extraction and graph generation.
                       If provided, this prompt will be used instead of the default prompts for
                       knowledge graph extraction. The prompt should guide the LLM on how to
@@ -572,11 +614,11 @@ async def cognify(
                  Orthogonal to metadata["transparent"], which is a property of the model.
                  SDK-only: not exposed over the REST API. Raises while connected to a
                  remote instance; permitted with dry_run=True.
-                 Cost of "all": index_graph_edges embeds one EdgeType per distinct edge text,
-                 and contains edge text is "<chunk label> contains <node label>." - so a model
-                 yielding N nodes per chunk means roughly N extra embedded rows per chunk.
+                 Cost of "all": one stored edge per reachable node, so a model yielding N
+                 nodes per chunk means roughly N extra edges per chunk (edges are not embedded).
         extractor: Which implementation fills the extract-and-summarize step of the
-                 standard pipeline. Accepts "llm", "gliner_demo", or None; the
+                 standard pipeline. Accepts "llm", "gliner_demo" ("gliner" is an
+                 alias for it), or None; the
                  explicit argument wins over the GRAPH_EXTRACTOR setting and None
                  resolves to that setting ("auto" by default: "llm" with a usable
                  LLM key, "gliner_demo" without). "gliner_demo" builds the graph and
@@ -590,9 +632,18 @@ async def cognify(
                  run builds (CODE and CODE_REPO routes), as a ``CodeGraphConfig``.
                  cognify() reads ``batch_size``: nodes per snapshot batch and per
                  graph write (default 2000). A larger value holds more of the
-                 snapshot in memory at once and makes fewer writes. A batch_size
-                 other than the default is not supported while connected to a
-                 remote instance.
+                 snapshot in memory at once and makes fewer writes. It also reads
+                 ``index_vectors`` (default False): True embeds the code facts the
+                 run writes, so completion search types can reach the code;
+                 SearchType.CODE reads the graph and needs none. Only facts that
+                 are new or changed in the run are written: a repository or code
+                 file that is already built and unchanged gets no vectors by
+                 turning this on later, and a changed one gets them for its
+                 changed facts only. Set it on the run that first builds the code.
+                 The keys ``add()`` reads are accepted and ignored, so one dict
+                 serves both calls. While connected to a remote instance a
+                 batch_size other than the default or ``index_vectors=True`` is
+                 sent to it.
         summary_method: How the standard pipeline writes each chunk's summary. "llm"
                  makes one LLM call per chunk; "from_extraction" joins the chunk's
                  extracted types and relation texts with no LLM call, and a chunk
@@ -615,22 +666,46 @@ async def cognify(
                  this process. Each process applies ``data_per_batch`` to the items
                  it runs, so more of the call's items run at a time than in one
                  process. Raises while connected to a remote instance.
-        data_ids: Process only these documents (within the selected datasets),
-                  instead of every unfinished document in them. The selection is
-                  re-read under the dataset lock and rows deleted meanwhile are
-                  dropped; a row belonging to another dataset raises. Callers
-                  processing a known subset (a folder sync's new documents, an
-                  update()'s rebuild) pass this so unrelated unfinished documents
-                  are neither processed nor charged this call's processing
-                  options. Raises while connected to a remote instance.
+        data: Data rows of one dataset, or their ids, to process instead of every row
+                 in it. ``add()`` returns the ids as ``data_ingestion_info[...]["data_id"]``.
+                 Pass that dataset alone in `datasets`. A row selected more than once is
+                 processed once, and incremental loading still skips rows that are already
+                 processed. An id that names no row of the dataset raises
+                 ``CogneeValidationError``. An empty list raises. Raises with dry_run=True
+                 or while connected to a remote instance. The provider checks follow
+                 the selected rows: a selection of code files and code repositories
+                 only runs no LLM or embedding connection test (the embedding test
+                 stays with ``codegraph_config`` ``index_vectors``) and, with the
+                 ``gliner_demo`` extractor, installs no runtime.
+                 Code repositories of one dataset are extracted together: a run over
+                 some of them rebuilds up to five others with them, so the links
+                 between them stay current. With more than five others it builds
+                 only its own and, once they are built, marks the rest as pending;
+                 the links between repositories are then refreshed by the next
+                 cognify() of the whole dataset.
+        reserved_run: A cognify run recorded as started before this call
+                 (``reserve_pipeline_run``), which the dataset's cognify run continues
+                 instead of starting its own, under the same run id and ownership lock.
+                 ``remember()`` reserves it so the dataset's status shows the run from the
+                 moment it answers. Pass that run's dataset alone in `datasets`. Raises
+                 with dry_run=True or while connected to a remote instance, which run no
+                 pipeline here.
+        **kwargs: Extra arguments forwarded to the extraction step of the standard route
+                 (the ``llm`` extractor); ``extractor="gliner_demo"`` rejects any.
 
     Returns:
-        Union[dict, list[PipelineRunInfo], DryRunEstimate]:
-            - **Blocking mode**: Dictionary mapping dataset_id -> PipelineRunInfo with:
-                * Processing status (completed/failed/in_progress)
-                * Extracted entity and relationship counts
-                * Processing duration and resource usage
-                * Error details if any failures occurred
+        Union[dict, PipelineRunInfo, DryRunEstimate]:
+            - **Blocking mode**: Dictionary mapping dataset_id -> the cognify run's final
+              PipelineRunInfo with:
+                * ``status`` (``PipelineRunCompleted`` or ``PipelineRunErrored``),
+                  ``pipeline_run_id``, ``dataset_id`` and ``dataset_name``
+                * ``data_ingestion_info``: one entry per data item the run covered, and
+                  ``data_ids`` lists their ids. Without ``data``, an incremental run
+                  covers only the rows not yet processed, so a fully processed dataset
+                  returns empty lists. Rows passed in ``data`` that were already
+                  processed are listed as ``PipelineRunAlreadyCompleted``
+                * ``error_class`` and ``error_message`` on an errored run
+                  (with ``raise_on_error=False``)
                 * ``after_run_error`` on a completed run whose step after the run
                   (document structure pass, vector store compaction) failed; with
                   ``raise_on_error=True`` (default) that raises ``AfterRunHookError``
@@ -639,6 +714,7 @@ async def cognify(
                 * Use pipeline_run_id to monitor status; while the indexing run works,
                   its subscriber receives progress with current_stage "indexing_pipeline"
                 * Check the memory state via the dataset status APIs
+            - **dry_run=True**: a ``DryRunEstimate``; nothing is extracted or written.
 
     Next Steps:
         After successful cognify processing, use search functions to query the knowledge:
@@ -687,11 +763,12 @@ async def cognify(
         )
 
         # Background processing for large datasets
-        run_info = await cognee.cognify(
+        run_infos = await cognee.cognify(
             datasets=["large_corpus"],
             run_in_background=True
         )
-        # Check status later with run_info.pipeline_run_id
+        # Check status later with each run's pipeline_run_id:
+        # [info.pipeline_run_id for info in run_infos.values()]
         ```
 
 
@@ -717,6 +794,7 @@ async def cognify(
 
     codegraph = validate_codegraph_config(codegraph_config)
     code_graph_batch_size = codegraph.get("batch_size", DEFAULT_CODE_GRAPH_BATCH_SIZE)
+    index_vectors = codegraph.get("index_vectors", False)
 
     # Imported here: graph_model_utils -> llm_graph_model -> cognee.tasks.graph, which
     # imports back into this package at module load.
@@ -725,6 +803,19 @@ async def cognify(
     # A schema dict becomes a class here, before any check or run. The caller's own
     # form is kept in graph_model: a remote instance is sent what the caller gave.
     graph_model_class = resolve_graph_model(graph_model)
+
+    if data is not None:
+        if isinstance(datasets, (str, UUID)):
+            datasets = [datasets]
+        if datasets is None or len(datasets) != 1:
+            raise ValueError("data requires exactly one dataset in datasets.")
+        if not data:
+            raise ValueError("data must contain at least one Data row.")
+        if dry_run:
+            raise ValueError("dry_run estimates whole datasets; it does not accept data.")
+
+    if reserved_run is not None and dry_run:
+        raise ValueError("dry_run runs no pipeline; it cannot continue a reserved run.")
 
     cognify_config = get_cognify_config()
     # Validate and resolve the concurrency controls before any branch, so a bad or
@@ -771,6 +862,16 @@ async def cognify(
 
     client = get_remote_client()
     if client is not None:
+        if data is not None:
+            raise ValueError(
+                "data is not supported while connected to a remote Cognee instance. "
+                "Call cognee.disconnect() to process selected data locally."
+            )
+        if reserved_run is not None:
+            raise ValueError(
+                "reserved_run is not supported while connected to a remote Cognee instance: "
+                "the remote runs the pipeline and records its own run."
+            )
         if chunk_attachment is not None:
             raise ValueError(
                 "chunk_attachment is not supported while connected to a remote Cognee "
@@ -787,13 +888,6 @@ async def cognify(
             raise ValueError(
                 "extractor is not supported while connected to a remote Cognee "
                 "instance. Call cognee.disconnect() to choose the extractor locally."
-            )
-        if requests_codegraph_options(codegraph):
-            # client.cognify() has no codegraph_config field; the remote would
-            # silently use its own batch size, so a non-default one has to raise.
-            raise ValueError(
-                "codegraph_config is not supported by cognify() while connected to a "
-                "remote Cognee instance. Call cognee.disconnect() to cognify locally."
             )
         if summary_method is not None:
             # Same as extractor: client.cognify() has no summary_method field.
@@ -821,11 +915,6 @@ async def cognify(
                 "data_item_executor is not supported while connected to a remote Cognee "
                 "instance. Call cognee.disconnect() to run the pipeline locally."
             )
-        if data_ids is not None:
-            raise ValueError(
-                "data_ids is not supported while connected to a remote Cognee "
-                "instance. Call cognee.disconnect() to process the selection locally."
-            )
         return await client.cognify(
             datasets,
             chunk_size=chunk_size,
@@ -833,14 +922,13 @@ async def cognify(
             run_in_background=run_in_background,
             graph_model=graph_model,
             **explicit_controls,
+            # Only what cognify would do differently: the client refuses a server
+            # that predates the field, which a config restating the defaults (or
+            # holding only add()'s keys) must not trip. A clone token stays here.
+            codegraph_config=cognify_codegraph_options(codegraph) or None,
         )
 
     chunker = resolve_chunker(chunker)
-
-    # After the argument checks and the remote route: a cognify that raises above,
-    # or runs remotely, must not install anything locally. Awaited, so the pipeline
-    # below never starts before the GLiNER runtime is importable.
-    await ensure_extractor_runtime(resolved_extractor, cognify_config)
 
     import time as _time
 
@@ -876,9 +964,41 @@ async def cognify(
                 summary_method=resolved_summary_method,
             )
 
-        # One task list per route, each wired explicitly (see CognifyTaskResolver).
-        tasks_by_route = {
-            CognifyRoute.STANDARD: await build_standard_cognify_tasks(
+        # Runtime installation can take minutes (torch). Complete it before
+        # entering a dataset lock so writes and other runs are not held up.
+        # The locked callback revalidates with installation disabled: a document
+        # added after this scan fails clearly instead of installing under the lock.
+        # Only the GLiNER extractor has a runtime to install, so the LLM extractor
+        # reads neither the datasets nor their rows here.
+        runtime_ensured = False
+        if resolved_extractor == GLINER_DEMO_EXTRACTOR:
+            from cognee.modules.data.methods import (
+                get_authorized_existing_datasets,
+                get_dataset_data,
+                get_selected_dataset_data,
+            )
+            from cognee.modules.users.methods import get_default_user
+
+            preflight_user = user if user is not None else await get_default_user()
+            requested = _as_dataset_list(datasets)
+            preflight_datasets = await get_authorized_existing_datasets(
+                requested, "write", preflight_user
+            )
+            for dataset in preflight_datasets:
+                # A selection decides for its own rows: a pending document outside it
+                # must not install the runtime for a run that will not process it.
+                items = (
+                    await get_selected_dataset_data(dataset.id, data)
+                    if data is not None
+                    else await get_dataset_data(dataset.id)
+                )
+                if not _pending_items_are_code_only(items, dataset.id, incremental_loading):
+                    await ensure_extractor_runtime(resolved_extractor, cognify_config)
+                    runtime_ensured = True
+                    break
+
+        async def build_standard_tasks():
+            return await build_standard_cognify_tasks(
                 user=user,
                 graph_model=graph_model_class,
                 chunker=chunker,
@@ -892,12 +1012,35 @@ async def cognify(
                 extractor=resolved_extractor,
                 plan_gliner_batch_size=processing_plan.gliner_batch_size,
                 **kwargs,
-            ),
+            )
+
+        gliner_tasks_deferred = False
+        if resolved_extractor == GLINER_DEMO_EXTRACTOR and not runtime_ensured:
+            from cognee.tasks.graph.gliner_demo.install import gliner_runtime_installed
+
+            gliner_tasks_deferred = not gliner_runtime_installed()
+
+        if gliner_tasks_deferred:
+            # Building the GLiNER tasks imports gliner2, which a code-only run must not
+            # need. Without the runtime the list stays empty and prepare_cognify_run
+            # fills it under the dataset lock, once a row that needs it has appeared.
+            check_gliner_demo_arguments(graph_model_class, custom_prompt, kwargs)
+            standard_tasks = []
+        else:
+            standard_tasks = await build_standard_tasks()
+
+        # One task list per route, each wired explicitly (see CognifyTaskResolver).
+        tasks_by_route = {
+            CognifyRoute.STANDARD: standard_tasks,
             CognifyRoute.DLT_SOURCE: await get_dlt_tasks(
                 chunk_size=chunk_size, chunks_per_batch=chunks_per_batch, config=config
             ),
-            CognifyRoute.CODE: get_code_file_tasks(batch_size=code_graph_batch_size),
-            CognifyRoute.CODE_REPO: get_code_repo_tasks(batch_size=code_graph_batch_size),
+            CognifyRoute.CODE: get_code_file_tasks(
+                batch_size=code_graph_batch_size, index_vectors=index_vectors
+            ),
+            CognifyRoute.CODE_REPO: get_code_repo_tasks(
+                batch_size=code_graph_batch_size, index_vectors=index_vectors
+            ),
         }
 
         # By calling get pipeline executor we get a function that will have the run_pipeline run in the background or a function that we will need to wait for
@@ -993,13 +1136,60 @@ async def cognify(
             stays_because=stays_because,
         )
 
-        # run_pipeline derives needs_llm itself for a task list, but this call
-        # passes a resolver — so pass the union over every wired route: the
-        # tasks that can actually run are the authority on whether the LLM
-        # connection probe is needed.
-        needs_llm = pipeline_needs_llm(
-            task for route_tasks in tasks_by_route.values() for task in route_tasks
-        )
+        async def prepare_cognify_run(items, dataset):
+            # For the GLiNER extractor and for a run over selected data. run_pipeline
+            # invokes this under its dataset lock, with the same rows it will process,
+            # revalidating the earlier GLiNER preflight scan.
+            from cognee.modules.pipelines.layers.setup_and_check_environment import (
+                setup_and_check_environment,
+            )
+
+            code_only = _pending_items_are_code_only(items, dataset.id, incremental_loading)
+            if not code_only:
+                await ensure_extractor_runtime(
+                    resolved_extractor,
+                    cognify_config.model_copy(update={"gliner_auto_install": False}),
+                )
+                if gliner_tasks_deferred and not standard_tasks:
+                    # The runtime became importable after the tasks were built empty.
+                    # The routes hold this very list, so filling it is enough.
+                    standard_tasks.extend(await build_standard_tasks())
+            # run_pipeline derives needs_llm itself for a task list, but this call
+            # passes a resolver — so use the union over every wired route: the
+            # tasks that can actually run are the authority on whether the LLM
+            # connection probe is needed.
+            needs_llm = not code_only and pipeline_needs_llm(
+                task for route_tasks in tasks_by_route.values() for task in route_tasks
+            )
+            await setup_and_check_environment(
+                vector_db_config,
+                graph_db_config,
+                # index_vectors embeds the code facts, so its embedding probe stays.
+                skip_connection_test=code_only and not index_vectors,
+                needs_llm=needs_llm,
+            )
+
+        if resolved_extractor == GLINER_DEMO_EXTRACTOR or data is not None:
+            # A run whose pending items all take the code routes runs enola only: it never
+            # calls the graph extractor or the LLM, and the embeddings only with
+            # codegraph_config index_vectors, so a keyless code-only
+            # run must not pull in torch (SDK-795), and a code-only run over selected data
+            # (GitHub sync) must not probe providers whichever extractor is configured.
+            # That is only known from the rows, so it is decided under the dataset lock.
+            run_environment = {
+                "skip_connection_test": True,
+                "before_run": prepare_cognify_run,
+            }
+        else:
+            # The union over every wired route, as above. The probes run before the
+            # dataset lock.
+            run_environment = {
+                "needs_llm": pipeline_needs_llm(
+                    task for route_tasks in tasks_by_route.values() for task in route_tasks
+                )
+            }
+
+        run_extras = {"graph_extractor": resolved_extractor}
 
         try:
             # One executor call drives both runs (see
@@ -1010,7 +1200,7 @@ async def cognify(
                 pipeline=run_memory_pipelines,
                 indexing_tasks=resolve_indexing_tasks,
                 datasets=datasets,
-                data=_selected_data_rows(data_ids),
+                data=data,
                 tasks=resolve_cognify_tasks,
                 pipeline_name=COGNIFY_PIPELINE_NAME,
                 user=user,
@@ -1018,13 +1208,14 @@ async def cognify(
                 graph_db_config=graph_db_config,
                 incremental_loading=incremental_loading,
                 data_per_batch=data_per_batch,
-                needs_llm=needs_llm,
+                **run_environment,
                 rollback_handler=cognify_rollback_handler,
                 llm_config=llm_config,
                 embedding_config=embedding_config,
                 data_cache=data_cache,
                 data_item_executor=data_item_executor,
-                extras={"graph_extractor": resolved_extractor},
+                reserved_run=reserved_run,
+                extras=run_extras,
                 # Reconcile the structure document sources describe, also when an
                 # item failed: one bad page must not freeze the tree of the rest.
                 after_items_ran=reconcile_document_structure,

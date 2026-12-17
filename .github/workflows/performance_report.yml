@@ -123,9 +123,10 @@ jobs:
         id: run
         env:
           PYTHONFAULTHANDLER: 1
-          # LLM + embedding config via the standard CI secrets (see e2e_tests.yml).
+          # LLM via the OpenAI CI secrets (as the BAML job in basic_tests.yml),
+          # embedding via the standard CI secrets (see e2e_tests.yml).
           # Only exercised for mode == 'llm'; the mock run hits no external APIs.
-          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          LLM_MODEL: ${{ secrets.OPENAI_MODEL }}
           LLM_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           LLM_ARGS: ${{ secrets.LLM_ARGS }}
           EMBEDDING_MODEL: ${{ secrets.EMBEDDING_MODEL }}
@@ -286,9 +287,10 @@ jobs:
         id: run
         env:
           PYTHONFAULTHANDLER: 1
-          # LLM + embedding config via the standard CI secrets (see e2e_tests.yml).
+          # LLM via the OpenAI CI secrets (as the BAML job in basic_tests.yml),
+          # embedding via the standard CI secrets (see e2e_tests.yml).
           # Only exercised for mode == 'llm'; the mock run hits no external APIs.
-          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          LLM_MODEL: ${{ secrets.OPENAI_MODEL }}
           LLM_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           LLM_ARGS: ${{ secrets.LLM_ARGS }}
           EMBEDDING_MODEL: ${{ secrets.EMBEDDING_MODEL }}

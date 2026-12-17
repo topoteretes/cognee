@@ -40,6 +40,7 @@ from cognee.api.v1.cognify.routers import get_cognify_router
 from cognee.api.v1.conflicts.routers import get_conflicts_router
 from cognee.api.v1.datasets.routers import get_datasets_router
 from cognee.api.v1.delete.routers import get_delete_router
+from cognee.api.v1.enola.routers import get_enola_router
 from cognee.api.v1.forget.routers import get_forget_router
 from cognee.api.v1.health.routers import get_health_router
 from cognee.api.v1.improve.routers import get_improve_router
@@ -109,8 +110,11 @@ async def lifespan(app: FastAPI):
     # await prune_data()
     # await prune_system(metadata = True)
     # if app_environment == "local" or app_environment == "dev":
+    from cognee.api.startup_checks import validate_azure_storage_roots
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.run_migrations import run_migrations
+
+    await validate_azure_storage_roots()
 
     try:
         await run_migrations()
@@ -146,6 +150,15 @@ async def lifespan(app: FastAPI):
 
     # Warns at startup, not on the first login, when a token secret was generated.
     resolve_auth_secrets()
+    # Fail the boot, not every later login: a refresh token lifetime that is not
+    # a positive number of seconds raises here, naming the setting.
+    from cognee.modules.users.authentication.refresh_token import (
+        get_refresh_token_lifetime,
+        get_refresh_token_max_lifetime,
+    )
+
+    get_refresh_token_lifetime()
+    get_refresh_token_max_lifetime()
     # Fail the boot, not every later request: a bad IMPROVE_* value (an
     # IMPROVE_STAGES_DISABLED typo, an out-of-range alpha) raises here with the
     # full message instead of surfacing as a generic 409 per improve call.
@@ -169,6 +182,10 @@ async def lifespan(app: FastAPI):
             "Server-side file paths in raw_data are refused for HTTP requests "
             "(set ACCEPT_LOCAL_FILE_PATH=true to allow them)"
         )
+
+    from cognee.tasks.ingestion.create_dlt_source import warn_if_private_database_hosts_allowed
+
+    warn_if_private_database_hosts_allowed()
 
     # Emit a clear startup message for docker logs
     logger.info("Backend server has started")
@@ -207,6 +224,12 @@ async def lifespan(app: FastAPI):
     from cognee.shared.utils import flush_telemetry
 
     await flush_telemetry()
+
+    # stop() cancels the loads and refreshes of enola_serve and terminates every enola
+    # process, which then ends at once and drops an index that it has not finished.
+    from cognee.tasks.code_graph import enola_serve
+
+    await enola_serve.stop()
 
 
 app = FastAPI(debug=app_environment != "prod", lifespan=lifespan)
@@ -322,13 +345,22 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
 
     # The rejected input is echoed back, and JSON cannot hold NaN or Infinity: those are
     # written as text so the answer stays the 400 it is.
-    return JSONResponse(
-        status_code=400,
-        content=jsonable_encoder(
-            {"detail": exc.errors(), "body": exc.body},
-            custom_encoder={float: lambda value: value if math.isfinite(value) else str(value)},
-        ),
+    content = jsonable_encoder(
+        {"detail": exc.errors(), "body": exc.body},
+        custom_encoder={float: lambda value: value if math.isfinite(value) else str(value)},
     )
+    # A codegraph_config may carry a clone token (repo_credentials), and callers
+    # log error responses: the echo names the field without the token.
+    from cognee.tasks.code_graph.config import redact_codegraph_config
+
+    # The body, and each error's "input": the whole body when a field is missing.
+    echoed = [content["body"], *(error.get("input") for error in content["detail"])]
+    for echo in echoed:
+        if isinstance(echo, dict):
+            for field in ("codegraph_config", "codegraphConfig"):
+                if field in echo:
+                    echo[field] = redact_codegraph_config(echo[field])
+    return JSONResponse(status_code=400, content=content)
 
 
 # fastapi-users rejects an unauthenticated request with a bare
@@ -459,6 +491,7 @@ app.include_router(get_provenance_router(), prefix="/api/v1/provenance", tags=["
 
 app.include_router(get_skills_router(), prefix="/api/v1/skills", tags=["skills"])
 app.include_router(get_proposals_router(), prefix="/api/v1/proposals", tags=["skills"])
+app.include_router(get_enola_router(), prefix="/api/v1/enola", tags=["enola"])
 
 app.include_router(
     get_configuration_router(),

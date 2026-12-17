@@ -27,6 +27,12 @@ def load_launcher() -> types.ModuleType:
         keyring_stub.get_password = lambda *a, **k: None  # type: ignore[attr-defined]
         sys.modules["keyring"] = keyring_stub
         sys.modules["keyring.errors"] = keyring_stub.errors  # type: ignore[attr-defined]
+    # A stub installed by an earlier-loaded deploy test module may lack these.
+    _kr = sys.modules["keyring"]
+    if not hasattr(_kr, "get_password"):
+        _kr.get_password = lambda *a, **k: None  # type: ignore[attr-defined]
+    if not hasattr(_kr, "set_password"):
+        _kr.set_password = lambda *a, **k: None  # type: ignore[attr-defined]
 
     spec = importlib.util.spec_from_file_location("cognee_mcp_launch_under_test", LAUNCHER_PATH)
     assert spec is not None and spec.loader is not None

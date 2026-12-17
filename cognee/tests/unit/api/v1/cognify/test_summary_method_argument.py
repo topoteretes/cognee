@@ -56,7 +56,7 @@ async def test_cognify_passes_the_argument_to_get_default_tasks(
 ):
     mock_executor.return_value = AsyncMock(return_value={})
 
-    await cognify_module.cognify(summary_method="from_extraction")
+    await cognify_module.cognify(summary_method="from_extraction", extractor="llm")
 
     assert mock_get_default_tasks.await_args.kwargs["summary_method"] == "from_extraction"
 
@@ -83,7 +83,7 @@ async def test_get_default_tasks_binds_the_summary_method(summary_method, monkey
 @patch.object(cognify_module, "get_configured_ontology_resolver", return_value=None)
 @patch("cognee.modules.cognify.estimator.estimate_cognify_dry_run", new_callable=AsyncMock)
 async def test_cognify_dry_run_estimates_the_chosen_method(mock_estimate, *_):
-    await cognify_module.cognify(dry_run=True, summary_method="from_extraction")
+    await cognify_module.cognify(dry_run=True, summary_method="from_extraction", extractor="llm")
 
     assert mock_estimate.await_args.kwargs["summary_method"] == "from_extraction"
 
@@ -96,7 +96,9 @@ def test_remember_routes_the_summary_method_to_cognify():
 @pytest.mark.asyncio
 @patch("cognee.modules.cognify.estimator.estimate_remember_dry_run", new_callable=AsyncMock)
 async def test_remember_dry_run_estimates_the_chosen_method(mock_estimate):
-    await remember_module.remember("text", dry_run=True, summary_method="from_extraction")
+    await remember_module.remember(
+        "text", dry_run=True, summary_method="from_extraction", extractor="llm"
+    )
 
     assert mock_estimate.await_args.kwargs["summary_method"] == "from_extraction"
 

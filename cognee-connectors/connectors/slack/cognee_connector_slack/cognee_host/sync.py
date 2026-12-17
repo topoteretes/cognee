@@ -1,6 +1,6 @@
 """Sync selected Slack channels through the SDK source's incremental, deletion-aware path.
 
-Copied from cognee.modules.integrations.slack.sync (cognee dev, 2026-11-12).
+Copied from cognee.modules.integrations.slack.sync (cognee dev, 2026-11-30).
 
 Core owns OAuth, the channel selection, the authorization guards and the dataset.
 ``slack_source`` owns the walk, rendering, fingerprints and tombstones. One channel is
@@ -48,6 +48,7 @@ from sqlalchemy import select
 # on a cognee that bundles Slack those resolve to its own copy, whose errors are not the
 # classes this module catches.
 from cognee_connector_slack import source as slack_source_module
+from cognee_connector_slack.cognee_host.options import history_since
 from cognee_connector_slack.settings import slack_settings
 
 logger = logging.getLogger(__name__)
@@ -391,6 +392,7 @@ async def _sync_channels(
     marked = thread_marks(credential.provider_metadata or {})
     unread = {channel: set(stamps) for channel, stamps in marked.items()}
     excluded = (credential.provider_metadata or {}).get(EXCLUDED_MESSAGES_KEY) or {}
+    since = history_since(credential.provider_metadata)
 
     sources: dict[str, Any] = {}
 
@@ -403,6 +405,7 @@ async def _sync_channels(
             check_active=check_active,
             changed_roots=unread.setdefault(channel, set()),
             excluded_messages=set(excluded.get(channel, [])),
+            history_since=since,
         )
         return sources[channel]
 
@@ -800,6 +803,7 @@ async def _forget_workspace(credential: IntegrationCredential) -> None:
                 select(Dataset.id, Dataset.owner_id).where(Dataset.name == dataset_name)
             )
         ).all()
+    kept_with_other_data = []
     for dataset_id, owner_id in datasets:
         synced = [
             data.id
@@ -811,12 +815,17 @@ async def _forget_workspace(credential: IntegrationCredential) -> None:
             continue
         owner = await get_user(owner_id)
         for data_id in synced:
-            await datasets_api.delete_data(
+            receipt = await datasets_api.delete_data(
                 dataset_id, data_id, user=owner, delete_dataset_if_empty=True
             )
-    # forget leaves the staging copy, the dlt state and the load packages, which hold
-    # every message's text (G43).
-    await drop_dlt_dataset(dataset_name)
+        if not receipt["dataset_deleted"]:
+            kept_with_other_data.append(dataset_id)
+    # A dataset the connector wrote into that still holds other data is not deleted, so its
+    # staging copy, dlt state and load packages, which hold every message's text (G43), are
+    # dropped here; a deleted one's went with it. Staging is keyed by dataset id, so a
+    # dataset of this name that holds none of the connector's documents keeps its own.
+    for dataset_id in kept_with_other_data:
+        await drop_dlt_dataset(dataset_id)
     await forget_workspace_remembered(team_id)
     await forget_answer_records(team_id, credential.user_id, every_owner=True)
     uninstalled = (credential.provider_metadata or {}).get(UNINSTALLED_AT_KEY)
