@@ -455,8 +455,8 @@ async def test_unparseable_config_raises_from_the_readiness_probe(
 @pytest.mark.asyncio
 async def test_unparseable_config_stops_the_server_start(monkeypatch, recall_config_mod):
     """Fail the boot, not every later recall: a running server would answer each
-    graph-lane POST /api/v1/recall with the route's 422 for a validation error (the
-    ValidationError is a ValueError), and only a warning would name the field."""
+    graph-lane POST /api/v1/recall with the route's generic 409, and only the server
+    log would name the field."""
     from pydantic import ValidationError
 
     client_module = importlib.import_module("cognee.api.client")
@@ -1206,6 +1206,7 @@ async def test_only_context_on_an_empty_graph_does_not_read_the_memory_status(
     assert status_reads == []
 
 
+@pytest.mark.asyncio
 async def test_only_context_multi_source_on_an_empty_graph_gets_no_marker(
     monkeypatch,
     api_recall_mod,

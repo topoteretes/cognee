@@ -734,7 +734,7 @@ async def recall(
             skipping the graph and any source listed after it),
             ``"all"`` (graph, session, trace and session_context), ``"tools"`` and
             ``"code"``. ``"tools"`` and ``"code"`` are never implied by ``"auto"`` or
-            ``"all"``. Unknown names raise ``ValueError``.
+            ``"all"``. Unknown names raise ``UnknownRecallScopeError``, a ``ValueError``.
         session_id: Session whose short-term memory the session lanes read. You can
             read another user's session when you have read access to its dataset.
             When set, model and embedding usage for the whole recall is attributed

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from cognee.modules.retrieval.exceptions.exceptions import QueryValidationError
 from cognee.modules.retrieval.hybrid.candidates import HybridCandidates
 from cognee.modules.retrieval.hybrid.facts import FactCandidates
 from cognee.modules.retrieval.temporal_hybrid.matching import (
@@ -353,9 +354,9 @@ def _anchors(chunks=(), entities=(), timestamps=("ts_1950",), chunk_timestamps=N
 
 
 def test_temporal_retriever_rejects_bad_limits():
-    with pytest.raises(ValueError):
+    with pytest.raises(QueryValidationError):
         TemporalHybridRetriever(candidate_top_k=1, top_k=2)
-    with pytest.raises(ValueError):
+    with pytest.raises(QueryValidationError):
         TemporalHybridRetriever(candidate_top_k=5, top_k=0)
     assert TemporalHybridRetriever(top_k=3).chunks_top_k == 12
     # A REST request may carry ``top_k: null``; it must resolve, not multiply None.
@@ -368,7 +369,7 @@ async def test_temporal_retriever_empty_graph_makes_no_external_calls(monkeypatc
     retriever, engine, hybrid_fetch, extract = _retriever(
         monkeypatch, anchors=_anchors(), interval=None, candidates=None, empty=True
     )
-    with pytest.raises(ValueError, match="blank"):
+    with pytest.raises(QueryValidationError, match="blank"):
         await retriever.get_retrieved_objects(query="   ")
 
     result = await retriever.get_retrieved_objects(query="in 1950")

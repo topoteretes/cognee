@@ -26,6 +26,7 @@ import asyncio
 
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.unified import get_unified_engine
+from cognee.modules.retrieval.exceptions.exceptions import QueryValidationError
 from cognee.modules.retrieval.hybrid.candidates import HybridCandidates
 from cognee.modules.retrieval.hybrid.chunks import chunk_collections, dlt_rows_indexed
 from cognee.modules.retrieval.hybrid.results import empty_hybrid_result
@@ -71,7 +72,9 @@ class TemporalHybridRetriever(HybridRetriever):
         if candidate_top_k is None:
             candidate_top_k = top_k * 4
         if top_k <= 0 or candidate_top_k < top_k:
-            raise ValueError("limits must be positive with top_k <= candidate_top_k")
+            raise QueryValidationError(
+                message="limits must be positive with top_k <= candidate_top_k"
+            )
         super().__init__(
             chunks_top_k=candidate_top_k,
             entities_top_k=candidate_top_k,
@@ -151,7 +154,7 @@ class TemporalHybridRetriever(HybridRetriever):
         if query_batch:
             raise NotImplementedError("TemporalHybridRetriever answers one query at a time")
         if not str(query or "").strip():
-            raise ValueError("query must not be blank")
+            raise QueryValidationError(message="query must not be blank")
         self._reset_diagnostics()
 
         # Duplicates super()'s emptiness check on purpose: returning here keeps
