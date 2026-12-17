@@ -897,9 +897,11 @@ async def test_api_remember_turn_posts_a_qa_entry():
     result = await client.remember_turn(
         session_id="s", question="q", answer="a", context="c", dataset_name="ds"
     )
-    await client.remember_turn(
-        session_id="s", question="q", answer="a", dataset_name="ds", dataset_id=DATASET_ID
-    )
+    await client.remember_turn(session_id="s", question="q", answer="a", dataset_id=DATASET_ID)
+    with pytest.raises(ValueError, match="not both"):
+        await client.remember_turn(
+            session_id="s", question="q", answer="a", dataset_name="ds", dataset_id=DATASET_ID
+        )
     await client.close()
 
     assert requests[0].method == "POST" and requests[0].url.path == "/api/v1/remember/entry"
@@ -1265,9 +1267,11 @@ async def test_local_remember_turn_remembers_a_qa_entry(no_serve):
     result = await client.remember_turn(
         session_id="s", question="q", answer="a", dataset_name="ds", node_set=["p"]
     )
-    await client.remember_turn(
-        session_id="s", question="q", answer="a", dataset_name="ds", dataset_id=DATASET_ID
-    )
+    await client.remember_turn(session_id="s", question="q", answer="a", dataset_id=DATASET_ID)
+    with pytest.raises(ValueError, match="not both"):
+        await client.remember_turn(
+            session_id="s", question="q", answer="a", dataset_name="ds", dataset_id=DATASET_ID
+        )
 
     first, second = client.cognee.remember.await_args_list
     entry = first.args[0]

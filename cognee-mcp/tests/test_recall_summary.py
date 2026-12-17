@@ -224,7 +224,7 @@ async def test_api_diagnostics_are_scoped_and_bounded(state):
 
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     try:
-        result = await client.get_recall_state(["project"])
+        result = await client.get_recall_state(["target"])
         assert result.state == state
         assert len(seen) == 2
     finally:
@@ -262,7 +262,7 @@ async def test_direct_diagnostics_read_through_the_sdk(monkeypatch):
     methods = importlib.import_module("cognee.modules.data.methods")
     monkeypatch.setattr(methods, "get_datasets_graph_counts", graph_counts)
 
-    assert (await client.get_recall_state(["project"])).state == "indexing"
+    assert (await client.get_recall_state([target])).state == "indexing"
 
     sdk_datasets.get_progress.assert_awaited_once_with(
         [target], ["add_pipeline", "cognify_pipeline"]
@@ -296,7 +296,7 @@ async def test_direct_diagnostics_classify_the_sdk_enum(monkeypatch, status, sta
     )
     monkeypatch.setattr(client, "cognee", SimpleNamespace(datasets=sdk_datasets))
 
-    result = await client.get_recall_state(["project"])
+    result = await client.get_recall_state([target])
 
     assert result.state == state
     if state == "indexing":
@@ -311,7 +311,7 @@ async def test_direct_diagnostics_skip_status_without_a_readable_dataset(monkeyp
     )
     monkeypatch.setattr(client, "cognee", SimpleNamespace(datasets=sdk_datasets))
 
-    assert (await client.get_recall_state(["project"])).state == "none"
+    assert (await client.get_recall_state([uuid4()])).state == "none"
     sdk_datasets.get_progress.assert_not_awaited()
 
 

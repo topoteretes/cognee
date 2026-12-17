@@ -153,13 +153,88 @@ async def test_missing_dataset_still_shows_background_errors(direct_client, monk
     assert "LLM key rejected" in result[0].text
 
 
-@pytest.mark.parametrize("owner", [None, "other-user"])
-async def test_default_status_never_uses_a_shared_or_unknown_dataset(
-    direct_client, monkeypatch, owner
-):
+@pytest.mark.asyncio
+async def test_default_status_never_uses_a_shared_dataset(direct_client, monkeypatch):
     monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
     monkeypatch.setattr(server.cognee_client, "caller_user_id", AsyncMock(return_value="caller"))
-    direct_client.sdk.list_datasets.return_value[0].owner_id = owner
+    direct_client.sdk.list_datasets.return_value[0].owner_id = "other-user"
+
+    result = await server.cognify_status()
+    assert result[0].text == "❌ Dataset 'project' not found"
+
+    # The caller's own default does not exist until its queued remember runs.
+    gate = asyncio.Event()
+    task = server._track_background(gate.wait(), dataset="project")
+    try:
+        queued = await server.cognify_status()
+    finally:
+        gate.set()
+        await task
+    assert queued[0].text == "⏳ Dataset 'project' has no status yet: its remember is queued"
+    direct_client.sdk.get_status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_default_status_fails_when_the_caller_is_unknown(direct_client, monkeypatch):
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
+    monkeypatch.setattr(server.cognee_client, "caller_user_id", AsyncMock(return_value=None))
+    direct_client.sdk.list_datasets.return_value[0].owner_id = "someone"
     result = await server.cognify_status()
     assert "dataset_id from list_datasets" in result[0].text
     direct_client.sdk.get_status.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_default_status_uses_the_only_match_of_a_listing_without_owners(
+    direct_client, monkeypatch
+):
+    """An older server lists no owner IDs: one dataset of that name is unambiguous."""
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
+    await server.cognify_status()
+    direct_client.sdk.get_status.assert_awaited_once_with(
+        [direct_client.dataset_id], ["cognify_pipeline"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_write_is_found_by_the_uuid_of_the_default_dataset(
+    direct_client, monkeypatch
+):
+    """A default write is tracked by name; the agent may look it up by UUID."""
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
+    monkeypatch.setattr(server.cognee_client, "caller_user_id", AsyncMock(return_value="caller"))
+    monkeypatch.setattr(server, "_task_errors", {})
+    direct_client.sdk.list_datasets.return_value[0].owner_id = "caller"
+    own_id = str(direct_client.dataset_id)
+    server._record_task_error("project", "LLM key rejected")
+    server._record_task_error(own_id, "disk full")
+
+    for result in (await server.cognify_status(dataset_id=own_id), await server.cognify_status()):
+        assert "LLM key rejected" in result[0].text and "disk full" in result[0].text
+
+    monkeypatch.setattr(server.cognee_client, "recall", AsyncMock(return_value=[]))
+    monkeypatch.setattr(server.cognee_client, "get_recall_state", AsyncMock())
+    gate = asyncio.Event()
+    task = server._track_background(gate.wait(), dataset="project")
+    try:
+        own = await server.recall("q", dataset_ids=own_id)
+        other = await server.recall("q", dataset_ids=str(uuid4()))
+    finally:
+        gate.set()
+        await task
+    assert own[0].text.startswith("still indexing")
+    assert not other[0].text.startswith("still indexing")
+
+
+@pytest.mark.asyncio
+async def test_a_same_named_shared_dataset_does_not_show_default_write_errors(
+    direct_client, monkeypatch
+):
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
+    monkeypatch.setattr(server.cognee_client, "caller_user_id", AsyncMock(return_value="caller"))
+    monkeypatch.setattr(server, "_task_errors", {})
+    direct_client.sdk.list_datasets.return_value[0].owner_id = "other-user"
+    server._record_task_error("project", "LLM key rejected")
+
+    result = await server.cognify_status(dataset_id=str(direct_client.dataset_id))
+    assert "LLM key rejected" not in result[0].text

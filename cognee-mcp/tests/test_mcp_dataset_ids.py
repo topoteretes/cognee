@@ -59,7 +59,7 @@ async def requests(monkeypatch):
 async def test_explicit_uuids_skip_name_resolution(requests):
     await server.recall(query="q", dataset_ids=f"{SHARED}, {OWNED}")
     await server.code_search(operation="query_facts", dataset_ids=str(SHARED))
-    await server.cognee_client.search("q", "CHUNKS", datasets=["notes"], dataset_ids=[SHARED])
+    await server.cognee_client.search("q", "CHUNKS", dataset_ids=[SHARED])
 
     assert [r.url.path for r in requests] == ["/api/v1/recall", "/api/v1/recall", "/api/v1/search"]
     recall, code, search = [json.loads(r.content) for r in requests]
@@ -140,6 +140,13 @@ async def test_listing_keeps_readable_ids_if_identity_lookup_times_out(requests,
     recovered = await server.list_datasets()
     assert f"(id {SHARED}), shared with you" in recovered[0].text
     assert f"(id {OWNED}), owned by you" in recovered[0].text
+
+
+async def test_listing_fails_cleanly_if_identity_lookup_breaks(requests, monkeypatch):
+    caller = AsyncMock(side_effect=RuntimeError("database unavailable"))
+    monkeypatch.setattr(server.cognee_client, "caller_user_id", caller)
+    listed = await server.list_datasets()
+    assert listed[0].text.startswith("Error: List datasets failed")
 
 
 async def test_no_identity_lookup_without_dataset_owners(monkeypatch):
@@ -237,12 +244,14 @@ async def test_direct_mode_passes_native_uuids_to_sdk(monkeypatch):
     client.cognee = sdk
     monkeypatch.setattr(server, "cognee_client", client)
 
-    await client.recall("hello", datasets=["notes"], dataset_ids=[SHARED])
-    await client.search("hello", "CHUNKS", datasets=["notes"], dataset_ids=[SHARED])
+    await client.recall("hello", dataset_ids=[SHARED])
+    await client.search("hello", "CHUNKS", dataset_ids=[SHARED])
     for call in (sdk.recall, sdk.search):
         assert call.await_args.kwargs["dataset_ids"] == [SHARED]
         assert "datasets" not in call.await_args.kwargs
 
+    with pytest.raises(ValueError, match="not both"):
+        await client.remember(data="note", dataset_name="notes", dataset_id=SHARED)
     result = await client.remember(data="note", dataset_id=SHARED)
     assert sdk.remember.await_args.kwargs["dataset_id"] == SHARED
     assert "dataset_name" not in sdk.remember.await_args.kwargs

@@ -147,9 +147,9 @@ def _record_task_error(dataset: str, error: str) -> None:
     bucket.append((datetime.now(timezone.utc).isoformat(), error))
 
 
-def _with_task_errors(text: str, dataset: str) -> str:
-    """Append the dataset's recorded background task errors, newest first."""
-    dataset_errors = _task_errors.get(dataset, [])
+def _with_task_errors(text: str, labels: list[str]) -> str:
+    """Append the background task errors recorded under ``labels``, newest first."""
+    dataset_errors = [error for label in labels for error in _task_errors.get(label, [])]
     if not dataset_errors:
         return text
     error_lines = ["\n\nBackground task errors:"]
@@ -415,6 +415,32 @@ def _invalid_dataset_id(field: str = "dataset_id") -> list[types.TextContent]:
     return [types.TextContent(type="text", text=text)]
 
 
+def _parse_dataset_id(value: str | None) -> tuple[UUID | None, list[types.TextContent] | None]:
+    """Parse a tool's dataset_id as (UUID, None); (None, None) when it is omitted.
+
+    A blank or malformed value is (None, error reply): it must fail the call,
+    never select the default dataset.
+    """
+    if value is None:
+        return None, None
+    try:
+        return UUID(value.strip()), None
+    except ValueError:
+        return None, _invalid_dataset_id()
+
+
+def _parse_dataset_ids(
+    value: str | None,
+) -> tuple[list[UUID] | None, list[types.TextContent] | None]:
+    """Parse comma-separated dataset_ids the way ``_parse_dataset_id`` parses one."""
+    if value is None:
+        return None, None
+    try:
+        return [UUID(item.strip()) for item in value.split(",")], None
+    except ValueError:
+        return None, _invalid_dataset_id("dataset_ids")
+
+
 @registry.tool(tags={DEFAULT_TAG, MEMORY_TAG})
 async def remember(
     data: str | None = None,
@@ -528,11 +554,10 @@ async def remember(
                 )
             ]
 
-    if dataset_id is not None:
-        try:
-            parsed_id = UUID(dataset_id.strip())
-        except ValueError:
-            return _invalid_dataset_id()
+    parsed_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+    if parsed_id:
         target = {"dataset_name": None, "dataset_id": parsed_id}
         dataset_label = str(parsed_id)
     else:
@@ -730,12 +755,9 @@ async def recall(
     with redirect_stdout(sys.stderr):
         try:
             normalized_top_k = validate_top_k(top_k) if top_k is not None else None
-            ids = None
-            if dataset_ids is not None:
-                try:
-                    ids = [UUID(value.strip()) for value in dataset_ids.split(",")]
-                except ValueError:
-                    return _invalid_dataset_id("dataset_ids")
+            ids, invalid = _parse_dataset_ids(dataset_ids)
+            if invalid:
+                return invalid
             scope_list = parse_csv_list(scope)
             if code_query is not None and not isinstance(code_query, dict):
                 raise ValueError("code_query must be a JSON object (dict).")
@@ -767,14 +789,9 @@ async def recall(
             )
             empty_state = recall_marker_state(results)
             items = recall_items(results)
-            targets = {str(uid) for uid in ids} if ids else None
-            queued = any(
-                not task.done() and (targets is None or dataset in targets)
-                for task, dataset in _background_task_datasets.items()
-            )
             # An ambiguous name is answered: no indexing hint, no diagnostics.
             ambiguous = empty_state is not None and empty_state.state == "ambiguous"
-            if not items and queued and not ambiguous:
+            if not items and not ambiguous and await _write_is_queued(ids):
                 empty_state = RecallState("indexing")
             elif not items and empty_state is None:
                 try:
@@ -976,10 +993,9 @@ async def forget(
                     )
                 ]
 
-            try:
-                parsed_dataset_id = UUID(dataset_id.strip()) if dataset_id is not None else None
-            except ValueError:
-                return _invalid_dataset_id()
+            parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+            if invalid:
+                return invalid
             try:
                 parsed_data_id = UUID(data_id.strip()) if data_id is not None else None
             except ValueError:
@@ -1069,10 +1085,9 @@ async def improve(
         outcome is only logged. No tool reports it. In direct mode the run
         ends with the MCP server.
     """
-    try:
-        parsed_dataset_id = UUID(dataset_id.strip()) if dataset_id is not None else None
-    except ValueError:
-        return _invalid_dataset_id()
+    parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
 
     with redirect_stdout(sys.stderr):
         try:
@@ -1182,34 +1197,39 @@ async def cognify_status(
       In API mode, and in Cloud mode (serve URL), status is read from the
       server's `GET /api/v1/datasets/status` endpoint
     """
-    if dataset_id is not None:
-        try:
-            dataset_id = str(UUID(dataset_id.strip()))
-        except ValueError:
-            return _invalid_dataset_id()
-    label = dataset_id or _agent_scoped_default_dataset()
+    parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+    dataset_id = str(parsed_dataset_id) if parsed_dataset_id else None
+    default_name = _agent_scoped_default_dataset()
+    label = dataset_id or default_name
+    labels = [label]
     with redirect_stdout(sys.stderr):
         try:
             # Local SDK status takes raw IDs, so limit it to readable datasets too.
             datasets = await cognee_client.list_datasets()
-            key = "id" if dataset_id else "name"
-            matches = [d for d in datasets if str(d.get(key)) == label]
-            if not matches:
+            # A default write is tracked by name and an explicit one by UUID, so
+            # the caller's default dataset is looked up under both.
+            if dataset_id is None:
+                try:
+                    dataset = await _own_default_dataset(datasets)
+                except ValueError as e:
+                    return [types.TextContent(type="text", text=f"Error: {e}")]
+                if dataset is not None:
+                    labels.append(str(dataset["id"]))
+            else:
+                dataset = next((d for d in datasets if str(d.get("id")) == dataset_id), None)
+                if dataset is not None and await _is_tracked_default(dataset, datasets):
+                    labels.append(default_name)
+            if dataset is None:
                 # A background remember creates the dataset only when it runs.
                 if label in _background_task_datasets.values():
                     text = f"⏳ Dataset '{label}' has no status yet: its remember is queued"
                 else:
                     text = f"❌ Dataset '{label}' not found"
-                return [types.TextContent(type="text", text=_with_task_errors(text, label))]
+                return [types.TextContent(type="text", text=_with_task_errors(text, labels))]
 
-            if dataset_id is None:
-                # A shared dataset may have the same name as the client's default.
-                caller = await _dataset_caller_id(matches)
-                matches = [d for d in matches if caller and dataset_owner_id(d) == caller]
-                if len(matches) != 1:
-                    text = "Error: cannot identify your default dataset. Pass dataset_id from list_datasets."
-                    return [types.TextContent(type="text", text=text)]
-            dataset_id = str(matches[0]["id"])
+            dataset_id = str(dataset["id"])
             requested_pipelines = list(dict.fromkeys(pipelines or ["cognify_pipeline"]))
 
             if len(requested_pipelines) == 1:
@@ -1225,14 +1245,14 @@ async def cognify_status(
                     if str(dataset_id) in pipeline_status:
                         status[str(dataset_id)][pipeline_name] = pipeline_status[str(dataset_id)]
 
-            return [types.TextContent(type="text", text=_with_task_errors(str(status), label))]
+            return [types.TextContent(type="text", text=_with_task_errors(str(status), labels))]
         except NotImplementedError:
             error_msg = "❌ Pipeline status is not available in API mode"
             logger.error(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
         except Exception as e:
             # Still report background errors even if pipeline status fails
-            error_msg = _with_task_errors(f"❌ Failed to get cognify status: {e!s}", label)
+            error_msg = _with_task_errors(f"❌ Failed to get cognify status: {e!s}", labels)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
 
@@ -1444,11 +1464,10 @@ async def remember_turn(
             )
         ]
     session_id = session_id.strip()
-    if dataset_id is not None:
-        try:
-            dataset_id = str(UUID(dataset_id.strip()))
-        except ValueError:
-            return _invalid_dataset_id()
+    parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+    dataset_id = str(parsed_dataset_id) if parsed_dataset_id else None
     with redirect_stdout(sys.stderr):
         try:
             # Looked up first, in every mode: a write only ever reaches the caller's
@@ -1701,6 +1720,65 @@ async def _dataset_caller_id(datasets: list[dict]) -> str | None:
         return None
 
 
+async def _own_default_dataset(datasets: list[dict]) -> dict | None:
+    """The caller's own dataset with this client's default name, or None if it has none.
+
+    A dataset shared with the caller may have the same name. Owner IDs tell
+    them apart; a listing without owner IDs has only the name to go by. Raises
+    ValueError when the caller's own dataset cannot be singled out.
+    """
+    default_name = _agent_scoped_default_dataset()
+    matches = [d for d in datasets if d.get("name") == default_name]
+    if any(dataset_owner_id(d) for d in matches):
+        caller = await _dataset_caller_id(matches)
+        if not caller:
+            raise ValueError(
+                "cannot identify your default dataset. Pass dataset_id from list_datasets."
+            )
+        matches = [d for d in matches if dataset_owner_id(d) == caller]
+    if len(matches) > 1:
+        raise ValueError(
+            f"several datasets are named '{default_name}'. Pass dataset_id from list_datasets."
+        )
+    return matches[0] if matches else None
+
+
+async def _is_tracked_default(dataset: dict, datasets: list[dict]) -> bool:
+    """Whether ``dataset`` is the caller's default and a write was tracked by its name."""
+    default_name = _agent_scoped_default_dataset()
+    if dataset.get("name") != default_name:
+        return False
+    if default_name not in _task_errors and default_name not in _background_task_datasets.values():
+        return False
+    try:
+        return await _own_default_dataset(datasets) is dataset
+    except ValueError:
+        return False
+
+
+async def _write_is_queued(dataset_ids: list[UUID] | None) -> bool:
+    """Whether a background remember is still running for the datasets a recall reads.
+
+    A default write is tracked by the default dataset's name and an explicit one
+    by UUID, so a recall filtered by UUID also checks the caller's default dataset.
+    """
+    pending = {label for task, label in _background_task_datasets.items() if not task.done()}
+    if dataset_ids is None:
+        return bool(pending)
+    targets = {str(dataset_id) for dataset_id in dataset_ids}
+    if pending & targets:
+        return True
+    if _agent_scoped_default_dataset() not in pending:
+        return False
+    try:
+        own_default = await _own_default_dataset(await cognee_client.list_datasets())
+    except Exception:
+        # A hint on an empty result, as best-effort as the diagnostics after it.
+        logger.debug("Could not resolve the default dataset of a queued write", exc_info=True)
+        return False
+    return own_default is not None and str(own_default["id"]) in targets
+
+
 @registry.tool(tags={"datasets"})
 async def create_dataset(name: str) -> list:
     """Create an empty dataset you own, only when the user requests a new one.
@@ -1750,11 +1828,11 @@ async def list_datasets() -> list:
     with redirect_stdout(sys.stderr):
         try:
             datasets = await cognee_client.list_datasets()
+            caller_id = await _dataset_caller_id(datasets)
         except Exception as e:
             error_msg = _tool_error_text("List datasets failed", e)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=f"Error: {error_msg}")]
-        caller_id = await _dataset_caller_id(datasets)
     return [types.TextContent(type="text", text=format_dataset_list(datasets, caller_id=caller_id))]
 
 
