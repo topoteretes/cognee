@@ -237,7 +237,9 @@ async def fetch_with_keenable(
 
     Raises:
         SSRFProtectionError: If outbound HTTP requests are disabled.
-        Exception: If every requested URL fails to fetch (e.g., invalid API key).
+        Exception: If every URL that passed SSRF validation fails to fetch
+            (e.g., invalid API key). A batch in which every URL is blocked by
+            SSRF validation returns ``{}`` without contacting Keenable.
     """
     keenable_config = keenable_config or KeenableConfig()
     url_list = [urls] if isinstance(urls, str) else urls
