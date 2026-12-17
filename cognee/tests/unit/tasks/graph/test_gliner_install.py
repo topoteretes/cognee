@@ -64,11 +64,11 @@ def test_installer_prefers_pip_then_uv_then_raises():
     with (
         patch("importlib.util.find_spec", return_value=None),
         patch.object(install, "find_uv", return_value=None),
-        pytest.raises(
-            install.GlinerInstallError, match=r"neither pip nor uv(.|\n)*cognee\[gliner\]"
-        ),
+        pytest.raises(install.GlinerInstallError, match="neither pip nor uv") as raised,
     ):
         install.installer_command()
+    assert "python -m ensurepip" in raised.value.remediation
+    assert 'pip install "cognee[gliner]"' not in raised.value.remediation
 
 
 UV_EXECUTABLE = "uv.exe" if sys.platform == "win32" else "uv"
