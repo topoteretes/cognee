@@ -11,6 +11,7 @@ tests stay focused on the sync state machine.
 """
 
 import re
+import traceback
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -1114,18 +1115,34 @@ def test_rate_limit_during_changed_file_fetch_keeps_the_token_and_what_was_fetch
 
 
 def test_listing_error_that_is_not_a_limit_still_raises(monkeypatch):
+    monkeypatch.setattr(gd_source, "API_RETRIES", 0)
     service, _, failing = _service_failing_listing_after(0, 500)
     monkeypatch.setattr(_FakeFilesResource, "list", failing)
     with pytest.raises(RuntimeError, match="failed to list"):
         list(gd_source._iter_rows(service, _config(), {}))
 
 
-def test_a_failed_request_reports_its_status_and_nothing_from_its_text(monkeypatch):
-    service, _, failing = _service_failing_listing_after(0, 500)
+@pytest.mark.parametrize(
+    ("status", "error"), [(400, RuntimeError), (401, gd_source.DriveAuthError)]
+)
+def test_a_failed_request_omits_provider_text_from_the_traceback(monkeypatch, status, error):
+    service, _, failing = _service_failing_listing_after(0, status, "private-uri private-response")
     monkeypatch.setattr(_FakeFilesResource, "list", failing)
-    with pytest.raises(RuntimeError) as raised:
+    with pytest.raises(error) as raised:
         list(gd_source._iter_rows(service, _config(), {}))
-    assert str(raised.value).endswith("(HTTP 500)")
+    if status == 400:
+        assert str(raised.value).endswith("(HTTP 400)")
+    assert "private-uri" not in "".join(traceback.format_exception(raised.value))
+
+
+def test_download_failure_logs_the_status_without_the_response(caplog):
+    def export(**kwargs):
+        return _FakeRequest(error=_HttpError(400, "private-response"))
+
+    service = SimpleNamespace(files=lambda: SimpleNamespace(export=export))
+    assert _REAL_EXTRACT(service, "file", DOC_MIME, "name") is None
+    assert "HTTP 400" in caplog.text
+    assert "private-response" not in caplog.text
 
 
 def test_the_host_check_runs_before_each_drive_request():
@@ -1196,6 +1213,7 @@ def test_a_changed_scope_lists_everything_again_instead_of_resuming_the_cursor(m
 
 
 def test_rate_limit_on_the_listing_is_a_cut(monkeypatch):
+    monkeypatch.setattr(gd_source, "API_RETRIES", 0)
     service, _, failing = _service_failing_listing_after(0, 429)
     monkeypatch.setattr(_FakeFilesResource, "list", failing)
     stats = {}

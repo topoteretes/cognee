@@ -23,6 +23,15 @@ class GoogleAuthError(RuntimeError):
         self.code = code
         super().__init__(f"Google {operation} failed: {code}")
 
+    @property
+    def retryable(self) -> bool:
+        return self.code.startswith("http_5") or self.code in {
+            "http_408",
+            "http_429",
+            "temporarily_unavailable",
+            "server_error",
+        }
+
 
 async def _token_request(operation: str, payload: dict[str, str]) -> dict[str, Any]:
     async with (
@@ -38,6 +47,10 @@ async def _token_request(operation: str, payload: dict[str, str]) -> dict[str, A
             # Preserve a stable error without exposing response bodies or tokens.
             raise GoogleAuthError(operation, f"http_{status}") from None
 
+    # A gateway can return JSON containing its own error message. Only an
+    # OAuth refusal can establish that a grant is no longer valid.
+    if status >= 500 or status in (408, 429):
+        raise GoogleAuthError(operation, f"http_{status}") from None
     error = body.get("error")
     if error or status != 200:
         raise GoogleAuthError(operation, str(error) if error else f"http_{status}")
@@ -102,6 +115,8 @@ async def _authorized_get(
             allow_redirects=False,
         ) as response,
     ):
+        if response.status == 401:
+            raise GoogleAuthError(operation, "http_401")
         if response.status != 200:
             raise RuntimeError(f"Google {operation} failed: HTTP {response.status}")
         return await response.json()

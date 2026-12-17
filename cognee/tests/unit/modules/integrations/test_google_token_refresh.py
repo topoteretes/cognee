@@ -231,6 +231,11 @@ def test_401_without_refresh_material_stops_as_auth_instead_of_skipping_files(
     assert "page_token" not in state
 
 
+def _stored_ids(pipeline, table):
+    with pipeline.sql_client() as sql:
+        return sql.execute_sql(f'SELECT id FROM "{table}" ORDER BY id')
+
+
 def test_auth_cut_and_resume_preserve_rows_through_a_real_dlt_pipeline(
     monkeypatch, google_client, tmp_path
 ):
@@ -259,8 +264,7 @@ def test_auth_cut_and_resume_preserve_rows_through_a_real_dlt_pipeline(
     )
     pipeline.run(first)
     assert first.cognee_sync_stats["failed_auth"] == 1
-    with pipeline.sql_client() as sql:
-        assert sql.execute_sql("SELECT id FROM folder_rows") == [("f0",)]
+    assert _stored_ids(pipeline, "folder_rows") == [("f0",)]
 
     monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args, **kwargs: iter(_files()))
 
@@ -278,12 +282,7 @@ def test_auth_cut_and_resume_preserve_rows_through_a_real_dlt_pipeline(
     assert second.cognee_sync_stats["unchanged"] == 1
     assert second.cognee_sync_stats["failed"] == 0
     assert requests == ["Bearer old-token", "Bearer resumed-token", "Bearer resumed-token"]
-    with pipeline.sql_client() as sql:
-        assert sql.execute_sql("SELECT id FROM folder_rows ORDER BY id") == [
-            ("f0",),
-            ("f1",),
-            ("f2",),
-        ]
+    assert _stored_ids(pipeline, "folder_rows") == [("f0",), ("f1",), ("f2",)]
 
     # The interrupted listing did not advance the cursor; the completed retry did.
     assert start.call_count == 2
@@ -293,3 +292,146 @@ def test_auth_cut_and_resume_preserve_rows_through_a_real_dlt_pipeline(
     assert start.call_count == 2
     assert changes.call_args.args[1] == "start-cursor"
     assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("invalid_grant", "reconnect"),
+        ("http_503", "provider_unavailable"),
+        ("timeout", "provider_unavailable"),
+        ("disconnect", "connection_changed"),
+    ],
+)
+async def test_failed_renewal_through_sdk_and_dlt(
+    credential_db, google_client, tmp_path, monkeypatch, failure, reason
+):
+    """The actual OAuth store, worker checkpoint and DLT must agree on what was committed."""
+    import asyncio
+    from importlib import import_module
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    import dlt
+
+    from cognee.modules.integrations import credentials as store
+    from cognee.modules.integrations.google import oauth_integration as oauth
+    from cognee.modules.integrations.google_drive import client
+    from cognee.modules.integrations.google_drive.sync import sync_drive
+
+    clock, _ = google_client
+    clock.now = datetime.now(timezone.utc).replace(tzinfo=None)
+    credential = await store.upsert_credential(
+        provider="google_drive",
+        provider_account_id="account",
+        user_id=uuid4(),
+        token_payload={"access_token": "old-token", "refresh_token": "refresh"},
+        token_expires_at=_expiry(clock),
+        provider_metadata={"selected_folder_ids": ["folder"]},
+    )
+
+    async def refresh(*args, **kwargs):
+        if failure == "timeout":
+            raise TimeoutError("private response")
+        if failure == "disconnect":
+            await store.revoke_credential_by_account(
+                "google_drive", "account", revoked_by=store.REVOKED_BY_OWNER
+            )
+        raise oauth.client.GoogleAuthError(
+            "token refresh", "invalid_grant" if failure == "disconnect" else failure
+        )
+
+    def listing(*args, **kwargs):
+        yield _files()[0]
+        clock.now += timedelta(hours=2)
+        yield from _files()[1:]
+
+    monkeypatch.setenv("GOOGLE_DRIVE_MAX_WORKERS", "1")
+    monkeypatch.setattr(oauth, "require", lambda *args: "test")
+    monkeypatch.setattr(oauth.client, "refresh_access_token", refresh)
+    monkeypatch.setattr(client, "list_drives", AsyncMock(return_value={}))
+    monkeypatch.setattr(drive, "_list_files_in_scope", listing)
+    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args, **kwargs: "cursor")
+    monkeypatch.setattr("cognee.modules.users.methods.get_user", AsyncMock())
+    retire = AsyncMock()
+    monkeypatch.setattr(ingestion, "retire_resources", retire)
+    pipeline = dlt.pipeline(
+        pipeline_name="drive_sdk",
+        dataset_name="drive",
+        destination=dlt.destinations.sqlalchemy(f"sqlite:///{tmp_path / 'drive.db'}"),
+        pipelines_dir=str(tmp_path / "pipes"),
+    )
+    stored = []
+
+    async def remember(source, **kwargs):
+        await asyncio.to_thread(pipeline.run, source)
+        stored.extend(_stored_ids(pipeline, source.name))
+        return SimpleNamespace(status="completed")
+
+    monkeypatch.setattr(import_module("cognee.api.v1.remember.remember"), "remember", remember)
+    record = AsyncMock(wraps=store.record_sync_result)
+    monkeypatch.setattr(store, "record_sync_result", record)
+    await sync_drive(credential)
+    current = await store.get_credential_by_account("google_drive", "account")
+    assert current is not None
+    retire.assert_not_awaited()
+    if failure == "disconnect":
+        assert current.revoked_by == store.REVOKED_BY_OWNER
+        assert stored == []
+        return
+    assert stored == [("f0",)]
+    resources = pipeline.state["sources"][pipeline.default_schema_name]["resources"]
+    (state,) = resources.values()
+    assert "page_token" not in state
+    assert state["versions"] == {"f0": "v1"}
+    assert current.status == ("revoked" if failure == "invalid_grant" else "active")
+    assert record.await_args is not None
+    counts = record.await_args.kwargs["counts"]
+    assert counts["failed"] == counts["failed_auth"] == 1
+    assert ingestion.failure_reason(counts) == reason
+
+
+def test_revocation_between_fetch_and_publish_remembers_only_the_approved_row(
+    google_client, monkeypatch, tmp_path
+):
+    import dlt
+
+    revoked = False
+
+    def check_active():
+        if revoked:
+            raise drive.DriveAuthError("provider revoked")
+
+    def listing(*args, **kwargs):
+        nonlocal revoked
+        yield _files()[0]
+        # Another worker lost the grant while the next file was in flight.
+        revoked = True
+        yield _files()[1]
+
+    monkeypatch.setattr(drive, "_list_files_in_scope", listing)
+    monkeypatch.setattr(drive, "_get_start_page_token", lambda *args, **kwargs: "cursor")
+    pipeline = dlt.pipeline(
+        pipeline_name="drive_revocation",
+        dataset_name="drive",
+        destination=dlt.destinations.sqlalchemy(f"sqlite:///{tmp_path / 'drive.db'}"),
+        pipelines_dir=str(tmp_path / "pipes"),
+    )
+
+    def source():
+        return drive.google_drive_source(
+            folder_id="folder",
+            resource_name="folder_rows",
+            service=ingestion.build_service("google_drive", "token"),
+            check_active=check_active,
+        )
+
+    first = source()
+    pipeline.run(first)
+    assert _stored_ids(pipeline, first.name) == [("f0",)]
+    assert first.cognee_sync_stats["failed_auth"] == 1
+    revoked = False
+    monkeypatch.setattr(drive, "_list_files_in_scope", lambda *args, **kwargs: iter(()))
+    pipeline.run(source())
+    assert _stored_ids(pipeline, first.name) == []

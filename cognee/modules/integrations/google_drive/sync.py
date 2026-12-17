@@ -6,7 +6,11 @@ connector owns listing, document extraction, cursors and delete tombstones.
 
 import asyncio
 
+import aiohttp
+
 from cognee.modules.integrations import ingestion
+from cognee.modules.integrations.credentials import ProviderCredentialRevokedError
+from cognee.modules.integrations.google.client import GoogleAuthError
 from cognee.modules.integrations.google_drive import client
 from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
 from cognee.shared.logging_utils import get_logger
@@ -16,10 +20,17 @@ logger = get_logger("google_drive_sync")
 GOOGLE_DRIVE_DATASET_PREFIX = "google_drive"
 SYNC_STATUS_OK = "ok"
 SYNC_STATUS_DEGRADED = "degraded"
+_NETWORK_ERRORS = (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, ConnectionError)
 
 
 def _dataset_name(credential: IntegrationCredential) -> str:
     return ingestion.dataset_name_for_credential(GOOGLE_DRIVE_DATASET_PREFIX, credential)
+
+
+def _unavailable(error: BaseException) -> bool:
+    return isinstance(error, _NETWORK_ERRORS) or (
+        isinstance(error, GoogleAuthError) and error.retryable
+    )
 
 
 def _classify_error(error: BaseException) -> str:
@@ -46,7 +57,7 @@ async def _sync_source(
     credential: IntegrationCredential, counts: dict[str, int]
 ) -> tuple[str, dict[str, int]]:
     from cognee.modules.integrations.google_drive.adapter import access_token_and_expiry
-    from cognee.tasks.ingestion.connectors.google_drive import TokenRenewalError
+    from cognee.tasks.ingestion.connectors.google_drive import DriveAuthError, TokenRenewalError
 
     selected = (credential.provider_metadata or {}).get("selected_folder_ids")
     if selected == []:
@@ -64,41 +75,47 @@ async def _sync_source(
     # The token, its expiry and the stored ciphertext it came from, read from one row and
     # swapped as one. Shared by every worker client, so one built after a renewal starts with
     # the new token.
-    live = {"grant": await access_token_and_expiry(credential)}
-    access_token = live["grant"][0]
+    try:
+        grant = await access_token_and_expiry(credential)
+    except (GoogleAuthError, *_NETWORK_ERRORS) as error:
+        counts["failed_auth"] = 1
+        if _unavailable(error):
+            counts["retryable_auth"] = 1
+        raise
     loop = asyncio.get_running_loop()
 
     async def renew(stale_token):
-        token, _expires_at, ciphertext = live["grant"]
+        nonlocal grant
+        token, _expires_at, ciphertext = grant
         # The current token was refused or expired: renew it even if its stored expiry says it
         # is still valid. An older one was already replaced; the current row is the answer.
         # The per-account lock in ``refreshed_credential`` makes workers that hit it together
         # renew once.
         rejected = ciphertext if stale_token == token else None
-        grant = await access_token_and_expiry(credential, rejected_ciphertext=rejected)
-        if grant[1] is None:
+        renewed = await access_token_and_expiry(credential, rejected_ciphertext=rejected)
+        if renewed[1] is None:
             raise TokenRenewalError("Google Drive token renewal returned no expiry")
-        live["grant"] = grant
+        grant = renewed
+        return renewed[0], renewed[1]
 
     def refresh_access_token(stale_token):
         # No timeout, as in ``extraction_checkpoint``: the renewal is one database read and
         # one Google call (bounded by its own timeout), so a stuck database is what would
         # hold this thread, and the sync cannot proceed without that database anyway.
-        # Any failure is an auth cut for this folder, not a per-file extraction failure; a
-        # disconnected connection then stops the sync at the next folder's
-        # require_active_credential. A cancelled renewal (the loop shutting down) is one too.
         try:
-            asyncio.run_coroutine_threadsafe(renew(stale_token), loop).result()
+            return asyncio.run_coroutine_threadsafe(renew(stale_token), loop).result()
         except (Exception, asyncio.CancelledError) as error:
+            if isinstance(error, TokenRenewalError):
+                raise
             # The class only: the message may carry token material.
             logger.warning("Google Drive token renewal failed (%s)", type(error).__name__)
-            raise TokenRenewalError("Google Drive token renewal failed") from error
-        token, expires_at, _ciphertext = live["grant"]
-        return token, expires_at
+            raise TokenRenewalError(
+                "Google Drive token renewal failed", retryable=_unavailable(error)
+            ) from None
 
     def service_factory():
         # Without a known expiry the client cannot renew; it serves its token until it ends.
-        token, expires_at, _ciphertext = live["grant"]
+        token, expires_at, _ciphertext = grant
         renewable = expires_at is not None
         return ingestion.build_service(
             "google_drive",
@@ -107,13 +124,27 @@ async def _sync_source(
             refresh_access_token=refresh_access_token if renewable else None,
         )
 
-    service = service_factory()
+    async def drive_page(page_token):
+        token, expires_at, _ = grant
+        try:
+            return await client.list_drives(token, page_token)
+        except GoogleAuthError as error:
+            if error.code != "http_401" or expires_at is None:
+                raise
+        # Replay just the rejected page. A second refusal must stop discovery,
+        # since an incomplete list cannot determine which resources to retire.
+        token, _ = await renew(token)
+        return await client.list_drives(token, page_token)
+
     shared_drive_ids: set[str] = set()
     page_token = None
     while True:
         await ingestion.require_active_credential(credential)
-        # The first token: this loop ends before any file is read, so it never outlives it.
-        page = await client.list_drives(access_token, page_token)
+        try:
+            page = await drive_page(page_token)
+        except (GoogleAuthError, *_NETWORK_ERRORS) as error:
+            counts["failed_unavailable" if _unavailable(error) else "failed_auth"] = 1
+            raise
         shared_drive_ids.update(
             str(drive["id"]) for drive in page.get("drives", []) or [] if drive.get("id")
         )
@@ -121,14 +152,23 @@ async def _sync_source(
         if not page_token:
             break
     folder_ids = list(dict.fromkeys(selected or ["root", *sorted(shared_drive_ids)]))
+    service = service_factory()
 
     def make_source(folder_id: str, resource_name: str, check_active):
+        def checkpoint():
+            try:
+                check_active()
+            except ProviderCredentialRevokedError:
+                # Only a provider rejection can finish a partial batch. An owner
+                # disconnect or a changed owner still aborts the entire load.
+                raise DriveAuthError("Google Drive access was revoked") from None
+
         source_kwargs = {
             "folder_id": folder_id,
             "resource_name": resource_name,
             "service": service,
             "service_factory": service_factory,
-            "check_active": check_active,
+            "check_active": checkpoint,
         }
         if folder_id in shared_drive_ids:
             source_kwargs["shared_drive_id"] = folder_id

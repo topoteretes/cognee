@@ -10,6 +10,7 @@ from uuid import UUID
 
 import pytest
 
+from cognee.modules.integrations.google.client import GoogleAuthError
 from cognee.modules.integrations.google_drive import sync as sync_module
 from cognee.modules.integrations.google_drive.sync import sync_drive
 
@@ -92,6 +93,8 @@ def sync_mocks():
             record=AsyncMock(),
             row=CredentialRow(),
             drives=AsyncMock(return_value={"drives": []}),
+            build=Mock(return_value="service"),
+            retire=AsyncMock(),
         )
         for patcher in (
             patch.object(
@@ -99,9 +102,9 @@ def sync_mocks():
                 "require_active_credential",
                 AsyncMock(side_effect=lambda credential: credential),
             ),
-            patch.object(sync_module.ingestion, "retire_resources", AsyncMock()),
+            patch.object(sync_module.ingestion, "retire_resources", mocks.retire),
             patch.object(sync_module.ingestion, "source_factory", return_value=mocks.source),
-            patch.object(sync_module.ingestion, "build_service", return_value="service"),
+            patch.object(sync_module.ingestion, "build_service", mocks.build),
             patch.object(sync_module.client, "list_drives", mocks.drives),
             patch.object(oauth_integration, "require_active_credential", mocks.row.read),
             patch.object(
@@ -317,6 +320,19 @@ async def test_a_client_that_used_an_older_token_gets_the_current_one_without_a_
 
 
 @pytest.mark.asyncio
+async def test_temporary_failure_before_discovery_does_not_require_reconnect(sync_mocks):
+    sync_mocks.row.expires_at = datetime.now(timezone.utc)
+    sync_mocks.row.refresh_error = GoogleAuthError("token refresh", "http_503")
+    with pytest.raises(GoogleAuthError):
+        await sync_drive(make_credential())
+    counts = sync_mocks.record.await_args.kwargs["counts"]
+    assert counts["failed_auth"] == 1
+    assert sync_module.ingestion.failure_reason(counts) == "provider_unavailable"
+    sync_mocks.drives.assert_not_awaited()
+    sync_mocks.retire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_unscoped_sync_includes_shared_drives_across_pages(sync_mocks):
     sync_mocks.drives.side_effect = [
         {"drives": [{"id": "shared-1"}], "nextPageToken": "next"},
@@ -331,6 +347,36 @@ async def test_unscoped_sync_includes_shared_drives_across_pages(sync_mocks):
     assert "shared_drive_id" not in sync_mocks.source.call_args_list[0].kwargs
     assert sync_mocks.source.call_args_list[1].kwargs["shared_drive_id"] == "shared-1"
     sync_mocks.drives.assert_awaited_with("token", "next")
+
+
+@pytest.mark.asyncio
+async def test_shared_drive_401_retries_the_same_page_and_updates_the_file_client(sync_mocks):
+    sync_mocks.drives.side_effect = [
+        {"nextPageToken": "next"},
+        GoogleAuthError("shared-drive listing", "http_401"),
+        {"drives": [{"id": "shared"}]},
+    ]
+    await sync_drive(make_credential(selected_folder_ids=["shared"]))
+    assert [request.args for request in sync_mocks.drives.await_args_list] == [
+        ("token", None),
+        ("token", "next"),
+        ("renewed-token", "next"),
+    ]
+    assert sync_mocks.row.refreshes == 1
+    assert sync_mocks.build.call_args.args[1] == "renewed-token"
+    assert sync_mocks.source.call_args.kwargs["shared_drive_id"] == "shared"
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_replacement_stops_shared_drive_discovery(sync_mocks):
+    sync_mocks.drives.side_effect = GoogleAuthError("shared-drive listing", "http_401")
+    with pytest.raises(GoogleAuthError):
+        await sync_drive(make_credential())
+    assert sync_mocks.drives.await_count == 2
+    assert sync_mocks.row.refreshes == 1
+    assert sync_mocks.record.await_args.kwargs["counts"]["failed_auth"] == 1
+    sync_mocks.remember.assert_not_awaited()
+    sync_mocks.retire.assert_not_awaited()
 
 
 @pytest.mark.asyncio

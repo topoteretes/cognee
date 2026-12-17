@@ -63,8 +63,9 @@ required on the client too, and a callback without it is a `ValueError`. Google'
 transport invokes it during requests once the token has expired, or when Drive answers
 401 (a host that returns the same token then ends the run as an auth failure).
 The host keeps refresh secrets and checks that the connection is still authorized.
-The callback raises `TokenRenewalError` if it cannot supply a token; the host should
-convert every renewal failure to it, since any other exception fails the file being read.
+The callback raises `TokenRenewalError` if it cannot supply a token. Pass
+`retryable=True` for temporary failures such as a timeout or HTTP 503. Other exception
+types fail the individual file being read.
 
 ```python
 from cognee.tasks.ingestion.connectors.google_drive import build_drive_service_from_access_token
@@ -86,8 +87,10 @@ source = google_drive_source(
 ```
 
 Worker clients call the same callback, so the host must serialize renewal and share the
-replacement token. If renewal fails, the source reports an auth failure and preserves
-its progress for a later sync. A token without a callback cannot renew during ingestion.
+replacement token. A token without a callback cannot renew during ingestion.
+The built-in SDK sync also renews a rejected token during shared drive discovery and
+repeats the rejected page once. A second rejection stops discovery before any folder
+is ingested or retired.
 
 ## Upgrading format support
 
@@ -211,7 +214,8 @@ per file on every full scan:
 | `skipped_empty_content` | the extracted text is empty | no |
 | `skipped_too_large` | over the `max_file_size_mb` you set | no |
 | `failed_rate_limit` | Drive kept answering 429 or a rate-limit 403 after the retries; the run stopped and resumes | yes |
-| `failed_auth` | the token was refused (401) or Google credential renewal failed after the run had produced rows; the run stopped and resumes | yes |
+| `failed_auth` | Drive refused the token or credential renewal failed. The run stopped and can resume. | yes |
+| `retryable_auth` | How many of the `failed_auth` interruptions came from a temporary renewal failure | already counted |
 | `failed_unreadable` | a PDF that downloaded but that pypdf cannot read: password protected, corrupt, or a feature pypdf lacks. The same bytes give the same answer, so it is reported and the cursor still moves. Only memory, the disk and a missing `cryptography` package are treated as passing | yes |
 | `failed_loader_unavailable` | an Office or document file and no loader installed (install `cognee[docling]`), or a legacy `.doc`, `.xls` or `.ppt` and no LibreOffice (on PATH or in `/Applications` on macOS) | yes |
 | `failed_export_too_large` | a Google Doc or Sheet over Google's export limit (about 10 MB) | yes |
@@ -220,8 +224,11 @@ per file on every full scan:
 A run that hits a rate limit or an expired token stops cleanly instead of raising: the rows it
 fetched are kept (by their `modifiedTime`), nothing is reconciled as absent from the incomplete
 listing, the Changes cursor stays, and the next run goes on from there. A refused token before
-the run produced anything raises a `DriveAuthError`, which the sync reports as `failed_auth`, so
-the connection can be reconnected.
+the run produced anything raises a `DriveAuthError`. When all authentication failures
+were temporary, `failure_reason` reports `provider_unavailable`. A refused grant requires
+reconnecting. If Google revokes access during extraction, the SDK stops and keeps only
+rows that already passed the authorization check. An owner disconnect or change of
+ownership aborts the pending load.
 
 A transient failure (`failed_content_extraction`: a download or loader failure that may pass) keeps the Changes cursor where it was; the next
 run fetches only the failed and the changed files. `failed_export_too_large` and

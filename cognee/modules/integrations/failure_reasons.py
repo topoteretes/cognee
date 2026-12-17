@@ -108,6 +108,11 @@ def failure_reason(counts: Mapping[str, int]) -> FailureReason | None:
     string, raises ``TypeError`` where it is read.
     """
     keys = [key for key, value in counts.items() if key.startswith("failed_") and value > 0]
+    # A failed renewal still counts as failed_auth. Only ask for a reconnect
+    # when at least one of the failed grants was actually refused.
+    if "failed_auth" in keys and counts.get("retryable_auth") == counts["failed_auth"]:
+        keys.remove("failed_auth")
+        keys.append("failed_unavailable")
     unlisted = sorted(key for key in keys if key not in _REASON_BY_KEY)
     if unlisted:
         logger.warning("No failure reason row for %s; read as internal", unlisted)

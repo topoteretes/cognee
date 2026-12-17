@@ -143,6 +143,15 @@ async def test_a_file_landing_exactly_on_the_ceiling_with_more_behind_it_is_logg
 
 
 @pytest.mark.asyncio
+async def test_shared_drive_listing_exposes_a_typed_401_for_renewal():
+    with _patched(0, 1, status=401), pytest.raises(client.GoogleAuthError) as error:
+        await client.list_drives("secret-token", "private-page")
+    assert error.value.code == "http_401"
+    assert "secret-token" not in str(error.value)
+    assert "private-page" not in str(error.value)
+
+
+@pytest.mark.asyncio
 async def test_shared_drive_listing_uses_only_fields_in_the_drive_resource():
     from unittest.mock import AsyncMock
 
