@@ -60,6 +60,22 @@ async def test_status_resolves_the_name_and_reads_status_through_the_sdk(direct_
 
 
 @pytest.mark.asyncio
+async def test_duplicate_names_require_a_readable_id(direct_client):
+    sdk = direct_client.sdk
+    sdk.list_datasets.return_value.insert(
+        0, SimpleNamespace(id=uuid4(), name="project", created_at=None)
+    )
+    result = await server.cognify_status(dataset_name="project")
+    assert "dataset_id" in result[0].text
+    invisible = await server.cognify_status(dataset_id=str(uuid4()))
+    assert "not found" in invisible[0].text
+    sdk.get_status.assert_not_awaited()
+
+    await server.cognify_status(dataset_id=str(direct_client.dataset_id), dataset_name="project")
+    sdk.get_status.assert_awaited_once_with([direct_client.dataset_id], ["cognify_pipeline"])
+
+
+@pytest.mark.asyncio
 async def test_status_reports_each_requested_pipeline(direct_client):
     result = await server.cognify_status(
         dataset_name="project", pipelines=["add_pipeline", "cognify_pipeline"]

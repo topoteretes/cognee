@@ -542,6 +542,19 @@ The MCP server exposes twelve tools. Seven are pinned in `tools/list` (the memor
 - **get_session**: Read a session's latest turns with their `qa_id`s and ratings. Unadvertised by default
 - **list_datasets**: List the datasets the caller can read, with names and ids. Unadvertised by default
 
+### Shared datasets
+
+Use the UUID from `list_datasets` to target a dataset shared with you. Two users can each own a dataset called `notes`. A name filter such as `datasets="notes"` searches your own copy. A write by name can create a new dataset under your account.
+
+```python
+list_datasets()
+shared = "11111111-1111-4111-8111-111111111111"  # Replace with the returned UUID
+recall(query="When is the release?", dataset_ids=shared)
+remember(data="The release is on Friday.", dataset_id=shared)  # Requires write access
+```
+
+`recall` and `code_search` accept one or more UUIDs as a comma-separated string in `dataset_ids`. Omit both dataset filters to let Cognee search all datasets you can read. Use a single `dataset_id` for `remember`, `remember_turn`, `cognify_status`, `improve` and `forget`. An ID takes precedence over a name. Cognee checks permissions for each operation.
+
 ### Sessions (the Claude Code plugin's memory loop)
 
 The [Cognee Claude Code plugin](https://github.com/topoteretes/cognee-integrations/tree/main/integrations/claude-code) keeps one session per coding session: it stores every turn and runs `improve` over the session, so the conversation becomes permanent graph memory. The session tools give any MCP client the same loop for question/answer turns, over the same API (`POST /api/v1/remember/entry`, `/api/v1/sessions`, `POST /api/v1/improve`). The plugin also captures every tool call as a trace step; there is no MCP tool for that.
@@ -691,7 +704,7 @@ So: **write descriptions in the words an agent would use, including both singula
 
 By default, each MCP client gets its own auto-named dataset (e.g. Cursor → `cursor_vscode_memory`, Claude Code → `claude_code_memory`) so different agents don't share memory unintentionally. The dataset is created on demand the first time a client writes to it.
 
-`remember`, `remember_turn`, `cognify_status` and `improve` route to the agent-scoped dataset when `dataset_name` is omitted (the internal `cognify` helper, which is not exposed as a tool, does the same). Pass `dataset_name` explicitly to override (e.g. `dataset_name="main_dataset"` still works).
+`remember`, `remember_turn`, `cognify_status` and `improve` use the agent-scoped default when neither `dataset_name` nor `dataset_id` is supplied and no session determines the dataset. Pass `dataset_name` for a dataset you own or `dataset_id` for a [shared dataset](#shared-datasets).
 
 To disable agent scoping and have all clients share `main_dataset` as the default, set in `.env`:
 

@@ -54,7 +54,12 @@ async def test_code_search_schema_is_available_in_default_mode():
 
     schema = tools["code_search"].inputSchema
     properties = schema["properties"]
-    assert {"operation", "arguments", "datasets", "query", "top_k"} <= set(properties)
+    assert {"operation", "arguments", "datasets", "dataset_ids", "query", "top_k"} <= set(
+        properties
+    )
+    assert "dataset_ids" in tools["recall"].inputSchema["properties"]
+    for name in ("remember", "remember_turn"):
+        assert "dataset_id" in tools[name].inputSchema["properties"]
     assert set(properties["operation"]["enum"]) == {
         "query_facts",
         "explore",

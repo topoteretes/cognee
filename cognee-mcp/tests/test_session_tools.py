@@ -314,8 +314,22 @@ async def test_remember_turn_adds_to_a_bound_session_in_its_own_dataset(fake):
 
     write = fake.call("remember_turn")
     assert write["dataset_id"] == OTHER_DATASET_ID
-    assert write["dataset_name"] == "cursor_memory"  # ignored server-side next to the id
+    assert write["dataset_name"] is None
     assert text_of(result).startswith("Stored the turn")
+
+
+@pytest.mark.asyncio
+async def test_remember_turn_uses_shared_uuid_and_refuses_to_move_a_session(fake):
+    args = {"session_id": "s", "question": "q", "answer": "a"}
+    await server.remember_turn(**args, dataset_id=OTHER_DATASET_ID, dataset_name="cursor_memory")
+    assert fake.call("remember_turn")["dataset_id"] == OTHER_DATASET_ID
+    assert fake.call("remember_turn")["dataset_name"] is None
+
+    fake.calls.clear()
+    fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
+    result = await server.remember_turn(**args, dataset_id=DATASET_ID)
+    assert "belongs to dataset" in text_of(result)
+    assert "remember_turn" not in fake.names()
 
 
 @pytest.mark.asyncio
@@ -834,6 +848,7 @@ async def test_api_remember_turn_posts_a_qa_entry():
         "session_id": "s",
     }
     assert body(requests[1])["dataset_id"] == DATASET_ID
+    assert "dataset_name" not in body(requests[1])
     assert result == {
         "status": "session_stored",
         "qa_id": QA_ID,
@@ -1198,6 +1213,7 @@ async def test_local_remember_turn_remembers_a_qa_entry(no_serve):
     assert (entry.question, entry.answer, entry.context, entry.node_set) == ("q", "a", "", ["p"])
     assert first.kwargs == {"dataset_name": "ds", "session_id": "s"}
     assert second.kwargs["dataset_id"] == UUID(DATASET_ID)
+    assert "dataset_name" not in second.kwargs
     assert result["qa_id"] == QA_ID and result["dataset_id"] == DATASET_ID
 
 

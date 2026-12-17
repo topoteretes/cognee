@@ -394,6 +394,11 @@ async def health_check(request):
 # ---------------------------------------------------------------------------
 
 
+def _invalid_dataset_id(field: str = "dataset_id") -> list[types.TextContent]:
+    text = f"Error: invalid UUID for {field}. Use a dataset ID from list_datasets."
+    return [types.TextContent(type="text", text=text)]
+
+
 @registry.tool(tags={DEFAULT_TAG, MEMORY_TAG})
 async def remember(
     data: str | None = None,
@@ -406,6 +411,7 @@ async def remember(
     ontology_key: str | list[str] | None = None,
     self_improvement: bool = True,
     node_set: list[str] | None = None,
+    dataset_id: str | None = None,
 ) -> list:
     """Store data in memory.
 
@@ -435,9 +441,12 @@ async def remember(
     content_base64 : str, optional
         Base64-encoded file content to ingest. Requires filename.
     dataset_name : str, optional
-        Target dataset name. Defaults to the current MCP client's
+        Name of a dataset you own or want to create. Defaults to the current MCP client's
         agent-scoped dataset (e.g. "cursor_vscode_memory"), or
         "main_dataset" if no client identity is detected.
+    dataset_id : str, optional
+        UUID from list_datasets. Use this for a shared dataset on which you
+        have write permission. Takes precedence over dataset_name.
     session_id : str, optional
         Session ID. Stores in cache; direct mode may also bridge to the graph
         unless self_improvement is False.
@@ -504,7 +513,16 @@ async def remember(
                 )
             ]
 
-    dataset_name = dataset_name or _agent_scoped_default_dataset()
+    if dataset_id is not None:
+        try:
+            parsed_id = UUID(dataset_id.strip())
+        except ValueError:
+            return _invalid_dataset_id()
+        target = {"dataset_name": None, "dataset_id": parsed_id}
+        dataset_label = str(parsed_id)
+    else:
+        dataset_label = dataset_name or _agent_scoped_default_dataset()
+        target = {"dataset_name": dataset_label}
 
     # Permanent-memory ingestion runs add + cognify (+ improve), which routinely
     # outruns an MCP host's per-request deadline — the same constraint the
@@ -519,22 +537,22 @@ async def remember(
             try:
                 await cognee_client.remember(**kwargs)
             except Exception as e:
-                _record_task_error(dataset_name, str(e))
-                logger.exception(f"Background remember task failed for dataset '{dataset_name}'")
+                _record_task_error(dataset_label, str(e))
+                logger.exception(f"Background remember task failed for dataset '{dataset_label}'")
 
         _track_background(
             remember_task_wrapper(
                 data=data,
                 filename=filename,
                 content_base64=content_base64,
-                dataset_name=dataset_name,
+                **target,
                 session_id=None,
                 custom_prompt=custom_prompt,
                 ontology_key=ontology_key,
                 self_improvement=self_improvement,
                 node_set=node_set,
             ),
-            dataset=dataset_name,
+            dataset=dataset_label,
         )
         queued = f"'{filename}'" if content_base64 else "text"
         return [
@@ -542,7 +560,7 @@ async def remember(
                 type="text",
                 text=(
                     f"Background process launched due to MCP timeout limitations.\n"
-                    f"Queued {queued} for dataset '{dataset_name}'.\n"
+                    f"Queued {queued} for dataset '{dataset_label}'.\n"
                     f"Check progress with cognify_status, or the log file at: "
                     f"{get_log_file_location()}"
                 ),
@@ -555,7 +573,7 @@ async def remember(
                 data=data,
                 filename=filename,
                 content_base64=content_base64,
-                dataset_name=dataset_name,
+                **target,
                 session_id=session_id,
                 custom_prompt=custom_prompt,
                 ontology_key=ontology_key,
@@ -568,10 +586,10 @@ async def remember(
             elif content_base64:
                 text = (
                     f"Ingested '{filename}' ({len(decoded):,} bytes) into dataset "
-                    f"'{dataset_name}' (status={status})."
+                    f"'{dataset_label}' (status={status})."
                 )
             else:
-                text = f"Stored permanently in knowledge graph (dataset={dataset_name}, status={status})."
+                text = f"Stored permanently in knowledge graph (dataset={dataset_label}, status={status})."
             return [types.TextContent(type="text", text=text)]
         except Exception as e:
             error_msg = _tool_error_text("Remember failed", e)
@@ -592,10 +610,11 @@ async def recall(
     include_references: bool = False,
     only_context: bool = False,
     retriever_specific_config: dict | None = None,
+    dataset_ids: str | None = None,
 ) -> list:
     """Search memory with auto-routing and session awareness.
 
-    When session_id is provided without datasets or search_type,
+    When session_id is provided without a dataset filter or search_type,
     searches session cache first by keyword matching. Falls through
     to the permanent knowledge graph if no session results match.
 
@@ -622,8 +641,12 @@ async def recall(
         and no session_id is sent, falls back to COGNEE_MCP_RECALL_SEARCH_TYPE
         if configured on the server, else auto-routing.
     datasets : str, optional
-        Comma-separated owned dataset names to search within. When omitted,
-        the server searches memory the caller can read; no default name is added.
+        Comma-separated names of datasets you own. Omit both filters to let
+        Cognee search the memory you can read.
+    dataset_ids : str, optional
+        Comma-separated UUIDs from list_datasets. Use these for shared
+        datasets and to distinguish datasets with the same name. Takes
+        precedence over datasets.
     session_id : str, optional
         Session ID for session-first search: a stored turn that shares a word
         with the query answers it instead of the graph, and an answer written
@@ -692,7 +715,16 @@ async def recall(
     with redirect_stdout(sys.stderr):
         try:
             normalized_top_k = validate_top_k(top_k) if top_k is not None else None
-            dataset_list = parse_csv_list(datasets)
+            dataset_list = parse_csv_list(datasets) if dataset_ids is None else None
+            targets = dataset_list
+            id_kwargs = {}
+            if dataset_ids is not None:
+                try:
+                    ids = [UUID(value.strip()) for value in dataset_ids.split(",")]
+                except ValueError:
+                    return _invalid_dataset_id("dataset_ids")
+                id_kwargs["dataset_ids"] = ids
+                targets = [str(value) for value in ids]
             scope_list = parse_csv_list(scope)
             if code_query is not None and not isinstance(code_query, dict):
                 raise ValueError("code_query must be a JSON object (dict).")
@@ -716,11 +748,12 @@ async def recall(
                 include_references=include_references,
                 only_context=only_context,
                 retriever_specific_config=retriever_specific_config,
+                **id_kwargs,
             )
             empty_state = recall_marker_state(results)
             items = recall_items(results)
             queued = any(
-                not task.done() and (not dataset_list or dataset in dataset_list)
+                not task.done() and (not targets or dataset in targets)
                 for task, dataset in _background_task_datasets.items()
             )
             # An ambiguous name is answered: no indexing hint, no diagnostics.
@@ -731,7 +764,9 @@ async def recall(
                 try:
                     deadline = asyncio.get_running_loop().time() + _RECALL_STATE_TIMEOUT_SECONDS
                     empty_state = await asyncio.wait_for(
-                        cognee_client.get_recall_state(dataset_list, deadline=deadline),
+                        cognee_client.get_recall_state(
+                            dataset_list, deadline=deadline, **id_kwargs
+                        ),
                         timeout=_RECALL_STATE_TIMEOUT_SECONDS,
                     )
                 except Exception:
@@ -786,6 +821,7 @@ async def code_search(
     datasets: str | None = None,
     query: str = "",
     top_k: int = 15,
+    dataset_ids: str | None = None,
 ) -> list:
     """Search Cognee's indexed code graph with a structured operation.
 
@@ -813,7 +849,10 @@ async def code_search(
         Operation-specific structured arguments. Do not include an "operation"
         key here; select it with the operation parameter.
     datasets : str, optional
-        Comma-separated Cognee dataset names containing indexed code.
+        Comma-separated names of your own datasets containing indexed code.
+    dataset_ids : str, optional
+        Comma-separated UUIDs from list_datasets. Use these for shared
+        code datasets. Takes precedence over datasets.
     query : str
         Optional seed text, used by explore when no explicit seed is supplied
         in arguments, and the text or question for search and ask.
@@ -832,6 +871,7 @@ async def code_search(
         query=query,
         search_type="CODE",
         datasets=datasets,
+        dataset_ids=dataset_ids,
         top_k=top_k,
         scope="code",
         code_query={"operation": operation, **code_arguments},
@@ -1120,18 +1160,21 @@ def format_improve_result(result, dataset_name: str) -> str:
     description=(
         "Check the progress of background ingestion started by remember(background=True). "
         "Reports active and completed pipeline jobs for a dataset, including jobs that fail, "
-        "which a backgrounded call could not return inline."
+        "which a backgrounded call could not return inline. Pass the same dataset_id "
+        "as remember for a shared dataset."
     ),
 )
 async def cognify_status(
     dataset_name: str | None = None,
     pipelines: list[str] | None = None,
+    dataset_id: str | None = None,
 ) -> list:
     """
     Get the current status of selected pipelines.
 
     This function retrieves information about current and recently completed
-    pipeline operations in the selected dataset. When `dataset_name` is omitted
+    pipeline operations in the selected dataset. Pass a `dataset_id` from
+    `list_datasets` to select a shared dataset. When both selectors are omitted
     it defaults to the current MCP client's agent-scoped dataset (e.g.
     "cursor_vscode_memory") so each agent sees its own status.
 
@@ -1152,22 +1195,32 @@ async def cognify_status(
       In API mode, and in Cloud mode (serve URL), status is read from the
       server's `GET /api/v1/datasets/status` endpoint
     """
-    dataset_name = dataset_name or _agent_scoped_default_dataset()
+    if dataset_id is not None:
+        try:
+            dataset_id = str(UUID(dataset_id.strip()))
+        except ValueError:
+            return _invalid_dataset_id()
+    label = dataset_id or dataset_name or _agent_scoped_default_dataset()
     with redirect_stdout(sys.stderr):
         try:
-            # Resolve the name among the datasets the caller can read. Every
-            # mode does it this way: in API and Cloud (serve URL) mode there is
-            # no local database to derive the id from.
+            # Local SDK status takes raw IDs, so limit it to readable datasets too.
             datasets = await cognee_client.list_datasets()
-            dataset_id = next((d["id"] for d in datasets if d.get("name") == dataset_name), None)
-            if dataset_id is None:
+            key = "id" if dataset_id else "name"
+            matches = [str(d["id"]) for d in datasets if str(d.get(key)) == label]
+            if len(matches) > 1:
+                text = (
+                    f"Error: multiple datasets named '{label}'. Pass dataset_id from list_datasets."
+                )
+                return [types.TextContent(type="text", text=text)]
+            if not matches:
                 # A background remember creates the dataset only when it runs.
-                if dataset_name in _background_task_datasets.values():
-                    text = f"⏳ Dataset '{dataset_name}' has no status yet: its remember is queued"
+                if label in _background_task_datasets.values():
+                    text = f"⏳ Dataset '{label}' has no status yet: its remember is queued"
                 else:
-                    text = f"❌ Dataset '{dataset_name}' not found"
-                return [types.TextContent(type="text", text=_with_task_errors(text, dataset_name))]
+                    text = f"❌ Dataset '{label}' not found"
+                return [types.TextContent(type="text", text=_with_task_errors(text, label))]
 
+            dataset_id = matches[0]
             requested_pipelines = list(dict.fromkeys(pipelines or ["cognify_pipeline"]))
 
             if len(requested_pipelines) == 1:
@@ -1183,16 +1236,14 @@ async def cognify_status(
                     if str(dataset_id) in pipeline_status:
                         status[str(dataset_id)][pipeline_name] = pipeline_status[str(dataset_id)]
 
-            return [
-                types.TextContent(type="text", text=_with_task_errors(str(status), dataset_name))
-            ]
+            return [types.TextContent(type="text", text=_with_task_errors(str(status), label))]
         except NotImplementedError:
             error_msg = "❌ Pipeline status is not available in API mode"
             logger.error(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
         except Exception as e:
             # Still report background errors even if pipeline status fails
-            error_msg = _with_task_errors(f"❌ Failed to get cognify status: {e!s}", dataset_name)
+            error_msg = _with_task_errors(f"❌ Failed to get cognify status: {e!s}", label)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
 
@@ -1364,6 +1415,7 @@ async def remember_turn(
     context: str = "",
     dataset_name: str | None = None,
     node_set: list[str] | None = None,
+    dataset_id: str | None = None,
 ) -> list:
     """Store one turn of the conversation, the user's question and your answer, in a session.
 
@@ -1389,6 +1441,9 @@ async def remember_turn(
         its first write: omit dataset_name to use that dataset, or for a new
         session the current MCP client's agent-scoped dataset (e.g.
         "cursor_vscode_memory"), the same default improve uses.
+    dataset_id : str, optional
+        UUID of a writable dataset from list_datasets. Takes precedence over
+        dataset_name. An existing session must stay in its original dataset.
     node_set : list[str], optional
         Node-set names to file the session's memory under, e.g. a project.
         The first write that carries one pins it on the session; later writes
@@ -1404,6 +1459,11 @@ async def remember_turn(
             )
         ]
     session_id = session_id.strip()
+    if dataset_id is not None:
+        try:
+            dataset_id = str(UUID(dataset_id.strip()))
+        except ValueError:
+            return _invalid_dataset_id()
     with redirect_stdout(sys.stderr):
         try:
             # Looked up first, in every mode: a write only ever reaches the caller's
@@ -1413,7 +1473,13 @@ async def remember_turn(
             if refusal := _write_refusal(session, session_id, "continued"):
                 return [types.TextContent(type="text", text=f"Error: {refusal}")]
             bound = (session or {}).get("dataset_id")
-            if bound and dataset_name:
+            if bound and dataset_id and str(bound) != dataset_id:
+                text = (
+                    f"Error: session '{session_id}' belongs to dataset {bound}. "
+                    "Start a new session to use another dataset."
+                )
+                return [types.TextContent(type="text", text=text)]
+            if bound and not dataset_id and dataset_name:
                 # Read strictly: a failed read fails the call, and a dataset whose
                 # name cannot be confirmed is refused, never written to unchecked.
                 datasets = await cognee_client.list_datasets()
@@ -1426,13 +1492,14 @@ async def remember_turn(
                         "a new session for the other dataset."
                     )
                     return [types.TextContent(type="text", text=text)]
+            target_id = dataset_id or (str(bound) if bound else None)
             result = await cognee_client.remember_turn(
                 session_id=session_id,
                 question=question,
                 answer=answer,
                 context=context or "",
-                dataset_name=dataset_name or _agent_scoped_default_dataset(),
-                dataset_id=str(bound) if bound else None,
+                dataset_name=None if target_id else dataset_name or _agent_scoped_default_dataset(),
+                dataset_id=target_id,
                 node_set=node_set,
             )
         except Exception as e:
@@ -1444,9 +1511,11 @@ async def remember_turn(
     if result.get("status") == "errored" or not qa_id:
         reason = result.get("error") or "the server returned no qa_id"
         return [types.TextContent(type="text", text=f"Error: Remember turn failed: {reason}")]
-    dataset = result.get("dataset_name") or dataset_name or _agent_scoped_default_dataset()
+    dataset = result.get("dataset_name")
+    if not dataset and not target_id:
+        dataset = dataset_name or _agent_scoped_default_dataset()
     text = (
-        f"Stored the turn in session '{session_id}' (dataset '{dataset}', qa_id={qa_id}). "
+        f"Stored the turn in session '{session_id}' (dataset '{dataset or target_id}', qa_id={qa_id}). "
         f"If the user rates this answer: add_feedback(session_id='{session_id}', "
         f"qa_id='{qa_id}', score=1-5, comment=...)." + _unlisted_hint("add_feedback")
     )
@@ -1459,7 +1528,7 @@ async def remember_turn(
                     "session_id": session_id,
                     "qa_id": qa_id,
                     "dataset_name": dataset,
-                    "dataset_id": result.get("dataset_id"),
+                    "dataset_id": result.get("dataset_id") or target_id,
                 }
             },
         )
@@ -1653,9 +1722,9 @@ async def get_session(session_id: str, last_n: int = 10) -> list:
 async def list_datasets() -> list:
     """List your datasets: the datasets you can read, with their names and ids.
 
-    Dataset names go to recall's datasets filter and to the dataset_name of
-    remember, remember_turn and improve; ids go to improve's and forget's
-    dataset_id (needed for a dataset shared with you).
+    Use the IDs for shared datasets. Pass dataset_ids to recall or code_search
+    and dataset_id to remember, remember_turn, cognify_status, improve or
+    forget. Use names for your own datasets.
     """
     with redirect_stdout(sys.stderr):
         try:
