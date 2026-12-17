@@ -971,6 +971,7 @@ DOCUMENT_MAPPING_VERSION = 1
 # The columns a read through a table source's row state adds to each row (``dlt_row_state``).
 _ROW_KEY_COLUMN = "_cognee_row_key"
 _DETECTION_HASH_COLUMN = "_cognee_detection_hash"
+_FK_TARGET_KEY_PREFIX = "_cognee_fk_"
 _DLT_LOAD_ID_COLUMN = "_dlt_load_id"
 
 
@@ -1262,6 +1263,11 @@ async def _read_single_table(
         row_dict = {k: v for k, v in row.items() if not _is_dlt_column(k)}
         row_key = row_dict.pop(_ROW_KEY_COLUMN, None)
         detection_hash = row_dict.pop(_DETECTION_HASH_COLUMN, None)
+        fk_target_keys = {
+            int(column.removeprefix(_FK_TARGET_KEY_PREFIX)): row_dict.pop(column)
+            for column in list(row_dict)
+            if column.startswith(_FK_TARGET_KEY_PREFIX)
+        }
         pk_value = _key_value(row_dict, pk_columns)
 
         content_hash = _row_content_hash(row_dict)
@@ -1280,6 +1286,7 @@ async def _read_single_table(
                 dataset_name=dataset_name,
                 row_key=row_key,
                 detection_hash=detection_hash,
+                fk_target_keys=fk_target_keys or None,
             )
         )
 

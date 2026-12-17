@@ -112,14 +112,22 @@ async def _examined_rows(
             )
         )
 
-    named = [row["node_id"] for row in manifest.get("rows", [])] + manifest.get("removed", [])
-    found = await graph.get_node_delete_data(named)
-    return {
+    rows = manifest.get("rows", [])
+    examined = {row["node_id"] for row in rows} | set(manifest.get("removed", []))
+    # The rows the manifest's rows point at are not in it: the ones the graph holds can
+    # take an edge, as a row written by an earlier batch of the run can.
+    pointed_at = {
+        ref["target_node_id"] for row in rows for ref in row.get("fk_references", [])
+    } - examined
+    found = await graph.get_node_delete_data(sorted(examined | pointed_at))
+    held = {
         node_id: data.node_properties.get("row_revision")
         for node_id, data in found.items()
         if data.node_type == "DltRow"
         and make_chunk_source_ref_key(ctx.dataset.id, doc.id, UUID(node_id)) in data.source_ref_keys
     }
+    ctx.extras.setdefault("dlt_written_row_ids", set()).update(pointed_at & set(held))
+    return {node_id: revision for node_id, revision in held.items() if node_id in examined}
 
 
 async def _ask_for_whole_source(data_id: UUID) -> None:
@@ -227,6 +235,7 @@ async def _replace_changed_rows(
     )
     kept = set(applied) - set(stale)
 
+    moved: dict[str, list[dict]] = {}
     if stale:
         # Replacing rows deletes from the dataset, as purging the source does: a denial
         # is raised, since skipping would present stale rows as fresh.
@@ -238,6 +247,7 @@ async def _replace_changed_rows(
                 )
             )
         unified = await get_unified_engine()
+        moved = await _edges_to_replaced_rows(manifest, set(stale), str(doc.id))
         removal = await unified.delete_by_source_refs(
             [make_chunk_source_ref_key(ctx.dataset.id, doc.id, UUID(node_id)) for node_id in stale]
         )
@@ -265,11 +275,21 @@ async def _replace_changed_rows(
             await _values_the_source_holds(doc, manifest, kept, ctx)
         )
 
+    # An edge to a row that is emitted is written with it (``extract_dlt_source_edges``);
+    # one to a row the graph already holds as the manifest has it, here.
+    waiting_edges = ctx.extras.setdefault("dlt_edges_to_replaced_rows", {})
+    edges_now = []
+    for node_id, records in moved.items():
+        if node_id in kept:
+            edges_now.extend(records)
+        else:
+            waiting_edges.setdefault(node_id, []).extend(records)
+
     emitted = len(wanted) - len(kept)
-    if stale and not emitted:
+    if (stale and not emitted) or edges_now:
         # No row follows to carry the tables through the tasks after this one, and a
         # table's row count changed.
-        await emit_dlt_schema_graph(manifest_tables(str(doc.id), manifest), [], ctx)
+        await emit_dlt_schema_graph(manifest_tables(str(doc.id), manifest), edges_now, ctx)
     logger.info(
         "DLT source data item %s: %d row(s) kept, %d deleted, %d to emit.",
         doc.id,
@@ -277,6 +297,51 @@ async def _replace_changed_rows(
         len(stale),
         emitted,
     )
+
+
+async def _edges_to_replaced_rows(manifest: dict, stale: set[str], scope: str) -> dict:
+    """The foreign-key edges other rows have to the rows about to be deleted that a row
+    of the manifest replaces, as the records ``emit_dlt_schema_graph`` writes them again
+    from, by the node id of the replacing row.
+
+    A row's node id follows its content, so a changed row is a new node, and the edges
+    that pointed at the old one go with it. The rows that hold them did not change and
+    are not in the manifest: the graph is where their edges are read.
+    """
+    from cognee.infrastructure.databases.graph import get_graph_engine
+
+    replaced_by = {
+        old_id: row["node_id"]
+        for row in manifest.get("rows", [])
+        for old_id in row.get("replaces", [])
+        if old_id in stale
+    }
+    if not replaced_by:
+        return {}
+    _, edges = await (await get_graph_engine()).get_neighborhood(sorted(replaced_by), depth=1)
+    moved: dict[str, list[dict]] = {}
+    for source_id, target_id, relationship_name, properties in edges:
+        source_id, target_id = str(source_id), str(target_id)
+        if target_id not in replaced_by or source_id in stale:
+            continue
+        properties = properties or {}
+        moved.setdefault(replaced_by[target_id], []).append(
+            {
+                "source_id": source_id,
+                "table_name": properties.get("source_table", ""),
+                "scope": scope,
+                "fk_references": [
+                    {
+                        "target_node_id": replaced_by[target_id],
+                        "relationship_name": relationship_name,
+                        "target_table": properties.get("target_table", ""),
+                        "column": properties.get("fk_column", ""),
+                    }
+                ],
+                "fk_only": True,
+            }
+        )
+    return moved
 
 
 async def _values_the_source_holds(
