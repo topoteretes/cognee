@@ -45,7 +45,7 @@ async def sync_drive(credential: IntegrationCredential) -> None:
 async def _sync_source(
     credential: IntegrationCredential, counts: dict[str, int]
 ) -> tuple[str, dict[str, int]]:
-    from cognee.modules.integrations.google_drive.adapter import access_token_for
+    from cognee.modules.integrations.google_drive.adapter import access_token_and_expiry
     from cognee.tasks.ingestion.connectors.google_drive import TokenRenewalError
 
     selected = (credential.provider_metadata or {}).get("selected_folder_ids")
@@ -61,24 +61,24 @@ async def _sync_source(
         raise ValueError("Drive selection must be a list of folder IDs or null")
 
     source_factory = ingestion.source_factory("google_drive")
-    access_token = await access_token_for(credential)
-    active = await ingestion.require_active_credential(credential)
-    # The token and its expiry, swapped as one pair. Shared by every worker client, so one built
-    # after a renewal starts with the new token.
-    live = {"grant": (access_token, active.token_expires_at)}
-    renewal_lock = asyncio.Lock()
+    # The token, its expiry and the stored ciphertext it came from, read from one row and
+    # swapped as one. Shared by every worker client, so one built after a renewal starts with
+    # the new token.
+    live = {"grant": await access_token_and_expiry(credential)}
+    access_token = live["grant"][0]
     loop = asyncio.get_running_loop()
 
     async def renew(stale_token):
-        # All file workers share the connection; only one may refresh it at a time.
-        async with renewal_lock:
-            if live["grant"][0] != stale_token:
-                return  # another worker already replaced the token this client was using
-            token = await access_token_for(credential)
-            current = await ingestion.require_active_credential(credential)
-            if current.token_expires_at is None:
-                raise TokenRenewalError("Google Drive token renewal returned no expiry")
-            live["grant"] = (token, current.token_expires_at)
+        token, _expires_at, ciphertext = live["grant"]
+        # The current token was refused or expired: renew it even if its stored expiry says it
+        # is still valid. An older one was already replaced; the current row is the answer.
+        # The per-account lock in ``refreshed_credential`` makes workers that hit it together
+        # renew once.
+        rejected = ciphertext if stale_token == token else None
+        grant = await access_token_and_expiry(credential, rejected_ciphertext=rejected)
+        if grant[1] is None:
+            raise TokenRenewalError("Google Drive token renewal returned no expiry")
+        live["grant"] = grant
 
     def refresh_access_token(stale_token):
         # No timeout, as in ``extraction_checkpoint``: the renewal is one database read and
@@ -93,11 +93,12 @@ async def _sync_source(
             # The class only: the message may carry token material.
             logger.warning("Google Drive token renewal failed (%s)", type(error).__name__)
             raise TokenRenewalError("Google Drive token renewal failed") from error
-        return live["grant"]
+        token, expires_at, _ciphertext = live["grant"]
+        return token, expires_at
 
     def service_factory():
         # Without a known expiry the client cannot renew; it serves its token until it ends.
-        token, expires_at = live["grant"]
+        token, expires_at, _ciphertext = live["grant"]
         renewable = expires_at is not None
         return ingestion.build_service(
             "google_drive",

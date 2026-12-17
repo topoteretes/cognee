@@ -46,14 +46,51 @@ def test_accounts_with_colliding_email_slugs_have_distinct_datasets():
     )
 
 
+class CredentialRow:
+    """The stored credential the real ``refreshed_credential`` reads and a refresh rewrites."""
+
+    def __init__(self):
+        self.token = "token"
+        self.ciphertext = b"ciphertext-1"
+        self.expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.renewed_expires_at = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.refresh_error = None
+        self.read_error = None
+        self.reads = 0
+        self.refreshes = 0
+
+    async def read(self, credential):
+        if self.read_error is not None:
+            raise self.read_error
+        self.reads += 1
+        return SimpleNamespace(
+            provider_account_id="subject",
+            ciphertext=self.ciphertext,
+            token_expires_at=self.expires_at,
+            token=self.token,
+        )
+
+    async def refresh(self, credential):
+        if self.refresh_error is not None:
+            raise self.refresh_error
+        await asyncio.sleep(0)  # lets workers that renew together interleave
+        self.refreshes += 1
+        self.token = "renewed-token"
+        self.ciphertext = f"ciphertext-{self.refreshes + 1}".encode()
+        self.expires_at = self.renewed_expires_at
+
+
 @pytest.fixture
 def sync_mocks():
+    from cognee.modules.integrations.google import oauth_integration
+    from cognee.modules.integrations.google_drive.adapter import GoogleDriveIntegration
+
     with ExitStack() as stack:
         mocks = SimpleNamespace(
             source=Mock(side_effect=lambda **kwargs: SimpleNamespace(**kwargs)),
             remember=AsyncMock(return_value=SimpleNamespace(status="completed")),
             record=AsyncMock(),
-            token=AsyncMock(return_value="token"),
+            row=CredentialRow(),
             drives=AsyncMock(return_value={"drives": []}),
         )
         for patcher in (
@@ -66,7 +103,14 @@ def sync_mocks():
             patch.object(sync_module.ingestion, "source_factory", return_value=mocks.source),
             patch.object(sync_module.ingestion, "build_service", return_value="service"),
             patch.object(sync_module.client, "list_drives", mocks.drives),
-            patch("cognee.modules.integrations.google_drive.adapter.access_token_for", mocks.token),
+            patch.object(oauth_integration, "require_active_credential", mocks.row.read),
+            patch.object(
+                oauth_integration,
+                "decrypt_token_payload",
+                lambda credential: {"access_token": credential.token},
+            ),
+            patch.object(oauth_integration, "_refresh_locks", {}),
+            patch.object(GoogleDriveIntegration, "refresh", mocks.row.refresh),
             patch.object(
                 import_module("cognee.api.v1.remember.remember"), "remember", mocks.remember
             ),
@@ -107,12 +151,9 @@ async def test_selected_folders_use_stable_independent_sources(sync_mocks):
 
 @pytest.mark.asyncio
 async def test_every_worker_client_gets_the_callback_and_the_renewed_token(sync_mocks):
-    credential = make_credential(selected_folder_ids=["folder"])
-    expiry = datetime.now(timezone.utc) + timedelta(hours=2)
+    expiry = sync_mocks.row.renewed_expires_at
 
     async def remember(source, **kwargs):
-        sync_mocks.token.return_value = "renewed-token"
-        credential.token_expires_at = expiry
         with patch.object(sync_module.ingestion, "build_service") as build:
             source.service_factory()
             callback = build.call_args.kwargs["refresh_access_token"]
@@ -124,8 +165,46 @@ async def test_every_worker_client_gets_the_callback_and_the_renewed_token(sync_
         return SimpleNamespace(status="completed")
 
     sync_mocks.remember.side_effect = remember
-    await sync_drive(credential)
-    assert sync_mocks.token.await_count == 2
+    await sync_drive(make_credential(selected_folder_ids=["folder"]))
+    assert sync_mocks.row.refreshes == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_token_is_renewed_although_its_stored_expiry_is_hours_away(sync_mocks):
+    # Google answers 401 for a token the row still says is valid (revoked, or rotated by a
+    # password change): the callback gets that token, and a real refresh must follow.
+    async def remember(source, **kwargs):
+        with patch.object(sync_module.ingestion, "build_service") as build:
+            source.service_factory()
+            callback = build.call_args.kwargs["refresh_access_token"]
+        token, _ = await asyncio.to_thread(callback, "token")
+        assert token == "renewed-token"
+        return SimpleNamespace(status="completed")
+
+    sync_mocks.remember.side_effect = remember
+    await sync_drive(make_credential(selected_folder_ids=["folder"]))
+    assert sync_mocks.row.refreshes == 1
+
+
+@pytest.mark.asyncio
+async def test_a_token_renewed_elsewhere_is_taken_without_a_second_refresh(sync_mocks):
+    # Another process renewed the row after this sync read it: the refused token is no longer
+    # the stored one, so the current row answers and Google is not called again.
+    async def remember(source, **kwargs):
+        with patch.object(sync_module.ingestion, "build_service") as build:
+            source.service_factory()
+            callback = build.call_args.kwargs["refresh_access_token"]
+        sync_mocks.row.token = "renewed-elsewhere"
+        sync_mocks.row.ciphertext = b"ciphertext-elsewhere"
+        assert await asyncio.to_thread(callback, "token") == (
+            "renewed-elsewhere",
+            sync_mocks.row.expires_at,
+        )
+        return SimpleNamespace(status="completed")
+
+    sync_mocks.remember.side_effect = remember
+    await sync_drive(make_credential(selected_folder_ids=["folder"]))
+    assert sync_mocks.row.refreshes == 0
 
 
 @pytest.mark.asyncio
@@ -137,14 +216,8 @@ async def test_renewal_after_disconnect_is_a_renewal_error(sync_mocks):
         with patch.object(sync_module.ingestion, "build_service") as build:
             source.service_factory()
             callback = build.call_args.kwargs["refresh_access_token"]
-        with (
-            patch.object(
-                sync_module.ingestion,
-                "require_active_credential",
-                AsyncMock(side_effect=CredentialInactiveError("disconnected")),
-            ),
-            pytest.raises(TokenRenewalError),
-        ):
+        sync_mocks.row.read_error = CredentialInactiveError("disconnected")
+        with pytest.raises(TokenRenewalError):
             await asyncio.to_thread(callback, "token")
         return SimpleNamespace(status="completed")
 
@@ -166,7 +239,7 @@ async def test_any_renewal_failure_is_a_renewal_error_without_leaking_its_messag
         with patch.object(sync_module.ingestion, "build_service") as build:
             source.service_factory()
             callback = build.call_args.kwargs["refresh_access_token"]
-        sync_mocks.token.side_effect = error
+        sync_mocks.row.refresh_error = error
         with pytest.raises(TokenRenewalError) as raised:
             await asyncio.to_thread(callback, "token")
         assert "secret-token-material" not in str(raised.value)
@@ -181,10 +254,9 @@ async def test_any_renewal_failure_is_a_renewal_error_without_leaking_its_messag
 async def test_renewal_that_returns_no_expiry_is_a_renewal_error(sync_mocks):
     from cognee.tasks.ingestion.connectors.google_drive import TokenRenewalError
 
-    credential = make_credential(selected_folder_ids=["folder"])
+    sync_mocks.row.renewed_expires_at = None
 
     async def remember(source, **kwargs):
-        credential.token_expires_at = None
         with patch.object(sync_module.ingestion, "build_service") as build:
             source.service_factory()
             callback = build.call_args.kwargs["refresh_access_token"]
@@ -193,13 +265,12 @@ async def test_renewal_that_returns_no_expiry_is_a_renewal_error(sync_mocks):
         return SimpleNamespace(status="completed")
 
     sync_mocks.remember.side_effect = remember
-    await sync_drive(credential)
+    await sync_drive(make_credential(selected_folder_ids=["folder"]))
 
 
 @pytest.mark.asyncio
 async def test_a_connection_without_an_expiry_gets_a_client_that_does_not_renew(sync_mocks):
-    credential = make_credential(selected_folder_ids=["folder"])
-    credential.token_expires_at = None
+    sync_mocks.row.expires_at = None
 
     async def remember(source, **kwargs):
         with patch.object(sync_module.ingestion, "build_service") as build:
@@ -208,7 +279,7 @@ async def test_a_connection_without_an_expiry_gets_a_client_that_does_not_renew(
         return SimpleNamespace(status="completed")
 
     sync_mocks.remember.side_effect = remember
-    await sync_drive(credential)
+    await sync_drive(make_credential(selected_folder_ids=["folder"]))
 
 
 @pytest.mark.asyncio
@@ -218,14 +289,13 @@ async def test_workers_that_hit_the_expiry_together_renew_once(sync_mocks):
             source.service_factory()
             callback = build.call_args.kwargs["refresh_access_token"]
 
-        sync_mocks.token.return_value = "renewed-token"
         results = await asyncio.gather(*(asyncio.to_thread(callback, "token") for _ in range(5)))
         assert {token for token, _ in results} == {"renewed-token"}
         return SimpleNamespace(status="completed")
 
     sync_mocks.remember.side_effect = remember
     await sync_drive(make_credential(selected_folder_ids=["folder"]))
-    assert sync_mocks.token.await_count == 2  # the sync's own token, then one renewal
+    assert sync_mocks.row.refreshes == 1
 
 
 @pytest.mark.asyncio
@@ -236,7 +306,6 @@ async def test_a_client_that_used_an_older_token_gets_the_current_one_without_a_
         with patch.object(sync_module.ingestion, "build_service") as build:
             source.service_factory()
             callback = build.call_args.kwargs["refresh_access_token"]
-        sync_mocks.token.return_value = "renewed-token"
         await asyncio.to_thread(callback, "token")  # renews
         token, _ = await asyncio.to_thread(callback, "older-token")  # a client that is behind
         assert token == "renewed-token"
@@ -244,7 +313,7 @@ async def test_a_client_that_used_an_older_token_gets_the_current_one_without_a_
 
     sync_mocks.remember.side_effect = remember
     await sync_drive(make_credential(selected_folder_ids=["folder"]))
-    assert sync_mocks.token.await_count == 2  # the sync's own token, then one renewal
+    assert sync_mocks.row.refreshes == 1
 
 
 @pytest.mark.asyncio
@@ -268,7 +337,7 @@ async def test_unscoped_sync_includes_shared_drives_across_pages(sync_mocks):
 async def test_empty_selection_does_not_require_a_connector_or_token(sync_mocks):
     with patch.object(sync_module.ingestion, "source_factory", side_effect=ImportError):
         await sync_drive(make_credential(selected_folder_ids=[]))
-    sync_mocks.token.assert_not_awaited()
+    assert sync_mocks.row.reads == 0
     sync_mocks.remember.assert_not_awaited()
     assert sync_mocks.record.await_args.kwargs == {
         "status": "ok",
@@ -292,7 +361,7 @@ async def test_missing_connector_is_degraded_and_never_uses_rest_ingestion(sync_
         pytest.raises(RuntimeError, match="install"),
     ):
         await sync_drive(make_credential())
-    sync_mocks.token.assert_not_awaited()
+    assert sync_mocks.row.reads == 0
     sync_mocks.remember.assert_not_awaited()
     assert sync_mocks.record.await_args.kwargs["counts"]["failed"] == 1
 
