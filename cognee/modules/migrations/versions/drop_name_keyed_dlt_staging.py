@@ -112,8 +112,10 @@ class _StagingClaim:
     """The tables and document keys recorded by one dataset's successful imports."""
 
     documents: dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
-    manifests: set[str] = field(default_factory=set)
     databases: set[str] = field(default_factory=set)
+    # A manifest records a single total across its tables. Older imports
+    # stored one Data record per row, so each table has its own count.
+    row_counts: Counter[tuple[str, ...]] = field(default_factory=Counter)
 
 
 async def _staging_claims(dataset_ids: list[UUID]) -> dict[UUID, _StagingClaim]:
@@ -136,11 +138,10 @@ async def _staging_claims(dataset_ids: list[UUID]) -> dict[UUID, _StagingClaim]:
             table = meta.get("table_name")
             if meta["source"] == "dlt_source":
                 # A relational source stores one manifest for all its tables.
-                claims[dataset_id].manifests.update(meta["tables"])
+                claims[dataset_id].row_counts[tuple(meta["tables"])] += meta["row_count"]
                 claims[dataset_id].databases.add(meta["dlt_db_name"])
             elif meta["source"] == "dlt":
-                # Legacy per-row records also count as a claim.
-                claims[dataset_id].manifests.add(meta["table_name"])
+                claims[dataset_id].row_counts[(meta["table_name"],)] += 1
             elif table:
                 claims[dataset_id].documents[table][meta.get("external_id")] += 1
     return claims
@@ -155,7 +156,7 @@ async def _verify_staging(
     Only the destination tables represent the complete corpus. PostgreSQL Data rows
     carry schema-qualified names, SQLite rows carry bare table names.
     """
-    from sqlalchemy import column, select, text
+    from sqlalchemy import column, func, inspect, null, select, text
     from sqlalchemy import table as sql_table
     from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -165,22 +166,49 @@ async def _verify_staging(
         )
     datasets = _staging_dataset_names(safe_name)
     seen = set()
+    manifest_tables = {name for tables in claim.row_counts for name in tables}
+    counts = {}
 
     async def check_table(connection, table: str, schema: str | None = None) -> None:
         name = f"{schema}.{table}" if schema else table
-        if name in seen or (name not in claim.documents and name not in claim.manifests):
+        if name in seen or (name not in claim.documents and name not in manifest_tables):
             raise RuntimeError(f"Unclaimed table in {db_name}. Staging was left in place.")
         seen.add(name)
+        staged = sql_table(table, column("id"), column("_dlt_load_id"), schema=schema)
+        if name in manifest_tables:
+            counts[name] = await connection.scalar(select(func.count()).select_from(staged))
         if name in claim.documents:
-            # Use the same external id as the legacy document importer. A missing or
-            # extra key could lose an existing document or restore a forgotten one.
+            # forget(data_id=...) removes a Data row but leaves the source row.
+            # A surviving sibling from that same load identifies its owner. A
+            # different load may belong to a deleted namesake, so never assume it.
+            # Some document tables have no id or load column. They must match
+            # exactly, since a missing identifier cannot establish ownership.
+            columns = await connection.run_sync(
+                lambda conn: {c["name"] for c in inspect(conn).get_columns(table, schema=schema)}
+            )
+            keys = select(
+                staged.c.id if "id" in columns else null(),
+                staged.c["_dlt_load_id"] if "_dlt_load_id" in columns else null(),
+            ).select_from(staged)
             remaining = claim.documents[name]
-            staged = sql_table(table, column("id"), schema=schema)
-            async for key in await connection.stream_scalars(select(staged.c.id)):
-                remaining[str(key) if key else None] -= 1
+            matched_loads, extra_loads = set(), set()
+            async for key, load in await connection.stream(keys):
+                external_id = str(key) if key else None
+                if remaining[external_id]:
+                    remaining[external_id] -= 1
+                    if external_id is not None and load is not None:
+                        matched_loads.add(load)
+                else:
+                    extra_loads.add(load)
             if any(remaining.values()):
                 raise RuntimeError(
-                    f"Document keys disagree in {db_name}. Staging was left in place."
+                    f"Stored documents are missing from {db_name}, table {name}. "
+                    "Staging was left in place."
+                )
+            if not extra_loads <= matched_loads:
+                raise RuntimeError(
+                    f"Unclaimed document load in {db_name}, table {name}. "
+                    "Staging was left in place."
                 )
 
     if config.db_provider == "postgres":
@@ -227,8 +255,15 @@ async def _verify_staging(
             finally:
                 await engine.dispose()
 
-    if seen != claim.documents.keys() | claim.manifests:
+    if seen != claim.documents.keys() | manifest_tables:
         raise RuntimeError(f"Missing imported tables in {db_name}. Staging was left in place.")
+    for tables, expected in claim.row_counts.items():
+        actual = sum(counts[name] for name in tables)
+        if actual != expected:
+            raise RuntimeError(
+                f"Manifest row count disagrees in {db_name} for {tables}. "
+                f"Expected {expected} rows, found {actual}. Staging was left in place."
+            )
 
 
 async def _staging_database_exists(db_name: str) -> bool:
@@ -403,6 +438,8 @@ async def _rename_pipeline_states(
     """
     from sqlalchemy import text
 
+    # SQLite does not index _dlt_id. Rowid addresses each state directly.
+    identity = "rowid" if engine.dialect.name == "sqlite" else "_dlt_id"
     renamed = []
     async with engine.begin() as connection:
         pipeline_names = await connection.scalars(
@@ -416,16 +453,16 @@ async def _rename_pipeline_states(
                 continue
             row_ids = (
                 await connection.scalars(
-                    text(f"SELECT _dlt_id FROM {table} WHERE pipeline_name = :name"),
+                    text(f"SELECT {identity} FROM {table} WHERE pipeline_name = :name"),
                     {"name": pipeline_name},
                 )
             ).all()
 
-            async def state_of(row_id: str) -> dict:
+            async def state_of(row_id: str | int) -> dict:
                 stored = await connection.scalar(
-                    text(f"SELECT state FROM {table} WHERE _dlt_id = :id"), {"id": row_id}
+                    text(f"SELECT state FROM {table} WHERE {identity} = :id"), {"id": row_id}
                 )
-                return _decode_state(stored)
+                return await asyncio.to_thread(_decode_state, stored)
 
             scope = None
             for row_id in row_ids:
@@ -440,9 +477,13 @@ async def _rename_pipeline_states(
                 await connection.execute(
                     text(
                         f"UPDATE {table} SET pipeline_name = :name, state = :state "
-                        "WHERE _dlt_id = :id"
+                        f"WHERE {identity} = :id"
                     ),
-                    {"name": new_name, "state": _encode_state(state), "id": row_id},
+                    {
+                        "name": new_name,
+                        "state": await asyncio.to_thread(_encode_state, state),
+                        "id": row_id,
+                    },
                 )
             renamed.append(pipeline_name)
     return renamed

@@ -664,8 +664,12 @@ async def test_reused_name_does_not_adopt_forgotten_staging(dlt_staging, monkeyp
 async def test_inconsistent_staging_keeps_rows_and_cursors(dlt_staging, monkeypatch, problem):
     pipeline = _name_keyed_pipeline("main_dataset", "pages")
     dlt_staging.sync(pipeline, NAME_KEYED[0], named=False)
+    if problem == "extra_row":
+        # An entire new load with no matching documents has no known owner.
+        dlt_staging.sync(pipeline, NAME_KEYED[0], named=False)
     path = dlt_staging.root / "databases" / NAME_KEYED[1]
     before = _state_rows(path)
+    rows = dlt_staging.staged(NAME_KEYED[0])
     records = [_document(0), _document(1)]
     if problem == "manifest":
         records.append(
@@ -674,6 +678,7 @@ async def test_inconsistent_staging_keeps_rows_and_cursors(dlt_staging, monkeypa
                 system_metadata={
                     "source": "dlt_source",
                     "tables": ["customers"],
+                    "row_count": 1,
                     "dlt_db_name": NAME_KEYED[0],
                 },
             )
@@ -681,36 +686,81 @@ async def test_inconsistent_staging_keeps_rows_and_cursors(dlt_staging, monkeypa
     elif problem == "extra_table":
         with contextlib.closing(sqlite3.connect(path)) as conn:
             conn.execute("CREATE TABLE forgotten (id TEXT)")
-    elif problem == "extra_row":
-        records.pop()
-    else:
+    elif problem == "missing_row":
         records.append(_document(2))
     await _records(dlt_staging.root, monkeypatch, records)
     with pytest.raises(RuntimeError, match="Staging was left in place"):
         await migration.migrate(_context(DATASET))
     assert _state_rows(path) == before
-    assert dlt_staging.staged(NAME_KEYED[0]) == [0, 1]
+    assert dlt_staging.staged(NAME_KEYED[0]) == rows
     assert pipeline in _names(dlt_staging.root / "pipelines")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("database", [NAME_KEYED[0], "dlt_database_unrelated"])
-async def test_relational_manifest_must_name_the_staging_database(staging, monkeypatch, database):
+@pytest.mark.parametrize(
+    "database, total, error",
+    [
+        (NAME_KEYED[0], 3, None),
+        ("dlt_database_unrelated", 3, "Manifest database"),
+        (NAME_KEYED[0], 2, "Manifest row count"),
+    ],
+)
+async def test_relational_manifest_must_match_staging(staging, monkeypatch, database, total, error):
     with contextlib.closing(sqlite3.connect(staging / "databases" / NAME_KEYED[1])) as connection:
         connection.execute("CREATE TABLE customers (name TEXT)")
+        connection.execute("CREATE TABLE orders (item TEXT)")
+        connection.execute("INSERT INTO customers VALUES ('A')")
+        connection.execute("INSERT INTO orders VALUES ('B'), ('C')")
+        connection.commit()
     manifest = Data(
         dataset_id=DATASET,
         system_metadata={
             "source": "dlt_source",
             "dlt_db_name": database,
-            "tables": ["customers"],
+            "tables": ["customers", "orders"],
+            "row_count": total,
         },
     )
     await _records(staging, monkeypatch, [manifest, Data(dataset_id=OTHER_DATASET)])
-    if database == NAME_KEYED[0]:
+    if error is None:
         await migration.migrate(_context(DATASET))
         assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)
     else:
-        with pytest.raises(RuntimeError, match="Manifest database"):
+        with pytest.raises(RuntimeError, match=error):
             await migration.migrate(_context(DATASET))
         assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged_rows", [1, 2])
+async def test_legacy_per_row_import_checks_table_size(staging, monkeypatch, staged_rows):
+    with contextlib.closing(sqlite3.connect(staging / "databases" / NAME_KEYED[1])) as connection:
+        connection.execute("CREATE TABLE customers (id INTEGER)")
+        connection.executemany(
+            "INSERT INTO customers VALUES (?)", [(i,) for i in range(staged_rows)]
+        )
+        connection.commit()
+    record = Data(
+        dataset_id=DATASET,
+        system_metadata={"source": "dlt", "table_name": "customers"},
+    )
+    await _records(staging, monkeypatch, [record])
+    if staged_rows == 1:
+        await migration.migrate(_context(DATASET))
+        assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)
+    else:
+        with pytest.raises(RuntimeError, match="Manifest row count"):
+            await migration.migrate(_context(DATASET))
+        assert _names(staging / "databases") == sorted(NAME_KEYED + KEPT_FILES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("columns", ["title TEXT", "title TEXT, id TEXT"])
+async def test_document_table_without_load_ids_requires_exact_match(staging, monkeypatch, columns):
+    with contextlib.closing(sqlite3.connect(staging / "databases" / NAME_KEYED[1])) as conn:
+        conn.execute(f"CREATE TABLE pages ({columns})")
+        conn.execute("INSERT INTO pages (title) VALUES ('Kept')")
+        conn.commit()
+    await _records(staging, monkeypatch, [_document(None)])
+    await migration.migrate(_context(DATASET))
+    assert _names(staging / "databases") == sorted(HANDED_OVER + KEPT_FILES)

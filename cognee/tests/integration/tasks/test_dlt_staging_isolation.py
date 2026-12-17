@@ -279,28 +279,80 @@ def _pages(rows: list[dict]):
     return resource
 
 
-async def _sync_pages(rows: list[dict]) -> None:
+async def _sync_pages(rows: list[dict], name: str = FORGOTTEN_DATASET) -> None:
     import cognee
 
     await cognee.add(
         _pages(rows),
-        dataset_name=FORGOTTEN_DATASET,
+        dataset_name=name,
         primary_key="id",
         write_disposition="merge",
         max_rows_per_table=0,
     )
 
 
-async def _dataset() -> "Dataset | None":  # noqa: F821
+async def _dataset(name: str = FORGOTTEN_DATASET) -> "Dataset | None":  # noqa: F821
     from cognee.modules.data.methods import get_datasets_by_name
     from cognee.modules.users.methods import get_default_user
 
-    datasets = await get_datasets_by_name(FORGOTTEN_DATASET, (await get_default_user()).id)
+    datasets = await get_datasets_by_name(name, (await get_default_user()).id)
     return datasets[0] if datasets else None
 
 
 def _pipeline_dirs(dlt_data_dir) -> list[str]:
     return sorted(path.name for path in (dlt_data_dir / "pipelines").glob("ingest_dlt_*"))
+
+
+@pytest.mark.asyncio
+async def test_migration_after_forgetting_one_document(
+    backend,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """forget(data_id=...) leaves a staged row from the surviving document's load."""
+    import importlib
+    from unittest.mock import AsyncMock
+
+    import cognee
+    from cognee.modules.data.methods import get_dataset_data
+    from cognee.modules.migrations.migration import MigrationContext
+
+    migration = importlib.import_module(
+        "cognee.modules.migrations.versions.drop_name_keyed_dlt_staging"
+    )
+    kind, system_root, _ = backend
+    name = f"legacy_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt"))
+    # Stage through Cognee with the old names and without the later load ledger.
+    with monkeypatch.context() as old:
+        ingestion = importlib.import_module("cognee.tasks.ingestion.ingest_dlt_source")
+        resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
+        old.setattr(ingestion, "dlt_staging_db_name", lambda dataset_id: f"dlt_database_{name}")
+        old.setattr(
+            ingestion,
+            "pipeline_name_for_source",
+            lambda source, dataset_id: migration._frozen_pipeline_name(name, "pages"),
+        )
+        old.setattr(resolve, "record_committed_document_loads", AsyncMock())
+        await _sync_pages(
+            [
+                {"id": "1", "title": "Plan", "content": "First document."},
+                {"id": "2", "title": "Notes", "content": "Second document."},
+            ],
+            name,
+        )
+    dataset = await _dataset(name)
+    first, second = await get_dataset_data(dataset.id)
+    await cognee.forget(data_id=first.id, dataset_id=dataset.id)
+    assert [item.id for item in await get_dataset_data(dataset.id)] == [second.id]
+    assert not await _staging_exists(kind, system_root, dataset.id)
+
+    await migration.migrate(
+        MigrationContext(graph_engine=None, vector_engine=None, dataset_id=dataset.id)
+    )
+    assert await _staging_exists(kind, system_root, dataset.id)
+    assert [item.id for item in await get_dataset_data(dataset.id)] == [second.id]
+    await cognee.forget(dataset_id=dataset.id)
 
 
 @pytest.mark.asyncio

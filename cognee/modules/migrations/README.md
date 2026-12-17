@@ -58,9 +58,18 @@ write to their directory.
 
 Cognee uses system metadata on imported documents and relational manifests to
 identify which dataset used staging. A plain-text dataset with the same name
-doesn't claim it. Unclaimed staging stays in place. When several datasets claim
-one database, or its tables or document keys disagree with the import records,
-Cognee preserves the staging and reports a failed migration.
+doesn't claim it. Unclaimed staging stays in place. If several datasets claim
+one database, or a stored document is missing from staging, Cognee preserves
+the staging and reports a failed migration.
+
+- Forgetting a single document can leave its source row in staging. The migration
+  accepts an extra row when another stored document identifies the same table and
+  dlt load. An entire load without a matching document could belong to a deleted
+  dataset and blocks the handover. The migration itself creates no documents.
+  A subsequent connector sync can import the forgotten document again.
+- For relational imports, Cognee compares the total across the manifest's tables
+  with its recorded row count. A capped import or duplicate rows can also cause
+  a mismatch. Check the original import settings and rows before retrying.
 
 Run `cognee-cli current` to identify the affected datasets. Correct the role or
 connection problem, or reconcile the staged tables and cursors with their owners
