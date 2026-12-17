@@ -664,6 +664,8 @@ class ReviewConflictsStage(BaseStage):
 
         if not get_provenance_config().edge_evidence_enabled:
             return REASON_EDGE_EVIDENCE_DISABLED
+        if not inputs.capabilities.supports_edge_triple_deletion:
+            return REASON_BACKEND_UNSUPPORTED
         return None
 
     async def run(self, inputs: ImproveRunInputs) -> StageResult:
