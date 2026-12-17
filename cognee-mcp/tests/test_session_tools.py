@@ -125,6 +125,9 @@ class FakeSessionClient:
         self.calls.append(("list_datasets", kwargs))
         return self.datasets
 
+    async def caller_user_id(self):
+        return CALLER_ID
+
     async def improve(self, **kwargs):
         self.calls.append(("improve", kwargs))
         return {"status": "completed", "session_ids": kwargs.get("session_ids"), "stages": []}
@@ -648,11 +651,88 @@ async def test_list_datasets_lists_names_and_ids(fake):
         {"id": DATASET_ID, "name": "cursor_memory"},
     ]
     text = text_of(await server.list_datasets())
-    assert text.splitlines() == [
+    assert text.splitlines()[:3] == [
         "2 datasets you can read:",
-        f"- cursor_memory (id {DATASET_ID})",
-        f"- research (id {OTHER_DATASET_ID}), created 2026-12-01 08:00 UTC",
+        f"- cursor_memory (id {DATASET_ID}), ownership unknown",
+        f"- research (id {OTHER_DATASET_ID}), ownership unknown, created 2026-12-01 08:00 UTC",
     ]
+
+
+@pytest.mark.asyncio
+async def test_shared_dataset_is_discoverable_over_mcp_with_an_owned_namesake(monkeypatch):
+    """An agent can look up a shared dataset, read it and write to that same UUID."""
+    sent = []
+
+    def handler(request):
+        if response := me(request):
+            return response
+        if request.url.path == "/api/v1/datasets/":
+            return httpx.Response(
+                200,
+                json=[
+                    {"name": "notes", "id": DATASET_ID, "ownerId": CALLER_ID},
+                    {"name": "notes", "id": OTHER_DATASET_ID, "ownerId": AGENT_ID},
+                ],
+            )
+        sent.append(request)
+        if request.url.path == "/api/v1/recall":
+            return httpx.Response(200, json=[{"text": "shared note"}])
+        return httpx.Response(200, json={"status": "completed"})
+
+    backend = api_client(handler)
+    monkeypatch.setattr(server, "cognee_client", backend)
+    server.apply_tool_mode("default")
+    try:
+        async with Client(server.mcp) as client:
+            found = await client.call_tool("search_tools", {"query": "shared datasets"})
+            assert "list_datasets" in found.content[0].text
+            listed = await client.call_tool("call_tool", {"name": "list_datasets", "arguments": {}})
+            text = listed.content[0].text
+            assert f"notes (id {DATASET_ID}), owned by you" in text
+            assert f"notes (id {OTHER_DATASET_ID}), shared with you" in text
+            assert AGENT_ID not in text and CALLER_ID not in text
+            assert "dataset_ids with recall" in text and "dataset_id with remember" in text
+            await client.call_tool("recall", {"query": "note", "dataset_ids": OTHER_DATASET_ID})
+            await client.call_tool("remember", {"data": "note", "dataset_id": OTHER_DATASET_ID})
+    finally:
+        await backend.close()
+
+    read, write = sent
+    assert body(read)["dataset_ids"] == [OTHER_DATASET_ID]
+    assert "datasets" not in body(read)
+    assert OTHER_DATASET_ID.encode() in write.content and b"datasetName" not in write.content
+
+
+def test_unknown_caller_does_not_label_other_datasets_as_shared():
+    text = format_dataset_list([{"id": DATASET_ID, "name": "notes", "owner_id": AGENT_ID}])
+    assert "ownership unknown" in text
+    assert "shared with you" not in text
+
+
+@pytest.mark.asyncio
+async def test_sdk_dataset_list_preserves_ownership(monkeypatch):
+    datasets = SimpleNamespace(
+        list_datasets=AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=UUID(DATASET_ID), name="notes", owner_id=UUID(CALLER_ID), created_at=None
+                ),
+                SimpleNamespace(
+                    id=UUID(OTHER_DATASET_ID),
+                    name="notes",
+                    owner_id=UUID(AGENT_ID),
+                    created_at=None,
+                ),
+            ]
+        )
+    )
+    backend = local_client(datasets=datasets)
+    backend.caller_user_id = AsyncMock(return_value=CALLER_ID)
+    monkeypatch.setattr(server, "cognee_client", backend)
+    text = text_of(await server.list_datasets())
+    assert f"(id {DATASET_ID}), owned by you" in text
+    assert f"(id {OTHER_DATASET_ID}), shared with you" in text
+    assert "created None" not in text
 
 
 @pytest.mark.asyncio

@@ -758,7 +758,12 @@ class CogneeClient:
             with redirect_stdout(sys.stderr):
                 datasets = await self.cognee.datasets.list_datasets()
                 return [
-                    {"id": str(d.id), "name": d.name, "created_at": str(d.created_at)}
+                    {
+                        "id": str(d.id),
+                        "name": d.name,
+                        "created_at": str(d.created_at) if d.created_at else None,
+                        "owner_id": str(d.owner_id) if getattr(d, "owner_id", None) else None,
+                    }
                     for d in datasets
                 ]
 

@@ -555,8 +555,8 @@ def format_session_detail(record: dict, dataset_names: dict[str, str] | None = N
     return "\n".join(lines)
 
 
-def format_dataset_list(datasets: list[dict]) -> str:
-    """Render ``CogneeClient.list_datasets``'s rows, one dataset per line."""
+def format_dataset_list(datasets: list[dict], *, caller_id: str | None = None) -> str:
+    """Distinguish owned and shared datasets without exposing the owners' IDs."""
     rows = [d for d in datasets or [] if isinstance(d, dict)]
     if not rows:
         return "No datasets yet. remember or remember_turn creates one on its first write."
@@ -565,7 +565,16 @@ def format_dataset_list(datasets: list[dict]) -> str:
     lines = [f"{len(rows)} {noun} you can read:"]
     for dataset in rows:
         line = f"- {dataset.get('name') or '?'} (id {dataset.get('id', '?')})"
-        if dataset.get("created_at"):
-            line += f", created {_when(dataset['created_at'])}"
+        owner_id = _get_field(dataset, "owner_id", "ownerId")
+        if caller_id and owner_id:
+            line += ", owned by you" if str(owner_id) == caller_id else ", shared with you"
+        else:
+            line += ", ownership unknown"
+        if created_at := _get_field(dataset, "created_at", "createdAt"):
+            line += f", created {_when(created_at)}"
         lines.append(line)
+    lines.append(
+        "For shared datasets use dataset_ids with recall or code_search and dataset_id "
+        "with remember. If several match or ownership is unknown, ask which UUID to use."
+    )
     return "\n".join(lines)

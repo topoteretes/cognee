@@ -415,6 +415,9 @@ async def remember(
 ) -> list:
     """Store data in memory.
 
+    For a shared dataset, find its UUID with list_datasets and pass dataset_id.
+    Writing by name can create a separate dataset under your account.
+
     Two modes depending on whether session_id is provided:
 
     Without session_id (permanent memory): Runs the full add + cognify
@@ -613,6 +616,10 @@ async def recall(
     dataset_ids: str | None = None,
 ) -> list:
     """Search memory with auto-routing and session awareness.
+
+    To search a shared dataset, use list_datasets to find its UUID and pass
+    it in dataset_ids. If list_datasets is hidden, find it with search_tools
+    and run it with call_tool.
 
     When session_id is provided without a dataset filter or search_type,
     searches session cache first by keyword matching. Falls through
@@ -1167,7 +1174,9 @@ def format_improve_result(result, dataset_name: str) -> str:
 async def cognify_status(
     dataset_name: str | None = None,
     pipelines: list[str] | None = None,
-    dataset_id: str | None = None,
+    dataset_id: Annotated[
+        str | None, Field(description="Dataset UUID used for the background write.")
+    ] = None,
 ) -> list:
     """
     Get the current status of selected pipelines.
@@ -1720,20 +1729,22 @@ async def get_session(session_id: str, last_n: int = 10) -> list:
 
 @registry.tool(tags={"datasets"})
 async def list_datasets() -> list:
-    """List your datasets: the datasets you can read, with their names and ids.
+    """List the datasets you can read, with names, UUIDs and ownership.
 
-    Use the IDs for shared datasets. Pass dataset_ids to recall or code_search
-    and dataset_id to remember, remember_turn, cognify_status, improve or
-    forget. Use names for your own datasets.
+    Choose the entry marked "shared with you" for a shared dataset. If the
+    target is ambiguous, ask which UUID to use. Read access alone does not
+    grant write access. Pass dataset_ids to recall or code_search and
+    dataset_id to remember, remember_turn, cognify_status, improve or forget.
     """
     with redirect_stdout(sys.stderr):
         try:
             datasets = await cognee_client.list_datasets()
+            caller_id = await cognee_client.caller_user_id() if datasets else None
         except Exception as e:
             error_msg = _tool_error_text("List datasets failed", e)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=f"Error: {error_msg}")]
-    return [types.TextContent(type="text", text=format_dataset_list(datasets))]
+    return [types.TextContent(type="text", text=format_dataset_list(datasets, caller_id=caller_id))]
 
 
 def _sanitize_client_name(name: str) -> str:

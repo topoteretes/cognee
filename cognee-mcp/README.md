@@ -540,15 +540,19 @@ The MCP server exposes twelve tools. Seven are pinned in `tools/list` (the memor
 - **add_feedback**: Rate one answer of a session by its `qa_id`: a score from 1 to 5 and a comment, which is what `improve` learns from. Unadvertised by default
 - **list_sessions**: List sessions by last activity (`time_range` 24h, 7d, 30d or all; optional `status`). Sessions of your agents (the Claude Code plugin's on Cognee Cloud) and of datasets shared with you are listed read-only. Unadvertised by default
 - **get_session**: Read a session's latest turns with their `qa_id`s and ratings. Unadvertised by default
-- **list_datasets**: List the datasets the caller can read, with names and ids. Unadvertised by default
+- **list_datasets**: List the datasets the caller can read, with names, UUIDs and ownership. Unadvertised by default
 
 ### Shared datasets
 
-Use the UUID from `list_datasets` to target a dataset shared with you. Two users can each own a dataset called `notes`. A name filter such as `datasets="notes"` searches your own copy. A write by name can create a new dataset under your account.
+Two users can each own a dataset called `notes`. A name filter such as `datasets="notes"` searches your own copy. Writing by name can create a new dataset under your account.
+
+Use `list_datasets` and choose the UUID marked **shared with you**. If your client hides this tool, find it with `search_tools(query="list_datasets")` and run `call_tool(name="list_datasets", arguments={})`. If several shared datasets match or ownership is unknown, ask the user for the intended UUID before reading or writing.
 
 ```python
 list_datasets()
-shared = "11111111-1111-4111-8111-111111111111"  # Replace with the returned UUID
+# - notes (id 22222222-2222-4222-8222-222222222222), owned by you
+# - notes (id 11111111-1111-4111-8111-111111111111), shared with you
+shared = "11111111-1111-4111-8111-111111111111"
 recall(query="When is the release?", dataset_ids=shared)
 remember(data="The release is on Friday.", dataset_id=shared)  # Requires write access
 ```
