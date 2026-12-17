@@ -15,7 +15,7 @@ from uuid import UUID
 
 from sqlalchemy import URL, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
 
@@ -145,6 +145,16 @@ def _build_db_url(db_name: str, host: str, port: int | str, username: str, passw
     )
 
 
+async def lock_provisioning(connection: AsyncConnection, key: str) -> None:
+    """Serialize the provisioning of ``key`` for the rest of this transaction.
+
+    Take it before ``CREATE SCHEMA`` or ``CREATE EXTENSION IF NOT EXISTS``, which are
+    not race-free. Advisory locks are per database, so it serializes the callers
+    connected to the same database.
+    """
+    await connection.execute(text(_ACQUIRE_PROVISIONING_XACT_LOCK), {"key": key})
+
+
 async def create_pg_schema_if_not_exists(
     db_name: str,
     schema: str,
@@ -174,7 +184,7 @@ async def create_pg_schema_if_not_exists(
     )
     try:
         async with engine.begin() as connection:
-            await connection.execute(text(_ACQUIRE_PROVISIONING_XACT_LOCK), {"key": db_name})
+            await lock_provisioning(connection, db_name)
             if with_vector_extension:
                 await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
             await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}";'))

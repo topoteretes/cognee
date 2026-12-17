@@ -1,10 +1,11 @@
-"""The Postgres create helpers must be idempotent under concurrent callers (SDK-603).
+"""The Postgres create helpers must be idempotent under concurrent callers (SDK-603, CLO-1799).
 
 ``CREATE DATABASE`` has no ``IF NOT EXISTS`` in Postgres, and even
 ``CREATE SCHEMA/EXTENSION IF NOT EXISTS`` can fail with a unique violation when
-two transactions race. Both helpers back the first-use provisioning of a
-dataset's databases, which a query can trigger at the same moment as the first
-ingestion, so concurrent calls must all succeed and create the resource once.
+two transactions race. The helpers, and the pgvector dataset handler that uses
+them, back the first-use provisioning of a dataset's databases, which a query
+can trigger at the same moment as the first ingestion, so concurrent calls must
+all succeed and create the resource once.
 
 Runs against a live Postgres (default: cognee:cognee@localhost:5432/cognee_db)
 and skips if it is unreachable.
@@ -154,6 +155,50 @@ async def test_concurrent_create_schema_creates_it_once():
         )
     finally:
         await drop_pg_schema_if_exists(d["name"], schema, **creds)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_pgvector_dataset_create_installs_the_extension_once(monkeypatch):
+    """Two first uses of a dataset (a recall racing an add) both run the handler (CLO-1799)."""
+    if not await _postgres_reachable():
+        pytest.skip("Postgres not reachable")
+
+    from cognee.infrastructure.databases.dataset_database_handler import (
+        supported_dataset_database_handlers,
+    )
+    from cognee.infrastructure.databases.vector import get_vectordb_config
+    from cognee.infrastructure.databases.vector.create_vector_engine import vector_engine_cache
+
+    handler = supported_dataset_database_handlers["pgvector"]["handler_instance"]
+    d = _db()
+    creds = {k: d[k] for k in ("host", "port", "username", "password")}
+    monkeypatch.setenv("MOCK_EMBEDDING", "true")
+    for key, value in {
+        "vector_db_provider": "pgvector",
+        "vector_dataset_database_handler": "pgvector",
+        "vector_db_host": d["host"],
+        "vector_db_port": int(d["port"]),
+        "vector_db_username": d["username"],
+        "vector_db_password": d["password"],
+    }.items():
+        monkeypatch.setattr(get_vectordb_config(), key, value)
+    dataset_id = uuid.uuid4()
+
+    try:
+        await asyncio.gather(
+            *(handler.create_dataset(dataset_id, None) for _ in range(CONCURRENCY))
+        )
+
+        assert (
+            await _count(
+                str(dataset_id), "SELECT count(*) FROM pg_extension WHERE extname = 'vector'"
+            )
+            == 1
+        )
+    finally:
+        # As the handler's delete_dataset: drop, then close the engine it cached.
+        await drop_pg_database_if_exists(str(dataset_id), **creds)
+        await vector_engine_cache.aevict_for_database(str(dataset_id))
 
 
 @pytest.mark.asyncio
