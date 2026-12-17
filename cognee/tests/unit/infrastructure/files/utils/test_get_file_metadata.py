@@ -40,6 +40,9 @@ from cognee.infrastructure.files.utils.get_file_metadata import (
         ("file:///home/user/Annual%20Report%202025.txt", "Annual Report 2025"),
         ("file:///C:/Users/me/annual_report.pdf", "annual_report"),
         ("file:///C:/Users/me/Quarterly%20Report.pdf", "Quarterly Report"),
+        # A literal backslash in a POSIX filename is percent-encoded in the URI and
+        # must survive as a filename character, not become a directory separator.
+        ("file:///tmp/Region%5CFrance.txt", r"Region\France"),
         # Raw filesystem paths -- OS-agnostic (backslashes resolved even off-Windows).
         ("/home/user/report.pdf", "report"),
         (r"C:\Users\me\report.pdf", "report"),
@@ -72,6 +75,30 @@ def test_metadata_name_is_decoded_and_extensionless_for_file_uri():
     metadata = asyncio.run(_run())
     # Pre-fix this was "Annual%20Report%202025"; the extension lives in its own field.
     assert metadata["name"] == "Annual Report 2025"
+    assert metadata["extension"] == "txt"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a backslash is a path separator on Windows")
+def test_metadata_name_preserves_a_literal_backslash_in_a_file_uri():
+    """A POSIX filename containing a backslash survives the ``file://`` round trip.
+
+    ``Path.as_uri()`` percent-encodes the backslash as ``%5C``. Decoding it and then
+    resolving the URI path as a POSIX path keeps it in the name instead of treating
+    it as a directory separator.
+    """
+
+    async def _run():
+        directory = tempfile.mkdtemp()
+        file_path = os.path.join(directory, "Region\\France.txt")
+        with open(file_path, "w") as handle:
+            handle.write("hello world")
+
+        with open(file_path, "rb") as raw:
+            reader = FileBufferedReader(raw, name=Path(file_path).as_uri())
+            return await get_file_metadata(reader)
+
+    metadata = asyncio.run(_run())
+    assert metadata["name"] == "Region\\France"
     assert metadata["extension"] == "txt"
 
 
