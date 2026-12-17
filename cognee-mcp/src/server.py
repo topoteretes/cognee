@@ -479,18 +479,18 @@ async def _prepare_sign_in(host: str, auth: CogneeOAuthProvider) -> None:
         await set_default_user_password_if_unset()
     public_password_accounts = await superusers_with_public_password()
     # Logged before the refusals below: a server that does not start says it too.
-    unclaimed = await default_user_with_unclaimed_memory(public_password_accounts)
-    auth.has_unclaimed_memory = unclaimed is not None
+    auth.has_unclaimed_memory = (
+        await default_user_with_unclaimed_memory(public_password_accounts) is not None
+    )
     if auth.has_unclaimed_memory:
         logger.warning(
-            "The default user (%s) owns memory in this database, and nobody has chosen its "
+            "The default user owns memory in this database, and nobody has chosen its "
             "password. Before cognee-mcp 1.0.0 the http and sse transports ran every call as "
             "that account (stdio, the cognee SDK and the CLI still do), so memory stored that "
             "way is there, and an account created on the sign-in page sees none of it. To sign "
             "in to it with an email and password of your own, stop the server and run `python "
             "migrations/migrate_default_user_data.py`: see 'Upgrading to v1.0.0' in "
-            "cognee-mcp/README.md. This concerns the http and sse transports only.",
-            unclaimed,
+            "cognee-mcp/README.md. This concerns the http and sse transports only."
         )
     if not await someone_can_sign_in() and not (
         auth.allow_registration and {"login", "register"} <= await auth.login_methods()
@@ -502,11 +502,10 @@ async def _prepare_sign_in(host: str, auth: CogneeOAuthProvider) -> None:
         )
     if public_password_accounts:
         message = (
-            f"The password of {', '.join(public_password_accounts)} is the public "
-            "'default_password', so anyone who reaches this server can sign in as that "
-            "superuser. DEFAULT_USER_PASSWORD never replaces a stored password: change it "
-            "through the cognee API, signed in as that account, with PATCH /api/v1/users/me "
-            'and the body {"password": "<new password>"}. On a docker compose stack with '
+            "At least one superuser still uses the public default password. "
+            "DEFAULT_USER_PASSWORD never replaces a stored password. Sign in as each "
+            "affected superuser and change its password through the Cognee API with "
+            "PATCH /api/v1/users/me. On a docker compose stack with "
             "no data to keep, `docker compose down -v` and a DEFAULT_USER_PASSWORD of your "
             "own in .env start over instead."
         )

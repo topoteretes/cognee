@@ -1827,17 +1827,19 @@ async def test_the_public_default_password_stops_the_server_unless_only_this_mac
 
     if starts:
         await server._prepare_sign_in(host, auth)
-        assert "default_password" in caplog.text
+        assert "public default password" in caplog.text
         assert "listens on this machine only" in caplog.text
         # The exception trusts the bind address, so it says what it assumes.
         assert "reverse proxy or a tunnel" in caplog.text
+        output = caplog.text
     else:
-        with pytest.raises(ValueError, match="public 'default_password'.*does not start") as error:
+        with pytest.raises(ValueError, match="public default password.*does not start") as error:
             await server._prepare_sign_in(host, auth)
-        # The account, and both ways out: DEFAULT_USER_PASSWORD changes nothing here.
-        assert "earlier-default@example.com" in str(error.value)
-        assert "PATCH /api/v1/users/me" in str(error.value)
-        assert "docker compose down -v" in str(error.value)
+        output = str(error.value)
+    assert "earlier-default@example.com" not in output
+    assert "default_password" not in output
+    assert "PATCH /api/v1/users/me" in output
+    assert "docker compose down -v" in output
 
 
 @pytest.mark.asyncio
@@ -1963,7 +1965,7 @@ async def test_unclaimed_default_user_memory_is_pointed_at_the_migration(
         with pytest.raises(ValueError, match="Nobody can sign in"):
             await server._prepare_sign_in("127.0.0.1", auth)
 
-    assert "default_user@example.com" in caplog.text
+    assert "default_user@example.com" not in caplog.text
     assert "migrations/migrate_default_user_data.py" in caplog.text
     assert "Upgrading to v1.0.0" in caplog.text
     assert "http and sse transports only" in caplog.text

@@ -337,8 +337,8 @@ class CogneeOAuthProvider(OAuthProvider):
         while True:
             try:
                 await self._store.cull()
-            except Exception as error:  # noqa: BLE001 - one failed round must not end the timer
-                logger.warning("MCP sign-in: removing expired entries failed: %s", error)
+            except Exception:
+                logger.warning("MCP sign-in: removing expired entries failed", exc_info=True)
             await asyncio.sleep(interval)
 
     # ── Clients ──────────────────────────────────────────────────────────────

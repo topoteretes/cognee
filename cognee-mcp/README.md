@@ -435,9 +435,9 @@ superuser anyone can sign in as. The server starts with it, with a warning, only
 binds a loopback address (`--host 127.0.0.1`, the default outside Docker) and its
 `MCP_BASE_URL` is a loopback address too. Any other bind does not start with it, which
 includes every Docker container (they bind `0.0.0.0`, and the server cannot see on which
-address the port is published). Every active superuser is checked, not only the current
-`DEFAULT_USER_EMAIL`, and the error names the account. Change the password through the
-cognee API, signed in as that account: `PATCH /api/v1/users/me` with the body
+address the port is published). Cognee checks every active superuser, including accounts
+created under earlier values of `DEFAULT_USER_EMAIL`. Startup messages omit account emails.
+Sign in as each affected superuser and send `PATCH /api/v1/users/me` with the body
 `{"password": "<new password>"}`. `DEFAULT_USER_PASSWORD` never replaces a password the
 account already has. Without an API server, the migration script in
 [Upgrading to v1.0.0](#-upgrading-to-v100) sets a password of your own on that account.
