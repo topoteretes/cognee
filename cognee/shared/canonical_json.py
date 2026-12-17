@@ -55,7 +55,8 @@ def format_number(value: float) -> str:
     # only the placement of the decimal point and exponent differs.
     sign, digit_tuple, exponent = Decimal(repr(value)).as_tuple()
     digits = "".join(str(digit) for digit in digit_tuple).rstrip("0")
-    exponent += len(digit_tuple) - len(digits)
+    # NaN and infinities were refused above, so the exponent is a number, not 'n'/'N'/'F'.
+    exponent = int(exponent) + len(digit_tuple) - len(digits)
     digit_count = len(digits)
     point = digit_count + exponent  # digits before the decimal point
 
