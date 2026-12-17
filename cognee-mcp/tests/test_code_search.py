@@ -54,7 +54,7 @@ async def test_code_search_schema_is_available_in_default_mode():
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
 
-    schema = tools["code_search"].inputSchema
+    schema = tools["code_search"].input_schema
     properties = schema["properties"]
     assert {"operation", "arguments", "dataset_ids", "query", "top_k"} <= set(properties)
     assert "dataset_ids" in tools["recall"].inputSchema["properties"]

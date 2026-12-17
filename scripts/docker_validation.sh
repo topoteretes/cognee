@@ -51,7 +51,14 @@ RUN_ARGS=(
   -e LLM_API_KEY=mock-key
 )
 if [[ "$IMAGE" == *"cognee-mcp"* ]]; then
-  RUN_ARGS+=(-e TRANSPORT_MODE=http)
+  # Over http the server requires sign-in: it does not start without the
+  # address clients reach it at (the container binds 0.0.0.0) or without an
+  # account that can sign in. A random password, never the public default one.
+  RUN_ARGS+=(
+    -e TRANSPORT_MODE=http
+    -e MCP_BASE_URL=http://localhost:8000
+    -e "DEFAULT_USER_PASSWORD=$(openssl rand -hex 16)"
+  )
 fi
 docker run "${RUN_ARGS[@]}" "$FULL_IMAGE"
 
