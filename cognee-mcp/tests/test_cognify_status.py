@@ -185,15 +185,20 @@ async def test_default_status_fails_when_the_caller_is_unknown(direct_client, mo
 
 
 @pytest.mark.asyncio
-async def test_default_status_uses_the_only_match_of_a_listing_without_owners(
+async def test_the_only_match_of_a_listing_without_owners_is_not_assumed_owned(
     direct_client, monkeypatch
 ):
-    """An older server lists no owner IDs: one dataset of that name is unambiguous."""
+    """It may be a teammate's shared dataset, while the caller's own does not exist yet."""
     monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
-    await server.cognify_status()
-    direct_client.sdk.get_status.assert_awaited_once_with(
-        [direct_client.dataset_id], ["cognify_pipeline"]
-    )
+    monkeypatch.setattr(server, "_task_errors", {})
+    server._record_task_error("project", "LLM key rejected")
+
+    result = await server.cognify_status()
+    assert "dataset_id from list_datasets" in result[0].text
+    direct_client.sdk.get_status.assert_not_awaited()
+
+    by_id = await server.cognify_status(dataset_id=str(direct_client.dataset_id))
+    assert "LLM key rejected" not in by_id[0].text
 
 
 @pytest.mark.asyncio
@@ -213,7 +218,10 @@ async def test_default_write_is_found_by_the_uuid_of_the_default_dataset(
         assert "LLM key rejected" in result[0].text and "disk full" in result[0].text
 
     monkeypatch.setattr(server.cognee_client, "recall", AsyncMock(return_value=[]))
-    monkeypatch.setattr(server.cognee_client, "get_recall_state", AsyncMock())
+    probe = AsyncMock(return_value=server.RecallState("none"))
+    monkeypatch.setattr(server.cognee_client, "get_recall_state", probe)
+    listing = direct_client.sdk.list_datasets
+    listing.reset_mock()
     gate = asyncio.Event()
     task = server._track_background(gate.wait(), dataset="project")
     try:
@@ -224,6 +232,29 @@ async def test_default_write_is_found_by_the_uuid_of_the_default_dataset(
         await task
     assert own[0].text.startswith("still indexing")
     assert not other[0].text.startswith("still indexing")
+    # One listing per recall: the diagnostics reuse the one the ownership check fetched.
+    assert listing.await_count == 2
+    assert [d["id"] for d in probe.await_args.kwargs["visible"]] == [own_id]
+
+
+@pytest.mark.asyncio
+async def test_default_write_lookup_stays_within_the_diagnostics_budget(direct_client, monkeypatch):
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
+    monkeypatch.setattr(server, "_RECALL_STATE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(server.cognee_client, "recall", AsyncMock(return_value=[]))
+
+    async def stalled(**kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server.cognee_client, "list_datasets", stalled)
+    gate = asyncio.Event()
+    task = server._track_background(gate.wait(), dataset="project")
+    try:
+        result = await asyncio.wait_for(server.recall("q", dataset_ids=str(uuid4())), timeout=2)
+    finally:
+        gate.set()
+        await task
+    assert result[0].text == "no matching memories"
 
 
 @pytest.mark.asyncio

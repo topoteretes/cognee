@@ -260,6 +260,22 @@ async def test_direct_mode_passes_native_uuids_to_sdk(monkeypatch):
     assert sdk.forget.await_args.kwargs["dataset_id"] == SHARED
 
 
+async def test_positional_client_arguments_never_reach_the_sdk():
+    """forget("engineering") once named a dataset; it must not become everything=True."""
+    client = CogneeClient()
+    client.cognee = sdk = SimpleNamespace(
+        forget=AsyncMock(), recall=AsyncMock(), search=AsyncMock()
+    )
+    with pytest.raises(TypeError):
+        await client.forget("engineering")
+    with pytest.raises(TypeError):
+        await client.recall("q", None, ["notes"])
+    with pytest.raises(TypeError):
+        await client.search("q", "CHUNKS", ["notes"])
+    for call in (sdk.forget, sdk.recall, sdk.search):
+        call.assert_not_awaited()
+
+
 async def test_queued_write_and_error_follow_only_the_shared_uuid(monkeypatch):
     client = SimpleNamespace(
         remember=AsyncMock(side_effect=ValueError("write refused")),

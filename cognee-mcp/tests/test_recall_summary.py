@@ -156,7 +156,9 @@ async def test_marker_is_not_a_hit_and_indexing_state_is_checked(monkeypatch):
     assert result[0].text.startswith("still indexing — 12/40 items processed")
     assert result[0].text.endswith("[system] Graph warming up")
     # The caller shares its remaining budget so every hop inside is bounded by it.
-    fake.get_recall_state.assert_awaited_once_with(dataset_ids=[project], deadline=ANY)
+    fake.get_recall_state.assert_awaited_once_with(
+        dataset_ids=[project], deadline=ANY, visible=None
+    )
 
 
 @pytest.mark.asyncio
@@ -319,7 +321,7 @@ async def test_direct_diagnostics_skip_status_without_a_readable_dataset(monkeyp
 async def test_diagnostic_deadline_cancels_probe(monkeypatch):
     cancelled = asyncio.Event()
 
-    async def probe(*, dataset_ids, deadline=None):
+    async def probe(*, dataset_ids, deadline=None, visible=None):
         try:
             await asyncio.Event().wait()
         finally:

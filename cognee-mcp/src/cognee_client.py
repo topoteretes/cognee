@@ -536,6 +536,7 @@ class CogneeClient:
         self,
         query_text: str,
         query_type: str,
+        *,
         dataset_ids: list[UUID] | None = None,
         system_prompt: str | None = None,
         top_k: int = 15,
@@ -1021,11 +1022,13 @@ class CogneeClient:
         dataset_ids: list[UUID] | None = None,
         *,
         deadline: float | None = None,
+        visible: list[dict[str, Any]] | None = None,
     ) -> RecallState:
         """Best-effort empty-result diagnostics; never fetch documents or run an LLM.
 
         Only datasets the caller can read are resolved, and these reads are
-        skipped entirely for successful hits.
+        skipped entirely for successful hits. ``visible`` is a dataset listing
+        the caller already fetched, used instead of fetching it again.
 
         `deadline` is an ``asyncio`` event-loop timestamp. Every hop is bounded
         by what is left of it, so the sum of the inner timeouts can never exceed
@@ -1045,8 +1048,9 @@ class CogneeClient:
         # cognify_pipeline, and the server answers that deprecated name with the
         # same cognify run, so asking for both would count one build twice.
         pipelines = ["add_pipeline", "cognify_pipeline"]
-        hop = remaining()
-        visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
+        if visible is None:
+            hop = remaining()
+            visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
         if dataset_ids is not None:
             wanted = {str(dataset_id) for dataset_id in dataset_ids}
             selected = [d for d in visible if str(d.get("id")) in wanted]
@@ -1078,6 +1082,7 @@ class CogneeClient:
         self,
         query_text: str,
         search_type: str | None = None,
+        *,
         dataset_ids: list[UUID] | None = None,
         session_id: str | None = None,
         system_prompt: str | None = None,
@@ -1160,6 +1165,7 @@ class CogneeClient:
 
     async def forget(
         self,
+        *,
         everything: bool = False,
         data_id: UUID | None = None,
         dataset_id: UUID | None = None,
@@ -1170,7 +1176,8 @@ class CogneeClient:
         Mirrors cognee.forget()'s targeting options rather than a subset of
         them: whole-dataset (by id), a single data item, everything,
         or the caller's own search history (``clean_history``, alone or with
-        a target).
+        a target). Keyword-only: a positional value must never land on
+        ``everything``.
         """
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/forget"

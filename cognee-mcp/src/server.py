@@ -791,18 +791,19 @@ async def recall(
             items = recall_items(results)
             # An ambiguous name is answered: no indexing hint, no diagnostics.
             ambiguous = empty_state is not None and empty_state.state == "ambiguous"
-            if not items and not ambiguous and await _write_is_queued(ids):
+            if not items and not ambiguous and _write_is_queued(ids):
                 empty_state = RecallState("indexing")
-            elif not items and empty_state is None:
+            elif not items and not ambiguous:
+                # One budget for every lookup an empty result triggers.
                 try:
                     deadline = asyncio.get_running_loop().time() + _RECALL_STATE_TIMEOUT_SECONDS
                     empty_state = await asyncio.wait_for(
-                        cognee_client.get_recall_state(dataset_ids=ids, deadline=deadline),
+                        _empty_recall_state(ids, empty_state, deadline),
                         timeout=_RECALL_STATE_TIMEOUT_SECONDS,
                     )
                 except Exception:
                     logger.debug("Recall empty-state diagnostics unavailable", exc_info=True)
-                    empty_state = RecallState("none")
+                    empty_state = empty_state or RecallState("none")
             return [
                 types.TextContent(
                     type="text",
@@ -1723,19 +1724,21 @@ async def _dataset_caller_id(datasets: list[dict]) -> str | None:
 async def _own_default_dataset(datasets: list[dict]) -> dict | None:
     """The caller's own dataset with this client's default name, or None if it has none.
 
-    A dataset shared with the caller may have the same name. Owner IDs tell
-    them apart; a listing without owner IDs has only the name to go by. Raises
-    ValueError when the caller's own dataset cannot be singled out.
+    A dataset shared with the caller may have the same name, even when it is
+    the only one, so a match counts only once its owner ID is the caller's.
+    Raises ValueError when ownership cannot be established: the listing has no
+    owner IDs, the caller is unknown, or the caller owns several.
     """
     default_name = _agent_scoped_default_dataset()
     matches = [d for d in datasets if d.get("name") == default_name]
-    if any(dataset_owner_id(d) for d in matches):
-        caller = await _dataset_caller_id(matches)
-        if not caller:
-            raise ValueError(
-                "cannot identify your default dataset. Pass dataset_id from list_datasets."
-            )
-        matches = [d for d in matches if dataset_owner_id(d) == caller]
+    if not matches:
+        return None
+    caller = await _dataset_caller_id(matches)
+    if not caller:
+        raise ValueError(
+            "cannot identify your default dataset. Pass dataset_id from list_datasets."
+        )
+    matches = [d for d in matches if dataset_owner_id(d) == caller]
     if len(matches) > 1:
         raise ValueError(
             f"several datasets are named '{default_name}'. Pass dataset_id from list_datasets."
@@ -1756,27 +1759,43 @@ async def _is_tracked_default(dataset: dict, datasets: list[dict]) -> bool:
         return False
 
 
-async def _write_is_queued(dataset_ids: list[UUID] | None) -> bool:
-    """Whether a background remember is still running for the datasets a recall reads.
+def _pending_write_labels() -> set[str]:
+    """The labels background remembers that are still running were tracked under."""
+    return {label for task, label in _background_task_datasets.items() if not task.done()}
 
-    A default write is tracked by the default dataset's name and an explicit one
-    by UUID, so a recall filtered by UUID also checks the caller's default dataset.
-    """
-    pending = {label for task, label in _background_task_datasets.items() if not task.done()}
+
+def _write_is_queued(dataset_ids: list[UUID] | None) -> bool:
+    """Whether a background remember is still running for the datasets a recall reads."""
+    pending = _pending_write_labels()
     if dataset_ids is None:
         return bool(pending)
-    targets = {str(dataset_id) for dataset_id in dataset_ids}
-    if pending & targets:
-        return True
-    if _agent_scoped_default_dataset() not in pending:
-        return False
-    try:
-        own_default = await _own_default_dataset(await cognee_client.list_datasets())
-    except Exception:
-        # A hint on an empty result, as best-effort as the diagnostics after it.
-        logger.debug("Could not resolve the default dataset of a queued write", exc_info=True)
-        return False
-    return own_default is not None and str(own_default["id"]) in targets
+    return not pending.isdisjoint(str(dataset_id) for dataset_id in dataset_ids)
+
+
+async def _empty_recall_state(
+    dataset_ids: list[UUID] | None, marker: RecallState | None, deadline: float
+) -> RecallState:
+    """Why a recall came back empty: a queued default write, else ``marker`` or the diagnostics.
+
+    A default write is tracked by the default dataset's name, so a recall
+    filtered by UUID checks whether one of its IDs is the caller's own default.
+    The dataset listing that takes is handed on to the diagnostics.
+    """
+    visible = None
+    if dataset_ids is not None and _agent_scoped_default_dataset() in _pending_write_labels():
+        hop = max(0.2, deadline - asyncio.get_running_loop().time())
+        visible = await cognee_client.list_datasets(timeout=hop)
+        try:
+            own_default = await _own_default_dataset(visible)
+        except ValueError:
+            own_default = None
+        if own_default and str(own_default["id"]) in {str(i) for i in dataset_ids}:
+            return RecallState("indexing")
+    if marker is not None:
+        return marker
+    return await cognee_client.get_recall_state(
+        dataset_ids=dataset_ids, deadline=deadline, visible=visible
+    )
 
 
 @registry.tool(tags={"datasets"})
