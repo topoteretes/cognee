@@ -325,6 +325,7 @@ class CogneeApiClient:
         session_id: str | None = None,
         node_name: list[str] | None = None,
         only_context: bool = False,
+        include_references: bool = False,
         verbose: bool = False,
     ) -> list:
         # search_type=None (the server default) auto-routes the query; with
@@ -334,6 +335,7 @@ class CogneeApiClient:
             "search_type": search_type,
             "top_k": top_k,
             "only_context": only_context,
+            "include_references": include_references,
             "verbose": verbose,
         }
         if datasets:
