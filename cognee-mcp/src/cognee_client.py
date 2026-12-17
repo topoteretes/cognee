@@ -9,6 +9,7 @@ This module provides a unified interface for interacting with Cognee, supporting
 import asyncio
 import base64
 import hashlib
+import http.cookiejar
 import io
 import json
 import mimetypes
@@ -45,6 +46,11 @@ try:
     from .retrieval_utils import get_chunk_neighbors_from_graph, get_document_from_graph
 except ImportError:
     from retrieval_utils import get_chunk_neighbors_from_graph, get_document_from_graph
+
+try:
+    from .caller import CLOUD_CALLER, caller_user_kwargs, get_caller_token, get_caller_user
+except ImportError:
+    from caller import CLOUD_CALLER, caller_user_kwargs, get_caller_token, get_caller_user
 
 logger = get_logger()
 
@@ -251,6 +257,22 @@ def _default_recall_retriever_config() -> dict | None:
     return config or None
 
 
+async def get_api_user_id(
+    client: httpx.AsyncClient, headers: dict[str, str], *, api_url: str = ""
+) -> str | None:
+    """Ask the issuing API for the credential owner, relative to the client's base URL."""
+    response = await client.get(
+        f"{api_url}/api/v1/users/me",
+        headers=headers,
+        timeout=READ_TIMEOUT_SECONDS,
+        follow_redirects=False,
+    )
+    if response.status_code in (401, 403):
+        return None
+    response.raise_for_status()
+    return str(response.json()["id"])
+
+
 class CogneeClient:
     """
     Unified client for interacting with Cognee via direct calls or HTTP API.
@@ -299,9 +321,15 @@ class CogneeClient:
             # routes with a trailing slash (e.g. /api/v1/datasets/) and 307-redirects
             # the slash-less form. Without following redirects, GETs like
             # list_datasets() silently read the empty redirect body as "no data".
+            # One client serves every caller of the sse / http transports, so it
+            # keeps no cookies (one caller's would authenticate the next) and
+            # sends no API key to another host on a redirect.
             self.client = httpx.AsyncClient(
-                timeout=300.0, follow_redirects=True
-            )  # 5 minute timeout for long operations
+                timeout=300.0,  # 5 minute timeout for long operations
+                follow_redirects=True,
+                cookies=_NoCookies(),
+                event_hooks={"request": [self._drop_credentials_off_origin]},
+            )
         else:
             logger.info("Cognee client initialized in direct mode")
             # Import cognee only if we're using direct mode
@@ -309,26 +337,68 @@ class CogneeClient:
 
             self.cognee = _cognee
 
+    async def _drop_credentials_off_origin(self, request: httpx.Request) -> None:
+        """Remove the API key headers from a request that left the API's origin.
+
+        httpx removes ``Authorization`` when a redirect changes origin, but not
+        ``X-Api-Key`` or ``X-Tenant-Id``, which carry the caller's own key.
+        """
+        api = httpx.URL(self.api_url)
+        if (request.url.scheme, request.url.host, request.url.port) != (
+            api.scheme,
+            api.host,
+            api.port,
+        ):
+            request.headers.pop("X-Api-Key", None)
+            request.headers.pop("X-Tenant-Id", None)
+
     def _get_headers(self, include_content_type: bool = True) -> dict[str, str]:
         """Get headers for API requests.
+
+        The credential is the caller's own over sse / streamable http, where
+        every caller presents one, and the configured api_token over stdio.
+        """
+        headers: dict[str, str] = {}
+        if include_content_type:
+            headers["Content-Type"] = "application/json"
+        caller_token = get_caller_token()
+        headers.update(self._auth_headers(caller_token.token if caller_token else self.api_token))
+        return headers
+
+    def _auth_headers(self, credential: str | None) -> dict[str, str]:
+        """Headers that present ``credential`` to the API.
 
         Uses X-Api-Key (+ optional X-Tenant-Id) when api_auth_scheme is "x-api-key"
         or for tenant APIs (cloud), and falls back to Bearer token when
         api_auth_scheme is "bearer" or by default for local/self-hosted backends.
         """
-        headers: dict[str, str] = {}
-        if include_content_type:
-            headers["Content-Type"] = "application/json"
-        if self.api_token:
-            if self.api_auth_scheme == "x-api-key" or (
-                self.api_auth_scheme is None and self.tenant_id
-            ):
-                headers["X-Api-Key"] = self.api_token
-                if self.tenant_id:
-                    headers["X-Tenant-Id"] = self.tenant_id
-            else:
-                headers["Authorization"] = f"Bearer {self.api_token}"
-        return headers
+        if not credential:
+            return {}
+        if self.api_auth_scheme == "x-api-key" or (self.api_auth_scheme is None and self.tenant_id):
+            headers = {"X-Api-Key": credential}
+            if self.tenant_id:
+                headers["X-Tenant-Id"] = self.tenant_id
+            return headers
+        return {"Authorization": f"Bearer {credential}"}
+
+    async def get_credential_owner(self, credential: str) -> str | None:
+        """The id of the API user ``credential`` belongs to, or None (API mode).
+
+        The id, not the email: an email can be changed or later taken by another
+        account, and per-caller state is kept under this value.
+
+        Asked of the API on every MCP request: the API owns the users, and a
+        key revoked there stops working here at once. A redirect is not
+        followed: only the API's own answer says whose credential it is.
+
+        ``/api/v1/users/me`` is served by the cognee API and by a Cognee Cloud
+        tenant alike, and both refuse it without a valid credential even when
+        the API has authentication off, so a worthless token is never taken
+        for the API's default user.
+        """
+        return await get_api_user_id(
+            self.client, self._auth_headers(credential), api_url=self.api_url
+        )
 
     @staticmethod
     def _json_or_success(response: httpx.Response) -> dict[str, Any]:
@@ -455,7 +525,9 @@ class CogneeClient:
             return response.json()
         else:
             with redirect_stdout(sys.stderr):
-                await self.cognee.add(data, dataset_name=dataset_name, node_set=node_set)
+                await self.cognee.add(
+                    data, dataset_name=dataset_name, node_set=node_set, **await caller_user_kwargs()
+                )
                 return {"status": "success", "message": "Data added successfully"}
 
     async def cognify(
@@ -501,7 +573,7 @@ class CogneeClient:
         else:
             # Direct mode: Call cognee directly
             with redirect_stdout(sys.stderr):
-                kwargs = {}
+                kwargs = await caller_user_kwargs()
                 if datasets:
                     kwargs["datasets"] = datasets
                 if custom_prompt:
@@ -583,6 +655,7 @@ class CogneeClient:
                     "query_type": SearchType[query_type.upper()],
                     "query_text": query_text,
                     "top_k": top_k,
+                    **await caller_user_kwargs(),
                 }
                 search_kwargs.update(self._read_scope(dataset_ids))
                 if system_prompt:
@@ -628,10 +701,8 @@ class CogneeClient:
             return self._json_or_success(response)
         else:
             # Direct mode: Call cognee directly
-            from cognee.modules.users.methods import get_default_user
-
             with redirect_stdout(sys.stderr):
-                user = await get_default_user()
+                user = await get_caller_user()
                 result = await self.cognee.datasets.delete_data(
                     dataset_id=dataset_id,
                     data_id=data_id,
@@ -758,10 +829,10 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
         else:
-            # Direct mode: every dataset the default user can read, as in API
+            # Direct mode: every dataset the caller can read, as in API
             # mode. The SDK routes to the remote instance under a serve URL.
             with redirect_stdout(sys.stderr):
-                datasets = await self.cognee.datasets.list_datasets()
+                datasets = await self.cognee.datasets.list_datasets(**await caller_user_kwargs())
                 return [
                     {
                         "id": str(d.id),
@@ -786,10 +857,10 @@ class CogneeClient:
             return dataset_id
 
         from cognee.modules.data.methods.create_authorized_dataset import create_authorized_dataset
-        from cognee.modules.users.methods import get_default_user
 
         with redirect_stdout(sys.stderr):
-            dataset = await create_authorized_dataset(name, await get_default_user())
+            # The network caller, or the default user over stdio.
+            dataset = await create_authorized_dataset(name, await get_caller_user())
             return dataset.id
 
     async def get_document(
@@ -889,7 +960,8 @@ class CogneeClient:
         Pass either `data` (text) or `filename` + `content_base64` (file
         upload), not both. File uploads are permanent-memory only.
         ontology_key selects one or more uploaded ontologies for permanent
-        extraction; local mode resolves keys for the default user.
+        extraction; local mode resolves keys for the calling user (the
+        default user over stdio).
         node_set tags permanent data and, with session_id, pins the session's
         node set (the typed entry's ``node_set`` field in API mode, the
         call-level kwarg in local mode); a different set on a pinned session
@@ -963,17 +1035,17 @@ class CogneeClient:
                     from cognee.modules.ontology.rdf_xml.RDFLibOntologyResolver import (
                         RDFLibOntologyResolver,
                     )
-                    from cognee.modules.users.methods import get_default_user
 
-                    # Look the ontology up under the same user the write will use.
-                    # remember() resolves `user` to get_default_user() when it is not
-                    # passed, so resolving it here and NOT pinning it on the call keeps
-                    # one user-resolution path; pinning it only on this branch gave the
-                    # same tool call two, differing on an unrelated argument.
-                    # setup() first -- get_default_user() queries the database, and
+                    # Look the ontology up under the same user the write will use:
+                    # the network caller, or over stdio the default user, which
+                    # remember() resolves itself when no user is passed. Pinning
+                    # the default user only on this branch gave the same tool
+                    # call two user-resolution paths, differing on an unrelated
+                    # argument.
+                    # setup() first -- the user lookup queries the database, and
                     # remember() is careful to initialise before resolving a user.
                     await setup()
-                    user = await get_default_user()
+                    user = await get_caller_user()
                     # Same loader as the REST cognify/remember routers: the stored
                     # upload keeps its detected format, filename and content type,
                     # so Turtle/JSON-LD ontologies are parsed with the right parser.
@@ -990,7 +1062,7 @@ class CogneeClient:
                 else:
                     remember_data = data
 
-                kwargs = {"data": remember_data}
+                kwargs = {"data": remember_data, **await caller_user_kwargs()}
                 if dataset_id:
                     kwargs["dataset_id"] = dataset_id
                 else:
@@ -1161,7 +1233,9 @@ class CogneeClient:
                     kwargs["only_context"] = True
                 if retriever_specific_config:
                     kwargs["retriever_specific_config"] = retriever_specific_config
-                return await self.cognee.recall(query_text=query_text, **kwargs)
+                return await self.cognee.recall(
+                    query_text=query_text, **kwargs, **await caller_user_kwargs()
+                )
 
     async def forget(
         self,
@@ -1194,6 +1268,7 @@ class CogneeClient:
         else:
             with redirect_stdout(sys.stderr):
                 return await self.cognee.forget(
+                    **await caller_user_kwargs(),
                     everything=everything,
                     data_id=data_id,
                     dataset_id=dataset_id,
@@ -1237,7 +1312,10 @@ class CogneeClient:
             return response.json()
         else:
             with redirect_stdout(sys.stderr):
-                kwargs: dict[str, Any] = {"dataset": dataset_id or dataset_name}
+                kwargs: dict[str, Any] = {
+                    "dataset": dataset_id or dataset_name,
+                    **await caller_user_kwargs(),
+                }
                 if session_ids:
                     kwargs["session_ids"] = session_ids
                 if build_global_context_index:
@@ -1417,6 +1495,7 @@ class CogneeClient:
                         if dataset_id
                         else {"dataset_name": dataset_name}
                     ),
+                    **await caller_user_kwargs(),
                 )
             to_dict = getattr(remembered, "to_dict", None)
             result = to_dict() if callable(to_dict) else dict(remembered or {})
@@ -1437,6 +1516,11 @@ class CogneeClient:
         Cognee Cloud) and those in datasets shared with it; writes and deletes
         only ever reach the caller's own. This id tells the two apart.
         """
+        # A network client serves multiple users. Authentication has already
+        # resolved this request's identity, except for the shared Cloud key.
+        token = get_caller_token()
+        if token is not None and token.client_id != CLOUD_CALLER:
+            return token.subject
         cached = self.__dict__.get("_caller_user_id")
         if cached:
             return cached
@@ -1451,16 +1535,14 @@ class CogneeClient:
         else:
             from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
             from cognee.modules.users.exceptions.exceptions import UserNotFoundError
-            from cognee.modules.users.methods import get_default_user
 
             with redirect_stdout(sys.stderr):
                 try:
-                    user_id = (await get_default_user()).id
+                    user_id = (await get_caller_user()).id
                 except (DatabaseNotCreatedError, UserNotFoundError):
                     user_id = None
         if user_id:
-            # Lazily, not in __init__: the hosted server builds its own client
-            # without calling it, and one client always acts as one user.
+            # Only stdio and a single Cloud account use the client-wide cache.
             self.__dict__["_caller_user_id"] = str(user_id)
             return str(user_id)
         return None
@@ -1521,6 +1603,7 @@ class CogneeClient:
                 qa_id=qa_id,
                 feedback_text=feedback_text,
                 feedback_score=score,
+                **await caller_user_kwargs(),
             )
         return {"updated": bool(updated), "error": None}
 
@@ -1563,14 +1646,14 @@ class CogneeClient:
         from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
         from cognee.modules.session_lifecycle.metrics import list_session_rows
         from cognee.modules.users.exceptions.exceptions import UserNotFoundError
-        from cognee.modules.users.methods import get_default_user, get_visible_user_ids
+        from cognee.modules.users.methods import get_visible_user_ids
         from cognee.modules.users.permissions.methods import get_permitted_dataset_ids
 
         empty = {"sessions": [], "total": 0, "limit": limit, "offset": offset, "has_more": False}
         window = SESSION_RANGES.get(time_range)
         with redirect_stdout(sys.stderr):
             try:
-                user = await get_default_user()
+                user = await get_caller_user()
             except (DatabaseNotCreatedError, UserNotFoundError):
                 return empty  # nothing was ever stored, so there are no sessions
             # The visibility the sessions API applies: the caller's sessions, its
@@ -1640,12 +1723,12 @@ class CogneeClient:
         from cognee.infrastructure.session.get_session_manager import get_session_manager
         from cognee.modules.session_lifecycle.metrics import get_session_row
         from cognee.modules.users.exceptions.exceptions import UserNotFoundError
-        from cognee.modules.users.methods import get_default_user, get_visible_user_ids
+        from cognee.modules.users.methods import get_visible_user_ids
         from cognee.modules.users.permissions.methods import get_permitted_dataset_ids
 
         with redirect_stdout(sys.stderr):
             try:
-                user = await get_default_user()
+                user = await get_caller_user()
             except (DatabaseNotCreatedError, UserNotFoundError):
                 return None
             # The same id may also exist under an agent of the caller's;
@@ -1712,7 +1795,9 @@ class CogneeClient:
             _raise_for_status(response, "Deleting the session")
             return True
         with redirect_stdout(sys.stderr):
-            return bool(await self.cognee.session.delete_session(session_id))
+            return bool(
+                await self.cognee.session.delete_session(session_id, **await caller_user_kwargs())
+            )
 
     async def close(self):
         """Close the HTTP clients: API mode's, and the serve connection's if one was made."""
@@ -1721,3 +1806,13 @@ class CogneeClient:
         serve_http = self.__dict__.pop("_serve_http", None)
         if serve_http is not None:
             await serve_http.aclose()
+
+
+class _NoCookies(http.cookiejar.CookieJar):
+    """A cookie jar that never stores a cookie (see ``CogneeClient.__init__``)."""
+
+    def set_cookie(self, cookie: http.cookiejar.Cookie) -> None:
+        return None
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None

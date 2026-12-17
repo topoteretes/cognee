@@ -23,13 +23,14 @@ from uuid import UUID
 import httpx
 import pytest
 from fastmcp import Client
+from fastmcp.server.auth import AccessToken
 
 MCP_ROOT = Path(__file__).resolve().parents[1]  # cognee-mcp/
 if str(MCP_ROOT) not in sys.path:
     sys.path.insert(0, str(MCP_ROOT))
 
+from src import caller, server  # noqa: E402
 from src import cognee_client as client_module  # noqa: E402
-from src import server  # noqa: E402
 from src.cognee_client import CogneeClient, CogneeRequestError  # noqa: E402
 from src.server_utils import (  # noqa: E402
     format_dataset_list,
@@ -1037,6 +1038,24 @@ async def test_api_get_session_marks_ownership_with_one_users_me_lookup_on_an_ol
 
 
 @pytest.mark.asyncio
+async def test_shared_api_client_marks_session_ownership_for_each_caller():
+    async def handler(request):
+        assert request.url.path == "/api/v1/sessions/s"
+        return httpx.Response(200, json=old_server_record(user_id=CALLER_ID))
+
+    client = api_client(handler)
+    for user_id in (CALLER_ID, AGENT_ID):
+        token = AccessToken(token="key", client_id="cognee-api", subject=user_id, scopes=[])
+        reset = caller._caller_token.set(token)
+        try:
+            record = await client.get_session("s")
+            assert record["owned_by_caller"] is (user_id == CALLER_ID)
+        finally:
+            caller._caller_token.reset(reset)
+    await client.close()
+
+
+@pytest.mark.asyncio
 async def test_api_ownership_is_unknown_when_the_caller_cannot_be_told():
     async def handler(request):
         if request.url.path == "/api/v1/users/me":
@@ -1233,20 +1252,35 @@ def no_serve(monkeypatch):
     monkeypatch.setattr(serve_state(), "get_remote_client", lambda: None)
 
 
-@pytest.fixture
-def local_user(monkeypatch):
+@pytest.fixture(params=["stdio", "signed-in"])
+def local_user(monkeypatch, request):
     import cognee.modules.users.methods as users
     import cognee.modules.users.permissions.methods as permissions
 
     user = SimpleNamespace(id=UUID(CALLER_ID))
-    monkeypatch.setattr(users, "get_default_user", AsyncMock(return_value=user))
     monkeypatch.setattr(
         users, "get_visible_user_ids", AsyncMock(return_value=[user.id, UUID(AGENT_ID)])
     )
     monkeypatch.setattr(
         permissions, "get_permitted_dataset_ids", AsyncMock(return_value=[UUID(DATASET_ID)])
     )
-    return user
+    if request.param == "stdio":
+        monkeypatch.setattr(users, "get_default_user", AsyncMock(return_value=user))
+        yield user
+        return
+
+    async def get_user(user_id):
+        assert user_id == user.id
+        return user
+
+    monkeypatch.setattr(users, "get_user", get_user)
+    monkeypatch.setattr(users, "get_default_user", AsyncMock(side_effect=AssertionError))
+    token = AccessToken(token="key", client_id="mcp", subject=CALLER_ID, scopes=[])
+    reset = caller._caller_token.set(token)
+    try:
+        yield user
+    finally:
+        caller._caller_token.reset(reset)
 
 
 @pytest.mark.asyncio

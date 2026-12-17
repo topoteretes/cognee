@@ -68,6 +68,16 @@ host services with `DB_HOST=host.docker.internal`.
 Claude Code at it to use cognee memory from the IDE. Configure its `DB_*` env
 to match the main service so both see the same data.
 
+The server answers only authenticated callers. On first use the client opens a
+browser to sign in with a cognee account (`default_user@example.com` and its
+password), or it sends a cognee API key as `Authorization: Bearer <key>`. Both
+ports are published on `127.0.0.1` only. Compose requires `DEFAULT_USER_PASSWORD`
+in `.env` and does not start without it. On a stack from before that, the stored
+password is still the public `default_password` and the MCP service does not
+start with it: change it with `PATCH /api/v1/users/me` and `{"password": "..."}`,
+or start over with `docker compose down -v` (the setting never replaces a stored
+password).
+
 ## After changing providers mid-project
 
 Embeddings from different models are not comparable — after switching the
