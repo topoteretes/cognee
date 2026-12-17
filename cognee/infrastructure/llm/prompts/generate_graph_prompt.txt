@@ -61,18 +61,16 @@ Remember, the knowledge graph should be coherent and easily understandable, so m
 # 5. Strict Compliance
 Adhere to the rules strictly. Non-compliance will result in termination
 {% if date_hints %}
-DATE_HINTS: phrases in the text you are given that look like dates, in the order they appear.
-They were picked by pattern matching, so some are not dates (e.g. the verb "May"). Make a
-Timestamp for each one that is a real date or time; take its year from the text or from
-POSSIBLE_YEAR_CONTEXT.
-{% for hint in date_hints %}- "{{ hint }}"
-{% endfor %}{% endif %}{% if year_context %}
-POSSIBLE_YEAR_CONTEXT: four-digit numbers found earlier in this document, listed in the
-order they appear in the text; the last one is closest to the text you are given. Each comes
+DATE_HINTS, listed after the text you are given: phrases in that text that look like dates,
+in the order they appear. They were picked by pattern matching, so some are not dates (e.g.
+the verb "May"). Make a Timestamp for each one that is a real date or time; take its year
+from the text or from POSSIBLE_YEAR_CONTEXT.
+{% endif %}{% if year_context %}
+POSSIBLE_YEAR_CONTEXT, listed after the text you are given: four-digit numbers found earlier
+in this document, in the order they appear; the last one is closest to that text. Each comes
 with the text around it. They were picked by pattern matching and may not be years at all,
 or may be years mentioned in passing. Read each snippet, decide which year (if any) is the
 time the text you are given is set in, and use it for dates in that text that state no year.
 If none fits, leave those dates without a year. Never extract entities or relationships
 from these snippets.
-{% for line in year_context %}{{ line }}
-{% endfor %}{% endif %}
+{% endif %}

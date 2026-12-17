@@ -622,7 +622,7 @@ async def test_default_prompt_renders_hints_and_custom_prompt_is_verbatim():
     captured = []
 
     async def fake_llm(content, system_prompt, response_model, **kwargs):
-        captured.append(system_prompt)
+        captured.append((content, system_prompt))
         return KnowledgeGraph(nodes=[], edges=[])
 
     hints = TemporalHints(
@@ -635,18 +635,67 @@ async def test_default_prompt_renders_hints_and_custom_prompt_is_verbatim():
             "text", KnowledgeGraph, custom_prompt="MINE", temporal_hints=hints
         )
 
-    plain, hinted, custom = captured
+    (plain_text, plain), (_hinted_text, hinted), (custom_text, custom) = captured
     # Without date material neither block nor its rules appear.
     assert '"Timestamp"' in plain
     assert "DATE_HINTS" not in plain and "POSSIBLE_YEAR_CONTEXT" not in plain
-    # With it, each hint and snippet follows the rules, which say how to use them.
-    rules_end = hinted.index("# 5. Strict Compliance")
-    assert hinted.index('- "27 April"') > rules_end
-    assert hinted.index('- 1986: "…On 26 April 1986 the reactor…"') > rules_end
-    assert "some are not dates" in hinted
+    assert plain_text == "text"
+    # With it, the system prompt has the rules and explains both blocks, but holds no
+    # document text: the hints and snippets are in the user message.
+    assert "some are not dates" in hinted and "POSSIBLE_YEAR_CONTEXT, listed after" in hinted
     for rule in ('"218 BC"', '"the 1950s"', '"for three weeks"', '"six weeks later"'):
-        assert rule in hinted[:rules_end]
-    assert custom == "MINE"
+        assert rule in hinted
+    assert "27 April" not in hinted and "reactor" not in hinted
+    assert (custom_text, custom) == ("text", "MINE")
+
+
+@pytest.mark.asyncio
+async def test_hints_follow_the_chunk_in_the_user_message():
+    ecg = importlib.import_module(
+        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
+    )
+    captured = []
+
+    async def fake_llm(content, system_prompt, response_model, **kwargs):
+        captured.append(content)
+        return KnowledgeGraph(nodes=[], edges=[])
+
+    hints = TemporalHints(date_hints=("27 April",), year_context=('- 1986: "…in 1986…"',))
+    with patch.object(ecg.LLMGateway, "acreate_structured_output", side_effect=fake_llm):
+        await ecg.extract_content_graph(
+            "On 27 April it began.", KnowledgeGraph, temporal_hints=hints
+        )
+
+    (user_message,) = captured
+    assert user_message.startswith("On 27 April it began.\n\nDATE_HINTS (")
+    assert user_message.index('- "27 April"') < user_message.index("POSSIBLE_YEAR_CONTEXT (")
+    assert user_message.endswith('\n- 1986: "…in 1986…"')
+
+
+@pytest.mark.asyncio
+async def test_a_template_set_by_path_gets_no_hints():
+    ecg = importlib.import_module(
+        "cognee.infrastructure.llm.extraction.knowledge_graph.extract_content_graph"
+    )
+    captured = []
+
+    async def fake_llm(content, system_prompt, response_model, **kwargs):
+        captured.append((content, system_prompt))
+        return KnowledgeGraph(nodes=[], edges=[])
+
+    config = ecg.get_llm_config().model_copy(
+        update={"graph_prompt_path": "generate_graph_prompt_simple.txt"}
+    )
+    hints = TemporalHints(date_hints=("27 April",), year_context=('- 1986: "…in 1986…"',))
+    with (
+        patch.object(ecg, "get_llm_config", return_value=config),
+        patch.object(ecg.LLMGateway, "acreate_structured_output", side_effect=fake_llm),
+    ):
+        await ecg.extract_content_graph("text", KnowledgeGraph, temporal_hints=hints)
+
+    ((user_message, system_prompt),) = captured
+    assert user_message == "text"
+    assert "DATE_HINTS" not in system_prompt and "1986" not in system_prompt
 
 
 @pytest.mark.asyncio
