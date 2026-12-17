@@ -533,36 +533,44 @@ def _sign_in_files(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_expired_entries_are_removed_on_a_timer(provider, tmp_path):
+async def test_expired_entries_are_removed_on_a_timer(provider, tmp_path, monkeypatch):
     """Nothing reads an expired login, code or token again, so nothing else
     removes it. Anyone can create a pending login, so the removal runs at start
     and then on a timer, also when one round fails."""
-    await provider._store.put("stale", {"a": 1}, collection="access_tokens", ttl=0.01)
+    from unittest.mock import DEFAULT, AsyncMock
+
+    from src import oauth
+
+    async def put_expired(key):
+        await provider._store.put(key, {"a": 1}, collection="access_tokens", ttl=0.01)
+        await asyncio.sleep(0.05)
+
+    await put_expired("stale")
     await provider._store.put("kept", {"a": 1}, collection="clients")
     before = _sign_in_files(tmp_path)
-    await asyncio.sleep(0.05)
+    rounds = []
 
-    housekeeping = asyncio.create_task(provider.remove_expired_entries(interval=0.02))
-    await asyncio.sleep(0.01)
-    after_start = _sign_in_files(tmp_path)
+    # The timer sleeps after each pass. Observe that boundary instead of guessing
+    # how long the filesystem and the failed pass's logging will take.
+    async def next_round(interval):
+        assert interval == oauth.CULL_INTERVAL_SECONDS
+        rounds.append(_sign_in_files(tmp_path))
+        if len(rounds) == 1:
+            await put_expired("later")
+        elif len(rounds) == 3:
+            raise asyncio.CancelledError
 
-    await provider._store.put("later", {"a": 1}, collection="access_tokens", ttl=0.01)
-    with_later = _sign_in_files(tmp_path)
-    cull = provider._store.cull
-    failed = []
+    cull = AsyncMock(
+        wraps=provider._store.cull, side_effect=[DEFAULT, OSError("disk busy"), DEFAULT]
+    )
+    monkeypatch.setattr(provider._store, "cull", cull)
+    monkeypatch.setattr(oauth, "asyncio", SimpleNamespace(sleep=next_round))
+    with pytest.raises(asyncio.CancelledError):
+        await provider.remove_expired_entries()
 
-    async def failing_once():
-        if not failed:
-            failed.append(True)
-            raise OSError("disk busy")
-        await cull()
-
-    provider._store.cull = failing_once
-    await asyncio.sleep(0.15)
-    housekeeping.cancel()
-
+    after_start, after_failure, after_retry = rounds
     assert before - after_start, "the expired entry is still on disk after the first round"
-    assert failed and with_later - _sign_in_files(tmp_path), "a later round did not run"
+    assert after_failure - after_retry, "the next round did not reclaim the expired entry"
     assert await provider._store.get("kept", collection="clients") == {"a": 1}
 
 
