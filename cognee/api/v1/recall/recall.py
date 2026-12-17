@@ -815,6 +815,8 @@ async def recall(
         markers. Lanes with nothing to contribute add nothing.
 
     Raises:
+        UnknownRecallScopeError: A name in ``scope`` is not a known source. Also a
+            ``ValueError``, so existing ``except ValueError`` code keeps working.
         CogneeValidationError: Cognee has no database or default user yet when the
             graph or code lane runs; the two
             ``response_model`` values conflict; ``tools_trigger`` is invalid;

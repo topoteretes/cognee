@@ -350,6 +350,30 @@ def test_a_failure_after_output_arrives_as_a_single_error_event(client, monkeypa
     assert kinds[-1] == "error"
 
 
+def test_a_value_error_after_output_gets_the_generic_answer(client, monkeypatch):
+    """A plain ValueError after the first frame gets the same generic 409 the
+    JSON transport returns, and its text stays out of the stream (SDK-463)."""
+    secret = "vector column has 1536 dimensions, query has 1024"
+
+    async def _fails_after_the_answer(**_kwargs):
+        # The answer streams to the end; a later stage of the recall then fails,
+        # so the error reaches the client through the final-result path.
+        async with answer_scope(stage="generating"):
+            get_active_token_sink().put_delta("an answer")
+        raise ValueError(secret)
+
+    monkeypatch.setattr(recall_pkg, "recall", _fails_after_the_answer)
+    with _flag():
+        response = client.post(
+            "/recall", json={"query": "q"}, headers={"Accept": "text/event-stream"}
+        )
+
+    assert response.status_code == 200
+    errors = [json.loads(data) for event, data in _frames(response.text) if event == "error"]
+    assert errors == [{"message": "An error occurred during recall.", "status": 409}]
+    assert secret not in response.text
+
+
 def test_a_failure_after_output_still_reports_the_status_it_would_have_had(client, monkeypatch):
     """Credit exhaustion is the failure this most needs to survive the transport.
 

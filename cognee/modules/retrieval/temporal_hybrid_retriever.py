@@ -153,8 +153,9 @@ class TemporalHybridRetriever(HybridRetriever):
     async def get_retrieved_objects(self, query=None, query_batch=None) -> dict:
         if query_batch:
             raise NotImplementedError("TemporalHybridRetriever answers one query at a time")
-        if not str(query or "").strip():
-            raise QueryValidationError(message="query must not be blank")
+        # The checks HybridRetriever.get_retrieved_objects runs before its fetch,
+        # ahead of the empty-graph return so a blank query is still refused there.
+        validate_retriever_input(query, query_batch, self._use_session_cache())
         self._reset_diagnostics()
 
         # Duplicates super()'s emptiness check on purpose: returning here keeps
@@ -164,8 +165,6 @@ class TemporalHybridRetriever(HybridRetriever):
             self.last_reason = "empty_graph"
             return empty_hybrid_result()
 
-        # The checks HybridRetriever.get_retrieved_objects runs before its fetch.
-        validate_retriever_input(query, query_batch, self._use_session_cache())
         candidates, (start, end, reason) = await asyncio.gather(
             self._fetch_candidates(query),
             extract_query_interval(query),

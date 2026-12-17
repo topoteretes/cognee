@@ -369,7 +369,7 @@ async def test_temporal_retriever_empty_graph_makes_no_external_calls(monkeypatc
     retriever, engine, hybrid_fetch, extract = _retriever(
         monkeypatch, anchors=_anchors(), interval=None, candidates=None, empty=True
     )
-    with pytest.raises(QueryValidationError, match="blank"):
+    with pytest.raises(QueryValidationError, match="non-empty string"):
         await retriever.get_retrieved_objects(query="   ")
 
     result = await retriever.get_retrieved_objects(query="in 1950")
