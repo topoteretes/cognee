@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from fastmcp import Client
@@ -18,7 +19,7 @@ async def test_recall_forwards_scope_and_code_query(monkeypatch):
     monkeypatch.setattr(server, "cognee_client", fake)
     result = await server.recall(
         "list indexed language facts",
-        datasets="test-code-dataset",
+        dataset_ids=str(uuid4()),
         scope="code",
         code_query={"operation": "query_facts", "property": "language", "limit": 500},
     )
@@ -35,11 +36,11 @@ async def test_recall_parses_scope_csv_and_defaults(monkeypatch):
         get_recall_state=AsyncMock(),
     )
     monkeypatch.setattr(server, "cognee_client", fake)
-    await server.recall("q", datasets="test-code-dataset", scope="code,session")
+    await server.recall("q", dataset_ids=str(uuid4()), scope="code,session")
     call = fake.recall.call_args.kwargs
     assert call["scope"] == ["code", "session"]
     assert call["code_query"] is None
-    await server.recall("q", datasets="test-code-dataset")
+    await server.recall("q", dataset_ids=str(uuid4()))
     call = fake.recall.call_args.kwargs
     assert call["scope"] is None
 

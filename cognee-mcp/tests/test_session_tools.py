@@ -160,7 +160,7 @@ def restore_tool_mode():
 def test_the_per_turn_loop_is_pinned_and_the_rest_is_searchable():
     pinned = set(server.registry.names_with_tag(DEFAULT_TAG))
     assert {"create_session", "remember_turn", "improve"} <= pinned
-    assert not {"add_feedback", "list_sessions", "get_session", "list_datasets"} & pinned
+    assert not {"add_feedback", "list_sessions", "get_session", "create_dataset"} & pinned
     assert set(server.registry.names_with_tag("session")) == {
         "create_session",
         "remember_turn",
@@ -219,7 +219,7 @@ async def test_the_whole_loop_runs_over_the_protocol_in_default_mode(fake):
         "dataset_id": DATASET_ID,
     }
     assert fake.call("improve")["dataset_id"] == UUID(DATASET_ID)
-    assert improved.content[0].text.startswith("Improve completed for dataset 'cursor_memory'.")
+    assert improved.content[0].text.startswith(f"Improve completed for dataset '{DATASET_ID}'.")
 
 
 # --- create_session ----------------------------------------------------------------
@@ -324,7 +324,7 @@ async def test_remember_turn_adds_to_a_bound_session_in_its_own_dataset(fake):
 @pytest.mark.asyncio
 async def test_remember_turn_uses_shared_uuid_and_refuses_to_move_a_session(fake):
     args = {"session_id": "s", "question": "q", "answer": "a"}
-    await server.remember_turn(**args, dataset_id=OTHER_DATASET_ID, dataset_name="cursor_memory")
+    await server.remember_turn(**args, dataset_id=OTHER_DATASET_ID)
     assert fake.call("remember_turn")["dataset_id"] == OTHER_DATASET_ID
     assert fake.call("remember_turn")["dataset_name"] is None
 
@@ -340,15 +340,15 @@ async def test_remember_turn_refuses_a_dataset_the_session_does_not_belong_to(fa
     fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
 
     text = text_of(
-        await server.remember_turn(
-            session_id="s", question="q", answer="a", dataset_name="cursor_memory"
-        )
+        await server.remember_turn(session_id="s", question="q", answer="a", dataset_id=DATASET_ID)
     )
 
-    assert text.startswith("Error: session 's' belongs to dataset 'research', not 'cursor_memory'")
+    assert text.startswith(f"Error: session 's' belongs to dataset {OTHER_DATASET_ID}")
     assert "remember_turn" not in fake.names()
 
-    await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="research")
+    await server.remember_turn(
+        session_id="s", question="q", answer="a", dataset_id=OTHER_DATASET_ID
+    )
     assert fake.call("remember_turn")["dataset_id"] == OTHER_DATASET_ID
 
 
@@ -484,20 +484,20 @@ async def test_improve_runs_in_the_dataset_the_sessions_belong_to(fake):
     call = fake.call("improve")
     assert call["dataset_id"] == UUID(OTHER_DATASET_ID)
     assert call["session_ids"] == ["s1", "s2", "never_stored"]
-    assert text.startswith("Improve completed for dataset 'research'.")
+    assert text.startswith(f"Improve completed for dataset '{OTHER_DATASET_ID}'.")
 
 
 @pytest.mark.asyncio
-async def test_improve_keeps_the_default_for_unbound_sessions_and_a_named_dataset(fake):
+async def test_improve_uses_the_default_only_for_unbound_sessions_without_an_id(fake):
     await server.improve(session_ids="new_session")
     assert fake.call("improve")["dataset_id"] is None
     assert fake.call("improve")["dataset_name"] == "cursor_memory"
 
     fake.calls.clear()
     fake.sessions["s1"] = session_record(session_id="s1", dataset_id=OTHER_DATASET_ID)
-    await server.improve(session_ids="s1", dataset_name="cursor_memory")
-    assert fake.names() == ["improve"]  # a named dataset is the caller's choice
-    assert fake.call("improve")["dataset_id"] is None
+    await server.improve(session_ids="s1", dataset_id=OTHER_DATASET_ID)
+    assert str(fake.call("improve")["dataset_id"]) == OTHER_DATASET_ID
+    assert fake.call("improve")["dataset_name"] is None
 
 
 @pytest.mark.asyncio
@@ -506,6 +506,8 @@ async def test_improve_refuses_foreign_or_mixed_sessions(fake):
     fake.sessions["other"] = session_record(session_id="other", dataset_id=OTHER_DATASET_ID)
     fake.sessions["agent"] = session_record(user_id=AGENT_ID, owned_by_caller=False)
 
+    mismatch = text_of(await server.improve(session_ids="mine", dataset_id=OTHER_DATASET_ID))
+    assert f"belong to dataset {DATASET_ID}" in mismatch
     mixed = text_of(await server.improve(session_ids="mine,other"))
     assert mixed.startswith("Error: these sessions belong to different datasets")
 
@@ -636,7 +638,7 @@ async def test_forget_does_not_claim_to_delete_another_identitys_session(fake):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "extra", [{"dataset": "ds"}, {"everything": True}, {"clean_history": True}]
+    "extra", [{"dataset_id": DATASET_ID}, {"everything": True}, {"clean_history": True}]
 )
 async def test_forget_takes_a_session_id_alone(fake, extra):
     text = text_of(await server.forget(session_id="s", **extra))
@@ -684,9 +686,8 @@ async def test_shared_dataset_is_discoverable_over_mcp_with_an_owned_namesake(mo
     server.apply_tool_mode("default")
     try:
         async with Client(server.mcp) as client:
-            found = await client.call_tool("search_tools", {"query": "shared datasets"})
-            assert "list_datasets" in found.content[0].text
-            listed = await client.call_tool("call_tool", {"name": "list_datasets", "arguments": {}})
+            assert "list_datasets" in {tool.name for tool in await client.list_tools()}
+            listed = await client.call_tool("list_datasets", {})
             text = listed.content[0].text
             assert f"notes (id {DATASET_ID}), owned by you" in text
             assert f"notes (id {OTHER_DATASET_ID}), shared with you" in text
@@ -777,33 +778,14 @@ async def test_writes_are_refused_when_the_sessions_owner_is_unknown(fake):
 
 
 @pytest.mark.asyncio
-async def test_remember_turn_does_not_skip_the_dataset_check_when_datasets_are_unreadable(fake):
+async def test_remember_turn_checks_the_bound_uuid_without_a_name_lookup(fake):
     fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
-
-    async def broken(**kwargs):
-        raise RuntimeError("datasets endpoint down")
-
-    fake.list_datasets = broken
+    fake.datasets = []
     text = text_of(
-        await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="x")
+        await server.remember_turn(session_id="s", question="q", answer="a", dataset_id=DATASET_ID)
     )
-    assert text.startswith("Error:") and "datasets endpoint down" in text
-    assert "remember_turn" not in fake.names()
-
-
-@pytest.mark.asyncio
-async def test_remember_turn_refuses_a_named_dataset_it_cannot_match_to_the_session(fake):
-    """The session's dataset is not among the listed ones, so its name is unknown."""
-    fake.sessions["s"] = session_record(session_id="s", dataset_id=OTHER_DATASET_ID)
-    fake.datasets = [{"id": DATASET_ID, "name": "cursor_memory"}]
-
-    text = text_of(
-        await server.remember_turn(session_id="s", question="q", answer="a", dataset_name="x")
-    )
-    assert text.startswith(
-        f"Error: session 's' belongs to dataset with id {OTHER_DATASET_ID}, not 'x'"
-    )
-    assert "remember_turn" not in fake.names()
+    assert f"belongs to dataset {OTHER_DATASET_ID}" in text
+    assert fake.names() == ["get_session"]
 
 
 @pytest.mark.asyncio

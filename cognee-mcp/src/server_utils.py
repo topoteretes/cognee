@@ -555,26 +555,34 @@ def format_session_detail(record: dict, dataset_names: dict[str, str] | None = N
     return "\n".join(lines)
 
 
+def dataset_owned_by_caller(dataset: dict, caller_id: str | None) -> bool | None:
+    """Classify a readable dataset using the owner ID supplied by the API or SDK."""
+    owner_id = _get_field(dataset, "owner_id", "ownerId")
+    if not caller_id or not owner_id:
+        return None
+    return str(owner_id) == caller_id
+
+
 def format_dataset_list(datasets: list[dict], *, caller_id: str | None = None) -> str:
     """Distinguish owned and shared datasets without exposing the owners' IDs."""
     rows = [d for d in datasets or [] if isinstance(d, dict)]
     if not rows:
-        return "No datasets yet. remember or remember_turn creates one on its first write."
+        return "No datasets yet. To create a new one, use create_dataset and pass its UUID to remember."
     rows.sort(key=lambda d: str(d.get("name") or ""))
     noun = "dataset" if len(rows) == 1 else "datasets"
     lines = [f"{len(rows)} {noun} you can read:"]
     for dataset in rows:
         line = f"- {dataset.get('name') or '?'} (id {dataset.get('id', '?')})"
-        owner_id = _get_field(dataset, "owner_id", "ownerId")
-        if caller_id and owner_id:
-            line += ", owned by you" if str(owner_id) == caller_id else ", shared with you"
-        else:
+        owned = dataset_owned_by_caller(dataset, caller_id)
+        if owned is None:
             line += ", ownership unknown"
+        else:
+            line += ", owned by you" if owned else ", shared with you"
         if created_at := _get_field(dataset, "created_at", "createdAt"):
             line += f", created {_when(created_at)}"
         lines.append(line)
     lines.append(
-        "For shared datasets use dataset_ids with recall or code_search and dataset_id "
-        "with remember. If several match or ownership is unknown, ask which UUID to use."
+        "Use dataset_ids with recall or code_search and dataset_id "
+        "with remember. If the target is ambiguous, ask which UUID to use."
     )
     return "\n".join(lines)

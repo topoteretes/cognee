@@ -49,8 +49,8 @@ def direct_client(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_status_resolves_the_name_and_reads_status_through_the_sdk(direct_client):
-    result = await server.cognify_status(dataset_name="project")
+async def test_status_checks_the_uuid_and_reads_status_through_the_sdk(direct_client):
+    result = await server.cognify_status(dataset_id=str(direct_client.dataset_id))
 
     assert result[0].text == str({str(direct_client.dataset_id): "DATASET_PROCESSING_COMPLETED"})
     # list_datasets() hands the id over as a string; the SDK gets it as a UUID.
@@ -60,25 +60,26 @@ async def test_status_resolves_the_name_and_reads_status_through_the_sdk(direct_
 
 
 @pytest.mark.asyncio
-async def test_duplicate_names_require_a_readable_id(direct_client):
+async def test_duplicate_names_require_a_readable_id(direct_client, monkeypatch):
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
     sdk = direct_client.sdk
     sdk.list_datasets.return_value.insert(
         0, SimpleNamespace(id=uuid4(), name="project", created_at=None)
     )
-    result = await server.cognify_status(dataset_name="project")
+    result = await server.cognify_status()
     assert "dataset_id" in result[0].text
     invisible = await server.cognify_status(dataset_id=str(uuid4()))
     assert "not found" in invisible[0].text
     sdk.get_status.assert_not_awaited()
 
-    await server.cognify_status(dataset_id=str(direct_client.dataset_id), dataset_name="project")
+    await server.cognify_status(dataset_id=str(direct_client.dataset_id))
     sdk.get_status.assert_awaited_once_with([direct_client.dataset_id], ["cognify_pipeline"])
 
 
 @pytest.mark.asyncio
 async def test_status_reports_each_requested_pipeline(direct_client):
     result = await server.cognify_status(
-        dataset_name="project", pipelines=["add_pipeline", "cognify_pipeline"]
+        dataset_id=str(direct_client.dataset_id), pipelines=["add_pipeline", "cognify_pipeline"]
     )
 
     dataset_key = str(direct_client.dataset_id)
@@ -96,9 +97,10 @@ async def test_status_reports_each_requested_pipeline(direct_client):
 
 @pytest.mark.asyncio
 async def test_unknown_dataset_is_not_found(direct_client):
-    result = await server.cognify_status(dataset_name="missing")
+    missing = str(uuid4())
+    result = await server.cognify_status(dataset_id=missing)
 
-    assert result[0].text == "❌ Dataset 'missing' not found"
+    assert result[0].text == f"❌ Dataset '{missing}' not found"
     direct_client.sdk.get_status.assert_not_awaited()
 
 
@@ -106,23 +108,37 @@ async def test_unknown_dataset_is_not_found(direct_client):
 async def test_dataset_of_a_queued_remember_is_reported_as_queued(direct_client):
     """remember(background=True) points here before its dataset exists."""
     gate = asyncio.Event()
-    task = server._track_background(gate.wait(), dataset="pending")
+    pending = str(uuid4())
+    task = server._track_background(gate.wait(), dataset=pending)
     try:
-        result = await server.cognify_status(dataset_name="pending")
+        result = await server.cognify_status(dataset_id=pending)
     finally:
         gate.set()
         await task
 
-    assert result[0].text == "⏳ Dataset 'pending' has no status yet: its remember is queued"
+    assert result[0].text == f"⏳ Dataset '{pending}' has no status yet: its remember is queued"
 
 
 @pytest.mark.asyncio
 async def test_missing_dataset_still_shows_background_errors(direct_client, monkeypatch):
     """A remember that failed before creating its dataset must stay visible."""
     monkeypatch.setattr(server, "_task_errors", {})
-    server._record_task_error("broken", "LLM key rejected")
+    broken = str(uuid4())
+    server._record_task_error(broken, "LLM key rejected")
 
-    result = await server.cognify_status(dataset_name="broken")
+    result = await server.cognify_status(dataset_id=broken)
 
-    assert result[0].text.startswith("❌ Dataset 'broken' not found\n\nBackground task errors:")
+    assert result[0].text.startswith(f"❌ Dataset '{broken}' not found\n\nBackground task errors:")
     assert "LLM key rejected" in result[0].text
+
+
+@pytest.mark.parametrize("owner", [None, "other-user"])
+async def test_default_status_never_uses_a_shared_or_unknown_dataset(
+    direct_client, monkeypatch, owner
+):
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
+    monkeypatch.setattr(server.cognee_client, "caller_user_id", AsyncMock(return_value="caller"))
+    direct_client.sdk.list_datasets.return_value[0].owner_id = owner
+    result = await server.cognify_status()
+    assert "dataset_id from list_datasets" in result[0].text
+    direct_client.sdk.get_status.assert_not_awaited()

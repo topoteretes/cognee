@@ -767,6 +767,26 @@ class CogneeClient:
                     for d in datasets
                 ]
 
+    async def create_dataset(self, name: str) -> UUID:
+        """Create an empty dataset for this caller and return its UUID."""
+        response = await self._service_request("POST", "/api/v1/datasets", json_body={"name": name})
+        if response is not None:
+            response.raise_for_status()
+            dataset_id = UUID(response.json()["id"])
+            # POST also returns existing rows by owner and name. Only advertise
+            # an ID that the caller can actually see in the active tenant.
+            visible = await self.list_datasets()
+            if not any(str(d["id"]) == str(dataset_id) and d["name"] == name for d in visible):
+                raise ValueError("The returned dataset is not visible in the current tenant.")
+            return dataset_id
+
+        from cognee.modules.data.methods.create_authorized_dataset import create_authorized_dataset
+        from cognee.modules.users.methods import get_default_user
+
+        with redirect_stdout(sys.stderr):
+            dataset = await create_authorized_dataset(name, await get_default_user())
+            return dataset.id
+
     async def get_document(
         self,
         document_id: str,
@@ -1026,7 +1046,9 @@ class CogneeClient:
             wanted = {str(dataset_id) for dataset_id in dataset_ids}
             selected = [d for d in visible if str(d.get("id")) in wanted]
         elif datasets:
-            selected = [d for d in visible if d.get("name") in datasets]
+            selected = [
+                d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
+            ]
         else:
             selected = visible
         if not selected:
@@ -1177,7 +1199,7 @@ class CogneeClient:
 
     async def improve(
         self,
-        dataset_name: str = "main_dataset",
+        dataset_name: str | None = "main_dataset",
         session_ids: list[str] | None = None,
         build_global_context_index: bool = False,
         build_truth_subspace: bool = False,
@@ -1195,9 +1217,9 @@ class CogneeClient:
         """
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/improve"
-            payload: dict[str, Any] = {"dataset_name": dataset_name}
-            if dataset_id:
-                payload["dataset_id"] = str(dataset_id)
+            payload: dict[str, Any] = (
+                {"dataset_id": str(dataset_id)} if dataset_id else {"dataset_name": dataset_name}
+            )
             if session_ids:
                 payload["session_ids"] = session_ids
             if build_global_context_index:

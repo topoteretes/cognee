@@ -9,11 +9,14 @@ from uuid import UUID
 import httpx
 import pytest
 import pytest_asyncio
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from src import server
 from src.cognee_client import CogneeClient
 
 SHARED = UUID("aaaaaaaa-1111-4111-8111-111111111111")
 OWNED = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+CREATED = UUID("cccccccc-3333-4333-8333-333333333333")
 
 pytestmark = pytest.mark.asyncio
 
@@ -22,6 +25,7 @@ pytestmark = pytest.mark.asyncio
 async def requests(monkeypatch):
     """Run the MCP tool and real API client, recording the outgoing HTTP requests."""
     seen = []
+    visible = [{"name": "notes", "id": str(dataset_id)} for dataset_id in (OWNED, SHARED)]
 
     def handle(request):
         seen.append(request)
@@ -31,11 +35,12 @@ async def requests(monkeypatch):
             return httpx.Response(200, json=[{"text": "a shared note"}])
         if request.url.path == "/api/v1/datasets/status/progress":
             return httpx.Response(200, json={})
+        if request.url.path == "/api/v1/datasets" and request.method == "POST":
+            created = {"name": "release_notes", "id": str(CREATED)}
+            visible.append(created)
+            return httpx.Response(200, json=created)
         if request.url.path == "/api/v1/datasets/":
-            return httpx.Response(
-                200,
-                json=[{"name": "notes", "id": str(dataset_id)} for dataset_id in (OWNED, SHARED)],
-            )
+            return httpx.Response(200, json=visible)
         return httpx.Response(200, json={"status": "completed"})
 
     client = CogneeClient(api_url="http://cognee.test")
@@ -49,7 +54,7 @@ async def requests(monkeypatch):
 
 
 async def test_explicit_uuids_skip_name_resolution(requests):
-    await server.recall(query="q", datasets="notes", dataset_ids=f"{SHARED}, {OWNED}")
+    await server.recall(query="q", dataset_ids=f"{SHARED}, {OWNED}")
     await server.code_search(operation="query_facts", dataset_ids=str(SHARED))
     await server.cognee_client.search("q", "CHUNKS", datasets=["notes"], dataset_ids=[SHARED])
 
@@ -67,7 +72,7 @@ async def test_empty_recall_diagnostics_only_probe_the_selected_uuid(requests):
 
 
 async def test_permanent_and_session_writes_use_their_api_id_fields(requests):
-    await server.remember(data="note", dataset_name="notes", dataset_id=str(SHARED))
+    await server.remember(data="note", dataset_id=str(SHARED))
     await server.remember(data="turn", session_id="s", dataset_id=str(SHARED))
     permanent, session = requests
     assert permanent.url.path == "/api/v1/remember"
@@ -81,23 +86,118 @@ async def test_permanent_and_session_writes_use_their_api_id_fields(requests):
     assert body["session_id"] == "s"
 
 
-async def test_name_only_and_agent_default_writes_are_unchanged(requests, monkeypatch):
+@pytest.mark.parametrize(
+    "tool, field, arguments",
+    [
+        ("recall", "datasets", {"query": "release"}),
+        ("code_search", "datasets", {"operation": "explore"}),
+        ("remember", "dataset_name", {"data": "release"}),
+        ("remember_turn", "dataset_name", {"session_id": "s", "question": "q", "answer": "a"}),
+        ("improve", "dataset_name", {}),
+        ("cognify_status", "dataset_name", {}),
+        ("forget", "dataset", {}),
+    ],
+)
+async def test_name_arguments_rejected_before_any_request(requests, tool, field, arguments):
+    """A stale client must never get an unfiltered read, default write or deletion."""
+    original = list(server.mcp._transforms)
+    try:
+        server.apply_tool_mode("all")
+        async with Client(server.mcp) as client:
+            schemas = {t.name: t.inputSchema["properties"] for t in await client.list_tools()}
+            assert field not in schemas[tool]
+            param = "dataset_ids" if field == "datasets" else "dataset_id"
+            assert "list_datasets" in schemas[tool][param]["description"]
+            with pytest.raises(ToolError, match=field):
+                await client.call_tool(tool, {field: "notes", **arguments})
+
+        server.apply_tool_mode("minimal")
+        async with Client(server.mcp) as client:
+            with pytest.raises(ToolError, match=field):
+                await client.call_tool(
+                    "call_tool", {"name": tool, "arguments": {field: "notes", **arguments}}
+                )
+        assert not requests
+    finally:
+        server.mcp._transforms = original
+
+
+async def test_no_selector_uses_agent_memory(requests, monkeypatch):
     monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "cursor_memory")
-    await server.remember(data="first", dataset_name="notes")
-    await server.remember(data="second")
-    for request, name in zip(requests, (b"notes", b"cursor_memory"), strict=True):
-        assert b'name="datasetName"' in request.content
-        assert name in request.content
-        assert b'name="datasetId"' not in request.content
+    await server.remember(data="personal note")
+    assert b"cursor_memory" in requests[0].content
+
+
+async def test_listing_keeps_readable_ids_if_identity_lookup_times_out(requests, monkeypatch):
+    monkeypatch.setattr(
+        server.cognee_client, "caller_user_id", AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
+    )
+    listed = await server.list_datasets()
+    for dataset_id in (SHARED, OWNED):
+        assert f"(id {dataset_id}), ownership unknown" in listed[0].text
+
+
+async def test_create_dataset_rejects_any_visible_name(requests):
+    result = await server.create_dataset(name="notes")
+    assert "list_datasets" in result[0].text
+    assert all(str(uid) in result[0].text for uid in (SHARED, OWNED))
+    assert all(r.method == "GET" for r in requests)
+
+
+async def test_create_dataset_never_shadows_even_one_shared_dataset(monkeypatch):
+    client = SimpleNamespace(
+        list_datasets=AsyncMock(
+            return_value=[{"name": "runbooks", "id": str(SHARED), "ownerId": "other"}]
+        ),
+        create_dataset=AsyncMock(),
+    )
+    monkeypatch.setattr(server, "cognee_client", client)
+    reply = await server.create_dataset(name="runbooks")
+    assert str(SHARED) in reply[0].text and "No dataset created" in reply[0].text
+    client.create_dataset.assert_not_awaited()
+
+
+async def test_create_dataset_stops_if_the_listing_fails(monkeypatch):
+    client = SimpleNamespace(
+        list_datasets=AsyncMock(side_effect=RuntimeError("listing unavailable")),
+        create_dataset=AsyncMock(),
+    )
+    monkeypatch.setattr(server, "cognee_client", client)
+    reply = await server.create_dataset(name="runbooks")
+    assert "listing unavailable" in reply[0].text
+    client.create_dataset.assert_not_awaited()
+
+
+async def test_creation_does_not_advertise_a_uuid_outside_the_current_tenant(requests, monkeypatch):
+    monkeypatch.setattr(server.cognee_client, "list_datasets", AsyncMock(return_value=[]))
+    result = await server.create_dataset(name="release_notes")
+    assert "not visible in the current tenant" in result[0].text
+    assert str(CREATED) not in result[0].text
+    assert [r.url.path for r in requests] == ["/api/v1/datasets"]
+
+
+async def test_create_dataset_then_write_by_id(requests):
+    async with Client(server.mcp) as mcp:
+        created = await mcp.call_tool("create_dataset", {"name": "release_notes"})
+        dataset_id = created.content[0].meta["cognee/dataset"]["dataset_id"]
+        assert dataset_id == str(CREATED)
+        assert dataset_id in created.content[0].text
+        await mcp.call_tool("remember", {"data": "note", "dataset_id": dataset_id})
+    create, write = [r for r in requests if r.method == "POST"]
+    assert create.url.path == "/api/v1/datasets"
+    assert json.loads(create.content) == {"name": "release_notes"}
+    assert str(CREATED).encode() in write.content and b"datasetName" not in write.content
 
 
 @pytest.mark.parametrize("bad", ["", " ", "invalid", f"{SHARED},", f"{SHARED},bad"])
 async def test_invalid_ids_never_fall_back_to_a_name_or_wider_read(requests, bad):
-    read = await server.recall(query="q", datasets="notes", dataset_ids=bad)
-    write = await server.remember(data="note", dataset_name="notes", dataset_id=bad)
+    read = await server.recall(query="q", dataset_ids=bad)
+    write = await server.remember(data="note", dataset_id=bad)
     turn = await server.remember_turn(session_id="s", question="q", answer="a", dataset_id=bad)
     status = await server.cognify_status(dataset_id=bad)
-    for result in (read, write, turn, status):
+    improved = await server.improve(dataset_id=bad)
+    forgotten = await server.forget(dataset_id=bad)
+    for result in (read, write, turn, status, improved, forgotten):
         assert result[0].text.startswith("Error: invalid UUID")
     assert requests == []
 
@@ -158,3 +258,31 @@ async def test_queued_write_and_error_follow_only_the_shared_uuid(monkeypatch):
     assert client.remember.await_args.kwargs["dataset_id"] == SHARED
     assert "write refused" in (await server.cognify_status(dataset_id=str(SHARED)))[0].text
     assert "write refused" not in (await server.cognify_status(dataset_id=str(OWNED)))[0].text
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"dataset_id": str(OWNED), "data_id": ""},
+        {"dataset_id": str(OWNED), "everything": True},
+        {"dataset_id": "", "clean_history": True},
+    ],
+)
+async def test_ambiguous_forget_never_expands_the_deletion(requests, arguments):
+    result = await server.forget(**arguments)
+    assert result[0].text.startswith("Error:")
+    assert not requests
+
+
+@pytest.mark.parametrize("bad", ["", " ", "with space", "with.dot"])
+async def test_invalid_new_name_cannot_create_a_dataset(requests, bad):
+    result = await server.create_dataset(name=bad)
+    assert result[0].text.startswith("Error:")
+    assert not requests
+
+
+async def test_misplaced_selectors_never_widen_the_search(requests):
+    code = await server.code_search(operation="explore", arguments={"datasets": "notes"})
+    recall = await server.recall("q", retriever_specific_config={"dataset_id": str(OWNED)})
+    assert all("top-level" in result[0].text for result in (code, recall))
+    assert not requests

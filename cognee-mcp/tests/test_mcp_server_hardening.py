@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -113,7 +114,7 @@ STATUS_TOOLS = {
 IMPROVE_TOOLS = {"improve"}
 # The session loop the Claude Code plugin runs, and the reads around it.
 SESSION_TOOLS = {"create_session", "remember_turn", "add_feedback", "list_sessions", "get_session"}
-DATASET_TOOLS = {"list_datasets"}
+DATASET_TOOLS = {"list_datasets", "create_dataset"}
 EXPECTED_TOOLS = (
     MEMORY_API_TOOLS
     | CODE_SEARCH_TOOLS
@@ -646,10 +647,11 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
     raw_bytes = b"# Client profile\nprefers async updates"
     payload = base64.b64encode(raw_bytes).decode("ascii")
 
+    dataset_id = uuid4()
     result = await server.remember(
         filename="client-profile.md",
         content_base64=payload,
-        dataset_name="ds",
+        dataset_id=str(dataset_id),
         custom_prompt="extract carefully",
     )
 
@@ -658,7 +660,8 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
             "data": None,
             "filename": "client-profile.md",
             "content_base64": payload,
-            "dataset_name": "ds",
+            "dataset_name": None,
+            "dataset_id": dataset_id,
             "session_id": None,
             "custom_prompt": "extract carefully",
             "ontology_key": None,
@@ -669,7 +672,7 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
     # The confirmation names the file and its decoded size, not the base64 length.
     assert "client-profile.md" in result[0].text
     assert f"{len(raw_bytes):,} bytes" in result[0].text
-    assert "ds" in result[0].text
+    assert str(dataset_id) in result[0].text
 
 
 @pytest.mark.asyncio
@@ -680,8 +683,8 @@ async def test_mcp_remember_still_stores_text_and_session_entries(monkeypatch):
     fake_client = RecordingRememberClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
-    permanent = await server.remember(data="alice prefers async updates", dataset_name="ds")
-    session = await server.remember(data="scratch note", dataset_name="ds", session_id="s-1")
+    permanent = await server.remember(data="alice prefers async updates", dataset_id=str(uuid4()))
+    session = await server.remember(data="scratch note", dataset_id=str(uuid4()), session_id="s-1")
 
     assert fake_client.calls[0]["data"] == "alice prefers async updates"
     assert fake_client.calls[0]["content_base64"] is None
@@ -766,10 +769,11 @@ async def test_mcp_recall_forwards_system_prompt(monkeypatch):
     fake_client = FakeClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
+    main, docs = uuid4(), uuid4()
     result = await server.recall(
         query="hello",
         search_type="graph_completion",
-        datasets="main,docs",
+        dataset_ids=f"{main},{docs}",
         session_id="session-1",
         system_prompt="Answer with provenance.",
         top_k=5,
@@ -779,7 +783,7 @@ async def test_mcp_recall_forwards_system_prompt(monkeypatch):
     assert fake_client.recall_kwargs == {
         "query_text": "hello",
         "search_type": "graph_completion",
-        "datasets": ["main", "docs"],
+        "dataset_ids": [main, docs],
         "session_id": "session-1",
         "system_prompt": "Answer with provenance.",
         "top_k": 5,
@@ -1201,7 +1205,8 @@ async def test_remember_self_improvement_end_to_end(
     fake = FakeCogneeModule()
     client = await _mock_api_client(requests) if use_api else _local_client(fake)
     monkeypatch.setattr(server, "cognee_client", client)
-    kwargs = {"dataset_name": "ds", "session_id": session_id, "background": background}
+    dataset_id = uuid4()
+    kwargs = {"dataset_id": str(dataset_id), "session_id": session_id, "background": background}
     if flag is not None:
         kwargs["self_improvement"] = flag
     if upload:
@@ -1216,7 +1221,7 @@ async def test_remember_self_improvement_end_to_end(
         if not use_api:
             assert len(fake.calls) == 1
             received = fake.calls[0]
-            assert received["dataset_name"] == "ds"
+            assert received["dataset_id"] == dataset_id
             if upload:
                 assert fake.seen_payloads == [b"memory"]
             else:

@@ -27,6 +27,7 @@ PINNED_TOOLS = {
     "remember",
     "recall",
     "forget",
+    "list_datasets",
 }
 # Advertised alongside the memory API so clients can discover it (#5275); the
 # same split as CODE_SEARCH_TOOLS in cognee-mcp/tests/test_mcp_server_hardening.py.
@@ -46,7 +47,7 @@ HIDDEN_TOOLS = {
     "add_feedback",
     "list_sessions",
     "get_session",
-    "list_datasets",
+    "create_dataset",
 }
 
 # The MCP SDK's transport-security middleware rejects a bad Host with 421 (and a
