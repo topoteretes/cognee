@@ -200,22 +200,27 @@ class HybridRetriever(BaseRetriever):
             ),
             self._retrieve_entities_and_facts(query, query_vector, include_dlt, concepts=concepts),
         )
-        project_external_metadata(
-            chunk_objects.get("chunks", []),
-            self.include_external_metadata,
-            self.external_metadata_keys,
-        )
-        await attach_chunk_conflicts(
-            chunk_objects.get("chunks", []), graph_engine=self._unified_engine.graph
-        )
-        if self.include_references:
-            await name_chunk_documents(chunk_objects.get("chunks", []))
+        await self._prepare_chunks(chunk_objects["chunks"])
         return HybridCandidates(
             chunks=chunk_objects["chunks"],
             chunk_summaries=chunk_objects["chunk_summaries"],
             entities=entities,
             fact_candidates=facts,
         )
+
+    async def _prepare_chunks(self, chunks: list) -> None:
+        """Make retrieved chunks ready to show, in place.
+
+        Every chunk goes through here, whichever lane found it: only allowlisted
+        metadata stays, conflicts and user decisions are attached, and the
+        documents are named when references are on.
+        """
+        project_external_metadata(
+            chunks, self.include_external_metadata, self.external_metadata_keys
+        )
+        await attach_chunk_conflicts(chunks, graph_engine=self._unified_engine.graph)
+        if self.include_references:
+            await name_chunk_documents(chunks)
 
     async def _retrieve_entities_and_facts(
         self,

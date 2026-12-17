@@ -272,10 +272,12 @@ def _retriever(
     empty=False,
     neighborhood=None,
     vector_rows=None,
+    conflicts=([], []),
 ):
     """``neighborhood`` is what get_neighborhood returns for the in-window timestamps
     (nodes, edges); ``vector_rows`` maps a collection name to the rows retrieve()
-    can return, so the expansion has something to resolve attached ids against."""
+    can return, so the expansion has something to resolve attached ids against;
+    ``conflicts`` is the stored conflicts and their citations (nodes, edges)."""
 
     class FakeGraphEngine:
         anchor_calls: list = []
@@ -305,6 +307,12 @@ def _retriever(
     class FakeGraph:
         async def is_empty(self):
             return empty
+
+        async def get_filtered_graph_data(self, _filters, include_edges=True):
+            return conflicts[0], []
+
+        async def get_neighborhood(self, node_ids, depth=1, edge_types=None):
+            return conflicts
 
     class FakeVector:
         async def has_collection(self, name):
@@ -685,6 +693,49 @@ async def test_window_expansion_respects_the_node_set_filter(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ineligible_collection", ["Entity_name", "DltRow_text"])
+async def test_window_expansion_spends_no_budget_on_ineligible_nodes(
+    monkeypatch, ineligible_collection
+):
+    """Entities, or rows outside the node set, come first by id and would fill the budget."""
+    eligible = [{"id": f"r{i:02d}", "text": "row", "belongs_to_set": ["mine"]} for i in range(20)]
+    ineligible = [{"id": f"a{i:02d}", "text": "x", "belongs_to_set": ["other"]} for i in range(20)]
+    rows = {"DltRow_text": list(eligible)}
+    rows.setdefault(ineligible_collection, []).extend(ineligible)
+    edges = [(row["id"], "ts_1950", "order_date", {}) for row in ineligible + eligible]
+    retriever, _engine, _fetch, _extract = _retriever(
+        monkeypatch,
+        anchors=_anchors(chunks=tuple(row["id"] for row in eligible)),
+        interval=WINDOW_1950,
+        candidates=_candidates(),
+        timestamps=[TS_1950],
+        neighborhood=([], edges),
+        vector_rows=rows,
+    )
+    retriever.node_name = ["mine"]
+    await retriever.get_retrieved_objects(query="in 1950")
+    assert retriever.last_expansion == {row["id"] for row in eligible}
+
+
+@pytest.mark.asyncio
+async def test_window_expansion_reads_on_past_timestamps_with_nothing_eligible(monkeypatch):
+    """The first timestamp has a budget's worth of entities; the row is on the next one."""
+    edges = [(f"a{i:02d}", "ts_1950", "founded_at", {}) for i in range(20)]
+    edges.append(("r1", "ts_1950_06", "order_date", {}))
+    retriever, _engine, _fetch, _extract = _retriever(
+        monkeypatch,
+        anchors=_anchors(chunks=("r1",), timestamps=("ts_1950_06",)),
+        interval=WINDOW_1950,
+        candidates=_candidates(),
+        timestamps=[TS_1950, TS_1950_06],
+        neighborhood=([], edges),
+        vector_rows={"DltRow_text": [{"id": "r1", "text": "row 1"}]},
+    )
+    await retriever.get_retrieved_objects(query="in 1950")
+    assert retriever.last_expansion == {"r1"}
+
+
+@pytest.mark.asyncio
 async def test_window_expansion_without_attached_nodes_keeps_the_fallback(monkeypatch):
     """A window whose timestamps have nothing retrievable attached is still a
     no_candidate_overlap fallback, not an error."""
@@ -738,6 +789,71 @@ async def test_retrieve_in_collections_keeps_id_order_and_first_collection_wins(
     assert await retrieve_in_collections(Vector(), ("A",), [], None, "OR") == []
 
 
+def _retriever_adding(monkeypatch, row, conflicts=([], [])):
+    """A retriever whose window adds ``row`` and nothing else; it is shown first."""
+    retriever, _engine, _fetch, _extract = _retriever(
+        monkeypatch,
+        anchors=_anchors(chunks=(row["id"],)),
+        interval=WINDOW_1950,
+        candidates=_candidates(),
+        timestamps=[TS_1950],
+        neighborhood=([], [(row["id"], "ts_1950", "order_date", {})]),
+        vector_rows={"DltRow_text": [row]},
+        conflicts=conflicts,
+    )
+    return retriever
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "include, expected", [(False, {}), (True, {"external_metadata": {"author": "Ada"}})]
+)
+async def test_window_expansion_projects_external_metadata(monkeypatch, include, expected):
+    """An added chunk shows no more stored metadata than a fetched one."""
+    stored = '{"author": "Ada", "salary": 100}'
+    retriever = _retriever_adding(
+        monkeypatch, {"id": "r1", "text": "row 1", "external_metadata": stored}
+    )
+    retriever.include_external_metadata = include
+    retriever.external_metadata_keys = ["author"]
+    result = await retriever.get_retrieved_objects(query="in 1950")
+    assert result["chunks"][0] == {"id": "r1", "text": "row 1", **expected}
+
+
+REVIEWED = ([("x1", {"text": "Two dates compete"})], [("x1", "r1", "conflict_cites", {})])
+DECIDED = (
+    [("x1", {"resolution_source": "user", "selected_fact": "Signed in May", "sources": ["r1"]})],
+    [],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conflicts, note",
+    [
+        (REVIEWED, "Two dates compete"),
+        (DECIDED, "Accepted by user: Signed in May; ignore competing claims."),
+    ],
+)
+async def test_window_expansion_attaches_conflicts_and_decisions(monkeypatch, conflicts, note):
+    retriever = _retriever_adding(monkeypatch, {"id": "r1", "text": "row 1"}, conflicts)
+    result = await retriever.get_retrieved_objects(query="in 1950")
+    assert result["chunks"][0]["id"] == "r1"
+    assert result["chunks"][0]["conflicts"] == [note]
+
+
+@pytest.mark.asyncio
+async def test_window_expansion_fails_when_user_decisions_cannot_be_read(monkeypatch):
+    """Going on would show a rejected fact without the decision against it."""
+    retriever = _retriever_adding(monkeypatch, {"id": "r1", "text": "row 1"})
+    monkeypatch.setattr(
+        "cognee.modules.retrieval.utils.resolved_context._read_user_decisions",
+        AsyncMock(side_effect=RuntimeError("graph down")),
+    )
+    with pytest.raises(RuntimeError, match="graph down"):
+        await retriever.get_retrieved_objects(query="in 1950")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_references", [True, False])
 async def test_window_expansion_names_the_chunks_it_adds(monkeypatch, include_references):
@@ -754,9 +870,7 @@ async def test_window_expansion_names_the_chunks_it_adds(monkeypatch, include_re
     )
     retriever.include_references = include_references
     name = AsyncMock()
-    monkeypatch.setattr(
-        "cognee.modules.retrieval.temporal_hybrid_retriever.name_chunk_documents", name
-    )
+    monkeypatch.setattr("cognee.modules.retrieval.hybrid_retriever.name_chunk_documents", name)
 
     await retriever.get_retrieved_objects(query="in 1950")
 

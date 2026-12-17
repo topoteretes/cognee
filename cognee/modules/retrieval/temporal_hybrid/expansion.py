@@ -11,15 +11,20 @@ anchors are computed; the existing rerank then moves them to the front.
 Only chunks are added (document chunks and DLT rows): what counts as one is
 decided by the vector store, not by type names, so an attached id found in a
 chunk collection joins and anything else (entities, schema tables, columns) is
-ignored. Entities stay with the entity lane: an entity attached to a window is
+ignored, as is a chunk outside the node set. What is ignored takes no place in the
+budget of added chunks. Entities stay with the entity lane: an entity attached to a window is
 usually a hub with edges into many times ("the space race", "cold war"), and
 promoting those displaces the entities the question is about.
 """
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from cognee.modules.retrieval.hybrid.results import payload_matches_node_filter
 from cognee.modules.retrieval.utils.results import payload, result_id
+
+# Loads the eligible chunks among the given node ids, in the order of the ids.
+LoadChunks = Callable[[list[str]], Awaitable[list[Any]]]
 
 
 def attached_node_ids(timestamps: list[dict], nodes_edges: tuple[list, list]) -> list[str]:
@@ -42,44 +47,42 @@ def attached_node_ids(timestamps: list[dict], nodes_edges: tuple[list, list]) ->
     return sorted(attached, key=lambda node_id: (attached[node_id], node_id))
 
 
-async def attached_in_window(
-    graph_engine: Any, timestamps: list[dict], known: set[str], wanted: int
-) -> list[str]:
-    """The first ``wanted`` nodes attached to ``timestamps``, in ``attached_node_ids``'s
-    order, leaving out ``known``, read only as far as needed.
+async def eligible_chunks_in_window(
+    graph_engine: Any, timestamps: list[dict], known: set[str], wanted: int, load_chunks: LoadChunks
+) -> list[Any]:
+    """The first ``wanted`` eligible chunks attached to ``timestamps``, in
+    ``attached_node_ids``'s order, leaving out ``known``, read only as far as needed.
+
+    Only what ``load_chunks`` returns counts towards ``wanted``: an attached entity or a
+    chunk outside the node set takes no place.
 
     Timestamps are read in their order, in batches that double (1, 2, 4, ...). A node is
     ranked by the first timestamp it is attached to, so once the timestamps read so far
-    have given ``wanted`` new nodes, no later timestamp can change which they are: the
-    read stops there instead of taking the neighbourhood of the whole window, which grows
-    with the events in it.
-
-    Every timestamp that is read is read whole, however many nodes are attached to it:
-    the nodes chosen are those of a read of the whole window, for a day with a few
-    events and for a day with many.
+    have given ``wanted`` chunks, no later timestamp can change which they are. Nothing
+    else ends the read: the chunks are those of a read of the whole window, for a day
+    with a few events and for a day with many.
     """
-    window = {str(ts["id"]) for ts in timestamps}
-    ranks: dict[str, int] = {}
-    new = 0
+    seen = known | {str(ts["id"]) for ts in timestamps}
+    chunks: list[Any] = []
     start, size = 0, 1
-    while start < len(timestamps) and new < wanted:
+    while start < len(timestamps) and len(chunks) < wanted:
         batch = timestamps[start : start + size]
-        batch_ids = [str(ts["id"]) for ts in batch]
-        _nodes, edges = await graph_engine.get_neighborhood(batch_ids, depth=1)
-        order = {ts_id: start + index for index, ts_id in enumerate(batch_ids)}
-        for source, target, _relationship, _properties in edges:
-            rank = order.get(str(target))
-            source = str(source)
-            if rank is None or source in window:
-                continue
-            if source not in ranks:
-                new += source not in known
-                ranks[source] = rank
-            elif rank < ranks[source]:
-                ranks[source] = rank
+        nodes_edges = await graph_engine.get_neighborhood([str(ts["id"]) for ts in batch], depth=1)
+        new = [node_id for node_id in attached_node_ids(batch, nodes_edges) if node_id not in seen]
+        seen.update(new)
+        chunks += await _first_eligible(new, wanted - len(chunks), load_chunks)
         start, size = start + size, size * 2
-    ordered = sorted(ranks, key=lambda node_id: (ranks[node_id], node_id))
-    return [node_id for node_id in ordered if node_id not in known][:wanted]
+    return chunks
+
+
+async def _first_eligible(node_ids: list[str], wanted: int, load_chunks: LoadChunks) -> list[Any]:
+    """The first ``wanted`` chunks among ``node_ids``, loaded in slices that double."""
+    chunks: list[Any] = []
+    start, size = 0, wanted
+    while start < len(node_ids) and len(chunks) < wanted:
+        chunks += await load_chunks(node_ids[start : start + size])
+        start, size = start + size, size * 2
+    return chunks[:wanted]
 
 
 async def retrieve_in_collections(
