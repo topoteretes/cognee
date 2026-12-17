@@ -555,12 +555,10 @@ def format_session_detail(record: dict, dataset_names: dict[str, str] | None = N
     return "\n".join(lines)
 
 
-def dataset_owned_by_caller(dataset: dict, caller_id: str | None) -> bool | None:
-    """Classify a readable dataset using the owner ID supplied by the API or SDK."""
+def dataset_owner_id(dataset: dict) -> str | None:
+    """Read the owner ID from an API or SDK dataset row."""
     owner_id = _get_field(dataset, "owner_id", "ownerId")
-    if not caller_id or not owner_id:
-        return None
-    return str(owner_id) == caller_id
+    return str(owner_id) if owner_id else None
 
 
 def format_dataset_list(datasets: list[dict], *, caller_id: str | None = None) -> str:
@@ -573,11 +571,11 @@ def format_dataset_list(datasets: list[dict], *, caller_id: str | None = None) -
     lines = [f"{len(rows)} {noun} you can read:"]
     for dataset in rows:
         line = f"- {dataset.get('name') or '?'} (id {dataset.get('id', '?')})"
-        owned = dataset_owned_by_caller(dataset, caller_id)
-        if owned is None:
+        owner_id = dataset_owner_id(dataset)
+        if not caller_id or not owner_id:
             line += ", ownership unknown"
         else:
-            line += ", owned by you" if owned else ", shared with you"
+            line += ", owned by you" if owner_id == caller_id else ", shared with you"
         if created_at := _get_field(dataset, "created_at", "createdAt"):
             line += f", created {_when(created_at)}"
         lines.append(line)

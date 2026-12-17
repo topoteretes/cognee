@@ -53,7 +53,7 @@ except ImportError:
 try:
     from .server_utils import (
         RecallState,
-        dataset_owned_by_caller,
+        dataset_owner_id,
         format_dataset_list,
         format_recall_results,
         format_session_detail,
@@ -66,7 +66,7 @@ try:
 except ImportError:
     from server_utils import (
         RecallState,
-        dataset_owned_by_caller,
+        dataset_owner_id,
         format_dataset_list,
         format_recall_results,
         format_session_detail,
@@ -1194,11 +1194,6 @@ async def cognify_status(
             datasets = await cognee_client.list_datasets()
             key = "id" if dataset_id else "name"
             matches = [d for d in datasets if str(d.get(key)) == label]
-            if len(matches) > 1:
-                text = (
-                    f"Error: multiple datasets named '{label}'. Pass dataset_id from list_datasets."
-                )
-                return [types.TextContent(type="text", text=text)]
             if not matches:
                 # A background remember creates the dataset only when it runs.
                 if label in _background_task_datasets.values():
@@ -1209,8 +1204,9 @@ async def cognify_status(
 
             if dataset_id is None:
                 # A shared dataset may have the same name as the client's default.
-                caller = await cognee_client.caller_user_id()
-                if not dataset_owned_by_caller(matches[0], caller):
+                caller = await _dataset_caller_id(matches)
+                matches = [d for d in matches if caller and dataset_owner_id(d) == caller]
+                if len(matches) != 1:
                     text = "Error: cannot identify your default dataset. Pass dataset_id from list_datasets."
                     return [types.TextContent(type="text", text=text)]
             dataset_id = str(matches[0]["id"])
@@ -1694,6 +1690,17 @@ async def get_session(session_id: str, last_n: int = 10) -> list:
     return [types.TextContent(type="text", text=format_session_detail(record, names))]
 
 
+async def _dataset_caller_id(datasets: list[dict]) -> str | None:
+    """Look up the caller only when the listing includes ownership information."""
+    if not any(dataset_owner_id(d) for d in datasets):
+        return None
+    try:
+        return await cognee_client.caller_user_id()
+    except (httpx.HTTPError, ValueError):
+        logger.warning("Dataset ownership unavailable", exc_info=True)
+        return None
+
+
 @registry.tool(tags={"datasets"})
 async def create_dataset(name: str) -> list:
     """Create an empty dataset you own, only when the user requests a new one.
@@ -1747,12 +1754,7 @@ async def list_datasets() -> list:
             error_msg = _tool_error_text("List datasets failed", e)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=f"Error: {error_msg}")]
-        # Ownership labels are optional. The dataset listing itself is permission-checked.
-        try:
-            caller_id = await cognee_client.caller_user_id() if datasets else None
-        except (httpx.HTTPError, ValueError):
-            logger.warning("Dataset ownership unavailable", exc_info=True)
-            caller_id = None
+        caller_id = await _dataset_caller_id(datasets)
     return [types.TextContent(type="text", text=format_dataset_list(datasets, caller_id=caller_id))]
 
 

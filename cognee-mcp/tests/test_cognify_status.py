@@ -60,6 +60,27 @@ async def test_status_checks_the_uuid_and_reads_status_through_the_sdk(direct_cl
 
 
 @pytest.mark.asyncio
+async def test_default_status_selects_the_owned_dataset_among_same_named_shares(
+    direct_client, monkeypatch
+):
+    monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
+    caller = AsyncMock(return_value="caller")
+    monkeypatch.setattr(server.cognee_client, "caller_user_id", caller)
+    sdk = direct_client.sdk
+    shared_id = uuid4()
+    sdk.list_datasets.return_value[0].owner_id = "caller"
+    sdk.list_datasets.return_value.insert(
+        0, SimpleNamespace(id=shared_id, name="project", owner_id="other", created_at=None)
+    )
+
+    await server.cognify_status()
+    sdk.get_status.assert_awaited_once_with([direct_client.dataset_id], ["cognify_pipeline"])
+    await server.cognify_status(dataset_id=str(shared_id))
+    sdk.get_status.assert_awaited_with([shared_id], ["cognify_pipeline"])
+    caller.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_duplicate_names_require_a_readable_id(direct_client, monkeypatch):
     monkeypatch.setattr(server, "_agent_scoped_default_dataset", lambda: "project")
     sdk = direct_client.sdk

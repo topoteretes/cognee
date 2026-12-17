@@ -25,7 +25,10 @@ pytestmark = pytest.mark.asyncio
 async def requests(monkeypatch):
     """Run the MCP tool and real API client, recording the outgoing HTTP requests."""
     seen = []
-    visible = [{"name": "notes", "id": str(dataset_id)} for dataset_id in (OWNED, SHARED)]
+    visible = [
+        {"name": "notes", "id": str(OWNED), "ownerId": "caller"},
+        {"name": "notes", "id": str(SHARED), "ownerId": "other"},
+    ]
 
     def handle(request):
         seen.append(request)
@@ -129,12 +132,25 @@ async def test_no_selector_uses_agent_memory(requests, monkeypatch):
 
 
 async def test_listing_keeps_readable_ids_if_identity_lookup_times_out(requests, monkeypatch):
-    monkeypatch.setattr(
-        server.cognee_client, "caller_user_id", AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
-    )
+    caller = AsyncMock(side_effect=[httpx.ReadTimeout("timeout"), "caller"])
+    monkeypatch.setattr(server.cognee_client, "caller_user_id", caller)
     listed = await server.list_datasets()
     for dataset_id in (SHARED, OWNED):
         assert f"(id {dataset_id}), ownership unknown" in listed[0].text
+    recovered = await server.list_datasets()
+    assert f"(id {SHARED}), shared with you" in recovered[0].text
+    assert f"(id {OWNED}), owned by you" in recovered[0].text
+
+
+async def test_no_identity_lookup_without_dataset_owners(monkeypatch):
+    client = SimpleNamespace(
+        list_datasets=AsyncMock(return_value=[{"name": "notes", "id": str(SHARED)}]),
+        caller_user_id=AsyncMock(),
+    )
+    monkeypatch.setattr(server, "cognee_client", client)
+    result = await server.list_datasets()
+    assert f"(id {SHARED}), ownership unknown" in result[0].text
+    client.caller_user_id.assert_not_awaited()
 
 
 async def test_create_dataset_rejects_any_visible_name(requests):
