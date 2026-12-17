@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -118,12 +119,12 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         try:
             user = await self.get_by_email(credentials.username)
         except exceptions.UserNotExists:
-            self.password_helper.hash(credentials.password)
+            await asyncio.to_thread(self.password_helper.hash, credentials.password)
             return None
 
         try:
-            verified, updated_password_hash = self.password_helper.verify_and_update(
-                credentials.password, user.hashed_password
+            verified, updated_password_hash = await asyncio.to_thread(
+                self.password_helper.verify_and_update, credentials.password, user.hashed_password
             )
         except UnknownHashError:
             raise HTTPException(

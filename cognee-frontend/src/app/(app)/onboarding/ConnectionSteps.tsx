@@ -349,14 +349,15 @@ function McpServerContent() {
       {mcpMode === "local" ? (
         <>
           <span style={{ color: "#71717A", fontSize: 12, lineHeight: "18px" }}>
-            The MCP server starts automatically with <code style={{ fontSize: 11 }}>cognee -ui</code>, or run it standalone:
+            The MCP server starts automatically with <code style={{ fontSize: 11 }}>cognee-cli -ui</code>, or run it standalone:
           </span>
           <CodeBlock step="Agent">cognee-mcp --transport sse --port 8001</CodeBlock>
           <div style={{ display: "flex", gap: 8, background: "#FEF3C7", border: "1px solid #FDE68A", borderRadius: 8, padding: "10px 14px", alignItems: "flex-start" }}>
             <span style={{ fontSize: 16, flexShrink: 0 }}>&#9888;</span>
             <span style={{ fontSize: 12, color: "#92400E", lineHeight: "18px" }}>
-              Local mode requires an LLM API key. Set it as an environment variable before starting:<br />
-              <code style={{ fontSize: 11, background: "#FDE68A", padding: "1px 4px", borderRadius: 3 }}>LLM_API_KEY=sk-... cognee-mcp --transport sse --port 8001</code>
+              Standalone, the server needs a password for the account you sign in with. On a fresh install, set one before starting:<br />
+              <code style={{ fontSize: 11, background: "#FDE68A", padding: "1px 4px", borderRadius: 3 }}>DEFAULT_USER_PASSWORD=... cognee-mcp --transport sse --port 8001</code><br />
+              An LLM API key is optional: without one, local models are downloaded on first use. Add <code style={{ fontSize: 11, background: "#FDE68A", padding: "1px 4px", borderRadius: 3 }}>LLM_API_KEY=sk-...</code> to use a hosted model.
             </span>
           </div>
         </>
@@ -379,18 +380,54 @@ function McpServerContent() {
         <NumberCircle n={2} />
         <span style={{ color: "#18181B", fontSize: 14, fontWeight: 500 }}>Add to your MCP client config</span>
       </div>
-      <span style={{ color: "#71717A", fontSize: 12, lineHeight: "18px" }}>
-        Add Cognee as a tool server in your MCP client&apos;s configuration:
-      </span>
-      <MultiLineCode step="Agent" lines={[
-        '{',
-        '  "mcpServers": {',
-        '    "cognee": {',
-        '      "url": "http://localhost:8001/sse"',
-        '    }',
-        '  }',
-        '}',
-      ]} />
+      {mcpMode === "local" ? (
+        <>
+          <span style={{ color: "#71717A", fontSize: 12, lineHeight: "18px" }}>
+            Started with <code style={{ fontSize: 11 }}>cognee-cli -ui</code>: the client sends a Cognee API key from the <Link href="/api-keys" style={{ color: "#6510F4", textDecoration: "underline" }}>API Keys</Link> page. This server has no sign-in page.
+          </span>
+          <MultiLineCode step="Agent" lines={[
+            '{',
+            '  "mcpServers": {',
+            '    "cognee": {',
+            '      "url": "http://localhost:8001/sse",',
+            '      "headers": { "Authorization": "Bearer your_cognee_api_key" }',
+            '    }',
+            '  }',
+            '}',
+          ]} />
+          <span style={{ color: "#71717A", fontSize: 12, lineHeight: "18px" }}>
+            Started standalone with <code style={{ fontSize: 11 }}>cognee-mcp</code>: on first use the client opens a browser to sign in. Use default_user@example.com and its password: the DEFAULT_USER_PASSWORD you set, or <code style={{ fontSize: 11 }}>default_password</code> if you&apos;ve run <code style={{ fontSize: 11 }}>cognee-cli -ui</code> on this machine and haven&apos;t changed it. Or send an API key from the <Link href="/api-keys" style={{ color: "#6510F4", textDecoration: "underline" }}>API Keys</Link> page as <code style={{ fontSize: 11 }}>Authorization: Bearer &lt;key&gt;</code>.
+          </span>
+          <MultiLineCode step="Agent" lines={[
+            '{',
+            '  "mcpServers": {',
+            '    "cognee": {',
+            '      "url": "http://localhost:8001/sse"',
+            '    }',
+            '  }',
+            '}',
+          ]} />
+          <span style={{ color: "#71717A", fontSize: 12, lineHeight: "18px" }}>
+            Started with <code style={{ fontSize: 11 }}>docker compose --profile mcp</code>: the URL is <code style={{ fontSize: 11 }}>http://localhost:8001/mcp</code>. Sign in the same way, or send an API key.
+          </span>
+        </>
+      ) : (
+        <>
+          <span style={{ color: "#71717A", fontSize: 12, lineHeight: "18px" }}>
+            Add Cognee as a tool server in your MCP client&apos;s configuration. The client sends the same API key the server uses:
+          </span>
+          <MultiLineCode step="Agent" lines={[
+            '{',
+            '  "mcpServers": {',
+            '    "cognee": {',
+            '      "url": "http://localhost:8001/sse",',
+            '      "headers": { "Authorization": "Bearer ck_your_api_key" }',
+            '    }',
+            '  }',
+            '}',
+          ]} />
+        </>
+      )}
 
       <Divider />
 
