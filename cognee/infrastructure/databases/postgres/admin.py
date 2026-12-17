@@ -42,6 +42,18 @@ _RELEASE_PROVISIONING_LOCK = (
 _ACQUIRE_PROVISIONING_XACT_LOCK = (
     "SELECT pg_advisory_xact_lock(hashtext('cognee_provisioning'), hashtext(:key))"
 )
+# Ends the sessions connected to a database that this role may signal: DROP DATABASE and
+# ALTER DATABASE ... RENAME both refuse a database another session is connected to.
+_TERMINATE_PERMITTED_SESSIONS = (
+    "SELECT pg_terminate_backend(pid) "
+    "FROM pg_stat_activity AS activity "
+    "JOIN pg_roles AS target_role ON target_role.oid = activity.usesysid "
+    "WHERE datname = :db AND pid <> pg_backend_pid() "
+    "AND (current_setting('is_superuser')::boolean OR "
+    "(NOT target_role.rolsuper AND "
+    "(pg_has_role(activity.usesysid, 'USAGE') OR "
+    "pg_has_role('pg_signal_backend', 'USAGE'))))"
+)
 # Dataset databases are named after dataset UUIDs (hyphens, leading digits), so
 # this is looser than an unquoted Postgres identifier; the compiled DDL below
 # always quotes the name via compiler.preparer.quote, which is what actually
@@ -66,6 +78,12 @@ class DropDatabaseIfExists(DDLElement):
         self.db_name = _validate_database_identifier(db_name)
 
 
+class RenameDatabase(DDLElement):
+    def __init__(self, db_name: str, new_name: str) -> None:
+        self.db_name = _validate_database_identifier(db_name)
+        self.new_name = _validate_database_identifier(new_name)
+
+
 @compiles(CreateDatabase)
 def _compile_create_database(element: CreateDatabase, compiler, **kwargs) -> str:
     return "CREATE DATABASE " + compiler.preparer.quote(element.db_name)
@@ -74,6 +92,12 @@ def _compile_create_database(element: CreateDatabase, compiler, **kwargs) -> str
 @compiles(DropDatabaseIfExists)
 def _compile_drop_database_if_exists(element: DropDatabaseIfExists, compiler, **kwargs) -> str:
     return "DROP DATABASE IF EXISTS " + compiler.preparer.quote(element.db_name)
+
+
+@compiles(RenameDatabase)
+def _compile_rename_database(element: RenameDatabase, compiler, **kwargs) -> str:
+    quote = compiler.preparer.quote
+    return f"ALTER DATABASE {quote(element.db_name)} RENAME TO {quote(element.new_name)}"
 
 
 def dataset_schema_name(dataset_id: UUID | str) -> str:
@@ -362,19 +386,7 @@ async def drop_pg_database_if_exists(
         connection = await engine.connect()
         try:
             connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
-            await connection.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) "
-                    "FROM pg_stat_activity AS activity "
-                    "JOIN pg_roles AS target_role ON target_role.oid = activity.usesysid "
-                    "WHERE datname = :db AND pid <> pg_backend_pid() "
-                    "AND (current_setting('is_superuser')::boolean OR "
-                    "(NOT target_role.rolsuper AND "
-                    "(pg_has_role(activity.usesysid, 'USAGE') OR "
-                    "pg_has_role('pg_signal_backend', 'USAGE'))))"
-                ),
-                {"db": db_name},
-            )
+            await connection.execute(text(_TERMINATE_PERMITTED_SESSIONS), {"db": db_name})
             await connection.execute(DropDatabaseIfExists(db_name))
         finally:
             await connection.close()
@@ -384,3 +396,47 @@ async def drop_pg_database_if_exists(
         finally:
             # A concurrent check can repopulate this while DROP/close awaits.
             _confirmed_databases.discard((_direct_host(host), int(port), db_name))
+
+
+async def rename_pg_database(
+    db_name: str,
+    new_name: str,
+    host: str,
+    port: int | str,
+    username: str,
+    password: str,
+) -> None:
+    """Rename a Postgres database after terminating backends this role can signal.
+
+    Connects to the cluster's 'postgres' maintenance database in AUTOCOMMIT mode, like
+    ``drop_pg_database_if_exists``, and runs ``ALTER DATABASE ... RENAME TO``. Postgres
+    refuses the rename while a session is connected to ``db_name`` or when ``new_name``
+    exists, and that error is raised: the database keeps its name.
+    """
+    for name in (db_name, new_name):
+        _confirmed_databases.discard((_direct_host(host), int(port), name))
+    engine = create_async_engine(
+        _build_maintenance_url(host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        connection = await engine.connect()
+        try:
+            connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await connection.execute(text(_TERMINATE_PERMITTED_SESSIONS), {"db": db_name})
+            await connection.execute(RenameDatabase(db_name, new_name))
+        finally:
+            await connection.close()
+    finally:
+        await engine.dispose()
+
+
+def create_pg_database_engine(
+    db_name: str, host: str, port: int | str, username: str, password: str
+) -> AsyncEngine:
+    """An engine on the existing database ``db_name``, reached like the maintenance
+    database is (direct endpoint, ``DATABASE_CONNECT_ARGS``). The caller disposes it."""
+    return create_async_engine(
+        _build_db_url(db_name, host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
