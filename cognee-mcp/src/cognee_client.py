@@ -584,28 +584,34 @@ class CogneeClient:
                 await self.cognee.cognify(**kwargs)
                 return {"status": "success", "message": "Cognify completed successfully"}
 
-    def _read_scope(
-        self, datasets: list[str] | None, dataset_ids: list[UUID] | None
-    ) -> dict[str, Any]:
-        """Send one explicit filter, or let Cognee resolve all readable datasets."""
-        if dataset_ids is not None:
-            if not dataset_ids:
-                raise ValueError("dataset_ids must contain at least one UUID.")
-            return {
-                "dataset_ids": [str(value) for value in dataset_ids]
-                if self.use_api
-                else dataset_ids
-            }
-        return {"datasets": datasets} if datasets else {}
+    def _read_scope(self, dataset_ids: list[UUID] | None) -> dict[str, Any]:
+        """Send the ID filter, or let Cognee resolve all readable datasets."""
+        if dataset_ids is None:
+            return {}
+        if not dataset_ids:
+            raise ValueError("dataset_ids must contain at least one UUID.")
+        return {
+            "dataset_ids": [str(value) for value in dataset_ids] if self.use_api else dataset_ids
+        }
+
+    @staticmethod
+    def _write_target(dataset_name: str | None, dataset_id: UUID | str | None) -> str | None:
+        """The name a write goes to, or None when it is addressed by dataset_id.
+
+        A write names its dataset one way: an ID, a name, or neither for main_dataset.
+        """
+        if dataset_id and dataset_name:
+            raise ValueError("Pass dataset_id or dataset_name, not both.")
+        return None if dataset_id else dataset_name or "main_dataset"
 
     async def search(
         self,
         query_text: str,
         query_type: str,
-        datasets: list[str] | None = None,
+        *,
+        dataset_ids: list[UUID] | None = None,
         system_prompt: str | None = None,
         top_k: int = 15,
-        dataset_ids: list[UUID] | None = None,
     ) -> Any:
         """
         Search the knowledge graph.
@@ -616,10 +622,9 @@ class CogneeClient:
             The search query
         query_type : str
             Type of search (e.g., "GRAPH_COMPLETION", "INSIGHTS", etc.)
-        datasets : List[str], optional
-            Names of datasets owned by the caller
         dataset_ids : List[UUID], optional
-            IDs of readable datasets, including shared ones. Takes precedence over names.
+            IDs of readable datasets, including shared ones. Omit to search
+            every dataset the caller can read.
         system_prompt : str, optional
             System prompt for completion searches
         top_k : int
@@ -634,7 +639,7 @@ class CogneeClient:
             # API mode: Make HTTP request
             endpoint = f"{self.api_url}/api/v1/search"
             payload = {"query": query_text, "search_type": query_type.upper(), "top_k": top_k}
-            payload.update(self._read_scope(datasets, dataset_ids))
+            payload.update(self._read_scope(dataset_ids))
             if system_prompt:
                 payload["system_prompt"] = system_prompt
 
@@ -652,7 +657,7 @@ class CogneeClient:
                     "top_k": top_k,
                     **await caller_user_kwargs(),
                 }
-                search_kwargs.update(self._read_scope(datasets, dataset_ids))
+                search_kwargs.update(self._read_scope(dataset_ids))
                 if system_prompt:
                     search_kwargs["system_prompt"] = system_prompt
                 results = await self.cognee.search(**search_kwargs)
@@ -930,7 +935,7 @@ class CogneeClient:
     async def remember(
         self,
         data: Any,
-        dataset_name: str | None = "main_dataset",
+        dataset_name: str | None = None,
         session_id: str | None = None,
         custom_prompt: str | None = None,
         filename: str | None = None,
@@ -943,7 +948,8 @@ class CogneeClient:
         """Store data in memory via remember().
 
         A dataset_id selects an existing writable dataset, including a shared
-        one, and takes precedence over dataset_name.
+        one. A dataset_name selects or creates one the caller owns. Pass one of
+        them, or neither for main_dataset.
 
         With session_id: direct mode may bridge cache entries to the graph;
         self_improvement=False disables that bridge. API typed entries stay
@@ -963,6 +969,7 @@ class CogneeClient:
         ``node_set`` needs a server that has it on ``QAEntry``; against an
         older server the call raises instead of storing the entry untagged.
         """
+        dataset_name = self._write_target(dataset_name, dataset_id)
         if content_base64 and data:
             raise ValueError("Pass either `data` or `filename` + `content_base64`, not both.")
         if content_base64 and session_id:
@@ -1084,15 +1091,16 @@ class CogneeClient:
 
     async def get_recall_state(
         self,
-        datasets: list[str] | None = None,
-        *,
         dataset_ids: list[UUID] | None = None,
+        *,
         deadline: float | None = None,
+        visible: list[dict[str, Any]] | None = None,
     ) -> RecallState:
         """Best-effort empty-result diagnostics; never fetch documents or run an LLM.
 
         Only datasets the caller can read are resolved, and these reads are
-        skipped entirely for successful hits.
+        skipped entirely for successful hits. ``visible`` is a dataset listing
+        the caller already fetched, used instead of fetching it again.
 
         `deadline` is an ``asyncio`` event-loop timestamp. Every hop is bounded
         by what is left of it, so the sum of the inner timeouts can never exceed
@@ -1112,15 +1120,12 @@ class CogneeClient:
         # cognify_pipeline, and the server answers that deprecated name with the
         # same cognify run, so asking for both would count one build twice.
         pipelines = ["add_pipeline", "cognify_pipeline"]
-        hop = remaining()
-        visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
+        if visible is None:
+            hop = remaining()
+            visible = await self.list_datasets(timeout=hop if hop is not None else 2.0)
         if dataset_ids is not None:
             wanted = {str(dataset_id) for dataset_id in dataset_ids}
             selected = [d for d in visible if str(d.get("id")) in wanted]
-        elif datasets:
-            selected = [
-                d for d in visible if d.get("name") in datasets or str(d.get("id")) in datasets
-            ]
         else:
             selected = visible
         if not selected:
@@ -1149,7 +1154,8 @@ class CogneeClient:
         self,
         query_text: str,
         search_type: str | None = None,
-        datasets: list[str] | None = None,
+        *,
+        dataset_ids: list[UUID] | None = None,
         session_id: str | None = None,
         system_prompt: str | None = None,
         top_k: int | None = None,
@@ -1158,12 +1164,11 @@ class CogneeClient:
         include_references: bool = False,
         only_context: bool = False,
         retriever_specific_config: dict | None = None,
-        dataset_ids: list[UUID] | None = None,
     ) -> Any:
         """Search memory via recall() with auto-routing and session awareness.
 
-        Use dataset_ids for shared datasets. When both filters are supplied,
-        only the IDs are forwarded.
+        dataset_ids limits the search to those datasets, owned or shared. Omit
+        it to search every dataset the caller can read.
 
         Server-side defaults (COGNEE_MCP_RECALL_*) fill in what the caller leaves
         out; retriever_specific_config keys sent by the caller override the
@@ -1188,7 +1193,7 @@ class CogneeClient:
             payload = {"query": query_text, "top_k": top_k, "search_type": None}
             if search_type:
                 payload["search_type"] = search_type.upper()
-            payload.update(self._read_scope(datasets, dataset_ids))
+            payload.update(self._read_scope(dataset_ids))
             if session_id or fresh_session_id:
                 payload["session_id"] = session_id or fresh_session_id
             if system_prompt:
@@ -1213,7 +1218,7 @@ class CogneeClient:
                     from cognee.modules.search.types import SearchType
 
                     kwargs["query_type"] = SearchType[search_type.upper()]
-                kwargs.update(self._read_scope(datasets, dataset_ids))
+                kwargs.update(self._read_scope(dataset_ids))
                 if session_id or fresh_session_id:
                     kwargs["session_id"] = session_id or fresh_session_id
                 if system_prompt:
@@ -1234,7 +1239,7 @@ class CogneeClient:
 
     async def forget(
         self,
-        dataset: str | None = None,
+        *,
         everything: bool = False,
         data_id: UUID | None = None,
         dataset_id: UUID | None = None,
@@ -1243,15 +1248,14 @@ class CogneeClient:
         """Delete data via forget().
 
         Mirrors cognee.forget()'s targeting options rather than a subset of
-        them: whole-dataset (by name or id), a single data item, everything,
+        them: whole-dataset (by id), a single data item, everything,
         or the caller's own search history (``clean_history``, alone or with
-        a target).
+        a target). Keyword-only: a positional value must never land on
+        ``everything``.
         """
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/forget"
             payload = {"everything": everything}
-            if dataset:
-                payload["dataset"] = dataset
             if data_id:
                 payload["data_id"] = str(data_id)
             if dataset_id:
@@ -1265,7 +1269,6 @@ class CogneeClient:
             with redirect_stdout(sys.stderr):
                 return await self.cognee.forget(
                     **await caller_user_kwargs(),
-                    dataset=dataset,
                     everything=everything,
                     data_id=data_id,
                     dataset_id=dataset_id,
@@ -1274,7 +1277,7 @@ class CogneeClient:
 
     async def improve(
         self,
-        dataset_name: str | None = "main_dataset",
+        dataset_name: str | None = None,
         session_ids: list[str] | None = None,
         build_global_context_index: bool = False,
         build_truth_subspace: bool = False,
@@ -1283,13 +1286,14 @@ class CogneeClient:
     ) -> dict[str, Any]:
         """Run the improve loop and return the ImproveResult as a JSON-shaped dict.
 
-        ``dataset_id`` takes precedence over ``dataset_name``. ``run_in_background``
-        returns the result as ``running`` while the stages go on.
+        Pass ``dataset_id`` or ``dataset_name``, or neither for main_dataset.
+        ``run_in_background`` returns the result as ``running`` while the stages go on.
 
         Both modes return the same shape: ``status`` plus one ``stages`` entry
         per stage (name, status, reason, counts). An older server that still
         returns the legacy memify run mapping is passed through unchanged.
         """
+        dataset_name = self._write_target(dataset_name, dataset_id)
         if self.use_api:
             endpoint = f"{self.api_url}/api/v1/improve"
             payload: dict[str, Any] = (
@@ -1449,7 +1453,7 @@ class CogneeClient:
         question: str,
         answer: str,
         context: str = "",
-        dataset_name: str | None = "main_dataset",
+        dataset_name: str | None = None,
         dataset_id: str | None = None,
         node_set: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -1458,10 +1462,11 @@ class CogneeClient:
         Returns ``status``, ``qa_id`` (the id ``add_feedback`` takes),
         ``dataset_name``, ``dataset_id``, ``session_id`` and ``error``. A
         session is bound to a dataset by its first write; the server refuses a
-        later turn that names another one. ``dataset_id`` addresses the dataset
-        by id and takes precedence over the name. ``node_set`` pins the
+        later turn that names another one. Pass ``dataset_id`` or
+        ``dataset_name``, or neither for main_dataset. ``node_set`` pins the
         session's node set like ``remember``'s does.
         """
+        dataset_name = self._write_target(dataset_name, dataset_id)
         if self.use_api:
             result = await self._post_qa_entry(
                 session_id=session_id,
@@ -1497,7 +1502,7 @@ class CogneeClient:
         return {
             "status": result.get("status", "session_stored"),
             "qa_id": result.get("entry_id"),
-            "dataset_name": result.get("dataset_name") or (None if dataset_id else dataset_name),
+            "dataset_name": result.get("dataset_name") or dataset_name,
             "dataset_id": result.get("dataset_id") or dataset_id,
             "session_id": session_id,
             "error": result.get("error"),

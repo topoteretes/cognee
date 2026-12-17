@@ -40,7 +40,7 @@ async def _api_payloads(calls: list[dict]) -> list[dict]:
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
         for kwargs in calls:
-            await client.recall("q", datasets=["d"], **kwargs)
+            await client.recall("q", **kwargs)
     finally:
         await client.close()
     return [json.loads(r.content.decode()) for r in requests]
@@ -111,10 +111,10 @@ async def test_direct_client_passes_retriever_specific_config_only_when_set():
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
 
-    await client.recall("q", datasets=["d"], retriever_specific_config={"facts_top_k": 20})
+    await client.recall("q", retriever_specific_config={"facts_top_k": 20})
     assert client.cognee.recall.call_args.kwargs["retriever_specific_config"] == {"facts_top_k": 20}
 
-    await client.recall("q", datasets=["d"])
+    await client.recall("q")
     assert "retriever_specific_config" not in client.cognee.recall.call_args.kwargs
     assert client.cognee.recall.call_args.kwargs["top_k"] == 15
 
@@ -247,7 +247,7 @@ async def test_direct_client_default_search_type_leaves_session_callers_alone(mo
     monkeypatch.setenv("COGNEE_MCP_RECALL_SEARCH_TYPE", "CHUNKS")
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
-    await client.recall("q", datasets=["d"], session_id="chat-42")
+    await client.recall("q", session_id="chat-42")
     assert "query_type" not in client.cognee.recall.call_args.kwargs
-    await client.recall("q", datasets=["d"])
+    await client.recall("q")
     assert client.cognee.recall.call_args.kwargs["query_type"].name == "CHUNKS"

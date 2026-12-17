@@ -229,10 +229,10 @@ async def test_direct_client_passes_include_references_only_when_set():
     client = CogneeClient()
     client.cognee = SimpleNamespace(recall=AsyncMock(return_value=[]))
 
-    await client.recall("q", datasets=["d"], system_prompt="s", include_references=True)
+    await client.recall("q", system_prompt="s", include_references=True)
     assert client.cognee.recall.call_args.kwargs["include_references"] is True
 
-    await client.recall("q", datasets=["d"], system_prompt="s")
+    await client.recall("q", system_prompt="s")
     assert "include_references" not in client.cognee.recall.call_args.kwargs
 
 
@@ -248,8 +248,8 @@ async def test_api_client_sends_include_references_only_when_set():
     await client.client.aclose()
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        await client.recall("q", datasets=["d"], system_prompt="s", include_references=True)
-        await client.recall("q", datasets=["d"], system_prompt="s")
+        await client.recall("q", system_prompt="s", include_references=True)
+        await client.recall("q", system_prompt="s")
     finally:
         await client.close()
 

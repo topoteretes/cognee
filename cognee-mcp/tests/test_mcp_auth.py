@@ -1193,10 +1193,10 @@ class OperationRecordingCognee:
 async def _run_every_direct_operation(client):
     await client.add("text", dataset_name="d")
     await client.cognify(datasets=["d"])
-    await client.search("q", "CHUNKS", datasets=["d"])
+    await client.search("q", "CHUNKS", dataset_ids=[uuid4()])
     await client.remember(data="text", dataset_name="d")
-    await client.recall("q", datasets=["d"])
-    await client.forget(dataset="d")
+    await client.recall("q", dataset_ids=[uuid4()])
+    await client.forget(dataset_id=uuid4())
     await client.improve(dataset_name="d")
     await client.list_datasets()
     await client.delete(data_id=uuid4(), dataset_id=uuid4())
@@ -1429,13 +1429,13 @@ def test_api_mode_calls_the_api_as_the_caller_not_as_the_server():
 API_MODE_OPERATIONS = {
     "add": lambda c: c.add("text", dataset_name="d"),
     "cognify": lambda c: c.cognify(datasets=["d"]),
-    "search": lambda c: c.search("q", "CHUNKS", datasets=["d"]),
+    "search": lambda c: c.search("q", "CHUNKS", dataset_ids=[uuid4()]),
     "delete": lambda c: c.delete(data_id=uuid4(), dataset_id=uuid4()),
     "get_pipeline_status": lambda c: c.get_pipeline_status([uuid4()], "cognify_pipeline"),
     "list_datasets": lambda c: c.list_datasets(),
     "remember": lambda c: c.remember(data="text", dataset_name="d"),
-    "recall": lambda c: c.recall("q", datasets=["d"]),
-    "forget": lambda c: c.forget(dataset="d"),
+    "recall": lambda c: c.recall("q", dataset_ids=[uuid4()]),
+    "forget": lambda c: c.forget(dataset_id=uuid4()),
     "improve": lambda c: c.improve(dataset_name="d"),
     "get_recall_state": lambda c: c.get_recall_state(["d"]),
     "remember_turn": lambda c: c.remember_turn(session_id="s", question="q", answer="a"),

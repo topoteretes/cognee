@@ -243,7 +243,9 @@ async def test_cognee_client_improve_addresses_the_dataset_by_id():
     await client.client.aclose()
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        await client.improve(dataset_name="ds", dataset_id=UUID(DATASET_ID))
+        await client.improve(dataset_id=UUID(DATASET_ID))
+        with pytest.raises(ValueError, match="not both"):
+            await client.improve(dataset_name="ds", dataset_id=UUID(DATASET_ID))
     finally:
         await client.close()
 
@@ -253,7 +255,7 @@ async def test_cognee_client_improve_addresses_the_dataset_by_id():
 
     local = CogneeClient()
     local.cognee = SimpleNamespace(improve=AsyncMock(return_value={}))
-    await local.improve(dataset_name="ds", dataset_id=UUID(DATASET_ID))
+    await local.improve(dataset_id=UUID(DATASET_ID))
     assert local.cognee.improve.call_args.kwargs == {"dataset": UUID(DATASET_ID)}
 
 
