@@ -213,8 +213,10 @@ MIGRATIONS: list[Migration] = [
         down=pgvector_bit_indexes_down,
     ),
     # dlt staging used to be one database per dataset name, shared by every dataset of
-    # that name; it is now one per dataset id. Deletes the name-keyed staging database
-    # of the dataset and the dlt pipeline directories that loaded into it. Reverting
+    # that name; it is now one per dataset id. Renames the name-keyed staging database
+    # of the dataset, and the pipeline states in it, to their id-keyed names, so its
+    # sources keep their staged rows and sync cursors; deletes the staging several
+    # datasets share and the dlt pipeline directories that loaded into either. Reverting
     # restores nothing: the previous release stages again under the name.
     Migration(
         slug="drop_name_keyed_dlt_staging",

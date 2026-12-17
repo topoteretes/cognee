@@ -79,13 +79,14 @@ async def test_same_named_datasets_stage_apart_and_drop_apart(
 
 
 @pytest.mark.asyncio
-async def test_the_migration_drops_the_name_keyed_postgres_staging_of_its_dataset(
+async def test_the_migration_drops_the_name_keyed_postgres_staging_of_a_dataset_staged_by_id(
     backend,  # noqa: F811
     tmp_path,
     monkeypatch,
 ):
-    """The database named after the dataset is dropped; the one named after another
-    dataset and the id-keyed one stay."""
+    """A dataset that has staged under its id since keeps that staging: the database named
+    after the dataset is dropped; the one named after another dataset and the id-keyed
+    one stay."""
     import importlib
     from unittest.mock import AsyncMock
 
@@ -103,7 +104,9 @@ async def test_the_migration_drops_the_name_keyed_postgres_staging_of_its_datase
     legacy, other = f"dlt_database_legacy_{suffix}", f"dlt_database_other_{suffix}"
     dataset_id = uuid.uuid4()
     (tmp_path / "customers.csv").write_text("id,name\n1,Kept\n")
-    monkeypatch.setattr(migration, "_dataset_names", AsyncMock(return_value=[f"legacy_{suffix}"]))
+    monkeypatch.setattr(
+        migration, "_datasets", AsyncMock(return_value=[(dataset_id, f"legacy_{suffix}")])
+    )
     # Staged for dataset ids no dataset row exists for.
     monkeypatch.setattr("cognee.tasks.ingestion.ingest_dlt_source._require_dataset", AsyncMock())
 
@@ -135,6 +138,100 @@ async def test_the_migration_drops_the_name_keyed_postgres_staging_of_its_datase
         for name in (legacy, other):
             await _pg_admin(f'drop database if exists "{name}" with (force)')
         await drop_dlt_dataset(dataset_id)
+
+
+@pytest.mark.asyncio
+async def test_the_migration_hands_the_name_keyed_postgres_staging_over_to_its_dataset(
+    backend,  # noqa: F811
+    monkeypatch,
+):
+    """A connector that imports its documents in parts was two parts in under the dataset's
+    name. The database is renamed to the dataset's id with its rows, and the connector's
+    next sync, under the pipeline's id-keyed name, loads the third part."""
+    import hashlib
+    import importlib
+    import json
+    from unittest.mock import AsyncMock
+
+    import asyncpg
+    import dlt
+
+    from cognee.modules.migrations.migration import MigrationContext
+    from cognee.tasks.ingestion.dlt_utils import pipeline_name_for_scope
+    from cognee.tests.integration.tasks.connectors.test_dlt_forget_residue import _pg_admin
+
+    migration = importlib.import_module(
+        "cognee.modules.migrations.versions.drop_name_keyed_dlt_staging"
+    )
+    if backend[0] != "postgres":
+        pytest.skip("SQLite staging is covered by the unit tests of the migration")
+    dataset_name, dataset_id = f"legacy_{uuid.uuid4().hex[:8]}", uuid.uuid4()
+    name_keyed, id_keyed = f"dlt_database_{dataset_name}", dlt_staging_db_name(dataset_id)
+    monkeypatch.setattr(
+        migration, "_datasets", AsyncMock(return_value=[(dataset_id, dataset_name)])
+    )
+    emitted: list[tuple[int, int]] = []
+
+    def connector():
+        @dlt.resource(name="pages", write_disposition="merge", primary_key="id")
+        def pages():
+            state = dlt.current.resource_state()
+            start = state.get("next", 0)
+            end = min(start + 2, 6)
+            emitted.append((start, end))
+            yield [{"id": number, "title": f"Page {number}"} for number in range(start, end)]
+            state["next"] = end
+
+        return pages()
+
+    def sync(pipeline_name: str, db_name: str) -> None:
+        destination = dlt.destinations.sqlalchemy(
+            credentials={
+                "host": PG["host"],
+                "port": PG["port"],
+                "username": PG["user"],
+                "password": PG["password"],
+                "database": db_name,
+                "drivername": "postgresql",
+            },
+            destination_name=db_name,
+        )
+        dlt.pipeline(
+            pipeline_name=pipeline_name, destination=destination, dataset_name=dataset_name
+        ).run(connector())
+
+    async def staged(db_name: str) -> list[int] | None:
+        """The staged page ids of a database; None when the database does not exist."""
+        try:
+            conn = await asyncpg.connect(database=db_name, **PG)
+        except asyncpg.InvalidCatalogNameError:
+            return None
+        try:
+            rows = await conn.fetch(f'select id from "{dataset_name}".pages order by id')
+            return [row["id"] for row in rows]
+        finally:
+            await conn.close()
+
+    # The name those releases gave the pipeline of the scope "pages" in this dataset.
+    digest = hashlib.sha256(json.dumps([dataset_name, "pages"]).encode()).hexdigest()[:32]
+    try:
+        await _pg_admin(f'create database "{name_keyed}"')
+        for _ in range(2):
+            await asyncio.to_thread(sync, f"ingest_dlt_{digest}", name_keyed)
+        assert await staged(name_keyed) == [0, 1, 2, 3]
+
+        await migration.migrate(
+            MigrationContext(graph_engine=None, vector_engine=None, dataset_id=dataset_id)
+        )
+
+        assert await staged(name_keyed) is None
+        assert await staged(id_keyed) == [0, 1, 2, 3]
+        await asyncio.to_thread(sync, pipeline_name_for_scope("pages", dataset_id), id_keyed)
+        assert emitted == [(0, 2), (2, 4), (4, 6)]
+        assert await staged(id_keyed) == [0, 1, 2, 3, 4, 5]
+    finally:
+        for name in (name_keyed, id_keyed):
+            await _pg_admin(f'drop database if exists "{name}" with (force)')
 
 
 FORGOTTEN_DATASET = "forgotten_dlt_dataset"

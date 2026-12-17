@@ -1,38 +1,58 @@
-"""Delete the dlt staging a dataset wrote before staging was keyed by dataset id.
+"""Hand a dataset's name-keyed dlt staging over to its id; delete what cannot be handed over.
 
-Earlier releases staged a dlt source in ``dlt_database_<dataset name>``, so datasets that
-shared a name shared one staging database. Staging is now one database per dataset id
-and nothing reads the old one, which still holds the text of every staged row. This
-deletes, for the dataset the entry runs on (every dataset in global mode):
+Earlier releases staged a dlt source in ``dlt_database_<dataset name>``, through pipelines
+named after the dataset name, so datasets that shared a name shared both. Staging is now
+``dlt_database_<dataset id>``, through pipelines named after the dataset id.
 
-- the staging database of its name: on Postgres the database, on SQLite the file and the
-  two dataset files dlt attached to it;
+The staging copy is what a document source's next sync compares the dataset with: a stored
+document whose row is not staged was deleted at its source, and is forgotten. A source that
+imports a part of its documents per sync would stage that part into an empty copy, and the
+rest of the dataset's documents would be forgotten. So the dataset keeps the copy it has,
+and its pipelines their sync cursors. For the dataset the entry runs on (every dataset in
+global mode), when no other dataset shares its name:
+
+- in the staging database of its name, each pipeline's stored state is renamed to the
+  pipeline's id-keyed name, which dlt restores it under, so the source's next sync
+  continues from its cursor (``_rename_pipeline_states``);
+- that database is renamed to the id-keyed name: on Postgres the database, on SQLite the
+  file and the dataset files dlt attached to it.
+
+Deleted, because nothing reads it and it holds the text of staged rows:
+
 - under dlt's pipelines directory, the working directories of the pipelines that loaded
-  into it (state, schemas and completed load packages).
-
-The sources stage again under the dataset's id on their next sync, from the start: their
-sync cursors were in the deleted pipeline state.
+  into the name-keyed staging (state, schemas and completed load packages). dlt restores
+  a pipeline's state from its staging database;
+- the name-keyed staging that several datasets share. It holds the rows of each of them
+  and a row does not say which: handed to one, that dataset would read the others' rows.
+  Their sources stage again under each dataset's id, from the start;
+- the name-keyed staging of a dataset that has staged under its id since.
 
 The names are derived the way those releases derived them, frozen here. A dataset whose
 name is spelled like a dataset id (32 hex characters) keeps its old staging: its name is
 also the name of an id-keyed staging database. Staging of a dataset deleted before this
 ran has no dataset to be found by, and stays.
 
-The deleted staging cannot be made again and the release before this one does not need
-it: it stages a source under the dataset name again on its next sync. So ``downgrade``
-changes nothing, and is there so that the entries before this one can still be reverted.
+``downgrade`` changes nothing, and is there so that the entries before this one can still
+be reverted: the release before this one stages a source under the dataset name again,
+from the start.
 
-The cleanup is not needed for anything to work: nothing reads the old staging. So a name
-whose staging cannot be deleted (a permission, a session that cannot be ended) is logged
-and skipped, and the entry carries on and completes. A failed entry would block every
-write to the dataset over leftovers, and what is skipped stays on disk.
+A hand-over that fails raises and the entry fails, which blocks the dataset's writes until
+a later run completes it: a sync into empty staging would forget the dataset's documents.
+A deletion is not needed for anything to work. One that fails (a permission, a session
+that cannot be ended) is logged and skipped, and what it would have deleted stays on disk.
 """
 
 import asyncio
+import base64
+import binascii
+import hashlib
 import json
 import re
 import shutil
+import sqlite3
+import zlib
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from cognee.modules.migrations.migration import MigrationContext
@@ -44,6 +64,13 @@ _FROZEN_STAGING_DB_PREFIX = "dlt_database_"
 _FROZEN_ID_KEYED_NAME = re.compile(r"[0-9a-f]{32}")
 _FROZEN_ID_KEYED_STAGING = re.compile(rf"{_FROZEN_STAGING_DB_PREFIX}[0-9a-f]{{32}}")
 _FROZEN_PIPELINE_DIRS = "ingest_dlt_*"
+_FROZEN_PIPELINE_PREFIX = "ingest_dlt_"
+# The one pipeline every source without a scope stages through, whatever its dataset.
+_FROZEN_UNSCOPED_PIPELINE = "ingest_dlt_source"
+_FROZEN_STATE_TABLE = "_dlt_pipeline_state"
+# What SQLite keeps beside a database file: its write-ahead log and that log's index, or
+# the journal of a write that was cut off. They hold rows the file does not hold yet.
+_SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
 _FROZEN_SAFE_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 
 
@@ -59,28 +86,36 @@ def _frozen_safe_ident(dataset_name: str) -> str | None:
     return name[:63]
 
 
-async def _dataset_names(dataset_id: UUID | None) -> list[str]:
-    """The name of the dataset the entry runs on; every dataset's in global mode."""
+def _frozen_pipeline_name(key: str, scope: str) -> str:
+    """The dlt pipeline of one scope in one dataset. ``key`` was the dataset's name in
+    those releases and is its id (as a string) now."""
+    digest = hashlib.sha256(json.dumps([key, scope]).encode()).hexdigest()[:32]
+    return f"{_FROZEN_PIPELINE_PREFIX}{digest}"
+
+
+async def _datasets(dataset_id: UUID | None) -> list[tuple[UUID, str]]:
+    """The id and name of the dataset ``dataset_id``; of every dataset for None."""
     from sqlalchemy import select
 
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.modules.data.models import Dataset
 
-    query = select(Dataset.name)
+    query = select(Dataset.id, Dataset.name)
     if dataset_id is not None:
         query = query.where(Dataset.id == dataset_id)
     async with get_relational_engine().get_async_session() as session:
-        return list((await session.scalars(query)).all())
+        return [(row.id, row.name) for row in await session.execute(query)]
 
 
 async def _staging_database_exists(db_name: str) -> bool:
     """Whether Postgres has the staging database, asked of the relational database cognee
     is already connected to.
 
-    Dropping needs a connection to the server's ``postgres`` database, which a role or
-    pooler limited to cognee's own database cannot open. A dataset that never staged
-    through dlt has no staging database, and for it that connection is never opened: the
-    entry would otherwise fail there, and a failed entry stops the dataset's writes.
+    Renaming or dropping needs a connection to the server's ``postgres`` database, which
+    a role or pooler limited to cognee's own database cannot open. A dataset that never
+    staged through dlt has no staging database, and for it that connection is never
+    opened: the entry would otherwise fail there, and a failed entry stops the dataset's
+    writes.
     """
     from sqlalchemy import text
 
@@ -94,10 +129,10 @@ async def _staging_database_exists(db_name: str) -> bool:
         )
 
 
-def _delete_staging_files(staging_dir: str, db_name: str, safe_name: str) -> list[str]:
-    """Remove a SQLite staging database and the dataset files dlt attached to it, under
-    the name as staged and as dlt normalizes it; never by prefix, which would also match
-    a dataset whose name starts with this one. The names removed."""
+def _staging_file_names(db_name: str, safe_name: str) -> list[str]:
+    """The files of a SQLite staging database: the dataset files dlt attached to it, under
+    the name as staged and as dlt normalizes it, then the database itself. Never by
+    prefix, which would also match a dataset whose name starts with this one."""
     datasets = {safe_name}
     try:
         from dlt.common.normalizers.naming.snake_case import NamingConvention
@@ -105,16 +140,291 @@ def _delete_staging_files(staging_dir: str, db_name: str, safe_name: str) -> lis
         pass  # without dlt the name it would normalize to is not known
     else:
         datasets.add(NamingConvention().normalize_identifier(safe_name))
-    names = {db_name}
-    for dataset in datasets:
-        names |= {f"{db_name}__{dataset}", f"{db_name}__{dataset}_staging"}
+    names = []
+    for dataset in sorted(datasets):
+        names += [f"{db_name}__{dataset}", f"{db_name}__{dataset}_staging"]
+    return [*names, db_name]
+
+
+async def _staging_exists(relational_config: Any, db_name: str, safe_name: str) -> bool:
+    """Whether any of a staging database is there: a database on Postgres, a file on SQLite."""
+    if relational_config.db_provider == "postgres":
+        return await _staging_database_exists(db_name)
+    if relational_config.db_provider == "sqlite":
+        return any(
+            Path(relational_config.db_path, name).is_file()
+            for name in _staging_file_names(db_name, safe_name)
+        )
+    return False
+
+
+async def _has_staged_under_id(relational_config: Any, id_keyed_db_name: str) -> bool:
+    """Whether the dataset already has an id-keyed staging database. On SQLite that is the
+    database's own file, not a dataset file: a hand-over renames the database last, so one
+    that stopped half way does not count as done."""
+    if relational_config.db_provider == "postgres":
+        return await _staging_database_exists(id_keyed_db_name)
+    return Path(relational_config.db_path, id_keyed_db_name).is_file()
+
+
+def _delete_staging_files(staging_dir: str, db_name: str, safe_name: str) -> list[str]:
+    """Remove a SQLite staging database and the dataset files dlt attached to it, each
+    with what SQLite keeps beside it. The names removed."""
     deleted = []
-    for name in sorted(names):
-        path = Path(staging_dir, name)
-        if path.is_file():
-            path.unlink()
-            deleted.append(name)
+    for name in _staging_file_names(db_name, safe_name):
+        for suffix in ("", *_SQLITE_SIDE_FILES):
+            path = Path(staging_dir, f"{name}{suffix}")
+            if path.is_file():
+                path.unlink()
+                deleted.append(path.name)
     return deleted
+
+
+def _settle_sqlite_file(path: Path) -> None:
+    """Fold what SQLite keeps beside a database file into the file, so that the file alone
+    holds its rows and can be renamed.
+
+    The last connection to close does that and removes the side files. A process that
+    was killed leaves them, and so does one that still has the database open: renamed
+    without them, the database would lose the rows only they hold. Opening and reading
+    the database applies a cut-off write's journal, the checkpoint writes the log into
+    the file, and closing removes both. Side files that are still there afterwards mean
+    another connection is open, and the file is not renamed under it.
+    """
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        connection.close()
+    left = [
+        f"{path.name}{suffix}" for suffix in _SQLITE_SIDE_FILES if Path(f"{path}{suffix}").exists()
+    ]
+    if left:
+        raise RuntimeError(
+            f"The dlt staging file '{path.name}' is in use and cannot be renamed: SQLite "
+            f"still keeps {', '.join(left)} beside it."
+        )
+
+
+def _rename_staging_files(staging_dir: str, db_name: str, new_db_name: str, safe_name: str) -> None:
+    """Rename a SQLite staging database and its dataset files to ``new_db_name``.
+
+    The dataset files go first and the database last: while the database has its old
+    name the staging counts as not handed over, so a rename that stopped half way is
+    taken up again by the next run.
+    """
+    for name in _staging_file_names(db_name, safe_name):
+        source = Path(staging_dir, name)
+        if not source.is_file():
+            continue
+        target = Path(staging_dir, f"{new_db_name}{name.removeprefix(db_name)}")
+        if target.exists():
+            raise FileExistsError(
+                f"Cannot rename the dlt staging file '{name}': '{target.name}' already exists."
+            )
+        _settle_sqlite_file(source)
+        source.rename(target)
+
+
+def _decode_state(stored: str) -> dict:
+    """A pipeline state as dlt stores it: base64 of zlib-compressed JSON, or the JSON
+    itself, which dlt still reads."""
+    try:
+        stored = zlib.decompress(base64.b64decode(stored, validate=True)).decode()
+    except binascii.Error:
+        pass
+    return json.loads(stored)
+
+
+def _encode_state(state: dict) -> str:
+    return base64.b64encode(zlib.compress(json.dumps(state).encode(), level=9)).decode("ascii")
+
+
+def _proven_scope(state: dict, pipeline_name: str, dataset_name: str) -> str | None:
+    """The scope a pipeline named after ``dataset_name`` was given, or None.
+
+    A pipeline's name is a hash of its dataset and scope, and the scope is stored
+    nowhere. A connector scopes a pipeline by its resource, and the state names the
+    sources and resources it keeps a cursor for: the one whose hash is the pipeline's
+    name is its scope.
+    """
+    names = set()
+    for source_name, source in (state.get("sources") or {}).items():
+        names.add(source_name)
+        names.update((source or {}).get("resources") or ())
+    for name in sorted(names):
+        if _frozen_pipeline_name(dataset_name, name) == pipeline_name:
+            return name
+    return None
+
+
+async def _rename_pipeline_states(
+    engine: Any, table: str, dataset_name: str, dataset_id: UUID
+) -> list[str]:
+    """In one staging dataset's state table, rename the states of the pipelines named
+    after ``dataset_name`` to their id-keyed names. The old names of those renamed.
+
+    dlt restores a pipeline's state from this table by the pipeline's name, and refuses a
+    state that names another pipeline, so the name is changed on the row and in the state.
+    Every row of a pipeline is renamed, one at a time: a state can be large. A pipeline
+    whose scope its states do not prove keeps its name, and its source starts from the
+    beginning; nothing of it is lost, its rows stay staged. The pipeline of sources
+    without a scope has the same name in every dataset, and is restored as it is.
+    """
+    from sqlalchemy import text
+
+    renamed = []
+    async with engine.begin() as connection:
+        pipeline_names = await connection.scalars(
+            text(f"SELECT DISTINCT pipeline_name FROM {table}")
+        )
+        for pipeline_name in sorted(pipeline_names.all()):
+            if (
+                not pipeline_name.startswith(_FROZEN_PIPELINE_PREFIX)
+                or pipeline_name == _FROZEN_UNSCOPED_PIPELINE
+            ):
+                continue
+            row_ids = (
+                await connection.scalars(
+                    text(f"SELECT _dlt_id FROM {table} WHERE pipeline_name = :name"),
+                    {"name": pipeline_name},
+                )
+            ).all()
+
+            async def state_of(row_id: str) -> dict:
+                stored = await connection.scalar(
+                    text(f"SELECT state FROM {table} WHERE _dlt_id = :id"), {"id": row_id}
+                )
+                return _decode_state(stored)
+
+            scope = None
+            for row_id in row_ids:
+                scope = _proven_scope(await state_of(row_id), pipeline_name, dataset_name)
+                if scope is not None:
+                    break
+            if scope is None:
+                continue
+            new_name = _frozen_pipeline_name(str(dataset_id), scope)
+            for row_id in row_ids:
+                state = {**await state_of(row_id), "pipeline_name": new_name}
+                await connection.execute(
+                    text(
+                        f"UPDATE {table} SET pipeline_name = :name, state = :state "
+                        "WHERE _dlt_id = :id"
+                    ),
+                    {"name": new_name, "state": _encode_state(state), "id": row_id},
+                )
+            renamed.append(pipeline_name)
+    return renamed
+
+
+async def _rename_pipeline_states_in_staging(
+    relational_config: Any, db_name: str, safe_name: str, dataset_name: str, dataset_id: UUID
+) -> list[str]:
+    """Rename the pipeline states in every dlt dataset of the staging database ``db_name``."""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    renamed = []
+    if relational_config.db_provider == "postgres":
+        from cognee.infrastructure.databases.postgres.admin import create_pg_database_engine
+
+        engine = create_pg_database_engine(
+            db_name,
+            relational_config.db_host,
+            relational_config.db_port,
+            relational_config.db_username,
+            relational_config.db_password,
+        )
+        try:
+            async with engine.connect() as connection:
+                # A dlt dataset is a schema, and each keeps a state table of its own.
+                schemas = await connection.scalars(
+                    text(
+                        "SELECT table_schema FROM information_schema.tables "
+                        "WHERE table_name = :table"
+                    ),
+                    {"table": _FROZEN_STATE_TABLE},
+                )
+                schemas = sorted(schemas.all())
+            for schema in schemas:
+                quoted_schema = schema.replace('"', '""')
+                renamed += await _rename_pipeline_states(
+                    engine, f'"{quoted_schema}"."{_FROZEN_STATE_TABLE}"', dataset_name, dataset_id
+                )
+        finally:
+            await engine.dispose()
+        return renamed
+
+    # On SQLite a dlt dataset is a file attached to the database.
+    for name in _staging_file_names(db_name, safe_name)[:-1]:
+        path = Path(relational_config.db_path, name)
+        if not path.is_file():
+            continue
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        try:
+            async with engine.connect() as connection:
+                has_states = await connection.scalar(
+                    text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :table"),
+                    {"table": _FROZEN_STATE_TABLE},
+                )
+            if has_states:
+                renamed += await _rename_pipeline_states(
+                    engine, _FROZEN_STATE_TABLE, dataset_name, dataset_id
+                )
+        finally:
+            await engine.dispose()
+    return renamed
+
+
+async def _hand_over_staging(
+    relational_config: Any, db_name: str, safe_name: str, dataset_name: str, dataset_id: UUID
+) -> list[str]:
+    """Make the name-keyed staging ``db_name`` the id-keyed staging of ``dataset_id``.
+
+    The states are renamed while the staging still has its old name, and the staging is
+    renamed last: a run that failed in between finds the name-keyed staging again and
+    takes it from there, the states it already renamed left as they are. What was done.
+    """
+    new_db_name = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
+    pipelines = await _rename_pipeline_states_in_staging(
+        relational_config, db_name, safe_name, dataset_name, dataset_id
+    )
+    if relational_config.db_provider == "postgres":
+        from cognee.infrastructure.databases.postgres.admin import rename_pg_database
+
+        await rename_pg_database(
+            db_name=db_name,
+            new_name=new_db_name,
+            host=relational_config.db_host,
+            port=relational_config.db_port,
+            username=relational_config.db_username,
+            password=relational_config.db_password,
+        )
+    else:
+        await asyncio.to_thread(
+            _rename_staging_files, relational_config.db_path, db_name, new_db_name, safe_name
+        )
+    return [f"{db_name} renamed to {new_db_name}", *(f"state of {name}" for name in pipelines)]
+
+
+async def _delete_staging(relational_config: Any, db_name: str, safe_name: str) -> list[str]:
+    """Delete the name-keyed staging ``db_name``. The names deleted."""
+    if relational_config.db_provider == "postgres":
+        from cognee.infrastructure.databases.postgres.admin import drop_pg_database_if_exists
+
+        await drop_pg_database_if_exists(
+            db_name=db_name,
+            host=relational_config.db_host,
+            port=relational_config.db_port,
+            username=relational_config.db_username,
+            password=relational_config.db_password,
+        )
+        return [db_name]
+    return await asyncio.to_thread(
+        _delete_staging_files, relational_config.db_path, db_name, safe_name
+    )
 
 
 def _delete_pipeline_dirs(safe_name: str) -> list[str]:
@@ -149,31 +459,52 @@ def _delete_pipeline_dirs(safe_name: str) -> list[str]:
 
 
 async def migrate(context: MigrationContext) -> None:
-    from cognee.infrastructure.databases.postgres.admin import drop_pg_database_if_exists
     from cognee.infrastructure.databases.relational import get_relational_config
 
     relational_config = get_relational_config()
-    safe_names = {_frozen_safe_ident(name) for name in await _dataset_names(context.dataset_id)}
+    own = await _datasets(context.dataset_id)
+    # Read only for a name that has staging: most datasets never staged through dlt.
+    every_dataset = own if context.dataset_id is None else None
+    safe_names = {_frozen_safe_ident(name) for _, name in own}
     for safe_name in sorted(name for name in safe_names if name is not None):
         if _FROZEN_ID_KEYED_NAME.fullmatch(safe_name):
             continue
         db_name = f"{_FROZEN_STAGING_DB_PREFIX}{safe_name}"
+        handed_over = []
+        if await _staging_exists(relational_config, db_name, safe_name):
+            if every_dataset is None:
+                every_dataset = await _datasets(None)
+            sharing = [
+                (dataset_id, name)
+                for dataset_id, name in every_dataset
+                if _frozen_safe_ident(name) == safe_name
+            ]
+            if len(sharing) == 1:
+                ((dataset_id, dataset_name),) = sharing
+                id_keyed = f"{_FROZEN_STAGING_DB_PREFIX}{dataset_id.hex}"
+                if not await _has_staged_under_id(relational_config, id_keyed):
+                    handed_over = await _hand_over_staging(
+                        relational_config, db_name, safe_name, dataset_name, dataset_id
+                    )
+                    logger.info(
+                        "Handed the dlt staging written under the dataset name '%s' over to "
+                        "the dataset's id: %s",
+                        safe_name,
+                        ", ".join(handed_over),
+                    )
+            else:
+                logger.warning(
+                    "%d datasets share the dlt staging written under the dataset name '%s', "
+                    "so it is deleted and not handed to one of them. Their sources stage "
+                    "again from the start, and a document sync forgets the documents its "
+                    "source has not staged again.",
+                    len(sharing),
+                    safe_name,
+                )
         deleted = []
         try:
-            if relational_config.db_provider == "postgres":
-                if await _staging_database_exists(db_name):
-                    await drop_pg_database_if_exists(
-                        db_name=db_name,
-                        host=relational_config.db_host,
-                        port=relational_config.db_port,
-                        username=relational_config.db_username,
-                        password=relational_config.db_password,
-                    )
-                    deleted.append(db_name)
-            elif relational_config.db_provider == "sqlite":
-                deleted += await asyncio.to_thread(
-                    _delete_staging_files, relational_config.db_path, db_name, safe_name
-                )
+            if not handed_over and await _staging_exists(relational_config, db_name, safe_name):
+                deleted += await _delete_staging(relational_config, db_name, safe_name)
             deleted += await asyncio.to_thread(_delete_pipeline_dirs, safe_name)
         except Exception:
             # Leftovers nothing reads: not a reason to fail the entry (module docstring).
