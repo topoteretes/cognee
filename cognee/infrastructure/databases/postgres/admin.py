@@ -148,9 +148,11 @@ def _build_db_url(db_name: str, host: str, port: int | str, username: str, passw
 async def lock_provisioning(connection: AsyncConnection, key: str) -> None:
     """Serialize the provisioning of ``key`` for the rest of this transaction.
 
-    Take it before ``CREATE SCHEMA`` or ``CREATE EXTENSION IF NOT EXISTS``, which are
-    not race-free. Advisory locks are per database, so it serializes the callers
-    connected to the same database.
+    Take it before DDL that checks and then creates (``CREATE SCHEMA`` or ``CREATE
+    EXTENSION IF NOT EXISTS``, ``create_all(checkfirst=True)``): the check is not
+    race-free. Needs an open transaction: an AUTOCOMMIT connection releases the lock
+    at once. Advisory locks are per database, so it serializes the callers connected
+    to the same database.
     """
     await connection.execute(text(_ACQUIRE_PROVISIONING_XACT_LOCK), {"key": key})
 

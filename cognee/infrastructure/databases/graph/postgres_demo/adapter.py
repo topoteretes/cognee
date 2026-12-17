@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 from uuid import UUID
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import Connection, bindparam, inspect, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -37,6 +37,7 @@ from cognee.infrastructure.databases.graph.graph_db_interface import (
     GraphDBInterface,
     temporal_anchors_from_rows,
 )
+from cognee.infrastructure.databases.postgres import lock_provisioning
 from cognee.infrastructure.databases.postgres.graph_helpers import (
     lock_graph_writes,
     provenance_fields,
@@ -83,6 +84,12 @@ async def _require_schema(connection: AsyncConnection, schema: str) -> None:
             f"The dataset schema {schema!r} does not exist in this database; "
             "its dataset handler creates it."
         )
+
+
+def _graph_tables_exist(connection: Connection) -> bool:
+    """Whether the connection's schema holds every graph table, so none is to be created."""
+    existing = set(inspect(connection).get_table_names())
+    return existing.issuperset(_meta.tables)
 
 
 class NodeType(NamedTuple):
@@ -771,7 +778,14 @@ class PostgresDemoAdapter(GraphDBInterface):
             async with self.engine.begin() as connection:
                 if self.schema:
                     await _require_schema(connection, self.schema)
-                await connection.run_sync(_meta.create_all, checkfirst=True)
+                if not await connection.run_sync(_graph_tables_exist):
+                    # checkfirst is not race-free across processes, which each hold their
+                    # own adapter: two that both find a table missing collide on the
+                    # catalog's unique indexes. Locked only here, so opening a graph that
+                    # is set up takes no lock. Keyed by what holds the tables: the
+                    # dataset schema, or else the database.
+                    await lock_provisioning(connection, self.schema or self.engine.url.database)
+                    await connection.run_sync(_meta.create_all, checkfirst=True)
                 # Neither the previous layout's tables nor the mark: a schema this adapter
                 # is the first to open.
                 if not (await connection.execute(_LAYOUT_TABLES)).scalars().all():

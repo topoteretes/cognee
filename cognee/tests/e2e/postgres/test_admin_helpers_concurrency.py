@@ -2,10 +2,11 @@
 
 ``CREATE DATABASE`` has no ``IF NOT EXISTS`` in Postgres, and even
 ``CREATE SCHEMA/EXTENSION IF NOT EXISTS`` can fail with a unique violation when
-two transactions race. The helpers, and the pgvector dataset handler that uses
-them, back the first-use provisioning of a dataset's databases, which a query
-can trigger at the same moment as the first ingestion, so concurrent calls must
-all succeed and create the resource once.
+two transactions race. The helpers, and the stores that take their lock (the
+pgvector dataset handler for the extension, the Postgres graph for its tables),
+back the first-use provisioning of a dataset's databases, which a query can
+trigger at the same moment as the first ingestion, so concurrent calls must all
+succeed and create the resource once.
 
 Runs against a live Postgres (default: cognee:cognee@localhost:5432/cognee_db)
 and skips if it is unreachable.
@@ -199,6 +200,37 @@ async def test_concurrent_pgvector_dataset_create_installs_the_extension_once(mo
         # As the handler's delete_dataset: drop, then close the engine it cached.
         await drop_pg_database_if_exists(str(dataset_id), **creds)
         await vector_engine_cache.aevict_for_database(str(dataset_id))
+
+
+@pytest.mark.asyncio
+async def test_concurrent_graph_initialize_creates_the_tables_once():
+    """Two processes that first use a dataset each create its graph tables (CLO-1799)."""
+    if not await _postgres_reachable():
+        pytest.skip("Postgres not reachable")
+
+    from cognee.infrastructure.databases.graph.postgres_demo.adapter import PostgresDemoAdapter
+
+    d = _db()
+    creds = {k: d[k] for k in ("host", "port", "username", "password")}
+    db_name = f"clo1799_{uuid.uuid4().hex[:12]}"
+    await create_pg_database_if_not_exists(db_name, **creds)
+    # One adapter per caller, as in separate processes: an adapter's own lock only
+    # serializes the callers that share it.
+    adapters = [PostgresDemoAdapter(_url(db_name)) for _ in range(CONCURRENCY)]
+
+    try:
+        await asyncio.gather(*(adapter.initialize() for adapter in adapters))
+
+        assert (
+            await _count(
+                db_name, "SELECT count(*) FROM pg_class WHERE relname = 'kg_current_layout'"
+            )
+            == 1
+        )
+    finally:
+        for adapter in adapters:
+            await adapter.close()
+        await drop_pg_database_if_exists(db_name, **creds)
 
 
 @pytest.mark.asyncio
