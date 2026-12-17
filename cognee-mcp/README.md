@@ -86,31 +86,105 @@ Supported operations are `query_facts`, `explore`, `traverse`, `find_path`, `imp
     ```
     source .venv/bin/activate
     ```
-6. Set up your OpenAI API key in .env for a quick setup with the default cognee configurations
-    ```
-    LLM_API_KEY="YOUR_OPENAI_API_KEY"
-    ```
-7. Run cognee mcp server with stdio (default)
-    ```
-    python src/server.py
-    ```
-    or stream responses over SSE
-    ```
-    python src/server.py --transport sse
-    ```
-    or run with Streamable HTTP transport (recommended for web deployments)
+6. Start the local HTTP server. You can try local memory without an LLM API key.
     ```
     python src/server.py --transport http --host 127.0.0.1 --port 8000 --path /mcp
     ```
+7. Add `http://localhost:8000/mcp` in your MCP client. For Codex, run this in a second terminal.
+    ```
+    codex mcp add cognee-local --url http://localhost:8000/mcp
+    ```
+    In the browser, choose **Create an account** and enter your email and a new
+    password. Choose **Create account and connect** to return to the client.
+    You can also sign in with an existing account or use a Cognee API key.
+
+For **stdio** (the default), have the client launch `python src/server.py`. Only
+the parent process can use it, so there's no browser sign-in. For **SSE**, run
+`python src/server.py --transport sse` and connect to `http://localhost:8000/sse`.
+See [Authentication](#-authentication-http-and-sse-transports).
+
+To use OpenAI for model-generated answers, set `LLM_API_KEY` in `.env`.
+The browser asks for your Cognee credentials. Keep model provider keys in the server configuration.
 
 You can do more advanced configurations by creating .env file using our <a href="https://github.com/topoteretes/cognee/blob/main/.env.template">template.</a>
 To use different LLM providers / database configurations, and for more info check out our <a href="https://docs.cognee.ai">documentation</a>.
 
-> **No API key?** If your MCP host grants the `sampling` capability, `LLM_PROVIDER="mcp-sampling"`
+> **Host-model sampling.** If your MCP host grants the `sampling` capability, `LLM_PROVIDER="mcp-sampling"`
 > delegates completions to the host's own model, so no `LLM_API_KEY` is needed (embeddings still
 > need a provider). Host support varies — as of early 2026 Claude Code does not yet grant sampling
-> ([anthropics/claude-code#1785](https://github.com/anthropics/claude-code/issues/1785)). See the
-> "MCP sampling" section of the .env template.
+> ([anthropics/claude-code#1785](https://github.com/anthropics/claude-code/issues/1785)). Sampling
+> also needs a connection on which the server can send requests to the client: stdio, or a client
+> that speaks a protocol revision before 2026-07-28. See the "MCP sampling" section of the .env template.
+>
+> **Host-model sampling with cognee 1.6.13–1.6.15.** These releases use an MCP SDK 1.x
+> interface that SDK 2.x removed. Cognify uses the keyless extractor and recall returns
+> context only. Sampling requires the Cognee build that reads the FastMCP request context.
+> For development, install Cognee from this checkout as described below.
+>
+> **Using `cognee-cli -ui` with cognee-mcp 1.0.0.** Launchers through Cognee 1.6.15 start
+> the newest `cognee/cognee-mcp:main` image without the API key setting. Clients using API
+> keys get `401 Unauthorized`. Use a Cognee build that sets `COGNEE_API_AUTH_SCHEME=x-api-key`,
+> restart `cognee-cli -ui`, and send a key from the API Keys page as
+> `Authorization: Bearer <key>`.
+
+
+## 🔼 Upgrading to v1.0.0
+
+From 1.0.0 the **http** and **sse** transports answer no caller that has not signed in (see
+[Authentication](#-authentication-http-and-sse-transports)). Earlier versions ran every http
+and sse call as cognee's default user (`default_user@example.com`, or `DEFAULT_USER_EMAIL`),
+with no credential. For a server you upgrade, two things follow:
+
+- **Clients need a credential.** A client configured with only the URL now gets
+  `401 Unauthorized`. Clients that support MCP sign-in open the browser; the others send an
+  API key as `Authorization: Bearer <key>`.
+- **The memory you already stored belongs to the default user.** The upgrade deletes and
+  changes nothing, but an account created on the sign-in page starts empty and sees none of
+  it. If the default user owns datasets and still has no password or the old public password,
+  the server logs a warning at startup. On the sign-in and registration pages, select
+  **migration instructions** to see how to keep that memory before you register.
+
+Only the **http and sse transports in direct mode** are affected:
+
+| How you run cognee-mcp | What to do |
+| --- | --- |
+| stdio | Nothing. It still runs as the default user, with no sign-in. |
+| http or sse, direct mode | Run the migration script below. |
+| API mode (`--api-url`) | Nothing to migrate: the memory lives in the cognee API. Each caller now sends their own credential of that API. |
+| Cloud mode (`--serve-url`) | Nothing to migrate. Callers send the Cognee Cloud API key the server uses. |
+
+### Migrating the default user's memory to your own sign-in
+
+`migrations/migrate_default_user_data.py` asks for an email and a password and gives them to
+the default account. Nothing is copied or moved: datasets, sessions and stored files are
+keyed by the account's id, which stays the same. The account that holds the memory becomes
+the one you sign in with.
+
+Stop the server, then run the script the way you run the server: same directory, same
+`.env`, same data directories.
+
+```bash
+cd cognee-mcp
+uv run python migrations/migrate_default_user_data.py
+```
+
+With Docker, run it in the image, against the volume that holds your data:
+
+```bash
+docker run -it --rm --env-file ./.env -v cognee-mcp-storage:/cognee-storage --entrypoint python cognee/cognee-mcp:main migrations/migrate_default_user_data.py
+```
+
+Enter your email and type your new password twice. Both password prompts show one
+asterisk (`*`) per character. Then start the server and sign in with that email and password.
+
+- **The email must not belong to another account.** The memory of two accounts cannot be
+  merged, so the script refuses an email that is already in use.
+- **stdio, the cognee SDK and the CLI run as the default user.** After the migration that
+  is a new, empty account. To keep them on the same memory, set
+  `DEFAULT_USER_EMAIL=<your email>` in the `.env` they use.
+- **The public `default_password` goes too.** A default user from before cognee 1.6.0, or
+  one docker compose or `cognee-cli -ui` created, has a password everyone knows, and a
+  server in Docker does not start with it. The script replaces it with yours.
 
 
 ## 🐳 Docker Usage
@@ -124,12 +198,17 @@ If you'd rather run cognee-mcp in a container, you have two options:
       docker rmi cognee/cognee-mcp:main || true
       docker build --no-cache -f cognee-mcp/Dockerfile -t cognee/cognee-mcp:main .
       ```
-   3. Run it:
+   3. Run it. These Docker examples use `DEFAULT_USER_PASSWORD` to give the
+      default user (`default_user@example.com`) a password. To let users create
+      accounts from the browser on a fresh install, use `-e MCP_ALLOW_REGISTRATION=true`
+      in place of the password flag. The volume keeps users, API keys and
+      sign-ins across restarts, and `127.0.0.1:` keeps the port on this machine (see
+      [Authentication](#-authentication-http-and-sse-transports)).
       ```bash
       # For HTTP transport (recommended for web deployments)
-      docker run -e TRANSPORT_MODE=http --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+      docker run -e TRANSPORT_MODE=http -e MCP_BASE_URL=http://localhost:8000 -e DEFAULT_USER_PASSWORD=choose-a-password -v cognee-mcp-storage:/cognee-storage --env-file ./.env -p 127.0.0.1:8000:8000 --rm -it cognee/cognee-mcp:main
       # For SSE transport
-      docker run -e TRANSPORT_MODE=sse --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+      docker run -e TRANSPORT_MODE=sse -e MCP_BASE_URL=http://localhost:8000 -e DEFAULT_USER_PASSWORD=choose-a-password -v cognee-mcp-storage:/cognee-storage --env-file ./.env -p 127.0.0.1:8000:8000 --rm -it cognee/cognee-mcp:main
       # For stdio transport (default)
       docker run -e TRANSPORT_MODE=stdio --env-file ./.env --rm -it cognee/cognee-mcp:main
       ```
@@ -141,17 +220,23 @@ If you'd rather run cognee-mcp in a container, you have two options:
       # Install a single optional dependency group at runtime
       docker run \
         -e TRANSPORT_MODE=http \
+        -e MCP_BASE_URL=http://localhost:8000 \
+        -e DEFAULT_USER_PASSWORD=choose-a-password \
+        -v cognee-mcp-storage:/cognee-storage \
         -e EXTRAS=aws \
         --env-file ./.env \
-        -p 8000:8000 \
+        -p 127.0.0.1:8000:8000 \
         --rm -it cognee/cognee-mcp:main
 
       # Install multiple optional dependency groups at runtime (comma-separated)
       docker run \
         -e TRANSPORT_MODE=sse \
+        -e MCP_BASE_URL=http://localhost:8000 \
+        -e DEFAULT_USER_PASSWORD=choose-a-password \
+        -v cognee-mcp-storage:/cognee-storage \
         -e EXTRAS=aws,postgres,neo4j \
         --env-file ./.env \
-        -p 8000:8000 \
+        -p 127.0.0.1:8000:8000 \
         --rm -it cognee/cognee-mcp:main
       ```
 
@@ -184,9 +269,9 @@ If you'd rather run cognee-mcp in a container, you have two options:
    ```
    ```bash
    # With HTTP transport (recommended for web deployments)
-   docker run -e TRANSPORT_MODE=http --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+   docker run -e TRANSPORT_MODE=http -e MCP_BASE_URL=http://localhost:8000 -e DEFAULT_USER_PASSWORD=choose-a-password -v cognee-mcp-storage:/cognee-storage --env-file ./.env -p 127.0.0.1:8000:8000 --rm -it cognee/cognee-mcp:main
    # With SSE transport
-   docker run -e TRANSPORT_MODE=sse --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+   docker run -e TRANSPORT_MODE=sse -e MCP_BASE_URL=http://localhost:8000 -e DEFAULT_USER_PASSWORD=choose-a-password -v cognee-mcp-storage:/cognee-storage --env-file ./.env -p 127.0.0.1:8000:8000 --rm -it cognee/cognee-mcp:main
    # With stdio transport (default)
    docker run -e TRANSPORT_MODE=stdio --env-file ./.env --rm -it cognee/cognee-mcp:main
    ```
@@ -196,9 +281,12 @@ If you'd rather run cognee-mcp in a container, you have two options:
    # Install optional dependencies from Docker Hub image
    docker run \
      -e TRANSPORT_MODE=http \
+     -e MCP_BASE_URL=http://localhost:8000 \
+     -e DEFAULT_USER_PASSWORD=choose-a-password \
+     -v cognee-mcp-storage:/cognee-storage \
      -e EXTRAS=aws,postgres \
      --env-file ./.env \
-     -p 8000:8000 \
+     -p 127.0.0.1:8000:8000 \
      --rm -it cognee/cognee-mcp:main
    ```
 
@@ -213,6 +301,13 @@ If you'd rather run cognee-mcp in a container, you have two options:
 
 ### **Docker API Mode**
 
+> Over `sse` and `http` each MCP client sends its own API credential (see
+> [Authentication](#-authentication-http-and-sse-transports)), so the examples below set
+> no `API_TOKEN`: that one is used by the `stdio` transport only.
+> `COGNEE_API_AUTH_SCHEME=x-api-key` makes the server pass a client's cognee API key to
+> the API the way the API reads it; without it a client that sends an API key gets 401.
+> The port is published on `127.0.0.1`: to serve other machines, put it behind https.
+
 To connect the MCP Docker container to a Cognee API server running on your host machine:
 
 #### **Simple Usage (Automatic localhost handling):**
@@ -224,9 +319,14 @@ python -m cognee.api.client
 docker run \
   -e TRANSPORT_MODE=sse \
   -e API_URL=http://localhost:8000 \
-  -e API_TOKEN=your_auth_token \
-  -p 8001:8000 \
+  -e COGNEE_API_AUTH_SCHEME=x-api-key \
+  -p 127.0.0.1:8001:8000 \
   --rm -it cognee/cognee-mcp:main
+```
+Each client then sends its own key:
+```bash
+claude mcp add cognee-sse -t sse http://localhost:8001/sse \
+  --header "Authorization: Bearer <your cognee API key>"
 ```
 **Note:** The container will automatically convert `localhost` to `host.docker.internal` on Mac/Windows/Docker Desktop. You'll see a message in the logs showing the conversion.
 
@@ -236,8 +336,8 @@ docker run \
 docker run \
   -e TRANSPORT_MODE=sse \
   -e API_URL=http://host.docker.internal:8000 \
-  -e API_TOKEN=your_auth_token \
-  -p 8001:8000 \
+  -e COGNEE_API_AUTH_SCHEME=x-api-key \
+  -p 127.0.0.1:8001:8000 \
   --rm -it cognee/cognee-mcp:main
 ```
 
@@ -248,7 +348,7 @@ docker run \
   --network host \
   -e TRANSPORT_MODE=sse \
   -e API_URL=http://localhost:8000 \
-  -e API_TOKEN=your_auth_token \
+  -e COGNEE_API_AUTH_SCHEME=x-api-key \
   --rm -it cognee/cognee-mcp:main
 
 # Option 2: Use host IP address
@@ -256,14 +356,15 @@ docker run \
 docker run \
   -e TRANSPORT_MODE=sse \
   -e API_URL=http://172.17.0.1:8000 \
-  -e API_TOKEN=your_auth_token \
-  -p 8001:8000 \
+  -e COGNEE_API_AUTH_SCHEME=x-api-key \
+  -p 127.0.0.1:8001:8000 \
   --rm -it cognee/cognee-mcp:main
 ```
 
 **Environment variables for API mode:**
 - `API_URL`: URL of the running Cognee API server
-- `API_TOKEN`: Authentication token (optional, required if API has authentication enabled)
+- `COGNEE_API_AUTH_SCHEME`: `x-api-key` when clients send a cognee API key; unset when they send a login token
+- `API_TOKEN`: The server's own credential, used over `stdio` only (over `sse` and `http` each client sends its own)
 
 **Note:** When running in API mode:
 - Database migrations are automatically skipped (API server handles its own DB)
@@ -273,6 +374,171 @@ docker run \
 ## 🔗 MCP Client Configuration
 
 After starting your Cognee MCP server with Docker, you need to configure your MCP client to connect to it.
+
+### 🔐 Authentication (HTTP and SSE transports)
+
+Over **http** and **sse** the server answers no caller that has not authenticated: a
+request without a valid `Authorization: Bearer` token gets **`401 Unauthorized`** and no
+tool runs. The **stdio** transport is unchanged, since its only caller is the local
+process that started it. `/health` stays open.
+
+What a caller authenticates with depends on the connection mode:
+
+| Mode | The caller presents | Tool calls run as |
+| --- | --- | --- |
+| Direct (default) | A sign-in with a cognee account, or one of that account's API keys | That user |
+| API (`--api-url`) | An API key of the cognee API with `--api-auth-scheme x-api-key`, otherwise a login token | That user, checked by the API on every request |
+| Cloud (`--serve-url`) | The Cognee Cloud API key the server itself uses | The server's cloud account |
+
+**Signing in (direct mode).** An OAuth client opens the browser when it needs
+credentials. Use an account or API key from **this Cognee server**. An API key
+sent in the client's bearer header skips the browser.
+
+| Routes available on the Cognee API | What you can do in the browser |
+| --- | --- |
+| Login and registration | Sign in, create an account and connect in one step, or use a key |
+| Login only | Sign in with an existing account or use a key |
+| Registration only | Use a key. Creating an account still requires a key to connect. |
+| Neither | Enter a Cognee API key. Ask the server administrator for one if needed. |
+
+MCP checks `OPTIONS` on `/api/v1/auth/login` and `/api/v1/auth/register` before
+displaying and submitting the form. Proxies must preserve the API's `Allow: POST`
+response for supported routes. Registration sends only email and password to
+`POST /api/v1/auth/register`. The API must authenticate the account through
+`POST /api/v1/auth/login` before MCP grants access with a password.
+Standalone MCP calls the Cognee FastAPI app in process. Compose
+sets `MCP_AUTH_API_URL=http://cognee:8000` to use its API service instead.
+For a separate deployment, set `MCP_AUTH_API_URL` to the trusted API base URL
+that shares the MCP user database. Use HTTPS outside loopback or the private
+Compose network. Keep `--api-url` unset to run tools in direct mode.
+
+MCP checks the login token or submitted key with `GET /api/v1/users/me` and
+closes the password session. Only MCP OAuth credentials go to the client.
+Deleting a key also invalidates sessions started with that key. If Cognee
+is unreachable, retry from the same page while the request is valid.
+The session lasts `REFRESH_TOKEN_LIFETIME_SECONDS` after its last use
+(7 days by default) and `REFRESH_TOKEN_MAX_LIFETIME_SECONDS` in total (30 days).
+
+**Account creation.** Self-registration defaults to on when both the bind address
+and public URL are loopback. The local Compose stack enables it explicitly.
+Other deployments require `MCP_ALLOW_REGISTRATION=true` to let anyone who can
+reach MCP create a Cognee account. Set `MCP_ALLOW_REGISTRATION=false` for an
+invitation-only deployment. The backend must still offer registration.
+When users cannot both register and sign in, provision an active account with
+a password or API key first. `DEFAULT_USER_PASSWORD` sets a password for
+the default account (`DEFAULT_USER_EMAIL`, normally `default_user@example.com`).
+Compose still requires this setting for its API service.
+
+A default user whose password is the public `default_password` (databases from before
+`DEFAULT_USER_PASSWORD` existed, or ones `cognee-cli -ui` or docker-compose ran on) is a
+superuser anyone can sign in as. The server starts with it, with a warning, only when it
+binds a loopback address (`--host 127.0.0.1`, the default outside Docker) and its
+`MCP_BASE_URL` is a loopback address too. Any other bind does not start with it, which
+includes every Docker container (they bind `0.0.0.0`, and the server cannot see on which
+address the port is published). Every active superuser is checked, not only the current
+`DEFAULT_USER_EMAIL`, and the error names the account. Change the password through the
+cognee API, signed in as that account: `PATCH /api/v1/users/me` with the body
+`{"password": "<new password>"}`. `DEFAULT_USER_PASSWORD` never replaces a password the
+account already has. Without an API server, the migration script in
+[Upgrading to v1.0.0](#-upgrading-to-v100) sets a password of your own on that account.
+On a docker compose stack with no data to keep, `docker compose down -v` and a
+`DEFAULT_USER_PASSWORD` of your own in `.env` start over instead.
+
+The loopback exception assumes that only you reach the port. The server cannot see what
+forwards requests to it, so with the public password still in place do not put a reverse
+proxy or a tunnel (nginx, `ssh -R`, ngrok, cloudflared) in front of it, and do not run it on
+a machine other people use: change the password first.
+
+**Which clients may register (`MCP_ALLOWED_REDIRECT_URIS`).** An MCP client registers itself
+with the server before the first sign-in, naming the address the browser is sent back to
+afterwards. By default any client may register, as MCP clients expect; addresses that carry
+user information or use a script or `file:` scheme are refused, and the login page names
+where you will be sent. On a server other people can reach, list the addresses of the
+clients you use and no other client can register, so the server sends a browser nowhere
+else:
+
+```bash
+# Claude Code and other local clients (any port on this machine), and claude.ai
+MCP_ALLOWED_REDIRECT_URIS="http://localhost:*,http://127.0.0.1:*,https://claude.ai/api/mcp/auth_callback"
+```
+
+Comma-separated; `*` matches any port, or any path under the one given. A client that
+registered earlier with another address is no longer known to the server and registers again.
+
+Sign-in state that expired unused (a login nobody completed, the tokens of a login nobody
+renewed) is removed at start and then hourly. Client registrations do not expire, and the
+login page is not rate-limited: put a server that strangers can reach behind a proxy that
+limits requests.
+
+**Using an API key.** For scripts, CI, and clients that cannot open a browser, send a
+key as a header:
+
+```bash
+claude mcp add cognee-http -t http http://localhost:8000/mcp \
+  --header "Authorization: Bearer <your cognee API key>"
+```
+
+```json
+{
+  "mcpServers": {
+    "cognee": {
+      "type": "http",
+      "url": "http://localhost:8000/mcp",
+      "headers": { "Authorization": "Bearer <your cognee API key>" }
+    }
+  }
+}
+```
+
+Create a key in the cognee UI, or with `POST /api/v1/auth/api-keys` on a cognee API
+server that uses the same databases.
+
+**`MCP_BASE_URL`.** In direct mode, sign-in redirects the browser to the server's own
+address, so the server has to know the address clients reach it at. Bound to loopback
+(the default, `--host 127.0.0.1`) it is `http://localhost:<port>`: configure your client
+with `localhost`, not `127.0.0.1`, because MCP clients refuse a server that announces a
+different host than the one they connected to. Behind any other bind, which includes the
+Docker image (`0.0.0.0`), set it or the server refuses to start:
+
+```bash
+-e MCP_BASE_URL=http://localhost:8000        # the published host port
+-e MCP_BASE_URL=https://mcp.example.com      # behind a reverse proxy
+```
+
+Sign-in sends your password and tokens to this address, so it has to be **https** unless
+its host is `localhost`, `127.0.0.1` or `[::1]`; a plain-http address elsewhere stops the
+server at start. Its host and origin pass the Host/Origin guard below without also being
+listed in `MCP_ALLOWED_HOSTS`.
+
+**In API mode `API_TOKEN` is not lent to network callers.** Each caller's own credential
+is sent to the API, in the scheme `--api-auth-scheme` (`COGNEE_API_AUTH_SCHEME`) selects.
+The cognee API reads API keys only from the `X-Api-Key` header, so for clients that send an
+API key start the server with `--api-auth-scheme x-api-key`. Without it the credential goes
+as `Authorization: Bearer`, which the API accepts only for a login token (valid for
+`JWT_LIFETIME_SECONDS`, one hour by default, and not renewed by the MCP server). `API_TOKEN`
+is used over stdio only. API and Cloud modes take a credential in the header; they have no
+sign-in page.
+
+**In API mode the API decides who a caller is.** On every request the server asks the API's
+`GET /api/v1/users/me` with the caller's credential, a route both the cognee API and a
+Cognee Cloud tenant serve. Both refuse it without a valid credential, also when the API has
+authentication off, so a made-up token is never taken for the API's default user.
+
+**Cloud mode serves one account.** Every caller presents the Cognee Cloud API key the
+server is connected with, and all of them share that account. To give people separate
+cloud accounts, run one server per key.
+
+**A login ends when the account does.** A deactivated account's tokens and API keys stop
+working at the next request. Revoking either token of a login ends the whole login. A
+refresh token is good for one use: if a used one shows up again, the whole login is ended
+and the client has to sign in again.
+
+**`cognee-cli -ui` / `cognee.start_ui(start_mcp=True)`** publishes its MCP container on
+`127.0.0.1` only. Started with the backend, the container runs in API mode with
+`COGNEE_API_AUTH_SCHEME=x-api-key`, and each client sends an API key of that backend as
+`Authorization: Bearer <key>` (it has no sign-in page). Started without it, the container
+runs in direct mode with your `.env`. On a fresh install, set `MCP_ALLOW_REGISTRATION=true`
+to allow signup or set `DEFAULT_USER_PASSWORD` to sign in as the default user.
 
 > ### ⚠️ Host/Origin protection (why you might get HTTP 421 or 403)
 >
@@ -306,10 +572,10 @@ After starting your Cognee MCP server with Docker, you need to configure your MC
 
 **Start the server with SSE transport:**
 ```bash
-docker run -e TRANSPORT_MODE=sse --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+docker run -e TRANSPORT_MODE=sse -e MCP_BASE_URL=http://localhost:8000 -e DEFAULT_USER_PASSWORD=choose-a-password -v cognee-mcp-storage:/cognee-storage --env-file ./.env -p 127.0.0.1:8000:8000 --rm -it cognee/cognee-mcp:main
 ```
 
-**Configure your MCP client:**
+**Configure your MCP client** (it signs in on first use, see [Authentication](#-authentication-http-and-sse-transports)):
 
 #### **Claude CLI (Easiest)**
 ```bash
@@ -357,10 +623,10 @@ cognee-sse: http://localhost:8000/sse (SSE) - ✓ Connected
 
 **Start the server with HTTP transport:**
 ```bash
-docker run -e TRANSPORT_MODE=http --env-file ./.env -p 8000:8000 --rm -it cognee/cognee-mcp:main
+docker run -e TRANSPORT_MODE=http -e MCP_BASE_URL=http://localhost:8000 -e DEFAULT_USER_PASSWORD=choose-a-password -v cognee-mcp-storage:/cognee-storage --env-file ./.env -p 127.0.0.1:8000:8000 --rm -it cognee/cognee-mcp:main
 ```
 
-**Configure your MCP client:**
+**Configure your MCP client** (it signs in on first use, see [Authentication](#-authentication-http-and-sse-transports)):
 
 #### **Claude CLI (Easiest)**
 ```bash
@@ -458,7 +724,8 @@ docker run \
 
 **Cloud Mode arguments / environment variables:**
 - `--serve-url` / `COGNEE_SERVICE_URL`: Cognee Cloud or remote instance URL
-- `--serve-api-key` / `COGNEE_API_KEY`: API key for the instance
+- `--serve-api-key` / `COGNEE_API_KEY`: API key for the instance. Over http and sse it is
+  also the key every caller has to present (see [Authentication](#-authentication-http-and-sse-transports)).
 
 Database migrations are automatically skipped in Cloud mode.
 
@@ -474,18 +741,25 @@ The MCP server connects to an already running Cognee FastAPI server via HTTP req
 cd /path/to/cognee
 python -m cognee.api.client
 
-# Then start the MCP server in API mode
+# Then start the MCP server in API mode (stdio: the server's own token is used)
 cd cognee-mcp
 python src/server.py --api-url http://localhost:8000 --api-token YOUR_AUTH_TOKEN
 ```
 
 **API Mode with different transports:**
+
+Over SSE and HTTP each client sends its own credential, so no `--api-token` is needed.
+`--api-auth-scheme x-api-key` is for clients that send a cognee API key.
 ```bash
 # With SSE transport
-python src/server.py --transport sse --api-url http://localhost:8000 --api-token YOUR_TOKEN
+python src/server.py --transport sse --api-url http://localhost:8000 --api-auth-scheme x-api-key
 
 # With HTTP transport
-python src/server.py --transport http --api-url http://localhost:8000 --api-token YOUR_TOKEN
+python src/server.py --transport http --api-url http://localhost:8000 --api-auth-scheme x-api-key
+
+# A client, with its own key
+claude mcp add cognee-http -t http http://localhost:8000/mcp \
+  --header "Authorization: Bearer <your cognee API key>"
 ```
 
 **API Mode with Docker:**
@@ -494,8 +768,8 @@ python src/server.py --transport http --api-url http://localhost:8000 --api-toke
 docker run \
   -e TRANSPORT_MODE=sse \
   -e API_URL=http://host.docker.internal:8000 \
-  -e API_TOKEN=YOUR_TOKEN \
-  -p 8001:8000 \
+  -e COGNEE_API_AUTH_SCHEME=x-api-key \
+  -p 127.0.0.1:8001:8000 \
   --rm -it cognee/cognee-mcp:main
 
 # On Linux (use host network)
@@ -503,17 +777,17 @@ docker run \
   --network host \
   -e TRANSPORT_MODE=sse \
   -e API_URL=http://localhost:8000 \
-  -e API_TOKEN=YOUR_TOKEN \
+  -e COGNEE_API_AUTH_SCHEME=x-api-key \
   --rm -it cognee/cognee-mcp:main
 ```
 
 **Command-line arguments for API mode:**
 - `--api-url`: Base URL of the running Cognee FastAPI server (e.g., `http://localhost:8000`)
-- `--api-token`: Authentication token for the API (optional, required if API has authentication enabled)
+- `--api-token`: Authentication token for the API, used over stdio (optional, required if API has authentication enabled). Over http and sse each caller sends their own credential.
 
 **Docker environment variables for API mode:**
 - `API_URL`: Base URL of the running Cognee FastAPI server
-- `API_TOKEN`: Authentication token (optional, required if API has authentication enabled)
+- `API_TOKEN`: Authentication token, used over stdio (optional, required if API has authentication enabled)
 
 **API Mode behavior:**
 The MCP server exposes the memory API (`remember`, `recall`, `forget`), the session tools the Claude Code plugin's loop needs (`create_session`, `remember_turn`, `add_feedback`, `improve`, `list_sessions`, `get_session`), `list_datasets`, `code_search`, and the `cognify_status` progress check.
