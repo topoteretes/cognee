@@ -115,7 +115,8 @@ class TestLoad:
         assert result.file_path.endswith(stored["name"])
         # The manifest identity derives from the ORIGINAL file name, not the
         # (possibly temp/stored) copy the loader actually read.
-        assert captured["source_name"] == "lab_machines"
+        assert captured["source_name"] == create_module.csv_source_name("Lab Machines.csv")
+        assert captured["source_name"].startswith("lab_machines_")
         assert captured["path"] == csv_file
 
     @pytest.mark.asyncio
@@ -135,3 +136,37 @@ class TestLoad:
             await DltCsvLoader().load(
                 csv_file, dataset_name="ds", dataset_id=uuid4(), user=SimpleNamespace(id=uuid4())
             )
+
+
+class TestCsvSourceName:
+    def test_already_normalized_stem_is_unchanged(self):
+        from cognee.tasks.ingestion.create_dlt_source import csv_source_name
+
+        assert csv_source_name("sales_us.csv") == "sales_us"
+        assert csv_source_name("/tmp/staging/people.csv") == "people"
+
+    def test_lossy_normalizations_do_not_collide(self):
+        from cognee.tasks.ingestion.create_dlt_source import csv_source_name
+
+        filenames = [
+            "sales_us.csv",
+            "sales-us.csv",
+            "Sales US.csv",
+            "sales.us.csv",
+            "sales--us.csv",
+            "-sales-us-.csv",
+        ]
+        names = [csv_source_name(f) for f in filenames]
+        assert len(set(names)) == len(filenames)
+        # Deterministic across repeated calls and different parent directories.
+        assert csv_source_name("/a/sales-us.csv") == csv_source_name("/b/sales-us.csv")
+
+    def test_non_ascii_filenames_do_not_collide(self):
+        from cognee.tasks.ingestion.create_dlt_source import csv_source_name
+
+        first = csv_source_name("报表.csv")
+        second = csv_source_name("数据.csv")
+        assert first.startswith("csv_source_")
+        assert second.startswith("csv_source_")
+        assert first != second
+        assert first == csv_source_name("/other/dir/报表.csv")
