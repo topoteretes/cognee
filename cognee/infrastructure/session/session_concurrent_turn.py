@@ -261,7 +261,6 @@ async def commit_turn(
     used_graph_element_ids: dict | None,
     context: Any = "",
     summarize_context: bool = False,
-    answered: bool = True,
 ) -> None:
     """Apply the turn's context updates, then store the QA pair.
 
@@ -274,12 +273,8 @@ async def commit_turn(
     ``context_to_store_for_turn``), so the row is identical regardless of
     ``SESSION_SEARCH_MODE``.
 
-    ``answered`` is False when the analysis decided the generated answer should be
-    discarded for an acknowledgement. That acknowledgement came from neither retrieval nor
-    session guidance, so the row must not claim either: a QA row's ``used_*`` fields are
-    exactly what the *next* turn's analysis is handed to rate, and rating guidance the user
-    never saw is how the session teaches itself from nothing. The context updates above
-    still apply — they rate the previous, genuinely answered turn.
+    ``used_graph_element_ids`` is recorded for every answered turn, whatever the analysis
+    made of the message: session invalidation matches it against deleted data.
     """
     await apply_session_turn_analysis(
         session_manager,
@@ -298,10 +293,8 @@ async def commit_turn(
             context=context_to_store,
             answer=answer.model_dump_json() if isinstance(answer, BaseModel) else str(answer),
             session_id=session_id,
-            used_graph_element_ids=used_graph_element_ids if answered else None,
-            used_session_context_ids=(
-                (list(snapshot.active_context_ids) or None) if answered else None
-            ),
+            used_graph_element_ids=used_graph_element_ids,
+            used_session_context_ids=list(snapshot.active_context_ids) or None,
         )
     except Exception as error:
         logger.warning("Concurrent turn QA write failed open: %s", error, exc_info=True)

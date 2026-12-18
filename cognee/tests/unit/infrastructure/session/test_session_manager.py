@@ -1163,7 +1163,8 @@ class TestSessionManager:
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_feedback_only_records_qa(self, sm, mock_cache):
-        """Absent query_to_answer still completes from context and records the answer."""
+        """Absent query_to_answer still completes from context and records the answer
+        with its graph evidence, which session invalidation matches against deleted data."""
         with (
             patch(
                 "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
@@ -1199,6 +1200,7 @@ class TestSessionManager:
                 context="ctx",
                 user_prompt_path="user.txt",
                 system_prompt_path="sys.txt",
+                used_graph_element_ids={"node_ids": ["n1"]},
             )
 
         assert result == "Retrieved answer"
@@ -1208,6 +1210,7 @@ class TestSessionManager:
         assert qa_kw["question"] == "thanks, that was helpful!"
         assert qa_kw["answer"] == "Retrieved answer"
         assert not qa_kw["used_session_context_ids"]
+        assert qa_kw["used_graph_element_ids"] == {"node_ids": ["n1"]}
 
     @pytest.mark.asyncio
     async def test_generate_completion_with_session_feedback_and_followup_persists_and_adds_qa(

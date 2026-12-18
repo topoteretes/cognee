@@ -352,7 +352,6 @@ async def run_concurrent_session_turn(
             session_id=session_id,
             used_graph_element_ids=retriever.extract_context_object_ids(retrieved_objects),
             context=context,
-            answered=True,
         )
 
     completions = await retriever.append_references([generated_answer], retrieved_objects)

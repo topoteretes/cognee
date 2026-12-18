@@ -6,7 +6,7 @@ the four branches:
 
   1. first-turn       -> no served context, empty block, served_ids recorded as None
   2. ordinary question-> active block built + prepended above history, served_ids on new QA
-  3. feedback-only    -> response_to_user returned, QA recorded, counters bumped, candidate applied
+  3. feedback-only    -> retrieval answer returned, QA recorded, counters bumped, candidate applied
   4. feedback+request -> answer request, new QA with served_ids, candidate applied
 
 The whole session-guidance layer is gated on caching and auto_feedback.

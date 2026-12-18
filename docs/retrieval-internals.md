@@ -88,8 +88,9 @@ Caveats. `POST /api/v1/search` accepts `session_id`; without one the session lay
 A recall or search is always a memory lookup, including statements and keyword strings.
 Session feedback analysis may refine the query or update feedback/guidance, but it does
 not skip retrieval or replace the answer with its acknowledgement. Both session search
-modes record the generated answer and its evidence. The default completion prompt says
-when no relevant memory was found and does not claim that the input was saved.
+modes record the generated answer and its graph evidence on every answered turn, whatever
+the analysis made of the message: session invalidation matches that evidence against
+deleted data, so a turn stored without it would outlive the document it quotes.
 
 ### Skill exclusion in graph completion
 

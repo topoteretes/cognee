@@ -374,7 +374,6 @@ async def test_generate_completion_with_session_saves_qa(session_manager):
             system_prompt_path="sys.txt",
             used_graph_element_ids=used_ids,
             turn_preparation=SessionTurnPreparation(
-                should_answer=True,
                 effective_query="What is X?",
             ),
         )

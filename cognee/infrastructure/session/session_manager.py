@@ -507,6 +507,8 @@ class SessionManager:
 
         Feedback analysis can refine the query and update session guidance, but a
         completion must answer from memory even for statements or keyword strings.
+        Every answered turn is recorded with its graph evidence, which session
+        invalidation matches against deleted data.
         """
         if not self.is_session_available_for_completion(user_id):
             return await generate_completion(

@@ -431,9 +431,10 @@ async def main():
     assert stored_answer_autofeedback, "The retrieval turn must store its generated answer"
     assert first_entry_autofeedback.used_graph_element_ids
     assert second_entry_autofeedback.used_graph_element_ids, (
-        "The feedback-like query must keep the graph evidence it retrieved"
+        "Every answered turn must keep the graph evidence it retrieved, so session "
+        "invalidation can match it against deleted data"
     )
-    assert stored_answer_autofeedback == result_autofeedback[0].search_result
+    assert result_autofeedback[0]["search_result"] == [stored_answer_autofeedback]
     assert getattr(second_entry_autofeedback, "feedback_text", None) is None
     assert getattr(second_entry_autofeedback, "feedback_score", None) is None
     logger.info(
