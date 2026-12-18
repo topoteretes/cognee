@@ -395,7 +395,8 @@ class DefaultUrlCrawler:
                 return True
 
             agent = next((v for k, v in self.headers.items() if k.lower() == "user-agent"), "*")
-            return cache.protego.can_fetch(agent, url) or cache.protego.can_fetch("*", url)
+            # Protego falls back to the "*" group itself when no group names the agent.
+            return cache.protego.can_fetch(url, agent)
         except Exception as e:
             logger.debug(f"Error checking robots.txt for {url}: {e}", exc_info=True)
             return True
