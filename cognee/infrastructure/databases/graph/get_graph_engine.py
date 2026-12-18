@@ -294,6 +294,25 @@ def _graph_engine_key_args(kwargs) -> tuple:
     )
 
 
+def _postgres_asyncpg_url(username: str, password: str, host: str, port: str, database: str) -> str:
+    """Build a postgresql+asyncpg URL the adapter can parse.
+
+    SQLAlchemy brackets an IPv6 host and percent-encodes the username and
+    password. ``str(URL)`` replaces the password with ``***``, so this returns
+    ``render_as_string(hide_password=False)``.
+    """
+    from sqlalchemy.engine import URL
+
+    return URL.create(
+        "postgresql+asyncpg",
+        username=username,
+        password=password,
+        host=host,
+        port=int(port),
+        database=database,
+    ).render_as_string(hide_password=False)
+
+
 @closing_lru_cache(
     maxsize=DATABASE_MAX_LRU_CACHE_SIZE,
     pinned_predicate=dataset_queue_pin_predicate("graph_database_name"),
@@ -398,9 +417,12 @@ def _create_graph_engine(
             ):
                 raise OSError("Missing required Postgres graph credentials.")
 
-            connection_string: str = (
-                f"postgresql+asyncpg://{graph_database_username}:{graph_database_password}"
-                f"@{graph_database_host}:{graph_database_port}/{graph_database_name}"
+            connection_string = _postgres_asyncpg_url(
+                graph_database_username,
+                graph_database_password,
+                graph_database_host,
+                graph_database_port,
+                graph_database_name,
             )
         else:
             if (
@@ -410,9 +432,12 @@ def _create_graph_engine(
                 and graph_database_host
                 and graph_database_name
             ):
-                connection_string: str = (
-                    f"postgresql+asyncpg://{graph_database_username}:{graph_database_password}"
-                    f"@{graph_database_host}:{graph_database_port}/{graph_database_name}"
+                connection_string = _postgres_asyncpg_url(
+                    graph_database_username,
+                    graph_database_password,
+                    graph_database_host,
+                    graph_database_port,
+                    graph_database_name,
                 )
             else:
                 from cognee.infrastructure.databases.relational import get_relational_config
@@ -434,9 +459,12 @@ def _create_graph_engine(
                 if not (db_host and db_port and db_name and db_username and db_password):
                     raise OSError("Missing required Postgres graph credentials!")
 
-                connection_string: str = (
-                    f"postgresql+asyncpg://{db_username}:{db_password}"
-                    f"@{db_host}:{db_port}/{db_name}"
+                connection_string = _postgres_asyncpg_url(
+                    db_username,
+                    db_password,
+                    db_host,
+                    db_port,
+                    db_name,
                 )
 
         from .postgres_demo.adapter import PostgresDemoAdapter
