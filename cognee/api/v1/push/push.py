@@ -119,9 +119,9 @@ async def push(
     A dataset that holds memories and no graph yet is pushed too.
 
     The dataset must already have a graph from ``cognify()`` or
-    ``remember()``. Export, packing, upload and the remote import happen in
-    one call; temporary files are removed afterwards, and a client created
-    here is closed.
+    ``remember()``. Export, packing and upload happen in one call, and so
+    does the remote import unless ``run_in_background`` is set. Temporary
+    files are removed afterwards, and a client created here is closed.
 
     Args:
         dataset: Local dataset name or id. Requires read permission.
