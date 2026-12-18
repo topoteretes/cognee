@@ -194,6 +194,15 @@ def _nearest_per_id(scores: list[ScoredResult]):
     return nearest.values()
 
 
+class TagLookupError(RuntimeError):
+    """The stored ``belongs_to_set`` tags could not be read before an upsert.
+
+    The merge path replaces the whole payload; continuing without the stored
+    tags would silently overwrite them. Raise instead of treating a failed
+    lookup as "no prior tags".
+    """
+
+
 class LanceDBAdapter(VectorDBInterface):
     """Vector-database adapter backed by LanceDB; implements the VectorDBInterface contract."""
 
@@ -682,14 +691,14 @@ class LanceDBAdapter(VectorDBInterface):
                 if prior:
                     existing_belongs_to_set[row["id"]] = list(prior)
         except Exception as e:
-            # Best-effort: if the lookup fails (e.g. empty table, schema mismatch
-            # the migration path will handle), fall through to the standard upsert.
-            logger.debug(
-                "belongs_to_set merge lookup failed for '%s': %s",
+            logger.exception(
+                "belongs_to_set merge lookup failed for '%s'",
                 collection_name,
-                e,
-                exc_info=True,
             )
+            raise TagLookupError(
+                f"Could not read stored belongs_to_set tags for '{collection_name}'; "
+                "refusing to overwrite them."
+            ) from e
         return existing_belongs_to_set
 
     async def create_data_points(self, collection_name: str, data_points: list[DataPoint]):
