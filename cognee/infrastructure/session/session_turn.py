@@ -37,13 +37,8 @@ logger = get_logger("session_turn")
 
 @dataclass
 class SessionTurnPreparation:
-    """Pre-answer analysis and updates for one session turn.
+    """Pre-answer analysis and updates for one session turn."""
 
-    ``feedback_only`` never suppresses retrieval or the answer. It only keeps the turn's
-    graph evidence off its QA row (see ``is_feedback_only_turn``).
-    """
-
-    feedback_only: bool = False
     effective_query: str = ""
     analysis: SessionTurnAnalysis | None = None
     accepted_context_ids: list[str] = field(default_factory=list)
@@ -65,26 +60,6 @@ async def load_preference_lines_safe() -> list[str]:
 
 def _empty_turn_preparation(query: str) -> SessionTurnPreparation:
     return SessionTurnPreparation(effective_query=query)
-
-
-def is_feedback_only_turn(analysis: SessionTurnAnalysis, *, has_previous_qa: bool) -> bool:
-    """Whether the analysis read the message as feedback with nothing to look up.
-
-    True when there is a previous QA entry for the message to be feedback about, the
-    analysis names no query to answer, and it found feedback or guidance to act on.
-
-    The turn is still retrieved and answered. Its QA row stores no
-    ``used_graph_element_ids``, because retrieval for a message like "thanks" returns
-    nodes that support no answer, and a later rating of that row would move their
-    graph weights.
-    """
-    if not has_previous_qa or (analysis.query_to_answer or "").strip():
-        return False
-    return bool(
-        (analysis.response_to_user or "").strip()
-        or analysis.candidate_context_updates
-        or analysis.served_context_ratings
-    )
 
 
 def coerce_qa_entry(entry: Any) -> dict:
@@ -488,7 +463,6 @@ async def prepare_session_turn(
         accepted_context_ids = []
 
     return SessionTurnPreparation(
-        feedback_only=is_feedback_only_turn(analysis, has_previous_qa=bool(previous_qa_id)),
         effective_query=(analysis.query_to_answer or "").strip() or query,
         analysis=analysis,
         accepted_context_ids=accepted_context_ids,

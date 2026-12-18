@@ -16,7 +16,6 @@ from unittest.mock import patch
 import cognee
 from cognee.infrastructure.databases.cache import SessionQAEntry, get_cache_engine
 from cognee.infrastructure.databases.graph import get_graph_engine
-from cognee.infrastructure.session.session_turn import is_feedback_only_turn
 from cognee.modules.retrieval import session_aware_completion
 from cognee.modules.search.types import SearchType
 from cognee.modules.users.methods import get_default_user
@@ -387,8 +386,7 @@ async def main():
     ###### END E2E: NEW SESSION SDK #####
 
     ###### E2E: Automatic feedback detection (when caching and auto_feedback enabled) ######
-    # Feedback analysis still runs, but cannot replace a retrieval answer with an
-    # acknowledgement. A turn it reads as feedback-only is recorded without graph evidence.
+    # Feedback analysis still runs, but cannot replace a retrieval answer with an acknowledgement.
     logger.info("Starting e2e tests for automatic feedback detection")
     session_id_autofeedback = "test_session_autofeedback"
     await cognee.search(
@@ -432,15 +430,10 @@ async def main():
     stored_answer_autofeedback = second_entry_autofeedback.answer or ""
     assert stored_answer_autofeedback, "The retrieval turn must store its generated answer"
     assert first_entry_autofeedback.used_graph_element_ids
-    # The analysis comes from a real LLM, so the expectation follows what it decided.
-    if is_feedback_only_turn(analyses[0], has_previous_qa=True):
-        assert second_entry_autofeedback.used_graph_element_ids is None, (
-            "A feedback-only turn must not record the graph elements retrieved for it"
-        )
-    else:
-        assert second_entry_autofeedback.used_graph_element_ids, (
-            "A turn read as a lookup must keep the graph evidence it retrieved"
-        )
+    assert second_entry_autofeedback.used_graph_element_ids, (
+        "Every answered turn must keep the graph evidence it retrieved, so session "
+        "invalidation can match it against deleted data"
+    )
     assert result_autofeedback[0]["search_result"] == [stored_answer_autofeedback]
     assert getattr(second_entry_autofeedback, "feedback_text", None) is None
     assert getattr(second_entry_autofeedback, "feedback_score", None) is None

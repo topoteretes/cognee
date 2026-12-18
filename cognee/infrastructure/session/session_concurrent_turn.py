@@ -175,8 +175,7 @@ async def analyze_turn(snapshot: SessionTurnContext) -> SessionTurnAnalysis:
 
     Retrieval and the answer are already in flight by the time this lands, so the
     routing fields (``query_to_answer`` / ``response_to_user``) cannot steer them.
-    The analysis updates feedback and session guidance, and decides whether the turn's
-    graph evidence is recorded; retrieval keeps its answer.
+    The analysis updates feedback and session guidance; retrieval keeps its answer.
     """
     try:
         return await asyncio.wait_for(
@@ -274,8 +273,8 @@ async def commit_turn(
     ``context_to_store_for_turn``), so the row is identical regardless of
     ``SESSION_SEARCH_MODE``.
 
-    ``used_graph_element_ids`` is None for a feedback-only turn (see
-    ``is_feedback_only_turn``); the caller decides.
+    ``used_graph_element_ids`` is recorded for every answered turn, whatever the analysis
+    made of the message: session invalidation matches it against deleted data.
     """
     await apply_session_turn_analysis(
         session_manager,

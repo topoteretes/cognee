@@ -1471,7 +1471,6 @@ class CodeRetriever(BaseRetriever):
     async def prepare_session_turn_for_retrieval(self, query: str):
         """Bypass session interpretation, which may use LLMs or vector search."""
         return SimpleNamespace(
-            feedback_only=False,
             effective_query=query or "",
             analysis=None,
             accepted_context_ids=[],

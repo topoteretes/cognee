@@ -357,7 +357,9 @@ class TestStatementRecall:
         concurrent_env.mode = "sequential"
         retriever = build_retriever(retriever_class)
         retriever.prepare_session_turn_for_retrieval = AsyncMock(
-            return_value=SessionTurnPreparation(feedback_only=True)
+            return_value=SessionTurnPreparation(
+                analysis=SessionTurnAnalysis(response_to_user="Got it.")
+            )
         )
         objects, context, completion = await run_session_aware_completion(
             retriever, raw_query=query
@@ -372,19 +374,15 @@ class TestStatementRecall:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("query", ["I prefer dark mode", "retry timeout postgres", "thanks"])
     @pytest.mark.parametrize(
-        ("analysis", "recorded_evidence"),
+        "analysis",
         [
-            # Read as feedback-only: answered, but its retrieval is not recorded as evidence.
-            (SessionTurnAnalysis(response_to_user="Got it.", previous_answer_rating=5), None),
-            # Read as a lookup: answered and recorded with its evidence.
-            (
-                SessionTurnAnalysis(query_to_answer="dark mode?", previous_answer_rating=5),
-                {"node_ids": ["n1"]},
-            ),
+            SessionTurnAnalysis(response_to_user="Got it.", previous_answer_rating=5),
+            SessionTurnAnalysis(query_to_answer="dark mode?", previous_answer_rating=5),
         ],
+        ids=["read_as_feedback", "read_as_lookup"],
     )
-    async def test_concurrent_keeps_answer_despite_analysis(
-        self, concurrent_env, monkeypatch, query, analysis, recorded_evidence
+    async def test_concurrent_keeps_answer_and_evidence_despite_analysis(
+        self, concurrent_env, monkeypatch, query, analysis
     ):
         monkeypatch.setattr(
             session_aware_completion,
@@ -412,7 +410,9 @@ class TestStatementRecall:
         qa = concurrent_env.manager.qas[0]
         assert qa["question"] == query
         assert qa["answer"] == completion[0]
-        assert qa["used_graph_element_ids"] == recorded_evidence
+        # Session invalidation matches this against deleted data, so it is recorded
+        # however the analysis read the message.
+        assert qa["used_graph_element_ids"] == {"node_ids": ["n1"]}
         # Feedback still applies to the previous turn, without replacing this answer.
         assert any(
             entry.get("referenced_qa_rating") == 5 for entry in concurrent_env.manager.entries
@@ -422,7 +422,9 @@ class TestStatementRecall:
     async def test_direct_graph_completion_also_retrieves_statement(self):
         retriever = build_retriever(GraphCompletionRetriever)
         retriever.prepare_session_turn_for_retrieval = AsyncMock(
-            return_value=SessionTurnPreparation(feedback_only=True)
+            return_value=SessionTurnPreparation(
+                analysis=SessionTurnAnalysis(response_to_user="Got it.")
+            )
         )
         assert await retriever.get_completion(query="I prefer dark mode") == ["answer"]
         retriever.get_retrieved_objects.assert_awaited_once_with(
