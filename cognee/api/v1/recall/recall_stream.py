@@ -228,14 +228,13 @@ def _error_payload(error: BaseException) -> dict:
 
     After the first byte the status line is fixed at 200, so a client can only
     tell "top up your credits" from "transient fault" if the code travels in the
-    event. CogneeApiError subclasses carry their own; anything else is the 409
-    the route's catch-all uses.
+    event. CogneeApiError subclasses carry their own status and caller-facing
+    message; anything else, a plain ValueError included, is the route's generic
+    409, and its text stays in the server log (SDK-463).
     """
     status = getattr(error, "status_code", None)
     if isinstance(error, CogneeApiError) and isinstance(status, int):
         return {"message": str(getattr(error, "message", None) or error), "status": status}
-    if isinstance(error, ValueError):
-        return {"message": str(error), "status": 422}
     return {"message": "An error occurred during recall.", "status": 409}
 
 

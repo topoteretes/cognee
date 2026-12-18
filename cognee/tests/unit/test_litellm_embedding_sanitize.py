@@ -21,7 +21,12 @@ from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine im
 @pytest.fixture(autouse=True)
 def _no_route_overrides(monkeypatch):
     """The tests choose the route; a developer's .env or litellm settings must not."""
-    for var in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "USE_LITELLM_PROXY"):
+    for var in (
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "USE_LITELLM_PROXY",
+        "EMBEDDING_ATTEMPT_TIMEOUT",
+    ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
     monkeypatch.setattr(litellm, "use_litellm_proxy", False)
@@ -162,6 +167,9 @@ async def test_embed_text_sets_encoding_format_per_route(
         "api_key": "test-key",
         "api_base": endpoint,
         "api_version": None,
+        "timeout": httpx.Timeout(60.0, pool=600.0),
+        "num_retries": 0,
+        "max_retries": 0,
         "dimensions": 2,
     }
     if expected_encoding_format is not None:

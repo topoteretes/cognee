@@ -91,3 +91,7 @@ not skip retrieval or replace the answer with its acknowledgement. Both session 
 modes record the generated answer and its graph evidence on every answered turn, whatever
 the analysis made of the message: session invalidation matches that evidence against
 deleted data, so a turn stored without it would outlive the document it quotes.
+
+### Skill exclusion in graph completion
+
+Graph completion excludes Cognee’s procedural `Skill` class from vector collection discovery and graph nodes whose stored type is `Skill`, so seeded guides do not become evidence about user data. Vector discovery compares the actual class. Persisted graph types contain only the unqualified name, so a custom `DataPoint` also named `Skill` is excluded from the graph projection too; use a distinct model name for user knowledge. Explicit skill retrieval remains available.
