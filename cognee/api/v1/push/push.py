@@ -7,6 +7,15 @@ tombstones and its graph), packed as a tarball, and uploaded via
 :class:`OMPSource` — preserving the local graph instead of re-deriving it
 from raw files (which is what ``sync`` does).
 
+In the default ``"preserve"`` mode, a graph built locally becomes available
+to the remote instance's search and recall without running LLM extraction a
+second time. The remote instance runs the same import path that
+``remember()`` uses for memory sources, so the graph lands in the target
+dataset and is written to both its graph and vector stores. Imported records
+and nodes get deterministic ids, so pushing the same dataset again, or
+retrying an interrupted push, writes to the same records instead of adding
+duplicates.
+
 Authentication reuses the ``serve`` stack: run ``cognee-cli serve`` (or
 ``await cognee.serve()``) once, and ``push`` picks up the saved credentials.
 """
@@ -109,13 +118,19 @@ async def push(
 
     A dataset that holds memories and no graph yet is pushed too.
 
+    The dataset must already have a graph from ``cognify()`` or
+    ``remember()``. Export, packing, upload and the remote import happen in
+    one call; temporary files are removed afterwards, and a client created
+    here is closed.
+
     Args:
         dataset: Local dataset name or id. Requires read permission.
         target_dataset: Dataset name on the remote instance; defaults to the
             local dataset's name.
         mode: Import fidelity on the remote side —
             ``"preserve"`` (default) maps the exported entities and facts
-            directly into the remote graph with zero LLM calls;
+            directly into the remote graph with zero LLM calls, keeping the
+            local node ids so the remote nodes match the local ones;
             ``"hybrid"`` also cognifies the raw content;
             ``"re-derive"`` ignores the exported graph and rebuilds from
             raw content.
@@ -130,6 +145,13 @@ async def push(
     Returns:
         A :class:`PushResult` with the export counts, the remote pipeline run
         id (when available), and the raw remote remember response.
+
+    Raises:
+        ValueError: ``mode`` is not a known import mode, or the dataset
+            exported 0 nodes.
+        RuntimeError: No remote connection is configured, the remote
+            request failed, or the remote instance is too old to import COGX
+            archives and did not import the upload as a knowledge graph.
     """
     from cognee.api.v1.export.export import export
     from cognee.modules.migration.archive import ARCHIVE_SUFFIX, pack_archive
