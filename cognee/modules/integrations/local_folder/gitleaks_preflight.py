@@ -216,8 +216,15 @@ async def gitleaks_hook(scan_dir: Path, origin_map: dict[Path, str]) -> Prefligh
         fingerprint = f"{host_file}:{rule_id}:{line}"
         try:
             fingerprint_parts(fingerprint)
+            fingerprint_valid = True
         except ValueError:
-            continue
+            # Uploads and literal text have no absolute host path, so their
+            # fingerprint is not reviewable — but the finding is real. An
+            # invalid fingerprint can never match the reviewed set, so it
+            # must count as unreviewed (fail closed), never be skipped:
+            # skipping it let planted-secret uploads through unscanned
+            # (live 2026-12-17).
+            fingerprint_valid = False
         redacted = {
             "RuleID": rule_id,
             "Description": " ".join(str(raw.get("Description") or "").split()),
@@ -228,7 +235,7 @@ async def gitleaks_hook(scan_dir: Path, origin_map: dict[Path, str]) -> Prefligh
             "Match": "REDACTED",
         }
         findings.append(redacted)
-        if fingerprint not in reviewed:
+        if not fingerprint_valid or fingerprint not in reviewed:
             unreviewed += 1
 
     _secure_write_json(report_path, findings)

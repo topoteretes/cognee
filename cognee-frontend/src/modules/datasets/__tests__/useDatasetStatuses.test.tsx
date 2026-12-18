@@ -71,4 +71,20 @@ describe("useDatasetStatuses", () => {
     await waitFor(() => expect(result.current.statusDetails["ds-1"]?.reason).toBe("insufficient_credits"));
     expect(result.current.statuses["ds-1"]).toBe("DATASET_PROCESSING_ERRORED");
   });
+
+  it("merges stalled from the progress endpoint into statusDetails (FR-0032)", async () => {
+    mockUseTenant.mockReturnValue({ tenant: { tenant_id: "t1" }, tenantReady: true });
+    mockFetch.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () =>
+        url.includes("/progress")
+          ? { "ds-1": { status: "DATASET_PROCESSING_STARTED", progress: { completed_items: 2, total_items: 5 }, stalled: true } }
+          : { "ds-1": "DATASET_PROCESSING_STARTED" },
+    }));
+
+    const { result } = renderHook(() => useDatasetStatuses(true), { wrapper: Wrapper });
+
+    await waitFor(() => expect(result.current.statusDetails["ds-1"]?.stalled).toBe(true));
+    expect(result.current.statusDetails["ds-1"]?.progress).toEqual({ completed_items: 2, total_items: 5 });
+  });
 });

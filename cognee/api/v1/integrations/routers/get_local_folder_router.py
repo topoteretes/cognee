@@ -50,10 +50,9 @@ class StartRunIn(BaseModel):
 
 
 def _http(error: Exception) -> HTTPException:
-    if isinstance(error, RuntimeError):
-        # Server misconfiguration (e.g. INTEGRATION_CREDENTIALS_KEY unset):
-        # say so plainly instead of an opaque 500 the UI cannot action.
-        return HTTPException(status_code=503, detail=f"Server configuration: {error}")
+    # Specific engine errors first: SourceConflictError and BlockedRunError
+    # subclass RuntimeError, so the generic server-configuration branch must
+    # come last or every 409/422 below would surface as a 503.
     if isinstance(error, service.SourceConflictError):
         return HTTPException(status_code=409, detail=str(error))
     if isinstance(error, service.SourcePermissionError):
@@ -64,6 +63,10 @@ def _http(error: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(error))
     if isinstance(error, ValueError):
         return HTTPException(status_code=422, detail=str(error))
+    if isinstance(error, RuntimeError):
+        # Server misconfiguration (e.g. INTEGRATION_CREDENTIALS_KEY unset):
+        # say so plainly instead of an opaque 500 the UI cannot action.
+        return HTTPException(status_code=503, detail=f"Server configuration: {error}")
     return HTTPException(status_code=500, detail=str(error))
 
 
@@ -258,6 +261,18 @@ def get_local_folder_router() -> APIRouter:
         if run is None:
             raise HTTPException(status_code=409, detail="No active run to stop")
         return {"stopped": True, "run_id": str(run.id)}
+
+    @router.get("/local_folder/members")
+    async def list_members(dataset_id: UUID, user: User = Depends(get_authenticated_user)):
+        """Member rows of one dataset: origin badges + per-document actions (FR-0032 P4)."""
+        if await get_authorized_dataset(user, dataset_id, "read") is None:
+            raise HTTPException(status_code=403, detail="Not authorized to read this dataset")
+        members = await service.list_members_for_dataset(dataset_id)
+        return {
+            "members": [service.member_view(member) for member in members],
+            "can_write": await get_authorized_dataset(user, dataset_id, "write") is not None,
+            "can_delete": await get_authorized_dataset(user, dataset_id, "delete") is not None,
+        }
 
     @router.get("/local_folder/sources/{source_id}/runs")
     async def list_runs(

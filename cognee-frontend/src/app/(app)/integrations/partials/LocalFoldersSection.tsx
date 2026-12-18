@@ -5,11 +5,13 @@ import {
   localFolderApi,
   localFolderError,
   optionsForPreset,
+  serverDefaultsText,
   validateLocalFolderOptions,
   type BrowseEntry,
   type DatasetSummary,
   type DetectedMapping,
   type LocalFolderOptions,
+  type LocalFolderRunFile,
   type LocalFolderSource,
   type MountInfo,
   type ProcessingPreset,
@@ -447,13 +449,32 @@ export default function LocalFoldersSection(): ReactElement {
                       : " · no runs yet"}
                     {source.last_run?.scan_status ? ` · scan ${source.last_run.scan_status} (${source.last_run.scan_finding_count ?? 0} findings)` : ""}
                   </p>
+                  {serverDefaultsText(source.server_default_options) && (
+                    <p style={{ fontSize: 12, color: MUTED, margin: 0 }}>
+                      Processing when unset: {serverDefaultsText(source.server_default_options)}
+                    </p>
+                  )}
                   <ScheduleEditor
                     source={source}
                     policy={policy}
                     onChanged={() => void loadPolicy(source)}
                     onError={(message) => setTileError(key, message)}
                   />
-                  <div style={{ display: "flex", gap: 8 }}>
+                  <RunFilesList runId={source.last_run?.id ?? null} />
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {source.last_run?.error_class === "mount_changed" && (
+                      <button
+                        style={buttonStyle}
+                        disabled={busy || running}
+                        onClick={() => {
+                          if (window.confirm(`Rebind ${source.root_uri} to the mount now at this slot? A preview is required before the next apply.`)) {
+                            void runFor(key, () => localFolderApi.rebindSource(source.id));
+                          }
+                        }}
+                      >
+                        Rebind mount
+                      </button>
+                    )}
                     <button
                       style={buttonStyle}
                       disabled={busy}
@@ -810,6 +831,81 @@ function ScheduleEditor({
           Clear
         </button>
       </div>
+    </div>
+  );
+}
+
+const RUN_FILE_CLASSES = ["", "new", "changed", "incomplete", "unchanged", "missing", "skipped"];
+
+/** Paged per-file rows of the last run (FR-0032 P4): nothing is cut off — "Load more" pages until the server returns an empty page. */
+function RunFilesList({ runId }: { runId: string | null }): ReactElement | null {
+  const [fileClass, setFileClass] = useState("");
+  const [rows, setRows] = useState<LocalFolderRunFile[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [done, setDone] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(
+    async (nextOffset: number, append: boolean) => {
+      if (!runId) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const page = await localFolderApi.listRunFiles(runId, nextOffset, 200, fileClass || undefined);
+        const files = page.files ?? [];
+        setRows((prev) => (append ? [...prev, ...files] : files));
+        setOffset(nextOffset + files.length);
+        setDone(files.length === 0);
+      } catch (err) {
+        setError(localFolderError(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [runId, fileClass],
+  );
+
+  useEffect(() => {
+    setRows([]);
+    setOffset(0);
+    setDone(false);
+    if (runId) void load(0, false);
+  }, [runId, fileClass, load]);
+
+  if (!runId) return null;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: "#EDECEA" }}>Files in last run</span>
+        <select
+          style={inputStyle}
+          aria-label="Filter run files by class"
+          value={fileClass}
+          onChange={(e) => setFileClass(e.target.value)}
+        >
+          {RUN_FILE_CLASSES.map((value) => (
+            <option key={value || "all"} value={value}>
+              {value || "all classes"}
+            </option>
+          ))}
+        </select>
+      </div>
+      {error && <p style={{ color: "#EF4444", fontSize: 12, margin: 0 }}>{error}</p>}
+      {rows.length === 0 && !loading && <p style={{ fontSize: 12, color: MUTED, margin: 0 }}>No file rows.</p>}
+      {rows.map((row) => (
+        <p key={`${row.relative_path}-${row.class}`} style={{ fontSize: 12, color: MUTED, margin: 0 }}>
+          <span style={{ color: "#EDECEA" }}>{row.relative_path}</span> · {row.class} · {row.planned_action} ·{" "}
+          {row.outcome}
+          {row.error_class ? ` · ${row.error_class}` : ""}
+          {row.skip_reason ? ` · skipped: ${row.skip_reason}` : ""}
+        </p>
+      ))}
+      {!done && rows.length > 0 && (
+        <button style={{ ...buttonStyle, alignSelf: "flex-start" }} disabled={loading} onClick={() => void load(offset, true)}>
+          {loading ? "Loading…" : "Load more files"}
+        </button>
+      )}
     </div>
   );
 }

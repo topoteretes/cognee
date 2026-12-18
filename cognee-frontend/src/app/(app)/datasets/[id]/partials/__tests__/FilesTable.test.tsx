@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import type { TextBlobDescription } from "@/modules/datasets/describeTextBlob";
 import FilesTable, { type FileRow } from "../FilesTable";
 
@@ -115,5 +115,95 @@ describe("FilesTable", () => {
 
     expect(screen.getByText("roadmap.docx")).toBeInTheDocument();
     expect(screen.queryByText("Repository")).not.toBeInTheDocument();
+  });
+
+  // FR-0032 P4: origin badge + per-document actions by origin and permission.
+  it("badges folder-synced rows and wires Resync / Forget-and-exclude / View raw", () => {
+    const onResync = jest.fn();
+    const onForgetAndExclude = jest.fn();
+    const onViewRaw = jest.fn();
+    const onReplace = jest.fn();
+    render(
+      <FilesTable
+        files={[{ ...NAMED, folderSynced: true, sourceId: "src-1" }]}
+        blobDescriptions={{}}
+        search=""
+        loadError={false}
+        onDelete={jest.fn()}
+        onUploadClick={jest.fn()}
+        onRetry={jest.fn()}
+        onResync={onResync}
+        onForgetAndExclude={onForgetAndExclude}
+        onViewRaw={onViewRaw}
+        onReplace={onReplace}
+      />,
+    );
+
+    expect(screen.getByText("Folder synced")).toBeInTheDocument();
+    expect(screen.queryByText("Replace file")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Resync"));
+    fireEvent.click(screen.getByText("Forget and exclude"));
+    fireEvent.click(screen.getByText("View raw"));
+    expect(onResync).toHaveBeenCalledWith(expect.objectContaining({ id: "file-1", sourceId: "src-1" }));
+    expect(onForgetAndExclude).toHaveBeenCalledTimes(1);
+    expect(onViewRaw).toHaveBeenCalledTimes(1);
+    expect(onReplace).not.toHaveBeenCalled();
+  });
+
+  it("offers Replace file (not Resync) on upload rows", () => {
+    render(
+      <FilesTable
+        files={[NAMED]}
+        blobDescriptions={{}}
+        search=""
+        loadError={false}
+        onDelete={jest.fn()}
+        onUploadClick={jest.fn()}
+        onRetry={jest.fn()}
+        onReplace={jest.fn()}
+        onResync={jest.fn()}
+      />,
+    );
+    expect(screen.getByText("Replace file")).toBeInTheDocument();
+    expect(screen.queryByText("Resync")).not.toBeInTheDocument();
+    expect(screen.queryByText("Folder synced")).not.toBeInTheDocument();
+  });
+
+  it("disables write actions for read-only callers", () => {
+    render(
+      <FilesTable
+        files={[{ ...NAMED, folderSynced: true, sourceId: "src-1" }]}
+        blobDescriptions={{}}
+        search=""
+        loadError={false}
+        onDelete={jest.fn()}
+        onUploadClick={jest.fn()}
+        onRetry={jest.fn()}
+        onResync={jest.fn()}
+        writeDisabled
+        deleteDisabled
+      />,
+    );
+    expect(screen.getByText("Resync")).toBeDisabled();
+    expect(screen.getByTitle(/delete permission/i)).toBeDisabled();
+  });
+
+  it("renders a select checkbox per row for multi-select forget", () => {
+    const onToggleSelect = jest.fn();
+    render(
+      <FilesTable
+        files={[NAMED]}
+        blobDescriptions={{}}
+        search=""
+        loadError={false}
+        onDelete={jest.fn()}
+        onUploadClick={jest.fn()}
+        onRetry={jest.fn()}
+        selectedIds={new Set()}
+        onToggleSelect={onToggleSelect}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Select roadmap.docx for bulk forget"));
+    expect(onToggleSelect).toHaveBeenCalledWith("file-1", true);
   });
 });

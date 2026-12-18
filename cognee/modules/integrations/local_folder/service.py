@@ -150,16 +150,16 @@ def _validate_root_path(root: Path, *, for_create: bool = False) -> tuple[int | 
             "root_outside_allowed_roots",
             "Root is outside COGNEE_ALLOWED_LOCAL_FILE_ROOTS.",
         )
-    slot, slot_path, host, team = slot_for_root(root)
+    slot, _slot_path, host, team = slot_for_root(root)
     if team:
+        if root == Path("/sources"):
+            raise BlockedRunError(
+                "aggregate_sources_root", "The aggregate /sources root is not a source root."
+            )
         if slot is None:
             raise BlockedRunError(
                 "root_outside_slot",
                 "Root must be inside exactly one /sources/<n> slot.",
-            )
-        if slot_path is not None and root == Path("/sources"):
-            raise BlockedRunError(
-                "aggregate_sources_root", "The aggregate /sources root is not a source root."
             )
     return slot, host
 
@@ -218,6 +218,7 @@ def source_view(credential: IntegrationCredential, last_run: LocalFolderSyncRun 
         "slot_host_path": meta.get("slot_host_path"),
         "options": meta.get("options"),
         "effective_options": effective_options(credential),
+        "server_default_options": server_default_options(),
         "requires_preview": bool(meta.get("requires_preview")),
         "preview_generation": meta.get("preview_generation", 1),
         "status": credential.status,
@@ -443,9 +444,11 @@ async def adopt_existing_rows(credential: IntegrationCredential, user_id: UUID) 
             )
             if owner_source in active_source_ids and owner_source != source_id
         }
-        existing_paths = {
-            row.relative_path
-            for row in (
+        # Single-column select: scalars are the relative-path strings
+        # themselves (reading `.relative_path` off them crashes adoption
+        # whenever the source already has members — live on Rebind).
+        existing_paths = set(
+            (
                 await session.execute(
                     select(LocalFolderSourceMember.relative_path).where(
                         LocalFolderSourceMember.source_id == source_id
@@ -454,7 +457,7 @@ async def adopt_existing_rows(credential: IntegrationCredential, user_id: UUID) 
             )
             .scalars()
             .all()
-        }
+        )
         for row in data_rows:
             if row.id in already_member_ids:
                 continue
@@ -510,29 +513,36 @@ async def create_source(
     if dataset is None:
         raise SourcePermissionError("Not authorized to write this dataset")
 
-    await _check_overlap(dataset_id, root_path)
-
     from cognee.modules.integrations.credentials import upsert_credential
-
-    source_id = uuid4()
-    credential = await upsert_credential(
-        provider=PROVIDER,
-        user_id=user.id,
-        provider_account_id=str(source_id),
-        token_payload={},
-        auth_type="none",
-        account_label=root_path.name or str(root_path),
-        provider_metadata={
-            "root_uri": canonical_root_uri(root_path),
-            "dataset_id": str(dataset_id),
-            "slot": slot,
-            "slot_host_path": slot_host_path,
-            "options": options.to_dict(),
-            "requires_preview": True,
-            "preview_generation": 1,
-        },
+    from cognee.modules.integrations.local_folder.overlap import (
+        check_overlap_unlocked,
+        locked_dataset,
     )
-    await adopt_existing_rows(credential, user.id)
+
+    # The per-dataset lock spans check AND insert: releasing it after the
+    # check would let a concurrent create pass its own check before this
+    # insert lands (FR-0032 acceptance: two concurrent creates, one 409).
+    async with locked_dataset(dataset_id):
+        await check_overlap_unlocked(dataset_id, root_path)
+        source_id = uuid4()
+        credential = await upsert_credential(
+            provider=PROVIDER,
+            user_id=user.id,
+            provider_account_id=str(source_id),
+            token_payload={},
+            auth_type="none",
+            account_label=root_path.name or str(root_path),
+            provider_metadata={
+                "root_uri": canonical_root_uri(root_path),
+                "dataset_id": str(dataset_id),
+                "slot": slot,
+                "slot_host_path": slot_host_path,
+                "options": options.to_dict(),
+                "requires_preview": True,
+                "preview_generation": 1,
+            },
+        )
+        await adopt_existing_rows(credential, user.id)
     return credential
 
 
@@ -1027,9 +1037,16 @@ async def execute_run(
         if mode == "preview":
             await _set_run_state(run_id, phase="classify")
             listing, rows = await guarded_classify()
+            if await _stop_requested(run_id):
+                await _set_run_state(run_id, state="stopped", ended=True)
+                return await _get_run(run_id)
             await _set_run_state(run_id, phase="preflight", counts=class_counts(rows))
             file_ids = await _write_file_rows(run_id, rows)
             scan = await _scan_staged(run_id, root, rows, listing)
+            if await _stop_requested(run_id):
+                # A stopped preview never clears requires_preview (FR-0032).
+                await _set_run_state(run_id, state="stopped", scan=scan, ended=True)
+                return await _get_run(run_id)
             if scan.blocked:
                 await _set_run_state(
                     run_id,
@@ -1181,6 +1198,7 @@ async def _scan_staged(
     if not targets:
         return PreflightResult(status="passed")
     staging_root = _make_staging_dir(run_id)
+    last_report_ref: str | None = None
     try:
         for start in range(0, len(targets), STAGING_BATCH_SIZE):
             batch = targets[start : start + STAGING_BATCH_SIZE]
@@ -1191,7 +1209,10 @@ async def _scan_staged(
             shutil.rmtree(batch_dir, ignore_errors=True)
             if result.blocked:
                 return result
-        return PreflightResult(status="passed")
+            # Keep the batch's report reference: a passing run still records
+            # which per-run scan report vouches for it (FR-0032 P2).
+            last_report_ref = result.report_ref or last_report_ref
+        return PreflightResult(status="passed", report_ref=last_report_ref)
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)
 
@@ -1628,6 +1649,29 @@ async def rebind_source(credential: IntegrationCredential, user) -> IntegrationC
 
 async def is_member(data_id: UUID) -> bool:
     return await _member_by_data_id(data_id) is not None
+
+
+def member_view(member: LocalFolderSourceMember) -> dict:
+    return {
+        "data_id": str(member.data_id),
+        "source_id": str(member.source_id),
+        "dataset_id": str(member.dataset_id),
+        "relative_path": member.relative_path,
+        "processed": bool(member.processed),
+    }
+
+
+async def list_members_for_dataset(dataset_id: UUID) -> list[LocalFolderSourceMember]:
+    """Every member row in one dataset (the dataset page's origin badges)."""
+    async with get_relational_engine().get_async_session() as session:
+        rows = (
+            await session.execute(
+                select(LocalFolderSourceMember)
+                .where(LocalFolderSourceMember.dataset_id == dataset_id)
+                .order_by(LocalFolderSourceMember.relative_path)
+            )
+        ).scalars()
+        return list(rows)
 
 
 def detect_candidate_roots(

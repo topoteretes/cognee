@@ -36,7 +36,24 @@ export function useDatasetStatuses(enabled: boolean): UseDatasetStatusesResult {
       if (!response.ok) {
         throw new Error(`Status check failed: ${response.status}`);
       }
-      return normalizeDatasetStatusResponse(await response.json());
+      const details = normalizeDatasetStatusResponse(await response.json());
+      // Best-effort merge of the progress endpoint's `stalled`/progress fields
+      // (FR-0032 P4): /status carries the failure reason, /status/progress
+      // carries stalled. A pod without the latter just leaves them undefined.
+      try {
+        const progressResponse = await cogniInstance.fetch("/v1/datasets/status/progress");
+        if (progressResponse.ok) {
+          const progress = normalizeDatasetStatusResponse(await progressResponse.json());
+          for (const [datasetId, entry] of Object.entries(progress)) {
+            if (details[datasetId]) {
+              details[datasetId] = { ...details[datasetId], stalled: entry.stalled, progress: entry.progress };
+            }
+          }
+        }
+      } catch {
+        // Stalled is an enhancement, never a reason to fail the status poll.
+      }
+      return details;
     },
     // tenantReady, not just cogniInstance: the sidebar hides links to the
     // pages that use this hook (DatasetsPage, DatasetDetailPage,

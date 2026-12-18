@@ -8,6 +8,11 @@ export const INSUFFICIENT_CREDITS_REASON = "insufficient_credits";
 
 export interface DatasetStatusDetail {
   status: DatasetProcessingStatus;
+  // From GET /v1/datasets/status/progress (FR-0032 P4 / FR-0027): true when a
+  // STARTED run has shown no progress event for longer than the server's
+  // stalled threshold. Derived server-side at read time; absent on older pods.
+  stalled?: boolean;
+  progress?: Record<string, unknown> | null;
   // Non-null only for a failed run whose cause the pod could classify (e.g.
   // INSUFFICIENT_CREDITS_REASON). Always null until the pod's
   // include_error_detail patch ships (CLO-306) — the pod ignores that query
@@ -22,11 +27,22 @@ export interface DatasetStatusDetail {
 // type so callers never need to branch on which pod version answered.
 type RawDatasetStatusEntry =
   | DatasetProcessingStatus
-  | { status: DatasetProcessingStatus; reason?: string | null; error?: string | null };
+  | {
+      status: DatasetProcessingStatus;
+      reason?: string | null;
+      error?: string | null;
+      stalled?: boolean | null;
+      progress?: Record<string, unknown> | null;
+    };
 
 export function normalizeDatasetStatusEntry(raw: RawDatasetStatusEntry): DatasetStatusDetail {
   if (typeof raw === "string") return { status: raw, reason: null };
-  return { status: raw.status, reason: raw.reason ?? null };
+  return {
+    status: raw.status,
+    reason: raw.reason ?? null,
+    stalled: raw.stalled ?? undefined,
+    progress: raw.progress ?? undefined,
+  };
 }
 
 export function normalizeDatasetStatusResponse(
