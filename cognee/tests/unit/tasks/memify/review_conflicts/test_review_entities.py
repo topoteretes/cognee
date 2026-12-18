@@ -20,6 +20,7 @@ from cognee.tasks.memify.review_conflicts.models import ConflictsToFinalize, Rev
 from cognee.tasks.memify.review_conflicts.select_review_facts import find_fact_comparisons
 from cognee.tests.unit.tasks.memify.review_conflicts.review_builders import (
     alice_group_and_lone_statement,
+    build_located_in_scope,
     build_prompt,
     existing_conflict,
     fact,
@@ -228,6 +229,46 @@ async def test_failed_call_splits_once_and_continues(scope, monkeypatch, every_e
     assert llm.await_count == 3
     assert failed == ["acme"]
     assert isinstance(batches[-1], ConflictsToFinalize)
+
+
+async def berlin_current_and_superseded(**kwargs):
+    """Acme's Berlin `superseded` on one line and `current` on another, in every call."""
+    text = kwargs["text_input"]
+    output = await reviewed_only(**kwargs)
+    if "Acme" not in text:
+        return output
+
+    def label(statement):
+        return re.search(rf"\[(r\d+)\][^\n]*{statement}", text).group(1)
+
+    output.conflicts = [
+        schema.ReportedConflict(
+            about="n1",
+            attribute="located_in",
+            kind="time_varying",
+            text="Acme moved from Berlin to Paris.",
+            current=[label("based in Paris"), label("HQ in Berlin")],
+            superseded=[label("based in Berlin")],
+        )
+    ]
+    return output
+
+
+@pytest.mark.asyncio
+async def test_one_value_with_two_statuses_is_retried_then_failed(
+    monkeypatch, every_entity_a_subject
+):
+    scope = build_located_in_scope(berlin=2, paris=1)
+    scope.facts["hq"] = fact(
+        "hq", "berlin", "2019-01-01", relationship="headquartered_in", text="Acme's HQ in Berlin"
+    )
+    scope.entities["bob"] = scope.nodes["bob"] = {"name": "Bob", "types": ["Person"]}
+    llm = AsyncMock(side_effect=berlin_current_and_superseded)
+    monkeypatch.setattr(review_entities.LLMGateway, "acreate_structured_output", llm)
+    batches, failed = await review_all(scope)
+    assert llm.await_count == 3  # Acme with Bob, then each alone.
+    assert failed == ["acme"]
+    assert all(not getattr(batch, "accepted_conflicts", []) for batch in batches)
 
 
 @pytest.mark.asyncio
