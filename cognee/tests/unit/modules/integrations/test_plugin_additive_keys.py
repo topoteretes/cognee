@@ -227,6 +227,21 @@ async def test_provisioning_never_deletes_a_key_however_old():
 
 
 @pytest.mark.asyncio
+async def test_the_default_cap_allows_more_than_ten_keys():
+    """Setup flows mint a key per visit; ten keys per user or agent was too few (CLO-2202)."""
+    from cognee.modules.users.api_key.create_api_key import create_api_key
+
+    parent = await _parent()
+    for _ in range(11):
+        await create_api_key(parent, "setup")
+    async with _client(parent) as client:
+        bodies = [await _provision(client) for _ in range(11)]
+
+    assert len(await _key_ids(parent.id)) == 11
+    assert len(await _key_ids(bodies[0]["agentId"])) == 11
+
+
+@pytest.mark.asyncio
 async def test_a_full_agent_answers_409_and_nothing_changes(key_settings):
     key_settings(max_user_api_keys=2)
     async with _client(await _parent()) as client:
