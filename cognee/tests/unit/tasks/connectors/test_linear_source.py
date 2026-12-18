@@ -849,3 +849,109 @@ def test_a_request_never_follows_a_redirect(monkeypatch):
         client.execute("query A { x }")
 
     assert calls[0]["_kwargs"]["allow_redirects"] is False
+
+
+# -- history window -----------------------------------------------------------
+
+_NOW = datetime(2026, 10, 1, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+
+
+def _days_ago(days: int) -> str:
+    return linear_module._stamp(_NOW - days * 24 * 60 * 60)
+
+
+@pytest.fixture
+def aged_team():
+    fake = FakeLinear()
+    fake.add_issue("recent", 0, updatedAt=_days_ago(10))
+    fake.add_issue("quarter", 0, updatedAt=_days_ago(90))
+    fake.add_issue("ancient", 0, updatedAt=_days_ago(900))
+    fake.add_project("old-project", 0)
+    fake.projects["old-project"]["updatedAt"] = _days_ago(400)
+    return fake
+
+
+def _ids(rows):
+    return sorted(row["id"] for row in rows)
+
+
+def test_a_history_window_reads_only_what_changed_inside_it(aged_team):
+    rows, stats = _run(aged_team, {}, history_days=30)
+
+    assert _ids(rows) == ["issue:recent"]
+    assert stats["failed"] == 0
+
+
+def test_no_history_window_reads_everything(aged_team):
+    rows, _ = _run(aged_team, {}, history_days=None)
+
+    assert _ids(rows) == ["issue:ancient", "issue:quarter", "issue:recent", "project:old-project"]
+
+
+def test_a_wider_window_reads_the_older_changes_on_the_next_run(aged_team):
+    state: dict = {}
+    _run(aged_team, state, history_days=30)
+
+    rows, _ = _run(aged_team, state, history_days=180)
+
+    # Re-read from the new bound; the row already stored is merged by id.
+    assert _ids(rows) == ["issue:quarter", "issue:recent"]
+
+
+def test_the_whole_history_after_a_window_reads_everything_older(aged_team):
+    state: dict = {}
+    _run(aged_team, state, history_days=30)
+
+    rows, _ = _run(aged_team, state, history_days=None)
+
+    assert _ids(rows) == ["issue:ancient", "issue:quarter", "issue:recent", "project:old-project"]
+
+
+def test_a_narrower_window_rereads_nothing(aged_team):
+    state: dict = {}
+    _run(aged_team, state, history_days=180)
+
+    rows, _ = _run(aged_team, state, history_days=30)
+
+    assert rows == []
+
+
+def test_a_window_moving_forward_with_the_clock_does_not_restart_the_walk(aged_team, monkeypatch):
+    state: dict = {}
+    _run(aged_team, state, history_days=30)
+    later = _NOW + 24 * 60 * 60
+    monkeypatch.setattr(linear_module, "time", SimpleNamespace(time=lambda: later, sleep=_sleep))
+
+    rows, _ = _run(aged_team, state, history_days=30)
+
+    assert rows == []
+
+
+def test_a_team_read_in_full_before_windows_existed_is_not_read_again(aged_team):
+    state: dict = {}
+    _run(aged_team, state)
+    for stream in state["streams"].values():
+        stream.pop("since", None)
+
+    assert _run(aged_team, state, history_days=30)[0] == []
+    assert _run(aged_team, state, history_days=None)[0] == []
+
+
+def test_the_window_bounds_the_request_sent_to_linear(aged_team):
+    seen: list[dict] = []
+    original = aged_team._issues
+
+    def spy(variables):
+        seen.append(variables.get("filter") or {})
+        return original(variables)
+
+    aged_team._issues = spy
+    _run(aged_team, {}, history_days=30)
+
+    assert seen[0]["updatedAt"]["gte"] == _days_ago(30)
+
+
+@pytest.mark.parametrize("days", [0, -3, True])
+def test_linear_source_refuses_a_window_that_is_not_whole_days(days):
+    with pytest.raises(ValueError, match="history_days"):
+        linear_source(team_id=TEAM, service=FakeLinear(), history_days=days)
