@@ -9,8 +9,14 @@ view can render the full ownership & data-flow story.
 The actor layer is read purely from the relational database (no knowledge-graph
 DB and no LLM required), so it works even when the graph backend is unavailable.
 When ``include_memory=True`` the extracted memory (entities/relationships) is
-folded in from the relational ``nodes``/``edges`` tables and linked back to the
-files it was extracted from.
+folded in and linked back to the files it was extracted from by ``mentions``
+edges. The memory comes from the graph's own provenance when the graph store is
+marked as carrying it, and otherwise from the relational ``nodes``/``edges``
+tables; only the memory layer touches the graph backend. The memory layer is
+restricted to the same in-scope datasets as the actor layer, so within the
+caller's scope one call shows who owns a dataset, which grants and agents can
+read or change it, which sessions were recorded in it, and what memory was
+extracted from its files.
 
 Entry points:
     * ``build_provenance_graph(...)`` — pure, side-effect-free assembly from
@@ -192,6 +198,13 @@ def build_provenance_graph(
 
     Node ids are namespaced (``user:<id>`` etc.) so the actor layers never
     collide with each other or with raw memory-node ids.
+
+    An edge is created only when both of its endpoints are nodes, and repeated
+    edges are collapsed, so a reference to a record that was not passed in is
+    dropped rather than left dangling. ACL permissions map to ``reads``,
+    ``writes``, ``can_delete`` and ``can_share`` edges; other permission names
+    are ignored. The result has the shape of ``GraphDBInterface.get_graph_data()``,
+    so the same visualization code that renders a knowledge graph renders it.
     """
     tenants = tenants or []
     users = users or []
@@ -558,8 +571,10 @@ async def _read_roles_and_grants(
     scope_user_ids: list[str] | None = None,
     scope_dataset_ids: list[str] | None = None,
 ) -> tuple[list[RoleRecord], list[AclGrantRecord]]:
-    """Best-effort read of roles (with membership) and ACL grants on the
-    in-scope datasets.
+    """Read roles (with membership) and ACL grants on the in-scope datasets.
+
+    Unlike the agent and session readers, this read is not best-effort: a
+    database error propagates to the caller.
 
     ``Principal.id``/``Principal.type`` are read as bare columns rather than
     through ``select(Principal)`` or an outer join onto ``User``/``Role``/
@@ -653,8 +668,13 @@ async def get_memory_provenance_graph(
     """Read live relational data and project it into a provenance ``(nodes, edges)``.
 
     Args:
-        include_memory: when True, fold in the extracted memory from the
-            relational ``nodes``/``edges`` tables and link it to source files.
+        include_memory: when True, fold in the extracted memory of the in-scope
+            datasets and link it to source files. The memory is read from the
+            graph's own provenance when the graph store is marked as carrying
+            it and that read finds memory nodes, and otherwise from the
+            relational ``nodes``/``edges`` tables.
+            An error raised by the graph read propagates and is not replaced by
+            the relational read. Either reader returns at most 5000 memory nodes.
         scope_tenant_ids: when set, restrict the graph to these tenants (and the
             users/datasets/agents/sessions/memory within them). REQUIRED in
             multi-tenant deployments — without a scope this reads EVERY tenant's
@@ -688,6 +708,12 @@ async def get_memory_provenance_graph(
             empty list projects none.
         When neither scope is given the read is global — the OSS local default,
         where the single user owns everything.
+
+    Returns:
+        ``(nodes, edges)`` from ``build_provenance_graph``, in the shape that
+        ``get_graph_data()`` returns. Agent connections and sessions are read
+        best-effort: when they cannot be read they are left out and
+        the rest of the graph is still returned.
     """
     from sqlalchemy import select
     from sqlalchemy.orm import joinedload, selectinload
@@ -907,6 +933,11 @@ async def visualize_memory_provenance(
 ) -> str:
     """Render the live memory-provenance graph to a self-contained HTML file.
 
+    The HTML is written to ``destination_file_path``, or to
+    ``~/graph_visualization.html`` when no path is given, and is also returned
+    as a string. ``GET /api/v1/schema/provenance`` serves this HTML after resolving
+    the scope arguments for the authenticated caller.
+
     ``scope_tenant_ids`` / ``scope_user_ids`` restrict the graph to a tenant or
     user, and ``scope_dataset_ids`` narrows it further to the caller's readable
     datasets and the files, grants, memory, agents and sessions hanging off them
@@ -951,6 +982,7 @@ async def get_memory_provenance_payload(
     instead of interpolated into a template. The two cannot drift on the
     data for the same reason CLO-401's dataset visualization JSON and HTML
     paths cannot: both come from one ``preprocess()`` call.
+    ``GET /api/v1/schema/provenance/json`` serves this dict.
 
     ``scope_tenant_ids`` / ``scope_user_ids`` / ``scope_dataset_ids`` /
     ``visible_user_ids`` / ``grant_dataset_ids``: see
