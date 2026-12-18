@@ -18,10 +18,12 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from cognee_connector_slack.app import home as slack_home
+from cognee_connector_slack.app import web_api as slack_web_api
+from cognee_connector_slack.app.host import SlackConnection
 from cognee_connector_slack.cognee_host import adapter as slack_adapter
 from cognee_connector_slack.cognee_host import channels as slack_channels
-from cognee_connector_slack.cognee_host import handle_cognee_mention as slack_mention
-from cognee_connector_slack.cognee_host import home as slack_home
+from cognee_connector_slack.cognee_host import host as slack_host
 from cognee_connector_slack.cognee_host import member_link as slack_member_link
 from cognee_connector_slack.cognee_host import oauth as slack_oauth
 
@@ -86,7 +88,7 @@ def _slack_revoke(mp, base):
 
 def _slack_home(mp, base):
     mp.setattr(slack_home, "_VIEWS_PUBLISH_URL", f"{base}/api/views.publish")
-    return slack_home.publish_home_view("tok", "U1"), RuntimeError
+    return slack_home.publish_home_view(slack_host.HOST, "tok", "U1"), RuntimeError
 
 
 def _slack_channels(mp, base):
@@ -101,25 +103,39 @@ def _slack_member_sign_in(mp, base):
 
 
 def _slack_web_api(mp, base):
-    mp.setattr(slack_mention, "_SLACK_API", f"{base}/api/")
+    mp.setattr(slack_web_api, "_SLACK_API", f"{base}/api/")
 
     async def token(credential):
         return "tok"
 
-    mp.setattr(slack_mention, "access_token_for", token)
-    return SimpleNamespace(provider_account_id="T1")
+    mp.setattr(slack_host, "access_token_for", token)
+    return SlackConnection(
+        team_id="T1",
+        owner_id=None,
+        installer=None,
+        bot_user_id=None,
+        allowed_channel_ids=[],
+        selection=None,
+        record=SimpleNamespace(provider_account_id="T1"),
+    )
 
 
 def _slack_post_ephemeral(mp, base):
     credential = _slack_web_api(mp, base)
     # Best effort like every reply: the failure is logged, nothing is raised.
-    return slack_mention.post_ephemeral(credential, "C1", "U1", {"text": "hi"}), None
+    return (
+        slack_web_api.post_ephemeral(slack_host.HOST, credential, "C1", "U1", {"text": "hi"}),
+        None,
+    )
 
 
 def _slack_post_message(mp, base):
     credential = _slack_web_api(mp, base)
     # An answer: the caller tells the asker, so the failure is raised.
-    return slack_mention.post_message(credential, "C1", {"text": "hi"}), RuntimeError
+    return (
+        slack_web_api.post_message(slack_host.HOST, credential, "C1", {"text": "hi"}),
+        RuntimeError,
+    )
 
 
 _CASES = {

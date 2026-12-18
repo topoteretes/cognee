@@ -250,7 +250,7 @@ async def test_the_uninstall_deletion_leaves_no_message_text_behind(connected_wo
 
     from dlt.common.pipeline import get_dlt_pipelines_dir
 
-    from cognee_connector_slack.cognee_host.handle_slack_event import handle_slack_event
+    from cognee_connector_slack.cognee_host.host import handle_slack_event
 
     await _sync(_workspace())
     assert await _documents_per_channel() == {PUBLIC: 3, PRIVATE: 3}
@@ -277,7 +277,7 @@ async def test_an_edited_reply_reaches_memory_with_the_next_sync(connected_works
     thread and the next sync reads it again (G6)."""
     import json
 
-    from cognee_connector_slack.cognee_host.handle_slack_event import handle_slack_event
+    from cognee_connector_slack.cognee_host.host import handle_slack_event
 
     root, reply = "1793872860.000100", "1793873100.000100"  # the first note, and a reply
     fake = _workspace()

@@ -1,4 +1,4 @@
-"""Unit tests for cognee_connector_slack.cognee_host.handle_slack_event.
+"""Unit tests for cognee_connector_slack.app.events.
 
 Copied from cognee.tests.unit.modules.integrations.test_handle_slack_event (cognee dev, 2026-11-12).
 
@@ -15,13 +15,15 @@ import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import pytest
 from cognee.modules.integrations.credentials import STATUS_ACTIVE
 
-from cognee_connector_slack.cognee_host.handle_slack_event import handle_slack_event
+from cognee_connector_slack.cognee_host.host import HOST, handle_slack_event
 
-MODULE = "cognee_connector_slack.cognee_host.handle_slack_event"
+MODULE = "cognee_connector_slack.app.events"
+HOST_MODULE = "cognee_connector_slack.cognee_host.host"
 
 
 def _body(payload: dict) -> bytes:
@@ -43,13 +45,20 @@ async def test_app_uninstalled_revokes_by_team():
         "team_id": "T123",
         "event": {"type": "app_uninstalled"},
     }
-    with patch(
-        "cognee_connector_slack.cognee_host.handle_slack_event.revoke_by_team",
-        new=AsyncMock(return_value=True),
-    ) as revoke:
+    with (
+        patch(
+            "cognee_connector_slack.cognee_host.host.revoke_by_team",
+            new=AsyncMock(return_value=True),
+        ) as revoke,
+        patch(
+            "cognee_connector_slack.cognee_host.host.record_uninstall", new=AsyncMock()
+        ) as record,
+    ):
         response = await handle_slack_event(_body(envelope))
 
     revoke.assert_awaited_once_with("T123")
+    # Slack's Developer Policy: the data is deleted 14 days after an uninstall.
+    record.assert_awaited_once_with("T123")
     assert response == {"ok": True}
 
 
@@ -63,7 +72,7 @@ async def test_tokens_revoked_revokes_by_team():
         "event": {"type": "tokens_revoked", "tokens": {"bot": ["U1"], "oauth": []}},
     }
     with patch(
-        "cognee_connector_slack.cognee_host.handle_slack_event.revoke_by_team",
+        "cognee_connector_slack.cognee_host.host.revoke_by_team",
         new=AsyncMock(return_value=True),
     ) as revoke:
         await handle_slack_event(_body(envelope))
@@ -82,7 +91,7 @@ async def test_a_members_revoked_user_token_leaves_the_workspace_connected():
         "event": {"type": "tokens_revoked", "tokens": {"oauth": ["U0MEMBER"], "bot": []}},
     }
     with patch(
-        "cognee_connector_slack.cognee_host.handle_slack_event.revoke_by_team",
+        "cognee_connector_slack.cognee_host.host.revoke_by_team",
         new=AsyncMock(return_value=True),
     ) as revoke:
         await handle_slack_event(_body(envelope))
@@ -98,7 +107,7 @@ async def test_unhandled_event_acks_without_revoking():
         "event": {"type": "reaction_added"},
     }
     with patch(
-        "cognee_connector_slack.cognee_host.handle_slack_event.revoke_by_team",
+        "cognee_connector_slack.cognee_host.host.revoke_by_team",
         new=AsyncMock(),
     ) as revoke:
         response = await handle_slack_event(_body(envelope))
@@ -111,7 +120,7 @@ async def test_unhandled_event_acks_without_revoking():
 async def test_revoking_event_without_team_id_acks_without_revoking():
     envelope = {"type": "event_callback", "event": {"type": "app_uninstalled"}}
     with patch(
-        "cognee_connector_slack.cognee_host.handle_slack_event.revoke_by_team",
+        "cognee_connector_slack.cognee_host.host.revoke_by_team",
         new=AsyncMock(),
     ) as revoke:
         response = await handle_slack_event(_body(envelope))
@@ -132,24 +141,24 @@ def _home_envelope(team_id="T123", user="U1"):
 
 @pytest.mark.asyncio
 async def test_app_home_opened_publishes_view_when_connected():
-    credential = object()
+    credential = SimpleNamespace(user_id=uuid4(), provider_metadata={})
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.is_active", return_value=True),
-        patch(f"{MODULE}.decrypt_token_payload", return_value={"access_token": "xoxb-secret"}),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.is_active", return_value=True),
+        patch(f"{HOST_MODULE}.decrypt_token_payload", return_value={"access_token": "xoxb-secret"}),
         patch(f"{MODULE}.publish_home_view", new=AsyncMock()) as publish,
     ):
         response = await handle_slack_event(_body(_home_envelope()))
 
-    publish.assert_awaited_once_with("xoxb-secret", "U1")
+    publish.assert_awaited_once_with(HOST, "xoxb-secret", "U1")
     assert response == {"ok": True}
 
 
 @pytest.mark.asyncio
 async def test_app_home_opened_does_nothing_when_workspace_not_connected():
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=None)),
-        patch(f"{MODULE}.is_active", return_value=False),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=None)),
+        patch(f"{HOST_MODULE}.is_active", return_value=False),
         patch(f"{MODULE}.publish_home_view", new=AsyncMock()) as publish,
     ):
         response = await handle_slack_event(_body(_home_envelope()))
@@ -161,7 +170,7 @@ async def test_app_home_opened_does_nothing_when_workspace_not_connected():
 @pytest.mark.asyncio
 async def test_app_home_opened_without_user_field_does_nothing():
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock()) as get_by_team,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock()) as get_by_team,
         patch(f"{MODULE}.publish_home_view", new=AsyncMock()) as publish,
     ):
         response = await handle_slack_event(_body(_home_envelope(user=None)))
@@ -173,11 +182,11 @@ async def test_app_home_opened_without_user_field_does_nothing():
 
 @pytest.mark.asyncio
 async def test_app_home_opened_publish_failure_does_not_fail_the_ack():
-    credential = object()
+    credential = SimpleNamespace(user_id=uuid4(), provider_metadata={})
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.is_active", return_value=True),
-        patch(f"{MODULE}.decrypt_token_payload", return_value={"access_token": "xoxb-secret"}),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.is_active", return_value=True),
+        patch(f"{HOST_MODULE}.decrypt_token_payload", return_value={"access_token": "xoxb-secret"}),
         patch(
             f"{MODULE}.publish_home_view", new=AsyncMock(side_effect=RuntimeError("not_enabled"))
         ),
@@ -206,8 +215,8 @@ def _workspace():
 async def test_a_deleted_message_forgets_its_remembered_copies():
     credential = _workspace()
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
     ):
         response = await handle_slack_event(
             _body(_message_event(subtype="message_deleted", deleted_ts="1700000000.000100"))
@@ -227,8 +236,9 @@ async def test_an_edited_message_forgets_its_remembered_copies():
         "edited": {"user": "U1", "ts": "1700000500.000000"},
     }
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.mark_thread_changed", new=AsyncMock()),
     ):
         await handle_slack_event(_body(_message_event(subtype="message_changed", message=edited)))
 
@@ -254,8 +264,8 @@ async def test_a_deleted_thread_parent_forgets_its_remembered_copies():
         "reply_count": 2,
     }
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=credential)),
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
     ):
         response = await handle_slack_event(
             _body(_message_event(subtype="message_changed", message=tombstone))
@@ -270,8 +280,8 @@ async def test_a_change_nobody_made_by_hand_forgets_nothing():
     # message_changed also reports unfurls and language detection; only an edit counts.
     unedited = {"type": "message", "ts": "1700000000.000100", "text": "ship it"}
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock()) as get_by_team,
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock()) as get_by_team,
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
     ):
         response = await handle_slack_event(
             _body(_message_event(subtype="message_changed", message=unedited))
@@ -285,8 +295,8 @@ async def test_a_change_nobody_made_by_hand_forgets_nothing():
 @pytest.mark.asyncio
 async def test_a_new_message_is_acked_without_touching_the_database():
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock()) as get_by_team,
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock()) as get_by_team,
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
     ):
         response = await handle_slack_event(
             _body(_message_event(text="hello", ts="1700000000.000100", user="U1"))
@@ -302,8 +312,8 @@ async def test_a_deletion_is_followed_after_the_connection_ended():
     """The remembered copies are their members' memory, not the connection's: a workspace
     disconnected without deleting its data still has members whose copies Slack reports."""
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=None)),
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=None)),
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()) as forget,
     ):
         response = await handle_slack_event(
             _body(_message_event(subtype="message_deleted", deleted_ts="1700000000.000100"))
@@ -316,9 +326,9 @@ async def test_a_deletion_is_followed_after_the_connection_ended():
 @pytest.mark.asyncio
 async def test_a_failed_forget_reaches_slack_so_it_sends_the_event_again():
     with (
-        patch(f"{MODULE}.get_by_team", new=AsyncMock(return_value=_workspace())),
+        patch(f"{HOST_MODULE}.get_by_team", new=AsyncMock(return_value=_workspace())),
         patch(
-            f"{MODULE}.forget_remembered_message",
+            f"{HOST_MODULE}.forget_remembered_message",
             new=AsyncMock(side_effect=RuntimeError("store down")),
         ),
         pytest.raises(RuntimeError, match="store down"),
@@ -366,8 +376,8 @@ ROOT, REPLY = "1700000000.000100", "1700000060.000100"
 )
 async def test_a_change_the_sync_cannot_see_marks_its_thread(event, root):
     with (
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()),
-        patch(f"{MODULE}.mark_thread_changed", new=AsyncMock()) as mark,
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()),
+        patch(f"{HOST_MODULE}.mark_thread_changed", new=AsyncMock()) as mark,
     ):
         await handle_slack_event(_body(_message_event(**event)))
 
@@ -382,8 +392,8 @@ async def test_a_link_preview_marks_nothing():
         "previous_message": {"ts": REPLY, "thread_ts": ROOT, "text": "see x"},
     }
     with (
-        patch(f"{MODULE}.forget_remembered_message", new=AsyncMock()),
-        patch(f"{MODULE}.mark_thread_changed", new=AsyncMock()) as mark,
+        patch(f"{HOST_MODULE}.forget_remembered_message", new=AsyncMock()),
+        patch(f"{HOST_MODULE}.mark_thread_changed", new=AsyncMock()) as mark,
     ):
         await handle_slack_event(_body(_message_event(**unfurl)))
 

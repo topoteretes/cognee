@@ -1,0 +1,122 @@
+{
+ "forget": {
+  "posts": [
+   {
+    "allow_redirects": false,
+    "body": "{\"channel\": \"C9\", \"text\": \"Forgotten\\nCognee no longer has your copy of this message.\", \"unfurl_links\": false, \"unfurl_media\": false, \"blocks\": [{\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*Forgotten*\\nCognee no longer has your copy of this message.\"}}], \"thread_ts\": \"1700000000.000100\", \"user\": \"U0MEMBER\"}",
+    "headers": {
+     "Authorization": "Bearer xoxb"
+    },
+    "url": "https://slack.com/api/chat.postEphemeral"
+   }
+  ],
+  "reads": []
+ },
+ "help": {
+  "posts": [
+   {
+    "allow_redirects": false,
+    "body": "{\"channel\": \"C1\", \"text\": \"cognee in Slack\\nAsk, remember and forget from any channel cognee is in.\\nAsk: `@cognee <question>`: An answer in the thread, for everyone in the channel.; Message cognee directly: A private answer from all your memory.; Rate: The buttons under an answer you asked for.\\nRemember: `@cognee remember <text>`: Saves a note.; `@cognee remember` in a thread: Saves the thread's first message.; Remember this (\\u22ef menu): Saves any message.\\nForget: `@cognee forget` in a thread: Forgets your saved copy.; Forget this (\\u22ef menu): Forgets a synced message, for its author or the person who connected Slack.\\nAccount: `@cognee link` \\u00b7 `@cognee unlink` \\u00b7 `@cognee status`\\nOnly you can see this.\", \"unfurl_links\": false, \"unfurl_media\": false, \"blocks\": [{\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*cognee in Slack*\\nAsk, remember and forget from any channel cognee is in.\"}}, {\"type\": \"divider\"}, {\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*Ask*\"}}, {\"type\": \"section\", \"fields\": [{\"type\": \"mrkdwn\", \"text\": \"`@cognee <question>`\"}, {\"type\": \"mrkdwn\", \"text\": \"An answer in the thread, for everyone in the channel.\"}, {\"type\": \"mrkdwn\", \"text\": \"Message cognee directly\"}, {\"type\": \"mrkdwn\", \"text\": \"A private answer from all your memory.\"}, {\"type\": \"mrkdwn\", \"text\": \"Rate\"}, {\"type\": \"mrkdwn\", \"text\": \"The buttons under an answer you asked for.\"}]}, {\"type\": \"divider\"}, {\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*Remember*\"}}, {\"type\": \"section\", \"fields\": [{\"type\": \"mrkdwn\", \"text\": \"`@cognee remember <text>`\"}, {\"type\": \"mrkdwn\", \"text\": \"Saves a note.\"}, {\"type\": \"mrkdwn\", \"text\": \"`@cognee remember` in a thread\"}, {\"type\": \"mrkdwn\", \"text\": \"Saves the thread's first message.\"}, {\"type\": \"mrkdwn\", \"text\": \"*Remember this* (\\u22ef menu)\"}, {\"type\": \"mrkdwn\", \"text\": \"Saves any message.\"}]}, {\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*Forget*\"}}, {\"type\": \"section\", \"fields\": [{\"type\": \"mrkdwn\", \"text\": \"`@cognee forget` in a thread\"}, {\"type\": \"mrkdwn\", \"text\": \"Forgets your saved copy.\"}, {\"type\": \"mrkdwn\", \"text\": \"*Forget this* (\\u22ef menu)\"}, {\"type\": \"mrkdwn\", \"text\": \"Forgets a synced message, for its author or the person who connected Slack.\"}]}, {\"type\": \"divider\"}, {\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*Account*\\n`@cognee link` \\u00b7 `@cognee unlink` \\u00b7 `@cognee status`\"}}, {\"type\": \"context\", \"elements\": [{\"type\": \"mrkdwn\", \"text\": \"Only you can see this.\"}]}], \"user\": \"U0MEMBER\"}",
+    "headers": {
+     "Authorization": "Bearer xoxb"
+    },
+    "url": "https://slack.com/api/chat.postEphemeral"
+   }
+  ],
+  "reads": []
+ },
+ "question": {
+  "posts": [
+   {
+    "allow_redirects": false,
+    "body": "{\"channel\": \"C1\", \"text\": \"Searching your memory for \\u201cwhy did we choose Neon?\\u201d\", \"unfurl_links\": false, \"unfurl_media\": false, \"blocks\": [{\"type\": \"context\", \"elements\": [{\"type\": \"mrkdwn\", \"text\": \"Searching your memory for \\u201cwhy did we choose Neon?\\u201d\"}]}], \"user\": \"U0MEMBER\"}",
+    "headers": {
+     "Authorization": "Bearer xoxb"
+    },
+    "url": "https://slack.com/api/chat.postEphemeral"
+   },
+   {
+    "allow_redirects": false,
+    "body": "{\"channel\": \"C1\", \"text\": \"We chose Neon for branching.\", \"unfurl_links\": false, \"unfurl_media\": false, \"blocks\": [{\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"We chose *Neon* for branching.\"}}, {\"type\": \"context\", \"elements\": [{\"type\": \"mrkdwn\", \"text\": \"Sources \\u00b7 1   1 <https://example.com/q3|Q3 report>\"}]}, {\"type\": \"context\", \"elements\": [{\"type\": \"mrkdwn\", \"text\": \"From <#C1> and 1 public channel\"}]}, {\"type\": \"actions\", \"elements\": [{\"type\": \"button\", \"text\": {\"type\": \"plain_text\", \"text\": \"\\ud83d\\udc4d\", \"emoji\": true}, \"action_id\": \"cognee_answer_up\", \"value\": \"qa-1\"}, {\"type\": \"button\", \"text\": {\"type\": \"plain_text\", \"text\": \"\\ud83d\\udc4e\", \"emoji\": true}, \"action_id\": \"cognee_answer_down\", \"value\": \"qa-1\"}]}], \"thread_ts\": \"1.1\"}",
+    "headers": {
+     "Authorization": "Bearer xoxb"
+    },
+    "url": "https://slack.com/api/chat.postMessage"
+   }
+  ],
+  "reads": [
+   [
+    "conversations.info",
+    {
+     "channel": "C1"
+    }
+   ],
+   [
+    "users.info",
+    {
+     "user": "U0MEMBER"
+    }
+   ],
+   [
+    "users.conversations",
+    {
+     "limit": 200,
+     "types": "public_channel"
+    }
+   ]
+  ]
+ },
+ "remember": {
+  "posts": [
+   {
+    "allow_redirects": false,
+    "body": "{\"channel\": \"C1\", \"text\": \"Saved to your memory\\nRecallable in about a minute. Reply `@cognee forget` in this thread to remove it.\", \"unfurl_links\": false, \"unfurl_media\": false, \"blocks\": [{\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*Saved to your memory*\\nRecallable in about a minute. Reply `@cognee forget` in this thread to remove it.\"}}], \"user\": \"U0MEMBER\"}",
+    "headers": {
+     "Authorization": "Bearer xoxb"
+    },
+    "url": "https://slack.com/api/chat.postEphemeral"
+   }
+  ],
+  "reads": []
+ },
+ "status": {
+  "posts": [
+   {
+    "allow_redirects": false,
+    "body": "{\"channel\": \"C1\", \"text\": \"cognee status\\nYou: Linked as ana@acme.example\\nConnected by: <@U0INSTALLER>\\nThis channel: Synced \\u00b7 commands on\\nAnswers here: Read <#C1> and 1 public channel\\nMemory: 2 channels synced (2 public, 0 private) \\u00b7 40 conversations\\nHistory: Everything\\nLast sync: <!date^1793611800^{date_short_pretty} at {time}|2026-11-02 09:30 UTC> \\u00b7 12 new, 0 failed\\nNext sync: Within a minute\", \"unfurl_links\": false, \"unfurl_media\": false, \"blocks\": [{\"type\": \"section\", \"text\": {\"type\": \"mrkdwn\", \"text\": \"*cognee status*\"}}, {\"type\": \"divider\"}, {\"type\": \"section\", \"fields\": [{\"type\": \"mrkdwn\", \"text\": \"*You*\\nLinked as ana@acme.example\"}, {\"type\": \"mrkdwn\", \"text\": \"*Connected by*\\n<@U0INSTALLER>\"}]}, {\"type\": \"divider\"}, {\"type\": \"section\", \"fields\": [{\"type\": \"mrkdwn\", \"text\": \"*This channel*\\nSynced \\u00b7 commands on\"}, {\"type\": \"mrkdwn\", \"text\": \"*Answers here*\\nRead <#C1> and 1 public channel\"}]}, {\"type\": \"divider\"}, {\"type\": \"section\", \"fields\": [{\"type\": \"mrkdwn\", \"text\": \"*Memory*\\n2 channels synced (2 public, 0 private) \\u00b7 40 conversations\"}, {\"type\": \"mrkdwn\", \"text\": \"*History*\\nEverything\"}, {\"type\": \"mrkdwn\", \"text\": \"*Last sync*\\n<!date^1793611800^{date_short_pretty} at {time}|2026-11-02 09:30 UTC> \\u00b7 12 new, 0 failed\"}, {\"type\": \"mrkdwn\", \"text\": \"*Next sync*\\nWithin a minute\"}]}, {\"type\": \"context\", \"elements\": [{\"type\": \"mrkdwn\", \"text\": \"Manage channels in cognee \\u2192 Integrations. Only you can see this.\"}]}], \"user\": \"U0MEMBER\"}",
+    "headers": {
+     "Authorization": "Bearer xoxb"
+    },
+    "url": "https://slack.com/api/chat.postEphemeral"
+   }
+  ],
+  "reads": [
+   [
+    "conversations.info",
+    {
+     "channel": "C1"
+    }
+   ],
+   [
+    "users.info",
+    {
+     "user": "U0MEMBER"
+    }
+   ],
+   [
+    "users.conversations",
+    {
+     "limit": 200,
+     "types": "public_channel"
+    }
+   ],
+   [
+    "users.conversations",
+    {
+     "limit": 200,
+     "types": "public_channel"
+    }
+   ]
+  ]
+ }
+}

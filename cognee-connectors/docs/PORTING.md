@@ -18,7 +18,7 @@ It is also the reference for a future port. Read `docs/ARCHITECTURE.md` first.
 | `cognee/modules/integrations/<p>/<p>_settings.py` | `.../settings.py` |
 | `cognee/modules/integrations/<p>/client.py` | `.../client.py` |
 | `cognee/modules/integrations/<p>/verify_<p>_signature.py` | `.../webhooks.py` on the core `WebhookVerifier`; the cognee shim stays in `cognee_host/` |
-| `cognee/modules/integrations/<p>/adapter.py`, `sync.py`, `handle_*_event.py`, `agent_session.py`, `resume_sync.py`, `home.py`, `persistence.py`, `oauth.py`, `channels.py`, `channel_membership.py`, `join_channels.py`, `member_link.py`, `status.py`, `remember_message.py`, `response_url.py`, `handle_cognee_*.py`, `handle_slack_*.py` | `.../cognee_host/<same name>.py` |
+| `cognee/modules/integrations/<p>/adapter.py`, `sync.py`, `handle_*_event.py`, `agent_session.py`, `resume_sync.py`, `home.py`, `persistence.py`, `oauth.py`, `channels.py`, `channel_membership.py`, `join_channels.py`, `member_link.py`, `status.py`, `remember_message.py`, `response_url.py`, `handle_cognee_*.py`, `handle_slack_*.py` | `.../cognee_host/<same name>.py`, except Slack's app: its event, interactive and mention handling, `home.py`, `status.py`, `channel_membership.py` and `response_url.py` are in `.../app/` behind `SlackHost` (see below) |
 | `cognee/modules/integrations/<p>/__init__.py` (registration side effect) | `.../cognee_host/__init__.py`: an explicit `register()`; no side effect at import |
 | `cognee/api/v1/slack/routers/*.py` | `connectors/slack/cognee_connector_slack/cognee_host/routers.py` with `routers()` |
 | `cognee/tests/unit/modules/integrations/test_<p>*.py`, `test_handle_<p>_*.py` and the provider's other unit tests | `connectors/<p>/tests/unit/` |
@@ -49,7 +49,13 @@ connectors CI installs cognee from the checkout, so it runs there.
 Pure modules that a provider shares with no host (a client, response-shape helpers) go
 next to `source.py`, not under `cognee_host/`, when they import nothing from cognee. A
 module that opens its HTTP sessions through `cognee.modules.integrations.outbound` (Slack's
-`home.py`, `response_url.py`, `channels.py`) imports cognee and goes under `cognee_host/`.
+`channels.py`) imports cognee and goes under `cognee_host/`.
+
+An app that more than one host runs (Slack's `@cognee` app) goes into a host-free `app/`
+subpackage that reaches its host only through one protocol (`app/host.py`, `SlackHost`), with
+the host passed as an argument. `cognee_host/` implements that protocol for a cognee server;
+another host implements the same protocol. Nothing under `app/` imports cognee or
+`cognee_host/`, and `tests/unit/test_<p>_app_is_host_free.py` fails when something does.
 
 ## Import rewrites
 

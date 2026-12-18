@@ -3,7 +3,7 @@
 # This is NOT the cloud manifest (cognee-saas-backend/slack-app-manifest.yml
 # describes the control plane's app). It is the one manifest for the SDK:
 # members talk to Cognee with @cognee in a channel the app is in or in a direct
-# message to the app (handle_cognee_mention.py), and "Remember this" saves
+# message to the app (app/mention.py), and "Remember this" saves
 # someone else's message. There are no slash commands.
 
 # Create a SEPARATE Slack app for SDK testing — do not point the cloud app at
@@ -31,15 +31,15 @@ features:
   bot_user:
     display_name: cognee-sdk-local
     always_online: false
-  # app_home_opened only fires when the Home tab is enabled. handle_slack_event
-  # publishes the view via home.py::publish_home_view on that event.
+  # app_home_opened only fires when the Home tab is enabled. app/events.py
+  # publishes the view via app/home.py::publish_home_view on that event.
   app_home:
     home_tab_enabled: true
     # The Messages tab is where a member sends a private question to the app.
     messages_tab_enabled: true
     messages_tab_read_only_enabled: false
   shortcuts:
-    # callback_id must be exactly remember_this — handle_slack_interactive
+    # callback_id must be exactly remember_this — app/interactive.py
     # matches on REMEMBER_THIS_CALLBACK_ID.
     - name: Remember this
       type: message

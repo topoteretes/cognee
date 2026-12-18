@@ -20,7 +20,7 @@ from cognee.modules.integrations import credentials as store
 from cognee.modules.users.methods import create_user
 from cognee.tasks.ingestion.data_item import DataItem
 
-from cognee_connector_slack.cognee_host.handle_slack_event import handle_slack_event
+from cognee_connector_slack.cognee_host.host import handle_slack_event
 from cognee_connector_slack.cognee_host.remember_message import (
     CHANNEL_KEY,
     SLACK_DATASET_NAME,

@@ -1,4 +1,4 @@
-"""Unit tests for cognee_connector_slack.cognee_host.home.publish_home_view.
+"""Unit tests for cognee_connector_slack.app.home.publish_home_view.
 
 Copied from cognee.tests.unit.modules.integrations.test_home (cognee dev, 2026-11-12).
 
@@ -11,7 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cognee_connector_slack.cognee_host.home import publish_home_view
+from cognee_connector_slack.app.home import publish_home_view
+from cognee_connector_slack.cognee_host.host import HOST
 
 
 class _FakeResponse:
@@ -50,7 +51,7 @@ def _session_with(payload):
 async def test_publishes_view_for_the_given_user_with_bearer_auth():
     session = _session_with({"ok": True})
     with patch("aiohttp.ClientSession", return_value=_FakeSessionContext(session)):
-        await publish_home_view("xoxb-secret", "U1")
+        await publish_home_view(HOST, "xoxb-secret", "U1")
 
     session.post.assert_called_once()
     _, kwargs = session.post.call_args
@@ -66,4 +67,4 @@ async def test_rejected_call_raises_with_slack_error_code():
         patch("aiohttp.ClientSession", return_value=_FakeSessionContext(session)),
         pytest.raises(RuntimeError, match="not_enabled"),
     ):
-        await publish_home_view("xoxb-secret", "U1")
+        await publish_home_view(HOST, "xoxb-secret", "U1")

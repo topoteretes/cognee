@@ -1,6 +1,4 @@
-"""``@cognee``: the one way a member talks to Cognee from Slack.
-
-Copied from cognee.modules.integrations.slack.handle_cognee_mention (cognee dev, 2026-12-01).
+"""``@cognee``: the one way a member talks to the app from Slack.
 
 A mention in a channel the app is in (``app_mention``) or a direct message to the app
 (``message`` with ``channel_type: im``) carries one of:
@@ -13,18 +11,18 @@ A mention in a channel the app is in (``app_mention``) or a direct message to th
   "Remember this" (an edit or a deletion in Slack forgets the copy);
 * ``@cognee forget`` in a thread: forgets the member's own copy of the thread's first
   message (the "Forget this" shortcut does the same for any message);
-* ``@cognee link``: the page where the member links their Slack account (Sign in with
-  Slack, ``member_link.py``); ``@cognee unlink`` ends that link;
-* ``@cognee status``: whether this channel is synced, the last sync, and which Cognee
-  account the member is linked to;
+* ``@cognee link``: the page where the member links their Slack account
+  (``SlackHost.member_link_url``); ``@cognee unlink`` ends that link;
+* ``@cognee status``: whether this channel is synced, the last sync, and which account the
+  member is linked to;
 * ``@cognee help`` or a bare mention: what the app does.
 
 Everything else (progress, a miss, a failure, every other command) is ephemeral
 (``chat.postEphemeral``): only the member who asked sees it. A direct message is always
 allowed; in a channel the command allowlist applies, as for "Remember this", except for
 ``forget``, ``unlink`` and ``status``: taking back one's own copy or link, and asking what
-Cognee does here, are never limited. The event handler acknowledges Slack at once and runs
-this detached (``handle_slack_event``), so a slow search never earns a retry.
+the app does here, are never limited. The event handler acknowledges Slack at once and runs
+this detached (``events.handle_slack_event``), so a slow search never earns a retry.
 """
 
 import asyncio
@@ -35,69 +33,24 @@ from functools import partial
 from typing import Any
 from uuid import UUID
 
-import aiohttp
-from cognee.api.v1.search.search import search as cognee_search
-from cognee.infrastructure.databases.exceptions import EntityNotFoundError
-from cognee.modules.data.methods import get_authorized_existing_datasets
-from cognee.modules.integrations import ingestion
-from cognee.modules.integrations.credentials import (
-    REVOKED_BY_OWNER,
-    get_credential_by_account,
-    revoke_credential_by_account,
+from cognee_connector_slack.app.answer import finish_answer, format_answer
+from cognee_connector_slack.app.host import (
+    AskScope,
+    SlackAccountNotFoundError,
+    SlackConnection,
+    SlackHost,
 )
-from cognee.modules.integrations.models.IntegrationCredential import IntegrationCredential
-from cognee.modules.integrations.outbound import client_session, require_outbound_http
-from cognee.modules.retrieval.hybrid.context import extract_context_object_ids
-from cognee.modules.retrieval.utils.used_graph_elements import extract_from_scored_results
-from cognee.modules.search.types import SearchType
-from cognee.modules.users.methods import get_user
-
-# This package's source and client, not ``ingestion.build_service`` / ``source_factory``:
-# on a cognee that bundles Slack those resolve to its own copy, whose errors are not the
-# classes this module catches.
-from cognee_connector_slack import source as slack_source_module
-from cognee_connector_slack.cognee_host.adapter import access_token_for
-from cognee_connector_slack.cognee_host.channel_membership import (
+from cognee_connector_slack.app.membership import (
     app_follows_channel,
     channel_scope,
     member_channels,
 )
-from cognee_connector_slack.cognee_host.handle_cognee_ask import (
-    _format_answer,
-    finish_answer,
-    record_answer,
-)
-from cognee_connector_slack.cognee_host.handle_slack_link import (
-    MEMBER_LINK_PROVIDER,
-    NOT_LINKED_MESSAGE,
-    link_message,
-    member_link_account_id,
-)
-from cognee_connector_slack.cognee_host.persistence import (
-    CHANNEL_NOT_ENABLED_MESSAGE,
-    PROVIDER,
-    channel_allowed,
-    get_by_team,
-    is_active,
-    resolve_owner_user_id,
-)
-from cognee_connector_slack.cognee_host.remember_message import (
-    forget_my_remembered_message,
-    remember_message,
-    remember_note,
-)
-from cognee_connector_slack.cognee_host.status import status_message
-from cognee_connector_slack.cognee_host.sync import (
-    dataset_name_for_credential,
-    exclude_message,
-    selected_channels,
-)
-from cognee_connector_slack.source import SlackAPIError, SlackSourceError
+from cognee_connector_slack.app.status import status_message
+from cognee_connector_slack.app.web_api import post_ephemeral, post_message, slack_client
+from cognee_connector_slack.source import SlackSourceError
 
 logger = logging.getLogger(__name__)
 
-_SLACK_API = "https://slack.com/api/"
-_TIMEOUT = aiohttp.ClientTimeout(total=10)
 _PREVIEW_MAX_CHARS = 200
 _ANY_LEADING_MENTION = re.compile(r"^\s*<@[UW][A-Z0-9]+>")
 
@@ -240,6 +193,27 @@ NOT_CONNECTED_MESSAGE = (
     "Slack is not connected\nConnect this workspace from Integrations in Cognee."
 )
 
+# Shown wherever a member resolves to no account (``SlackHost.resolve_member``). Every
+# entry point that reads or writes memory reaches that state, so the wording lives here, once.
+NOT_LINKED_MESSAGE = (
+    "Link your Slack account first\n"
+    "Send `@cognee link` to connect it to your Cognee account, then try again."
+)
+CHANNEL_NOT_ENABLED_MESSAGE = (
+    "Not enabled in this channel\nAsk the person who connected Slack to allow Cognee here."
+)
+
+
+def link_message(url: str) -> str:
+    """Where the member signs in with Slack to link their account: ``url``. It carries no
+    code: the browser that opens it proves which account, Slack proves which member."""
+    return (
+        "Link your Slack account\n"
+        f"Open {url} in the browser where you're logged in to Cognee and sign in with "
+        "Slack. Your questions and saved messages then use that account's memory."
+    )
+
+
 Reply = Callable[[dict[str, Any]], Awaitable[None]]
 # Posts an answer as a message in the conversation it was asked in; raises when Slack
 # does not take it.
@@ -276,43 +250,45 @@ def is_direct_message(event: dict[str, Any]) -> bool:
     )
 
 
-async def handle_cognee_mention(team_id: str, event: dict[str, Any]) -> None:
+async def handle_cognee_mention(host: SlackHost, team_id: str, event: dict[str, Any]) -> None:
     """Answer one ``@cognee`` mention or direct message. Never raises: it runs detached."""
     try:
-        await _handle(team_id, event)
+        await _handle(host, team_id, event)
     except Exception:  # detached: a failure is logged, never an unhandled task error
         logger.exception("Answering a Slack mention failed for team %s", team_id)
 
 
-async def _handle(team_id: str, event: dict[str, Any]) -> None:
-    credential = await get_by_team(team_id) if team_id else None
-    if not is_active(credential):
+async def _handle(host: SlackHost, team_id: str, event: dict[str, Any]) -> None:
+    connection = await host.connection(team_id) if team_id else None
+    if connection is None:
         return  # no token to answer with
     channel, member = event.get("channel", ""), event.get("user", "")
     # A mention in a thread is answered in that thread, where the member is looking.
-    reply = partial(post_ephemeral, credential, channel, member, thread_ts=event.get("thread_ts"))
+    reply = partial(
+        post_ephemeral, host, connection, channel, member, thread_ts=event.get("thread_ts")
+    )
     direct = event.get("channel_type") == "im"
-    text = _without_the_mention(event.get("text") or "", credential)
+    text = _without_the_mention(event.get("text") or "", connection)
     word, _, rest = text.partition(" ")
     command = word.lower()
-    if command not in _NEVER_LIMITED and not direct and not channel_allowed(credential, channel):
+    if command not in _NEVER_LIMITED and not direct and not connection.channel_allowed(channel):
         await reply(notice(CHANNEL_NOT_ENABLED_MESSAGE))
         return
     if command == "link":
-        await reply(notice(link_message()))
+        await reply(notice(link_message(host.member_link_url())))
         return
     if not text or command == "help":
         await reply(help_message())
         return
 
     if command == "unlink":
-        await unlink(reply, team_id=team_id, member=member)
+        await unlink(host, reply, team_id=team_id, member=member)
         return
 
-    owner_user_id = await resolve_owner_user_id(credential, team_id, member)
+    owner_user_id = await host.resolve_member(connection, member)
     if command == "status":
         message = await status_message(
-            credential, owner_user_id, channel=None if direct else channel, member=member
+            host, connection, owner_user_id, channel=None if direct else channel, member=member
         )
         await reply(notice(message["text"], blocks=message["blocks"]))
         return
@@ -324,6 +300,7 @@ async def _handle(team_id: str, event: dict[str, Any]) -> None:
         note = rest.strip()
         if note:
             await remember_text(
+                host,
                 reply,
                 team_id=team_id,
                 owner_user_id=owner_user_id,
@@ -334,7 +311,7 @@ async def _handle(team_id: str, event: dict[str, Any]) -> None:
             )
         elif event.get("thread_ts") and not direct:
             await remember_thread(
-                reply, credential, team_id=team_id, owner_user_id=owner_user_id, event=event
+                host, reply, connection, team_id=team_id, owner_user_id=owner_user_id, event=event
             )
         else:
             await reply(help_message())
@@ -345,8 +322,9 @@ async def _handle(team_id: str, event: dict[str, Any]) -> None:
         # channel, or a synced message to take out of the workspace's memory.
         if event.get("thread_ts"):
             await forget_and_confirm(
+                host,
                 reply,
-                credential,
+                connection,
                 owner_user_id=owner_user_id,
                 team_id=team_id,
                 channel_id=channel,
@@ -362,9 +340,10 @@ async def _handle(team_id: str, event: dict[str, Any]) -> None:
     # was asked in; in a direct message it is the next message, or joins its thread.
     thread = event.get("thread_ts") if direct else event.get("thread_ts") or event.get("ts")
     await ask(
+        host,
         reply,
-        partial(post_message, credential, channel, thread_ts=thread),
-        credential,
+        partial(post_message, host, connection, channel, thread_ts=thread),
+        connection,
         member=member,
         owner_user_id=owner_user_id,
         question=text,
@@ -372,16 +351,17 @@ async def _handle(team_id: str, event: dict[str, Any]) -> None:
     )
 
 
-def _without_the_mention(text: str, credential: IntegrationCredential) -> str:
-    bot = (credential.provider_metadata or {}).get("bot_user_id")
+def _without_the_mention(text: str, connection: SlackConnection) -> str:
+    bot = connection.bot_user_id
     stripped = text.replace(f"<@{bot}>", " ") if bot else _ANY_LEADING_MENTION.sub(" ", text)
     return " ".join(stripped.split())
 
 
 async def ask(
+    host: SlackHost,
     reply: Reply,
     publish: Publish,
-    credential: IntegrationCredential,
+    connection: SlackConnection,
     *,
     member: str,
     owner_user_id: UUID,
@@ -399,86 +379,56 @@ async def ask(
     belongs to, and from the owner's other datasets whole; when Slack cannot say, the
     workspace dataset is left out and the member is told.
     """
-    team_id = str(credential.provider_account_id)
+    team_id = connection.team_id
     await reply(notice(f"Searching your memory for “{_preview(question)}”", muted=True))
     try:
-        owner = await get_user(owner_user_id)
-    except EntityNotFoundError:
+        account = await host.find_account(owner_user_id)
+    except SlackAccountNotFoundError:
         logger.error("Slack credential for team %s points at a deleted user", team_id)
         await reply(notice(NOT_CONFIGURED_MESSAGE))
         return
     if channel is None:
-        visible = await _direct_message_scope(reply, credential, member)
+        visible = await _direct_message_scope(host, reply, connection, member)
     else:
-        scope = await channel_scope(credential, channel, member)
+        scope = await channel_scope(host, connection, channel, member)
         if not scope.known:
             await reply(notice(PUBLIC_CHANNELS_UNKNOWN_MESSAGE))
         visible = scope.channels
 
-    workspace_name = dataset_name_for_credential(credential)
-    readable = await get_authorized_existing_datasets(None, "read", owner)
     # A previous owner's copy of the workspace carries the same name (G44): scoped too.
-    workspace = [dataset.id for dataset in readable if dataset.name == workspace_name]
-    others = [dataset.id for dataset in readable if dataset.name != workspace_name]
-    searches = []
-    if workspace and visible:
-        searches.append((workspace, [f"slack:channel:{scope}" for scope in visible]))
-    if others and channel is None:
-        searches.append((others, None))
-    if not searches:
+    readable = await host.readable_datasets(connection, account)
+    scopes = []
+    if readable.workspace and visible:
+        scopes.append(AskScope(dataset_ids=readable.workspace, channels=visible))
+    if readable.others and channel is None:
+        scopes.append(AskScope(dataset_ids=readable.others, channels=None))
+    if not scopes:
         # A channel answer reads only the workspace's channels; none of them is readable
         # here, so nothing was searched and "Nothing found" would be the wrong advice.
-        await reply(notice(_nothing_to_read_message(credential)))
+        await reply(notice(_nothing_to_read_message(connection)))
         return
     try:
-        answers = await asyncio.gather(
-            *(
-                cognee_search(
-                    query_text=question,
-                    # A channel scope is a node set filter, and an entity is one node for
-                    # every channel that names it: the hybrid entity lane would print a
-                    # relation extracted from a channel outside the scope. Chunks belong to
-                    # one channel each. Unscoped, hybrid's vector half still finds a chunk
-                    # where graph traversal alone comes back empty on a thin graph.
-                    query_type=SearchType.RAG_COMPLETION
-                    if node_name
-                    else SearchType.HYBRID_COMPLETION,
-                    user=owner,
-                    dataset_ids=dataset_ids,
-                    node_name=node_name,
-                    # G10: each result carries the chunks it read (``objects_result``),
-                    # whose payloads name their documents by title and link (SDK-1500);
-                    # the answer shows them as its sources.
-                    include_references=True,
-                    verbose=True,
-                )
-                for dataset_ids, node_name in searches
-            )
-        )
+        result = await host.ask(account, question=question, scopes=scopes)
     except Exception:  # a search failure degrades to a chat message
         logger.exception("Search failed for Slack team %s", team_id)
         await reply(notice(SEARCH_FAILED_MESSAGE))
         return
-    results = [result for answer in answers for result in answer]
 
-    fallback_text, blocks = _format_answer(results)
+    fallback_text, blocks = format_answer(result.answers)
     if not blocks:
         # Every dataset answered that it does not know: told to the member alone.
         await reply(notice(NOTHING_FOUND_MESSAGE))
         return
-    # The graph elements of the workspace search alone: feedback is applied to the
-    # workspace dataset (``apply_answer_feedback``).
-    used = _used_graph_elements(answers[0] if workspace and visible else [])
     try:
         # A direct message's question and answer stay out of the record (Goran,
         # 2026-11-12): it is kept under the workspace's owner, and the answer may quote the
         # member's own datasets. Its graph elements are all a rating needs.
-        rating_ref = await record_answer(
-            credential,
+        rating_ref = await host.record_answer(
+            connection,
             member,
             question=question if channel else "",
             answer=fallback_text if channel else "",
-            used_graph_element_ids=used,
+            used_graph_element_ids=result.used_graph_element_ids,
         )
     except Exception:  # the answer is found: a cache that cannot keep it costs the rating
         logger.exception("Could not record a Slack answer for rating for team %s", team_id)
@@ -496,27 +446,9 @@ async def ask(
         await reply(notice(ANSWER_NOT_POSTED_MESSAGE))
 
 
-def _used_graph_elements(results: list[Any]) -> dict[str, list[str]] | None:
-    """The node and edge ids the results of one search read, for feedback weights."""
-    nodes: set[str] = set()
-    edges: set[str] = set()
-    for result in results:
-        read = result.get("objects_result")
-        # Hybrid returns its sections as a dict; a chunk search returns its scored chunks.
-        if isinstance(read, dict):
-            used = extract_context_object_ids(read) or {}
-        else:
-            used = extract_from_scored_results(read or []) or {}
-        nodes |= set(used.get("node_ids", []))
-        edges |= set(used.get("edge_ids", []))
-    if not nodes and not edges:
-        return None
-    return {"node_ids": sorted(nodes), "edge_ids": sorted(edges)}
-
-
-def _nothing_to_read_message(credential: IntegrationCredential) -> str:
+def _nothing_to_read_message(connection: SlackConnection) -> str:
     """Asked in a channel that is not synced, where no synced public channel is readable."""
-    installer = (credential.provider_metadata or {}).get("installed_by_slack_user_id")
+    installer = connection.installer
     who = f"<@{installer}>" if installer else "the person who connected Slack"
     return f"Nothing to read here\nThis channel is not synced. Ask {who} to add it."
 
@@ -533,12 +465,12 @@ def _footer(channel: str | None, visible: list[str]) -> str:
 
 
 async def _direct_message_scope(
-    reply: Reply, credential: IntegrationCredential, member: str
+    host: SlackHost, reply: Reply, connection: SlackConnection, member: str
 ) -> list[str]:
     """The selected channels Slack says ``member`` is in; none when Slack cannot say."""
-    team_id = credential.provider_account_id
+    team_id = connection.team_id
     try:
-        channels = await member_channels(credential, member)
+        channels = await member_channels(host, connection, member)
     except SlackSourceError as error:
         logger.warning("Slack did not list a member's channels for team %s: %s", team_id, error)
         await reply(notice(MEMBERSHIP_UNKNOWN_MESSAGE))
@@ -549,10 +481,11 @@ async def _direct_message_scope(
         logger.exception("Could not ask Slack for a member's channels for team %s", team_id)
         await reply(notice(MEMBERSHIP_UNKNOWN_MESSAGE))
         return []
-    return [selected for selected in selected_channels(credential) if selected in channels]
+    return [selected for selected in connection.selected_channels() if selected in channels]
 
 
 async def remember_text(
+    host: SlackHost,
     reply: Reply,
     *,
     team_id: str,
@@ -563,9 +496,9 @@ async def remember_text(
     message_ts: str,
 ) -> None:
     """Save a note Slack never saw into the owner's memory, as the item of the message
-    that asked for it (``remember_note``)."""
+    that asked for it (``SlackHost.remember_note``)."""
     try:
-        await remember_note(
+        await host.remember_note(
             owner_user_id,
             text=text,
             team_id=team_id,
@@ -581,8 +514,9 @@ async def remember_text(
 
 
 async def remember_thread(
+    host: SlackHost,
     reply: Reply,
-    credential: IntegrationCredential,
+    connection: SlackConnection,
     *,
     team_id: str,
     owner_user_id: UUID,
@@ -590,8 +524,7 @@ async def remember_thread(
 ) -> None:
     """Save the first message of the thread the mention is in, like "Remember this"."""
     channel = event.get("channel", "")
-    require_outbound_http(PROVIDER)
-    client = slack_source_module.build_slack_service(await access_token_for(credential))
+    client = await slack_client(host, connection)
     page = await asyncio.to_thread(
         client.call, "conversations.replies", channel=channel, ts=event["thread_ts"], limit=1
     )
@@ -601,8 +534,9 @@ async def remember_thread(
         await reply(notice(NOTHING_TO_SAVE_MESSAGE))
         return
     await remember_and_confirm(
+        host,
         reply,
-        credential,
+        connection,
         owner_user_id=owner_user_id,
         text=text,
         team_id=team_id,
@@ -614,8 +548,9 @@ async def remember_thread(
 
 
 async def remember_and_confirm(
+    host: SlackHost,
     reply: Reply,
-    credential: IntegrationCredential,
+    connection: SlackConnection,
     *,
     owner_user_id: UUID,
     text: str,
@@ -625,15 +560,15 @@ async def remember_and_confirm(
     channel_name: str | None,
     author_id: str | None,
 ) -> None:
-    """Remember a Slack message if Cognee can keep its copy true, and say how it went.
+    """Remember a Slack message if the app can keep its copy true, and say how it went.
 
     Shared by "Remember this" and ``@cognee remember`` in a thread. Never raises.
     """
     try:
-        if not await app_follows_channel(credential, channel_id):
+        if not await app_follows_channel(host, connection, channel_id):
             await reply(notice(NOT_FOLLOWABLE_MESSAGE))
             return
-        await remember_message(
+        await host.remember_message(
             owner_user_id,
             text=text,
             team_id=team_id,
@@ -642,7 +577,7 @@ async def remember_and_confirm(
             channel_name=channel_name,
             author_id=author_id,
         )
-    except EntityNotFoundError:
+    except SlackAccountNotFoundError:
         logger.error("Slack credential for team %s points at a deleted user", team_id)
         await reply(notice(NOT_CONFIGURED_MESSAGE))
         return
@@ -653,20 +588,18 @@ async def remember_and_confirm(
     await reply(notice(SAVED_MESSAGE))
 
 
-async def unlink(reply: Reply, *, team_id: str, member: str) -> None:
-    """End the member's own link to a Cognee account."""
-    account = member_link_account_id(team_id, member)
-    link = await get_credential_by_account(MEMBER_LINK_PROVIDER, account)
-    if not is_active(link):
+async def unlink(host: SlackHost, reply: Reply, *, team_id: str, member: str) -> None:
+    """End the member's own link to an account."""
+    if not await host.unlink_member(team_id, member):
         await reply(notice(NOT_LINKED_TO_UNLINK_MESSAGE))
         return
-    await revoke_credential_by_account(MEMBER_LINK_PROVIDER, account, revoked_by=REVOKED_BY_OWNER)
     await reply(notice(UNLINKED_MESSAGE))
 
 
 async def forget_and_confirm(
+    host: SlackHost,
     reply: Reply,
-    credential: IntegrationCredential,
+    connection: SlackConnection,
     *,
     owner_user_id: UUID,
     team_id: str,
@@ -686,20 +619,20 @@ async def forget_and_confirm(
     read from Slack only if the member is not the owner.
     """
     try:
-        forgotten = await forget_my_remembered_message(
+        forgotten = await host.forget_my_remembered_message(
             owner_user_id, team_id=team_id, channel_id=channel_id, message_ts=message_ts
         )
-        if channel_id not in selected_channels(credential):
+        if channel_id not in connection.selected_channels():
             await reply(notice(FORGOTTEN_MESSAGE if forgotten else NOTHING_TO_FORGET_MESSAGE))
             return
-        is_owner = str(owner_user_id) == str(credential.user_id)
+        is_owner = str(owner_user_id) == str(connection.owner_id)
         if not is_owner and author_id is None:
-            author_id = await _author_of(credential, channel_id, message_ts)
+            author_id = await _author_of(host, connection, channel_id, message_ts)
         if not (is_owner or author_id == member):
             await reply(notice(NOT_YOURS_TO_EXCLUDE_MESSAGE))
             return
-        await exclude_message(
-            credential, channel_id=channel_id, message_ts=message_ts, root_ts=root_ts
+        await host.exclude_message(
+            connection, channel_id=channel_id, message_ts=message_ts, root_ts=root_ts
         )
     except Exception:  # a failure degrades to a chat message
         logger.exception("Failed to forget a Slack message for team %s", team_id)
@@ -708,85 +641,12 @@ async def forget_and_confirm(
     await reply(notice(EXCLUDED_MESSAGE))
 
 
-async def _author_of(credential: IntegrationCredential, channel_id: str, message_ts: str) -> str:
+async def _author_of(
+    host: SlackHost, connection: SlackConnection, channel_id: str, message_ts: str
+) -> str:
     """The Slack user who wrote the message at ``message_ts`` (a thread's first message)."""
-    require_outbound_http(PROVIDER)
-    client = slack_source_module.build_slack_service(await access_token_for(credential))
+    client = await slack_client(host, connection)
     page = await asyncio.to_thread(
         client.call, "conversations.replies", channel=channel_id, ts=message_ts, limit=1
     )
     return ((page.get("messages") or [{}])[0]).get("user", "")
-
-
-async def post_ephemeral(
-    credential: IntegrationCredential,
-    channel: str,
-    user: str,
-    payload: dict[str, Any],
-    thread_ts: str | None = None,
-) -> None:
-    """Show ``payload`` to ``user`` alone in ``channel``, in the thread ``thread_ts`` when
-    given. Logs a failure, never raises."""
-    try:
-        await _post(
-            credential, "chat.postEphemeral", _message(channel, payload, thread_ts) | {"user": user}
-        )
-    except Exception:  # an undelivered reply must not crash the detached handler
-        logger.exception(
-            "Slack chat.postEphemeral failed for team %s", credential.provider_account_id
-        )
-
-
-async def post_message(
-    credential: IntegrationCredential,
-    channel: str,
-    payload: dict[str, Any],
-    thread_ts: str | None = None,
-) -> None:
-    """Post ``payload`` as a message in ``channel``, in the thread ``thread_ts`` when given,
-    visible to everyone in it. Raises when Slack does not take it."""
-    await _post(credential, "chat.postMessage", _message(channel, payload, thread_ts))
-
-
-def _message(channel: str, payload: dict[str, Any], thread_ts: str | None) -> dict[str, Any]:
-    # The sources are links; unfolded, each became a preview of a whole message under a
-    # one-line answer (live, 2026-11-12).
-    body = {
-        "channel": channel,
-        "text": payload["text"],
-        "unfurl_links": False,
-        "unfurl_media": False,
-    }
-    if payload.get("blocks"):
-        body["blocks"] = payload["blocks"]
-    if thread_ts:
-        body["thread_ts"] = thread_ts
-    return body
-
-
-async def _post(credential: IntegrationCredential, method: str, body: dict[str, Any]) -> None:
-    """Call the Slack Web API ``method`` with the bot token. Raises ``SlackAPIError`` when
-    Slack refuses it, answers another status or a body that is not a JSON object."""
-    token = await access_token_for(credential)
-    async with (
-        client_session(PROVIDER, timeout=_TIMEOUT) as session,
-        session.post(
-            _SLACK_API + method,
-            json=body,
-            headers={"Authorization": f"Bearer {token}"},
-            # A Location header must not send the bot token elsewhere (SDK-832).
-            allow_redirects=False,
-        ) as response,
-    ):
-        if response.status != 200:
-            raise SlackAPIError(method, f"HTTP {response.status}")
-        try:
-            # Any content type, as ``SlackClient`` reads it: a proxy's HTML page is the
-            # decode error below, not a ``ContentTypeError`` that looks like the network.
-            answer = await response.json(content_type=None)
-        except ValueError:
-            answer = None
-    if not isinstance(answer, dict):
-        raise SlackAPIError(method, "invalid_response")
-    if not answer.get("ok"):
-        raise SlackAPIError(method, answer.get("error", "unknown"))

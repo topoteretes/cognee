@@ -15,17 +15,16 @@ from uuid import uuid4
 import pytest
 from fake_slack import FakeSlack
 
-from cognee_connector_slack.cognee_host import channel_membership as membership
-from cognee_connector_slack.cognee_host import handle_cognee_mention as mention
-from cognee_connector_slack.cognee_host import handle_slack_event as events
-from cognee_connector_slack.cognee_host.handle_slack_link import NOT_LINKED_MESSAGE
-from cognee_connector_slack.cognee_host.persistence import CHANNEL_NOT_ENABLED_MESSAGE
+from cognee_connector_slack.app import events, membership, mention, web_api
+from cognee_connector_slack.app.mention import CHANNEL_NOT_ENABLED_MESSAGE, NOT_LINKED_MESSAGE
+from cognee_connector_slack.cognee_host import host
+from cognee_connector_slack.cognee_host.host import HOST, slack_connection
 
 TEAM = "T0TEAM"
 BOT = "U0BOT"
 MEMBER = "U0MEMBER"
 OWNER_ID = "11111111-1111-1111-1111-111111111111"
-WORKSPACE_DATASET = mention.dataset_name_for_credential(SimpleNamespace(provider_account_id=TEAM))
+WORKSPACE_DATASET = host.dataset_name_for_credential(SimpleNamespace(provider_account_id=TEAM))
 
 
 def _credential(allowed=None, synced=()):
@@ -72,18 +71,16 @@ def slack(monkeypatch):
         own=SimpleNamespace(id=uuid4(), name="notes"),
     )
 
-    async def post_ephemeral(credential, channel, user, payload, thread_ts=None):
+    async def post_ephemeral(host, credential, channel, user, payload, thread_ts=None):
         state.replies.append((channel, user, payload))
         state.threads.append(thread_ts)
 
+    monkeypatch.setattr(host, "get_by_team", AsyncMock(side_effect=lambda team: state.credential))
     monkeypatch.setattr(
-        mention, "get_by_team", AsyncMock(side_effect=lambda team: state.credential)
-    )
-    monkeypatch.setattr(
-        mention, "resolve_owner_user_id", AsyncMock(side_effect=lambda *args: state.owner)
+        host, "resolve_owner_user_id", AsyncMock(side_effect=lambda *args: state.owner)
     )
 
-    async def post_message(credential, channel, payload, thread_ts=None):
+    async def post_message(host, credential, channel, payload, thread_ts=None):
         state.posted.append((channel, thread_ts, payload))
 
     monkeypatch.setattr(mention, "post_ephemeral", post_ephemeral)
@@ -106,12 +103,12 @@ def slack(monkeypatch):
             "user": {"id": params["user"], "is_restricted": params["user"] in state.guests},
         }
     )
-    monkeypatch.setattr(membership, "access_token_for", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="tok"))
     monkeypatch.setattr(
         membership.slack_source_module, "build_slack_service", lambda token: guests_client
     )
     monkeypatch.setattr(
-        mention,
+        host,
         "get_authorized_existing_datasets",
         AsyncMock(side_effect=lambda *args: [state.workspace, state.own]),
     )
@@ -136,7 +133,7 @@ async def test_link_answers_the_sign_in_page_privately(slack):
     with patch(
         "cognee_connector_slack.cognee_host.handle_slack_link.require", return_value=callback
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("link"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("link"))
 
     ((channel, user, payload),) = slack.replies
     assert (channel, user) == ("C1", MEMBER)
@@ -147,7 +144,7 @@ async def test_link_answers_the_sign_in_page_privately(slack):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["", "help", "HELP"])
 async def test_a_bare_mention_or_help_explains_the_commands(slack, text):
-    await mention.handle_cognee_mention(TEAM, _mention(text))
+    await mention.handle_cognee_mention(HOST, TEAM, _mention(text))
 
     (reply,) = _texts(slack)
     assert "@cognee remember" in reply and "@cognee link" in reply
@@ -157,7 +154,7 @@ async def test_a_bare_mention_or_help_explains_the_commands(slack, text):
 async def test_a_member_who_never_linked_is_told_how(slack):
     slack.owner = None
     with patch.object(mention, "ask", AsyncMock()) as ask:
-        await mention.handle_cognee_mention(TEAM, _mention("why Neon?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("why Neon?"))
 
     assert _texts(slack) == [NOT_LINKED_MESSAGE]
     ask.assert_not_awaited()
@@ -167,20 +164,32 @@ async def test_a_member_who_never_linked_is_told_how(slack):
 async def test_a_channel_outside_the_allowlist_is_refused_but_a_direct_message_is_not(slack):
     slack.credential = _credential(allowed=["C9"])
     with patch.object(mention, "ask", AsyncMock()) as ask:
-        await mention.handle_cognee_mention(TEAM, _mention("why Neon?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("why Neon?"))
         assert _texts(slack) == [CHANNEL_NOT_ENABLED_MESSAGE]
 
         direct = {"type": "message", "channel_type": "im", "user": MEMBER, "channel": "D1"}
-        await mention.handle_cognee_mention(TEAM, direct | {"text": "why Neon?", "ts": "2.2"})
+        await mention.handle_cognee_mention(HOST, TEAM, direct | {"text": "why Neon?", "ts": "2.2"})
 
     ask.assert_awaited_once()
     assert ask.await_args.kwargs["question"] == "why Neon?"
 
 
 @pytest.mark.asyncio
+async def test_remember_in_a_channel_outside_the_allowlist_saves_nothing(slack):
+    """The allowlist limits every command but forget, unlink and status: a member cannot keep
+    notes from a channel the owner turned cognee off in."""
+    slack.credential = _credential(allowed=["C9"])
+    with patch.object(host, "remember_note", AsyncMock()) as save:
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("remember we chose Neon"))
+
+    assert _texts(slack) == [CHANNEL_NOT_ENABLED_MESSAGE]
+    save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_remember_with_text_saves_a_note_for_the_member(slack):
-    with patch.object(mention, "remember_note", AsyncMock()) as save:
-        await mention.handle_cognee_mention(TEAM, _mention("remember we chose Neon for v2"))
+    with patch.object(host, "remember_note", AsyncMock()) as save:
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("remember we chose Neon for v2"))
 
     save.assert_awaited_once()
     assert save.await_args.kwargs == {
@@ -199,13 +208,13 @@ async def test_remember_in_a_thread_saves_the_threads_first_message(slack):
     fake.add_channel("C1", "general")
     fake.post("1700000000.000100", "U0AUTHOR", "The launch moved to Friday.", channel="C1")
     with (
-        patch.object(mention.slack_source_module, "build_slack_service", lambda token: fake),
-        patch.object(mention, "access_token_for", AsyncMock(return_value="xoxb")),
+        patch.object(web_api.slack_source_module, "build_slack_service", lambda token: fake),
+        patch.object(host, "access_token_for", AsyncMock(return_value="xoxb")),
         patch.object(mention, "app_follows_channel", AsyncMock(return_value=True)),
-        patch.object(mention, "remember_message", AsyncMock()) as save,
+        patch.object(host, "remember_message", AsyncMock()) as save,
     ):
         await mention.handle_cognee_mention(
-            TEAM, _mention("remember", thread_ts="1700000000.000100", ts="1700000099.000100")
+            HOST, TEAM, _mention("remember", thread_ts="1700000000.000100", ts="1700000099.000100")
         )
 
     save.assert_awaited_once()
@@ -222,7 +231,7 @@ async def test_remember_in_a_thread_saves_the_threads_first_message(slack):
 @pytest.mark.asyncio
 async def test_a_workspace_that_is_not_connected_gets_no_answer(slack):
     slack.credential = None
-    await mention.handle_cognee_mention(TEAM, _mention("why Neon?"))
+    await mention.handle_cognee_mention(HOST, TEAM, _mention("why Neon?"))
     assert slack.replies == []
 
 
@@ -267,10 +276,10 @@ async def test_the_event_handler_answers_at_once_and_handles_mentions_and_direct
     started = []
     with (
         patch.object(events, "handle_cognee_mention", AsyncMock()) as handle,
-        patch.object(events, "register_background_task", side_effect=started.append),
-        patch.object(events, "forget_remembered_message", AsyncMock()),
+        patch.object(host, "register_background_task", side_effect=started.append),
+        patch.object(host, "forget_remembered_message", AsyncMock()),
     ):
-        assert await events.handle_slack_event(_envelope(event)) == {"ok": True}
+        assert await host.handle_slack_event(_envelope(event)) == {"ok": True}
         for task in started:
             await task
 
@@ -281,10 +290,10 @@ async def test_the_event_handler_answers_at_once_and_handles_mentions_and_direct
 async def test_a_failed_search_is_reported_instead_of_raised(slack):
     slack.credential = _credential(synced=["C1"])
     with (
-        patch.object(mention, "cognee_search", AsyncMock(side_effect=RuntimeError("boom"))),
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(side_effect=RuntimeError("boom"))),
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("why Neon?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("why Neon?"))
 
     assert _texts(slack)[-1] == mention.SEARCH_FAILED_MESSAGE
 
@@ -293,27 +302,25 @@ async def test_a_failed_search_is_reported_instead_of_raised(slack):
 async def test_a_connection_whose_owner_was_deleted_says_so(slack):
     from cognee.infrastructure.databases.exceptions import EntityNotFoundError
 
-    with patch.object(mention, "get_user", AsyncMock(side_effect=EntityNotFoundError("gone"))):
-        await mention.handle_cognee_mention(TEAM, _mention("why Neon?"))
+    with patch.object(host, "get_user", AsyncMock(side_effect=EntityNotFoundError("gone"))):
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("why Neon?"))
 
     assert _texts(slack)[-1] == mention.NOT_CONFIGURED_MESSAGE
 
 
 @pytest.mark.asyncio
 async def test_a_failed_save_is_reported_instead_of_raised(slack):
-    with patch.object(mention, "remember_note", AsyncMock(side_effect=RuntimeError("boom"))):
-        await mention.handle_cognee_mention(TEAM, _mention("remember we chose Neon"))
+    with patch.object(host, "remember_note", AsyncMock(side_effect=RuntimeError("boom"))):
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("remember we chose Neon"))
 
     assert _texts(slack)[-1] == mention.SAVE_FAILED_MESSAGE
 
 
 @pytest.mark.asyncio
 async def test_forget_in_a_thread_forgets_the_members_copy_of_its_first_message(slack):
-    with patch.object(
-        mention, "forget_my_remembered_message", AsyncMock(return_value=True)
-    ) as forget:
+    with patch.object(host, "forget_my_remembered_message", AsyncMock(return_value=True)) as forget:
         await mention.handle_cognee_mention(
-            TEAM, _mention("forget", thread_ts="1700000000.000100", ts="1700000099.000100")
+            HOST, TEAM, _mention("forget", thread_ts="1700000000.000100", ts="1700000099.000100")
         )
 
     forget.assert_awaited_once_with(
@@ -324,16 +331,16 @@ async def test_forget_in_a_thread_forgets_the_members_copy_of_its_first_message(
 
 @pytest.mark.asyncio
 async def test_forget_says_so_when_there_was_no_copy(slack):
-    with patch.object(mention, "forget_my_remembered_message", AsyncMock(return_value=False)):
-        await mention.handle_cognee_mention(TEAM, _mention("forget", thread_ts="1.1"))
+    with patch.object(host, "forget_my_remembered_message", AsyncMock(return_value=False)):
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("forget", thread_ts="1.1"))
 
     assert _texts(slack)[-1] == mention.NOTHING_TO_FORGET_MESSAGE
 
 
 @pytest.mark.asyncio
 async def test_forget_outside_a_thread_explains_where_to_use_it(slack):
-    with patch.object(mention, "forget_my_remembered_message", AsyncMock()) as forget:
-        await mention.handle_cognee_mention(TEAM, _mention("forget"))
+    with patch.object(host, "forget_my_remembered_message", AsyncMock()) as forget:
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("forget"))
 
     forget.assert_not_awaited()
     assert "thread" in _texts(slack)[-1] and "Forget this" in _texts(slack)[-1]
@@ -343,10 +350,8 @@ async def test_forget_outside_a_thread_explains_where_to_use_it(slack):
 async def test_forgetting_works_in_a_channel_outside_the_allowlist(slack):
     """The allowlist limits where Cognee is used; taking one's own copy back is never limited."""
     slack.credential = _credential(allowed=["C9"])
-    with patch.object(
-        mention, "forget_my_remembered_message", AsyncMock(return_value=True)
-    ) as forget:
-        await mention.handle_cognee_mention(TEAM, _mention("forget", thread_ts="1.1"))
+    with patch.object(host, "forget_my_remembered_message", AsyncMock(return_value=True)) as forget:
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("forget", thread_ts="1.1"))
 
     forget.assert_awaited_once()
 
@@ -354,10 +359,9 @@ async def test_forgetting_works_in_a_channel_outside_the_allowlist(slack):
 @pytest.mark.asyncio
 async def test_forget_in_a_direct_message_thread_forgets_a_note_made_there(slack):
     direct = {"type": "message", "channel_type": "im", "user": MEMBER, "channel": "D1"}
-    with patch.object(
-        mention, "forget_my_remembered_message", AsyncMock(return_value=True)
-    ) as forget:
+    with patch.object(host, "forget_my_remembered_message", AsyncMock(return_value=True)) as forget:
         await mention.handle_cognee_mention(
+            HOST,
             TEAM,
             direct | {"text": "forget", "thread_ts": "1700000000.000100", "ts": "1700000099.1"},
         )
@@ -377,13 +381,13 @@ def _synced_thread(author: str) -> FakeSlack:
 
 async def _forget_synced(slack, fake):
     with (
-        patch.object(mention.slack_source_module, "build_slack_service", lambda token: fake),
-        patch.object(mention, "access_token_for", AsyncMock(return_value="xoxb")),
-        patch.object(mention, "forget_my_remembered_message", AsyncMock(return_value=False)),
-        patch.object(mention, "exclude_message", AsyncMock(return_value=True)) as exclude,
+        patch.object(web_api.slack_source_module, "build_slack_service", lambda token: fake),
+        patch.object(host, "access_token_for", AsyncMock(return_value="xoxb")),
+        patch.object(host, "forget_my_remembered_message", AsyncMock(return_value=False)),
+        patch.object(host, "exclude_message", AsyncMock(return_value=True)) as exclude,
     ):
         await mention.handle_cognee_mention(
-            TEAM, _mention("forget", thread_ts="1700000000.000100", ts="1700000099.000100")
+            HOST, TEAM, _mention("forget", thread_ts="1700000000.000100", ts="1700000099.000100")
         )
     return exclude
 
@@ -428,11 +432,28 @@ async def test_another_member_cannot_take_someone_elses_message_out(slack):
 async def test_a_mention_in_a_thread_is_answered_in_that_thread(slack):
     """Reviewer C's F14: answered without ``thread_ts``, the reply lands in the channel
     view, so a member who wrote `@cognee forget` in a thread never sees "Forgotten"."""
-    with patch.object(mention, "forget_my_remembered_message", AsyncMock(return_value=True)):
-        await mention.handle_cognee_mention(TEAM, _mention("forget", thread_ts="1.1", ts="1.2"))
-        await mention.handle_cognee_mention(TEAM, _mention("help"))
+    with patch.object(host, "forget_my_remembered_message", AsyncMock(return_value=True)):
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("forget", thread_ts="1.1", ts="1.2")
+        )
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("help"))
 
     assert slack.threads == ["1.1", None], "in the thread, and in the channel outside one"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_slack_refuses_is_logged_but_a_fault_raises(monkeypatch):
+    """An ephemeral reply that does not arrive must not end the detached handler; a bug on
+    the way to Slack is not a refusal and raises."""
+    from cognee_connector_slack.source import SlackAPIError
+
+    connection = slack_connection(_credential())
+    monkeypatch.setattr(web_api, "_post", AsyncMock(side_effect=SlackAPIError("x", "fatal")))
+    await mention.post_ephemeral(HOST, connection, "C1", MEMBER, {"text": "hi"})
+
+    monkeypatch.setattr(web_api, "_post", AsyncMock(side_effect=TypeError("a bug")))
+    with pytest.raises(TypeError, match="a bug"):
+        await mention.post_ephemeral(HOST, connection, "C1", MEMBER, {"text": "hi"})
 
 
 @pytest.mark.asyncio
@@ -448,7 +469,7 @@ async def test_post_ephemeral_sends_the_thread_to_slack(monkeypatch):
         async def __aexit__(self, *exc):
             return False
 
-        async def json(self):
+        async def json(self, *, content_type="application/json"):
             return {"ok": True}
 
     class _Session:
@@ -462,10 +483,12 @@ async def test_post_ephemeral_sends_the_thread_to_slack(monkeypatch):
             sent.update(json)
             return _Response()
 
-    monkeypatch.setattr(mention, "client_session", lambda provider, **kwargs: _Session())
-    monkeypatch.setattr(mention, "access_token_for", AsyncMock(return_value="xoxb"))
+    monkeypatch.setattr(web_api, "client_session", lambda provider, **kwargs: _Session())
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="xoxb"))
 
-    await mention.post_ephemeral(_credential(), "C1", MEMBER, {"text": "hi"}, thread_ts="1.1")
+    await mention.post_ephemeral(
+        HOST, slack_connection(_credential()), "C1", MEMBER, {"text": "hi"}, thread_ts="1.1"
+    )
 
     assert sent == {
         "channel": "C1",
@@ -515,18 +538,16 @@ def test_a_reply_is_a_bold_title_over_one_line_and_progress_is_a_grey_line():
 async def test_unlink_ends_the_members_own_link(slack):
     with (
         patch.object(
-            mention,
+            host,
             "get_credential_by_account",
             AsyncMock(return_value=SimpleNamespace(status="active")),
         ),
-        patch.object(
-            mention, "revoke_credential_by_account", AsyncMock(return_value=True)
-        ) as revoke,
+        patch.object(host, "revoke_credential_by_account", AsyncMock(return_value=True)) as revoke,
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("unlink"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("unlink"))
 
     revoke.assert_awaited_once_with(
-        "slack_member", f"{TEAM}:{MEMBER}", revoked_by=mention.REVOKED_BY_OWNER
+        "slack_member", f"{TEAM}:{MEMBER}", revoked_by=host.REVOKED_BY_OWNER
     )
     assert _texts(slack)[-1] == mention.UNLINKED_MESSAGE
 
@@ -534,10 +555,10 @@ async def test_unlink_ends_the_members_own_link(slack):
 @pytest.mark.asyncio
 async def test_unlink_without_a_link_changes_nothing(slack):
     with (
-        patch.object(mention, "get_credential_by_account", AsyncMock(return_value=None)),
-        patch.object(mention, "revoke_credential_by_account", AsyncMock()) as revoke,
+        patch.object(host, "get_credential_by_account", AsyncMock(return_value=None)),
+        patch.object(host, "revoke_credential_by_account", AsyncMock()) as revoke,
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("unlink"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("unlink"))
 
     revoke.assert_not_awaited()
     assert _texts(slack)[-1] == mention.NOT_LINKED_TO_UNLINK_MESSAGE
@@ -552,10 +573,10 @@ async def test_the_workspace_dataset_is_searched_only_in_the_selected_channels_t
     belongs to, and from their own datasets whole."""
     slack.credential = _credential(synced=["C1", "G2", "C3"])
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _direct("when do we deploy?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _direct("when do we deploy?"))
 
     calls = [(c.kwargs["dataset_ids"], c.kwargs["node_name"]) for c in search.await_args_list]
     assert calls == [
@@ -577,10 +598,10 @@ async def test_when_slack_cannot_say_where_the_member_is_the_workspace_is_left_o
             "member_channels",
             AsyncMock(side_effect=SlackUnavailableError("users.conversations", "http_503")),
         ),
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _direct("when do we deploy?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _direct("when do we deploy?"))
 
     assert [c.kwargs["dataset_ids"] for c in search.await_args_list] == [[slack.own.id]]
     assert mention.MEMBERSHIP_UNKNOWN_MESSAGE in _texts(slack)
@@ -598,10 +619,10 @@ async def test_any_failure_to_learn_the_members_channels_leaves_the_workspace_ou
     slack.credential = _credential(synced=["C1"])
     with (
         patch.object(mention, "member_channels", AsyncMock(side_effect=RuntimeError("no token"))),
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _direct("when do we deploy?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _direct("when do we deploy?"))
 
     assert [c.kwargs["dataset_ids"] for c in search.await_args_list] == [[slack.own.id]]
     assert mention.MEMBERSHIP_UNKNOWN_MESSAGE in _texts(slack)
@@ -641,10 +662,12 @@ async def test_a_channel_question_is_answered_publicly_in_its_thread(slack, wher
     it, or in the thread it was asked in."""
     slack.credential = _credential(synced=["C1"])
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=_FOUND)),
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=_FOUND)),
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("why did we choose Neon?", **where))
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("why did we choose Neon?", **where)
+        )
 
     assert len(slack.posted) == 1, "one answer, posted to the channel"
     ((channel, thread_ts, answer),) = slack.posted
@@ -662,11 +685,13 @@ async def test_a_channel_answer_uses_this_channel_and_the_selected_public_channe
     slack.credential = _credential(synced=["C1", "G2", "C3", "G4"])
     slack.channels = {"C1", "G2", "G4"}
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
         patch.object(mention, "member_channels", AsyncMock(return_value={"G2"})) as membership,
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("when do we deploy?", channel="G4"))
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("when do we deploy?", channel="G4")
+        )
 
     assert _scopes(search) == [
         ([slack.workspace.id], ["slack:channel:C1", "slack:channel:C3", "slack:channel:G4"])
@@ -680,10 +705,12 @@ async def test_a_channel_answer_leaves_out_a_public_channel_that_is_not_selected
     one still answers from the selected public channels."""
     slack.credential = _credential(synced=["C3", "G2"])
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("when do we deploy?", channel="C1"))
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("when do we deploy?", channel="C1")
+        )
 
     assert _scopes(search) == [([slack.workspace.id], ["slack:channel:C3"])]
 
@@ -701,10 +728,12 @@ async def test_when_slack_cannot_describe_the_channels_only_this_channel_answers
     unknown = AsyncMock(side_effect=SlackUnavailableError("conversations.info", "http_503"))
     with (
         patch.object(membership, asking, unknown),
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("when do we deploy?", channel="C1"))
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("when do we deploy?", channel="C1")
+        )
 
     assert _scopes(search) == [([slack.workspace.id], ["slack:channel:C1"])]
     assert mention.PUBLIC_CHANNELS_UNKNOWN_MESSAGE in _texts(slack)
@@ -717,10 +746,12 @@ async def test_a_slack_connect_channel_is_answered_from_itself_alone(slack):
     slack.credential = _credential(synced=["C1", "C3"])
     slack.external = True
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("when do we deploy?", channel="C1"))
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("when do we deploy?", channel="C1")
+        )
 
     assert _scopes(search) == [([slack.workspace.id], ["slack:channel:C1"])]
     assert mention.PUBLIC_CHANNELS_UNKNOWN_MESSAGE not in _texts(slack)
@@ -739,11 +770,12 @@ async def test_a_channel_scoped_search_reads_only_what_one_channel_wrote(slack, 
     slack.credential = _credential(synced=["C1", "G2", "G4"])
     slack.channels = {"C1", "G2", "G4"}
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
         patch.object(mention, "member_channels", AsyncMock(return_value={"C1", "G4"})),
     ):
         await mention.handle_cognee_mention(
+            HOST,
             TEAM,
             _mention("who is buying Acme?", channel=channel)
             if channel
@@ -766,11 +798,11 @@ async def test_a_chunk_search_records_the_chunks_it_read_for_rating(slack):
     read = [SimpleNamespace(payload={"id": "chunk-1"}), SimpleNamespace(payload={"id": "chunk-2"})]
     found = [{"text_result": ["We chose Neon."], "objects_result": read}]
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=found)),
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
-        patch.object(mention, "record_answer", AsyncMock(return_value="qa-1")) as record,
+        patch.object(host, "cognee_search", AsyncMock(return_value=found)),
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "record_answer", AsyncMock(return_value="qa-1")) as record,
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("why did we choose Neon?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("why did we choose Neon?"))
 
     assert record.await_args.kwargs["used_graph_element_ids"] == {
         "node_ids": ["chunk-1", "chunk-2"],
@@ -785,10 +817,12 @@ async def test_a_channel_with_nothing_to_read_says_so_instead_of_nothing_found(s
     never reads the asker's own memory (swarm F15)."""
     slack.credential = _credential(synced=["G2"])
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("when do we deploy?", channel="C1"))
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("when do we deploy?", channel="C1")
+        )
 
     search.assert_not_awaited()
     assert slack.posted == []
@@ -810,13 +844,15 @@ async def test_a_guest_asking_in_a_channel_is_answered_from_that_channel_alone(
     client = SimpleNamespace(
         call=lambda method, **params: {"ok": True, "user": users[params["user"]]}
     )
-    monkeypatch.setattr(membership, "access_token_for", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="tok"))
     monkeypatch.setattr(membership.slack_source_module, "build_slack_service", lambda token: client)
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("when do we deploy?", channel="C1"))
+        await mention.handle_cognee_mention(
+            HOST, TEAM, _mention("when do we deploy?", channel="C1")
+        )
 
     assert _scopes(search) == [([slack.workspace.id], ["slack:channel:C1"])]
 
@@ -826,10 +862,10 @@ async def test_a_channel_question_nothing_answers_is_told_to_the_asker_alone(sla
     """A miss is not posted to the channel."""
     slack.credential = _credential(synced=["C1"])
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=[])),
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=[])),
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("what is the german capital?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("what is the german capital?"))
 
     assert slack.posted == []
     assert _texts(slack)[-1] == mention.NOTHING_FOUND_MESSAGE
@@ -841,10 +877,10 @@ async def test_an_answer_slack_does_not_take_is_told_to_the_asker(slack):
     slack.credential = _credential(synced=["C1"])
     with (
         patch.object(mention, "post_message", AsyncMock(side_effect=RuntimeError("ratelimited"))),
-        patch.object(mention, "cognee_search", AsyncMock(return_value=_FOUND)),
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=_FOUND)),
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _mention("why did we choose Neon?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("why did we choose Neon?"))
 
     assert _texts(slack)[-1] == mention.ANSWER_NOT_POSTED_MESSAGE
 
@@ -859,10 +895,10 @@ async def test_a_direct_message_is_answered_with_a_message_from_the_members_memo
     slack.credential = _credential(synced=["C1", "G2", "C3"])
     where = {"thread_ts": thread} if thread else {}
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=_FOUND)) as search,
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "cognee_search", AsyncMock(return_value=_FOUND)) as search,
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
     ):
-        await mention.handle_cognee_mention(TEAM, _direct("why did we choose Neon?") | where)
+        await mention.handle_cognee_mention(HOST, TEAM, _direct("why did we choose Neon?") | where)
 
     assert _scopes(search) == [([slack.workspace.id], ["slack:channel:C1"]), ([slack.own.id], None)]
     assert len(slack.posted) == 1, "one answer, posted in the direct message"
@@ -901,10 +937,12 @@ class _SlackApi:
 @pytest.mark.asyncio
 async def test_post_message_posts_in_the_thread_for_everyone(monkeypatch):
     api = _SlackApi({"ok": True})
-    monkeypatch.setattr(mention, "client_session", api)
-    monkeypatch.setattr(mention, "access_token_for", AsyncMock(return_value="xoxb"))
+    monkeypatch.setattr(web_api, "client_session", api)
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="xoxb"))
 
-    await mention.post_message(_credential(), "C1", {"text": "hi", "blocks": [{}]}, "1.1")
+    await mention.post_message(
+        HOST, slack_connection(_credential()), "C1", {"text": "hi", "blocks": [{}]}, "1.1"
+    )
 
     assert api.calls == [
         (
@@ -925,11 +963,11 @@ async def test_post_message_posts_in_the_thread_for_everyone(monkeypatch):
 @pytest.mark.asyncio
 async def test_post_message_raises_when_slack_refuses_it(monkeypatch):
     """The caller tells the asker; an answer Slack refused is never taken as posted."""
-    monkeypatch.setattr(mention, "client_session", _SlackApi({"ok": False, "error": "x"}))
-    monkeypatch.setattr(mention, "access_token_for", AsyncMock(return_value="xoxb"))
+    monkeypatch.setattr(web_api, "client_session", _SlackApi({"ok": False, "error": "x"}))
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="xoxb"))
 
     with pytest.raises(RuntimeError, match="chat.postMessage failed: x"):
-        await mention.post_message(_credential(), "C1", {"text": "hi"})
+        await mention.post_message(HOST, slack_connection(_credential()), "C1", {"text": "hi"})
 
 
 @pytest.mark.asyncio
@@ -938,10 +976,10 @@ async def test_a_posted_answer_does_not_unfold_its_sources(monkeypatch):
     preview of the whole message, three cards under a one-line answer. The sources stay
     links."""
     api = _SlackApi({"ok": True})
-    monkeypatch.setattr(mention, "client_session", api)
-    monkeypatch.setattr(mention, "access_token_for", AsyncMock(return_value="xoxb"))
+    monkeypatch.setattr(web_api, "client_session", api)
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="xoxb"))
 
-    await mention.post_message(_credential(), "C1", {"text": "hi"}, "1.1")
+    await mention.post_message(HOST, slack_connection(_credential()), "C1", {"text": "hi"}, "1.1")
 
     ((_, body, _),) = api.calls
     assert body["unfurl_links"] is False and body["unfurl_media"] is False
@@ -961,11 +999,11 @@ def _context_texts(answer: dict) -> list[str]:
 
 async def _answered(slack, event, record="qa-1"):
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=_FOUND)),
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
-        patch.object(mention, "record_answer", AsyncMock(return_value=record), create=True),
+        patch.object(host, "cognee_search", AsyncMock(return_value=_FOUND)),
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "record_answer", AsyncMock(return_value=record), create=True),
     ):
-        await mention.handle_cognee_mention(TEAM, event)
+        await mention.handle_cognee_mention(HOST, TEAM, event)
     ((_, _, answer),) = slack.posted
     return answer
 
@@ -1050,12 +1088,12 @@ async def test_a_direct_message_answer_is_recorded_without_its_text(slack):
     slack.credential = _credential(synced=["C1"])
     record = AsyncMock(return_value="qa-1")
     with (
-        patch.object(mention, "cognee_search", AsyncMock(return_value=_FOUND)),
-        patch.object(mention, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
-        patch.object(mention, "record_answer", record),
+        patch.object(host, "cognee_search", AsyncMock(return_value=_FOUND)),
+        patch.object(host, "get_user", AsyncMock(return_value=SimpleNamespace(id=OWNER_ID))),
+        patch.object(host, "record_answer", record),
     ):
-        await mention.handle_cognee_mention(TEAM, _direct("why did we choose Neon?"))
-        await mention.handle_cognee_mention(TEAM, _mention("why did we choose Neon?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _direct("why did we choose Neon?"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("why did we choose Neon?"))
 
     direct, channel = record.await_args_list
     assert (direct.kwargs["question"], direct.kwargs["answer"]) == ("", "")
@@ -1068,7 +1106,7 @@ async def test_a_direct_message_answer_is_recorded_without_its_text(slack):
 
 @pytest.mark.asyncio
 async def test_help_is_laid_out_in_groups_with_a_private_footer(slack):
-    await mention.handle_cognee_mention(TEAM, _mention("help"))
+    await mention.handle_cognee_mention(HOST, TEAM, _mention("help"))
 
     ((_, _, reply),) = slack.replies
     blocks = reply["blocks"]
@@ -1096,7 +1134,7 @@ async def test_status_is_answered_with_the_status_rows(slack):
     message = {"text": "cognee status", "blocks": [{"type": "section", "fields": []}]}
     answer = AsyncMock(return_value=message)
     with patch.object(mention, "status_message", answer):
-        await mention.handle_cognee_mention(TEAM, _mention("status", channel="C7"))
+        await mention.handle_cognee_mention(HOST, TEAM, _mention("status", channel="C7"))
 
     ((channel, user, reply),) = slack.replies
     assert (channel, user) == ("C7", MEMBER)
@@ -1118,7 +1156,7 @@ async def test_status_works_where_commands_are_off_and_in_a_direct_message(slack
     message = {"text": "cognee status", "blocks": [{"type": "section", "fields": []}]}
     answer = AsyncMock(return_value=message)
     with patch.object(mention, "status_message", answer):
-        await mention.handle_cognee_mention(TEAM, event)
+        await mention.handle_cognee_mention(HOST, TEAM, event)
 
     answer.assert_awaited_once()
     assert answer.await_args.kwargs["channel"] == channel
@@ -1139,7 +1177,12 @@ async def test_status_works_where_commands_are_off_and_in_a_direct_message(slack
 )
 async def test_a_channel_shared_beyond_this_workspace_counts_as_shared(monkeypatch, info, shared):
     client = SimpleNamespace(call=lambda method, **params: {"channel": {"id": "C1", **info}})
-    monkeypatch.setattr(membership, "access_token_for", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(host, "access_token_for", AsyncMock(return_value="tok"))
     monkeypatch.setattr(membership.slack_source_module, "build_slack_service", lambda token: client)
 
-    assert await membership.shared_with_other_organizations(_credential(), "C1") is shared
+    assert (
+        await membership.shared_with_other_organizations(
+            HOST, slack_connection(_credential()), "C1"
+        )
+        is shared
+    )

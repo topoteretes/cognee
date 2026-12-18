@@ -3,7 +3,10 @@
 Everything under ``cognee_host/`` may import cognee; it is installed with the
 ``cognee`` extra (``pip install "cognee-connector-slack[cognee]"``). The package
 ``__init__`` never imports this subpackage, and nothing here runs at import: a
-host calls :func:`register` and mounts what :func:`routers` lists.
+host calls :func:`register` and mounts what :func:`routers` lists. The Slack app
+itself is :mod:`cognee_connector_slack.app`, which imports no host; this subpackage
+is its ``SlackHost`` on cognee (:mod:`.host`) with the routes, the sync and the
+OAuth adapters.
 
 Copied from cognee.modules.integrations.slack.__init__ (cognee dev, 2026-11-12),
 whose import-time ``use_integration`` calls became the explicit :func:`register`;
