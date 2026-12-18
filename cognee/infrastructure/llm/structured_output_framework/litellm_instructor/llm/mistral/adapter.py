@@ -112,7 +112,11 @@ class MistralAdapter(GenericAPIAdapter):
             - BaseModel: An instance of BaseModel containing the structured response.
         """
         try:
-            merged_kwargs = {**self.llm_args, **kwargs}
+            merged_kwargs: dict[str, Any] = {**self.llm_args, **kwargs}
+            # Send LLM_ENDPOINT to LiteLLM; an api_base from llm_args or kwargs wins.
+            endpoint = self.endpoint.strip() if isinstance(self.endpoint, str) else self.endpoint
+            if endpoint and merged_kwargs.get("api_base") is None:
+                merged_kwargs["api_base"] = endpoint
             try:
                 async with llm_rate_limiter_context_manager():
                     # instructor validates the answer against response_model and returns
