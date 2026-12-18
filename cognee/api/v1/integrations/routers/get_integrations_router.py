@@ -662,7 +662,20 @@ def get_integrations_router():
     async def set_default_sync_policy(
         policy: SyncPolicy, user: User = Depends(get_authenticated_user)
     ) -> SyncPolicyDTO:
-        """Create or replace the caller's default sync policy. A pause is kept."""
+        """Create or replace the caller's default sync policy. A pause is kept.
+
+        ## Request Parameters
+        - **intervalMinutes** (int): How often the sync runs; the saved next_due_at is
+          recomputed from it. Must be a listed preset or a whole number of hours in the
+          allowed range (see intervalPresets and customHours in the response), else 400.
+        - **timezone** (str): IANA timezone name (for example Europe/Belgrade) in which the
+          weekdays and run slots are interpreted; a name absent from the tz database is
+          rejected with 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local weekdays the sync may run on, 0
+          (Monday) through 6 (Sunday); duplicates are dropped and the list is sorted. An
+          empty list or a day outside 0-6 returns 400, and a weekly interval takes exactly
+          one weekday. Defaults to (0, 1, 2, 3, 4, 5, 6).
+        """
         return _sync_policy_dto(await save_sync_policy(user, user.id, policy))
 
     @integrations_router.delete("/sync/policy", status_code=204)
@@ -1571,6 +1584,18 @@ def get_integrations_router():
 
         ## Query Parameters
         - **account_id** (str, optional): As for POST /{provider}/sync.
+
+        ## Request Parameters
+        - **intervalMinutes** (int): How often this connection syncs; the saved next_due_at
+          is recomputed from it. Must be a listed preset or a whole number of hours in the
+          allowed range (see intervalPresets and customHours in the response), else 400.
+        - **timezone** (str): IANA timezone name (for example Europe/Belgrade) in which the
+          weekdays and run slots are interpreted; a name absent from the tz database is
+          rejected with 400. Defaults to 'UTC'.
+        - **weekdays** (Tuple[int, Ellipsis]): Local weekdays this connection may sync on, 0
+          (Monday) through 6 (Sunday); duplicates are dropped and the list is sorted. An
+          empty list or a day outside 0-6 returns 400, and a weekly interval takes exactly
+          one weekday. Defaults to (0, 1, 2, 3, 4, 5, 6).
         """
         credential = await _connected_credential_or_404(
             user, _integration_or_404(provider), account_id
