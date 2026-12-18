@@ -66,8 +66,8 @@ in the order they appear. They were picked by pattern matching, so some are not 
 the verb "May"). Make a Timestamp for each one that is a real date or time; take its year
 from the text or from POSSIBLE_YEAR_CONTEXT.
 {% endif %}{% if year_context %}
-POSSIBLE_YEAR_CONTEXT, listed after the text you are given: four-digit numbers found earlier
-in this document, in the order they appear; the last one is closest to that text. Each comes
+POSSIBLE_YEAR_CONTEXT, listed after the text you are given: numbers from 1000 to 2999 found
+earlier in this document, in the order they appear; the last one is closest to that text. Each comes
 with the text around it. They were picked by pattern matching and may not be years at all,
 or may be years mentioned in passing. Read each snippet, decide which year (if any) is the
 time the text you are given is set in, and use it for dates in that text that state no year.

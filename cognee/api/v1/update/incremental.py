@@ -29,9 +29,10 @@ Flow (only runs from the update endpoint):
    hints are a function of the whole document in chunk order
    (``document_temporal_hints``), so they are recomputed for the old and the
    new text, fresh chunks get the new document's hints, and a surviving chunk
-   with a year-less date whose year context now lists other years — its date
-   may have come from a year the edit changed — is retired and re-extracted
-   like a fresh one (``needs_redating``). GLiNER never reads the hints,
+   whose dates may have come from a year the edit changed is retired and
+   re-extracted like a fresh one (``chunks_to_redate``): one with a stored
+   Timestamp in a year that left its context, or, after a year that entered
+   it, one with a month that could take that year. GLiNER never reads the hints,
    so under it nothing is re-dated.
 6. PUBLISH in one relational transaction: content location, hashes, size,
    token count, and the processed stamp flip together. A crash anywhere
@@ -46,7 +47,9 @@ update instead, and can tell a permanent misconfiguration from a first
 ingestion in the logs. Permission errors are NOT refusals: they propagate.
 """
 
+import asyncio
 import json
+from dataclasses import replace
 from enum import Enum
 from pathlib import PureWindowsPath
 from typing import Optional
@@ -96,9 +99,13 @@ from cognee.modules.data.methods.remove_unreferenced_files import remove_unrefer
 from cognee.modules.data.models import Data
 from cognee.modules.data.processing.document_types.Document import Document
 from cognee.modules.engine.utils.temporal_hints import (
+    RedatingChunk,
     TemporalHints,
+    chunks_to_redate,
+    context_year_changes,
+    document_language,
     document_temporal_hints,
-    needs_redating,
+    timestamp_years,
 )
 from cognee.modules.graph.methods.delete_chunks_incremental import (
     delete_chunks_incremental,
@@ -1154,21 +1161,73 @@ def _final_positions(plan: ChunkPlan, stored_chunks: list[dict]) -> dict[str, in
     return positions
 
 
-def _replan_temporal_hints(
+async def _plan_redating(
     plan: ChunkPlan, stored_chunks: list[dict]
 ) -> tuple[dict[int, TemporalHints], list[str]]:
     """Date hints for the new document, and the surviving chunks they re-date.
+
+    The hints are recomputed in a worker thread. Only surviving chunks whose
+    context years changed can be re-dated, so only their stored Timestamps are
+    read: they show which years a chunk actually used. ``chunks_to_redate`` decides.
+    Returns ``(new hints by final position, re-dated stored chunk ids)``.
+    """
+    new_hints, chunks, ids, language = await run_cpu_bound(
+        _replan_temporal_hints, plan, stored_chunks
+    )
+    to_read = [ids[i] for i, chunk in enumerate(chunks) if _context_years_changed(chunk)]
+    years = await _stored_timestamp_years(to_read)
+    chunks = [
+        replace(chunk, timestamp_years=years.get(ids.get(i), frozenset()))
+        for i, chunk in enumerate(chunks)
+    ]
+    redated = chunks_to_redate(chunks, language)
+    return new_hints, [ids[i] for i in sorted(redated)]
+
+
+async def _stored_timestamp_years(chunk_ids: list[str]) -> dict[str, frozenset[str]]:
+    """The years of each chunk's stored Timestamps, read through its ``contains`` edges."""
+    if not chunk_ids:
+        return {}
+    graph_engine = await get_graph_engine()
+    connections = await asyncio.gather(*(graph_engine.get_connections(i) for i in chunk_ids))
+    contained: dict[str, list[str]] = {}
+    for chunk_id, triples in zip(chunk_ids, connections):
+        for source, edge, target in triples:
+            source_id, target_id = edge_endpoints(source, edge, target)
+            if str(edge.get("relationship_name")) == "contains" and str(source_id) == chunk_id:
+                contained.setdefault(chunk_id, []).append(str(target_id))
+    # Connection triples may omit properties; read the contained nodes whole.
+    node_ids = sorted({node_id for ids in contained.values() for node_id in ids})
+    nodes = await graph_engine.get_nodes(node_ids) if node_ids else []
+    stamps = {str(n["id"]): n["timestamp_str"] for n in nodes if n.get("type") == "Timestamp"}
+    return {
+        chunk_id: timestamp_years([stamps[i] for i in ids if i in stamps])
+        for chunk_id, ids in contained.items()
+    }
+
+
+def _context_years_changed(chunk: RedatingChunk) -> bool:
+    """Whether a surviving chunk's context gained or lost a year in the edit."""
+    if chunk.old_hints is None:
+        return False
+    lost, added = context_year_changes(chunk.old_hints, chunk.new_hints)
+    return bool(lost or added)
+
+
+def _replan_temporal_hints(
+    plan: ChunkPlan, stored_chunks: list[dict]
+) -> tuple[dict[int, TemporalHints], list[RedatingChunk], dict[int, str], str | None]:
+    """Old and new date hints of every chunk, for ``_plan_redating`` to decide on.
 
     ``document_temporal_hints`` is a pure function of a document's chunk texts
     in order, so the hints every stored chunk was extracted with are
     recomputed from the stored text, never persisted. Running the same function
     over the new text gives, per final position, the hints a chunk needs now.
     A surviving chunk whose text is unchanged may have taken a year ("27 April"
-    in 1947) from text the edit changed; when ``needs_redating`` finds that the
-    years it could take changed, keeping its subgraph would keep the old date,
-    so it is reported for re-extraction. Edits to the text around those years
-    re-date nothing.
-    Returns ``(new hints by final position, re-dated stored chunk ids)``.
+    in 1947) from text the edit changed; comparing the two tells which years
+    entered or left its context.
+    Returns ``(new hints by final position, the chunks in final order, stored
+    chunk ids by place in that list, the new document's language)``.
     """
     old_order = sorted(stored_chunks, key=lambda node: int(node.get("chunk_index", -1)))
     old_hints = dict(
@@ -1187,14 +1246,20 @@ def _replan_temporal_hints(
             document_temporal_hints([placed[index] for index in sorted(placed)]),
         )
     )
-    redated = [
-        chunk_id
-        for chunk_id, index in positions.items()
-        if needs_redating(
-            old_hints.get(chunk_id, TemporalHints()), new_hints.get(index, TemporalHints())
+    order = sorted(placed)
+    id_at = {index: chunk_id for chunk_id, index in positions.items()}
+    chunks = [
+        RedatingChunk(
+            text=placed[index],
+            new_hints=new_hints.get(index, TemporalHints()),
+            old_hints=old_hints.get(id_at[index], TemporalHints()) if index in id_at else None,
         )
+        for index in order
     ]
-    return new_hints, redated
+    ids = {i: id_at[index] for i, index in enumerate(order) if index in id_at}
+    # The language the hints were found in: ``document_temporal_hints`` detects it the same way.
+    language = document_language(placed[order[0]]) if order else None
+    return new_hints, chunks, ids, language
 
 
 async def _write_and_publish(
@@ -1250,7 +1315,7 @@ async def _write_and_publish(
     # Only the LLM prompt reads the hints; GLiNER extracts a chunk the same
     # way whatever surrounds it, so there is nothing to re-date under it.
     if extractor == LLM_EXTRACTOR:
-        new_hints, redated_ids = await run_cpu_bound(_replan_temporal_hints, plan, stored_chunks)
+        new_hints, redated_ids = await _plan_redating(plan, stored_chunks)
     else:
         new_hints, redated_ids = {}, []
     redated = set(redated_ids)

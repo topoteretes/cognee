@@ -14,6 +14,8 @@ from cognee.modules.engine.utils.temporal_hints import (
     date_hints,
     document_language,
     document_temporal_hints,
+    is_relative_or_time,
+    names_a_month,
     normalize_absolute_date,
     remember_year_mentions,
     time_unit_snippets,
@@ -212,6 +214,14 @@ def test_a_quantity_is_listed_with_its_unit_so_the_model_can_reject_it():
     assert second[0].startswith('- 2300: "…The ridge rose 2300 feet.')
 
 
+def test_a_number_outside_the_year_range_is_not_listed():
+    _, second = _year_contexts(
+        ["Founded in 1805, the server now listens on port 8080. ", "In May it moved."]
+    )
+
+    assert [line[2:6] for line in second] == ["1805"]
+
+
 def test_old_year_context_survives_without_retaining_intervening_text():
     filler = "Ordinary text without a year. " * 100
     state = remember_year_mentions(DocumentHintState(), "The expedition began in 1947. ")
@@ -238,3 +248,25 @@ def test_only_the_last_five_years_before_a_chunk_are_listed(separator):
     _, second = _year_contexts([years + " ", "Then it stopped."])
 
     assert [line[2:6] for line in second] == ["1803", "1804", "1805", "1806", "1807"]
+
+
+@pytest.mark.parametrize(
+    ("hint", "language"),
+    [("April 11", "en"), ("in April", "en"), ("on 11/04", "en"), ("am 3. Mai", "de"),
+     ("3 апреля", "ru")],
+)  # fmt: skip
+def test_a_hint_with_a_month_in_the_documents_language_names_a_month(hint, language):
+    assert names_a_month(hint, language)
+
+
+@pytest.mark.parametrize("hint", ["sat by", "We", "now", "Two days later the", "1/2/3"])
+def test_junk_and_relative_hints_name_no_month(hint):
+    assert not names_a_month(hint, "en")
+
+
+def test_relative_and_clock_time_hints_are_told_apart_from_junk():
+    assert is_relative_or_time("Two days later the", "en")
+    assert is_relative_or_time("zwei Tage später", "de")
+    assert is_relative_or_time("at 14:30", "en")
+    assert not is_relative_or_time("sat by", "en")
+    assert not is_relative_or_time("We", "en")

@@ -3,7 +3,7 @@
 Each chunk gets two lists for the graph prompt, and the LLM does the dating:
 date hints, the chunk's date-like phrases as written ("27 April", "six weeks
 later"), in the document's language and never resolved; and year context, the
-last four-digit numbers earlier in the document with the text around them, so
+last years (numbers from 1000 to 2999) earlier in the document with the text around them, so
 a date without a year can take one that fits. Nothing here reads the clock, and
 the chunk text itself is never modified.
 
@@ -26,8 +26,9 @@ from cognee.tasks.translation.config import get_translation_config
 from cognee.tasks.translation.detect_language import detect_language
 from cognee.tasks.translation.exceptions import LanguageDetectionError
 
-# A four-digit number: a stated year, or a quantity that looks like one.
-_STATED_YEAR = re.compile(r"\b\d{4}\b")
+# A year: a four-digit number from 1000 to 2999, or a quantity that looks like one.
+# Ports, ids and token counts outside that range (8080, 4096) are not years.
+_STATED_YEAR = re.compile(r"\b[12]\d{3}\b")
 _SETTINGS = {
     "RETURN_AS_TIMEZONE_AWARE": True,
     "RETURN_TIME_AS_PERIOD": True,
@@ -56,8 +57,15 @@ _EXTRA_UNIT_WORDS = {
     + ("spring", "summer", "autumn", "winter"),
 }
 _UNIT_CONTEXT_WORDS = 4  # words kept on each side of a time-unit word
-_YEAR_MENTIONS = 5  # the last four-digit numbers before a chunk that its prompt shows
+_YEAR_MENTIONS = 5  # the last years (``_STATED_YEAR``) before a chunk that its prompt shows
 _SNIPPET_CHARS = 150  # text kept on each side of such a number
+# dateparser's locale keys for the month names, short forms and inflections included.
+_MONTH_KEYS = (
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+)  # fmt: skip
+_DAY_AND_MONTH = r"(?<![\d./])\d{1,2}[./]\d{1,2}(?![\d/])"  # 11/04, 11.04, 11.04.
+_CLOCK_TIME = re.compile(r"\b\d{1,2}:\d{2}\b")  # 14:30, 9:05
 
 
 @dataclass(frozen=True)
@@ -65,35 +73,122 @@ class TemporalHints:
     """A chunk's date material for the graph prompt.
 
     ``date_hints`` are the chunk's date-like phrases as written, never resolved;
-    ``year_context`` lists the last four-digit numbers earlier in the document, each
-    with the text around it. ``needs_redating`` compares two of them after an edit.
+    ``year_context`` lists the last years (1000 to 2999) earlier in the document, each
+    with the text around it. ``chunks_to_redate`` compares them after an edit.
     """
 
     date_hints: tuple[str, ...] = ()
     year_context: tuple[str, ...] = ()
 
 
-def needs_redating(old: TemporalHints, new: TemporalHints) -> bool:
-    """Whether a chunk whose text did not change must be extracted again after an edit.
+@dataclass(frozen=True)
+class RedatingChunk:
+    """One chunk of an edited document, in final order, as re-dating sees it.
 
-    Its own date hints differ only when the document's language changed, and that
-    always counts. Otherwise the edit can change its dates only through the years in
-    its year context, and only for a date that does not state its year; the text
-    around those years may change freely.
+    ``old_hints`` is None for a fresh chunk, which is extracted anyway.
+    ``timestamp_years`` are the years of a surviving chunk's stored Timestamps,
+    read only for chunks whose context years changed.
     """
-    if old.date_hints != new.date_hints:
-        return True
-    return _has_yearless_hint(new) and _context_years(old) != _context_years(new)
+
+    text: str
+    new_hints: TemporalHints
+    old_hints: TemporalHints | None = None
+    timestamp_years: frozenset[str] = frozenset()
 
 
-def _has_yearless_hint(hints: TemporalHints) -> bool:
-    """Whether a date hint lacks a four-digit year ("27 April", "two days later")."""
-    return any(not _STATED_YEAR.search(hint) for hint in hints.date_hints)
+def chunks_to_redate(chunks: list[RedatingChunk], language: str | None) -> set[int]:
+    """Positions of surviving chunks that must be extracted again after an edit.
+
+    A chunk whose own hints changed (the document's language changed) always is.
+    Otherwise only a changed year in its context can change its dates: one that
+    left counts if a stored Timestamp shows the chunk used it, one that entered if
+    the chunk has a date that could take it (see ``_reached_by_added_years``).
+    """
+    surviving = [i for i, chunk in enumerate(chunks) if chunk.old_hints is not None]
+    own_changed = {
+        i for i in surviving if chunks[i].old_hints.date_hints != chunks[i].new_hints.date_hints
+    }
+    return (
+        own_changed
+        | _dated_from_lost_years(chunks, surviving)
+        | _reached_by_added_years(chunks, language)
+    )
 
 
-def _context_years(hints: TemporalHints) -> tuple[str, ...]:
-    """The years of the chunk's year context in order, without the text around them."""
-    return tuple(_snippet_year(snippet) for snippet in hints.year_context)
+def timestamp_years(timestamp_strs: list[str]) -> frozenset[str]:
+    """The years of stored Timestamps ("1805-12-02", both ends of "1803/1815")."""
+    return frozenset(year for value in timestamp_strs for year in _STATED_YEAR.findall(value))
+
+
+def context_year_changes(old: TemporalHints, new: TemporalHints) -> tuple[set[str], set[str]]:
+    """The years that left and that entered a chunk's year context, text around them aside."""
+    old_years, new_years = _years_in_context(old), _years_in_context(new)
+    return old_years - new_years, new_years - old_years
+
+
+def _years_in_context(hints: TemporalHints) -> set[str]:
+    """The years of a chunk's year context, without the text around them."""
+    return {_snippet_year(snippet) for snippet in hints.year_context}
+
+
+def _dated_from_lost_years(chunks: list[RedatingChunk], surviving: list[int]) -> set[int]:
+    """Surviving chunks with a Timestamp in a year that left their context.
+
+    A chunk that states that year itself took it from its own text, which did not change.
+    """
+    redate = set()
+    for i in surviving:
+        lost, _added = context_year_changes(chunks[i].old_hints, chunks[i].new_hints)
+        used = (lost & chunks[i].timestamp_years) - set(_STATED_YEAR.findall(chunks[i].text))
+        if used:
+            redate.add(i)
+    return redate
+
+
+def _reached_by_added_years(chunks: list[RedatingChunk], language: str | None) -> set[int]:
+    """Surviving chunks whose dates a year that entered their context can change.
+
+    Without a usable language the chunks have no date hints, so nothing can take it.
+    """
+    if language is None:
+        return set()
+    added = set()
+    for chunk in chunks:
+        if chunk.old_hints is not None:
+            added |= context_year_changes(chunk.old_hints, chunk.new_hints)[1]
+    redate = set()
+    for year in added:
+        redate |= _walk_added_year(chunks, year, language)
+    return redate
+
+
+def _walk_added_year(chunks: list[RedatingChunk], year: str, language: str) -> set[int]:
+    """The surviving chunks after ``year``'s mention that it can date.
+
+    Walks the chunks whose context newly holds the year, in order. A month without
+    a year can take it; a relative date or a time can, once a month before it in the
+    walk changes (a fresh chunk's dates change anyway). The walk ends at the first
+    chunk that states a year, which its dates and the later chunks' take instead, and
+    after the first surviving chunk with a Timestamp: a year was available there, so
+    later chunks date from it, not from this one.
+    """
+    redate, month_before = set(), False
+    for i, chunk in enumerate(chunks):
+        if year not in _years_in_context(chunk.new_hints):
+            continue
+        if chunk.old_hints is not None and year in _years_in_context(chunk.old_hints):
+            continue
+        if _STATED_YEAR.search(chunk.text):
+            break  # its dates take its own year, and so do the chunks after it
+        hints = [hint for hint in chunk.new_hints.date_hints if not _STATED_YEAR.search(hint)]
+        names_month = any(names_a_month(hint, language) for hint in hints)
+        relative = any(is_relative_or_time(hint, language) for hint in hints)
+        if chunk.old_hints is not None and (names_month or (month_before and relative)):
+            redate.add(i)
+        month_before = month_before or names_month
+        if chunk.old_hints is not None and chunk.timestamp_years:
+            break
+    return redate
 
 
 @dataclass(frozen=True)
@@ -187,6 +282,33 @@ def _time_unit_pattern(language: str) -> re.Pattern:
     return re.compile("|".join(parts) or r"(?!)", re.IGNORECASE)
 
 
+def names_a_month(hint: str, language: str) -> bool:
+    """Whether a date hint names a month, with or without a day: "April 11", "11/04".
+
+    Such a date can take its year from the year context. Junk the date search
+    returns ("sat by", "We") names none.
+    """
+    return _month_pattern(language).search(hint) is not None
+
+
+def is_relative_or_time(hint: str, language: str) -> bool:
+    """Whether a date hint is relative ("two days later") or a clock time ("14:30")."""
+    return bool(_time_unit_pattern(language).search(hint) or _CLOCK_TIME.search(hint))
+
+
+@functools.cache
+def _month_pattern(language: str) -> re.Pattern:
+    """The month names of ``language`` in dateparser's data, or a numeric day and month.
+
+    Case-insensitive, so the verb "may" passes too: it costs at most one re-extraction.
+    """
+    info = default_loader.get_locale(language).info
+    names = {name for key in _MONTH_KEYS for name in info.get(key, [])}
+    alternatives = "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+    parts = [rf"\b(?:{alternatives})\b"] if alternatives else []
+    return re.compile("|".join([*parts, _DAY_AND_MONTH]), re.IGNORECASE)
+
+
 def year_context(state: DocumentHintState, text: str) -> tuple[str, ...]:
     """The remembered year mentions before the chunk ``text``, each with its snippet.
 
@@ -210,7 +332,7 @@ def _snippet_year(snippet: str) -> str:
 def remember_year_mentions(state: DocumentHintState, text: str) -> DocumentHintState:
     """Scan the new chunk and retain only the recent year context it adds."""
     surrounding = state.tail + text
-    # A four-digit number can start up to three characters before the boundary.
+    # A year can start up to three characters before the boundary.
     scan_from = max(0, len(state.tail) - 3)
     mentions = deque(state.pending, maxlen=_YEAR_MENTIONS)
     mentions.extend(match.start() for match in _STATED_YEAR.finditer(surrounding, scan_from))
