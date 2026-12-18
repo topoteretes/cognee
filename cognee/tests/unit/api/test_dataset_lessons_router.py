@@ -344,3 +344,43 @@ def test_health_advertises_the_lesson_routes(monkeypatch):
 
     assert response.status_code == 200
     assert "coding_lessons_v1" in response.json()["capabilities"]
+
+
+@pytest.mark.parametrize(
+    "env, distillation, auto_feedback",
+    [
+        ({}, "default", True),
+        ({"DISTILLATION_MODE": "coding"}, "coding", True),
+        ({"DISTILLATION_MODE": "coding", "AUTO_FEEDBACK": "false"}, "coding", False),
+        ({"CACHING": "false"}, "default", False),
+    ],
+)
+def test_health_reports_the_server_modes(monkeypatch, env, distillation, auto_feedback):
+    from cognee.api.v1.health import HealthStatus, health_checker
+    from cognee.api.v1.health.routers.get_health_router import get_health_router
+    from cognee.modules.improve.config import get_improve_config
+
+    async def healthy(detailed):
+        return SimpleNamespace(status=HealthStatus.HEALTHY, version="test")
+
+    monkeypatch.setattr(health_checker, "get_health_status", healthy)
+    monkeypatch.delenv("DISTILLATION_MODE", raising=False)
+    monkeypatch.setenv("AUTO_FEEDBACK", "true")
+    monkeypatch.setenv("CACHING", "true")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    get_improve_config.cache_clear()  # the mode is read from the cached config
+    app = FastAPI()
+    app.include_router(get_health_router(), prefix="/health")
+
+    try:
+        with TestClient(app) as health_client:
+            response = health_client.get("/health")
+    finally:
+        get_improve_config.cache_clear()
+
+    assert response.status_code == 200
+    assert response.json()["modes"] == {
+        "distillation": distillation,
+        "auto_feedback": auto_feedback,
+    }
