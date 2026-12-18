@@ -10,6 +10,23 @@ Formats:
 - ``json``    — full-fidelity nodes/edges JSON
 - ``graphml`` — Gephi/yEd/NetworkX interop
 - ``cypher`` — MERGE script loadable into any Neo4j-compatible database
+
+``cognee.export()`` calls :func:`export_dataset`. The ``cogx`` archive is the
+format for backup/restore and for moving memory between Cognee instances.
+``cognee.push()`` uploads it to Cognee Cloud, and ``cognee.remember(COGXArchiveSource(path))``
+or the ``/v1/remember`` archive upload imports it. Restores default to preserve mode,
+which rebuilds the exported graph from the archive's records and raw nodes without
+calling an LLM.
+
+Each exported entity, chunk and fact carries an OMP header. The header states its
+origin and, where the source data records them, its evidence chunks (entities and
+facts), the confidence from conflict review (facts), its contributors and the
+accountable user. These values come from graph properties, the edge evidence
+records and the relational user table. The manifest records the embedding model, the source
+store's data-migration revision (the import re-stamps to it when it is behind
+the target's stamp) and :data:`COGX_EXPORT_COVERAGE`. That coverage map tells
+an importer which header fields this exporter can state, so an absent field
+reads as "not stated" rather than as a negative.
 """
 
 import json
@@ -523,17 +540,28 @@ async def export_dataset(
 ) -> ExportResult | GraphSnapshot:
     """Export an authorized dataset's graph. Requires read permission.
 
+    The dataset is resolved by name or id with read access checks for ``user``
+    (the default user when None). The graph is read inside the dataset's database
+    context, so with backend access control on it comes from that dataset's own
+    graph database.
+
     ``include_permissions`` (cogx only): additionally write the dataset's
     social layer — owner and ACL grants WITH user credentials — into
     ``permissions.json`` so a cognee-to-cognee restore recreates functional
     accounts and grants. The archive then contains password hashes: treat it
-    as a secret.
+    as a secret. Importing such an archive requires a superuser importer.
 
     ``format="pydantic"`` returns a :class:`GraphSnapshot` (typed DataPoint
     instances, in memory; pass ``destination`` to also persist it as JSON).
     All other formats write a file and return an :class:`ExportResult`.
+    Without ``destination``, ``cogx`` writes the ``<dataset>_cogx`` directory and
+    the file formats write ``<dataset>_export.<ext>``, both in the working directory.
     ``link_relations`` (pydantic only) re-attaches edges as object references
     on declared relation fields, e.g. ``entity.is_a``.
+
+    Raises:
+        ValueError: ``format`` is not one of :data:`EXPORT_FORMATS`.
+        DatasetNotFoundError: the dataset does not exist or ``user`` cannot read it.
     """
     if format not in EXPORT_FORMATS:
         raise ValueError(f"Unknown export format {format!r}. Expected one of {EXPORT_FORMATS}.")
