@@ -10,6 +10,12 @@ The parser is tolerant of key-name variations across Letta versions
 (``core_memory``/``blocks``/``memory_blocks``, ``messages``/``in_context_messages``,
 ``archival_memory``/``passages``). Message content may be a string or a list of
 typed parts; only text parts are imported.
+
+Passing a :class:`LettaSource` to ``cognee.remember()`` imports a Letta agent's memory into a
+Cognee dataset. Every record becomes a text data item. In the default ``"re-derive"`` mode,
+Cognee's own extraction then builds the graph from it, so the agent's core memory,
+conversation history and archival passages become searchable next to the rest of the dataset. Letta files carry no extracted entities
+or facts, so there is no source graph to preserve.
 """
 
 import json
@@ -70,6 +76,49 @@ def _message_text(message: dict[str, Any]) -> str:
 
 
 class LettaSource(MemorySource):
+    """Import the memory of one or more Letta agents with ``cognee.remember()``.
+
+    Example::
+
+        await cognee.remember(LettaSource("assistant.af"), dataset_name="support_agent")
+
+    Each agent in the ``agents`` list is imported. A file without that list is read as a
+    single agent serialized at the top level. An agent without its own blocks receives the
+    blocks from the top-level ``blocks`` list that it references through ``block_ids`` or
+    ``core_memory_block_ids``.
+
+    The import loader turns each record into a data item:
+
+    - a core memory block becomes the text ``"<label>:\\n<value>"``, labelled with its label;
+    - the message history becomes a transcript of ``role [timestamp]: text`` lines,
+      ordered by timestamp. System and tool messages are left out;
+    - each archival passage becomes a document, and its ``created_at`` is kept as
+      ``external_created_at`` metadata.
+
+    Empty blocks, messages and passages are skipped. Every record carries the agent name
+    as ``scope.agent_id`` in its external metadata. Imported items go to the node set
+    ``import:letta`` unless the caller passes another ``node_set``.
+
+    Each record has a stable external id: the Letta ``id`` when present, otherwise one
+    built from the agent name (``<agent>:block:<label>``, ``<agent>:messages``,
+    ``<agent>:passage:<index>``). The loader derives the ``data_id`` from it, so
+    importing the same file again does not duplicate data.
+
+    Args:
+        data: Path to an agent file, or an already-parsed agent file as a dict. Paths are
+            read through ``read_export_file``, so ``COGNEE_ALLOWED_LOCAL_FILE_ROOTS``
+            restricts them when it is set.
+        mode: Import fidelity mode (see :class:`MemorySource`). ``"re-derive"`` (default)
+            and ``"hybrid"`` both run add and cognify on the imported text, because a
+            Letta file has no source graph. ``"preserve"`` stores the text with ``add()``
+            only, with no LLM calls; run ``cognify()`` on the dataset later to build
+            the graph.
+
+    Raises:
+        ValueError: From ``records()`` when the file does not contain a JSON object, and
+            from the constructor for an unknown ``mode``.
+    """
+
     source_system = "letta"
 
     def __init__(self, data: str | Path | dict[str, Any], mode: str = "re-derive"):
