@@ -4,12 +4,21 @@ Reads a Mem0 export and yields COGX memory records. Accepts the shapes
 produced by the Mem0 platform export API and by the OSS ``get_all()`` call:
 
 - a plain JSON list of memory objects
-- ``{"results": [...]}`` / ``{"memories": [...]}`` wrappers
+- ``{"results": [...]}`` / ``{"memories": [...]}`` / ``{"items": [...]}`` wrappers
 - already-parsed Python lists/dicts (for live-API integration: fetch with the
   ``mem0ai`` client yourself and pass the response in)
 
 Each memory becomes a :class:`COGXMemory` with scope taken from
 ``user_id``/``agent_id``/``run_id`` and timestamps preserved.
+
+Pass the source to ``cognee.remember()`` to import a Mem0 export into a Cognee dataset;
+the migration loader handles the rest. Each memory is stored as one text data item.
+Its categories are appended to the text, and its Mem0 id, scope, timestamps and
+``metadata`` are kept as the item's external metadata. The data id is derived from
+the Mem0 id, so importing the same export into the same dataset again does not
+duplicate items. The Mem0
+origin also travels with the chunks cognified from each memory, so a later
+``cognee.export(format="cogx")`` still attributes them to the Mem0 memory.
 """
 
 import json
@@ -24,6 +33,27 @@ _CONTENT_KEYS = ("memory", "text", "data", "content")
 
 
 class Mem0Source(MemorySource):
+    """Memory source for a Mem0 export file or an already-fetched Mem0 API response.
+
+    This source yields only memory records, with no entities or facts. With the
+    default ``"re-derive"`` mode (and with ``"hybrid"``), Cognee runs cognify on the
+    memories to build its own graph. With ``"preserve"``, the memories are stored as
+    data items without cognify, so no LLM extraction runs.
+
+    Args:
+        data: Path to a JSON export file, or the parsed list/dict itself. Paths are
+            read through ``read_export_file`` and so follow
+            ``COGNEE_ALLOWED_LOCAL_FILE_ROOTS`` when that allowlist is set.
+        mode: Import fidelity mode; see :class:`MemorySource`.
+
+    Raises:
+        ValueError: From ``records()`` when the data is neither a list nor a dict
+            with a ``results``, ``memories`` or ``items`` list. Items that are not
+            dicts are skipped. So are items whose content is missing or empty; the
+            content is the first string among ``memory``/``text``/``data``/``content``.
+            A memory without an ``id`` gets ``mem0-<index>``.
+    """
+
     source_system = "mem0"
 
     def __init__(self, data: str | Path | list[Any] | dict[str, Any], mode: str = "re-derive"):
