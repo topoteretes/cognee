@@ -90,3 +90,7 @@ Session feedback analysis may refine the query or update feedback/guidance, but 
 not skip retrieval or replace the answer with its acknowledgement. Both session search
 modes record the generated answer and its evidence. The default completion prompt says
 when no relevant memory was found and does not claim that the input was saved.
+
+### Skill exclusion in graph completion
+
+Graph completion excludes Cognee’s procedural `Skill` class from vector collection discovery and graph nodes whose stored type is `Skill`, so seeded guides do not become evidence about user data. Vector discovery compares the actual class. Persisted graph types contain only the unqualified name, so a custom `DataPoint` also named `Skill` is excluded from the graph projection too; use a distinct model name for user knowledge. Explicit skill retrieval remains available.
