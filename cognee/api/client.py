@@ -163,8 +163,8 @@ async def lifespan(app: FastAPI):
     from cognee.modules.improve import get_improve_config
 
     get_improve_config()
-    # Same for RECALL_WARMUP_*: the recall route answers a ValueError with a 422
-    # for an invalid scope, which would blame the caller for the server's config.
+    # Same for RECALL_WARMUP_*: a bad value would otherwise fail every recall
+    # with the generic 409 instead of naming the setting.
     from cognee.modules.recall.config import get_recall_config
 
     get_recall_config()
