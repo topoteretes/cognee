@@ -54,7 +54,7 @@ async def test_update_forget_and_reremember_keep_all_stores_consistent(clean_env
     assert "farquhar" in await _chunk_search_text("Who chairs the Meridian Kite Club?")
 
     # --- update document A: the old fact must disappear, the new one appear ----
-    doc_a = await _row_containing(dataset_id, default_user, "meridian kite club")
+    doc_a = await _support.row_containing(dataset_id, default_user, "meridian kite club")
     await cognee.update(data_id=doc_a.id, data=DOC_A_V2, dataset_id=dataset_id, user=default_user)
 
     after_update = await _support.snapshot_dataset(dataset_id, default_user)
@@ -70,7 +70,7 @@ async def test_update_forget_and_reremember_keep_all_stores_consistent(clean_env
     )
 
     # --- forget one document -----------------------------------------------------
-    doc_b = await _row_containing(dataset_id, default_user, "bramblefield")
+    doc_b = await _support.row_containing(dataset_id, default_user, "bramblefield")
     await cognee.forget(data_id=doc_b.id, dataset_id=dataset_id, user=default_user)
 
     after_forget = await _support.snapshot_dataset(dataset_id, default_user)
@@ -111,13 +111,3 @@ async def test_update_forget_and_reremember_keep_all_stores_consistent(clean_env
     assert "pippin" not in await _chunk_search_text(
         "Which apple does Bramblefield Orchard grow?"
     ), "content from before forget(everything) resurfaced"
-
-
-async def _row_containing(dataset_id, user, needle: str):
-    """The single ``Data`` row whose stored text contains ``needle`` (lowercase)."""
-    rows = await cognee.datasets.list_data(dataset_id, user)
-    matches = [r for r in rows if needle in _support.stored_text(r)]
-    assert len(matches) == 1, (
-        f"expected exactly one data row containing {needle!r}, found {len(matches)} of {len(rows)}"
-    )
-    return matches[0]
