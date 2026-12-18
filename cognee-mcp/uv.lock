@@ -877,7 +877,7 @@ wheels = [
 
 [[package]]
 name = "cognee"
-version = "1.6.16"
+version = "1.6.17"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -941,9 +941,9 @@ dependencies = [
     { name = "uvicorn" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f8/ff/c008b9ebb6e6b093089f3a312b277b6964b9ec1eaadf183f939ffa224893/cognee-1.6.16.tar.gz", hash = "sha256:7d1651283024f0aba72bc8d307693b9e70aa5058a6ec55864f02052c8f913c7c", size = 41934218, upload-time = "2026-12-17T23:29:04.061Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/3b/e15dbb01a6c180e95bd097e3f66f6ea608b94330701f619d8a15eaf5de55/cognee-1.6.17.tar.gz", hash = "sha256:9fb9b2efb66ab463a89c56d0228f265533156985fb1eb9b8f94b9c3bb46abf20", size = 42065017, upload-time = "2026-12-18T17:16:28.192Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bb/e9/1a9a78c65e48c45bf94d562844a61c0079b60619f90995fb49d79ceb64ec/cognee-1.6.16-py3-none-any.whl", hash = "sha256:17868f8e549858ef0423402bf0ecd0e3673838a9d214769a375a30c0943354c6", size = 25778561, upload-time = "2026-12-17T23:29:00.196Z" },
+    { url = "https://files.pythonhosted.org/packages/54/b2/f4e345334ec2a7a15a94c8a6af90bd39fbbb336f7221909de318cac38e29/cognee-1.6.17-py3-none-any.whl", hash = "sha256:c86648b9a5a1a22e4aba27dfd345015c2baad2f0577b658d400dff62ec2ba983", size = 25946104, upload-time = "2026-12-18T17:16:23.312Z" },
 ]
 
 [package.optional-dependencies]
@@ -962,7 +962,7 @@ postgres-binary = [
 
 [[package]]
 name = "cognee-mcp"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
@@ -998,7 +998,7 @@ postgres-binary = [
 [package.metadata]
 requires-dist = [
     { name = "certifi", specifier = ">=2026.10.19" },
-    { name = "cognee", extras = ["postgres-binary", "docs", "neo4j"], specifier = "==1.6.16" },
+    { name = "cognee", extras = ["postgres-binary", "docs", "neo4j"], specifier = "==1.6.17" },
     { name = "dateparser", specifier = ">=1.2,<2" },
     { name = "fastmcp", specifier = ">=4.0.0,<5.0.0" },
     { name = "httpx", specifier = ">=0.27.0,<1.0.0" },
