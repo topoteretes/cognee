@@ -51,6 +51,12 @@ jest.mock("@/ui/elements/UpgradeBanner", () => ({
   default: () => <div data-testid="upgrade-banner" />,
 }));
 
+// The conversation tests check answer text, not Markdown formatting.
+jest.mock("react-markdown", () => ({
+  __esModule: true,
+  default: ({ children }: { children: string }) => <>{children}</>,
+}));
+
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { clearHistoryCache, readHistoryCache } from "@/modules/searchHistory/historyCache";
 import { clearSearchState } from "@/modules/searchHistory/conversationStore";
@@ -105,6 +111,20 @@ async function settle(): Promise<void> {
 }
 
 describe("SearchPage", () => {
+  const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+
+  beforeAll(() => {
+    Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: jest.fn() });
+  });
+
+  afterAll(() => {
+    if (scrollIntoView) {
+      Object.defineProperty(Element.prototype, "scrollIntoView", scrollIntoView);
+    } else {
+      Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    }
+  });
+
   beforeEach(() => {
     mockUseCogniInstance.mockReturnValue({
       cogniInstance: { fetch: jest.fn(), instanceId: "instance-1" },
@@ -552,6 +572,25 @@ describe("SearchPage", () => {
     expect(within(sidebar()).queryByText("New conversation")).not.toBeInTheDocument();
   });
 
+  it("starts a fresh conversation without reopening history", async () => {
+    render(<SearchPage />);
+    fireEvent.click(await within(sidebar()).findByText(QUESTION));
+    await screen.findByTestId("assistant-message");
+
+    fireEvent.click(screen.getByTitle("Close sidebar"));
+    expect(screen.queryByText("History")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
+
+    expect(screen.getByText(EMPTY_STATE)).toBeInTheDocument();
+    expect(screen.queryByTestId("assistant-message")).not.toBeInTheDocument();
+    expect(screen.queryByText("History")).not.toBeInTheDocument();
+    expect(mockRecallKnowledge).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTitle("Open history"));
+    expect(within(sidebar()).getByText(QUESTION)).toBeInTheDocument();
+    expect(within(sidebar()).queryByText("New conversation")).not.toBeInTheDocument();
+  });
+
   // ── CLO-845: a streamed answer is painted as it arrives ──
 
   it("streams the answer into the bubble before the payload lands", async () => {
@@ -709,7 +748,7 @@ describe("SearchPage", () => {
       pick("Code");
       sendCode("retry");
 
-      // jest.setup stubs react-markdown, so this is the markdown as written;
+      // This suite stubs react-markdown, so this is the markdown as written;
       // what it is made of is pinned down in codeSearch.test.ts.
       const answer = await screen.findByTestId("assistant-message");
       expect(answer).toHaveTextContent("1 match for `retry`");
