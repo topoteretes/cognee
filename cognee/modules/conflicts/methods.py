@@ -378,10 +378,12 @@ async def retire_forgotten_decisions(dataset, user: User) -> set[str]:
     Run after a document is deleted, inside the dataset's lock and database context;
     ``update()``'s chunk-level path runs it once the edit is written instead (see
     ``retire_decisions_after_edit``). A conflict is retired when its subject entity is
-    gone, is no longer an entity, or has left the dataset; when it named at least two
-    values and fewer than two of them remain; or, for a user decision, when none of the facts
-    it stands on exists. A fact supported by several documents stays in the graph
-    until the last of them is deleted, so its conflict stays until then too. The check
+    gone, is no longer an entity, or has left the dataset; when a conflict that is not a
+    user decision named at least two values and fewer than two of them remain; or, for a
+    user decision, when none of the facts it stands on exists (a user explanation covering
+    several facts holds while any one of them remains, even if another value is gone).
+    A fact supported by several documents stays in the graph until the last of them is
+    deleted, so its conflict stays until then too. The check
     reads what the graph holds now rather than what one delete removed, so a retried
     delete still finds it. The full fact read runs only when a user decision must be
     checked or a conflict is being retired; otherwise only the conflicts' subject and
@@ -421,7 +423,13 @@ async def retire_forgotten_decisions(dataset, user: User) -> set[str]:
             unsupported.add(conflict_id)
             continue
         values = conflict["values"]
-        if len(values) >= 2 and sum(_present(value) for value in values) < 2:
+        # A user decision stands on its facts (checked below), not on two values
+        # remaining: an explanation holds while any fact it covers exists.
+        if (
+            conflict.get("resolution_source") != "user"
+            and len(values) >= 2
+            and sum(_present(value) for value in values) < 2
+        ):
             unsupported.add(conflict_id)
     decisions = {
         conflict_id: conflict

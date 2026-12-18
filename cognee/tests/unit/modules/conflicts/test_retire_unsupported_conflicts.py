@@ -31,14 +31,14 @@ def _entity(node_id):
     return {"id": node_id, "type": "Entity", "name": node_id}
 
 
-async def _run(existing_nodes, props=None):
+async def _run(existing_nodes, props=None, facts=None):
     dataset, user = SimpleNamespace(id=DATASET_ID), SimpleNamespace(id=uuid4())
     graph = SimpleNamespace(
         get_filtered_graph_data=AsyncMock(
             return_value=([(CONFLICT, props or _conflict_props())], [])
         )
     )
-    read_facts = AsyncMock(return_value=SimpleNamespace(facts={}))
+    read_facts = AsyncMock(return_value=SimpleNamespace(facts=facts or {}))
     write = AsyncMock()
     with (
         patch.object(methods, "get_graph_engine", AsyncMock(return_value=graph)),
@@ -62,6 +62,19 @@ async def test_conflict_retired_when_subject_is_gone():
 async def test_conflict_retired_when_fewer_than_two_values_remain():
     retired, _, _ = await _run([_entity(SUBJECT), _entity(ALICE)])
     assert retired == {CONFLICT}
+
+
+@pytest.mark.asyncio
+async def test_user_explanation_kept_while_a_covered_fact_remains():
+    # Alice's value node is gone, but Bob's covered fact stands, so the
+    # explanation holds: the two-value rule does not apply to user decisions.
+    bob_fact = str(uuid4())
+    props = _conflict_props(resolution_source="user", kept_fact_ids=[str(uuid4()), bob_fact])
+    retired, _, write = await _run(
+        [_entity(SUBJECT), _entity(BOB)], props=props, facts={bob_fact: {}}
+    )
+    assert retired == set()
+    write.assert_not_awaited()
 
 
 @pytest.mark.asyncio
