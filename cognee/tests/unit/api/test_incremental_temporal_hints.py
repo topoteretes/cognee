@@ -21,12 +21,19 @@ from cognee.modules.chunking.TextChunker import TextChunker
 from cognee.modules.data.processing.document_types.TextDocument import TextDocument
 
 incremental = importlib.import_module("cognee.api.v1.update.incremental")
+temporal_hints = importlib.import_module("cognee.modules.engine.utils.temporal_hints")
 
 VISIT_1947 = "The visit began on 23 March 1947. "
 VISIT_1948 = "The visit began on 23 March 1948. "
 RETURN = "On 27 April, they returned."
 RETURN_EDITED = "On 27 April, they finally returned."
 UNDATED = "The museum has three floors. "
+# Over 150 characters with no year: the snippet around a year never reaches past it,
+# so an edit beyond it leaves the year context of later chunks unchanged.
+FILLER = (
+    "The guide showed them the halls one by one, the old maps and the long gallery of "
+    "portraits, and then the garden behind the house where the gardeners kept their tools. "
+)
 
 
 def _document():
@@ -73,8 +80,8 @@ def test_editing_an_earlier_year_redates_the_later_chunk_that_inferred_from_it()
     new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
 
     assert redated == [second["id"]]  # unchanged text, changed meaning
-    assert new_hints[0] == []
-    assert len(new_hints[1]) == 1 and "1948-04-27" in new_hints[1][0]
+    assert new_hints[0].year_context == ()
+    assert new_hints[1].year_context[0].startswith("- 1948:")
 
 
 def test_editing_the_later_chunk_keeps_the_earlier_year_in_its_hints():
@@ -84,12 +91,16 @@ def test_editing_the_later_chunk_keeps_the_earlier_year_in_its_hints():
     new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
 
     assert redated == []  # the kept chunk's hints did not change
-    assert "1947-04-27" in new_hints[1][0]  # the fresh chunk sees the whole document
+    # the fresh chunk sees the whole document
+    assert new_hints[1].year_context[0].startswith("- 1947:")
 
 
 def test_edits_that_do_not_touch_date_context_redate_nothing():
-    first, second, third = _stored(VISIT_1947, 0), _stored(UNDATED, 1), _stored(RETURN, 2)
-    # The undated middle chunk is rewritten; the year upstream of "27 April" is intact.
+    first = _stored(VISIT_1947 + FILLER, 0)
+    second, third = _stored(UNDATED, 1), _stored(RETURN, 2)
+    # The undated middle chunk is rewritten; the year upstream of "27 April" is intact,
+    # and the edit is beyond the text its snippet carries (an edit inside it would
+    # change the year context, and re-date the chunks that see it).
     plan = ChunkPlan(
         fresh=[_fresh(_document(), "The museum has four floors. ", 1)], deleted_ids=[second["id"]]
     )
@@ -101,7 +112,8 @@ def test_edits_that_do_not_touch_date_context_redate_nothing():
 
 def test_replan_follows_moved_and_reused_positions():
     """A chunk that shifts position is compared at its FINAL position in the new text."""
-    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    # The filler keeps the inserted paragraph outside the text around the year.
+    first, second = _stored(FILLER + VISIT_1947, 0), _stored(RETURN, 1)
     # An undated paragraph is inserted at the front: both stored chunks move down one.
     plan = ChunkPlan(
         fresh=[_fresh(_document(), UNDATED, 0)],
@@ -112,7 +124,84 @@ def test_replan_follows_moved_and_reused_positions():
     new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
 
     assert redated == []
-    assert new_hints[0] == [] and new_hints[1] == [] and "1947-04-27" in new_hints[2][0]
+    assert new_hints[0].year_context == () and new_hints[1].year_context == ()
+    assert new_hints[2].year_context[0].startswith("- 1947:")
+
+
+def test_editing_text_around_a_year_redates_nothing():
+    """The snippet around 1947 changes, the year does not: "27 April" keeps its date."""
+    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    edited = "The visit began on 23 March 1947, in the rain. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+
+    assert "in the rain" in new_hints[1].year_context[0]  # the edit is inside the snippet
+    assert redated == []
+
+
+def test_a_chunk_whose_dates_state_their_year_is_not_redated():
+    """An upstream year changes, but the later chunk's date carries its own year."""
+    first, second = _stored(VISIT_1947, 0), _stored("They returned on 27 April 1947.", 1)
+    plan = ChunkPlan(fresh=[_fresh(_document(), VISIT_1948, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+
+    assert new_hints[1].year_context[0].startswith("- 1948:")  # the context years changed
+    assert redated == []
+
+
+def test_a_chunk_whose_own_hints_change_is_redated(monkeypatch):
+    """The edit changes the document's language: the chunk's own hints differ."""
+    languages = iter(["en", None])  # the old text, then the new one
+    monkeypatch.setattr(temporal_hints, "document_language", lambda text: next(languages))
+    first, second = _stored(VISIT_1947, 0), _stored(RETURN, 1)
+    edited = "The visit began on 23 March 1947, in the rain. "
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[first["id"]])
+
+    new_hints, redated = incremental._replan_temporal_hints(plan, [first, second])
+
+    assert new_hints[1].date_hints == ()  # no usable language, no date hints
+    assert redated == [second["id"]]
+
+
+def test_an_edit_that_keeps_every_year_redates_no_unchanged_chunk():
+    """The reviewer's case on PR #7088: 200 sections, the only year in the first one.
+
+    A word added next to 2021 changes the text of every later chunk's year context,
+    not its years; comparing whole hints re-dated all 199.
+    """
+    stored = _committee_sections()
+    edited = stored[0]["text"].replace("in 2021", "in 2021 officially")
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = incremental._replan_temporal_hints(plan, stored)
+
+    assert redated == []
+
+
+def test_a_year_edit_redates_only_chunks_with_a_yearless_date():
+    """2021 becomes 2022: of the 199 later sections, only those with "On 27 April"."""
+    stored = _committee_sections()
+    edited = stored[0]["text"].replace("2021", "2022")
+    plan = ChunkPlan(fresh=[_fresh(_document(), edited, 0)], deleted_ids=[stored[0]["id"]])
+
+    _new_hints, redated = incremental._replan_temporal_hints(plan, stored)
+
+    dated = [chunk["id"] for chunk in stored if "27 April" in chunk["text"]]
+    assert len(dated) == 3
+    assert sorted(redated) == sorted(dated)
+
+
+def _committee_sections() -> list[dict]:
+    """200 stored sections: the first states the only year, sections 50, 100, 150 a year-less date."""
+    texts = [
+        f"Section {k}. The committee met and discussed item {k} at length. " for k in range(200)
+    ]
+    texts[0] = "The committee was founded in 2021 by three members. " + texts[0]
+    for k in (50, 100, 150):
+        texts[k] += "On 27 April the committee met again. "
+    return [_stored(text, k) for k, text in enumerate(texts)]
 
 
 # --- the writer -------------------------------------------------------------------
@@ -170,8 +259,8 @@ async def test_writer_retires_a_redated_chunk_before_re_extracting_it(monkeypatc
     assert events[0][1] == [second["id"]]
     extracted = events[1][1]
     assert [(text, index) for text, index, _ in extracted] == [(VISIT_1948, 0), (RETURN, 1)]
-    assert extracted[0][2] == []
-    assert "1948-04-27" in extracted[1][2][0]
+    assert extracted[0][2].year_context == ()
+    assert extracted[1][2].year_context[0].startswith("- 1948:")
     assert events[2][1] == [first["id"]]  # the plan's own deletions still run after the write
     assert result["redated_chunks"] == 1
     assert result["added_chunks"] == 2 and result["kept_chunks"] == 0
@@ -190,7 +279,8 @@ async def test_writer_leaves_untouched_dates_alone(monkeypatch):
 
     async def extract(batch, **kwargs):
         assert [c.text for c in batch] == [RETURN_EDITED]
-        assert "1947-04-27" in batch[0]._temporal_hints[0]  # hint from the kept first chunk
+        # year context from the kept first chunk
+        assert batch[0]._temporal_hints.year_context[0].startswith("- 1947:")
         return []
 
     async def delete(chunk_ids, dataset_id, data_id):
