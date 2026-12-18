@@ -9,6 +9,17 @@ A node's semantic type is its ``type`` property, except for extracted entities
 whose ``type`` is the literal ``"Entity"``. For those, the semantic type is
 resolved by following the ``is_a`` edge (Entity -> EntityType) to the target
 EntityType node's ``name``.
+
+The inventory shows which semantic types a dataset's graph contains and how they
+connect, so callers do not have to read the raw graph. This function backs the
+``GET /api/v1/schema/inventory`` endpoint. That endpoint checks that the user has read
+permission on the dataset before it calls this function. The frontend's
+``getSchemaInventory`` client and its ``/api/schema/inventory`` proxy route call the
+endpoint.
+
+Internal nodes (marked by ``is_internal_node``) and every edge that touches them are left
+out. EntityType nodes are left out as a separate type group, because their names already
+appear as the types of the Entity nodes.
 """
 
 from typing import Any
@@ -81,11 +92,21 @@ async def get_schema_inventory(
 ) -> list[dict[str, Any]]:
     """Summarize the knowledge graph by semantic type.
 
+    Reads the whole graph through ``get_graph_engine().get_graph_data()``, so it reflects
+    everything stored in the graph that is active in the current context.
+    This function does not check permissions; the HTTP endpoint does that before calling it.
+
     Parameters:
         dataset: optional dataset id/name to scope the graph databases to.
             When set, scoping mirrors the visualize router via
-            ``set_database_global_context_variables``.
+            ``set_database_global_context_variables``. Only a UUID of an existing
+            dataset is scoped: its owner is looked up in the relational database. A
+            string (such as a dataset name), or a UUID with no dataset record, is not
+            resolved, and the
+            graph of the current context is read instead.
         samples_per_type: maximum number of sample instance names per type.
+            Samples are the names of the instances with the most edges first, with
+            ties broken by name. A negative value raises ``ValueError``.
         sort: one of ``VALID_SORTS``. ``"count"`` (default) orders types by
             descending count, then type name; ``"none"`` preserves discovery
             order. Any other value raises ``ValueError``.
@@ -94,6 +115,10 @@ async def get_schema_inventory(
         A list of dicts with keys ``type``, ``count``, ``samples``,
         ``sample_size``, and ``relationships``. Each ``relationships`` entry is
         ``{"to_type", "relation", "count"}`` aggregated over edges.
+        A type lists both its outgoing and its incoming relationships. Incoming
+        entries have ``relation`` prefixed with ``"← "``, so types that are mostly
+        edge targets, such as ``DocumentChunk``, do not appear unconnected. Each
+        type's relationships are ordered by descending count.
     """
     if samples_per_type < 0:
         raise ValueError("samples_per_type must be non-negative")
