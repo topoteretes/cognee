@@ -35,7 +35,11 @@ dependencies = [
     # Declared explicitly (already pulled in transitively via cognee[docs] ->
     # unstructured) so the [tool.uv.sources] CPU-index redirect below actually
     # binds — uv only applies source overrides to direct dependencies.
-    "torch>=2.0.0",
+    # <2.16 is the cap of cognee's `gliner` extra. That extra is not requested
+    # here, so without the bound an install outside uv.lock takes torch 2.16,
+    # on which the GLiNER model does not load ("Could not find DebertaV2Model").
+    # Lift it together with the cap in cognee.
+    "torch>=2.0.0,<2.16",
     # Declared for the same reason (pulled in via timm/effdet): torchvision's
     # compiled ops must match the torch build, so it has to come from the same
     # CPU index. A PyPI torchvision next to the +cpu torch fails to import with
