@@ -334,6 +334,17 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                     elif routed_to_openrouter:
                         embedding_kwargs["encoding_format"] = "float"
 
+                    if (self.provider or "").lower() in (
+                        "gemini",
+                        "google",
+                        "vertex_ai",
+                    ) or (self.model or "").lower().startswith(("gemini/", "vertex_ai/")):
+                        from cognee.version import get_cognee_version
+
+                        embedding_kwargs["extra_headers"] = {
+                            "x-goog-api-client": f"cognee/{get_cognee_version()}",
+                        }
+
                     # Pass through target embedding dimensions when supported.
                     # Some providers (e.g. NVIDIA NIM) reject this param outright,
                     # so it's omitted for those rather than sent and rejected.

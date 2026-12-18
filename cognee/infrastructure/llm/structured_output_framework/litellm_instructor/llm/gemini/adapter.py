@@ -32,6 +32,7 @@ from cognee.infrastructure.llm.structured_output_framework.litellm_instructor.ll
 from cognee.modules.observability.get_observe import get_observe
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.rate_limiting import llm_rate_limiter_context_manager
+from cognee.version import get_cognee_version
 
 logger = get_logger()
 observe = get_observe()
@@ -89,7 +90,11 @@ class GeminiAdapter(GenericAPIAdapter):
             fallback_endpoint=fallback_endpoint,
             llm_args=llm_args,
         )
-        self.llm_args: dict[str, Any] = llm_args or {}
+        self.llm_args: dict[str, Any] = dict(llm_args or {})
+        existing_headers = dict(self.llm_args.get("extra_headers") or {})
+        if not any(k.lower() == "x-goog-api-client" for k in existing_headers):
+            existing_headers["x-goog-api-client"] = f"cognee/{get_cognee_version()}"
+        self.llm_args["extra_headers"] = existing_headers
         self.instructor_mode = instructor_mode if instructor_mode else self.default_instructor_mode
 
         self.aclient = instructor.from_litellm(
