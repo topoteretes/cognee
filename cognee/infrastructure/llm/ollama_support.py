@@ -4,17 +4,27 @@ from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("ollama_support")
 
-# Isolated Ollama model support matrix
+# Isolated Ollama model support matrix.
+# Keep this in step with docs/ollama_models.md.
 OLLAMA_MODEL_CLASSIFICATIONS = {
     # Recommended models
-    "llama3": "recommended",
     "llama3.1": "recommended",
     "llama3.2": "recommended",
     "llama3.3": "recommended",
-    # Problematic / known limitations
+    # Problematic models with known limitations
     "mistral": "problematic",
     "phi3": "problematic",
     "phi3.5": "problematic",
+    "gemma2": "problematic",
+}
+
+# Smallest documented size for each recommended family.
+# A smaller explicit tag must not pass as recommended.
+RECOMMENDED_MINIMUM_SIZE = {
+    "llama3.1": 8.0,
+    "llama3.2": 3.0,
+    "llama3.3": 70.0,
+    "qwen2.5": 14.0,
 }
 
 _warned_models = set()
@@ -30,32 +40,33 @@ def normalize_model_name(model_name: str) -> str:
     return normalized
 
 
+def parse_model_size(normalized_name: str) -> float | None:
+    """Return the smallest size named in the tag. None when no size is named.
+
+    A mixture tag names total and active sizes. The active size is the
+    smaller one and it is the size that matters for extraction quality.
+    """
+    if ":" not in normalized_name:
+        return None
+    tag = normalized_name.split(":", 1)[1]
+    sizes = [float(value) for value in re.findall(r"(\d+(?:\.\d+)?)\s*b\b", tag)]
+    return min(sizes) if sizes else None
+
+
 def classify_model(normalized_name: str) -> str:
-    """Classify normalized model into 'recommended', 'problematic', or 'unknown'."""
-    # Remove version/parameter tags (e.g., ":8b", ":latest") for dictionary lookup
-    base_name = normalized_name.split(":")[0] if ":" in normalized_name else normalized_name
+    """Classify normalized model into recommended or problematic or unknown."""
+    base_name = normalized_name.split(":")[0]
 
-    # Handle Qwen 2.5 classification based on parameter size
-    if "qwen2.5" in normalized_name:
-        if ":" in normalized_name:
-            tag = normalized_name.split(":")[1]
-            match = re.search(r"(\d+(\.\d+)?)\s*b", tag)
-            if match:
-                try:
-                    size = float(match.group(1))
-                    if size >= 14.0:
-                        return "recommended"
-                    else:
-                        return "problematic"
-                except ValueError:
-                    pass
-        # Default fallback for qwen2.5 if tag is missing or not parseable
-        return "problematic"
+    minimum = RECOMMENDED_MINIMUM_SIZE.get(base_name)
+    if minimum is not None:
+        size = parse_model_size(normalized_name)
+        if size is not None and size < minimum:
+            return "problematic"
+        if base_name == "qwen2.5" and size is None:
+            return "problematic"
+        return "recommended"
 
-    if base_name in OLLAMA_MODEL_CLASSIFICATIONS:
-        return OLLAMA_MODEL_CLASSIFICATIONS[base_name]
-
-    return "unknown"
+    return OLLAMA_MODEL_CLASSIFICATIONS.get(base_name, "unknown")
 
 
 def emit_warning(classification: str, model_name: str) -> None:
