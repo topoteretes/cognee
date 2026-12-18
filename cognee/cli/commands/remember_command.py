@@ -60,7 +60,8 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
         parser.add_argument(
             "--chunk-size",
             type=int,
-            help="Maximum tokens per chunk (auto-calculated if not specified)",
+            help="Maximum tokens per chunk (default: the DEFAULT_CHUNK_SIZE setting, else "
+            "2048, or less where the models take less)",
         )
         parser.add_argument(
             "--chunker",

@@ -48,6 +48,7 @@ from cognee.infrastructure.engine.models.DataPoint import DataPoint
 from cognee.modules.chunking.chunk_id import chunk_content_hash, content_chunk_id
 from cognee.modules.chunking.external_metadata import normalize_external_metadata
 from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
+from cognee.modules.cognify.config import get_cognify_config
 from cognee.modules.engine.models.node_set import NodeSet
 from cognee.modules.pipelines.tasks.task import task_summary
 from cognee.shared.logging_utils import get_logger
@@ -193,11 +194,13 @@ def _token_counter() -> Callable[[str], int]:
 
 
 async def _default_chunk_budget() -> int:
-    """The chunk size cognify runs with, else FALLBACK_MAX_CHUNK_TOKENS."""
+    """The chunk size cognify runs with (resolve_chunk_size), else FALLBACK_MAX_CHUNK_TOKENS."""
+    # Outside the try: an invalid DEFAULT_CHUNK_SIZE must raise, not use the fallback.
+    get_cognify_config()
     try:
-        from cognee.infrastructure.llm.utils import get_max_chunk_tokens
+        from cognee.infrastructure.llm.utils import resolve_chunk_size
 
-        budget = await get_max_chunk_tokens()
+        budget = await resolve_chunk_size(None)
         if isinstance(budget, int) and budget > 0:
             return budget
     except Exception:
