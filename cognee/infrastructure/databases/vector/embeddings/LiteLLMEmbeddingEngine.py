@@ -37,6 +37,7 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     sane_limit,
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
+    embedding_attempt_deadline,
     embedding_retry_condition,
     embedding_retry_stop_condition,
     embedding_timeout_message,
@@ -365,7 +366,13 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                     embedding_kwargs["timeout"] = self.http_timeout
                     embedding_kwargs["num_retries"] = 0
                     embedding_kwargs["max_retries"] = _ZeroClientRetries()
-                    response = await litellm.aembedding(**embedding_kwargs)
+                    # Backstop above the pool wait plus full attempts: LiteLLM's
+                    # aiohttp transport has no write timeout, so an upload to a
+                    # server that stopped reading would otherwise never end.
+                    response = await asyncio.wait_for(
+                        litellm.aembedding(**embedding_kwargs),
+                        timeout=embedding_attempt_deadline(self.http_timeout),
+                    )
 
                 embedding_response = [
                     decode_embedding(data["embedding"], self.encoding_format)
@@ -443,7 +450,7 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
             logger.error("Embedding input exceeds the model's max length: %s", str(error))
             raise
 
-        except (litellm.exceptions.Timeout, httpx.TimeoutException) as e:
+        except (litellm.exceptions.Timeout, httpx.TimeoutException, asyncio.TimeoutError) as e:
             # Per-attempt timeout – likely an unreachable endpoint
             logger.error(
                 "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'. "

@@ -98,6 +98,25 @@ async def _engine(engine_type, handler, provider="openai"):
                 await engine._client.close()
 
 
+@asynccontextmanager
+async def _silent_server():
+    """Accept connections and never read from them."""
+    writers = []
+
+    async def accept(_reader, writer):
+        writers.append(writer)
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        yield f"http://127.0.0.1:{port}/v1"
+    finally:
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("engine_type", [LiteLLMEmbeddingEngine, OpenAICompatibleEmbeddingEngine])
 async def test_hung_response_retries_on_a_new_connection(engine_type):
@@ -226,6 +245,28 @@ async def test_a_request_sent_late_from_the_pool_keeps_its_read_timeout(engine_t
             await asyncio.sleep(pool_timeout * 0.9)
         result = await asyncio.wait_for(pending, timeout=5)
         assert result == [[1.0, 0.0]]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_upload_ends_at_the_attempt_deadline(monkeypatch):
+    # aiohttp has no write timeout and starts its read timer after the body is sent.
+    monkeypatch.setattr(retry_config, "EMBEDDING_POOL_TIMEOUT_SECONDS", 1.0)
+    async with _silent_server() as endpoint:
+        tokenizer = SimpleNamespace(count_tokens=lambda text: 1)
+        with patch.object(LiteLLMEmbeddingEngine, "get_tokenizer", return_value=tokenizer):
+            engine = LiteLLMEmbeddingEngine(
+                model="openai/text-embedding-3-small",
+                dimensions=2,
+                endpoint=endpoint,
+                api_key="local-test",
+                provider="openai",
+            )
+        engine._embed_request = engine._embed_request.retry_with(
+            stop=stop_after_attempt(1)
+        ).__get__(engine)
+        # Larger than the socket buffers, so the upload blocks.
+        with pytest.raises(EmbeddingException, match="timed out"):
+            await asyncio.wait_for(engine.embed_text(["x" * 32_000_000]), timeout=10)
 
 
 @pytest.mark.asyncio

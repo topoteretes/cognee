@@ -61,6 +61,11 @@ def get_embedding_http_timeout() -> httpx.Timeout:
     return httpx.Timeout(timeout, pool=EMBEDDING_POOL_TIMEOUT_SECONDS)
 
 
+def embedding_attempt_deadline(timeout: httpx.Timeout) -> float:
+    """Total backstop per attempt: the pool wait plus connect, write and read at their limits."""
+    return timeout.pool + timeout.connect + timeout.write + timeout.read
+
+
 def embedding_timeout_message(timeout: httpx.Timeout) -> str:
     """Name the setting a slow endpoint needs, next to the connectivity check."""
     return (
