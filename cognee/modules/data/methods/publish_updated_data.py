@@ -8,7 +8,6 @@ import from the API layer, which is the dependency direction the move exists to
 correct.
 """
 
-import json
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -62,25 +61,11 @@ class StagedContent(BaseModel):
     data_size: int
 
 
-def merged_external_metadata(data: Data, node_set: list[str] | None) -> dict:
-    """The row's external metadata with an explicitly supplied node_set applied.
-
-    Mirrors ``ingest_data``'s ``ext_metadata["node_set"] = node_set`` so an
-    update tags new chunks with the node_set the CALLER passed rather than the
-    one stored before it.
-    """
-    metadata = dict(data.external_metadata or {})
-    if node_set:
-        metadata["node_set"] = node_set
-    return metadata
-
-
 async def publish_updated_data(
     data_id: UUID,
     dataset_id: UUID,
     staged: StagedContent,
     token_count: int,
-    node_set: list[str] | None,
 ) -> None:
     """The one-transaction publish: content, metadata, and status flip together.
 
@@ -109,12 +94,6 @@ async def publish_updated_data(
         data_point.raw_content_hash = staged.raw_content_hash
         data_point.data_size = staged.data_size
         data_point.token_count = token_count
-        if node_set:
-            # Both copies move together: the column readers filter on, and the
-            # metadata a later full cognify rebuilds its NodeSet tags from.
-            data_point.node_set = json.dumps(node_set)
-            data_point.external_metadata = merged_external_metadata(data_point, node_set)
-
         status_for_pipeline = data_point.pipeline_status.setdefault(COGNIFY_PIPELINE_NAME, {})
         status_for_pipeline[str(dataset_id)] = _completed_status()
 

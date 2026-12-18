@@ -18,7 +18,7 @@ from uuid import uuid4
 import pytest
 
 import cognee.api.v1.update.update  # bind the real submodule
-from cognee.api.v1.update.incremental import RefusalReason
+from cognee.api.v1.update.incremental import IncrementalUpdateNotPossible, RefusalReason
 from cognee.modules.chunking import chunker_registry
 from cognee.modules.chunking.Chunker import Chunker
 from cognee.modules.chunking.CsvChunker import CsvChunker
@@ -138,12 +138,43 @@ async def test_custom_configs_skip_the_incremental_path():
         assert result["pipeline_run_id"] == FULL_RUN_ID
 
 
-async def test_node_set_change_skips_the_incremental_path():
+@pytest.mark.parametrize(
+    "data, node_set",
+    (
+        ("new content", ["group"]),
+        (DataItem(data="new content", node_set=["notion:ws:root"]), None),
+    ),
+)
+async def test_a_node_set_goes_to_the_engine_which_compares_it_with_the_stored_one(data, node_set):
+    """Passing a node set no longer rules the chunk-level path out: the engine
+    decides, with the stored row in hand, whether it is a change."""
     data_id, dataset_id = uuid4(), uuid4()
-    incremental = AsyncMock()
-    full_result = _full_result(dataset_id)
+    incremental = AsyncMock(return_value=_engine_summary())
 
-    with _patches(data_id, incremental, full_result):
+    with _patches(data_id, incremental, _full_result(dataset_id)):
+        result = await update_module.update(
+            data_id=data_id,
+            data=data,
+            dataset_id=dataset_id,
+            user=SimpleNamespace(id=uuid4()),
+            node_set=node_set,
+        )
+
+    assert result["status"] == "incremental"
+    assert result["fallback"] is None
+    assert incremental.await_args.kwargs["node_set"] == node_set
+    assert incremental.await_args.kwargs["data"] is data
+
+
+async def test_node_set_change_is_refused_by_the_engine_and_rebuilt_in_full():
+    data_id, dataset_id = uuid4(), uuid4()
+    incremental = AsyncMock(
+        side_effect=IncrementalUpdateNotPossible(
+            "the update changes the document's node set", RefusalReason.UNSUPPORTED_METADATA
+        )
+    )
+
+    with _patches(data_id, incremental, _full_result(dataset_id)):
         result = await update_module.update(
             data_id=data_id,
             data="new content",
@@ -151,24 +182,34 @@ async def test_node_set_change_skips_the_incremental_path():
             user=SimpleNamespace(id=uuid4()),
             node_set=["updated-group"],
         )
+        add = update_module.add
 
-    incremental.assert_not_called()
     assert result["status"] == "full_rebuild"
     assert result["fallback"]["reason"] is RefusalReason.UNSUPPORTED_METADATA
+    assert "node set" in result["fallback"]["detail"]
+    # The rebuild is what applies the new membership.
+    assert add.await_args.kwargs["node_set"] == ["updated-group"]
 
 
-async def test_data_item_node_set_skips_the_incremental_path():
-    """A DataItem's own node_set is the same kind of metadata change as the
-    call-level node_set param above — the chunk-level engine reconciles
-    chunks, not node_set membership, for either source."""
+@pytest.mark.parametrize(
+    "data",
+    (
+        DataItem(data="new content", label="renamed"),
+        DataItem(data="new content", label=""),
+        DataItem(data="new content", external_metadata={"source": "crm"}),
+        DataItem(data="new content", external_metadata={}),
+    ),
+)
+async def test_data_item_label_or_metadata_skips_the_incremental_path(data):
+    """The chunk-level engine reconciles chunks, not the row's label or
+    external_metadata, and an explicit empty value is a request to clear."""
     data_id, dataset_id = uuid4(), uuid4()
     incremental = AsyncMock()
-    full_result = _full_result(dataset_id)
 
-    with _patches(data_id, incremental, full_result):
+    with _patches(data_id, incremental, _full_result(dataset_id)):
         result = await update_module.update(
             data_id=data_id,
-            data=DataItem(data="new content", node_set=["notion:ws:root"]),
+            data=data,
             dataset_id=dataset_id,
             user=SimpleNamespace(id=uuid4()),
         )
@@ -176,6 +217,49 @@ async def test_data_item_node_set_skips_the_incremental_path():
     incremental.assert_not_called()
     assert result["status"] == "full_rebuild"
     assert result["fallback"]["reason"] is RefusalReason.UNSUPPORTED_METADATA
+
+
+_NODE_SET_CHANGE = IncrementalUpdateNotPossible("node set", RefusalReason.UNSUPPORTED_METADATA)
+
+
+@pytest.mark.parametrize(
+    "update_kwargs, engine_refusal",
+    (
+        ({"node_set": ["updated-group"]}, _NODE_SET_CHANGE),
+        ({"data": DataItem(data="new content", label="renamed")}, None),
+        ({"graph_model": type("CustomGraph", (), {})}, None),
+        ({"custom_prompt": "Extract only explicitly stated facts."}, None),
+        ({"vector_db_config": {"vector_db_provider": "custom"}}, None),
+        ({"graph_db_config": {"graph_database_provider": "custom"}}, None),
+        ({"chunk_level_diff": False}, None),
+    ),
+)
+async def test_every_full_rebuild_route_keeps_the_recorded_chunk_budget(
+    update_kwargs, engine_refusal
+):
+    """Whichever way the rebuild was decided, the document is cut again at the
+    budget its stored chunks record, not at the provider default."""
+    data_id, dataset_id = uuid4(), uuid4()
+    cognify = AsyncMock(return_value=_full_result(dataset_id))
+    incremental = AsyncMock(side_effect=engine_refusal)
+
+    with (
+        _patches(data_id, incremental, _full_result(dataset_id), cognify=cognify),
+        patch.object(update_module, "recorded_chunk_budget", AsyncMock(return_value=60)),
+    ):
+        result = await update_module.update(
+            **{
+                "data_id": data_id,
+                "data": "new content",
+                "dataset_id": dataset_id,
+                "user": SimpleNamespace(id=uuid4()),
+                **update_kwargs,
+            }
+        )
+
+    assert result["status"] == "full_rebuild"
+    assert incremental.await_count == (1 if engine_refusal else 0)
+    assert cognify.await_args.kwargs["chunk_size"] == 60
 
 
 @pytest.mark.parametrize(
