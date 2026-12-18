@@ -976,10 +976,13 @@ async def _export_bundle(
         OMPTombstone.model_validate(tombstone.to_wire())
         for tombstone in await list_tombstones(dataset.id)
     ]
-    space = await get_dataset_space(dataset)
+    # One snapshot of the grant list and its version names the space, versions
+    # every memory and fills the manifest, whatever grants change meanwhile.
+    grant_list = await get_dataset_grants(dataset.id)
+    space = await get_dataset_space(dataset, grant_list.grants)
     export = _MemoryExport(
         store_origin=store_origin,
-        local_access=_space_access(space, dataset.acl_version),
+        local_access=_space_access(space, grant_list.version),
         exported={(head.origin, head.identifier) for head in heads},
         lineage=await list_lineage(dataset.id),
     )
@@ -1080,10 +1083,10 @@ async def _export_bundle(
         manifest["grants"] = [
             {
                 "space": space.name,
-                "version": dataset.acl_version,
+                "version": grant_list.version,
                 "grants": [
                     {"principal": principal, "permission": permission}
-                    for principal, permission in await get_dataset_grants(dataset.id)
+                    for principal, permission in grant_list.grants
                 ],
             }
         ]

@@ -1,4 +1,4 @@
-"""Deleting a dataset's ACL rows raises its ``acl_version``; a grant does not."""
+"""Every change to a dataset's ACL rows, a grant or a deletion, raises its ``acl_version``."""
 
 import sys
 from types import SimpleNamespace
@@ -14,10 +14,15 @@ from cognee.infrastructure.databases.relational import Base
 from cognee.infrastructure.databases.relational.create_relational_engine import (
     create_relational_engine,
 )
+from cognee.modules.data.exceptions.exceptions import DatasetNotFoundError
 from cognee.modules.data.models import Dataset
 from cognee.modules.users.methods.delete_user import delete_user
 from cognee.modules.users.models import ACL, Permission, Role, User
 from cognee.modules.users.permissions.methods import give_permission_on_dataset
+from cognee.modules.users.permissions.methods.get_dataset_grants import (
+    DatasetGrants,
+    get_dataset_grants,
+)
 from cognee.modules.users.permissions.methods.revoke_permission_on_dataset import (
     revoke_permission_on_dataset,
 )
@@ -43,7 +48,11 @@ async def engine(tmp_path, monkeypatch):
     )
     async with engine.engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
-    for name in ("give_permission_on_dataset", "revoke_permission_on_dataset"):
+    for name in (
+        "give_permission_on_dataset",
+        "revoke_permission_on_dataset",
+        "get_dataset_grants",
+    ):
         monkeypatch.setattr(
             sys.modules[f"{METHODS}.{name}"], "get_relational_engine", lambda: engine
         )
@@ -64,19 +73,19 @@ async def _acl_version(engine, dataset_id) -> int:
         return (await session.get(Dataset, dataset_id)).acl_version
 
 
-async def test_revoke_raises_the_version_and_a_grant_does_not(engine):
+async def test_a_grant_and_a_revoke_each_raise_the_version(engine):
     dataset_id, other_dataset_id = await _add_dataset(engine), await _add_dataset(engine)
     principal = SimpleNamespace(id=uuid4())
 
     await give_permission_on_dataset(principal, dataset_id, "read")
     await give_permission_on_dataset(principal, dataset_id, "write")
-    assert await _acl_version(engine, dataset_id) == 0
+    assert await _acl_version(engine, dataset_id) == 2
 
     await revoke_permission_on_dataset(principal, dataset_id, "read")
-    assert await _acl_version(engine, dataset_id) == 1
+    assert await _acl_version(engine, dataset_id) == 3
 
     await revoke_permission_on_dataset(principal, dataset_id, "write")
-    assert await _acl_version(engine, dataset_id) == 2
+    assert await _acl_version(engine, dataset_id) == 4
     assert await _acl_version(engine, other_dataset_id) == 0
 
 
@@ -86,7 +95,17 @@ async def test_revoking_a_grant_that_is_not_held_changes_nothing(engine):
 
     await revoke_permission_on_dataset(SimpleNamespace(id=uuid4()), dataset_id, "read")
 
-    assert await _acl_version(engine, dataset_id) == 0
+    assert await _acl_version(engine, dataset_id) == 1
+
+
+async def test_granting_a_permission_already_held_changes_nothing(engine):
+    dataset_id = await _add_dataset(engine)
+    principal = SimpleNamespace(id=uuid4())
+    await give_permission_on_dataset(principal, dataset_id, "read")
+
+    await give_permission_on_dataset(principal, dataset_id, "read")
+
+    assert await _acl_version(engine, dataset_id) == 1
 
 
 async def test_losing_tenant_access_raises_the_version_of_the_datasets_it_reached(engine):
@@ -147,3 +166,20 @@ async def test_deleting_a_user_who_holds_grants_raises_the_version(engine, monke
 
     assert await _acl_version(engine, granted) == 1
     assert await _acl_version(engine, untouched) == 0
+
+
+async def test_the_grant_list_is_read_with_its_version(engine):
+    dataset_id = await _add_dataset(engine)
+    assert await get_dataset_grants(dataset_id) == DatasetGrants(version=0, grants=[])
+    user = User(id=uuid4(), email="reader@example.com", hashed_password="unused")
+    async with engine.get_async_session() as session:
+        session.add(user)
+        await session.commit()
+
+    await give_permission_on_dataset(user, dataset_id, "read")
+
+    assert await get_dataset_grants(dataset_id) == DatasetGrants(
+        version=1, grants=[(f"user:{user.id}", "read")]
+    )
+    with pytest.raises(DatasetNotFoundError):
+        await get_dataset_grants(uuid4())

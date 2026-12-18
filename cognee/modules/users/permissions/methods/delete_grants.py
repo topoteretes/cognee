@@ -10,9 +10,10 @@ async def delete_grants(session: AsyncSession, *conditions) -> int:
     """Delete the ACL rows matching ``conditions``, raising each affected dataset's version.
 
     ``acl_version`` is the version an OMP export states for a dataset's grant
-    list, by which a receiver tells the copies made before a revoke. Only a
-    removal raises it: a grant only widens access. Runs in the caller's
-    transaction and returns the number of grants deleted.
+    list, by which a receiver tells the copies made under an older list. Every
+    change to the list raises it; ``give_permission_on_dataset`` raises it for a
+    grant. Runs in the caller's transaction and returns the number of grants
+    deleted.
     """
     await session.execute(
         update(Dataset)

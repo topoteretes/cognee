@@ -46,6 +46,7 @@ from cognee.modules.migration.omp import (
 )
 from cognee.modules.migration.omp_bundle import GRAPH_DIRECTORY, write_bundle
 from cognee.modules.migration.sources.omp import OMPSource, open_archive_source
+from cognee.modules.users.permissions.methods.get_dataset_grants import DatasetGrants
 from cognee.modules.users.permissions.methods.get_dataset_space import DatasetSpace
 from cognee.tasks.ingestion.data_item import DataItem
 
@@ -104,7 +105,7 @@ class LedgerGraph(FakeGraph):
 @pytest.fixture
 def exporter(store, engine, monkeypatch):
     """Export one of the store's datasets, with stand-ins around the revision store."""
-    state = SimpleNamespace(graph=FakeGraph(), grants=[("user:someone", "read")])
+    state = SimpleNamespace(graph=FakeGraph(), grants=[("user:someone", "read")], grant_reads=0)
 
     @asynccontextmanager
     async def database_context(*args, **kwargs):
@@ -115,7 +116,11 @@ def exporter(store, engine, monkeypatch):
         name = datasets[0]
         return [
             SimpleNamespace(
-                id=store.datasets[name], owner_id=store.user.id, name=name, acl_version=3
+                # Read before the export: a grant since raised it to the snapshot's 3.
+                id=store.datasets[name],
+                owner_id=store.user.id,
+                name=name,
+                acl_version=2,
             )
         ]
 
@@ -125,13 +130,15 @@ def exporter(store, engine, monkeypatch):
     async def get_user(user_id):
         return store.user
 
-    async def get_dataset_space(dataset):
+    async def get_dataset_space(dataset, grants):
+        assert grants == state.grants
         return DatasetSpace(
             name=f"user:{dataset.id}", kind="user", owner=f"user:{dataset.owner_id}"
         )
 
     async def get_dataset_grants(dataset_id):
-        return state.grants
+        state.grant_reads += 1
+        return DatasetGrants(version=3, grants=state.grants)
 
     async def no_edge_support(dataset_id, edges):
         return {}
@@ -268,6 +275,19 @@ async def test_manifest_states_the_stores_migration_revision(
     assert read_manifest(tmp_path / "bundle")["cognee.migration_revision"] == "some_migration_slug"
     # The importing store re-stamps itself back to it.
     assert OMPSource(tmp_path / "bundle").migration_revision == "some_migration_slug"
+
+
+async def test_one_grant_list_snapshot_versions_the_memories_and_the_manifest(
+    store, exporter, tmp_path
+):
+    await remember(store, LOCAL, "Status updates move to Friday")
+
+    await exporter.export(LOCAL, tmp_path / "bundle")
+
+    (memory,) = read_memories(tmp_path / "bundle").values()
+    (grants,) = read_manifest(tmp_path / "bundle")["grants"]
+    assert memory.access["acl"]["version"] == grants["version"] == 3
+    assert exporter.grant_reads == 1
 
 
 async def test_grants_are_stated_only_for_a_caller_holding_share(store, exporter, tmp_path):
