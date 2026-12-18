@@ -569,3 +569,46 @@ def test_check_api_key_prefers_owner_write_key_over_reader_key(monkeypatch) -> N
 
     keys.pop("COGNEE_WRITE_API_KEY")
     assert team.check_api_key() == "reader-key"
+
+
+# --- FR-0032 P2: check negatives (host pins, scheduler/preflight pins, workers) ---
+
+
+def test_source_host_mismatch_when_pin_missing_or_differing() -> None:
+    mounted = {"COGNEE_SOURCE_1": "/host/one", "COGNEE_SOURCE_2": "/host/two"}
+    # Differing pin.
+    differing = team.collect_source_host_mismatches(
+        {"COGNEE_SOURCE_1_HOST": "/elsewhere", "COGNEE_SOURCE_2_HOST": "/host/two"}, mounted
+    )
+    assert any("COGNEE_SOURCE_1_HOST" in m and "/elsewhere" in m for m in differing)
+    # Missing pin entirely.
+    missing = team.collect_source_host_mismatches({}, mounted)
+    assert len(missing) == 2
+    # Pin set for a slot that is not mounted.
+    stray = team.collect_source_host_mismatches({"COGNEE_SOURCE_3_HOST": "/host/three"}, {})
+    assert any("not mounted" in m for m in stray)
+    # Exact pins pass.
+    assert (
+        team.collect_source_host_mismatches(
+            {"COGNEE_SOURCE_1_HOST": "/host/one", "COGNEE_SOURCE_2_HOST": "/host/two"}, mounted
+        )
+        == []
+    )
+
+
+def test_pin_mismatches_flag_scheduler_and_preflight_off() -> None:
+    env = good_env()
+    env["INTEGRATIONS_SYNC_SCHEDULER_ENABLED"] = "false"
+    env["COGNEE_INGEST_PREFLIGHT"] = "none"
+    mismatches = team.collect_pin_mismatches(env)
+    assert any("INTEGRATIONS_SYNC_SCHEDULER_ENABLED" in m for m in mismatches)
+    assert any("COGNEE_INGEST_PREFLIGHT" in m for m in mismatches)
+    assert team.collect_pin_mismatches(good_env()) == []
+
+
+def test_worker_mismatches_require_exactly_one() -> None:
+    assert team.collect_worker_mismatches("gunicorn -w 1 --bind 0.0.0.0:8000 app:app") == []
+    two = team.collect_worker_mismatches("gunicorn -w 2 --bind 0.0.0.0:8000 app:app")
+    assert any("2 gunicorn workers" in m for m in two)
+    unknown = team.collect_worker_mismatches("sleep infinity")
+    assert any("could not find" in m for m in unknown)

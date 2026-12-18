@@ -1,5 +1,10 @@
 import localFetch from "@/modules/instances/localFetch";
-import { localFolderApi, optionsForPreset, validateLocalFolderOptions } from "../localFolderApi";
+import {
+  localFolderApi,
+  optionsForPreset,
+  serverDefaultsText,
+  validateLocalFolderOptions,
+} from "../localFolderApi";
 
 jest.mock("@/modules/instances/localFetch", () => ({
   __esModule: true,
@@ -75,4 +80,26 @@ test("browse encodes the requested path", async () => {
   respond({ path: "/sources/1", entries: [] });
   await localFolderApi.browse("/sources/1/a b");
   expect(String(mockFetch.mock.calls[0][0])).toContain("path=%2Fsources%2F1%2Fa%20b");
+});
+
+test("listMembers asks for one dataset's members and permissions", async () => {
+  respond({ members: [], can_write: false, can_delete: false });
+  const body = await localFolderApi.listMembers("ds 1");
+  expect(String(mockFetch.mock.calls[0][0])).toContain("/members?dataset_id=ds%201");
+  expect(body.can_write).toBe(false);
+});
+
+test("rebindSource posts to the rebind route", async () => {
+  respond({});
+  await localFolderApi.rebindSource("src-1");
+  expect(String(mockFetch.mock.calls[0][0])).toContain("/sources/src-1/rebind");
+});
+
+test("serverDefaultsText renders the literal server-default readout", () => {
+  expect(
+    serverDefaultsText({ processing_mode: "sequential", chunks_per_batch: 16, data_per_batch: null }),
+  ).toBe("server default: sequential, 16 chunks/batch");
+  expect(serverDefaultsText({ processing_mode: "parallel" })).toBe("server default: parallel");
+  expect(serverDefaultsText(null)).toBeNull();
+  expect(serverDefaultsText({})).toBeNull();
 });

@@ -38,6 +38,7 @@ import forEachWithConcurrency from "@/utils/forEachWithConcurrency";
 import readTextPrefix from "@/utils/readTextPrefix";
 import TrashIcon from "@/ui/elements/TrashIcon";
 import cancelCognify from "@/modules/datasets/cancelCognify";
+import { localFolderApi, type LocalFolderMember } from "@/modules/integrations/localFolderApi";
 import cognifyDataset from "@/modules/datasets/cognifyDataset";
 import pollDatasetStatus from "@/modules/datasets/pollDatasetStatus";
 import { useDatasetStatuses } from "@/modules/datasets/useDatasetStatuses";
@@ -144,6 +145,27 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
     rawDataLocation?: string; originalExtension?: string; original_extension?: string;
     originalMimeType?: string; original_mime_type?: string; dataSize?: number; size_bytes?: number; file_size?: number;
   }>(cogniInstance, MAX_RENDERED_ROWS, true);
+  // FR-0032: folder-source membership (server-maintained) drives the origin
+  // badge and per-document actions; permissions ride along so read-only
+  // callers see disabled actions (the server enforces 403 regardless).
+  const [membersByDataId, setMembersByDataId] = useState<Record<string, LocalFolderMember>>({});
+  const [canWriteDataset, setCanWriteDataset] = useState(true);
+  const [canDeleteDataset, setCanDeleteDataset] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+    localFolderApi
+      .listMembers(datasetId)
+      .then((response) => {
+        if (cancelled) return;
+        setMembersByDataId(Object.fromEntries((response.members ?? []).map((m) => [m.data_id, m])));
+        setCanWriteDataset(response.can_write ?? true);
+        setCanDeleteDataset(response.can_delete ?? true);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [datasetId]);
   const files = useMemo(() => rawFiles.map((d) => ({
     id: d.id,
     name: d.name || d.rawDataLocation?.split("/").pop() || d.id,
@@ -152,7 +174,9 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
     mimeType: d.originalMimeType || d.original_mime_type || d.mimeType,
     size: d.dataSize ?? d.size ?? d.size_bytes ?? d.file_size,
     createdAt: d.createdAt,
-  })), [rawFiles]);
+    folderSynced: Boolean(membersByDataId[d.id]),
+    sourceId: membersByDataId[d.id]?.source_id,
+  })), [rawFiles, membersByDataId]);
   // data id → what that hashed text blob turned out to be, read from its own
   // content, or null when it could not be read. A blob is only a memory if it
   // says so; connector content arrives under the same hashed name.
@@ -706,11 +730,138 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
       const deletedFile = files.find((f) => f.id === fileId);
       trackEvent({ pageName: "Dataset Detail", eventName: "dataset_file_deleted", additionalProperties: { dataset_id: datasetId, file_name: deletedFile ? (connectorRepository(deletedFile) ?? deletedFile.name) : fileId } });
       setFiles((prev) => prev.filter((f) => f.id !== fileId));
+      setMembersByDataId((prev) => {
+        const next = { ...prev };
+        delete next[fileId];
+        return next;
+      });
       setDeleteFileTarget(null);
     } catch (err) {
       console.error("Delete failed:", err);
     } finally {
       setDeletingFileId(null);
+    }
+  }
+
+  // FR-0032 per-document folder actions + multi-select Forget.
+  const [selectedFileIds, setSelectedFileIds] = useState<Set<string>>(new Set());
+  const [bulkForgetting, setBulkForgetting] = useState(false);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  const replaceTargetIdRef = useRef<string | null>(null);
+
+  const toggleFileSelected = useCallback((id: string, checked: boolean) => {
+    setSelectedFileIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  async function handleResync(file: { id: string; sourceId?: string; name: string }) {
+    if (!file.sourceId) return;
+    try {
+      const result = await localFolderApi.resyncItem(file.sourceId, file.id);
+      notifications.show({
+        title: "Resync",
+        message: `${file.name}: ${result.action}`,
+        color: result.action === "failed" ? "red" : "green",
+        autoClose: 4000,
+      });
+      if (result.action === "forgotten") {
+        setFiles((prev) => prev.filter((f) => f.id !== file.id));
+        setMembersByDataId((prev) => {
+          const next = { ...prev };
+          delete next[file.id];
+          return next;
+        });
+      }
+    } catch (err) {
+      console.error("Resync failed:", err);
+      notifications.show({ title: "Resync failed", message: err instanceof Error ? err.message : String(err), color: "red" });
+    }
+  }
+
+  async function handleForgetAndExclude(file: { id: string; sourceId?: string; name: string }) {
+    if (!file.sourceId) return;
+    if (!window.confirm(`Forget "${file.name}" and exclude its path from future syncs? The next sync will not add it back.`)) return;
+    try {
+      await localFolderApi.forgetAndExcludeItem(file.sourceId, file.id);
+      setFiles((prev) => prev.filter((f) => f.id !== file.id));
+      setMembersByDataId((prev) => {
+        const next = { ...prev };
+        delete next[file.id];
+        return next;
+      });
+    } catch (err) {
+      console.error("Forget and exclude failed:", err);
+      notifications.show({ title: "Forget and exclude failed", message: err instanceof Error ? err.message : String(err), color: "red" });
+    }
+  }
+
+  async function handleViewRaw(file: { id: string; name: string }) {
+    if (!cogniInstance) return;
+    try {
+      const res = await cogniInstance.fetch(`/v1/datasets/${datasetId}/data/${file.id}/raw`);
+      if (!res.ok) throw new Error(`Raw view failed: ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener");
+    } catch (err) {
+      console.error("View raw failed:", err);
+      notifications.show({ title: "View raw failed", message: err instanceof Error ? err.message : String(err), color: "red" });
+    }
+  }
+
+  function handleReplace(file: { id: string }) {
+    replaceTargetIdRef.current = file.id;
+    replaceInputRef.current?.click();
+  }
+
+  async function handleReplaceSelected(event: React.ChangeEvent<HTMLInputElement>) {
+    const picked = event.target.files?.[0];
+    event.target.value = "";
+    const targetId = replaceTargetIdRef.current;
+    replaceTargetIdRef.current = null;
+    if (!picked || !targetId || !cogniInstance) return;
+    try {
+      const form = new FormData();
+      form.append("data", picked);
+      const res = await cogniInstance.fetch(`/v1/update?data_id=${targetId}&dataset_id=${datasetId}`, {
+        method: "PATCH",
+        body: form,
+      });
+      if (!res.ok) throw new Error(`Replace failed: ${res.status}`);
+      notifications.show({ title: "File replaced", message: picked.name, color: "green", autoClose: 4000 });
+    } catch (err) {
+      console.error("Replace failed:", err);
+      notifications.show({ title: "Replace failed", message: err instanceof Error ? err.message : String(err), color: "red" });
+    }
+  }
+
+  async function handleBulkForget() {
+    if (!cogniInstance || bulkForgetting || selectedFileIds.size === 0) return;
+    const targets = files.filter((f) => selectedFileIds.has(f.id));
+    const listing = targets.map((f) => f.name).join("\n");
+    if (!window.confirm(`Forget ${targets.length} document(s)?\n${listing}`)) return;
+    setBulkForgetting(true);
+    try {
+      for (const target of targets) {
+        await deleteDatasetData(datasetId, target.id, cogniInstance);
+      }
+      const gone = new Set(targets.map((f) => f.id));
+      setFiles((prev) => prev.filter((f) => !gone.has(f.id)));
+      setMembersByDataId((prev) => {
+        const next = { ...prev };
+        for (const id of gone) delete next[id];
+        return next;
+      });
+      setSelectedFileIds(new Set());
+    } catch (err) {
+      console.error("Bulk forget failed:", err);
+      notifications.show({ title: "Forget failed", message: err instanceof Error ? err.message : String(err), color: "red" });
+    } finally {
+      setBulkForgetting(false);
     }
   }
 
@@ -833,6 +984,8 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
               <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "#6510F4", fontWeight: 500 }}>
                 · <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#6510F4" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ animation: "spin 1s linear infinite" }}><path d="M21 12a9 9 0 11-6.219-8.56" /></svg>
                 Processing
+                {processingCounts.data && processingCounts.data.total > 0 ? ` ${fmtCount(processingCounts.data.completed)}/${fmtCount(processingCounts.data.total)}` : ""}
+                {statusDetails[datasetId]?.stalled ? <span style={{ color: "#F59E0B" }}>· Stalled — no progress for a while</span> : null}
               </span>
             ) : datasetStatus === "failed_insufficient_credits" ? (
               <Link href="/billing" style={{ color: "#BC9BFF", fontWeight: 500, textDecoration: "underline", textUnderlineOffset: 2 }}>· Failed — insufficient credits</Link>
@@ -1023,7 +1176,7 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
       {deleteFileTarget && (
         <DeleteConfirmModal
           title="Delete file"
-          message={<>Are you sure you want to delete <strong>{connectorRepository(deleteFileTarget) ?? decodeFilename(deleteFileTarget.name)}</strong>? This action cannot be undone.</>}
+          message={<>Are you sure you want to delete <strong>{connectorRepository(deleteFileTarget) ?? decodeFilename(deleteFileTarget.name)}</strong>? This action cannot be undone.{membersByDataId[deleteFileTarget.id] ? " This file is synced from a folder source — the next sync will add it back unless you use Forget and exclude instead." : ""}</>}
           onConfirm={() => handleDelete(deleteFileTarget.id)}
           onCancel={() => setDeleteFileTarget(null)}
           busy={deletingFileId === deleteFileTarget.id}
@@ -1155,6 +1308,28 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
         </div>
       )}
 
+      {/* FR-0032 multi-select Forget */}
+      {selectedFileIds.size > 0 && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 4px" }}>
+          <span style={{ fontSize: 13, color: "#EDECEA" }}>{selectedFileIds.size} selected</span>
+          <button
+            onClick={() => void handleBulkForget()}
+            disabled={bulkForgetting || !canDeleteDataset}
+            className="cursor-pointer hover:bg-red-500/10"
+            style={{ background: "rgba(255,255,255,0.06)", backdropFilter: "blur(12px)", color: "#EF4444", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 6, padding: "6px 12px", fontSize: 13, fontWeight: 500 }}
+          >
+            {bulkForgetting ? "Forgetting…" : "Forget selected"}
+          </button>
+          <button
+            onClick={() => setSelectedFileIds(new Set())}
+            style={{ background: "none", border: "none", color: "rgba(237,236,234,0.55)", cursor: "pointer", fontSize: 13 }}
+          >
+            Clear
+          </button>
+        </div>
+      )}
+      <input ref={replaceInputRef} type="file" hidden onChange={(e) => void handleReplaceSelected(e)} />
+
       {/* Files table */}
       <FilesTable
         files={filtered.map((file) => ({ ...file, completed: completionById.get(file.id) }))}
@@ -1165,6 +1340,14 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
         onUploadClick={() => fileInputRef.current?.click()}
         onRetry={loadFiles}
         deletingId={deletingFileId}
+        selectedIds={selectedFileIds}
+        onToggleSelect={toggleFileSelected}
+        onResync={(file) => void handleResync(file)}
+        onForgetAndExclude={(file) => void handleForgetAndExclude(file)}
+        onReplace={handleReplace}
+        onViewRaw={(file) => void handleViewRaw(file)}
+        writeDisabled={!canWriteDataset}
+        deleteDisabled={!canDeleteDataset}
       />
       {files.length > 0 && (
         <ScrollLoader loaded={files.length} total={filesTotal} hasMore={hasMore}

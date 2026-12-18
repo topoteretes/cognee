@@ -152,6 +152,42 @@ async def test_gitleaks_hook_translates_slots_and_suppresses_reviewed(tmp_path, 
     assert not result.blocked
 
 
+@pytest.mark.asyncio
+async def test_gitleaks_hook_blocks_upload_origin_findings(tmp_path, monkeypatch):
+    """Regression (live 2026-12-17): an upload's origin is a bare filename, so
+    its fingerprint is not absolute and `fingerprint_parts` raised — the
+    finding was silently skipped and a planted-secret upload was accepted.
+    A non-reviewable fingerprint must count as unreviewed (fail closed)."""
+    monkeypatch.setattr(gitleaks_preflight, "validate_gitleaks_installation", lambda: None)
+    monkeypatch.setenv("COGNEE_GITLEAKS_REPORT_DIR", str(tmp_path / "reports"))
+    monkeypatch.delenv("COGNEE_GITLEAKS_IGNORE_FILE", raising=False)
+    staged = tmp_path / "stage" / "0-LEAK2.md"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("x")
+    monkeypatch.setattr(
+        gitleaks_preflight,
+        "_scan_blocking",
+        _fake_scan(
+            [
+                {
+                    "RuleID": "generic-api-key",
+                    "Description": "Generic API key",
+                    "File": str(staged),
+                    "StartLine": 3,
+                    "Fingerprint": f"{staged}:generic-api-key:3",
+                    "Secret": "should-never-be-stored",
+                }
+            ]
+        ),
+    )
+    result = await gitleaks_preflight.gitleaks_hook(tmp_path / "stage", {staged: "LEAK2.md"})
+    assert result.blocked
+    assert result.finding_count == 1
+    report = json.loads(Path(result.report_ref).read_text())
+    assert report[0]["File"] == "LEAK2.md"
+    assert report[0]["Secret"] == "REDACTED"
+
+
 def test_gitleaks_version_gate(monkeypatch):
     monkeypatch.setenv("COGNEE_GITLEAKS_BINARY", "definitely-not-a-real-binary-xyz")
     monkeypatch.setenv("COGNEE_GITLEAKS_EXPECTED_VERSION", "8.30.1")

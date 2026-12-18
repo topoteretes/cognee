@@ -226,3 +226,112 @@ def test_exclude_reinclude_clashing_with_global_is_rejected(isolated_home):
         _validate_exclude_patterns(["!*.pem"])
     _validate_exclude_patterns(["!notes.md"])
     _validate_exclude_patterns(["*.log"])
+
+
+def _slots_under(tmp_path, monkeypatch, hosts):
+    """Point team_slots() at tmp_path/sources/<n> with the given host pins."""
+    from pathlib import Path
+
+    slots_root = tmp_path / "sources"
+    slots = []
+    for number in (1, 2, 3):
+        (slots_root / str(number)).mkdir(parents=True, exist_ok=True)
+        slots.append((number, slots_root / str(number), hosts.get(number)))
+    monkeypatch.setattr(
+        "cognee.modules.integrations.local_folder.service.team_slots", lambda: slots
+    )
+    return slots_root
+
+
+def test_guard_missing_root_and_file_root(tmp_path):
+    credential = _credential({"requires_preview": False})
+    with pytest.raises(BlockedRunError) as missing:
+        run_guards(
+            credential,
+            tmp_path / "nope",
+            mode="preview",
+            trigger="ui",
+            members_exist=False,
+            listing=None,
+            classified=None,
+        )
+    assert missing.value.reason == "root_missing"
+
+    file_root = tmp_path / "file.md"
+    file_root.write_text("x")
+    with pytest.raises(BlockedRunError) as not_dir:
+        run_guards(
+            credential,
+            file_root,
+            mode="preview",
+            trigger="ui",
+            members_exist=False,
+            listing=None,
+            classified=None,
+        )
+    assert not_dir.value.reason == "root_missing"
+
+
+def test_guard_outside_slot(tmp_path, monkeypatch):
+    _slots_under(tmp_path, monkeypatch, {1: "/host/1", 2: "/host/2", 3: "/host/3"})
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    credential = _credential({"slot_host_path": "/host/1", "requires_preview": False})
+    with pytest.raises(BlockedRunError) as raised:
+        run_guards(
+            credential,
+            outside,
+            mode="preview",
+            trigger="ui",
+            members_exist=False,
+            listing=None,
+            classified=None,
+        )
+    assert raised.value.reason == "root_outside_slot"
+
+
+def test_guard_slot_not_configured(tmp_path, monkeypatch):
+    slots_root = _slots_under(tmp_path, monkeypatch, {1: "/host/1", 2: None, 3: "/host/3"})
+    root = slots_root / "2" / "docs"
+    root.mkdir()
+    credential = _credential({"slot_host_path": "/host/2", "requires_preview": False})
+    with pytest.raises(BlockedRunError) as raised:
+        run_guards(
+            credential,
+            root,
+            mode="preview",
+            trigger="ui",
+            members_exist=False,
+            listing=None,
+            classified=None,
+        )
+    assert raised.value.reason == "slot_not_configured"
+
+
+def test_guard_missing_pin(tmp_path, monkeypatch):
+    slots_root = _slots_under(tmp_path, monkeypatch, {1: "/host/1"})
+    root = slots_root / "1" / "docs"
+    root.mkdir()
+    credential = _credential({"requires_preview": False})  # no slot_host_path recorded
+    with pytest.raises(BlockedRunError) as raised:
+        run_guards(
+            credential,
+            root,
+            mode="preview",
+            trigger="ui",
+            members_exist=False,
+            listing=None,
+            classified=None,
+        )
+    assert raised.value.reason == "missing_pin"
+
+
+def test_aggregate_sources_root_rejected(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from cognee.modules.integrations.local_folder.service import _validate_root_path
+
+    _slots_under(tmp_path, monkeypatch, {1: "/host/1", 2: "/host/2", 3: "/host/3"})
+    with pytest.raises(BlockedRunError) as raised:
+        _validate_root_path(Path("/sources"), for_create=True)
+    assert raised.value.reason == "aggregate_sources_root"

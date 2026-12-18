@@ -46,4 +46,19 @@ describe("normalizeDatasetStatusResponse", () => {
   it("returns an empty object for an empty response", () => {
     expect(normalizeDatasetStatusResponse({})).toEqual({});
   });
+
+  it("passes through stalled and progress from the progress endpoint (FR-0032)", () => {
+    expect(
+      normalizeDatasetStatusEntry({
+        status: "DATASET_PROCESSING_STARTED",
+        stalled: true,
+        progress: { completed_items: 3, total_items: 10 },
+      }),
+    ).toEqual({
+      status: "DATASET_PROCESSING_STARTED",
+      reason: null,
+      stalled: true,
+      progress: { completed_items: 3, total_items: 10 },
+    });
+  });
 });

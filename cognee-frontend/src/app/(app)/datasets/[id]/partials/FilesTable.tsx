@@ -20,7 +20,23 @@ export interface FileRow {
   extension?: string;
   size?: number;
   createdAt?: string;
+  /** FR-0032: this row belongs to a local-folder source (membership is server-side). */
+  folderSynced?: boolean;
+  /** The owning folder source when folderSynced, for Resync / Forget-and-exclude. */
+  sourceId?: string;
 }
+
+const actionButtonStyle = {
+  background: "rgba(255,255,255,0.06)",
+  border: "1px solid rgba(255,255,255,0.15)",
+  borderRadius: 6,
+  color: "#EDECEA",
+  cursor: "pointer",
+  fontSize: 11,
+  fontWeight: 500,
+  padding: "4px 8px",
+  whiteSpace: "nowrap",
+} as const;
 
 const MEMORY_META = { fill: "rgba(188,155,255,0.20)", stroke: "#BC9BFF", text: "#BC9BFF", label: "MEM" };
 // Neither MEM nor TXT: what a hashed blob is has not been read yet, and
@@ -43,6 +59,14 @@ export default function FilesTable({
   onUploadClick,
   onRetry,
   deletingId,
+  selectedIds,
+  onToggleSelect,
+  onResync,
+  onForgetAndExclude,
+  onReplace,
+  onViewRaw,
+  writeDisabled = false,
+  deleteDisabled = false,
 }: {
   files: FileRow[];
   /** What each hashed text blob turned out to be; absent until its content has been read. */
@@ -53,6 +77,16 @@ export default function FilesTable({
   onUploadClick: () => void;
   onRetry: () => void;
   deletingId?: string | null;
+  /** FR-0032 multi-select Forget. */
+  selectedIds?: Set<string>;
+  onToggleSelect?: (id: string, checked: boolean) => void;
+  onResync?: (file: FileRow) => void;
+  onForgetAndExclude?: (file: FileRow) => void;
+  onReplace?: (file: FileRow) => void;
+  onViewRaw?: (file: FileRow) => void;
+  /** Read-only callers: write actions render disabled (the server enforces 403 regardless). */
+  writeDisabled?: boolean;
+  deleteDisabled?: boolean;
 }): ReactElement {
   if (loadError && files.length === 0) {
     return (
@@ -79,12 +113,13 @@ export default function FilesTable({
   return (
     <div style={{ background: "rgba(255,255,255,0.06)", backdropFilter: "blur(12px)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 12, overflow: "hidden" }}>
       <div style={{ display: "flex", alignItems: "center", background: "rgba(255,255,255,0.04)", borderBottom: "1px solid rgba(255,255,255,0.1)", padding: "12px 20px" }}>
+        {onToggleSelect && <span style={{ width: 32, flexShrink: 0 }} />}
         <span style={{ flex: 1, fontSize: 12, fontWeight: 700, color: "rgba(237,236,234,0.55)" }}>Name</span>
         <span style={{ width: 85, fontSize: 12, fontWeight: 700, color: "rgba(237,236,234,0.55)", flexShrink: 0 }}>Processing</span>
         <span style={{ width: 100, fontSize: 12, fontWeight: 700, color: "rgba(237,236,234,0.55)", flexShrink: 0 }}>Type</span>
         <span style={{ width: 80, fontSize: 12, fontWeight: 700, color: "rgba(237,236,234,0.55)", flexShrink: 0 }}>Size</span>
         <span style={{ width: 170, fontSize: 12, fontWeight: 700, color: "rgba(237,236,234,0.55)", flexShrink: 0 }}>Added</span>
-        <span style={{ width: 40, flexShrink: 0 }} />
+        <span style={{ width: 250, flexShrink: 0, fontSize: 12, fontWeight: 700, color: "rgba(237,236,234,0.55)" }}>Actions</span>
       </div>
       {visible.map((file, i) => {
         const repository = connectorRepository(file);
@@ -109,12 +144,30 @@ export default function FilesTable({
             className="hover:bg-white/10"
             style={{ display: "flex", alignItems: "center", padding: "14px 20px", borderBottom: i < visible.length - 1 ? "1px solid rgba(255,255,255,0.07)" : "none", transition: "background 150ms" }}
           >
+            {onToggleSelect && (
+              <span style={{ width: 32, flexShrink: 0 }}>
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${displayName} for bulk forget`}
+                  checked={selectedIds?.has(file.id) ?? false}
+                  onChange={(e) => onToggleSelect(file.id, e.target.checked)}
+                />
+              </span>
+            )}
             <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 10 }}>
               <FileIcon fill={meta.fill} stroke={meta.stroke} text={meta.text} label={meta.label} />
               {pending ? (
                 <SkeletonBar width={180} height={12} />
               ) : (
                 <span title={repository ?? undefined} style={{ fontSize: 13, fontWeight: 500, color: "#EDECEA" }}>{displayName}</span>
+              )}
+              {file.folderSynced && (
+                <span
+                  style={{ fontSize: 10, fontWeight: 700, color: "#BC9BFF", border: "1px solid rgba(188,155,255,0.4)", borderRadius: 4, padding: "1px 5px", whiteSpace: "nowrap" }}
+                  title="Synced from a local folder source; Resync and Forget-and-exclude apply"
+                >
+                  Folder synced
+                </span>
               )}
             </div>
             <span style={{ width: 85, flexShrink: 0 }}><ProcessingBadge completed={file.completed} /></span>
@@ -123,15 +176,50 @@ export default function FilesTable({
             </span>
             <span style={{ width: 80, fontSize: 13, color: "rgba(237,236,234,0.55)", flexShrink: 0 }}>{formatFileSize(file.size)}</span>
             <span style={{ width: 170, fontSize: 13, color: "rgba(237,236,234,0.35)", flexShrink: 0 }}>{formatDate(file.createdAt, true)}</span>
-            <div style={{ width: 40, display: "flex", justifyContent: "flex-end", flexShrink: 0 }}>
+            <div style={{ width: 250, display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {file.folderSynced && onResync && (
+                <button
+                  style={{ ...actionButtonStyle, opacity: writeDisabled ? 0.4 : 1, cursor: writeDisabled ? "default" : "pointer" }}
+                  disabled={writeDisabled}
+                  title="Reread the source file: update if changed, forget if gone"
+                  onClick={() => onResync(file)}
+                >
+                  Resync
+                </button>
+              )}
+              {file.folderSynced && onForgetAndExclude && (
+                <button
+                  style={{ ...actionButtonStyle, opacity: deleteDisabled ? 0.4 : 1, cursor: deleteDisabled ? "default" : "pointer" }}
+                  disabled={deleteDisabled}
+                  title="Forget this document and exclude its path from future syncs"
+                  onClick={() => onForgetAndExclude(file)}
+                >
+                  Forget and exclude
+                </button>
+              )}
+              {!file.folderSynced && onReplace && (
+                <button
+                  style={{ ...actionButtonStyle, opacity: writeDisabled ? 0.4 : 1, cursor: writeDisabled ? "default" : "pointer" }}
+                  disabled={writeDisabled}
+                  title="Replace this document's contents, keeping its id"
+                  onClick={() => onReplace(file)}
+                >
+                  Replace file
+                </button>
+              )}
+              {onViewRaw && (
+                <button style={actionButtonStyle} title="Open the stored raw bytes" onClick={() => onViewRaw(file)}>
+                  View raw
+                </button>
+              )}
               <button
                 onClick={() => onDelete(file.id)}
-                disabled={deletingId === file.id}
+                disabled={deletingId === file.id || deleteDisabled}
+                title={deleteDisabled ? "You do not have delete permission on this dataset" : "Delete file"}
                 className="cursor-pointer hover:opacity-100 rounded p-1"
                 style={{ background: "none", border: "none", opacity: deletingId === file.id ? 0.3 : 0.5, transition: "opacity 150ms", cursor: deletingId === file.id ? "default" : "pointer" }}
                 onMouseEnter={(e) => { if (deletingId !== file.id) e.currentTarget.style.opacity = "1"; }}
                 onMouseLeave={(e) => { if (deletingId !== file.id) e.currentTarget.style.opacity = "0.5"; }}
-                title="Delete file"
               >
                 <TrashIcon />
               </button>

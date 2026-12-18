@@ -508,3 +508,183 @@ def test_review_file_requires_mode_0600(tmp_path: Path) -> None:
 
     with pytest.raises(ingest.IngestError, match=r"mode 0600"):
         ingest.load_reviewed_fingerprints(ignore_path)
+
+
+# --- FR-0032 P3: subcommands over REST -------------------------------------
+
+
+def _subcommand_env(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str, object]]:
+    """Stub env/key lookup and record api_request calls as (method, path, payload)."""
+    calls: list[tuple[str, str, str, object]] = []
+    monkeypatch.setattr(ingest, "parse_env_file", lambda path: {"HTTP_PORT": "8000"})
+    monkeypatch.setattr(ingest, "get_write_api_key", lambda: "test-key")
+    return calls
+
+
+def _fake_api(monkeypatch: pytest.MonkeyPatch, handler) -> list[tuple[str, str, str, object]]:
+    calls: list[tuple[str, str, str, object]] = []
+
+    def fake_request(http_port, api_key, method, path, payload=None, timeout_seconds=0):
+        calls.append((method, path, payload))
+        assert api_key == "test-key"
+        return handler(method, path, payload)
+
+    monkeypatch.setattr(ingest, "api_request", fake_request)
+    _subcommand_env(monkeypatch)
+    return calls
+
+
+def test_subcommand_source_list_and_add_map_to_one_rest_call(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _fake_api(monkeypatch, lambda m, p, b: {"ok": True})
+    assert ingest.run_subcommand(["source", "list"]) == 0
+    assert (
+        ingest.run_subcommand(
+            [
+                "source",
+                "add",
+                "--root",
+                "/sources/1/docs",
+                "--dataset-id",
+                "ds-1",
+                "--processing-mode",
+                "sequential",
+                "--data-per-batch",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert calls[0][0:2] == ("GET", "/integrations/local_folder/sources")
+    method, path, payload = calls[1]
+    assert (method, path) == ("POST", "/integrations/local_folder/sources")
+    assert payload["root"] == "/sources/1/docs"  # type: ignore[index]
+    assert payload["options"]["processing_mode"] == "sequential"  # type: ignore[index]
+    assert '"ok": true' in capsys.readouterr().out
+
+
+def test_subcommand_sync_preview_and_run_send_cli_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _fake_api(monkeypatch, lambda m, p, b: {"accepted": True})
+    assert ingest.run_subcommand(["sync", "preview", "src-1"]) == 0
+    assert ingest.run_subcommand(["sync", "run", "src-1"]) == 0
+    assert calls[0] == (
+        "POST",
+        "/integrations/local_folder/sources/src-1/preview",
+        {"trigger": "cli"},
+    )
+    assert calls[1][1] == "/integrations/local_folder/sources/src-1/sync"
+
+
+def test_subcommand_sync_history_pages_through_all_file_rows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pages = {
+        0: [
+            {
+                "relative_path": "a.md",
+                "class": "new",
+                "planned_action": "add",
+                "outcome": "applied",
+            },
+            {
+                "relative_path": "b.md",
+                "class": "changed",
+                "planned_action": "update",
+                "outcome": "applied",
+            },
+        ],
+        2: [
+            {
+                "relative_path": "c.md",
+                "class": "missing",
+                "planned_action": "forget",
+                "outcome": "applied",
+            }
+        ],
+        3: [],
+    }
+
+    def handler(method, path, payload):
+        if path.endswith("/runs?limit=1"):
+            return {
+                "runs": [
+                    {
+                        "id": "run-1",
+                        "state": "done",
+                        "mode": "apply",
+                        "trigger": "cli",
+                        "counts": {"new": 1, "changed": 1, "missing": 1},
+                    }
+                ]
+            }
+        if "/files?" in path:
+            offset = int(path.split("offset=")[1].split("&")[0])
+            return {"files": pages[offset]}
+        raise AssertionError(f"unexpected path {path}")
+
+    _fake_api(monkeypatch, handler)
+    assert ingest.run_subcommand(["sync", "history", "src-1"]) == 0
+    out = capsys.readouterr().out
+    assert "new: 1" in out and "changed: 1" in out and "missing: 1" in out
+    for name in ("a.md", "b.md", "c.md"):
+        assert name in out
+
+
+def test_subcommand_schedule_set_pause_resume_clear(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _fake_api(monkeypatch, lambda m, p, b: {"ok": True})
+    assert (
+        ingest.run_subcommand(
+            ["schedule", "set", "src-1", "--interval-minutes", "60", "--weekdays", "0,2"]
+        )
+        == 0
+    )
+    assert ingest.run_subcommand(["schedule", "pause", "src-1"]) == 0
+    assert ingest.run_subcommand(["schedule", "resume", "src-1"]) == 0
+    assert ingest.run_subcommand(["schedule", "clear", "src-1"]) == 0
+    base = "/integrations/local_folder/sync/policy?account_id=src-1"
+    assert calls[0][0:2] == ("PUT", base)
+    assert calls[0][2]["interval_minutes"] == 60  # type: ignore[index]
+    assert calls[0][2]["weekdays"] == [0, 2]  # type: ignore[index]
+    assert calls[1] == ("POST", f"{base}/pause", {})
+    assert calls[2] == ("POST", f"{base}/resume", {})
+    assert calls[3][0:2] == ("DELETE", base)
+    assert "schedule cleared" in capsys.readouterr().out
+
+
+def test_subcommand_refusal_exit_1_and_usage_exit_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(method, path, payload):
+        raise ingest.IngestError("HTTP 409: a run is already active")
+
+    _fake_api(monkeypatch, lambda m, p, b: refuse(m, p, b))
+    assert ingest.run_subcommand(["sync", "run", "src-1"]) == 1
+    with pytest.raises(SystemExit) as exited:
+        ingest.run_subcommand(["source"])
+    assert exited.value.code == 2
+
+
+def test_one_shot_409_prints_conflicting_files_and_sync_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from urllib.error import HTTPError
+
+    detail = "Changed documents require update: /sources/1/docs/a.md, /sources/1/docs/b.md"
+    body = json.dumps({"detail": detail}).encode("utf-8")
+
+    def raise_conflict(request, timeout=0):
+        raise HTTPError(request.full_url, 409, "Conflict", {}, io.BytesIO(body))  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(ingest, "urlopen", raise_conflict)
+    with pytest.raises(ingest.IngestError) as excinfo:
+        post()
+    message = str(excinfo.value)
+    assert "/sources/1/docs/a.md" in message
+    assert "/sources/1/docs/b.md" in message
+    assert "source add --root /sources/1/docs" in message
+    assert "sync preview <source-id>" in message
+    assert "sync run <source-id>" in message

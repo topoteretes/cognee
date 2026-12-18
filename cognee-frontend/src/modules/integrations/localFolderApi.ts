@@ -37,9 +37,38 @@ export interface LocalFolderSource {
   slot_host_path?: string | null;
   options?: LocalFolderOptions | null;
   effective_options?: Record<string, unknown> | null;
+  server_default_options?: Record<string, unknown> | null;
   requires_preview: boolean;
   preview_generation: number;
   last_run?: LocalFolderRun | null;
+}
+
+export interface LocalFolderMember {
+  data_id: string;
+  source_id: string;
+  dataset_id: string;
+  relative_path: string;
+  processed: boolean;
+}
+
+export interface LocalFolderMembersResponse {
+  members: LocalFolderMember[];
+  can_write: boolean;
+  can_delete: boolean;
+}
+
+/**
+ * One-line rendering of the server's own processing defaults, e.g.
+ * "server default: sequential, 16 chunks/batch". Null fields are the server
+ * applying no dated default for that option, so they are left out.
+ */
+export function serverDefaultsText(defaults: Record<string, unknown> | null | undefined): string | null {
+  if (!defaults) return null;
+  const parts: string[] = [];
+  if (typeof defaults.processing_mode === "string") parts.push(defaults.processing_mode);
+  if (typeof defaults.chunks_per_batch === "number") parts.push(`${defaults.chunks_per_batch} chunks/batch`);
+  if (typeof defaults.data_per_batch === "number") parts.push(`${defaults.data_per_batch} doc/batch`);
+  return parts.length > 0 ? `server default: ${parts.join(", ")}` : null;
 }
 
 export interface LocalFolderRunFile {
@@ -188,6 +217,8 @@ export const localFolderApi = {
     request<{ files: LocalFolderRunFile[] }>(
       `runs/${runId}/files?offset=${offset}&limit=${limit}${fileClass ? `&class=${encodeURIComponent(fileClass)}` : ""}`,
     ),
+  listMembers: (datasetId: string) =>
+    request<LocalFolderMembersResponse>(`members?dataset_id=${encodeURIComponent(datasetId)}`),
   resyncItem: (sourceId: string, dataId: string) =>
     request<{ action: string }>(`sources/${sourceId}/items/${dataId}/resync`, json("POST", {})),
   forgetAndExcludeItem: (sourceId: string, dataId: string) =>
