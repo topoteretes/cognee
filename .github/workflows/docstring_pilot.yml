@@ -90,13 +90,13 @@ jobs:
 
     steps:
       - name: Check out dev
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           ref: dev
           persist-credentials: false
 
       - name: Check out pilot machinery from the triggering ref
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           path: automation-src
           persist-credentials: false
@@ -205,13 +205,13 @@ jobs:
       # Checkout does not persist credentials. Claude configures its read-only
       # token in Git; only validated, non-dry publication receives the write PAT.
       - name: Check out dev
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           ref: dev
           persist-credentials: false
 
       - name: Check out pilot machinery from the triggering ref
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           path: automation-src
           persist-credentials: false
@@ -240,7 +240,7 @@ jobs:
       # No cognee environment is needed: the guards are stdlib-only and the agent
       # reads source rather than running it. uv is here for ruff alone.
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
 
       # Match the pinned action's legitimate Git setup before taking the baseline.
       - name: Prepare read-only Git authentication
