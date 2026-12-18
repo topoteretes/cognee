@@ -170,6 +170,15 @@ async def stream_dataset_graph(
     The streaming counterpart of ``fetch_dataset_graph_data``: the same
     dataset-scoped database context, entered here and held until the last
     chunk, so the whole read runs in the task that iterates this generator.
+
+    Yields ``(event, data)`` pairs in this order: one ``meta`` (the resolved
+    seeds and the bounds), one ``chunk`` of compact nodes and links per store
+    chunk of up to ``chunk_size`` nodes, ``summary`` events for the graph-wide
+    fields, and a final ``done`` with the totals. Chunks carry only the
+    compact node properties, so a large graph reaches a client in pieces
+    instead of as one response holding every node with all its properties. Seeds
+    are resolved as in ``visualize_graph``, except that there is no
+    ``recall_result`` source and no ``full`` mode.
     """
     async with set_database_global_context_variables(
         dataset.id if dataset else None,
@@ -211,7 +220,18 @@ async def visualize_graph(
     By default renders a bounded subgraph around relevant seed nodes rather than
     the entire graph. Seeds are chosen by priority: ``seed_node_ids`` >
     ``recall_result`` provenance > ``query`` vector hits > highest-degree nodes.
-    Pass ``full=True`` for the legacy whole-graph render.
+    A source that yields no seeds passes the choice to the next one, and when
+    no source yields any, the page shows an empty graph. Pass ``full=True`` for
+    the legacy whole-graph render.
+
+    This connects the graph that add/cognify/remember built with how it was
+    later used. Passing a recall() result shows the graph elements behind the
+    answers that recorded their graph provenance. The Memory tab's timeline
+    shows the recent session history of searches and rated answers (the input
+    that improve() reinforces) over the same graph, with no ``search_events``
+    built by hand. A named dataset is resolved through a read permission
+    check, and an authorized dataset's graph is read inside that dataset's own
+    database context.
 
     Args:
         destination_file_path: Where to write the HTML (default: home dir).
@@ -236,10 +256,26 @@ async def visualize_graph(
         seed_node_ids: Explicit seed node ids for neighborhood expansion.
         recall_result: A recall/search result whose graph provenance
             (``used_graph_element_ids``) seeds the subgraph — "the subgraph
-            behind this answer".
+            behind this answer". The list that recall() returns can be passed
+            as returned; its entries that carry ``used_graph_element_ids``
+            (session QA entries) provide the seeds. A mapping with a
+            ``node_ids`` list is also accepted; any other shape contributes no
+            seeds.
         neighborhood_depth: k-hop expansion depth around the seeds (default 2).
         neighborhood_seed_top_k: Maximum number of seed nodes (default 10).
         max_nodes: Hard cap on rendered nodes after expansion (default 500).
+            When the cap applies, the seeds and the nodes nearest to them
+            are kept, and edges to dropped nodes are removed. ``full=True``
+            reads the whole graph without using the seed, depth and cap
+            arguments, although their values are still validated.
+
+    Returns:
+        str: The rendered HTML, which is also written to
+        ``destination_file_path`` (default ``~/graph_visualization.html``).
+
+    Raises:
+        ValueError: ``neighborhood_depth``, ``neighborhood_seed_top_k`` or
+            ``max_nodes`` is below 1.
     """
     graph_data, search_events = await fetch_visualization_data(
         user=user,
@@ -586,6 +622,14 @@ async def visualize_multi_user_graph(
     destination_file_path: str | None = None,
 ) -> Any:
     """Generate a visualization combining graph data from multiple user+dataset pairs.
+
+    Reads each pair's whole graph inside that pair's database context and
+    merges the results into one page. Each node without a ``source_user`` is
+    tagged with the pair's user (that user's email, or the user id when there
+    is no email), so the page shows whose memory a node came from. A node
+    present in several pairs keeps the tag from the first pair.
+    No permission check runs here and no subgraph bound applies. The caller
+    chooses which pairs may be combined.
 
     Args:
         user_dataset_pairs: list of (User, Dataset) tuples to aggregate.
