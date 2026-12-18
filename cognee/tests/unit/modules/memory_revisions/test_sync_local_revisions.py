@@ -1,4 +1,4 @@
-"""The store's origin and the revisions local work produces (plan unit 3)."""
+"""The store's origin and the revisions local work produces."""
 
 import asyncio
 import importlib

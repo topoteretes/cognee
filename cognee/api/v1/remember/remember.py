@@ -116,6 +116,83 @@ def _improve_error_text(improve_result: "ImproveResult") -> str | None:
     return "; ".join(errored) if errored else None
 
 
+async def _auto_improve_gate(
+    self_improvement: bool,
+    user,
+    dataset_id,
+    session_id: str | None = None,
+    session_ids: list[str] | None = None,
+) -> tuple[bool, str | None]:
+    """Whether the automatic improve runs, and why the host skipped it if it did.
+
+    IMPROVE_AUTO_ENABLED=false is the kill switch for automatic improves on
+    every path; an explicit self_improvement=True does not override it.
+    Fail-open on a bad IMPROVE_* value: this reads ImproveConfig, whose
+    validation raises on e.g. IMPROVE_FEEDBACK_ALPHA=0 — an improve-only knob
+    must never block ingestion, so the automatic improve is skipped instead.
+    Explicit improve() calls stay fail-loud on the same error.
+    """
+    from cognee.api.v1.remember.auto_improve_debounce import auto_improve_enabled
+
+    try:
+        auto_improve = bool(self_improvement) and auto_improve_enabled()
+    except Exception as config_error:
+        logger.warning(
+            "remember: invalid IMPROVE_* configuration, skipping automatic improve "
+            "(ingestion continues): %s",
+            config_error,
+            exc_info=True,
+        )
+        auto_improve = False
+    if self_improvement and not auto_improve:
+        logger.debug("remember: automatic improve disabled or unavailable")
+    if not auto_improve:
+        return False, None
+
+    # Host admission: the application embedding cognee may decline the
+    # automatic improve before it starts (a tenant with no LLM budget left
+    # would only fail at the first LLM call). The data is stored either way;
+    # the reason is reported on the result. The helper is fail-open and never
+    # raises.
+    from cognee.modules.improve.admission import auto_improve_skip_reason
+
+    skipped = await auto_improve_skip_reason(
+        user=user,
+        dataset_id=dataset_id,
+        session_id=session_id,
+        session_ids=[session_id] if session_id else list(session_ids or []),
+    )
+    if skipped:
+        logger.info("remember: automatic improve skipped by the host admission check (%s)", skipped)
+        return False, skipped
+    return True, None
+
+
+async def _run_auto_improve(result, dataset, user, session_ids: list[str] | None = None) -> None:
+    """Run the automatic improve after a cognify and record its outcome on ``result``.
+
+    The data is stored and cognified; a failed improve is reported on the
+    result, never as a failed remember (A5).
+    """
+    from cognee.api.v1.improve import improve
+
+    logger.info("remember: running self-improvement on dataset '%s'", dataset)
+    improve_kwargs = {"dataset": dataset, "user": user}
+    if session_ids:
+        improve_kwargs["session_ids"] = session_ids
+    try:
+        result.improve = await improve(**improve_kwargs)
+        result.improve_error = _improve_error_text(result.improve)
+    except Exception as exc:
+        result.improve_error = str(exc)
+        logger.warning("remember: self-improvement raised (non-fatal): %s", exc, exc_info=True)
+    else:
+        if result.improve_error:
+            logger.warning(
+                "remember: self-improvement reported errors (non-fatal): %s", result.improve_error
+            )
+
+
 class RememberKwargs(TypedDict, total=False):
     """Power-user overrides for remember(). Most users never need these.
 
@@ -2404,51 +2481,11 @@ async def _remember_inner(
         if dataset_id:
             operation_context.set_dataset(dataset_id)
 
-        # IMPROVE_AUTO_ENABLED=false is the kill switch for automatic improves
-        # on both paths; an explicit self_improvement=True does not override it.
-        # Fail-open on a bad IMPROVE_* value: this reads ImproveConfig, whose
-        # validation raises on e.g. IMPROVE_FEEDBACK_ALPHA=0 — an improve-only
-        # knob must never block ingestion, so remember() logs loudly and skips
-        # the auto-improve instead of raising before the data is stored.
-        # Explicit improve() calls stay fail-loud on the same error.
-        from cognee.api.v1.remember.auto_improve_debounce import auto_improve_enabled
-
-        try:
-            auto_improve = bool(self_improvement) and auto_improve_enabled()
-        except Exception as config_error:
-            logger.warning(
-                "remember: invalid IMPROVE_* configuration, skipping automatic improve "
-                "(ingestion continues): %s",
-                config_error,
-                exc_info=True,
-            )
-            auto_improve = False
-        if self_improvement and not auto_improve:
-            logger.debug("remember: automatic improve disabled or unavailable")
-
-        # Host admission: the application embedding cognee may decline the
-        # automatic improve before it starts (a tenant with no LLM budget left
-        # would only fail at the first LLM call). Asked only when an improve
-        # would otherwise run, on both paths, and before the session debounce
-        # below is consulted — a bridge that never starts must not spend the
-        # debounce window. The data is stored either way; the reason is
-        # reported on the result. The helper is fail-open and never raises.
-        improve_skipped: str | None = None
-        if auto_improve:
-            from cognee.modules.improve.admission import auto_improve_skip_reason
-
-            improve_skipped = await auto_improve_skip_reason(
-                user=user,
-                dataset_id=dataset_id,
-                session_id=session_id or None,
-                session_ids=[session_id] if session_id else list(session_ids or []),
-            )
-            if improve_skipped:
-                auto_improve = False
-                logger.info(
-                    "remember: automatic improve skipped by the host admission check (%s)",
-                    improve_skipped,
-                )
+        # Asked before the session debounce below is consulted: a bridge that
+        # never starts must not spend the debounce window.
+        auto_improve, improve_skipped = await _auto_improve_gate(
+            self_improvement, user, dataset_id, session_id or None, session_ids
+        )
 
         # Session memory: store in session cache, then optionally bridge to graph
         if session_id:
@@ -2568,30 +2605,6 @@ async def _remember_inner(
         # The cognify run is the one callers follow; its id is known from here on.
         result.pipeline_run_id = str(cognify_run.pipeline_run_id)
 
-        async def _run_improve():
-            from cognee.api.v1.improve import improve
-
-            logger.info("remember: running self-improvement on dataset '%s'", dataset_name)
-            improve_kwargs = {"dataset": dataset_id or dataset_name, "user": user}
-            if session_ids:
-                improve_kwargs["session_ids"] = session_ids
-            try:
-                result.improve = await improve(**improve_kwargs)
-                result.improve_error = _improve_error_text(result.improve)
-            except Exception as exc:
-                # The data is stored and cognified; a failed improve is
-                # reported on the result, never as a failed remember (A5).
-                result.improve_error = str(exc)
-                logger.warning(
-                    "remember: self-improvement raised (non-fatal): %s", exc, exc_info=True
-                )
-            else:
-                if result.improve_error:
-                    logger.warning(
-                        "remember: self-improvement reported errors (non-fatal): %s",
-                        result.improve_error,
-                    )
-
         if declared_repositories:
             from cognee import __version__ as cognee_version
             from cognee.shared.utils import send_telemetry
@@ -2633,7 +2646,7 @@ async def _remember_inner(
             # Declared repositories without their documents store no chunks,
             # entities or sessions, so the improve stages have nothing to enrich.
             if auto_improve and not code_only:
-                await _run_improve()
+                await _run_auto_improve(result, dataset_id or dataset_name, user, session_ids)
 
         # Permanent memory: add + cognify (+ optional improve)
         async def _run():
@@ -2683,7 +2696,7 @@ async def _remember_inner(
             result._resolve(cognify_result)
 
             if auto_improve:
-                await _run_improve()
+                await _run_auto_improve(result, dataset_id or dataset_name, user, session_ids)
 
             if after_run_hook_error is not None:
                 raise after_run_hook_error

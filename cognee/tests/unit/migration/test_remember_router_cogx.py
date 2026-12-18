@@ -5,6 +5,8 @@ monkeypatched, so no databases, LLM calls, or network are involved. Archive
 unpacking and COGX parsing run for real against small in-memory tarballs.
 """
 
+import shutil
+import tempfile
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -67,6 +69,15 @@ class FakeRememberResult:
         return result
 
 
+@pytest.fixture(autouse=True)
+def uploads_under_tmp_path(monkeypatch, tmp_path):
+    """Make the router unpack uploads under ``tmp_path``, which pytest cleans up.
+
+    The import owns the upload directory; fakes that skip the import leave it.
+    """
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
 @pytest.fixture
 def app():
     app = FastAPI()
@@ -93,7 +104,14 @@ def fake_import(monkeypatch):
 
     calls = []
 
-    async def _fake_import_memory_source(source, dataset_name, user, run_in_background=False):
+    async def _fake_import_memory_source(
+        source,
+        dataset_name,
+        user,
+        run_in_background=False,
+        self_improvement=False,
+        upload_directory=None,
+    ):
         records = [record async for record in source.records()]
         calls.append(
             {
@@ -102,10 +120,13 @@ def fake_import(monkeypatch):
                 "dataset_name": dataset_name,
                 "user": user,
                 "run_in_background": run_in_background,
+                "self_improvement": self_improvement,
                 "record_kinds": sorted(record.kind for record in records),
                 "memories": [memory.identifier async for memory in source.memories()],
             }
         )
+        # The import owns the upload directory and removes it after reading.
+        shutil.rmtree(upload_directory)
         return FakeRememberResult(dataset_name=dataset_name)
 
     _fake_import_memory_source.calls = calls
@@ -139,6 +160,8 @@ class TestCogxArchiveHappyPath:
         assert call["dataset_name"] == "test_dataset"
         assert call["user"] is MOCK_USER
         assert call["run_in_background"] is False
+        # Left out, self_improvement is on, as for every other multipart upload.
+        assert call["self_improvement"] is True
         # The archive was really unpacked and parsed (2 entities, 1 fact).
         assert call["record_kinds"] == ["entity", "entity", "fact"]
 
@@ -183,7 +206,7 @@ class TestCogxArchiveHappyPath:
         ]
         call_count = {"value": 0}
 
-        async def fake_import_memory_source(source, dataset_name, user, run_in_background=False):
+        async def fake_import_memory_source(source, dataset_name, user, **options):
             result = results[call_count["value"]]
             call_count["value"] += 1
             return result
@@ -273,7 +296,7 @@ class TestCogxArchiveErrorMapping:
     def test_value_error_returns_400(self, client, monkeypatch, tmp_path):
         import cognee.modules.migration as migration_pkg
 
-        async def raising_import(source, dataset_name, user, run_in_background=False):
+        async def raising_import(source, dataset_name, user, **options):
             raise ValueError("archive written by a newer COGX version")
 
         monkeypatch.setattr(migration_pkg, "import_memory_source", raising_import)
@@ -294,7 +317,7 @@ class TestCogxArchiveErrorMapping:
     def test_http_exception_not_swallowed_into_409(self, client, monkeypatch, tmp_path):
         import cognee.modules.migration as migration_pkg
 
-        async def raising_import(source, dataset_name, user, run_in_background=False):
+        async def raising_import(source, dataset_name, user, **options):
             raise HTTPException(status_code=403, detail="forbidden dataset")
 
         monkeypatch.setattr(migration_pkg, "import_memory_source", raising_import)
@@ -311,7 +334,7 @@ class TestCogxArchiveErrorMapping:
     def test_unexpected_error_returns_409(self, client, monkeypatch, tmp_path):
         import cognee.modules.migration as migration_pkg
 
-        async def raising_import(source, dataset_name, user, run_in_background=False):
+        async def raising_import(source, dataset_name, user, **options):
             raise RuntimeError("boom")
 
         monkeypatch.setattr(migration_pkg, "import_memory_source", raising_import)
@@ -374,6 +397,40 @@ class TestOmpPayloadUpload:
         )
 
         _assert_omp_import(resp, fake_import)
+
+    def test_a_background_import_still_reads_its_bundle_after_the_response(
+        self, client, monkeypatch, tmp_path
+    ):
+        import asyncio
+
+        import cognee.modules.migration as migration_pkg
+
+        sources = []
+
+        async def import_later(source, dataset_name, user, **options):
+            sources.append(source)  # the background run reads it after the response
+            return FakeRememberResult(dataset_name=dataset_name)
+
+        monkeypatch.setattr(migration_pkg, "import_memory_source", import_later)
+        tar_path = pack_archive(_omp_bundle(tmp_path), tmp_path / "export.tar.gz")
+
+        resp = client.post(
+            "/remember",
+            data={
+                "datasetName": "test_dataset",
+                "content_type": "cogx-archive",
+                "run_in_background": "true",
+            },
+            files=[_upload(tar_path.read_bytes(), "export.tar.gz")],
+        )
+
+        assert resp.status_code == 200
+        (source,) = sources
+
+        async def read_memories():
+            return [memory.identifier async for memory in source.memories()]
+
+        assert asyncio.run(read_memories()) == [OMP_MEMORY["identifier"]]
 
     def test_zip_bundle_goes_to_the_omp_source(self, client, fake_import, tmp_path):
         import zipfile

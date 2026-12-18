@@ -285,9 +285,9 @@ async def digest_memories(records: AsyncIterable[COGXRecord]) -> list[OMPMemory]
 def data_item_from_memory(memory: OMPMemory, data_id: UUID) -> DataItem:
     """The DataItem that lands a received memory's body in the Data row ``data_id``.
 
-    ``title`` becomes the label, ``tags`` the item's node set and
-    ``cognee.external_metadata`` the external metadata. Every other field
-    stays in the revision's envelope.
+    ``title`` becomes the label, ``tags`` the item's node set, ``weight`` its
+    importance weight and ``cognee.external_metadata`` the external metadata.
+    Every other field stays in the revision's envelope.
     """
     external_metadata = (memory.model_extra or {}).get(EXTERNAL_METADATA_FIELD)
     return DataItem(
@@ -298,6 +298,7 @@ def data_item_from_memory(memory: OMPMemory, data_id: UUID) -> DataItem:
         external_metadata=external_metadata if isinstance(external_metadata, dict) else None,
         node_set=memory.tags,
         data_id=data_id,
+        importance_weight=memory.weight,
     )
 
 
@@ -812,6 +813,9 @@ async def stream_graph_from_source(
             for node in chunk:
                 if getattr(node, "is_a", None) is not None:
                     chunk_owners[(str(node.id), str(node.is_a.id), "is_a")] = node_owners[node.id]
+                    # The write reaches the type through is_a, also in a chunk
+                    # the type is not in: name its owners here too.
+                    chunk_owners[str(node.is_a.id)] = node_owners[node.is_a.id]
         await flush(chunk, owner_map=chunk_owners)
     known_node_ids.update(node.id for node in ordered_nodes)
     for external_id, node in by_external_id.items():

@@ -20,7 +20,7 @@ class Dataset(Base):
     tenant_id = Column(Uuid, index=True, nullable=True)
 
     # Version of this dataset's grant list, as an OMP manifest states it.
-    # Raised when a grant is revoked.
+    # Raised whenever a grant is added or removed.
     acl_version = Column(Integer, nullable=False, server_default="0")
 
     acls = relationship("ACL", back_populates="dataset", cascade="all, delete-orphan")

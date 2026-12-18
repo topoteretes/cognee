@@ -145,6 +145,19 @@ def get_forget_router() -> APIRouter:
         )
 
         from cognee.api.v1.forget import forget
+        from cognee.modules.memory_revisions.record_forget import (
+            FORGET_REASONS,
+            validate_forget_reason,
+        )
+
+        try:
+            validate_forget_reason(payload.reason)
+        except ValueError:
+            # Its own 422: the generic one below names only the dataset arguments.
+            return JSONResponse(
+                status_code=422,
+                content={"error": f"Invalid reason. Expected one of {', '.join(FORGET_REASONS)}."},
+            )
 
         try:
             result = await forget(

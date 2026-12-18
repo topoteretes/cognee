@@ -20,6 +20,21 @@ from typing import Any
 MAX_SAFE_INTEGER = 2**53
 
 
+def unsafe_integers_as_strings(value: Any) -> Any:
+    """``value`` with every integer beyond ``MAX_SAFE_INTEGER`` written as its decimal string.
+
+    For JSON a writer builds itself; a value someone else canonicalized must
+    not be rewritten, since that changes what its checksum covers.
+    """
+    if isinstance(value, dict):
+        return {key: unsafe_integers_as_strings(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [unsafe_integers_as_strings(item) for item in value]
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > MAX_SAFE_INTEGER:
+        return str(value)
+    return value
+
+
 def format_number(value: float) -> str:
     """Write a number as ECMAScript ``Number.prototype.toString`` does.
 
@@ -40,7 +55,8 @@ def format_number(value: float) -> str:
     # only the placement of the decimal point and exponent differs.
     sign, digit_tuple, exponent = Decimal(repr(value)).as_tuple()
     digits = "".join(str(digit) for digit in digit_tuple).rstrip("0")
-    exponent += len(digit_tuple) - len(digits)
+    # NaN and infinities were refused above, so the exponent is a number, not 'n'/'N'/'F'.
+    exponent = int(exponent) + len(digit_tuple) - len(digits)
     digit_count = len(digits)
     point = digit_count + exponent  # digits before the decimal point
 

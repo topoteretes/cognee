@@ -1,6 +1,11 @@
 import pytest
 
-from cognee.shared.canonical_json import canonical_json, format_number
+from cognee.shared.canonical_json import (
+    MAX_SAFE_INTEGER,
+    canonical_json,
+    format_number,
+    unsafe_integers_as_strings,
+)
 
 
 @pytest.mark.parametrize(
@@ -97,3 +102,20 @@ def test_rejects_non_json_values():
         canonical_json({1: "a"})
     with pytest.raises(ValueError):
         canonical_json("\ud800")
+
+
+def test_unsafe_integers_become_strings_so_the_value_canonicalizes():
+    value = {
+        "id": 2**63 - 1,
+        "nested": [{"low": -(2**60)}, MAX_SAFE_INTEGER],
+        "plain": [True, 1.5, "x", None],
+    }
+
+    safe = unsafe_integers_as_strings(value)
+
+    assert safe == {
+        "id": "9223372036854775807",
+        "nested": [{"low": "-1152921504606846976"}, MAX_SAFE_INTEGER],
+        "plain": [True, 1.5, "x", None],
+    }
+    canonical_json(safe)  # no longer raises

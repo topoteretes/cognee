@@ -12,7 +12,6 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote, urlparse
 from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 import pytest
@@ -28,6 +27,7 @@ from cognee.infrastructure.databases.provenance import (
     make_chunk_source_ref_key,
     make_source_ref_key,
 )
+from cognee.infrastructure.files.utils.get_data_file_path import get_data_file_path
 from cognee.modules.data.models import Data
 from cognee.modules.graph.models import Edge, Node
 from cognee.modules.memory_revisions.get_store_origin import get_store_origin
@@ -46,6 +46,7 @@ from cognee.modules.migration.omp import (
 )
 from cognee.modules.migration.omp_bundle import GRAPH_DIRECTORY, write_bundle
 from cognee.modules.migration.sources.omp import OMPSource, open_archive_source
+from cognee.modules.users.permissions.methods.get_dataset_grants import DatasetGrants
 from cognee.modules.users.permissions.methods.get_dataset_space import DatasetSpace
 from cognee.tasks.ingestion.data_item import DataItem
 
@@ -104,7 +105,7 @@ class LedgerGraph(FakeGraph):
 @pytest.fixture
 def exporter(store, engine, monkeypatch):
     """Export one of the store's datasets, with stand-ins around the revision store."""
-    state = SimpleNamespace(graph=FakeGraph(), grants=[("user:someone", "read")])
+    state = SimpleNamespace(graph=FakeGraph(), grants=[("user:someone", "read")], grant_reads=0)
 
     @asynccontextmanager
     async def database_context(*args, **kwargs):
@@ -115,7 +116,11 @@ def exporter(store, engine, monkeypatch):
         name = datasets[0]
         return [
             SimpleNamespace(
-                id=store.datasets[name], owner_id=store.user.id, name=name, acl_version=3
+                # Read before the export: a grant since raised it to the snapshot's 3.
+                id=store.datasets[name],
+                owner_id=store.user.id,
+                name=name,
+                acl_version=2,
             )
         ]
 
@@ -125,13 +130,15 @@ def exporter(store, engine, monkeypatch):
     async def get_user(user_id):
         return store.user
 
-    async def get_dataset_space(dataset):
+    async def get_dataset_space(dataset, grants):
+        assert grants == state.grants
         return DatasetSpace(
             name=f"user:{dataset.id}", kind="user", owner=f"user:{dataset.owner_id}"
         )
 
     async def get_dataset_grants(dataset_id):
-        return state.grants
+        state.grant_reads += 1
+        return DatasetGrants(version=3, grants=state.grants)
 
     async def no_edge_support(dataset_id, edges):
         return {}
@@ -268,6 +275,19 @@ async def test_manifest_states_the_stores_migration_revision(
     assert read_manifest(tmp_path / "bundle")["cognee.migration_revision"] == "some_migration_slug"
     # The importing store re-stamps itself back to it.
     assert OMPSource(tmp_path / "bundle").migration_revision == "some_migration_slug"
+
+
+async def test_one_grant_list_snapshot_versions_the_memories_and_the_manifest(
+    store, exporter, tmp_path
+):
+    await remember(store, LOCAL, "Status updates move to Friday")
+
+    await exporter.export(LOCAL, tmp_path / "bundle")
+
+    (memory,) = read_memories(tmp_path / "bundle").values()
+    (grants,) = read_manifest(tmp_path / "bundle")["grants"]
+    assert memory.access["acl"]["version"] == grants["version"] == 3
+    assert exporter.grant_reads == 1
 
 
 async def test_grants_are_stated_only_for_a_caller_holding_share(store, exporter, tmp_path):
@@ -765,7 +785,7 @@ async def test_the_stored_file_is_read_in_binary(store, exporter, tmp_path):
     body = "one\r\ntwo\rthree\n"
     data_id = await remember(store, LOCAL, body)
     row = (await store.data_rows())[data_id]
-    stored = Path(unquote(urlparse(row.raw_data_location).path)).read_bytes()
+    stored = Path(get_data_file_path(row.raw_data_location)).read_bytes()
     assert stored == body.encode("utf-8")
 
     await exporter.export(LOCAL, tmp_path / "bundle")
@@ -961,7 +981,7 @@ async def test_a_head_keeps_its_content_until_the_revision_superseding_it_lands(
 
 
 def stored_text(row) -> str:
-    return Path(unquote(urlparse(row.raw_data_location).path)).read_text(encoding="utf-8")
+    return Path(get_data_file_path(row.raw_data_location)).read_text(encoding="utf-8")
 
 
 async def test_graph_of_data_items_that_are_not_exported_is_withheld(store, exporter, tmp_path):

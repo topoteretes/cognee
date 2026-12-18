@@ -87,7 +87,7 @@ async def test_the_kept_head_supersedes_the_others_and_their_content_is_erased(
     (head,) = [row for row in revisions if row.is_head]
     assert head.rev == resolved["rev"] and head.conflict_id is None
     assert head.parents == ["r1b", "r1a"]
-    assert head.envelope["provenance"][-1]["id"] == str(store.user.id)
+    assert head.envelope["provenance"][-1]["id"] == f"user:{store.user.id}"
     assert head.envelope["provenance"][-1]["contribution"] == "resolved"
     # Only the kept content is left, and no row waits to be erased.
     assert store.deleted == [heads["r1a"].data_id]

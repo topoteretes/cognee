@@ -23,19 +23,14 @@ space_module = sys.modules["cognee.modules.users.permissions.methods.get_dataset
 ROLE, TENANT, OTHER_USER = f"team:{uuid4()}", f"org:{uuid4()}", f"user:{uuid4()}"
 
 
-def patch_space(monkeypatch, grants, parent_user_id=None):
+def patch_space(monkeypatch, parent_user_id=None):
     dataset = SimpleNamespace(id=uuid4(), owner_id=uuid4())
 
     async def fake_get_user(user_id):
         assert user_id == dataset.owner_id
         return SimpleNamespace(id=user_id, parent_user_id=parent_user_id)
 
-    async def fake_get_dataset_grants(dataset_id):
-        assert dataset_id == dataset.id
-        return grants
-
     monkeypatch.setattr(space_module, "get_user", fake_get_user)
-    monkeypatch.setattr(space_module, "get_dataset_grants", fake_get_dataset_grants)
     return dataset
 
 
@@ -54,24 +49,24 @@ def patch_space(monkeypatch, grants, parent_user_id=None):
     ],
 )
 async def test_kind_is_the_widest_reader(monkeypatch, grants, parent_user_id, kind):
-    dataset = patch_space(monkeypatch, grants, parent_user_id)
+    dataset = patch_space(monkeypatch, parent_user_id)
     owner_kind = "agent" if parent_user_id else "user"
 
-    assert await get_dataset_space(dataset) == DatasetSpace(
+    assert await get_dataset_space(dataset, grants) == DatasetSpace(
         name=f"{kind}:{dataset.id}", kind=kind, owner=f"{owner_kind}:{dataset.owner_id}"
     )
 
 
 @pytest.mark.asyncio
 async def test_a_dataset_whose_owner_account_is_gone_is_still_a_space(monkeypatch):
-    dataset = patch_space(monkeypatch, [(ROLE, "read")])
+    dataset = patch_space(monkeypatch)
 
     async def owner_is_gone(user_id):
         raise EntityNotFoundError(message=f"Could not find user: {user_id}")
 
     monkeypatch.setattr(space_module, "get_user", owner_is_gone)
 
-    assert await get_dataset_space(dataset) == DatasetSpace(
+    assert await get_dataset_space(dataset, [(ROLE, "read")]) == DatasetSpace(
         name=f"team:{dataset.id}", kind="team", owner=f"user:{dataset.owner_id}"
     )
 
@@ -90,10 +85,10 @@ def test_principal_names():
 async def test_grants_name_principals_by_id(monkeypatch):
     user_id, agent_id, role_id, tenant_id = uuid4(), uuid4(), uuid4(), uuid4()
     rows = [
-        (tenant_id, "tenant", None, "read"),
-        (role_id, "role", None, "write"),
-        (agent_id, "user", user_id, "read"),
-        (user_id, "user", None, "share"),
+        (7, tenant_id, "tenant", None, "read"),
+        (7, role_id, "role", None, "write"),
+        (7, agent_id, "user", user_id, "read"),
+        (7, user_id, "user", None, "share"),
     ]
 
     @asynccontextmanager
@@ -109,11 +104,14 @@ async def test_grants_name_principals_by_id(monkeypatch):
         lambda: SimpleNamespace(get_async_session=get_async_session),
     )
 
-    assert await grants_module.get_dataset_grants(uuid4()) == sorted(
-        [
-            (f"org:{tenant_id}", "read"),
-            (f"team:{role_id}", "write"),
-            (f"agent:{agent_id}", "read"),
-            (f"user:{user_id}", "share"),
-        ]
+    assert await grants_module.get_dataset_grants(uuid4()) == grants_module.DatasetGrants(
+        version=7,
+        grants=sorted(
+            [
+                (f"org:{tenant_id}", "read"),
+                (f"team:{role_id}", "write"),
+                (f"agent:{agent_id}", "read"),
+                (f"user:{user_id}", "share"),
+            ]
+        ),
     )
