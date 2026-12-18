@@ -31,6 +31,14 @@ def lane(store, monkeypatch):  # noqa: F811 -- imported pytest fixture
     dataset = SimpleNamespace(id=UUID(store.scope.dataset_id), owner_id=uuid4())
     stored = store.nodes[store.cid]
     store.scope.entities[stored["about_id"]] = {"id": stored["about_id"], "name": "Company"}
+    # retire_forgotten_decisions reads the subject and value nodes from the graph.
+    store.nodes[stored["about_id"]] = {
+        "id": stored["about_id"],
+        "type": "Entity",
+        "name": "Company",
+    }
+    for value_id, name in [(store.alice, "Alice"), (store.bob, "Bob")]:
+        store.nodes[value_id] = {"id": value_id, "type": "Entity", "name": name}
     # read_entity_facts lists every entity among the scope's nodes.
     store.scope.nodes[stored["about_id"]] = store.scope.entities[stored["about_id"]]
     for fact in store.scope.facts.values():
