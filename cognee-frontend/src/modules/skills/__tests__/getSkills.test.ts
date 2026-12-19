@@ -83,6 +83,17 @@ describe("getSkills", () => {
     }
   });
 
+  it("stops if the pod ignores offset and repeats the first page", async () => {
+    const all = rawSkills(1000);
+    const fetch = jest.fn(async () => ({ json: async () => all }) as Response);
+    const instance = { fetch } as unknown as CogneeInstance;
+
+    const skills = await getSkills(instance, "dataset-1");
+
+    expect(skills).toHaveLength(1000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("returns an empty list for a non-array response", async () => {
     const { instance } = instanceServing({ error: "nope" });
 

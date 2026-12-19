@@ -17,6 +17,7 @@ export default async function getSkills(
   includeInactive = false,
 ): Promise<Skill[]> {
   const skills: Skill[] = [];
+  let previousFirstId: string | undefined;
 
   for (let offset = 0; ; offset += PAGE_SIZE) {
     const params = new URLSearchParams({
@@ -32,6 +33,11 @@ export default async function getSkills(
     });
     const data: SkillRaw[] = await response.json();
     if (!Array.isArray(data)) break;
+
+    // A pod that honours limit but ignores offset returns the same full
+    // page forever; stop instead of paging (and growing memory) endlessly.
+    if (data.length > 0 && data[0].id === previousFirstId) break;
+    previousFirstId = data[0]?.id;
 
     skills.push(...data.map(mapSkill));
     if (data.length < PAGE_SIZE) break;
