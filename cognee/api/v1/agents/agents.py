@@ -88,9 +88,9 @@ class agents:
 
         The agent receives read and write permission on each dataset in
         ``datasets``, so a process using its API key works with those datasets
-        under the agent's own identity. Every dataset is
-        resolved and checked before the agent is created; a failed check
-        leaves no agent, API key or partial grant behind.
+        under the agent's own identity. Every dataset is resolved and checked
+        before the agent is created; a failed check leaves no agent, API key or
+        partial grant behind.
 
         Args:
             name: Agent name. It is lowercased and spaces become hyphens; the
