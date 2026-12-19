@@ -1,10 +1,10 @@
 """Per-adapter capability probe for the improve loop (plan Part 5.6).
 
 Feedback weights exist on the Ladybug and Neo4j adapters, truth state on
-Ladybug alone. Everywhere else ``GraphDBInterface`` holds stubs that raise
-``NotImplementedError``. Rather than letting a stage discover that by failing
-into a swallowed warning, the orchestrator probes the adapter once per run and
-hands the answer to every stage on ``ImproveRunInputs.capabilities``.
+Ladybug alone. Conflict review needs edge-triple deletion. On unsupported
+backends, ``GraphDBInterface`` holds stubs that raise. To avoid starting stages
+that cannot finish, the orchestrator probes the adapter once per run and hands
+the answer to every stage on ``ImproveRunInputs.capabilities``.
 
 An adapter supports a method when its class overrides the interface's stub
 (compared by function identity), or when it declares an explicit boolean class
@@ -22,6 +22,7 @@ logger = get_logger("improve.capabilities")
 
 _FEEDBACK_WEIGHT_METHODS = ("set_node_feedback_weights", "set_edge_feedback_weights")
 _TRUTH_STATE_METHODS = ("get_node_truth_state", "set_node_truth_state")
+_EDGE_TRIPLE_DELETION_METHODS = ("delete_edge_triples",)
 
 
 class GraphCapabilities(BaseModel):
@@ -31,6 +32,7 @@ class GraphCapabilities(BaseModel):
 
     supports_feedback_weights: bool
     supports_truth_state: bool
+    supports_edge_triple_deletion: bool = True
     adapter: str | None = None
 
     @classmethod
@@ -84,6 +86,9 @@ def probe_graph_capabilities(engine: Any) -> GraphCapabilities:
             engine, "supports_feedback_weights", _FEEDBACK_WEIGHT_METHODS
         ),
         supports_truth_state=_supports(engine, "supports_truth_state", _TRUTH_STATE_METHODS),
+        supports_edge_triple_deletion=_supports(
+            engine, "supports_edge_triple_deletion", _EDGE_TRIPLE_DELETION_METHODS
+        ),
         adapter=engine.__class__.__name__,
     )
 

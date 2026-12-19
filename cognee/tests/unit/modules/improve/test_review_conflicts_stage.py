@@ -59,7 +59,13 @@ def review(monkeypatch):
 
 @pytest.mark.parametrize(
     "reason",
-    ["turned_off", "no_llm_configured", "edge_evidence_disabled", "disabled_by_config"],
+    [
+        "turned_off",
+        "backend_unsupported",
+        "no_llm_configured",
+        "edge_evidence_disabled",
+        "disabled_by_config",
+    ],
 )
 @pytest.mark.asyncio
 async def test_gates_do_no_pipeline_work(review, monkeypatch, reason):
@@ -68,6 +74,13 @@ async def test_gates_do_no_pipeline_work(review, monkeypatch, reason):
     inputs = review.inputs
     if reason == "turned_off":
         inputs = replace(inputs, review_conflicts=False)
+    elif reason == "backend_unsupported":
+        inputs = replace(
+            inputs,
+            capabilities=inputs.capabilities.model_copy(
+                update={"supports_edge_triple_deletion": False}
+            ),
+        )
     elif reason == "no_llm_configured":
         monkeypatch.setattr(stages, "llm_available", lambda: False)
     elif reason == "edge_evidence_disabled":
