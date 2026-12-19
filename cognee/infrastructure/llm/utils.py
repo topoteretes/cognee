@@ -174,6 +174,55 @@ def get_llm_token_ceiling() -> int:
     return config.llm_max_completion_tokens
 
 
+def get_model_max_input_tokens(model_name: str) -> int | None:
+    """The model's prompt window from litellm's model table, or None when unknown.
+
+    ``max_input_tokens`` is what the provider counts a prompt against. Models litellm
+    lists only a completion limit for, or none at all, fall back to ``max_tokens``;
+    the same fallback the infer-schema sampling budget uses. A cognee model name may
+    carry the provider as a prefix (``openai/gpt-4o-mini``); litellm's table holds the
+    bare name, so both are tried.
+    """
+    # Imported here, not at module scope: this module is on the ``import cognee``
+    # path and litellm (with the OpenAI SDK behind it) is half of that import.
+    import litellm
+
+    for name in (model_name, model_name.split("/", 1)[-1]):
+        info = litellm.model_cost.get(name)
+        if info:
+            limit = info.get("max_input_tokens") or info.get("max_tokens")
+            if limit:
+                return limit
+    logger.debug("Model %r not found in LiteLLM's model_cost.", model_name)
+    return None
+
+
+def get_llm_input_ceiling(*, explicit_tokens: int | None = None) -> int:
+    """The prompt tokens one call may send to the configured model.
+
+    A model litellm knows comes with a window, and the answer the call may write
+    is part of it, so the completion ceiling is subtracted from that window; half
+    the window stays the floor, for a model whose completion ceiling is the larger
+    number. A model litellm does not know has no window to read, and the completion
+    ceiling stands in for one, as it does in :func:`get_llm_token_ceiling`.
+
+    ``explicit_tokens`` is a prompt budget the deployment named itself. A listed
+    model's window is a measured limit, so the ceiling still lowers the named budget.
+    For a model litellm does not list, the ceiling is only the completion ceiling
+    standing in for a window this code cannot read, so the named budget is the cap:
+    the operator's statement about their own model outranks the guess.
+    """
+    # NOTE: Import must be done in function to avoid circular import issue
+    from cognee.infrastructure.llm.config import get_llm_context_config
+
+    config = get_llm_context_config()
+    ceiling = get_llm_token_ceiling()
+    window = get_model_max_input_tokens(config.llm_model)
+    if window is None:
+        return ceiling if explicit_tokens is None else explicit_tokens
+    return max(window - ceiling, window // 2)
+
+
 def get_llm_tokenizer() -> TikTokenTokenizer:
     """Use the model's encoding, or the default for models unknown to tiktoken."""
     # NOTE: Import must be done in function to avoid circular import issue

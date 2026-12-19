@@ -14,6 +14,7 @@ Environment variables (prefix ``IMPROVE_``)::
     IMPROVE_STAGES_DISABLED=a,b        # csv of stage names to skip
     IMPROVE_FEEDBACK_ALPHA=0.1         # learning rate for feedback weights, (0, 1]
     IMPROVE_REVIEW_CONFLICTS=true      # review source facts and dated conflicts
+    IMPROVE_REVIEW_INPUT_TOKENS=32000  # tokens one conflict-review call may send
     IMPROVE_GLOBAL_CONTEXT_INDEX=true  # build the global context index (dataset routing reads it)
     IMPROVE_EFFECTIVE_DATE_KEY=effective_date  # document metadata source-date key
     IMPROVE_TRACE_WINDOW_STEPS=0       # agent trace steps per persisted document; 0 = all pending
@@ -42,6 +43,16 @@ class ImproveConfig(BaseSettings):
     # The defaults for improve(review_conflicts=None) and
     # improve(build_global_context_index=None); an explicit argument wins.
     review_conflicts: bool = True
+    # Tokens one conflict-review call may spend on its prompt: the system prompt, the
+    # response schema and the subjects' sections. A model litellm lists a window for
+    # lowers it to that window (``get_llm_input_ceiling``). A model litellm does not
+    # list has only the completion ceiling standing in for a window, and a value the
+    # deployment set itself is not lowered to that stand-in: it is the operator's
+    # statement about the model they run, and it still applies to the whole prompt.
+    # The default fits a fact-rich entity in one call; the 8_000 this replaced left a
+    # model litellm does not list with ~2_000 usable tokens, so sections were
+    # truncated and the answer still cited what the model had not seen.
+    review_input_tokens: int = 32_000
     # On: the stage is LLM-free and watermark-gated, and dataset routing is
     # only as complete as this index. Off, routing still runs, but an
     # unindexed dataset is searched only when the routed ones retrieve
@@ -87,6 +98,16 @@ class ImproveConfig(BaseSettings):
     def coding_distillation(self) -> bool:
         return self.distillation_mode == "coding"
 
+    @property
+    def review_input_tokens_explicit(self) -> bool:
+        """True when the deployment set IMPROVE_REVIEW_INPUT_TOKENS; False for the default.
+
+        The default is a guess at a fact-rich call, so it stays below whatever ceiling
+        the model implies. A value the deployment chose is a decision about its own
+        model, and only a window litellm lists a measurement for may lower it.
+        """
+        return "review_input_tokens" in self.model_fields_set
+
     @field_validator("distillation_mode", mode="before")
     @classmethod
     def _normalize_mode(cls, value: Any) -> str:
@@ -108,6 +129,13 @@ class ImproveConfig(BaseSettings):
     def _alpha_in_unit_interval(cls, value: float) -> float:
         if value <= 0 or value > 1:
             raise ValueError("feedback_alpha must be in range (0, 1]")
+        return value
+
+    @field_validator("review_input_tokens")
+    @classmethod
+    def _review_input_tokens_positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("review_input_tokens must be > 0")
         return value
 
     @field_validator("trace_window_steps")
