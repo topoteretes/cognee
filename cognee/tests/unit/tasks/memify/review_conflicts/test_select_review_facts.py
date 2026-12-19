@@ -82,6 +82,27 @@ def test_paired_statements(scope, case, paired):
     assert find_statement_pairs(scope.facts).get("acme") == ([{"e1", "e2"}] if paired else None)
 
 
+_COOLDOWN = "The agreed cooldown for embedding throttling is 900 seconds."
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("Throttling lapses after 60 seconds without new evidence.", _COOLDOWN),
+        ("throttling lapses after 60 seconds without new evidence.", _COOLDOWN),
+        ("Throttling Ollama calls lapses after 60 seconds.", _COOLDOWN),
+        # Only a name in common: paired too, and left to the review call to reject.
+        ("Alice Smith approved 3 invoices", "Alice Smith hired 5 engineers"),
+    ],
+)
+def test_capitalised_words_count_as_shared_content(scope, first, second):
+    scope.facts = {
+        "e1": fact("e1", "acme", "2020-05-01", relationship="contains", text=first),
+        "e2": fact("e2", "acme", "2026-01-10", relationship="contains", text=second),
+    }
+    assert find_statement_pairs(scope.facts).get("acme") == [{"e1", "e2"}]
+
+
 def test_watermarked_subject_without_new_facts_shows_its_whole_section(scope):
     # Nothing was written since the last review, so nothing is narrowed.
     scope.since = datetime(2026, 9, 1, tzinfo=timezone.utc)
