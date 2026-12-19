@@ -87,7 +87,8 @@ async def register_sql_connection(
     Raises:
         ToolError: ``name`` is empty or the provider is unsupported.
         RuntimeError: No credential encryption key is configured
-            (``INTEGRATION_CREDENTIALS_KEYS``); the connection string is never
+            (``INTEGRATION_CREDENTIALS_KEYS``, or the legacy single-key
+            ``INTEGRATION_CREDENTIALS_KEY``); the connection string is never
             stored in plaintext.
     """
     from cognee.modules.tools.connections import register_tool_connection
@@ -168,8 +169,9 @@ async def propose_sql_write(
         ToolWriteNotAllowedError: The connection was not registered with
             ``allow_writes=True``.
         ToolConnectionNotFoundError: No such connection for this user.
-        ToolError: The LLM judged the correction impossible as a single UPDATE,
-            or no valid draft was produced within the attempt limit.
+        ToolError: The database exposes no readable tables, the LLM judged the
+            correction impossible as a single UPDATE, or no valid draft was
+            produced within the attempt limit.
     """
     from cognee.modules.tools.text_to_sql import propose_sql_write as _propose
 
