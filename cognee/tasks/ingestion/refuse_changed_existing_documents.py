@@ -108,6 +108,7 @@ async def refuse_changed_existing_documents(data: Any, user: User, dataset) -> N
                     Data.id,
                     Data.name,
                     Data.extension,
+                    Data.original_extension,
                     Data.original_data_location,
                     Data.content_hash,
                 ).filter(
@@ -123,15 +124,27 @@ async def refuse_changed_existing_documents(data: Any, user: User, dataset) -> N
         ).fetchall()
 
     conflicts: list[dict] = []
-    for data_id, name, extension, original_location, stored_hash in rows:
+    for data_id, name, extension, original_extension, original_location, stored_hash in rows:
         if original_location in by_location:
             if by_location[original_location] != str(stored_hash):
                 conflicts.append(
                     {"name": os.path.basename(str(original_location)), "data_id": data_id}
                 )
-        elif (name, extension) in by_name and by_name[(name, extension)] != str(stored_hash):
+            continue
+        # Uploads match on the ORIGINAL file's extension: ``extension`` is the
+        # derived text file's (``txt`` for every text-like loader), so keying on
+        # it refuses only uploads guessed as txt and confuses distinct files
+        # that share a stem. Rows predating ``original_extension`` keep the old
+        # key rather than becoming unmatchable.
+        upload_extension = original_extension if original_extension is not None else extension
+        if (name, upload_extension) in by_name and by_name[(name, upload_extension)] != str(
+            stored_hash
+        ):
             conflicts.append(
-                {"name": f"{name}.{extension}" if extension else name, "data_id": data_id}
+                {
+                    "name": f"{name}.{upload_extension}" if upload_extension else name,
+                    "data_id": data_id,
+                }
             )
     if conflicts:
         from cognee.api.v1.exceptions import DocumentUpdateRequiredError
