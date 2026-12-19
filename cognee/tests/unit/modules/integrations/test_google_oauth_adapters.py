@@ -363,7 +363,9 @@ async def test_a_rotated_token_is_read_from_the_row_written_by_the_refresh(case)
     with (
         patch.object(case.integration_cls, "refresh", AsyncMock()),
         patch.object(
-            oauth_integration, "require_active_credential", AsyncMock(side_effect=[stale, fresh])
+            oauth_integration,
+            "require_active_credential",
+            AsyncMock(side_effect=[stale, stale, fresh]),
         ),
         patch.object(
             oauth_integration, "decrypt_token_payload", return_value={"access_token": "new"}

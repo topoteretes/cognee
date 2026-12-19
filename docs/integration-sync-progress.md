@@ -72,6 +72,11 @@ wins, so a broken item is reported before a wait. A `failed_*` key with no row i
 keyed failure of another reason does not change the reason; the function logs a warning
 that names it. The function reads count keys only, never an exception message.
 
+Drive counts temporary token renewal failures in `retryable_auth`, a subset of
+`failed_auth`. When the two counts are equal and positive, the reason for those
+failures is `provider_unavailable`. A refused grant in any folder still takes
+priority as `reconnect`.
+
 A few keys name where a connector failed, not why: `failed_message_fetch` (Gmail counts
 every provider error under it, a 401 and a 429 included), `failed_calendar_sync`,
 `failed_channel_access` (Slack counts every error of the channel check that is not an

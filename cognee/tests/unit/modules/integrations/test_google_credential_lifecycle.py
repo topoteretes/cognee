@@ -73,6 +73,20 @@ async def test_old_invalid_grant_cannot_revoke_new_installation(credential_db):
 
 
 @pytest.mark.asyncio
+async def test_another_owners_provider_revocation_cannot_finish_the_old_batch(credential_db):
+    original = await install("google_drive")
+    await store.revoke_credential_by_account("google_drive", original.provider_account_id)
+    replacement = await install("google_drive")
+    await store.revoke_credential_if_current(replacement)
+
+    with pytest.raises(store.ProviderCredentialRevokedError):
+        await store.require_active_credential(replacement)
+    with pytest.raises(store.CredentialInactiveError) as changed:
+        await store.require_active_credential(original)
+    assert not isinstance(changed.value, store.ProviderCredentialRevokedError)
+
+
+@pytest.mark.asyncio
 async def test_successful_refresh_preserves_selection_and_health(credential_db):
     original = await install("gmail")
     await store.update_provider_metadata(

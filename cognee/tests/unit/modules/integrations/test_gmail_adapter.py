@@ -62,7 +62,7 @@ async def test_expired_token_is_refreshed_before_listing_labels():
         patch.object(
             oauth_integration,
             "require_active_credential",
-            AsyncMock(side_effect=[credential, refreshed]),
+            AsyncMock(side_effect=[credential, credential, refreshed]),
         ),
         patch.object(
             oauth_integration, "decrypt_token_payload", return_value={"access_token": "fresh-token"}

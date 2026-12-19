@@ -52,6 +52,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from importlib import metadata
 from typing import Any
 
@@ -229,19 +230,62 @@ def build_drive_service(
     )
 
 
-def build_drive_service_from_access_token(access_token: str) -> Any:
+class TokenRenewalError(Exception):
+    """The host could not supply a new access token (refused, revoked or unreachable)."""
+
+    def __init__(self, *args, retryable: bool = False):
+        super().__init__(*args)
+        self.retryable = retryable
+
+
+def build_drive_service_from_access_token(
+    access_token: str,
+    *,
+    expires_at: datetime | None = None,
+    refresh_access_token: Callable[[str], tuple[str, datetime]] | None = None,
+) -> Any:
     """Build a Drive client from a short-lived token supplied by a host.
 
     Cloud hosts keep refresh tokens in their control plane and pass only an
-    access token to the ingestion worker. This helper deliberately does not
-    persist the token or attempt an interactive OAuth flow.
+    access token to the ingestion worker. For long runs, supply its expiry and a
+    synchronous host callback that takes the token the client used and returns a new token and
+    its UTC expiry (a host serving several clients can hand back one already renewed); it needs
+    ``expires_at`` too, since google-auth refuses a renewal that carries no expiry. Google's
+    transport calls it when the token expires or Drive rejects it, never while the
+    client is built. The callback raises ``TokenRenewalError`` when it cannot supply one.
     """
+    if refresh_access_token is not None and expires_at is None:
+        raise ValueError(
+            "refresh_access_token needs expires_at: without an expiry it cannot renew."
+        )
     try:
+        from google.auth.exceptions import RefreshError
         from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
     except ImportError as exc:  # pragma: no cover - optional dependency
         raise ImportError('The Google Drive connector requires the "google-drive" extra.') from exc
-    credentials = Credentials(token=access_token, scopes=DRIVE_READONLY_SCOPES)
+
+    def utc_naive(value: datetime) -> datetime:
+        # google-auth compares expiry with naive UTC datetimes (SQLite also returns these).
+        if value.tzinfo is None:
+            return value
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+    def refresh_handler(request, scopes):
+        try:
+            token, expiry = refresh_access_token(credentials.token)
+        except TokenRenewalError as error:
+            raise RefreshError(
+                "Google access token renewal failed.", retryable=error.retryable
+            ) from None
+        return token, utc_naive(expiry)
+
+    credentials = Credentials(
+        token=access_token,
+        scopes=DRIVE_READONLY_SCOPES,
+        expiry=utc_naive(expires_at) if expires_at is not None else None,
+        refresh_handler=refresh_handler if refresh_access_token is not None else None,
+    )
     return build("drive", "v3", credentials=credentials, cache_discovery=False)
 
 
@@ -295,7 +339,7 @@ def is_supported_mime_type(mime_type: str) -> bool:
 
 
 class DriveAuthError(Exception):
-    """Drive rejected the access token (HTTP 401) before the run produced anything."""
+    """Drive rejected the token or the host detected provider revocation."""
 
 
 class _CutShort(Exception):
@@ -315,7 +359,7 @@ _RATE_LIMIT_REASONS = (
 
 
 def _cut_reason(exc: Exception) -> str | None:
-    """``rate_limit`` or ``auth`` for a Drive error that outlasted the retries, else None."""
+    """Why this request must stop the run, or None for a per-file failure."""
     status = getattr(getattr(exc, "resp", None), "status", None)
     if status == 429:
         return "rate_limit"
@@ -323,28 +367,60 @@ def _cut_reason(exc: Exception) -> str | None:
         return "auth"
     if status == 403 and any(reason in str(exc) for reason in _RATE_LIMIT_REASONS):
         return "rate_limit"
+    # AuthorizedHttp refreshes on 401 before googleapiclient can expose HttpError.
+    # Google is optional, so ordinary source tests need not install its auth library.
+    try:
+        from google.auth.exceptions import RefreshError
+    except ImportError:
+        return None
+    if isinstance(exc, RefreshError):
+        return "retryable_auth" if exc.retryable else "auth"
     return None
 
 
+def _describe(exc: Exception) -> str:
+    """The status of a failed Drive request; its text carries the URI, ids and the body."""
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    return f"HTTP {status}" if status else type(exc).__name__
+
+
 def _raise_if_cut(exc: Exception) -> None:
-    # Every blanket handler around a request calls this first, so the host's revoked
-    # connection is re-raised as it is instead of becoming a failed request.
-    if is_host_stop(exc):
-        raise exc
     reason = _cut_reason(exc)
     if reason:
-        raise _CutShort(reason) from exc
+        raise _CutShort(reason) from None
+
+
+@contextmanager
+def _listing_request(operation: str, check_active: Callable[[], None] | None):
+    """Keep host stops intact and keep the provider URI and response out of tracebacks."""
+    if check_active:
+        check_active()
+    try:
+        yield
+    except Exception as exc:
+        if is_host_stop(exc):
+            raise
+        _raise_if_cut(exc)
+        raise RuntimeError(f"Google Drive: failed to {operation} ({_describe(exc)})") from None
 
 
 def _record_cut(stats: dict[str, int], cut: _CutShort, *, emitted: bool) -> None:
     """Report a run that stopped early; it resumes on the next run.
 
-    A token refused before anything came out is raised instead: the caller must reconnect.
+    A token failure before anything came out is also raised for the host.
     """
-    if cut.reason == "auth" and not emitted:
-        raise DriveAuthError("Google Drive rejected the access token (HTTP 401).") from cut
+    reason = cut.reason
+    if reason == "retryable_auth":
+        # A subset of failed_auth, so a host can distinguish an unavailable
+        # token endpoint from a rejected grant even across several folders.
+        stats["retryable_auth"] = 1
+        reason = "auth"
     stats["failed"] += 1
-    stats[f"failed_{cut.reason}"] = 1
+    stats[f"failed_{reason}"] = 1
+    if reason == "auth" and not emitted:
+        raise DriveAuthError(
+            "Google Drive access token was rejected or could not be renewed."
+        ) from None
     logger.warning("Google Drive sync stopped early (%s); it resumes on the next run.", cut.reason)
 
 
@@ -579,18 +655,19 @@ def extract_file_content(
         logger.warning("Drive file '%s' (%s) cannot be read: %s", name, file_id, exc)
         raise
     except Exception as exc:
+        if is_host_stop(exc):
+            raise
         _raise_if_cut(exc)
         if _is_export_too_large(exc):
             logger.warning(
                 "Drive file '%s' (%s) is over Google's export size limit.", name, file_id
             )
-            raise ExportTooLargeError(file_id) from exc
+            raise ExportTooLargeError(file_id) from None
         logger.warning(
             "Skipping Drive file '%s' (%s): content extraction failed: %s",
             name,
             file_id,
-            exc,
-            exc_info=True,
+            _describe(exc),
         )
         return None
 
@@ -661,6 +738,13 @@ def _ordered_map(fn, items, service, service_factory, workers, weight=None):
             client.close()
 
 
+STATE_VERSION = 1  # of the keys kept in the resource state; bump when their meaning changes
+
+
+def _stamp_state(state: dict, scope: list) -> None:
+    state.update(v=STATE_VERSION, scope=scope)
+
+
 def _blocks_cursor(stats: dict[str, int]) -> bool:
     """True when a failure a rerun can cure keeps the Changes cursor where it was."""
     return stats["failed"] > sum(stats.get(key, 0) for key in _PERMANENT_FAILURES)
@@ -724,7 +808,14 @@ def _iter_rows(
         raise ValueError(
             "Unsupported Google Drive format_version in sync state; check SDK version."
         )
+    if state.get("v", STATE_VERSION) != STATE_VERSION:
+        raise ValueError("Unsupported Google Drive state version in sync state; check SDK version.")
     page_token = state.get("page_token")
+    # A cursor only covers the scope it was taken for; a widened scope needs a full listing.
+    scope = [config.folder_id, config.shared_drive_id, config.include_subfolders]
+    if state.get("scope", scope) != scope:
+        state.pop("page_token", None)
+        page_token = None
     known_ids = set(state.get("known_ids", []))
     versions = dict(state.get("versions", {}))
     # Files in a format no loader handled were skipped, not read. A full scan retries them
@@ -798,6 +889,7 @@ def _iter_rows(
             _record_cut(stats, cut, emitted=bool(yielded or stats["deleted"]))
             # The listing is incomplete, so nothing is reconciled as absent; what was
             # fetched stays fetched, and the next run goes on from there.
+            _stamp_state(state, scope)
             state["known_ids"] = sorted(known_ids | present_ids)
             kept = {**versions, **fetched_versions}
             state["versions"] = {
@@ -807,6 +899,7 @@ def _iter_rows(
         for file_id in sorted(known_ids - present_ids):
             stats["deleted"] += 1
             yield {"id": file_id, "_deleted": True}
+        _stamp_state(state, scope)
         state["known_ids"] = sorted(present_ids)
         state["versions"] = fetched_versions
         if not _blocks_cursor(stats):
@@ -826,6 +919,7 @@ def _iter_rows(
             service, page_token, config.shared_drive_id, sizes, check_active=check_active
         )
     except _CutShort as cut:
+        _stamp_state(state, scope)
         _record_cut(stats, cut, emitted=False)
         return
 
@@ -851,12 +945,14 @@ def _iter_rows(
                     check_active,
                 )
             except Exception as e:
+                if is_host_stop(e):
+                    raise
                 _raise_if_cut(e)
                 if _is_not_found(e):
                     return None, None, {}
                 raise RuntimeError(
-                    f"Google Drive: failed to fetch metadata for file '{file_id}': {e}"
-                ) from e
+                    f"Google Drive: failed to fetch file metadata ({_describe(e)})"
+                ) from None
 
             if file_meta.get("trashed") or not _is_in_scope(
                 file_meta,
@@ -913,6 +1009,7 @@ def _iter_rows(
 
     # Retry transient extraction failures on the next run instead of losing
     # them behind a successfully advanced changes cursor.
+    _stamp_state(state, scope)
     state["known_ids"] = sorted(known_ids)
     state["versions"] = versions
     if stats.get("failed_loader_unavailable"):
@@ -946,7 +1043,7 @@ def _get_scope_folder_ids(
         current = queue.pop(0)
         page_token = None
         while True:
-            try:
+            with _listing_request("list subfolders", check_active):
                 response = _execute(
                     service.files().list(
                         q=(
@@ -961,11 +1058,6 @@ def _get_scope_folder_ids(
                     ),
                     check_active,
                 )
-            except Exception as e:
-                _raise_if_cut(e)
-                raise RuntimeError(
-                    f"Google Drive: failed to list subfolders of folder '{current}': {e}"
-                ) from e
 
             for f in response.get("files", []):
                 if f["id"] not in scope_ids:
@@ -1010,7 +1102,7 @@ def _list_files_in_folder(
 ):
     page_token = None
     while True:
-        try:
+        with _listing_request("list files in a folder", check_active):
             params = {
                 "q": "trashed=false"
                 if all_files
@@ -1031,11 +1123,6 @@ def _list_files_in_folder(
                     }
                 )
             response = _execute(service.files().list(**params), check_active)
-        except Exception as e:
-            _raise_if_cut(e)
-            raise RuntimeError(
-                f"Google Drive: failed to list files in folder '{folder_id}': {e}"
-            ) from e
 
         for file_meta in response.get("files", []):
             if file_meta.get("mimeType") != GOOGLE_FOLDER_MIME_TYPE:
@@ -1052,14 +1139,11 @@ def _get_start_page_token(
     *,
     check_active: Callable[[], None] | None = None,
 ) -> str:
-    try:
+    with _listing_request("get changes start page token", check_active):
         params = {"supportsAllDrives": True}
         if shared_drive_id:
             params["driveId"] = shared_drive_id
         response = _execute(service.changes().getStartPageToken(**params), check_active)
-    except Exception as e:
-        _raise_if_cut(e)
-        raise RuntimeError(f"Google Drive: failed to get changes start page token: {e}") from e
     return response["startPageToken"]
 
 
@@ -1085,7 +1169,7 @@ def _list_changed_file_ids(
         params["driveId"] = shared_drive_id
 
     while True:
-        try:
+        with _listing_request("list changes", check_active):
             response = _execute(
                 service.changes().list(
                     pageToken=current_token,
@@ -1097,9 +1181,6 @@ def _list_changed_file_ids(
                 ),
                 check_active,
             )
-        except Exception as e:
-            _raise_if_cut(e)
-            raise RuntimeError(f"Google Drive: failed to list changes: {e}") from e
 
         for change in response.get("changes", []):
             file_id = change.get("fileId")
@@ -1125,14 +1206,11 @@ def _list_changed_file_ids(
 def _resolve_folder_id(
     service, folder_id: str, *, check_active: Callable[[], None] | None = None
 ) -> str:
-    try:
+    with _listing_request("resolve folder", check_active):
         response = _execute(
             service.files().get(fileId=folder_id, fields="id", supportsAllDrives=True),
             check_active,
         )
-    except Exception as e:
-        _raise_if_cut(e)
-        raise RuntimeError(f"Google Drive: failed to resolve folder '{folder_id}': {e}") from e
     return response["id"]
 
 
@@ -1356,19 +1434,42 @@ def google_drive_source(
                     token_path=config.token_path,
                 )
 
+        state = dlt.current.resource_state()
+        cursor = state.get("page_token")
+        previous_scope = state.get("scope")
+        published = []
         client = service or factory()
         try:
-            yield from dlt_utils.guarded_rows(
+            for row in dlt_utils.guarded_rows(
                 _iter_rows(
                     client,
                     config,
-                    dlt.current.resource_state(),
+                    state,
                     stats,
                     service_factory=factory,
                     check_active=check_active,
                 ),
                 check_active,
-            )
+            ):
+                if check_active is not None:
+                    published.append(row["id"])
+                yield row
+        except DriveAuthError:
+            # A worker can trigger provider revocation while another row is in
+            # flight, including at the final authorization check. Commit only
+            # rows that already passed the guard, never the pending row.
+            if not published:
+                raise
+            if not stats.get("failed_auth"):
+                # The guard stopped the iterator before it could save its state.
+                # A rescan must be able to delete each published file if it has
+                # disappeared by the time the owner reconnects.
+                state["known_ids"] = sorted(set(state.get("known_ids", ())).union(published))
+                if cursor is None or state.get("scope") != previous_scope:
+                    state.pop("page_token", None)
+                elif "page_token" in state:
+                    state["page_token"] = cursor
+                _record_cut(stats, _CutShort("auth"), emitted=True)
         finally:
             if service is None:
                 client.close()

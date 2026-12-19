@@ -315,6 +315,15 @@ def test_failed_auth_is_reconnect():
     assert failure_reason({"failed": 1, "failed_auth": 1}) == "reconnect"
 
 
+def test_only_retryable_auth_failures_do_not_require_reconnecting():
+    assert failure_reason({"failed_auth": 2, "retryable_auth": 2}) == "provider_unavailable"
+    assert failure_reason({"failed_auth": 2, "retryable_auth": 1}) == "reconnect"
+    assert (
+        failure_reason({"failed_auth": 1, "retryable_auth": 1, "failed_access": 1})
+        == "access_blocked"
+    )
+
+
 def test_reconnect_wins_over_item_unreadable():
     counts = {"failed_unreadable": 9, "failed_auth": 1, "failed_rate_limit": 1}
     assert failure_reason(counts) == "reconnect"

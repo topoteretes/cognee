@@ -36,20 +36,26 @@ class CredentialInactiveError(RuntimeError):
     """The connection was disconnected or replaced while work was in flight."""
 
 
+class ProviderCredentialRevokedError(CredentialInactiveError):
+    """The provider revoked the same owner's connection during extraction."""
+
+
 async def require_active_credential(credential: IntegrationCredential) -> IntegrationCredential:
     """Reload authorization; a detached row is not proof of a live connection."""
     current = await get_credential_by_account(credential.provider, credential.provider_account_id)
     if (
-        current is None
-        or current.status != STATUS_ACTIVE
-        or current.id != credential.id
-        or current.user_id != credential.user_id
-        or current.workspace_id != credential.workspace_id
+        current is not None
+        and current.id == credential.id
+        and current.user_id == credential.user_id
+        and current.workspace_id == credential.workspace_id
     ):
-        raise CredentialInactiveError(
-            f"{credential.provider} connection is no longer active for this owner"
-        )
-    return current
+        if current.status == STATUS_ACTIVE:
+            return current
+        if current.status == STATUS_REVOKED and current.revoked_by == REVOKED_BY_PROVIDER:
+            raise ProviderCredentialRevokedError(f"{credential.provider} access was revoked")
+    raise CredentialInactiveError(
+        f"{credential.provider} connection is no longer active for this owner"
+    )
 
 
 def _current_token_conditions(credential: IntegrationCredential):

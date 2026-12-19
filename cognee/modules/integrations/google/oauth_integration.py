@@ -18,6 +18,7 @@ domain-wide delegation) is a different entry point that the generic OAuth callba
 cannot express, and is deliberately not attempted here.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
@@ -27,6 +28,7 @@ from cognee.modules.integrations import ingestion
 from cognee.modules.integrations.base import OAuthInstallation, OAuthIntegration
 from cognee.modules.integrations.credentials import (
     decrypt_token_payload,
+    refreshed_credential,
     require_active_credential,
     revoke_credential_if_current,
     update_refreshed_credential,
@@ -39,9 +41,9 @@ logger = logging.getLogger(__name__)
 
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 
-# Refresh this far before the token actually dies, so a sync that takes a
-# while does not expire halfway through its own file list.
-_REFRESH_MARGIN = timedelta(minutes=5)
+# One dict per provider: Gmail, Calendar and Drive keep separate credential rows for one
+# Google account, so a lock keyed by the account id alone would serialize unrelated rows.
+_refresh_locks: dict[str, dict[str, asyncio.Lock]] = {}
 
 
 class GoogleOAuthIntegration(OAuthIntegration):
@@ -216,20 +218,32 @@ class GoogleOAuthIntegration(OAuthIntegration):
 
     async def access_token(self, credential: IntegrationCredential) -> str:
         """Refreshes a token within five minutes of expiry, so callers never see an intermittent 401."""
-        credential = await require_active_credential(credential)
-        expires_at = credential.token_expires_at
-        if expires_at is not None:
-            # A naive timestamp comes back from SQLite, which stores no timezone;
-            # it is written as UTC, so that is what it is read as.
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if expires_at - _REFRESH_MARGIN <= datetime.now(timezone.utc):
-                await self.refresh(credential)
-                # refresh() writes through its own session, so the instance we
-                # were handed still carries the pre-rotation ciphertext. Read the
-                # row back rather than decrypting a stale one.
-                credential = await require_active_credential(credential)
+        return self._token(await self._current_credential(credential))
 
+    async def access_token_and_expiry(
+        self, credential: IntegrationCredential, rejected_ciphertext: bytes | None = None
+    ) -> tuple[str, datetime | None, bytes]:
+        """The bearer token, its expiry and the stored ciphertext it came from, from one row.
+
+        Renewed first when it is near its expiry, or when ``rejected_ciphertext`` (the stored
+        token Google just answered 401 for) is still what the row holds.
+        """
+        credential = await self._current_credential(credential, rejected_ciphertext)
+        return self._token(credential), credential.token_expires_at, credential.ciphertext
+
+    async def _current_credential(
+        self, credential: IntegrationCredential, rejected_ciphertext: bytes | None = None
+    ) -> IntegrationCredential:
+        return await refreshed_credential(
+            credential,
+            self.refresh,
+            locks=_refresh_locks.setdefault(self.provider, {}),
+            read=require_active_credential,
+            now=lambda: datetime.now(timezone.utc),
+            rejected_ciphertext=rejected_ciphertext,
+        )
+
+    def _token(self, credential: IntegrationCredential) -> str:
         token = decrypt_token_payload(credential).get("access_token")
         if not token:
             raise RuntimeError(

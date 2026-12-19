@@ -242,8 +242,9 @@ jobs:
       # -- it was the slowest of eight identical copies, behind a 3-minute image
       # pull) was the only leg with these, and four test files importorskip on
       # them. Resolved from the existing lock on 3.10. evernote: the Evernote client test
-      # that maps the real Thrift error classes importorskips on it.
-      extra-dependencies: 'postgres aws langchain dlt evernote'
+      # that maps the real Thrift error classes importorskips on it. google-drive: the token
+      # renewal test drives Google's real auth transport and skips without it.
+      extra-dependencies: 'postgres aws langchain dlt evernote google-drive'
     secrets: inherit
 
   different-os-tests-extended:

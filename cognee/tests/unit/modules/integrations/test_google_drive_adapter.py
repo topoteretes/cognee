@@ -255,7 +255,9 @@ async def test_access_token_for_rotates_an_expiring_token_and_rereads_the_row():
     with (
         patch.object(GoogleDriveIntegration, "refresh", AsyncMock()) as refresh,
         patch.object(
-            oauth_integration, "require_active_credential", AsyncMock(side_effect=[stale, fresh])
+            oauth_integration,
+            "require_active_credential",
+            AsyncMock(side_effect=[stale, stale, fresh]),
         ) as reread,
         patch.object(
             oauth_integration, "decrypt_token_payload", return_value={"access_token": "ya29.new"}
@@ -265,8 +267,9 @@ async def test_access_token_for_rotates_an_expiring_token_and_rereads_the_row():
 
     refresh.assert_awaited_once()
     # The row has to be re-read: refresh writes through its own session, so
-    # the instance we were handed still holds the pre-rotation ciphertext.
-    assert reread.await_count == 2
+    # the instance we were handed still holds the pre-rotation ciphertext. The
+    # read in between is the one under the per-account lock.
+    assert reread.await_count == 3
     decrypt.assert_called_once_with(fresh)
     assert token == "ya29.new"
 
