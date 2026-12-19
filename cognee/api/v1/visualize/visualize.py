@@ -231,7 +231,10 @@ async def visualize_graph(
     that improve() reinforces) over the same graph, with no ``search_events``
     built by hand. A named dataset is resolved through a read permission
     check, and an authorized dataset's graph is read inside that dataset's own
-    database context.
+    database context. A dataset name that does not resolve (missing, or not the
+    caller's) is read with no dataset context: with backend access control off
+    that is the shared graph, and with it on the call raises; its session
+    timeline is left empty.
 
     Args:
         destination_file_path: Where to write the HTML (default: home dir).
