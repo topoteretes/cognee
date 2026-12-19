@@ -259,9 +259,11 @@ async def validate(
         graph read, and every issue found.
 
     Raises:
-        DatasetNotFoundError: If any named dataset does not exist or ``user``
-            cannot read it. This is raised before the graph or vector store
-            is read.
+        DatasetNotFoundError: If a named dataset does not resolve. Names resolve
+            only among datasets ``user`` owns in the current tenant, so a dataset
+            shared with ``user`` is reported as not found.
+        PermissionDeniedError: If ``user`` lacks ``read`` on a resolved dataset.
+            Both are raised before the graph or vector store is read.
     """
     if not user:
         user = await get_default_user()
