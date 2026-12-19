@@ -44,8 +44,8 @@ class COGXArchiveSource(MemorySource):
     - ``social_layer`` comes from ``permissions.json``, which
       ``export(include_permissions=True)`` writes. The import then creates any
       missing owner and grantee accounts (existing accounts are matched by
-      email and left unchanged), runs as the archived owner and re-applies the
-      dataset grants. That file holds emails and password hashes, so the
+      email and left unchanged), runs as the archived owner when one is
+      recorded (otherwise as the caller) and re-applies the dataset grants.
       importing user must be a superuser; otherwise the import raises
       PermissionDeniedError.
 
