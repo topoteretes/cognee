@@ -18,8 +18,8 @@ from cognee.api.DTO import OutDTO
 class ConflictFact(OutDTO):
     """One graph fact (edge) that a conflict lists, with the documents that state it.
 
-    Pass ``id`` as ``selected_fact_id`` to choose this fact. An explanation would list it
-    in ``fact_ids``, but this release refuses to write explanations. ``text`` is the edge text, or else the source name,
+    Pass ``id`` as ``selected_fact_id`` to choose this fact, or list it in ``fact_ids``
+    with an explanation. ``text`` is the edge text, or else the source name,
     relationship and target name. ``status`` is this conflict's mark on the fact:
     ``conflicting`` while it is undecided, and ``current`` or ``superseded`` after a review
     ordered the facts or a user chose one. ``sources`` cites each supporting chunk with its
