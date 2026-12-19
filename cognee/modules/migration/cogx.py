@@ -18,8 +18,9 @@ Cypher) are built from the graph directly, not from COGX.
 
 An archive is a directory containing ``manifest.json`` plus one JSONL file per
 record kind. Records are Pydantic models discriminated by their ``kind`` field.
-Graph nodes without a typed record go to ``nodes.jsonl``, and the optional
-``permissions.json`` holds the dataset's owner and grants.
+``permissions.json``, written only on ``export(include_permissions=True)``,
+holds the dataset's owner and grants with their credentials (password
+hashes), so an archive that contains it must be handled as a secret.
 """
 
 import hashlib
