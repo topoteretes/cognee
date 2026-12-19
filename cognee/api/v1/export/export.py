@@ -56,13 +56,13 @@ async def export(
 ) -> ExportResult | GraphSnapshot:
     """Export a dataset's knowledge graph, or with ``format="cogx"`` its whole memory.
 
-    Reads the graph that ``cognify``/``remember`` built for the dataset. The
-    graph is read inside the dataset's database context: with backend access
-    control on, that is the dataset's own graph database; with it off, it is
-    the process-wide graph store. Use the result to work with
-    memory as Python objects, to back up or move a dataset between Cognee
-    instances (``cogx``), or to hand the graph to other tools (``json``,
-    ``graphml``, ``cypher``).
+    Except for ``cogx_inline``, reads the graph that ``cognify``/``remember``
+    built for the dataset. The graph is read inside the dataset's database
+    context: with backend access control on, that is the dataset's own graph
+    database; with it off, it is the process-wide graph store. Use the result
+    to work with memory as Python objects, to back up or move a dataset
+    between Cognee instances (``cogx``), or to hand the graph to other tools
+    (``json``, ``graphml``, ``cypher``).
 
     Args:
         dataset: Dataset name or id. Requires read permission.
@@ -93,16 +93,21 @@ async def export(
             turning the snapshot into a traversable object graph.
         include_permissions: ``cogx`` only — also write the dataset's owner
             and ACL grants, including user emails and password hashes, to
-            ``permissions.json``. A restore then recreates working accounts
-            and grants on the target instance. Treat the archive as a secret.
-            Importing it requires a superuser.
+            ``permissions.json``. A restore through
+            ``OMPSource(path, apply_permissions=True)`` then recreates working
+            accounts and grants on the target instance; applying them requires
+            a superuser importer. Other restores ignore the file. Treat the
+            archive as a secret.
 
     Returns:
         GraphSnapshot for ``format="pydantic"``, ExportResult otherwise.
-        ExportResult reports the destination and the node and edge counts.
+        ExportResult reports the destination and the node and edge counts,
+        and for ``cogx``/``cogx_inline`` the memory, tombstone and withdrawal
+        counts.
 
     Raises:
-        ValueError: ``format`` is not a supported export format.
+        ValueError: ``format`` is not a supported export format, or
+            ``include_permissions`` is set with ``cogx_inline``.
         DatasetNotFoundError: No dataset with that name is owned by ``user``.
         PermissionDeniedError: ``user`` lacks read permission on the dataset.
 
