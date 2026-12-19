@@ -44,6 +44,7 @@ def _inputs(**overrides):
         **{
             "review_conflicts": True,
             "config": SimpleNamespace(coding_distillation=False),
+            "capabilities": SimpleNamespace(supports_edge_delete=True),
             **overrides,
         }
     )
