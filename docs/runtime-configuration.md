@@ -217,7 +217,9 @@ included content as raw text.
 Install the local English name detection model during setup with
 `python -m spacy download en_core_web_sm`. The writer uses Presidio and that model offline.
 Faker gives a detected name a consistent alias within a call, and other detected identifiers
-get placeholders. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
+get placeholders. Each detected value is replaced wherever it appears in the call's prompt,
+input, and output, in any letter case, including ids such as `first_last` and a name's single
+words. Scrubbed records carry `content_scrubbed: true`. JSON retains its nesting,
 and detected numeric identifiers become placeholder strings. The prompt hash and character
 counts describe the original content. If the model is missing or scrubbing fails, capture
 writes only metadata.

@@ -22,6 +22,7 @@ from cognee.modules.observability.llm_calls import (
     flush_llm_call_capture,
     get_llm_call_capture_config,
 )
+from cognee.shared.data_models import Edge, KnowledgeGraph, Node
 
 llm_gateway_module = sys.modules["cognee.infrastructure.llm.LLMGateway"]
 
@@ -108,6 +109,39 @@ async def test_a_call_through_the_gateway_is_recorded(gateway):
     assert record["text_input"] == "Marie Curie discovered polonium."
     assert json.loads(record["output"]) == {"name": "Marie Curie"}
     assert record["duration_ms"] >= 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("presidio_spacy_model")
+async def test_a_captured_knowledge_graph_keeps_no_name_in_its_ids(gateway):
+    graph = KnowledgeGraph(
+        nodes=[
+            Node(id="john_smith", name="John Smith", type="Person", description="An engineer."),
+            Node(id="jane_doe", name="Jane Doe", type="Person", description="smith's manager."),
+        ],
+        edges=[
+            Edge(
+                source_node_id="john_smith",
+                target_node_id="jane_doe",
+                relationship_name="reports_to",
+            )
+        ],
+    )
+    directory = gateway(FakeClient(result=graph), ENABLED="true", INCLUDE_CONTENT="true")
+
+    result = await LLMGateway.acreate_structured_output(
+        "John Smith reports to Jane Doe.", "Extract a knowledge graph.", KnowledgeGraph
+    )
+
+    assert result is graph
+    [record] = _records(directory)
+    assert record["content_scrubbed"] is True
+    captured = json.dumps(record).casefold()
+    for source in ("john", "smith", "jane", "doe"):
+        assert source not in captured
+    output = KnowledgeGraph.model_validate_json(record["output"])
+    assert [edge.source_node_id for edge in output.edges] == [output.nodes[0].id]
+    assert [edge.target_node_id for edge in output.edges] == [output.nodes[1].id]
 
 
 @pytest.mark.asyncio
@@ -401,7 +435,7 @@ def test_sdk_startup_does_not_import_scrubbing_dependencies(monkeypatch):
             dedent("""
                 import sys
 
-                for name in ("faker", "presidio_analyzer", "presidio_anonymizer", "spacy"):
+                for name in ("faker", "presidio_analyzer", "spacy"):
                     sys.modules[name] = None
 
                 import cognee
@@ -418,9 +452,7 @@ def test_sdk_startup_does_not_import_scrubbing_dependencies(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("presidio_spacy_model")
-@pytest.mark.parametrize(
-    "dependency", ["faker", "presidio_analyzer", "presidio_anonymizer", "spacy"]
-)
+@pytest.mark.parametrize("dependency", ["faker", "presidio_analyzer", "spacy"])
 async def test_missing_scrubber_dependency_keeps_gateway_and_writer_running(
     gateway, monkeypatch, caplog, dependency
 ):

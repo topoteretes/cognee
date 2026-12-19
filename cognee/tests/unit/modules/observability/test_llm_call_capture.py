@@ -385,3 +385,30 @@ def test_presidio_and_faker_scrub_without_network(monkeypatch):
     assert captured_input["email"] == "[PII_1]"
     assert scrubbed["system_prompt"] == f"Contact {alias} at [PII_1]."
     assert scrubbed["output"] == f"{alias} wrote from [PII_1]."
+
+
+@pytest.mark.usefixtures("presidio_spacy_model")
+def test_a_detected_name_is_replaced_wherever_it_appears_in_the_call():
+    graph = {
+        "nodes": [{"id": "john_smith", "name": "John Smith"}, {"id": "jane-doe", "name": "Jane"}],
+        "edges": [{"source_node_id": "john_smith", "target_node_id": "jane-doe"}],
+    }
+
+    scrubbed = llm_calls.scrub_llm_call_content(
+        "Extract people. Never mention SMITH.",
+        "John Smith met Jane Doe. Later smith called jane doe.",
+        json.dumps(graph),
+    )
+
+    blob = json.dumps(scrubbed).casefold()
+    for source in ("john", "smith", "jane", "doe"):
+        assert source not in blob
+    output = json.loads(scrubbed["output"])
+    alias = output["nodes"][0]["name"]
+    first, last = alias.split()[0], alias.split()[-1]
+    assert output["nodes"][0]["id"] == f"{first}_{last}".lower()
+    assert output["edges"][0]["source_node_id"] == output["nodes"][0]["id"]
+    assert output["edges"][0]["target_node_id"] == output["nodes"][1]["id"]
+    assert scrubbed["text_input"].startswith(f"{alias} met ")
+    assert f"Later {last.lower()} called " in scrubbed["text_input"]
+    assert scrubbed["system_prompt"] == f"Extract people. Never mention {last.upper()}."

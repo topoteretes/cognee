@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Iterator
 from functools import cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from faker import Faker
     from presidio_analyzer import AnalyzerEngine
-    from presidio_anonymizer import AnonymizerEngine
 
 _JSON_SCALAR = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
+_NAME_SEPARATORS = (" ", "_", "-", ".", "")
 _SPACY_MODEL = "en_core_web_sm"
 _ENTITIES = (
     "PERSON",
@@ -26,7 +27,7 @@ _ENTITIES = (
 
 
 @cache
-def _get_scrubber() -> tuple[AnalyzerEngine, AnonymizerEngine, Faker]:
+def _get_scrubber() -> tuple[AnalyzerEngine, Faker]:
     import spacy
     from faker import Faker
     from presidio_analyzer import AnalyzerEngine, PatternRecognizer, RecognizerRegistry
@@ -39,7 +40,6 @@ def _get_scrubber() -> tuple[AnalyzerEngine, AnonymizerEngine, Faker]:
         UrlRecognizer,
         UsSsnRecognizer,
     )
-    from presidio_anonymizer import AnonymizerEngine
 
     engine = SpacyNlpEngine(models=[{"lang_code": "en", "model_name": _SPACY_MODEL}])
     # Loading the installed model directly bypasses Presidio's automatic download.
@@ -61,59 +61,130 @@ def _get_scrubber() -> tuple[AnalyzerEngine, AnonymizerEngine, Faker]:
         ],
     )
     registry.add_nlp_recognizer(engine)
-    analyzer = AnalyzerEngine(nlp_engine=engine, registry=registry)
-    return analyzer, AnonymizerEngine(), Faker("en_US")
+    return AnalyzerEngine(nlp_engine=engine, registry=registry), Faker("en_US")
+
+
+def _json_scalars(text: str) -> Iterator[str] | None:
+    """Decoded JSON string and number tokens, or None when the text is not JSON."""
+    try:
+        json.loads(text, parse_int=str, parse_float=str)
+    except json.JSONDecodeError:
+        return None
+    return (
+        json.loads(token) if token.startswith('"') else token
+        for token in _JSON_SCALAR.findall(text)
+    )
+
+
+def _name_parts(name: str) -> list[str]:
+    return [part for part in re.split(r"[^\w'’]+", name) if part]
+
+
+def _apply_case(matched: str, replacement: str) -> str:
+    if matched.islower():
+        return replacement.lower()
+    if matched.isupper() and len(matched) > 1:
+        return replacement.upper()
+    return replacement
 
 
 def scrub_llm_call_content(
     system_prompt: str, text_input: str, output: str | None
 ) -> dict[str, str | None]:
-    """Reuse pseudonyms across the prompt, input, and output of one call."""
-    from presidio_anonymizer.entities import OperatorConfig
+    """Replace every detected identifier in the prompt, input, and output of one call.
 
-    analyzer, anonymizer, faker = _get_scrubber()
-    names: dict[str, str] = {}
-    replacements: dict[str, str] = {}
+    Detection runs on all three fields first. Every occurrence of each detected value
+    is then replaced in all of them, so a name found once is also replaced where the
+    model missed it, such as in lowercase text, in graph ids like ``first_last``, or
+    as a lone surname. A person keeps one Faker alias across the call.
+    """
+    analyzer, faker = _get_scrubber()
+    fields = {"system_prompt": system_prompt, "text_input": text_input, "output": output}
 
-    def fake_name(name: str) -> str:
-        identity = name.casefold()
-        if identity not in names:
+    detected: dict[str, str] = {}
+    for text in fields.values():
+        if text is None:
+            continue
+        scalars = _json_scalars(text)
+        for value in [text] if scalars is None else scalars:
+            findings = analyzer.analyze(text=value, language="en", entities=list(_ENTITIES))
+            for finding in findings:
+                # Like Presidio's anonymizer, drop a finding inside a longer one (a URL in an email).
+                if any(
+                    other.start <= finding.start
+                    and finding.end <= other.end
+                    and other.end - other.start > finding.end - finding.start
+                    for other in findings
+                ):
+                    continue
+                found = value[finding.start : finding.end].strip()
+                if found:
+                    detected.setdefault(found.lower(), finding.entity_type)
+
+    known_name_parts = {
+        part.lower()
+        for found, entity in detected.items()
+        if entity == "PERSON"
+        for part in _name_parts(found)
+    }
+    placeholders: dict[str, str] = {}
+    for found, entity in detected.items():
+        if entity != "PERSON":
+            placeholders[found] = f"[PII_{len(placeholders) + 1}]"
+    aliases: dict[str, str] = {}
+    # Longer names first, so a full name claims its parts before a lone surname does.
+    for found, entity in sorted(detected.items(), key=lambda item: -len(item[0])):
+        if entity != "PERSON" or found in aliases:
+            continue
+        alias = faker.name()
+        while alias in aliases.values() or any(
+            part.lower() in known_name_parts for part in _name_parts(alias)
+        ):
             alias = faker.name()
-            while alias.casefold() == identity or alias in names.values():
-                alias = faker.name()
-            names[identity] = alias
-        return names[identity]
+        aliases[found] = alias
+        parts, alias_parts = _name_parts(found), _name_parts(alias)
+        if len(parts) > 1:
+            for separator in _NAME_SEPARATORS:
+                aliases.setdefault(separator.join(parts).lower(), separator.join(alias_parts))
+        for index, part in enumerate(parts):
+            if len(part) > 1:
+                aliases.setdefault(part.lower(), alias_parts[min(index, len(alias_parts) - 1)])
 
-    def placeholder(value: str) -> str:
-        return replacements.setdefault(value, f"[PII_{len(replacements) + 1}]")
+    if not placeholders and not aliases:
+        return fields
 
-    operators = {
-        "PERSON": OperatorConfig("custom", {"lambda": fake_name}),
-        "DEFAULT": OperatorConfig("custom", {"lambda": placeholder}),
+    pattern = re.compile(
+        r"(?<![^\W_])(?:"
+        + "|".join(
+            re.escape(value) for value in sorted({**aliases, **placeholders}, key=len, reverse=True)
+        )
+        + r")(?![^\W_])",
+        re.IGNORECASE,
+    )
+
+    def substitute(match: re.Match[str]) -> str:
+        key = match.group().lower()
+        if key in placeholders:
+            return placeholders[key]
+        return _apply_case(match.group(), aliases[key])
+
+    def replace(text: str) -> str:
+        return pattern.sub(substitute, text)
+
+    return {
+        name: None if text is None else _scrub_field(text, replace) for name, text in fields.items()
     }
 
-    def scrub_text(text: str) -> str:
-        findings = analyzer.analyze(text=text, language="en", entities=list(_ENTITIES))
-        if not findings:
-            return text
-        return anonymizer.anonymize(text, findings, operators=operators).text
+
+def _scrub_field(text: str, replace: Callable[[str], str]) -> str:
+    if _json_scalars(text) is None:
+        return replace(text)
 
     def scrub_json_scalar(match: re.Match[str]) -> str:
         token = match.group()
         value = json.loads(token) if token.startswith('"') else token
-        cleaned = scrub_text(value)
+        cleaned = replace(value)
         return token if cleaned == value else json.dumps(cleaned, ensure_ascii=True)
 
-    def scrub_field(text: str) -> str:
-        try:
-            json.loads(text, parse_int=str, parse_float=str)
-        except json.JSONDecodeError:
-            return scrub_text(text)
-        # Edit JSON tokens in place to preserve structure, escapes, and untouched numbers.
-        return _JSON_SCALAR.sub(scrub_json_scalar, text)
-
-    return {
-        "system_prompt": scrub_field(system_prompt),
-        "text_input": scrub_field(text_input),
-        "output": None if output is None else scrub_field(output),
-    }
+    # Edit JSON tokens in place to preserve structure, escapes, and untouched numbers.
+    return _JSON_SCALAR.sub(scrub_json_scalar, text)
