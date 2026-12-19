@@ -36,6 +36,10 @@ _CONTENT_KEYS = ("memory", "text", "data", "content")
 class Mem0Source(MemorySource):
     """Memory source for a Mem0 export file or an already-fetched Mem0 API response.
 
+    Example::
+
+        await cognee.remember(Mem0Source("mem0_export.json"))
+
     This source yields only memory records, with no entities or facts. With the
     default ``"re-derive"`` mode (and with ``"hybrid"``), Cognee runs cognify on the
     memories to build its own graph. With ``"preserve"``, the memories are stored as
