@@ -711,9 +711,9 @@ async def get_memory_provenance_graph(
 
     Returns:
         ``(nodes, edges)`` from ``build_provenance_graph``, in the shape that
-        ``get_graph_data()`` returns. Agent connections and sessions are read
-        best-effort: when they cannot be read they are left out and
-        the rest of the graph is still returned.
+        ``get_graph_data()`` returns. Agent connections, sessions and the
+        relational memory read are best-effort: when they cannot be read they
+        are left out and the rest of the graph is still returned.
     """
     from sqlalchemy import select
     from sqlalchemy.orm import joinedload, selectinload
