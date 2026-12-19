@@ -13,10 +13,14 @@ state — so this single instance is safe to share across every retry decorator.
 Which failures are retried at all is a separate concern (``llm_retry_condition``):
 authentication, not-found, cancellation, a parameter litellm will not send to the
 model, payment/budget exhaustion, and quota/billing exhaustion are terminal, while
-transient provider failures remain retryable.
+transient provider failures remain retryable. Inside ``single_attempt`` nothing is
+retried: the caller gets the first failure itself.
 """
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from tenacity import retry_if_exception, stop_after_attempt, stop_after_delay
 
@@ -35,6 +39,26 @@ LLM_MIN_RETRY_SECONDS = 240
 llm_retry_stop_condition = stop_after_attempt(LLM_MIN_RETRY_ATTEMPTS) & stop_after_delay(
     LLM_MIN_RETRY_SECONDS
 )
+
+# True inside ``single_attempt``. A context variable, so it reaches the retry
+# decorators of every framework and stays within the task that set it.
+_single_attempt: ContextVar[bool] = ContextVar("llm_single_attempt", default=False)
+
+
+@contextmanager
+def single_attempt() -> Iterator[None]:
+    """Raise the first failure of the LLM calls in this block instead of retrying it.
+
+    For a caller that waits long for one answer, like the connection test of a
+    local server: the retry floors would otherwise hold back a refused connection
+    for ``LLM_MIN_RETRY_SECONDS``.
+    """
+    token = _single_attempt.set(True)
+    try:
+        yield
+    finally:
+        _single_attempt.reset(token)
+
 
 # Terminal quota/billing wordings — no retry can fix these. Kept narrow so
 # transient per-minute rate limits stay retryable: the bare phrase "exceeded
@@ -68,6 +92,9 @@ def is_quota_or_billing_error(error: BaseException) -> bool:
 
 
 def should_retry_llm_exception(error: BaseException) -> bool:
+    if _single_attempt.get():
+        return False
+
     # Imported here, not at module scope: this module is on the ``import cognee``
     # path and litellm (with the OpenAI SDK behind it) is half of that import.
     import litellm
