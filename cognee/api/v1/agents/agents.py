@@ -374,11 +374,12 @@ class agents:
                 connections is used.
 
         Returns:
-            ``agent``, ``memory_sources`` (the datasets ``user`` can read), and
-            up to 20 recent ``recent_qas`` and ``recent_traces`` from the
-            connection's session, as a JSON-compatible dict. The session lists
-            stay empty when the connection has no ``session_id`` or the session
-            cannot be read. ``None`` when no matching connection exists.
+            ``agent``, ``memory_sources`` (the datasets ``user`` can read),
+            ``recent_sessions``, and up to 20 recent ``recent_qas`` and
+            ``recent_traces`` from the connection's session, as a
+            JSON-compatible dict. The session lists stay empty when the
+            connection has no ``session_id`` or the session cannot be read.
+            ``None`` when no matching connection exists.
         """
         if user is None:
             user = await get_default_user()
