@@ -11,8 +11,8 @@ unambiguous signal. HYBRID already searches document chunks, summaries, and the
 entity neighbourhood in one LLM call, so a rule here fires either on an input
 for which HYBRID is the wrong operation rather than a worse one — one that is
 not a natural-language question, a question about code (HYBRID cannot reach
-the code graph), or a count (HYBRID sees only the passages most similar to the
-question) — or — TEMPORAL only — on a question scoped
+the code graph), or a count or a complete list (HYBRID sees only the passages most
+similar to the question) — or — TEMPORAL only — on a question scoped
 to an absolute date, where the target is HYBRID's own candidates reranked by
 that date and never a smaller context. Other question-shaped intent (summary,
 reasoning, context extension) stays reachable only through an explicit
@@ -202,10 +202,10 @@ CYPHER_TYPES: frozenset[SearchType] = frozenset({SearchType.CYPHER, SearchType.N
 # (rule name, pattern, search type). Shape rules (what the input looks like) come
 # first and win: a quoted string is handled as what it is, even when its text
 # also reads as intent — `"coding rules"` is a lexical search. A code question
-# that counts goes to CODE, because BROAD reads document text and code has none.
-# A count scoped to a date goes to BROAD, because TEMPORAL only reranks HYBRID's
-# top results and cannot count. The temporal rule is last so an explicit
-# coding-rules phrase keeps its route.
+# that counts or lists goes to CODE, because BROAD reads document text and code has
+# none. A count or a complete list scoped to a date goes to BROAD, because TEMPORAL
+# only reranks HYBRID's top results: it cannot count, and it cannot return everything.
+# The temporal rule is last so an explicit coding-rules phrase keeps its route.
 # No query in the golden table depends on the order (test_no_query_matches_two_rules).
 #
 # CYPHER is deliberately NOT routable. A retriever runs the query text verbatim
@@ -239,6 +239,19 @@ _RULES: tuple[tuple[str, re.Pattern, SearchType], ...] = (
         re.compile(
             r"^\s*(?:how\s+many"
             r"|(?:what(?:'s|\s+is|\s+was|\s+are)\s+the\s+)?total\s+number\s+of)\b",
+            re.IGNORECASE,
+        ),
+        SearchType.BROAD,
+    ),
+    (
+        # A request that opens by asking for everything: the answer is wrong when one
+        # record is missing, and the passages most similar to the question are not all
+        # of them. "List the ..." without all/every/each is often a summary, so it
+        # stays on the default.
+        "list_question",
+        re.compile(
+            r"^\s*(?:(?:please\s+)?(?:list|enumerate|name)\s+(?:all|every|each)"
+            r"|(?:give|show)\s+(?:me\s+)?(?:a|the)\s+(?:full|complete)\s+list\s+of)\b",
             re.IGNORECASE,
         ),
         SearchType.BROAD,

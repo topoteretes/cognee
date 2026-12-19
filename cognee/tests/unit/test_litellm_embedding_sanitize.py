@@ -21,7 +21,12 @@ from cognee.infrastructure.databases.vector.embeddings.LiteLLMEmbeddingEngine im
 @pytest.fixture(autouse=True)
 def _no_route_overrides(monkeypatch):
     """The tests choose the route; a developer's .env or litellm settings must not."""
-    for var in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "USE_LITELLM_PROXY"):
+    for var in (
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "USE_LITELLM_PROXY",
+        "EMBEDDING_ATTEMPT_TIMEOUT",
+    ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
     monkeypatch.setattr(litellm, "use_litellm_proxy", False)
@@ -162,6 +167,9 @@ async def test_embed_text_sets_encoding_format_per_route(
         "api_key": "test-key",
         "api_base": endpoint,
         "api_version": None,
+        "timeout": httpx.Timeout(60.0, pool=600.0),
+        "num_retries": 0,
+        "max_retries": 0,
         "dimensions": 2,
     }
     if expected_encoding_format is not None:
@@ -209,8 +217,8 @@ async def test_a_base64_vector_with_nan_is_requested_again(monkeypatch):
             provider="openai", model="openai/text-embedding-3-large", dimensions=2, api_key="k"
         )
     assert engine.encoding_format == "base64"
-    retry = engine.embed_text.retry_with(stop=stop_after_attempt(2), wait=wait_none())
-    engine.embed_text = retry.__get__(engine)
+    retry = engine._embed_request.retry_with(stop=stop_after_attempt(2), wait=wait_none())
+    engine._embed_request = retry.__get__(engine)
 
     good = [0.5, 0.25]
     replies = [struct.pack("<2f", float("nan"), 0.25), struct.pack("<2f", *good)]
@@ -436,7 +444,9 @@ async def test_a_base64_reply_survives_a_strict_warning_filter(monkeypatch):
         )
     assert engine.encoding_format == "base64"
     # A failure would otherwise run the whole retry ladder before the test reports it.
-    engine.embed_text = engine.embed_text.retry_with(stop=stop_after_attempt(1)).__get__(engine)
+    engine._embed_request = engine._embed_request.retry_with(stop=stop_after_attempt(1)).__get__(
+        engine
+    )
 
     vector = [0.5, -0.25, 0.125, 1.0]
     encoded = base64.b64encode(struct.pack("<4f", *vector)).decode()

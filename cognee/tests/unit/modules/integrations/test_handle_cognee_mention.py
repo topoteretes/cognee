@@ -892,7 +892,7 @@ class _SlackApi:
 
     status = 200
 
-    async def json(self):
+    async def json(self, *, content_type="application/json"):
         return self.answer
 
 

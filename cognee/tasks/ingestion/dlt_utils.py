@@ -34,17 +34,19 @@ SOURCE_LABEL_ATTR = "cognee_source_label"
 UNSCOPED_PIPELINE_NAME = "ingest_dlt_source"
 
 
-def pipeline_name_for_source(source, dataset_name: str) -> str:
+def pipeline_name_for_source(source, dataset_id) -> str:
     scope = getattr(source, PIPELINE_SCOPE_ATTR, None)
     if not isinstance(scope, str) or not scope:
         return UNSCOPED_PIPELINE_NAME
-    return pipeline_name_for_scope(scope, dataset_name)
+    return pipeline_name_for_scope(scope, dataset_id)
 
 
-def pipeline_name_for_scope(scope: str, dataset_name: str) -> str:
+def pipeline_name_for_scope(scope: str, dataset_id) -> str:
+    """The dlt pipeline of one scope in one dataset. Keyed by the dataset id, not its name:
+    same-named datasets of two owners would share one pipeline's state and sync cursor."""
     from hashlib import sha256
 
-    digest = sha256(json.dumps([dataset_name, scope]).encode()).hexdigest()[:32]
+    digest = sha256(json.dumps([str(dataset_id), scope]).encode()).hexdigest()[:32]
     return f"ingest_dlt_{digest}"
 
 
@@ -125,6 +127,40 @@ def with_retries(
             check_active()
         (sleep or time.sleep)(wait)
     raise ValueError("with_retries needs at least one attempt")
+
+
+class BearerAuth:
+    """``Authorization: Bearer`` as a requests auth object.
+
+    A header passed in ``headers`` is replaced by a ``~/.netrc`` entry for the host, because
+    requests consults netrc when no ``auth`` is given; an auth object turns that off and leaves
+    the rest of the environment (proxies, CA bundle) as it is.
+    """
+
+    def __init__(self, token: str):
+        self._token = token
+
+    def __call__(self, request):
+        request.headers["Authorization"] = f"Bearer {self._token}"
+        return request
+
+    def __repr__(self) -> str:
+        return "BearerAuth(<redacted>)"
+
+
+def bearer_token(value: object, label: str) -> str:
+    """``value`` stripped, or ``ValueError`` naming ``label`` when requests would reject it as a
+    header value. requests names the value of a header it rejects, so the message never
+    echoes it."""
+    token = value.strip() if isinstance(value, str) else ""
+    if (
+        not token
+        or not token.isascii()
+        or not token.isprintable()
+        or any(c.isspace() for c in token)
+    ):
+        raise ValueError(f"The {label} is empty or has an invalid format")
+    return token
 
 
 def document_source_tag(item) -> str | None:

@@ -88,6 +88,14 @@ def _narrowed(lane):
     return DatasetRoutingDecision(candidates=(a, b), routed=(b,), unindexed=(), scores={b: 0.1})
 
 
+def _all_routed(lane):
+    """Both datasets are within the cutoff; b is the better match."""
+    a, b = (dataset.id for dataset in lane.readable)
+    return DatasetRoutingDecision(
+        candidates=(a, b), routed=(b, a), unindexed=(), scores={a: 0.6, b: 0.2}
+    )
+
+
 @pytest.mark.asyncio
 async def test_unscoped_search_covers_only_the_routed_dataset(lane):
     lane.decision = _narrowed(lane)
@@ -96,9 +104,47 @@ async def test_unscoped_search_covers_only_the_routed_dataset(lane):
 
     out = await _search(lane)
 
-    assert lane.route_calls == [("q", [a.id, b.id], 1, 0.8, 0.001)]
+    assert lane.route_calls == [("q", [a.id, b.id], 3, 0.8, 0.001)]
     assert lane.fan_out_calls == [[b.id]]
     assert [payload.dataset_id for payload in out] == [b.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_are_searched_best_match_first(lane):
+    """Routing leaves no dataset out: one search of all of them, in routing order."""
+    lane.decision = _all_routed(lane)
+    a, b = lane.readable
+    lane.responses = [[_payload(b, ["hit"]), _payload(a, ["hit"])]]
+
+    out = await _search(lane)
+
+    assert lane.fan_out_calls == [[b.id, a.id]]
+    assert lane.widening_flags == [False]
+    assert [payload.dataset_id for payload in out] == [b.id, a.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_and_find_nothing_are_searched_once(lane):
+    """Nothing is left to widen to, so there is no second pass."""
+    lane.decision = _all_routed(lane)
+    a, b = lane.readable
+    lane.responses = [[_payload(b), _payload(a)]]
+
+    out = await _search(lane)
+
+    assert lane.fan_out_calls == [[b.id, a.id]]
+    assert [payload.dataset_id for payload in out] == [b.id, a.id]
+
+
+@pytest.mark.asyncio
+async def test_datasets_that_are_all_routed_without_memory_raise_after_one_search(lane):
+    lane.decision = _all_routed(lane)
+    lane.responses = [NoDataError("nothing here")]
+
+    with pytest.raises(NoDataError):
+        await _search(lane)
+
+    assert len(lane.fan_out_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -111,6 +157,26 @@ async def test_top_k_cutoff_and_margin_come_from_config(lane):
     await _search(lane)
 
     assert lane.route_calls[0][2:] == (2, 0.6, 0.01)
+
+
+@pytest.mark.asyncio
+async def test_a_per_call_max_routed_datasets_replaces_the_config_top_k(lane):
+    lane.decision = _narrowed(lane)
+    lane.config = DatasetRoutingConfig(_env_file=None, top_k=2)
+
+    await _search(lane, max_routed_datasets=1)
+
+    assert lane.route_calls[0][2:] == (1, 0.8, 0.001)
+
+
+@pytest.mark.asyncio
+async def test_no_per_call_max_routed_datasets_keeps_the_config_top_k(lane):
+    lane.decision = _narrowed(lane)
+    lane.config = DatasetRoutingConfig(_env_file=None, top_k=2)
+
+    await _search(lane, max_routed_datasets=None)
+
+    assert lane.route_calls[0][2] == 2
 
 
 @pytest.mark.asyncio
@@ -288,20 +354,6 @@ async def test_a_completion_over_an_empty_context_counts_as_nothing_found(lane):
 
 
 @pytest.mark.asyncio
-async def test_a_session_turn_acknowledgement_does_not_widen(lane):
-    """A turn that only set guidance ran no retrieval: no context, no error, an
-    acknowledgement as the completion. Widening would replay it on every dataset."""
-    lane.decision = _narrowed(lane)
-    _, b = lane.readable
-    lane.responses = [[_payload(b, context=None, completion=["Noted."])]]
-
-    out = await _search(lane)
-
-    assert lane.fan_out_calls == [[b.id]]
-    assert [payload.dataset_id for payload in out] == [b.id]
-
-
-@pytest.mark.asyncio
 async def test_a_dataset_that_could_not_be_searched_counts_as_nothing_found(lane):
     lane.decision = _narrowed(lane)
     a, b = lane.readable
@@ -371,7 +423,7 @@ async def test_no_data_anywhere_still_raises(lane):
 def test_routing_defaults():
     config = DatasetRoutingConfig(_env_file=None)
     assert not hasattr(config, "enabled"), "routing has no off switch: it is always on"
-    assert config.top_k == 1
+    assert config.top_k == 3
     assert config.distance_cutoff == 0.8
     assert config.tie_margin == 0.001
     with pytest.raises(ValueError):
@@ -402,9 +454,7 @@ def test_retrieved_nothing_reads_the_context_not_the_completion():
     # Any context: a hit, even with no completion.
     assert _payload(dataset, ["x"]).retrieved_nothing() is False
     assert _payload(dataset, context="passage").retrieved_nothing() is False
-    # No context and a completion: nothing was retrieved (an acknowledgement), not a miss.
-    assert _payload(dataset, context=None, completion=["Noted."]).retrieved_nothing() is False
-    # No context and no completion: a row-reporting retriever; its rows decide.
+    # No context: a row-reporting retriever; its rows decide.
     assert _payload(dataset, context=None).retrieved_nothing() is True
     assert _payload(dataset, ["row"], context=None).retrieved_nothing() is False
     # An error always is a miss.

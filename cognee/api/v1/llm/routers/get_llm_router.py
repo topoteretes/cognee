@@ -367,11 +367,18 @@ def get_llm_router() -> APIRouter:
                 **_safe_params(parameters_dict),
             )
 
-            schema_dict = llm_output.model_dump(by_alias=True, exclude_none=True)
+            from cognee.shared.graph_model_utils import (
+                drop_unsupported_schema_keywords,
+                graph_schema_to_graph_model,
+            )
+
+            # The LLM may add keys /cognify and /remember refuse: the schema handed out
+            # here must be one they accept.
+            schema_dict = drop_unsupported_schema_keywords(
+                llm_output.model_dump(by_alias=True, exclude_none=True)
+            )
 
             # Validate by attempting conversion — raises if schema is invalid
-            from cognee.shared.graph_model_utils import graph_schema_to_graph_model
-
             graph_schema_to_graph_model(schema_dict)
 
             return InferSchemaResponseDTO(graph_schema=schema_dict)

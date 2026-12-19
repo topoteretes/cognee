@@ -1,6 +1,7 @@
 import asyncio
 import uuid
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 from cognee.context_global_variables import current_dataset_id, session_user
@@ -21,7 +22,6 @@ from cognee.infrastructure.session.session_embeddings import (
 )
 from cognee.infrastructure.session.session_turn import (
     SessionTurnPreparation,
-    acknowledgement_for_turn,
     generate_session_answer,
 )
 from cognee.infrastructure.session.session_turn import (
@@ -379,11 +379,21 @@ class SessionManager:
                 from cognee.infrastructure.session.agent_context_extraction import (
                     extract_pending_agent_context,
                 )
+                from cognee.modules.improve.admission import (
+                    auto_improve_skip_reason_for_user_id,
+                )
 
                 await extract_pending_agent_context(
                     session_manager=self,
                     user_id=user_id,
                     session_id=session_id,
+                    admission=partial(
+                        auto_improve_skip_reason_for_user_id,
+                        user_id=user_id,
+                        dataset_id=self.dataset_id,
+                        session_id=session_id,
+                        session_ids=[session_id],
+                    ),
                 )
             except Exception as error:
                 logger.warning("Agent-context extraction skipped: %s", error, exc_info=True)
@@ -493,11 +503,12 @@ class SessionManager:
         effective_query: str | None = None,
         turn_preparation: SessionTurnPreparation | None = None,
     ) -> Any:
-        """Answer or acknowledge one turn, then record it.
+        """Answer from the supplied context and record the turn.
 
-        When session caching is unavailable, runs a plain completion without history and
-        does not record. Otherwise: prepare the turn, generate an answer (or take the
-        feedback acknowledgement), and store the exchange so every turn stays recallable.
+        Feedback analysis can refine the query and update session guidance, but a
+        completion must answer from memory even for statements or keyword strings.
+        Every answered turn is recorded with its graph evidence, which session
+        invalidation matches against deleted data.
         """
         if not self.is_session_available_for_completion(user_id):
             return await generate_completion(
@@ -514,35 +525,24 @@ class SessionManager:
                 query=query, session_id=session_id, user_id=str(user_id)
             )
 
-        # Every turn — answered or feedback-only — falls through to a single add_qa, so the
-        # whole conversation stays in history and vector recall.
-        if turn_preparation.should_answer:
-            answer_query = (
-                (turn_preparation.effective_query or "").strip()
-                or (effective_query or "").strip()
-                or query
-            )
-            answer, context_to_store, used_session_context_ids = await generate_session_answer(
-                self,
-                user_id=str(user_id),
-                session_id=session_id,
-                answer_query=answer_query,
-                context=context,
-                user_prompt_path=user_prompt_path,
-                system_prompt_path=system_prompt_path,
-                system_prompt=system_prompt,
-                response_model=response_model,
-                summarize_context=summarize_context,
-                max_context_chars=max_context_chars,
-            )
-            graph_elements = used_graph_element_ids
-        else:
-            # Feedback-only turn: nothing to answer, but we still record the exchange
-            # (question + acknowledgement) so it stays in history and vector recall.
-            answer = acknowledgement_for_turn(turn_preparation.response_to_user)
-            context_to_store = ""
-            used_session_context_ids = None
-            graph_elements = None
+        answer_query = (
+            (turn_preparation.effective_query or "").strip()
+            or (effective_query or "").strip()
+            or query
+        )
+        answer, context_to_store, used_session_context_ids = await generate_session_answer(
+            self,
+            user_id=str(user_id),
+            session_id=session_id,
+            answer_query=answer_query,
+            context=context,
+            user_prompt_path=user_prompt_path,
+            system_prompt_path=system_prompt_path,
+            system_prompt=system_prompt,
+            response_model=response_model,
+            summarize_context=summarize_context,
+            max_context_chars=max_context_chars,
+        )
 
         await self.add_qa(
             user_id=str(user_id),
@@ -550,7 +550,7 @@ class SessionManager:
             context=context_to_store,
             answer=str(answer),
             session_id=session_id,
-            used_graph_element_ids=graph_elements,
+            used_graph_element_ids=used_graph_element_ids,
             used_session_context_ids=used_session_context_ids,
         )
         return answer
@@ -643,6 +643,36 @@ class SessionManager:
             else entries_list
         )
 
+    async def get_qa_count(self, *, user_id: str, session_id: str | None = None) -> int:
+        """Count live session QAs without loading their payloads."""
+        session_id = self.resolve_session_id(session_id)
+        self._validate_session_params(user_id=user_id, session_id=session_id)
+        if not self.is_available:
+            return 0
+        return await self._cache.get_qa_count(user_id, session_id)
+
+    async def get_qa_entries_range(
+        self, *, user_id: str, session_id: str | None = None, start: int, end: int
+    ) -> list[SessionQAEntry]:
+        """Read [start, end) live QAs, using positions rather than database sequence IDs."""
+        session_id = self.resolve_session_id(session_id)
+        self._validate_session_params(user_id=user_id, session_id=session_id)
+        if start < 0 or end < start:
+            raise SessionParameterValidationError(message="Require 0 <= start <= end")
+        if not self.is_available or start == end:
+            return []
+        return await self._cache.get_qa_entries_range(user_id, session_id, start, end)
+
+    async def get_unapplied_feedback_entries(
+        self, *, user_id: str, session_id: str, applied_key: str, implicit_qa_ids: list[str]
+    ) -> list[SessionQAEntry]:
+        self._validate_session_params(user_id=user_id, session_id=session_id)
+        if not self.is_available:
+            return []
+        return await self._cache.get_unapplied_feedback_entries(
+            user_id, session_id, applied_key, implicit_qa_ids
+        )
+
     async def get_session_entries_by_ids(
         self,
         *,
@@ -666,17 +696,30 @@ class SessionManager:
         user_id: str,
         session_id: str | None = None,
         last_n: int | None = None,
+        start: int | None = None,
+        end: int | None = None,
     ) -> list[SessionAgentTraceEntry]:
         """
-        Get the agent trace session for the given user/session pair.
+        Get the agent trace session for the given user/session pair: the last ``last_n``
+        steps, or the steps at positions ``start`` to ``end`` (exclusive), or all.
         """
         session_id = self.resolve_session_id(session_id)
         self._validate_session_params(user_id=user_id, session_id=session_id, last_n=last_n)
+        if (start is None) != (end is None) or (start is not None and last_n is not None):
+            raise SessionParameterValidationError(
+                message="start and end go together and exclude last_n"
+            )
+        if start is not None and end is not None and not 0 <= start < end:
+            raise SessionParameterValidationError(
+                message=f"need 0 <= start < end, got start={start}, end={end}"
+            )
         if not self.is_available:
             logger.debug("SessionManager: cache unavailable, returning empty agent trace session")
             return []
 
-        entries = await self._cache.get_agent_trace_session(user_id, session_id, last_n=last_n)
+        entries = await self._cache.get_agent_trace_session(
+            user_id, session_id, last_n=last_n, start=start, end=end
+        )
         return entries
 
     async def get_agent_trace_feedback(

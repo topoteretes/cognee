@@ -243,7 +243,7 @@ _MIGRATION_RESPONSE = {
 }
 
 
-def _fake_export(dataset_name="main_dataset", num_nodes=2, num_edges=1):
+def _fake_export(dataset_name="main_dataset", num_nodes=2, num_edges=1, num_memories=0):
     from cognee.modules.migration.export import ExportResult
 
     async def fake_export(dataset, format, destination, user):
@@ -255,6 +255,7 @@ def _fake_export(dataset_name="main_dataset", num_nodes=2, num_edges=1):
             dataset_id="d-1",
             num_nodes=num_nodes,
             num_edges=num_edges,
+            num_memories=num_memories,
         )
 
     return fake_export
@@ -345,6 +346,29 @@ class TestPush:
         with pytest.raises(ValueError, match="exported 0 nodes"):
             asyncio.run(push_module.push("main_dataset"))
         assert FakeClient.remember_called is False
+
+    def test_push_uploads_memories_without_a_graph(self, monkeypatch):
+        """A dataset that was added to and never cognified has memories to push."""
+
+        class FakeClient:
+            service_url = "https://fake.example"
+            remember_called = False
+
+            async def remember(self, data, dataset_name, **kwargs):
+                FakeClient.remember_called = True
+                return dict(_MIGRATION_RESPONSE)
+
+            async def close(self):
+                pass
+
+        push_module = self._patch(
+            monkeypatch, _fake_export(num_nodes=0, num_edges=0, num_memories=3), FakeClient()
+        )
+
+        result = asyncio.run(push_module.push("main_dataset"))
+
+        assert FakeClient.remember_called is True
+        assert (result.status, result.num_nodes) == ("completed", 0)
 
     def test_push_rejects_non_migration_response(self, monkeypatch):
         """A pre-migration server ingests the tarball as a plain file; push must fail loudly."""

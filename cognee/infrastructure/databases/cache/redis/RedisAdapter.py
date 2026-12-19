@@ -372,6 +372,21 @@ class RedisAdapter(CacheDBInterface):
         session_key = self._session_key(user_id, session_id)
         return [SessionQAEntry(**entry) for entry in await self._load_entries(session_key)]
 
+    async def get_qa_count(self, user_id: str, session_id: str) -> int:
+        return await self.async_redis.llen(self._session_key(user_id, session_id))
+
+    async def get_qa_entries_range(
+        self, user_id: str, session_id: str, start: int, end: int
+    ) -> list[SessionQAEntry]:
+        if start == end:
+            return []
+        return [
+            SessionQAEntry(**entry)
+            for entry in await self._load_entries(
+                self._session_key(user_id, session_id), start, end - 1
+            )
+        ]
+
     async def get_qa_entries_by_ids(
         self,
         user_id: str,
@@ -659,7 +674,12 @@ class RedisAdapter(CacheDBInterface):
             raise CacheConnectionError(error_msg) from e
 
     async def get_agent_trace_session(
-        self, user_id: str, session_id: str, last_n: int | None = None
+        self,
+        user_id: str,
+        session_id: str,
+        last_n: int | None = None,
+        start: int | None = None,
+        end: int | None = None,
     ) -> list[SessionAgentTraceEntry]:
         """Retrieve stored trace steps for the given session."""
         trace_key = self._agent_trace_key(user_id, session_id)
@@ -667,6 +687,11 @@ class RedisAdapter(CacheDBInterface):
             return [
                 SessionAgentTraceEntry(**entry)
                 for entry in await self._load_entries(trace_key, -last_n, -1)
+            ]
+        if start is not None:
+            return [
+                SessionAgentTraceEntry(**entry)
+                for entry in await self._load_entries(trace_key, start, end - 1)
             ]
         return [SessionAgentTraceEntry(**entry) for entry in await self._load_entries(trace_key)]
 

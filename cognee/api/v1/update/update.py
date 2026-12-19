@@ -58,7 +58,22 @@ async def update(
     extractor: Literal["llm", "gliner_demo", "gliner"] | None = None,
 ) -> dict:
     """
-    Update existing data in Cognee.
+    Replace one stored document's content and bring its memory up to date in one call.
+
+    update() combines the steps a caller would otherwise sequence by hand (authorize, find
+    the document, drop its stale graph and vectors, re-add, re-cognify). By default it
+    diffs the new content against the stored text and re-extracts only the chunks the
+    edit touched. When that path is switched off or not possible it rebuilds the
+    document's memory in full, and the result says which path ran and, on a rebuild, why.
+    Both paths resolve the chunker and extractor the way ``cognify()`` does. A full rebuild
+    also reuses the chunk token budget recorded on the document's stored chunks (when the
+    current provider limit allows it), so the document keeps its chunk granularity.
+    Write permission on ``dataset_id`` is checked before the id is looked up.
+
+    When connected to a remote instance via ``serve()``, the call is proxied to
+    ``PATCH /api/v1/update``. Only ``data``, ``data_id``, ``dataset_id``, ``node_set`` and
+    ``chunk_level_diff`` are sent, and the server applies its own configuration. Non-default
+    store, loader, extraction and chunking arguments are named in a logged warning.
 
     The document keeps its ``data_id`` across updates — on EVERY path. The
     incoming id is resolved first (exact, or the recorded pre-fork
@@ -123,6 +138,20 @@ async def update(
                  dataset-context database routing system.
         graph_db_config: Optional configuration for graph database (for custom setups).
                  Same routing note as vector_db_config.
+        preferred_loaders: Loader names to try first, each mapped to that loader's options,
+                 as on ``add()``. Applies to both paths.
+        incremental_loading: Forwarded to ``add()`` and ``cognify()`` on the full rebuild.
+                 The rebuild's cognify runs over the whole dataset, so ``False``
+                 (together with ``data_cache=False``) re-extracts every document in
+                 it, not only this one.
+        data_cache: Forwarded to ``add()`` and ``cognify()`` on the full rebuild; see
+                 ``incremental_loading``.
+        graph_model: Graph schema used for extraction, as on ``cognify()``. Anything other
+                 than the default ``KnowledgeGraph`` runs the full rebuild. The stored
+                 chunks do not record which model built them, so extracting only the
+                 edited chunks with another model would mix two schemas in one document.
+        custom_prompt: Extraction prompt, as on ``cognify()``. Setting it runs the full
+                 rebuild for the same reason as graph_model.
         chunk_level_diff: When True (default), diff the new content against the stored
                  processed text and replace only the chunks the edit touched — unaffected
                  chunks keep their nodes, entities, and summaries. Falls back to the full

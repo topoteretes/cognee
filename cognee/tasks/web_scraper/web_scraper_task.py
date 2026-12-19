@@ -16,7 +16,6 @@ from cognee.infrastructure.databases.provenance import graph_provenance_write_kw
 from cognee.modules.engine.operations.setup import setup
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.storage.index_data_points import index_data_points
-from cognee.tasks.storage.index_graph_edges import index_graph_edges
 
 from .config import DefaultCrawlerConfig, KeenableConfig, TavilyConfig
 from .models import ScrapingJob, WebPage, WebSite
@@ -346,7 +345,6 @@ async def web_scraper_task(
     await graph_db.add_nodes(list(node_mapping.values()), **provenance_kwargs)
     await graph_db.add_edges(edge_mapping, **provenance_kwargs)
     await index_data_points(list(node_mapping.values()))
-    await index_graph_edges()
 
     return await graph_db.get_graph_data()
 

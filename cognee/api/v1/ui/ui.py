@@ -563,7 +563,7 @@ def start_ui(
         >>> # Start frontend with MCP server
         >>> server = cognee.start_ui(dummy_callback, start_mcp=True)
         >>> # UI will be available at http://localhost:3000
-        >>> # MCP server will be available at http://127.0.0.1:8001/sse
+        >>> # MCP server will be available at http://localhost:8001/sse
         >>> # Track the callback's PIDs/container name to stop all servers later.
     """
     # Keep ownership until the entire startup succeeds. ExitStack also handles
@@ -668,7 +668,9 @@ def _start_ui(
                 "--name",
                 container_name,
                 "-p",
-                f"{mcp_port}:8000",
+                # Loopback only: like the backend this launcher starts, the MCP
+                # server is for this machine.
+                f"127.0.0.1:{mcp_port}:8000",
                 "--rm",
                 "-e",
                 "TRANSPORT_MODE=sse",
@@ -679,6 +681,10 @@ def _start_ui(
                     [
                         "-e",
                         f"API_URL=http://localhost:{backend_port}",
+                        # Clients send a cognee API key, and the API reads
+                        # API keys only from X-Api-Key.
+                        "-e",
+                        "COGNEE_API_AUTH_SCHEME=x-api-key",
                     ]
                 )
                 logger.info(
@@ -689,6 +695,11 @@ def _start_ui(
                 cwd = os.getcwd()
                 env_file = os.path.join(cwd, ".env")
                 docker_cmd.extend(["--env-file", env_file])
+                # Direct mode: callers sign in with a cognee account, and the
+                # browser is sent back to the address published above. Sign-in
+                # needs DEFAULT_USER_PASSWORD (or another account) in .env; the
+                # server does not start while nobody could sign in.
+                docker_cmd.extend(["-e", f"MCP_BASE_URL=http://localhost:{mcp_port}"])
 
             docker_cmd.append(image)
 
@@ -712,7 +723,7 @@ def _start_ui(
 
             mode_info = "API mode" if start_backend else "direct mode"
             logger.info(
-                f"✓ Cognee MCP server starting on http://127.0.0.1:{mcp_port}/sse ({mode_info})"
+                f"✓ Cognee MCP server starting on http://localhost:{mcp_port}/sse ({mode_info})"
             )
         except Exception:
             logger.exception("Failed to start MCP server with Docker")

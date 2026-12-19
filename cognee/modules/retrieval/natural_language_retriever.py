@@ -72,8 +72,7 @@ class NaturalLanguageRetriever(BaseRetriever):
 
     # The caller gets the rows the generated Cypher returned, never an LLM answer, so
     # the pre-retrieval turn analysis has nothing to feed: it could only rewrite the
-    # question or answer it with an acknowledgement in place of the rows (the same
-    # reason the Cypher and chunk retrievers opt out).
+    # question (the same reason the Cypher and chunk retrievers opt out).
     supports_session_turn_preparation = False
 
     def __init__(

@@ -2,6 +2,9 @@ from functools import lru_cache
 
 from sqlalchemy import URL
 
+from cognee.infrastructure.databases.check_database_location import (
+    ensure_database_location_allowed,
+)
 from cognee.shared.lru_cache import DATABASE_MAX_LRU_CACHE_SIZE
 
 from .sqlalchemy.SqlAlchemyAdapter import SQLAlchemyAdapter
@@ -48,6 +51,8 @@ def create_relational_engine(
     # Transform pool_args and database_connect_args from tuple of key-value pairs back to dictionary format if they are provided
     database_connect_args = dict(database_connect_args) if database_connect_args else {}
     pool_args = dict(pool_args) if pool_args else {}
+
+    ensure_database_location_allowed(db_provider, db_path)
 
     if db_provider == "sqlite":
         connection_string = f"sqlite+aiosqlite:///{db_path}/{db_name}"

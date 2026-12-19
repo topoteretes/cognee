@@ -20,8 +20,8 @@ from cognee.modules.retrieval.utils.conflict_context import (
 )
 from cognee.modules.retrieval.utils.resolved_context import (
     apply_entity_resolutions,
-    apply_fact_hit_resolutions,
     apply_graph_resolutions,
+    drop_rejected_facts,
     read_user_resolutions,
     user_resolution_text,
 )
@@ -67,13 +67,21 @@ async def test_chunks_result_retains_unrelated_facts_and_annotates_the_user_deci
     assert user_resolution_text("Alice is CEO") in context
 
 
-def test_standalone_vector_fact_returns_the_selected_information_without_mutating_store():
-    old = "Company has CEO Bob"
-    hit = SimpleNamespace(id=str(EdgeType.id_for(old)), payload={"relationship_name": old})
-    resolutions = [{"selected_fact": "Company has CEO Alice", "rejected_fact_texts": [old]}]
-    result = apply_fact_hit_resolutions([hit], resolutions)
-    assert result[0].payload["relationship_name"] == "Company has CEO Alice"
-    assert hit.payload["relationship_name"] == old
+def test_rejected_facts_are_dropped_by_edge_and_by_text():
+    old, other = "Company has CEO Bob", "Company was founded in 1998"
+    bullets = [
+        {"edge_type_id": str(EdgeType.id_for(old)), "edge_object_id": "e1", "text": old},
+        {"edge_type_id": "t2", "edge_object_id": "rejected-edge", "text": "Bob runs it"},
+        {"edge_type_id": str(EdgeType.id_for(other)), "edge_object_id": "e3", "text": other},
+    ]
+    resolutions = [
+        {
+            "selected_fact": "Company has CEO Alice",
+            "rejected_fact_texts": [old],
+            "rejected_fact_ids": ["rejected-edge"],
+        }
+    ]
+    assert [bullet["text"] for bullet in drop_rejected_facts(bullets, resolutions)] == [other]
 
 
 @pytest.mark.asyncio

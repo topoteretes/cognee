@@ -17,6 +17,13 @@ from hashlib import sha256
 from importlib import import_module
 from typing import Any
 
+# Re-exported so a host reads the failure reason with the other host-facing names. Nothing in
+# this module uses them.
+from cognee.modules.integrations.failure_reasons import (
+    FAILURE_REASONS,
+    FailureReason,
+    failure_reason,
+)
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger("integrations_ingestion")
@@ -97,6 +104,12 @@ def _vercel_service(access_token: str) -> Any:
     from cognee.tasks.ingestion.connectors.vercel import build_vercel_service
 
     return build_vercel_service(access_token)
+
+
+def _granola_service(api_key: str) -> Any:
+    from cognee.tasks.ingestion.connectors.granola import build_granola_service
+
+    return build_granola_service(api_key)
 
 
 def _telegram_service(bot_token: str) -> Any:
@@ -188,6 +201,14 @@ _PROVIDERS: dict[str, _Provider] = {
         source_module="cognee.tasks.ingestion.connectors.vercel",
         source_name="vercel_source",
         service_builder=_vercel_service,
+    ),
+    # An API key (personal or workspace), sent as ``Authorization: Bearer``: Granola has no
+    # OAuth for its REST API, so a host passes the key the user pasted. One source per scope.
+    "granola": _Provider(
+        prefix="granola",
+        source_module="cognee.tasks.ingestion.connectors.granola",
+        source_name="granola_source",
+        service_builder=_granola_service,
     ),
     # A bot token from @BotFather, not an OAuth access token: Telegram has no OAuth for bots,
     # so a host passes the token the user pasted (Cloud: its API-key connect flow).

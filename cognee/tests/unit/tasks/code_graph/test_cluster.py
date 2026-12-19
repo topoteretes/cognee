@@ -10,34 +10,34 @@ import pytest
 
 from cognee.modules.engine.models.node_set import NodeSet
 from cognee.modules.pipelines.models import PipelineContext
+from cognee.modules.pipelines.models.DataItemStatus import DataItemStatus
 from cognee.tasks.code_graph.cluster import (
     ClusterMember,
     DatasetCodeSnapshot,
     cluster_output_dir,
+    cluster_snapshot_dir,
     code_repo_path,
     load_dataset_cluster,
     mark_dataset_code_repos_for_rebuild,
-    refresh_dataset_code_graph,
     resolve_member_labels,
     snapshot_dataset_code_repos,
 )
 from cognee.tasks.code_graph.extract_code_graph import (
     CODE_GRAPH_MAPPING_VERSION,
-    add_code_graph_data_points,
-    add_code_graph_edges,
-    extract_code_graph,
     fact_node_id,
+    load_code_graph,
     map_facts_to_data_points,
 )
 from cognee.tasks.code_graph.models import CodeRepository
+from cognee.tests.utils.code_graph_load import extracted_points, load_with_node_writes_mocked
+from cognee.tests.utils.graph_lookups import lookups_through_get_graph_data
 
 cluster_module = importlib.import_module("cognee.tasks.code_graph.cluster")
+resolve_repo_module = importlib.import_module("cognee.tasks.code_graph.resolve_repo")
 extract_module = importlib.import_module("cognee.tasks.code_graph.extract_code_graph")
 graph_engine_module = importlib.import_module(
     "cognee.infrastructure.databases.graph.get_graph_engine"
 )
-data_methods_module = importlib.import_module("cognee.modules.data.methods")
-pipeline_module = importlib.import_module("cognee.modules.run_custom_pipeline")
 code_retriever_module = importlib.import_module("cognee.modules.retrieval.code_retriever")
 
 SNAPSHOT_ID = "sha256:c1u5te4"
@@ -75,36 +75,28 @@ GOLF_ROUTE = str(fact_node_id("golf", "route", "/api/rounds"))
 REACHES = (UI_ROUTE, GOLF_ROUTE, "reaches_route")
 
 
-def _write_snapshot(
-    directory,
-    facts=CLUSTER_FACTS,
-    snapshot_id=SNAPSHOT_ID,
-    remote=None,
-    label=None,
-    label_snapshot_id=None,
-):
-    """A member's cluster output directory (``OUTPUT_DIR``) as a cluster run leaves it.
+def _write_snapshot(directory, facts=CLUSTER_FACTS, snapshot_id=SNAPSHOT_ID, members=()):
+    """A cluster snapshot directory as an enola run leaves it.
 
-    ``label`` adds the ``snapshot.meta.json`` enola writes, carrying the
-    member's own ``repo_label`` (for ``label_snapshot_id``, default this
-    snapshot). Without it only the contract files are present.
+    ``members`` are the (label, repository path) pairs the receipt lists.
     """
-    snapshot_dir = directory / OUTPUT_DIR
+    snapshot_dir = directory / "cluster-snapshot"
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     (snapshot_dir / "facts.jsonl").write_text("\n".join(json.dumps(fact) for fact in facts) + "\n")
-    receipt = {"snapshot_id": snapshot_id}
-    if remote:
-        receipt["git"] = {"remote": remote}
-    (snapshot_dir / "receipt.json").write_text(json.dumps(receipt))
-    if label is not None:
-        meta = {"repo_label": label, "snapshot_id": label_snapshot_id or snapshot_id}
-        (snapshot_dir / "snapshot.meta.json").write_text(json.dumps(meta))
+    (snapshot_dir / "receipt.json").write_text(
+        json.dumps({"snapshot_id": snapshot_id, "members": _receipt_members(members)})
+    )
     return snapshot_dir
+
+
+def _receipt_members(members):
+    return [{"repo": label, "repo_path": str(path)} for label, path in members]
 
 
 def _mock_engine(monkeypatch, nodes=(), edges=()):
     engine = AsyncMock()
     engine.get_graph_data.return_value = (list(nodes), list(edges))
+    lookups_through_get_graph_data(engine)
     engine.get_node.return_value = None
     monkeypatch.setattr(graph_engine_module, "get_graph_engine", AsyncMock(return_value=engine))
     monkeypatch.setattr(extract_module, "_invalidate_code_graph_snapshot", lambda ctx=None: None)
@@ -137,90 +129,41 @@ def test_code_repo_path_reads_metadata_as_dict_or_json_string(tmp_path):
     assert code_repo_path(SimpleNamespace(system_metadata=None)) is None
 
 
-def test_each_dataset_has_its_own_cluster_output_dir():
-    """A clone is shared by datasets: their cluster snapshots must not overwrite each other."""
+def test_each_dataset_has_its_own_cluster_directories(monkeypatch, tmp_path):
+    """A clone is shared by datasets: their cluster runs must not overwrite each other."""
+    monkeypatch.setattr(resolve_repo_module, "default_clones_dir", lambda: tmp_path)
     other = UUID("7d4e1c2a-0000-4000-8000-000000000001")
 
     assert OUTPUT_DIR != cluster_output_dir(other)
     assert ".enola" not in {OUTPUT_DIR, cluster_output_dir(other)}
+    assert cluster_snapshot_dir(DATASET_ID) != cluster_snapshot_dir(other)
+    # Next to the clones, under a name no clone can have.
+    assert cluster_snapshot_dir(DATASET_ID) == tmp_path / ".enola-clusters" / str(DATASET_ID)
 
 
-def test_member_label_is_the_one_enola_wrote_for_this_snapshot(tmp_path):
-    """enola records each member's label; it wins over anything derivable."""
+def test_member_label_is_the_one_the_receipt_lists_for_its_path(tmp_path):
     first, second = _repos(tmp_path, "one", "two")
-    _write_snapshot(first, remote="github.com/acme/golf", label="golf-api")
-    _write_snapshot(second, label="ui")
+    receipt = {"members": _receipt_members([("ui", second), ("golf-api", first)])}
 
-    labels = resolve_member_labels(
-        [first, second], {"golf-api", "ui"}, OUTPUT_DIR, snapshot_id=SNAPSHOT_ID
-    )
-
-    assert labels == ["golf-api", "ui"]
+    assert resolve_member_labels([first, second], receipt) == ["golf-api", "ui"]
 
 
-def test_members_with_the_same_written_label_are_not_a_cluster(tmp_path):
-    first, second = _repos(tmp_path, "one", "two")
-    _write_snapshot(first, label="web")
-    _write_snapshot(second, label="web")
-
-    assert (
-        resolve_member_labels([first, second], {"web"}, OUTPUT_DIR, snapshot_id=SNAPSHOT_ID) is None
-    )
-
-
-def test_stale_written_label_is_ignored_and_derived_instead(tmp_path):
-    """A meta file from an earlier run describes another snapshot: not trusted."""
-    golf, ui = _repos(tmp_path, "golf", "ui")
-    _write_snapshot(golf, label="old-golf", label_snapshot_id="sha256:older")
-    _write_snapshot(ui, label="ui")
-
-    labels = resolve_member_labels([golf, ui], {"golf", "ui"}, OUTPUT_DIR, snapshot_id=SNAPSHOT_ID)
-
-    assert labels == ["golf", "ui"]
-
-
-def test_derived_label_avoids_one_another_member_was_written(tmp_path):
-    """A member without a meta file never takes a label a written member holds."""
-    first, second = _repos(tmp_path, "web", "web-b")
-    _write_snapshot(first)
-    _write_snapshot(second, label="web")
-
-    labels = resolve_member_labels(
-        [first, second], {"web", "web-b"}, OUTPUT_DIR, snapshot_id=SNAPSHOT_ID
-    )
-
-    assert labels is None  # "web" is taken and the directory name is the only candidate
-
-
-def test_member_label_is_the_remote_name_else_the_directory_name(tmp_path):
-    """Without a written label: the git remote's name, else the directory name."""
-    golf, ui = _repos(tmp_path, "checkout-1", "ui")
-    _write_snapshot(golf, remote="github.com/acme/golf")
-    _write_snapshot(ui)
-
-    assert resolve_member_labels([golf, ui], {"golf", "ui"}, OUTPUT_DIR) == ["golf", "ui"]
-
-
-def test_member_label_follows_the_facts_when_enola_fell_back_to_the_directory(tmp_path):
-    """Two remotes named alike: enola labels the second one by its directory."""
-    first, second = _repos(tmp_path, "web-a", "web-b")
-    _write_snapshot(first, remote="github.com/acme/web")
-    _write_snapshot(second, remote="github.com/other/web")
-
-    assert resolve_member_labels([first, second], {"web", "web-b"}, OUTPUT_DIR) == [
-        "web",
-        "web-b",
-    ]
-
-
-def test_members_that_cannot_be_told_apart_are_not_a_cluster(tmp_path):
-    """Two checkouts sharing both a remote name and a directory name."""
+def test_members_under_one_label_are_not_a_cluster(tmp_path):
+    """Two checkouts of the same name: enola gives both the same label."""
     first = tmp_path / "one" / "web"
     second = tmp_path / "two" / "web"
-    _write_snapshot(first, remote="github.com/acme/web")
-    _write_snapshot(second, remote="github.com/other/web")
+    receipt = {"members": _receipt_members([("web", first), ("web", second)])}
 
-    assert resolve_member_labels([first, second], {"web"}, OUTPUT_DIR) is None
+    assert resolve_member_labels([first, second], receipt) is None
+
+
+def test_a_member_the_receipt_does_not_list_means_no_cluster(tmp_path):
+    first, second = _repos(tmp_path, "one", "two")
+
+    assert resolve_member_labels([first, second], None) is None
+    assert resolve_member_labels([first, second], {"snapshot_id": SNAPSHOT_ID}) is None
+    listed = {"members": _receipt_members([("one", first)])}
+    assert resolve_member_labels([first, second], listed) is None
 
 
 @pytest.mark.asyncio
@@ -237,8 +180,7 @@ async def test_a_single_repository_is_not_snapshotted_as_a_cluster(monkeypatch, 
 @pytest.mark.asyncio
 async def test_cluster_snapshot_runs_enola_once_and_labels_each_member(monkeypatch, tmp_path):
     golf, ui = _repos(tmp_path, "checkout", "ui")
-    snapshot_dir = _write_snapshot(golf, label="golf")
-    _write_snapshot(ui, label="ui")
+    snapshot_dir = _write_snapshot(tmp_path, members=[("golf", golf), ("ui", ui)])
     run_cluster = AsyncMock(return_value=snapshot_dir)
     monkeypatch.setattr(cluster_module, "run_enola_cluster", run_cluster)
     golf_row, ui_row = _row(golf), _row(ui)
@@ -249,8 +191,10 @@ async def test_cluster_snapshot_runs_enola_once_and_labels_each_member(monkeypat
 
     # One enola run over both directories, no config written anywhere: the
     # timeout covers the whole cluster, per repository, and the snapshot goes
-    # to the dataset's own directory, not the shared .enola.
-    run_cluster.assert_awaited_once_with([golf, ui], OUTPUT_DIR, timeout=20.0)
+    # to the dataset's own directory, outside the repositories.
+    run_cluster.assert_awaited_once_with(
+        [golf, ui], OUTPUT_DIR, cluster_snapshot_dir(DATASET_ID), timeout=20.0
+    )
     assert not list(tmp_path.rglob("cluster.yaml"))
     assert snapshot.snapshot_dir == snapshot_dir
     assert [(member.data, member.label) for member in snapshot.members] == [
@@ -267,23 +211,17 @@ async def test_cluster_snapshot_runs_enola_once_and_labels_each_member(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_cluster_timeout_scales_with_the_members_up_to_the_cap(monkeypatch, tmp_path):
+async def test_cluster_timeout_scales_with_the_members_with_no_ceiling(monkeypatch, tmp_path):
     golf, ui = _repos(tmp_path, "golf", "ui")
-    snapshot_dir = _write_snapshot(golf, label="golf")
-    _write_snapshot(ui, label="ui")
+    snapshot_dir = _write_snapshot(tmp_path, members=[("golf", golf), ("ui", ui)])
     run_cluster = AsyncMock(return_value=snapshot_dir)
     monkeypatch.setattr(cluster_module, "run_enola_cluster", run_cluster)
     repos = [(_row(golf), golf), (_row(ui), ui)]
 
     await snapshot_dataset_code_repos(uuid4(), repos, timeout=3000.0)
-    # 2 x 3000 s would exceed the cap: the cluster gets the cap.
-    assert (
-        run_cluster.await_args.kwargs["timeout"] == cluster_module.CLUSTER_ENOLA_TIMEOUT_CAP_SECONDS
-    )
-
-    await snapshot_dataset_code_repos(uuid4(), repos, timeout=7200.0)
-    # ... but never less than one repository's own budget.
-    assert run_cluster.await_args.kwargs["timeout"] == 7200.0
+    # One repository's budget per member, however large: a big dataset is not
+    # failed for being big.
+    assert run_cluster.await_args.kwargs["timeout"] == 6000.0
 
 
 # --- loading one member of a cluster snapshot ---------------------------------
@@ -306,18 +244,12 @@ async def test_member_skip_check_reads_its_own_repository_node(monkeypatch, tmp_
         "last_mapping_version": CODE_GRAPH_MAPPING_VERSION,
     }
 
-    assert await extract_code_graph(snapshot_dir=snapshot_dir, repo_scope="ui") == []
+    assert await extracted_points(snapshot_dir=snapshot_dir, repo_scope="ui") == []
     engine.get_node.assert_awaited_once_with(str(fact_node_id("ui", "repository", "ui")))
 
 
 async def _load_member(snapshot_dir, repo_scope, tmp_path):
-    data_points = await extract_code_graph(
-        repo_path=tmp_path, snapshot_dir=snapshot_dir, repo_scope=repo_scope
-    )
-    state = await add_code_graph_data_points(data_points)
-    await add_code_graph_edges(
-        state, repo_path=tmp_path, snapshot_dir=snapshot_dir, repo_scope=repo_scope
-    )
+    await load_code_graph(repo_path=tmp_path, snapshot_dir=snapshot_dir, repo_scope=repo_scope)
 
 
 def _written_edges(engine):
@@ -353,6 +285,33 @@ async def test_edge_into_a_member_not_loaded_yet_waits_for_that_member(monkeypat
         for kind, name in (("symbol", "api.fetchRounds"), ("route", "/api/rounds"))
     ]
     engine = _mock_engine(monkeypatch, nodes=ui_nodes)
+    await _load_member(snapshot_dir, "golf", tmp_path)
+
+    written = _written_edges(engine)
+    assert REACHES in written
+    assert {relationship for _source, _target, relationship in written} == {
+        "reaches_route",
+        "handled_by",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page_size", [1, 2000])
+async def test_member_known_ids_do_not_depend_on_the_read_page_size(
+    monkeypatch, tmp_path, page_size
+):
+    """The other member's nodes count as loaded whatever the stream's page size."""
+    snapshot_dir = _write_snapshot(tmp_path)
+    storage_module = importlib.import_module("cognee.tasks.storage.add_data_points")
+    monkeypatch.setattr(storage_module, "add_data_points", AsyncMock())
+    ui_nodes = [
+        (str(fact_node_id("ui", kind, name)), {"type": "CodeSymbol", "repo": "ui"})
+        for kind, name in (("symbol", "api.fetchRounds"), ("route", "/api/rounds"))
+    ]
+    chunk = ("chunk-1", {"type": "DocumentChunk", "text": "x" * 10_000})
+    engine = _mock_engine(monkeypatch, nodes=[chunk, *ui_nodes])
+
+    monkeypatch.setattr(extract_module, "DEFAULT_CODE_GRAPH_BATCH_SIZE", page_size)
     await _load_member(snapshot_dir, "golf", tmp_path)
 
     written = _written_edges(engine)
@@ -409,16 +368,8 @@ async def test_member_load_keeps_the_other_members_node_set_tags(monkeypatch, tm
     ]
     engine = _mock_engine(monkeypatch, nodes=nodes, edges=edges)
 
-    data_points = await extract_code_graph(
+    await load_code_graph(
         repo_path=tmp_path, snapshot_dir=snapshot_dir, repo_scope="golf", node_set=["team-golf"]
-    )
-    state = await add_code_graph_data_points(data_points)
-    await add_code_graph_edges(
-        state,
-        repo_path=tmp_path,
-        snapshot_dir=snapshot_dir,
-        repo_scope="golf",
-        node_set=["team-golf"],
     )
 
     detagged = {
@@ -436,11 +387,11 @@ async def test_member_load_keeps_the_other_members_node_set_tags(monkeypatch, tm
     assert retagged_nodes == {golf_symbol}
 
 
-# --- rebuilding a dataset -----------------------------------------------------
+# --- a dataset of two repositories --------------------------------------------
 
 
 @pytest.fixture
-def refresh_env(monkeypatch, tmp_path):
+def cluster_env(monkeypatch, tmp_path):
     golf, ui = _repos(tmp_path, "golf", "ui")
     golf_row, ui_row = _row(golf), _row(ui)
     snapshot = DatasetCodeSnapshot(
@@ -454,10 +405,6 @@ def refresh_env(monkeypatch, tmp_path):
     monkeypatch.setattr(cluster_module, "snapshot_dataset_code_repos", snapshot_mock)
     rows_mock = AsyncMock(return_value=[golf_row, ui_row])
     monkeypatch.setattr(cluster_module, "dataset_code_repo_rows", rows_mock)
-    pipeline_mock = AsyncMock(return_value=None)
-    monkeypatch.setattr(pipeline_module, "run_custom_pipeline", pipeline_mock)
-    mark_mock = AsyncMock()
-    monkeypatch.setattr(data_methods_module, "mark_data_processed", mark_mock)
     return SimpleNamespace(
         dataset=SimpleNamespace(id=uuid4()),
         user=SimpleNamespace(id=uuid4()),
@@ -467,163 +414,12 @@ def refresh_env(monkeypatch, tmp_path):
         ui_row=ui_row,
         snapshot=snapshot,
         snapshot_mock=snapshot_mock,
-        pipeline=pipeline_mock,
-        mark=mark_mock,
     )
-
-
-def _task_kwargs(call, index=0):
-    return call.kwargs["tasks"][index].default_params["kwargs"]
-
-
-@pytest.mark.asyncio
-async def test_refresh_runs_each_member_over_its_own_row_from_one_snapshot(refresh_env):
-    env = refresh_env
-
-    runs = await refresh_dataset_code_graph(
-        env.dataset, env.user, known_repos=[(env.ui_row, env.ui)]
-    )
-
-    # The repository the caller just stored comes first (planned by directory,
-    # before its row exists); the dataset's other row joins it.
-    env.snapshot_mock.assert_awaited_once()
-    assert env.snapshot_mock.await_args.args[1] == [(None, env.ui), (env.golf_row, env.golf)]
-    assert [(run.label, run.error) for run in runs] == [("golf", None), ("ui", None)]
-    calls = env.pipeline.await_args_list
-    assert [call.kwargs["data"] for call in calls] == [[env.golf_row], [env.ui_row]]
-    assert [_task_kwargs(call)["repo_scope"] for call in calls] == ["golf", "ui"]
-    assert {str(_task_kwargs(call)["snapshot_dir"]) for call in calls} == {
-        str(env.snapshot.snapshot_dir)
-    }
-    assert [_task_kwargs(call, 2)["repo_scope"] for call in calls] == ["golf", "ui"]
-    assert [call.args[0] for call in env.mark.await_args_list] == [env.golf_row.id, env.ui_row.id]
-
-
-@pytest.mark.asyncio
-async def test_refresh_keeps_going_when_one_member_fails(refresh_env):
-    env = refresh_env
-    env.pipeline.side_effect = [RuntimeError("enola crashed"), None]
-
-    runs = await refresh_dataset_code_graph(env.dataset, env.user)
-
-    assert [str(run.error) if run.error else None for run in runs] == ["enola crashed", None]
-    env.mark.assert_awaited_once()
-    assert env.mark.await_args.args[0] == env.ui_row.id
-
-
-@pytest.mark.asyncio
-async def test_refresh_without_a_cluster_runs_each_repository_unscoped(refresh_env):
-    env = refresh_env
-    env.snapshot_mock.return_value = None
-
-    runs = await refresh_dataset_code_graph(env.dataset, env.user)
-
-    assert [run.label for run in runs] == [None, None]
-    for call in env.pipeline.await_args_list:
-        assert _task_kwargs(call)["repo_scope"] is None
-        assert _task_kwargs(call)["snapshot_dir"] is None
-
-
-@pytest.mark.asyncio
-async def test_refresh_applies_index_vectors_only_to_the_rows_this_call_stored(refresh_env):
-    """index_vectors is this call's setting: the dataset's other repositories
-    are rebuilt graph-only, never embedded (or key-checked) on another call's behalf."""
-    env = refresh_env
-
-    runs = await refresh_dataset_code_graph(
-        env.dataset, env.user, known_repos=[(env.ui_row, env.ui)], index_vectors=True
-    )
-
-    assert [(run.label, run.index_vectors) for run in runs] == [("golf", False), ("ui", True)]
-    golf_call, ui_call = env.pipeline.await_args_list
-    assert _task_kwargs(golf_call, 1)["graph_only"] is True
-    assert golf_call.kwargs["skip_connection_test"] is True
-    assert _task_kwargs(ui_call, 1)["graph_only"] is False
-    assert ui_call.kwargs["skip_connection_test"] is False
-
-
-@pytest.mark.asyncio
-async def test_refresh_of_a_large_dataset_builds_only_the_new_rows_inline(refresh_env, monkeypatch):
-    """Past CLUSTER_INLINE_REBUILD_LIMIT existing repositories, remember() builds
-    the new rows now and marks the rest for the next cognify(), as delete does."""
-    env = refresh_env
-    existing = [_row(env.golf.parent / f"svc{i}") for i in range(6)]
-    monkeypatch.setattr(
-        cluster_module, "dataset_code_repo_rows", AsyncMock(return_value=existing + [env.ui_row])
-    )
-    reset = AsyncMock()
-    publish_module = importlib.import_module("cognee.modules.data.methods.publish_updated_data")
-    monkeypatch.setattr(publish_module, "reset_data_pipeline_status", reset)
-    env.snapshot_mock.return_value = None  # one new repository: no cluster to snapshot
-
-    runs = await refresh_dataset_code_graph(
-        env.dataset, env.user, known_repos=[(env.ui_row, env.ui)]
-    )
-
-    assert env.snapshot_mock.await_args.args[1] == [(None, env.ui)]
-    assert [run.data for run in runs] == [env.ui_row]
-    assert [call.kwargs["data"] for call in env.pipeline.await_args_list] == [[env.ui_row]]
-    assert sorted(call.args[0] for call in reset.await_args_list) == sorted(r.id for r in existing)
-    assert all(call.args[1] == env.dataset.id for call in reset.await_args_list)
-
-
-@pytest.mark.asyncio
-async def test_refresh_within_the_limit_rebuilds_every_repository(refresh_env, monkeypatch):
-    env = refresh_env
-    reset = AsyncMock()
-    publish_module = importlib.import_module("cognee.modules.data.methods.publish_updated_data")
-    monkeypatch.setattr(publish_module, "reset_data_pipeline_status", reset)
-
-    await refresh_dataset_code_graph(env.dataset, env.user, known_repos=[(env.ui_row, env.ui)])
-
-    assert env.snapshot_mock.await_args.args[1] == [(None, env.ui), (env.golf_row, env.golf)]
-    reset.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_refresh_leaves_out_a_repository_whose_directory_is_gone(refresh_env, monkeypatch):
-    """A stale row (its clone directory removed) is skipped with a warning, not
-    run: one such row must not fail every later remember() into the dataset."""
-    env = refresh_env
-    gone_row = _row(env.golf.parent / "gone")
-    monkeypatch.setattr(
-        cluster_module, "dataset_code_repo_rows", AsyncMock(return_value=[gone_row, env.ui_row])
-    )
-    env.snapshot_mock.return_value = None  # one directory left: not a cluster
-
-    runs = await refresh_dataset_code_graph(
-        env.dataset, env.user, known_repos=[(env.ui_row, env.ui)]
-    )
-
-    assert [(run.data, run.error) for run in runs] == [(env.ui_row, None)]
-    assert [call.kwargs["data"] for call in env.pipeline.await_args_list] == [[env.ui_row]]
-
-
-@pytest.mark.asyncio
-async def test_refresh_binds_planned_members_to_the_rows_stored_for_them(refresh_env):
-    """plan_dataset_refresh runs before the rows exist: a member planned by
-    directory is loaded under the row the caller stored for that directory."""
-    env = refresh_env
-    planned = DatasetCodeSnapshot(
-        snapshot_dir=env.snapshot.snapshot_dir,
-        members=[
-            ClusterMember(data=env.golf_row, repo_path=env.golf, label="golf"),
-            ClusterMember(data=None, repo_path=env.ui, label="ui"),
-        ],
-    )
-    plan = cluster_module.RefreshPlan(snapshot=planned, existing=[(env.golf_row, env.golf)])
-
-    runs = await refresh_dataset_code_graph(
-        env.dataset, env.user, known_repos=[(env.ui_row, env.ui)], plan=plan
-    )
-
-    env.snapshot_mock.assert_not_awaited()  # the plan's snapshot is used, none is taken
-    assert [(run.label, run.data) for run in runs] == [("golf", env.golf_row), ("ui", env.ui_row)]
 
 
 @pytest.fixture
-def delete_env(monkeypatch, refresh_env):
-    env = refresh_env
+def delete_env(monkeypatch, cluster_env):
+    env = cluster_env
     env.invalidated = []
     monkeypatch.setattr(
         code_retriever_module,
@@ -644,7 +440,6 @@ async def test_delete_marks_the_remaining_repositories_for_the_next_cognify(dele
     await mark_dataset_code_repos_for_rebuild(env.dataset)
 
     env.snapshot_mock.assert_not_awaited()
-    env.pipeline.assert_not_awaited()
     assert env.invalidated == [env.dataset.id]
     assert [call.args[:2] for call in env.reset.await_args_list] == [
         (env.golf_row.id, env.dataset.id),
@@ -669,15 +464,12 @@ async def test_delete_marking_never_raises(delete_env):
 
 
 @pytest.fixture
-def route_env(monkeypatch, refresh_env):
-    env = refresh_env
+def route_env(monkeypatch, cluster_env):
+    env = cluster_env
     cluster_module._cluster_runs.clear()
-    env.extract = AsyncMock(return_value=["point"])
-    env.load = AsyncMock(side_effect=lambda points, ctx=None, graph_only=True: points)
-    env.edges = AsyncMock()
-    monkeypatch.setattr(extract_module, "extract_code_graph", env.extract)
-    monkeypatch.setattr(extract_module, "add_code_graph_data_points", env.load)
-    monkeypatch.setattr(extract_module, "add_code_graph_edges", env.edges)
+    # One driver loads a member: its extract, node and edge steps are one call.
+    env.load = env.extract = env.edges = AsyncMock()
+    monkeypatch.setattr(extract_module, "load_code_graph", env.load)
     return env
 
 
@@ -777,8 +569,7 @@ async def test_cluster_load_parses_the_snapshot_once_for_all_members(monkeypatch
     extract and edge tasks, instead of one per task per member."""
     cluster_module._cluster_runs.clear()
     golf, ui = _repos(tmp_path, "golf", "ui")
-    snapshot_dir = _write_snapshot(golf, label="golf")
-    _write_snapshot(ui, label="ui")
+    snapshot_dir = _write_snapshot(tmp_path, members=[("golf", golf), ("ui", ui)])
     golf_row, ui_row = _row(golf), _row(ui)
     monkeypatch.setattr(cluster_module, "run_enola_cluster", AsyncMock(return_value=snapshot_dir))
     monkeypatch.setattr(
@@ -831,3 +622,81 @@ async def test_route_leaves_a_single_repository_to_the_caller(route_env):
     assert await load_dataset_cluster(ctx) is False
     env.snapshot_mock.assert_awaited_once()
     assert await load_dataset_cluster(None) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index_vectors", [False, True])
+async def test_route_embeds_every_member_only_with_index_vectors(route_env, index_vectors):
+    env = route_env
+    ctx = PipelineContext(
+        user=env.user, data_item=env.ui_row, dataset=env.dataset, pipeline_run_id=uuid4()
+    )
+
+    assert await load_dataset_cluster(ctx, index_vectors=index_vectors) is True
+
+    assert [call.kwargs["graph_only"] for call in env.load.await_args_list] == [
+        not index_vectors,
+        not index_vectors,
+    ]
+
+
+def _stamped_row(repo_path, dataset_id):
+    row = _row(repo_path)
+    row.pipeline_status = {
+        "cognify_pipeline": {str(dataset_id): DataItemStatus.DATA_ITEM_PROCESSING_COMPLETED}
+    }
+    return row
+
+
+@pytest.fixture
+def large_dataset(route_env, monkeypatch):
+    """A dataset of many repositories, already built, with one more added."""
+    env = route_env
+    env.others = [_stamped_row(env.golf.parent / f"svc{i}", env.dataset.id) for i in range(12)]
+    monkeypatch.setattr(
+        cluster_module, "dataset_code_repo_rows", AsyncMock(return_value=env.others + [env.ui_row])
+    )
+    env.reset = AsyncMock()
+    publish_module = importlib.import_module("cognee.modules.data.methods.publish_updated_data")
+    monkeypatch.setattr(publish_module, "reset_data_pipeline_status", env.reset)
+    return env
+
+
+@pytest.mark.asyncio
+async def test_a_run_over_selected_rows_rebuilds_every_repository_however_many(large_dataset):
+    """cognify(data=[one row]) in a dataset of many repositories rebuilds all of
+    them in one enola run and marks none for later: no repository is left stale
+    or without its edges to the new one."""
+    env = large_dataset
+    env.snapshot_mock.return_value = None
+    ctx = PipelineContext(
+        user=env.user, data_item=env.ui_row, dataset=env.dataset, pipeline_run_id=uuid4()
+    )
+
+    await load_dataset_cluster(ctx)
+
+    assert len(env.snapshot_mock.await_args.args[1]) == len(env.others) + 1
+    env.reset.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_adapter_without_the_lookups_fails_before_the_cluster_enola_run(
+    monkeypatch, tmp_path
+):
+    from cognee.infrastructure.databases.graph.graph_db_interface import GraphDBInterface
+
+    class NoLookups(GraphDBInterface):
+        pass
+
+    NoLookups.__abstractmethods__ = frozenset()
+    engine = NoLookups()
+    monkeypatch.setattr(graph_engine_module, "create_graph_engine", lambda **config: engine)
+    handle = graph_engine_module._GraphEngineHandle({})
+    monkeypatch.setattr(graph_engine_module, "get_graph_engine", AsyncMock(return_value=handle))
+    run_cluster = AsyncMock()
+    monkeypatch.setattr(cluster_module, "run_enola_cluster", run_cluster)
+    golf, ui = _repos(tmp_path, "golf", "ui")
+
+    with pytest.raises(NotImplementedError, match="get_node_ids_by_property"):
+        await snapshot_dataset_code_repos(DATASET_ID, [(_row(golf), golf), (_row(ui), ui)])
+    run_cluster.assert_not_awaited()

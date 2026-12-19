@@ -9,13 +9,17 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.infrastructure.databases.vector.models.ScoredResult import ScoredResult
 from cognee.modules.search.dataset_routing import (
     DATASET_ROUTE_COLLECTION,
+    DatasetRoutingConfig,
+    copy_dataset_routes,
     dataset_route_ids,
     route_datasets,
     sync_dataset_routes,
+    validate_max_routed_datasets,
 )
 from cognee.tasks.memify.global_context_index.ids import (
     create_document_bucket_id,
@@ -28,7 +32,7 @@ route_module = import_module("cognee.modules.search.dataset_routing.route")
 store_module = import_module("cognee.modules.search.dataset_routing.store")
 
 
-async def _route(query, dataset_ids, top_k=1, distance_cutoff=0.8, tie_margin=0.001):
+async def _route(query, dataset_ids, top_k=3, distance_cutoff=0.8, tie_margin=0.001):
     """route_datasets with the config defaults; every existing score here is within the cutoff."""
     return await route_datasets(query, dataset_ids, top_k, distance_cutoff, tie_margin)
 
@@ -49,6 +53,7 @@ class FakeEngine:
         stored_width=None,
         collection_exists=True,
         embed_error=None,
+        compact_error=None,
     ):
         self.scores = scores or {}
         self.existing = existing or {}
@@ -56,9 +61,10 @@ class FakeEngine:
         self.stored_width = stored_width  # what the store's vector columns hold; None = empty
         self.collection_exists = collection_exists
         self.embed_error = embed_error
+        self.compact_error = compact_error
         self.created, self.deleted, self.scored_ids, self.embedded = [], [], [], []
         self.vectors = {}  # row id -> the vector written by upsert_raw_vectors
-        self.dropped = []
+        self.dropped, self.compacted = [], []
         self.embedding_engine = types.SimpleNamespace(
             embed_text=self._embed, get_vector_size=lambda: 2
         )
@@ -73,7 +79,8 @@ class FakeEngine:
         assert collection_name == DATASET_ROUTE_COLLECTION
         return self.collection_exists
 
-    async def get_stored_vector_size(self):
+    async def get_collection_vector_size(self, collection_name):
+        assert collection_name == DATASET_ROUTE_COLLECTION
         return self.stored_width
 
     async def score_by_ids(self, collection_name, data_point_ids, query_vector):
@@ -112,6 +119,11 @@ class FakeEngine:
 
     async def delete_collection(self, collection_name):
         self.dropped.append(collection_name)
+
+    async def compact(self, collection_name=None):
+        self.compacted.append(collection_name)
+        if self.compact_error:
+            raise self.compact_error
 
 
 def _patch(monkeypatch, engine, documents, access_control=True):
@@ -253,6 +265,42 @@ async def test_top_k_widens_the_routed_set(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_the_defaults_route_the_three_nearest_datasets_within_the_cutoff(monkeypatch):
+    """Four of five datasets are within the cutoff: the three nearest are routed, best first."""
+    a, b, c, d, e = (uuid4() for _ in range(5))
+    roots = {dataset_id: dataset_route_ids(dataset_id, [])[0] for dataset_id in (a, b, c, d, e)}
+    engine = FakeEngine(
+        scores={roots[a]: 0.6, roots[b]: 0.2, roots[c]: 0.9, roots[d]: 0.4, roots[e]: 0.7}
+    )
+    _patch(monkeypatch, engine, {dataset_id: [] for dataset_id in roots})
+    config = DatasetRoutingConfig(_env_file=None)
+
+    decision = await route_datasets(
+        "q", list(roots), config.top_k, config.distance_cutoff, config.tie_margin
+    )
+
+    assert decision.routed == (b, d, a)
+    assert decision.narrowed is True
+
+
+@pytest.mark.asyncio
+async def test_the_defaults_route_fewer_than_three_when_fewer_are_within_the_cutoff(monkeypatch):
+    """Two of four datasets are within the cutoff: only those two are routed, not a third."""
+    a, b, c, d = (uuid4() for _ in range(4))
+    roots = {dataset_id: dataset_route_ids(dataset_id, [])[0] for dataset_id in (a, b, c, d)}
+    engine = FakeEngine(scores={roots[a]: 0.3, roots[b]: 0.85, roots[c]: 0.5, roots[d]: 0.95})
+    _patch(monkeypatch, engine, {dataset_id: [] for dataset_id in roots})
+    config = DatasetRoutingConfig(_env_file=None)
+
+    decision = await route_datasets(
+        "q", list(roots), config.top_k, config.distance_cutoff, config.tie_margin
+    )
+
+    assert decision.routed == (a, c)
+    assert decision.narrowed is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [CollectionNotFoundError("none"), NotImplementedError()])
 async def test_no_collection_or_no_scoring_support_leaves_every_dataset_searched(
     monkeypatch, error
@@ -334,13 +382,13 @@ async def test_a_routing_collection_of_another_width_turns_routing_off(monkeypat
     assert decision.unindexed == (a, b)
     assert decision.narrowed is False
     assert engine.embedded == [] and engine.scored_ids == []
-    assert "3-dimensional" in caplog.text and "produces 2" in caplog.text
+    assert "3-dimensional" in caplog.text and "configured width is 2" in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_an_adapter_without_a_width_probe_is_not_checked(monkeypatch):
     class EngineWithoutProbe(FakeEngine):
-        get_stored_vector_size = None  # Turso and community adapters have no probe
+        get_collection_vector_size = None  # Turso and community adapters have no probe
 
     a, b = uuid4(), uuid4()
     engine = EngineWithoutProbe(scores={})
@@ -453,6 +501,46 @@ async def test_sync_writes_new_and_changed_rows_and_deletes_the_rest(monkeypatch
     assert engine.vectors == {kept_id: [1.0, 0.0], changed_id: [0.0, 1.0]}
     assert engine.embedded == []
     assert sorted(index_store.retrieved) == sorted([kept_id, changed_id])
+    assert engine.compacted == [DATASET_ROUTE_COLLECTION]
+
+
+@pytest.mark.asyncio
+async def test_sync_with_nothing_to_change_does_not_compact(monkeypatch):
+    dataset_id = uuid4()
+    (root_id,) = dataset_route_ids(dataset_id, [])
+    engine = FakeEngine(existing={root_id: "root"})
+    _patch(monkeypatch, engine, {dataset_id: []})
+
+    touched = await sync_dataset_routes(
+        str(dataset_id),
+        [_summary(dataset_id, UUID(root_id), "root", is_root=True)],
+        FakeIndexStore({}),
+    )
+
+    assert touched == 0 and engine.compacted == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_compaction_warns_and_the_sync_still_completes(monkeypatch, caplog):
+    """The rows are committed by then, and the index build writes its bucket edges after the sync."""
+    dataset_id, document = uuid4(), uuid4()
+    root_id, bucket_id = dataset_route_ids(dataset_id, [document])
+    engine = FakeEngine(existing={root_id: "root"}, compact_error=RuntimeError("disk full"))
+    _patch(monkeypatch, engine, {dataset_id: [document]})
+
+    with caplog.at_level("WARNING", logger="dataset_routing"):
+        touched = await sync_dataset_routes(
+            str(dataset_id),
+            [
+                _summary(dataset_id, UUID(root_id), "root", is_root=True),
+                _summary(dataset_id, UUID(bucket_id), "bucket"),
+            ],
+            FakeIndexStore({bucket_id: [1.0, 0.0]}),
+        )
+
+    assert touched == 1 and engine.vectors == {bucket_id: [1.0, 0.0]}
+    assert engine.compacted == [DATASET_ROUTE_COLLECTION]
+    assert "Compaction of the dataset routing collection failed" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -541,6 +629,96 @@ async def test_sync_on_an_adapter_without_raw_vector_writes_warns_and_moves_on(m
 
     assert "cannot write precomputed vectors" in caplog.text
     assert touched == 0 and engine.created == []
+
+
+def _reembedded_store(vectors, model="deployment-model", width=2):
+    """A dataset's store after a re-embed: its index rows, and the model that embedded them."""
+    store = FakeIndexStore(vectors)
+    store.embedding_engine = types.SimpleNamespace(model=model, get_vector_size=lambda: width)
+    return store
+
+
+def _routing_engine(**kwargs):
+    """The routing store, embedding with the deployment's model (two dimensions)."""
+    engine = FakeEngine(**kwargs)
+    engine.embedding_engine.model = "deployment-model"
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_copy_writes_the_rows_the_dataset_store_holds_now(monkeypatch):
+    """After a re-embed no build follows, so the rows are copied by their derivable ids."""
+    dataset_id, doc, deleted_doc = uuid4(), uuid4(), uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    bucket_id = str(create_document_bucket_id(str(dataset_id), str(doc)))
+    # Still in the dataset's store, but its document is gone: recall cannot derive its id.
+    orphan_id = str(create_document_bucket_id(str(dataset_id), str(deleted_doc)))
+    engine = _routing_engine(stored_width=2)
+    _patch(monkeypatch, engine, {dataset_id: [doc]})
+    store = _reembedded_store({root_id: [1.0, 0.0], bucket_id: [0.0, 1.0], orphan_id: [0.5, 0.5]})
+
+    assert await copy_dataset_routes(dataset_id, store) == 2
+
+    assert engine.vectors == {root_id: [1.0, 0.0], bucket_id: [0.0, 1.0]}
+    assert engine.created == [store.stored_row(root_id), store.stored_row(bucket_id)]
+    assert engine.embedded == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dataset_model",
+    [{"model": "another-model"}, {"width": 3}],
+    ids=["another model of the same width", "the same name with another width"],
+)
+async def test_copy_writes_nothing_from_a_store_of_another_model(monkeypatch, dataset_model):
+    """Routing rows are scored with the deployment's model, so only its vectors are copied."""
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=2)
+    _patch(monkeypatch, engine, {dataset_id: []})
+    store = _reembedded_store({root_id: [1.0, 0.0]}, **dataset_model)
+
+    assert await copy_dataset_routes(dataset_id, store) == 0
+    assert engine.created == [] and store.retrieved == []
+
+
+@pytest.mark.asyncio
+async def test_copy_writes_nothing_into_a_collection_of_another_width(monkeypatch):
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=3)
+    _patch(monkeypatch, engine, {dataset_id: []})
+
+    assert await copy_dataset_routes(dataset_id, _reembedded_store({root_id: [1.0, 0.0]})) == 0
+    assert engine.created == []
+
+
+@pytest.mark.asyncio
+async def test_copy_on_an_adapter_without_raw_vector_writes_warns_and_moves_on(monkeypatch, caplog):
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=2)
+
+    async def no_raw_writes(collection_name, points, payload_schema=None):
+        raise NotImplementedError
+
+    engine.upsert_raw_vectors = no_raw_writes
+    _patch(monkeypatch, engine, {dataset_id: []})
+
+    with caplog.at_level("WARNING"):
+        assert await copy_dataset_routes(dataset_id, _reembedded_store({root_id: [1.0, 0.0]})) == 0
+    assert "cannot write precomputed vectors" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_copy_is_a_no_op_without_backend_access_control(monkeypatch):
+    dataset_id = uuid4()
+    root_id = str(create_root_summary_id(str(dataset_id)))
+    engine = _routing_engine(stored_width=2)
+    _patch(monkeypatch, engine, {dataset_id: []}, access_control=False)
+
+    assert await copy_dataset_routes(dataset_id, _reembedded_store({root_id: [1.0, 0.0]})) == 0
+    assert engine.created == []
 
 
 @pytest.mark.asyncio
@@ -758,8 +936,27 @@ async def test_routing_width_check_awaits_the_engines_vector_size():
         def __init__(self, stored):
             self.stored = stored
 
-        async def get_stored_vector_size(self):
+        async def get_collection_vector_size(self, collection_name):
+            assert collection_name == DATASET_ROUTE_COLLECTION
             return self.stored
 
     assert await routing_width_matches(Store(4)) is True
     assert await routing_width_matches(Store(8)) is False
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "2"])
+def test_max_routed_datasets_must_be_a_positive_integer(value):
+    with pytest.raises(CogneeValidationError, match="positive integer"):
+        validate_max_routed_datasets(value, None)
+
+
+@pytest.mark.parametrize("scope", [["docs"], [uuid4()], uuid4(), "docs", []])
+def test_max_routed_datasets_is_refused_with_an_explicit_dataset_scope(scope):
+    """Routing never runs for a named scope, so the value could not apply."""
+    with pytest.raises(CogneeValidationError, match="no dataset"):
+        validate_max_routed_datasets(2, scope)
+
+
+@pytest.mark.parametrize("value, scope", [(None, None), (None, ["docs"]), (1, None), (5, None)])
+def test_max_routed_datasets_accepted_cases(value, scope):
+    assert validate_max_routed_datasets(value, scope) is None

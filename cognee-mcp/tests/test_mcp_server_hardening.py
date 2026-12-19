@@ -8,9 +8,11 @@ import os
 import re
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
+from fastmcp.server.auth import AccessToken, TokenVerifier
 
 MCP_ROOT = Path(__file__).resolve().parents[1]  # cognee-mcp/
 if str(MCP_ROOT) not in sys.path:
@@ -109,7 +111,19 @@ STATUS_TOOLS = {
     # through a status call.
     "cognify_status",
 }
-EXPECTED_TOOLS = MEMORY_API_TOOLS | CODE_SEARCH_TOOLS | STATUS_TOOLS
+# Writes a session into the graph, which in API mode no memory tool does.
+IMPROVE_TOOLS = {"improve"}
+# The session loop the Claude Code plugin runs, and the reads around it.
+SESSION_TOOLS = {"create_session", "remember_turn", "add_feedback", "list_sessions", "get_session"}
+DATASET_TOOLS = {"list_datasets", "create_dataset"}
+EXPECTED_TOOLS = (
+    MEMORY_API_TOOLS
+    | CODE_SEARCH_TOOLS
+    | STATUS_TOOLS
+    | IMPROVE_TOOLS
+    | SESSION_TOOLS
+    | DATASET_TOOLS
+)
 
 
 @pytest.mark.asyncio
@@ -634,10 +648,11 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
     raw_bytes = b"# Client profile\nprefers async updates"
     payload = base64.b64encode(raw_bytes).decode("ascii")
 
+    dataset_id = uuid4()
     result = await server.remember(
         filename="client-profile.md",
         content_base64=payload,
-        dataset_name="ds",
+        dataset_id=str(dataset_id),
         custom_prompt="extract carefully",
     )
 
@@ -646,7 +661,8 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
             "data": None,
             "filename": "client-profile.md",
             "content_base64": payload,
-            "dataset_name": "ds",
+            "dataset_name": None,
+            "dataset_id": dataset_id,
             "session_id": None,
             "custom_prompt": "extract carefully",
             "ontology_key": None,
@@ -657,7 +673,7 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
     # The confirmation names the file and its decoded size, not the base64 length.
     assert "client-profile.md" in result[0].text
     assert f"{len(raw_bytes):,} bytes" in result[0].text
-    assert "ds" in result[0].text
+    assert str(dataset_id) in result[0].text
 
 
 @pytest.mark.asyncio
@@ -668,8 +684,8 @@ async def test_mcp_remember_still_stores_text_and_session_entries(monkeypatch):
     fake_client = RecordingRememberClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
-    permanent = await server.remember(data="alice prefers async updates", dataset_name="ds")
-    session = await server.remember(data="scratch note", dataset_name="ds", session_id="s-1")
+    permanent = await server.remember(data="alice prefers async updates", dataset_id=str(uuid4()))
+    session = await server.remember(data="scratch note", dataset_id=str(uuid4()), session_id="s-1")
 
     assert fake_client.calls[0]["data"] == "alice prefers async updates"
     assert fake_client.calls[0]["content_base64"] is None
@@ -754,10 +770,11 @@ async def test_mcp_recall_forwards_system_prompt(monkeypatch):
     fake_client = FakeClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
+    main, docs = uuid4(), uuid4()
     result = await server.recall(
         query="hello",
         search_type="graph_completion",
-        datasets="main,docs",
+        dataset_ids=f"{main},{docs}",
         session_id="session-1",
         system_prompt="Answer with provenance.",
         top_k=5,
@@ -767,13 +784,15 @@ async def test_mcp_recall_forwards_system_prompt(monkeypatch):
     assert fake_client.recall_kwargs == {
         "query_text": "hello",
         "search_type": "graph_completion",
-        "datasets": ["main", "docs"],
+        "dataset_ids": [main, docs],
         "session_id": "session-1",
         "system_prompt": "Answer with provenance.",
         "top_k": 5,
         "scope": None,
         "code_query": None,
         "include_references": False,
+        "only_context": False,
+        "retriever_specific_config": None,
     }
 
 
@@ -1062,6 +1081,21 @@ TRANSPORT_PATHS = {"http": ("/mcp", "POST"), "sse": ("/sse", "GET")}
 _ACCEPTED = "accepted"
 
 
+class _AcceptNoToken(TokenVerifier):
+    async def verify_token(self, token):
+        return None
+
+
+@pytest.fixture
+def network_auth(monkeypatch):
+    """The network apps are not built without authentication (test_mcp_auth.py);
+    these tests are about what happens before it, so no token is ever valid."""
+    from src import server
+
+    monkeypatch.delenv("MCP_BASE_URL", raising=False)
+    monkeypatch.setattr(server.mcp, "auth", _AcceptNoToken())
+
+
 def _probe(app, transport, path=None, **headers):
     """Return the status code, or _ACCEPTED if the request opened a stream."""
     import logging
@@ -1093,7 +1127,7 @@ def _probe(app, transport, path=None, **headers):
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
 @pytest.mark.parametrize("bind", ["0.0.0.0", "127.0.0.1"])
-def test_transport_rejects_foreign_host_and_origin(monkeypatch, transport, bind):
+def test_transport_rejects_foreign_host_and_origin(network_auth, monkeypatch, transport, bind):
     """Both transports reject rebinding attempts, on any bind address.
 
     DNS rebinding targets loopback services, so 127.0.0.1 must be guarded too.
@@ -1114,7 +1148,7 @@ def test_transport_rejects_foreign_host_and_origin(monkeypatch, transport, bind)
 
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
-def test_mcp_allowed_hosts_admits_named_host(monkeypatch, transport):
+def test_mcp_allowed_hosts_admits_named_host(network_auth, monkeypatch, transport):
     """The documented escape hatch works on both transports."""
     monkeypatch.delenv("MCP_DISABLE_DNS_REBINDING_PROTECTION", raising=False)
     monkeypatch.setenv("MCP_ALLOWED_HOSTS", "10.0.0.5:*")
@@ -1128,7 +1162,7 @@ def test_mcp_allowed_hosts_admits_named_host(monkeypatch, transport):
 
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
-def test_dns_rebinding_protection_can_be_disabled(monkeypatch, transport):
+def test_dns_rebinding_protection_can_be_disabled(network_auth, monkeypatch, transport):
     monkeypatch.setenv("MCP_DISABLE_DNS_REBINDING_PROTECTION", "true")
     monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
 
@@ -1148,7 +1182,9 @@ def test_dns_rebinding_protection_can_be_disabled(monkeypatch, transport):
         ("sse", "/events", "/events"),
     ],
 )
-def test_path_flag_moves_endpoint_without_clobbering_defaults(transport, explicit, expected):
+def test_path_flag_moves_endpoint_without_clobbering_defaults(
+    network_auth, transport, explicit, expected
+):
     """--path applies, and omitting it leaves each transport's own default.
 
     The transports have different defaults (/mcp, /sse). Forwarding a single
@@ -1187,7 +1223,8 @@ async def test_remember_self_improvement_end_to_end(
     fake = FakeCogneeModule()
     client = await _mock_api_client(requests) if use_api else _local_client(fake)
     monkeypatch.setattr(server, "cognee_client", client)
-    kwargs = {"dataset_name": "ds", "session_id": session_id, "background": background}
+    dataset_id = uuid4()
+    kwargs = {"dataset_id": str(dataset_id), "session_id": session_id, "background": background}
     if flag is not None:
         kwargs["self_improvement"] = flag
     if upload:
@@ -1202,7 +1239,7 @@ async def test_remember_self_improvement_end_to_end(
         if not use_api:
             assert len(fake.calls) == 1
             received = fake.calls[0]
-            assert received["dataset_name"] == "ds"
+            assert received["dataset_id"] == dataset_id
             if upload:
                 assert fake.seen_payloads == [b"memory"]
             else:
@@ -1327,14 +1364,19 @@ async def test_mcp_origin_stays_mcp_and_stdio_keeps_paths(monkeypatch, transport
 
     monkeypatch.setattr(server.uvicorn.Server, "serve", record)
     monkeypatch.setattr(server.mcp, "run_stdio_async", record)
+    # main() mounts authentication on the network transports and on those only.
+    network_auth = _AcceptNoToken()
+    monkeypatch.setattr(server.mcp, "auth", None)
+    monkeypatch.setattr(server, "_network_auth", lambda *args, **kwargs: network_auth)
 
     await asyncio.create_task(server.main())  # its own context: main() sets the origin
 
     assert seen == [(True, operations.ORIGIN_MCP)]
+    assert server.mcp.auth is (None if transport == "stdio" else network_auth)
 
 
 @pytest.mark.parametrize("transport", ["sse", "http"])
-def test_network_transports_wrap_the_app(transport):
+def test_network_transports_wrap_the_app(network_auth, transport):
     """Both network apps run every scope as a remote caller's, closing the gates."""
     from src import server
 
@@ -1368,3 +1410,94 @@ async def test_remote_caller_middleware_covers_requests_and_lifespan_tasks(monke
 
     assert seen == {"lifespan task": False, "request": False}
     assert save_module.local_file_paths_accepted() is True
+
+
+# ---------------------------------------------------------------------------
+# Protocol revisions on the Streamable HTTP transport (#6831)
+#
+# MCP SDK 2.x answers the 2026-07-28 revision's `server/discover` probe, so a
+# current client no longer falls back to the legacy handshake, and a client
+# that still opens with `initialize` is served as before.
+# ---------------------------------------------------------------------------
+
+_MCP_POST_HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json",
+}
+_TEST_CLIENT_INFO = {"name": "protocol-revision-test", "version": "0.0.0"}
+
+
+class _AcceptTestToken(TokenVerifier):
+    async def verify_token(self, token):
+        if token != "test-token":
+            return None
+        return AccessToken(token=token, client_id="test", scopes=[], subject="test-caller")
+
+
+@pytest.fixture
+def authenticated_post(monkeypatch):
+    """POST to /mcp as a caller the transport's authentication admits."""
+    from src import server
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("MCP_BASE_URL", raising=False)
+    monkeypatch.setattr(server.mcp, "auth", _AcceptTestToken())
+
+    def post(body: dict, **headers):
+        app = server._build_http_app("http", "127.0.0.1")
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            return client.post(
+                "/mcp",
+                headers={**_MCP_POST_HEADERS, "Authorization": "Bearer test-token", **headers},
+                json=body,
+            )
+
+    return post
+
+
+def test_server_discover_is_answered_on_the_2026_07_28_revision(authenticated_post):
+    from mcp_types import (
+        CLIENT_CAPABILITIES_META_KEY,
+        CLIENT_INFO_META_KEY,
+        PROTOCOL_VERSION_META_KEY,
+    )
+
+    version = "2026-07-28"
+    response = authenticated_post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    PROTOCOL_VERSION_META_KEY: version,
+                    CLIENT_INFO_META_KEY: _TEST_CLIENT_INFO,
+                    CLIENT_CAPABILITIES_META_KEY: {},
+                }
+            },
+        },
+        **{"MCP-Protocol-Version": version, "Mcp-Method": "server/discover"},
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert version in result["supportedVersions"]
+
+
+def test_legacy_initialize_handshake_still_works(authenticated_post):
+    response = authenticated_post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": _TEST_CLIENT_INFO,
+            },
+        }
+    )
+
+    assert response.status_code == 200, response.text
+    assert '"protocolVersion":"2025-06-18"' in response.text.replace(" ", "")
+    assert response.headers.get("mcp-session-id")

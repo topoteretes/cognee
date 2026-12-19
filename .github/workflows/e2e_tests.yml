@@ -257,7 +257,7 @@ jobs:
       # GLiNER and embeddings to fastembed, and add -> cognify -> search ->
       # visualize -> remember -> recall must all complete without a provider
       # call. The script scrubs any provider variable that leaks in.
-      # TODO: expand this job — cache the model downloads (~800 MB per run),
+      # TODO: expand this job — cache the model downloads (~1.5 GB per run),
       # add the session-scoped remember/improve path (SDK-691) and the CLI /
       # REST default search types once they are keyless-aware (SDK-690).
       - name: Run keyless e2e
@@ -577,6 +577,8 @@ jobs:
           cognee/tests/integration/test_pgvector_upsert_live.py
           cognee/tests/integration/test_pgvector_binary_write_live.py
           cognee/tests/integration/test_pgvector_pool_lifecycle_live.py
+          cognee/tests/integration/test_pgvector_reembed_live.py
+          cognee/tests/integration/test_pgvector_concurrent_create_collection.py
 
   run-dlt-mixed-input-test:
     name: DLT Mixed Input E2E Test
@@ -2015,7 +2017,11 @@ jobs:
         shell: bash
         run: |
           # 1. Install MCP (this will pull cognee from PyPI as a dependency)
-          uv pip install -e ./cognee-mcp
+          # cognee is exempt from the root pyproject's 2-day exclude-newer here:
+          # on a release branch the local version is already the next one, so the
+          # cognee release that cognee-mcp pins comes from PyPI, where it may be
+          # less than 2 days old. Its dependencies stay under the 2-day rule.
+          uv pip install --exclude-newer-package "cognee=0 days" -e ./cognee-mcp
 
           # 2. Force-install the local root to overwrite the PyPI version
           # This replaces the PyPI 'cognee' with your current branch code.
