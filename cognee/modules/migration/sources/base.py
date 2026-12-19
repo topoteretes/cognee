@@ -12,13 +12,14 @@ encapsulated in the source object.
 A new source only has to translate its system's data into COGX records. The
 shared import flow (``import_memory_source``) handles the rest. It runs the
 data-migration gate before writing and stores content-bearing records
-(documents, episodes, memories, memory blocks) through ``add()`` or
-``remember()``, tagged with the node set ``import:<source_system>`` unless the
-caller passes ``node_set``. In ``"preserve"`` and ``"hybrid"`` modes it writes
-entities, facts and raw nodes into the graph through a
-``migration_import_pipeline`` run. Data item ids derive from
-``external_system`` and ``external_id``, so re-running an interrupted or
-repeated import updates the same data items instead of duplicating them.
+(documents, episodes, memories, memory blocks) through ``add()``, tagged with
+the node set ``import:<source_system>`` unless the caller passes ``node_set``.
+In ``"preserve"`` and ``"hybrid"`` modes it writes entities, facts and raw
+nodes into the graph through a ``migration_import_pipeline`` run. Each
+record's memory identifier derives from ``external_system`` and
+``external_id``, so re-running an interrupted or repeated import reports
+unchanged records as ``unchanged`` instead of duplicating them, and a changed
+record replaces the item imported before.
 """
 
 from abc import ABC, abstractmethod
