@@ -1,4 +1,4 @@
-"""Disconnect from Cognee Cloud and revert to local mode."""
+"""Disconnect from the connected Cognee instance and revert to local mode."""
 
 from cognee.shared.logging_utils import get_logger
 
@@ -6,7 +6,7 @@ logger = get_logger("serve.disconnect")
 
 
 async def disconnect(clear_saved: bool = False) -> None:
-    """Disconnect from Cognee Cloud and revert to local mode.
+    """Disconnect from the connected Cognee instance and revert to local mode.
 
     Ends the connection that ``cognee.serve()`` opened to Cognee Cloud or to another
     Cognee instance and closes its HTTP session. The connection is held per process, so
