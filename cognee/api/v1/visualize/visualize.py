@@ -258,9 +258,9 @@ async def visualize_graph(
             (``used_graph_element_ids``) seeds the subgraph — "the subgraph
             behind this answer". The list that recall() returns can be passed
             as returned; its entries that carry ``used_graph_element_ids``
-            (session QA entries) provide the seeds. A mapping with a
-            ``node_ids`` list is also accepted; any other shape contributes no
-            seeds.
+            (session QA entries) provide the seeds. A single such entry, or a
+            mapping with a ``node_ids`` or ``used_graph_element_ids`` list, is
+            also accepted; any other shape contributes no seeds.
         neighborhood_depth: k-hop expansion depth around the seeds (default 2).
         neighborhood_seed_top_k: Maximum number of seed nodes (default 10).
         max_nodes: Hard cap on rendered nodes after expansion (default 500).
