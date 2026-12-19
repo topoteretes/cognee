@@ -18,6 +18,12 @@ Select successful extraction calls with scrubbed content and a non-null output. 
 | `status`, `error_class` | Call outcome (`ok` or `error`) and exception type on failure. Keep failed calls available for failure analysis. |
 | `schema_version`, `event_id`, `started_at`, `duration_ms`, `tokens_in`, `tokens_out` | SDK record version (2), call UUID, UTC start time, latency and token usage. Unknown counts are null. |
 
+## Changing the record format
+
+Adding an optional field keeps the same `schema_version`. Removing or renaming a field, or changing its meaning, requires a new version. See the [SDK record definition](../cognee/modules/observability/llm_calls/record.py).
+
+Update the proxy to accept the new format and the MotherDuck loader to store it before enabling the exporter to send it. Both must still handle records from SDK versions in use.
+
 ## When the proxy reports success
 
 1. Check every record against the table above, including field types, UUID and timestamp format. Reject the whole batch if any record is invalid or includes an unknown field.
