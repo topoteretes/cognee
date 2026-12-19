@@ -14,8 +14,9 @@ typed parts; only text parts are imported.
 Passing a :class:`LettaSource` to ``cognee.remember()`` imports a Letta agent's memory into a
 Cognee dataset. Every record becomes a text data item. In the default ``"re-derive"`` mode,
 Cognee's own extraction then builds the graph from it, so the agent's core memory,
-conversation history and archival passages become searchable next to the rest of the dataset. Letta files carry no extracted entities
-or facts, so there is no source graph to preserve.
+conversation history and archival passages become searchable next to the rest of the
+dataset. Letta files carry no extracted entities or facts, so there is no source graph to
+preserve.
 """
 
 import json
@@ -101,8 +102,10 @@ class LettaSource(MemorySource):
 
     Each record has a stable external id: the Letta ``id`` when present, otherwise one
     built from the agent name (``<agent>:block:<label>``, ``<agent>:messages``,
-    ``<agent>:passage:<index>``). The loader derives the ``data_id`` from it, so
-    importing the same file again does not duplicate data.
+    ``<agent>:passage:<index>``). The loader derives the memory identifier from it, so
+    importing the same file again reports its records ``unchanged`` instead of duplicating
+    them; a changed record, such as a longer message history, replaces the item imported
+    before.
 
     Args:
         data: Path to an agent file, or an already-parsed agent file as a dict. Paths are
