@@ -5,10 +5,9 @@ Conflict review (``improve(review_conflicts=True)``) stores disagreements betwee
 ``list_conflicts`` shows those conflicts with their competing facts, and ``resolve_conflict``
 records the user's decision in the graph. Retrieval then reads that decision: it presents
 the accepted fact in place of the rejected facts, or an explanation next to the facts it
-covers. Cached session answers
-that used a competing fact are invalidated, and later automatic reviews keep the decision
-while a fact it stands on exists. The HTTP routes under ``/api/v1/conflicts`` call these
-same functions.
+covers. Cached session answers that used a competing fact are invalidated, and later
+automatic reviews keep the decision while a fact it stands on exists. The HTTP routes
+under ``/api/v1/conflicts`` call these same functions.
 
 Like the memory API and the other remote-aware entry points, both functions go to
 the remote instance once ``cognee.serve()`` is connected: the dataset and its
