@@ -125,6 +125,9 @@ def capture_receiver(request):
 @pytest.mark.parametrize("include_content", [False, True])
 async def test_gateway_exports_schema_v2(gateway, capture_receiver, monkeypatch, include_content):
     url, requests, received, release, first_response_sent = capture_receiver
+    if include_content:
+        # The retry deadline measures HTTP delivery after the detector has initialized.
+        await asyncio.to_thread(llm_calls.scrub_llm_call_content, "", "", None)
     monkeypatch.delenv("TELEMETRY_DISABLED", raising=False)
     monkeypatch.delenv("ENV", raising=False)
     email = "help@juniper-tools.example"

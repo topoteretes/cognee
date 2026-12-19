@@ -32,10 +32,12 @@ from .lancedb_protocol import (
     OP_TABLE_QUERY_EXECUTE,
     OP_TABLE_RELEASE,
     OP_TABLE_SCHEMA,
+    OP_TABLE_SHORTEN_VECTORS,
     OP_TABLE_TO_ARROW,
     OP_TABLE_VECTOR_SEARCH_EXECUTE,
 )
 from .lancedb_schema_evolution import PAYLOAD_COLUMN, evolve_payload_schema, relax_nullability
+from .lancedb_vector_shortening import shorten_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +55,9 @@ async def _op_connect(registry: HandleRegistry, req: Request) -> None:
 
     url = req.kwargs["url"]
     api_key = req.kwargs.get("api_key")
+    storage_options = req.kwargs.get("storage_options")  # Azure credentials for az:// stores
 
-    connection = await lancedb.connect_async(url, api_key=api_key)
+    connection = await lancedb.connect_async(url, api_key=api_key, storage_options=storage_options)
     registry.register_at(_CONNECTION_HANDLE, connection)  # fixed singleton slot
 
 
@@ -100,7 +103,7 @@ def _op_release_handle(registry: HandleRegistry, req: Request):
 
 async def _op_table_count_rows(registry: HandleRegistry, req: Request):
     table = registry.get(req.handle_id)
-    return await table.count_rows()
+    return await table.count_rows(*req.args)
 
 
 async def _op_table_to_arrow(registry: HandleRegistry, req: Request):
@@ -178,6 +181,16 @@ async def _op_table_evolve_payload(registry: HandleRegistry, req: Request):
     return stats
 
 
+async def _op_table_shorten_vectors(registry: HandleRegistry, req: Request):
+    # Same shape as the payload evolution: the rewrite runs on pylance off the event
+    # loop, then this handle moves to the version it committed.
+    table = registry.get(req.handle_id)
+    await table.checkout_latest()
+    dataset = await open_as_lance(table)
+    await asyncio.to_thread(shorten_vectors, dataset, *req.args)
+    await table.checkout_latest()
+
+
 def _apply_chain(builder, chain_steps):
     for method_name, args, kwargs in chain_steps:
         builder = getattr(builder, method_name)(*args, **kwargs)
@@ -252,6 +265,7 @@ DISPATCH = {
     OP_TABLE_COMPACT_FRAGMENTS: _op_table_compact_fragments,
     OP_TABLE_PRUNE_VERSIONS: _op_table_prune_versions,
     OP_TABLE_EVOLVE_PAYLOAD: _op_table_evolve_payload,
+    OP_TABLE_SHORTEN_VECTORS: _op_table_shorten_vectors,
     OP_TABLE_QUERY_EXECUTE: _op_query_execute,
     OP_TABLE_VECTOR_SEARCH_EXECUTE: _op_vector_search_execute,
     OP_TABLE_MERGE_INSERT_EXECUTE: _op_merge_insert_execute,

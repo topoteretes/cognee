@@ -39,7 +39,9 @@ class LLMCallCaptureConfig(BaseSettings):
 
 @lru_cache
 def get_llm_call_capture_config() -> LLMCallCaptureConfig:
-    """Resolve and validate the destination for enabled capture."""
+    """Validate the enabled sink. File capture needs an absolute local directory,
+    including when the data root uses s3:// or az://. Proxy capture needs only a URL.
+    """
     config = LLMCallCaptureConfig()
     if not config.enabled:
         return config

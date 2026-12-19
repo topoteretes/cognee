@@ -24,11 +24,11 @@ from cognee.shared.logging_utils import get_logger
 from cognee.tests.utils.assert_edges_vector_index_not_present import (
     assert_edges_vector_index_not_present,
 )
-from cognee.tests.utils.assert_edges_vector_index_present import assert_edges_vector_index_present
 from cognee.tests.utils.assert_graph_edges_not_present import assert_graph_edges_not_present
 from cognee.tests.utils.assert_graph_edges_present import assert_graph_edges_present
 from cognee.tests.utils.assert_graph_nodes_not_present import assert_graph_nodes_not_present
 from cognee.tests.utils.assert_graph_nodes_present import assert_graph_nodes_present
+from cognee.tests.utils.assert_no_edge_text_vectors import assert_no_edge_text_vectors
 from cognee.tests.utils.assert_nodes_vector_index_not_present import (
     assert_nodes_vector_index_not_present,
 )
@@ -245,7 +245,8 @@ async def main(mock_create_structured_output: AsyncMock):
 
     await assert_graph_edges_present(expected_relationships)
 
-    await assert_edges_vector_index_present(expected_relationships)
+    # Edges are not embedded.
+    await assert_no_edge_text_vectors()
 
     # Delete John's data from cognee
     await datasets.delete_data(dataset_id, johns_data_id, user)  # type: ignore
@@ -259,7 +260,7 @@ async def main(mock_create_structured_output: AsyncMock):
 
     # Assert relationships presence in the graph, vector collections and nodes table
     await assert_graph_edges_present(maries_relationships + overlapping_relationships)
-    await assert_edges_vector_index_present(maries_relationships)
+    await assert_no_edge_text_vectors()
 
     await assert_graph_edges_not_present(johns_relationships)
 

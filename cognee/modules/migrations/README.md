@@ -42,6 +42,52 @@ re-arms the chain for a database whose data drifted from its stamp (restored
 backup, old-code writes after migration), letting the idempotent chain
 converge it on the next upgrade.
 
+## Upgrading connector staging from 1.6.12 and earlier
+
+Pause connector workers, including workers on the old release, before running
+`cognee-cli upgrade`. The `drop_name_keyed_dlt_staging` step moves an existing
+`dlt_database_<normalized name>` to `dlt_database_<dataset UUID in hex>` and
+updates the pipeline names used to restore sync cursors. A dataset that already
+completed this revision skips it. The step cannot recover previously deleted staging.
+
+On PostgreSQL, the migration role must be able to connect directly to the staging
+database and to the `postgres` maintenance database. A non-superuser needs ownership
+of the staging database and `CREATEDB` to rename it. Close other connections first.
+On SQLite, stop other processes using the staging files and allow the migration to
+write to their directory.
+
+Cognee uses system metadata on imported documents and relational manifests to
+identify which dataset used staging. A plain-text dataset with the same name
+doesn't claim it. The one dataset that claims a database receives it as it is:
+the migration doesn't compare the staged rows with the dataset. Unclaimed
+staging stays in place.
+
+If several datasets claim one database, it stays in place too. The migration
+logs a warning that names them and completes, and each of them stages from the
+beginning under its own UUID. Database and CSV imports are not affected. A
+connector's next partial sync can delete the stored documents missing from that
+batch: to keep them, leave that connector paused and separate each owner's data
+and pipeline state under its own dataset UUID before resuming it. Never assign
+the shared database to one owner.
+
+Forgetting a single document leaves its source row in staging. The row moves
+with the database, and a subsequent connector sync can import the forgotten
+document again.
+
+Run `cognee-cli current` to identify the datasets whose migration failed. Correct
+the role or connection problem before retrying `cognee-cli upgrade`. Never stamp
+past a failed migration. Verify the revision and a successful incremental sync
+before restarting workers.
+
+By default, a failed data migration blocks writes to the affected datasets.
+With access control off it blocks all writes. A deployment that exits when
+`run_migrations()` returns a failure list also loses reads until startup succeeds.
+
+**Rollback warning.** Downgrading does not undo the rename. A 1.6.12 worker
+starts with empty name-keyed staging. Its first partial sync can delete stored
+documents missing from that batch. Keep old workers stopped unless the complete
+name-keyed staging and matching pipeline state have been restored.
+
 ## Authoring contract — read before writing migration #2
 
 1. **Slugs are append-only and immutable.** The slug IS the revision stored in
@@ -70,6 +116,10 @@ converge it on the next upgrade.
 6. **Downgrades** are optional per migration (`down=`), explicit-only
    (`runner.downgrade_database_migrations`), and a chain can only be
    downgraded through a contiguous span where every entry defines `down`.
+   `postgres_graph_kg_tables` and `remove_edge_text_vectors` have none (the
+   graph's properties only Python rebuilds, and the edge-text vectors, would
+   have to be made again), so no database can be
+   downgraded below them; the span is refused before anything runs.
 7. **Validate at import.** The registry validates the chain (linearity,
    unique slugs, reserved keywords) at module bottom so a typo'd
    `down_revision` fails in CI, not at customer startup. The unit tests
@@ -105,10 +155,67 @@ converge it on the next upgrade.
   (`runner._dataset_context`), so a migration can meet a vector store the
   configured model cannot write to (another width), or one whose re-embed did
   not finish. Do not embed into a store before comparing widths.
+- `PostgresDemoAdapter` refuses a database (or dataset schema) that still holds
+  the previous graph tables. While a dataset is in that layout the runner
+  gives the entries up to `postgres_graph_kg_tables` that layout's graph adapter
+  (`runner._migration_context`: `PostgresPreviousLayoutAdapter`), and
+  `PostgresDemoAdapter` to the entries after it. An entry before it may
+  therefore meet that adapter.
 - A migration cannot take the dataset lock: the runner already holds the
   dataset's queue slot, and slot -> lock raises (SDK-483). Re-embed with
   `reembed_dataset_in_context`, never `reembed_dataset`. See
   `versions/reembed_local_default_embedding_model.py`.
+
+## A conversion fails only for what a later run can get past
+
+A migration that raises is retried on every start, so it must raise only for
+something a later run can get past: the environment (a full disk, a server
+that went away, a lock) or another writer. It must never raise for the content
+of the data, which is the same on every run: such a dataset would stay
+unconverted, and with `postgres_graph_kg_tables` refused by `PostgresDemoAdapter`, for good.
+A row the new layout cannot hold is left out on purpose, counted, and kept.
+
+`postgres_graph_kg_tables` leaves out, per kind (the `reason` column):
+
+| Previous table | Reason | Why the new tables cannot hold it |
+|---|---|---|
+| `graph_edge` | edge whose source / target node is missing | an edge names its ends by id |
+| `graph_edge` | edge whose properties are not a JSON object | properties are an object |
+| `graph_node` | node without a type | every node has a class |
+| `graph_node` | node whose properties are not a JSON object | as above |
+| `graph_node_source_ref` / `graph_edge_source_ref` | source row whose node / edge is missing | a source row belongs to a node or an edge |
+| both source-ref tables | source ref key of no known format | the key is stored taken apart (dataset, data, chunk) |
+| both source-ref tables | source row whose run id is not a uuid | a run is a uuid |
+
+Every release declares the foreign keys between the previous tables, so the
+rows with a missing node or edge appear only in a database restored without its
+constraints or written with triggers off. The known key formats are the two
+`make_source_ref_key` and `make_chunk_source_ref_key` build, with canonical
+lower-case uuids (`source_ref:v1:<dataset>:<data>`,
+`source_ref:v2:<dataset>:<data>:<chunk>`). The previous adapter refused a key
+whose parts do not parse as uuids, but Python's `UUID` also parses other
+spellings (upper case, no hyphens, braces); a key spelled so could only have
+come from a caller that built it by hand, and the previous adapter matched it
+only by equality, so no forget or rollback the SDK builds would have found it.
+It is left out and kept rather than read as the canonical key, which could
+collide with that key's own row. Source stamps
+too long for the stamp lookup (its unique index holds about 2.7 kB) stay in
+the node's properties, which the adapter reads back the same way.
+
+The rows left out are logged at warning level, a line per kind with its count,
+and kept as they were stored in `kg_conversion_left_out` of the dataset's
+schema (`source` = the previous table, `reason`, `row` = the row as JSON). The table exists only when something
+was left out. The last transaction checks that what was copied plus what was
+left out equals what each previous table holds, so a row lost for any other
+reason still fails the conversion. Read it with:
+
+```sql
+SELECT source, reason, count(*) FROM kg_conversion_left_out GROUP BY 1, 2;
+SELECT row FROM kg_conversion_left_out WHERE source = 'graph_edge';
+```
+
+Nothing reads the table; drop it (`DROP TABLE kg_conversion_left_out`) once
+you have looked at it.
 
 ## Concurrency
 

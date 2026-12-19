@@ -54,8 +54,12 @@ SAMPLE_ARGUMENTS = {
     # SessionNodeSetConflictError: the node_set pinned on the session vs the one requested.
     "pinned": ("project-a",),
     "requested": ["project-b"],
+    # UnknownRecallScopeError names the scopes it rejected.
+    "unknown": ["sample_scope"],
     # SyncPausedError names the row that holds the connection paused.
     "level": "default",
+    # DatabaseOnObjectStoreError names the database location it refused.
+    "location": "s3://sample-bucket/system/databases/cognee_db",
     # StoredFileNotRemovedError: the files that stayed, each with its error, and the document's state.
     "not_removed": {"s3://sample-bucket/data/text_sample.txt": "OSError: sample reason"},
     "outcome": "The update was applied: the document holds its new content.",
@@ -64,6 +68,15 @@ SAMPLE_ARGUMENTS = {
         name="sample_dataset", id="sample-dataset-id", tenant_id="sample-tenant-id"
     ),
     "error": NoDataError("sample reason"),
+    # NoSearchableMemoryError: the DatasetNoDataError of every searched dataset.
+    "dataset_errors": [
+        SimpleNamespace(
+            dataset=SimpleNamespace(name="sample_dataset", id="sample-dataset-id"),
+            reason="sample reason",
+            graph_is_empty=True,
+            status_code=404,
+        )
+    ],
     "candidates": [
         {
             "dataset_id": "sample-dataset-id",
@@ -82,6 +95,8 @@ SAMPLE_ARGUMENTS = {
     "max_index": 2,
     "message": "contract message",
     "model": "sample-provider/sample-model",
+    # GraphExtractionReasoningEffortError: the configured value the model refused.
+    "reasoning_effort": "low",
     "name": "ContractError",
     "observer": "sample-observer",
     "provider": "sample-provider",
@@ -104,9 +119,12 @@ SAMPLE_ARGUMENTS = {
     "expected": "sample-org/required-model",
     "served": "sample-org/served-model",
     # PgvectorVersionError: the server's pgvector version vs the minimum the adapter needs.
-    "installed": "0.6.2",
-    "required": "0.7.0",
+    "installed": "0.7.4",
+    "required": "0.8.0",
     "value": 1,
+    # PipelineRunNotStartedError: the reserved run's pipeline and what stopped it.
+    "pipeline_name": "cognify_pipeline",
+    "cause": ValueError("sample reason"),
 }
 
 

@@ -44,6 +44,23 @@ def test_a_batch_size_below_one_is_rejected(value):
         validate_codegraph_config({"batch_size": value})
 
 
+@pytest.mark.parametrize("key", ["index_vectors", "include_documents", "treat_as_repository"])
+def test_a_flag_that_is_not_a_bool_is_rejected(key):
+    # "false" is truthy: accepting a string would invert the flag.
+    with pytest.raises(TypeError, match=rf"codegraph_config\['{key}'\] must be a bool"):
+        validate_codegraph_config({key: "false"})
+    assert validate_codegraph_config({key: False}) == {key: False}
+
+
+@pytest.mark.parametrize("get_tasks", [get_code_file_tasks, get_code_repo_tasks])
+def test_routes_build_the_graph_only_unless_index_vectors(get_tasks):
+    (task,) = get_tasks()
+    assert task.default_params["kwargs"]["index_vectors"] is False
+    (task,) = get_tasks(index_vectors=True)
+    assert task.default_params["kwargs"]["index_vectors"] is True
+    assert task.needs_llm is False
+
+
 @pytest.mark.parametrize("get_tasks", [get_code_file_tasks, get_code_repo_tasks])
 def test_routes_default_to_the_default_batch_size(get_tasks):
     (task,) = get_tasks()
@@ -81,17 +98,72 @@ async def test_cognify_rejects_a_bad_batch_size_before_touching_anything(monkeyp
         await cognify_module.cognify(codegraph_config={"batch_size": 0})
 
 
-def test_only_a_non_default_batch_size_requests_options():
+def test_only_what_cognify_would_do_differently_requests_options():
     from cognee.tasks.code_graph.config import requests_codegraph_options
 
     assert requests_codegraph_options(None) is False
     assert requests_codegraph_options({}) is False
     assert requests_codegraph_options({"batch_size": DEFAULT_CODE_GRAPH_BATCH_SIZE}) is False
     assert requests_codegraph_options({"batch_size": 1}) is True
+    assert requests_codegraph_options({"index_vectors": False}) is False
+    assert requests_codegraph_options({"index_vectors": True}) is True
+    # add() reads these; a cognify handed the same dict does nothing with them.
+    assert (
+        requests_codegraph_options(
+            {"include_documents": False, "treat_as_repository": True, "repo_credentials": "t"}
+        )
+        is False
+    )
+
+
+def test_each_call_is_handed_only_what_it_would_do_differently():
+    from cognee.tasks.code_graph.config import add_codegraph_options, cognify_codegraph_options
+
+    everything = {
+        "include_documents": False,
+        "treat_as_repository": True,
+        "repo_credentials": "tok",
+        "index_vectors": True,
+        "batch_size": 5,
+    }
+    assert add_codegraph_options(everything) == {
+        "include_documents": False,
+        "treat_as_repository": True,
+        "repo_credentials": "tok",
+    }
+    # A cognify clones nothing, so the token is not its to carry.
+    assert cognify_codegraph_options(everything) == {"index_vectors": True, "batch_size": 5}
+
+    defaults = {
+        "include_documents": True,
+        "treat_as_repository": False,
+        "index_vectors": False,
+        "batch_size": DEFAULT_CODE_GRAPH_BATCH_SIZE,
+    }
+    assert add_codegraph_options(defaults) == {}
+    assert cognify_codegraph_options(defaults) == {}
+    assert add_codegraph_options(None) == {} and cognify_codegraph_options(None) == {}
+
+
+def test_a_config_is_echoed_without_its_token():
+    import json
+
+    from cognee.tasks.code_graph.config import redact_codegraph_config
+
+    config = {"repo_credentials": "s3cret", "include_documents": False}
+    redacted = {"repo_credentials": "[redacted]", "include_documents": False}
+
+    assert redact_codegraph_config(config) == redacted
+    assert config["repo_credentials"] == "s3cret"  # the caller's dict is not changed
+    assert json.loads(redact_codegraph_config(json.dumps(config))) == redacted
+    assert redact_codegraph_config({"index_vectors": True}) == {"index_vectors": True}
+    # Not a JSON object: the token could be anywhere in it.
+    assert redact_codegraph_config('{"repo_credentials": "s3cret"') == "[redacted]"
+    assert redact_codegraph_config('"s3cret"') == "[redacted]"
 
 
 @pytest.mark.asyncio
-async def test_a_remote_instance_rejects_only_a_non_default_batch_size(monkeypatch):
+async def test_a_remote_instance_is_sent_only_what_cognify_would_do_differently(monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
 
     serve_state = importlib.import_module("cognee.api.v1.serve.state")
@@ -100,10 +172,16 @@ async def test_a_remote_instance_rejects_only_a_non_default_batch_size(monkeypat
     client.cognify = AsyncMock(return_value={"remote": True})
     monkeypatch.setattr(serve_state, "get_remote_client", lambda: client)
 
-    # Restating the default asks for nothing the remote would not do anyway.
+    # Restating the default asks for nothing the remote would not do anyway, so
+    # nothing is sent and a server that predates the field is not refused.
     result = await cognify_module.cognify(codegraph_config={"batch_size": 2000})
     assert result == {"remote": True}
+    assert client.cognify.await_args.kwargs["codegraph_config"] is None
 
-    with pytest.raises(ValueError, match="codegraph_config is not supported"):
-        await cognify_module.cognify(codegraph_config={"batch_size": 1})
-    client.cognify.assert_awaited_once()
+    for options in ({"batch_size": 1}, {"index_vectors": True}):
+        await cognify_module.cognify(codegraph_config=options)
+        assert client.cognify.await_args.kwargs["codegraph_config"] == options
+
+    # A clone token is add()'s: a cognify never sends it.
+    await cognify_module.cognify(codegraph_config={"index_vectors": True, "repo_credentials": "t"})
+    assert client.cognify.await_args.kwargs["codegraph_config"] == {"index_vectors": True}

@@ -5,9 +5,20 @@ importing the FastAPI app and every router behind it.
 """
 
 from cognee.base_config import get_base_config
+from cognee.infrastructure.files.storage.AzureBlobFileStorage import AzureBlobFileStorage
+from cognee.infrastructure.files.storage.remote_storage import get_remote_scheme
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
+
+
+async def validate_azure_storage_roots() -> None:
+    """Check configured Azure containers before the API starts serving."""
+    config = get_base_config()
+    roots = (config.data_root_directory, config.system_root_directory, config.cache_root_directory)
+    for root in roots:
+        if get_remote_scheme(root) == "az":
+            await AzureBlobFileStorage(root).check_container()
 
 
 def report_default_user_login_posture() -> None:

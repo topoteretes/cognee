@@ -72,7 +72,6 @@ async def memory(clean_environment, monkeypatch):
         return EmbeddingResult(vectors=[[0.0] * self.get_vector_size() for _ in text], tokens=0)
 
     monkeypatch.setattr(add_data_points_module, "index_data_points", _noop_index)
-    monkeypatch.setattr(add_data_points_module, "index_graph_edges", _noop_index)
     monkeypatch.setattr(LLMGateway, "acreate_structured_output", _mock_structured_output)
     monkeypatch.setattr(LiteLLMEmbeddingEngine, "embed_text", _mock_embed_text)
     # Every completed walk reconciles, so a test needs no day to pass.

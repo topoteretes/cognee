@@ -4,7 +4,7 @@ With ``PGVECTOR_COLLECTION_PARTITIONS`` above 1 a new collection's table is crea
 ``PARTITION BY HASH (id)``. These tests check what that has to keep true: every
 partition has its own valid HNSW index, rows are written, found, replaced and removed
 as in a plain table, the collection is one collection wherever collections are listed,
-dropping it drops its partitions, and with the default of 1 the table is the plain one
+dropping it drops its partitions, and with the setting at 1 the table is the plain one
 it always was.
 
 No LLM or embedding calls: the embedding engine is a deterministic stub. Skipped unless
@@ -256,6 +256,26 @@ async def test_dropping_a_partitioned_collection_drops_its_partitions(cleanup):
     assert not await adapter.has_collection(collection)
 
 
+async def test_dropping_many_partitioned_collections_fits_the_lock_table(cleanup):
+    """A drop locks every table, index and TOAST table of a collection, 83 relations with
+    16 partitions. Dropped in one transaction, 100 collections exceeded Postgres' lock
+    table at its default settings ("out of shared memory"), so they are dropped one
+    transaction per table."""
+    schema = f"partition_live_{uuid4().hex[:8]}"
+    setup = _adapter()
+    cleanup.append((setup, f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+    async with setup.engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    adapter = _adapter(partitions=16, schema=schema)
+    cleanup.append((adapter, "SELECT 1"))
+    for index in range(100):
+        await adapter.create_collection(f"Type{index}_text", _Point)
+
+    await adapter.delete_database()
+
+    assert await adapter.get_table_names() == []
+
+
 async def test_one_partition_is_the_plain_table_it_always_was(cleanup):
     adapter, collection = _adapter(partitions=1), _collection()
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
@@ -264,6 +284,37 @@ async def test_one_partition_is_the_plain_table_it_always_was(cleanup):
 
     assert await _relkind(adapter, collection) == "r"
     assert await _partitions(adapter, collection) == {}
+
+
+async def test_an_existing_plain_collection_keeps_its_layout_under_the_default(cleanup):
+    """A collection created as one table stays one table for an adapter set to 16
+    partitions, the default: rows are added to it, one is replaced, and it is searched
+    through its index, without a limit, and read by id, as before."""
+    before, collection = _adapter(partitions=1), _collection()
+    cleanup.append((before, f'DROP TABLE IF EXISTS "{collection}"'))
+    old = [_Point(text=f"old {i}") for i in range(20)]
+    await before.create_data_points(collection, old)
+
+    after = _adapter(partitions=16)
+    cleanup.append((after, "SELECT 1"))
+    new = [_Point(text=f"new {i}") for i in range(20)]
+    replaced = _Point(id=old[0].id, text="old 0, replaced")
+    await after.create_data_points(collection, [replaced, *new])
+
+    assert await _relkind(after, collection) == "r"
+    assert await _partitions(after, collection) == {}
+    everything = await after.search(
+        collection, query_vector=after.embedding_engine.vector("new 3"), limit=None
+    )
+    assert {result.id for result in everything} == {point.id for point in [*old, *new]}
+    assert everything[0].id == new[3].id
+    nearest = await after.search(
+        collection, query_vector=after.embedding_engine.vector("old 0, replaced"), limit=10
+    )
+    assert len(nearest) == 10
+    assert nearest[0].id == old[0].id
+    assert nearest[0].score == pytest.approx(0, abs=1e-3)
+    assert len(await after.retrieve(collection, [str(point.id) for point in old])) == 20
 
 
 async def test_the_setting_decides_how_a_new_collection_is_created(monkeypatch, cleanup):

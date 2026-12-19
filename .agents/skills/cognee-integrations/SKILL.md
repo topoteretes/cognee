@@ -52,6 +52,11 @@ host services with `DB_HOST=host.docker.internal`.
 
 - **S3 storage** (`cognee[aws]`): `STORAGE_BACKEND=s3` + bucket/credentials,
   and point `DATA_ROOT_DIRECTORY`/`SYSTEM_ROOT_DIRECTORY` at `s3://` paths.
+  With the system root on S3, use Postgres for relational data, LanceDB or pgvector for vectors, and a server-backed graph provider such as Neo4j or `ladybug-remote`. SQLite and embedded Ladybug require local database paths.
+- **Azure Blob Storage** (`cognee[azure]`): `STORAGE_BACKEND=azure` +
+  `STORAGE_BUCKET_NAME` (the container) + `AZURE_STORAGE_CONNECTION_STRING`, or
+  `AZURE_STORAGE_ACCOUNT_NAME` with a key or SAS token; point the roots at
+  `az://<container>/...` paths. The same database rule as for S3 applies.
 - **Session cache**: `CACHE_BACKEND` = sqlite (default) | postgres | redis | tapes.
 - **Ontologies**: `ONTOLOGY_FILE_PATH` to an OWL file, resolver/matching via
   `ONTOLOGY_RESOLVER` / `MATCHING_STRATEGY`.
@@ -62,6 +67,16 @@ host services with `DB_HOST=host.docker.internal`.
 (Streamable HTTP at `http://localhost:8001/mcp`), built from `cognee-mcp/`. Point Cursor / Claude Desktop /
 Claude Code at it to use cognee memory from the IDE. Configure its `DB_*` env
 to match the main service so both see the same data.
+
+The server answers only authenticated callers. On first use the client opens a
+browser to sign in with a cognee account (`default_user@example.com` and its
+password), or it sends a cognee API key as `Authorization: Bearer <key>`. Both
+ports are published on `127.0.0.1` only. Compose requires `DEFAULT_USER_PASSWORD`
+in `.env` and does not start without it. On a stack from before that, the stored
+password is still the public `default_password` and the MCP service does not
+start with it: change it with `PATCH /api/v1/users/me` and `{"password": "..."}`,
+or start over with `docker compose down -v` (the setting never replaces a stored
+password).
 
 ## After changing providers mid-project
 
