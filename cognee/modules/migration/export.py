@@ -79,7 +79,7 @@ _FORMAT_SUFFIX = {"json": ".json", "graphml": ".graphml", "cypher": ".cypher"}
 
 @dataclass
 class ExportResult:
-    """What a file export wrote: where it wrote it, for which dataset, and how many records."""
+    """What a file or directory export wrote: where, for which dataset, and how many records."""
 
     format: str
     destination: str
@@ -1124,7 +1124,8 @@ async def export_dataset(
     form into a target dataset. A ``preserve`` import (the default) restores
     a bundle's graph without running extraction. A graph record that names
     the memories it was derived from is owned by those memories on the
-    receiver, so a forget there removes the record's element with its memory.
+    receiver, so forgetting a memory there removes the elements only it
+    produced; a record none of whose memories landed is not imported.
 
     ``include_permissions`` (cogx only): additionally write the dataset's
     social layer — owner and ACL grants WITH user credentials — into
