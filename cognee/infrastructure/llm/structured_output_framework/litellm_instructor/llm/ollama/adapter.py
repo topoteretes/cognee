@@ -13,6 +13,7 @@ import logging
 from typing import Any
 
 import instructor
+from httpx import AsyncClient
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 from tenacity import (
@@ -48,7 +49,7 @@ observe = get_observe()
 
 class OllamaAPIAdapter(LLMInterface):
     """
-    Adapter for a Generic API LLM provider using instructor with an OpenAI backend.
+    Adapter for Ollama using native chat when num_ctx is configured and OpenAI otherwise.
 
     Public methods:
 
@@ -112,6 +113,58 @@ class OllamaAPIAdapter(LLMInterface):
             mode=instructor.Mode(self.instructor_mode),
         )
 
+    async def _acreate_native_output(
+        self,
+        text_input: str,
+        system_prompt: str,
+        response_model: type[BaseModel],
+        merged_kwargs: dict[str, Any],
+    ) -> BaseModel:
+        native_kwargs = dict(merged_kwargs)
+        timeout = native_kwargs.pop("timeout", self.client.timeout)
+        keep_alive = native_kwargs.pop("keep_alive", None)
+        extra_body = dict(native_kwargs.pop("extra_body", {}) or {})
+        options = dict(extra_body.pop("options", {}) or {})
+        options.update(extra_body)
+        options.setdefault("num_ctx", self.ollama_num_ctx)
+
+        for name in ("max_tokens", "max_completion_tokens"):
+            if name in native_kwargs:
+                options["num_predict"] = native_kwargs.pop(name)
+        options.update(native_kwargs)
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": text_input},
+            ],
+            "stream": False,
+            "options": options,
+        }
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+        if response_model is not str:
+            payload["format"] = response_model.model_json_schema()
+
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        endpoint = f"{self.endpoint.rstrip('/').removesuffix('/v1')}/api/chat"
+        try:
+            async with (
+                llm_rate_limiter_context_manager(),
+                AsyncClient(timeout=timeout) as client,
+            ):
+                response = await client.post(endpoint, json=payload, headers=headers)
+            response.raise_for_status()
+            content = response.json()["message"]["content"]
+        except Exception as error:
+            raise_if_budget_exhausted(error)
+            raise
+
+        if response_model is str:
+            return content or ""
+        return response_model.model_validate_json(content)
+
     @observe(as_type="generation")
     @retry(
         stop=llm_retry_stop_condition,
@@ -145,9 +198,9 @@ class OllamaAPIAdapter(LLMInterface):
         merged_kwargs = {**self.llm_args, **kwargs}
 
         if self.ollama_num_ctx is not None:
-            extra_body = merged_kwargs.get("extra_body", {}) or {}
-            if "num_ctx" not in extra_body:
-                merged_kwargs["extra_body"] = {**extra_body, "num_ctx": self.ollama_num_ctx}
+            return await self._acreate_native_output(
+                text_input, system_prompt, response_model, merged_kwargs
+            )
 
         # A plain string needs no schema — skip instructor and hit the OpenAI-
         # compatible endpoint directly. Instructor's JSON/tool-call schemas cause
