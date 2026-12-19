@@ -235,9 +235,11 @@ async def validate(
     """Cross-check the graph and vector stores of a dataset for consistency.
 
     Runs entirely through the standard adapter interfaces, so it works
-    unmodified against every supported graph/vector backend. Read-only: it
-    never writes to any store. It reads the whole graph with
-    ``get_graph_data()`` and looks up vector points for each checked collection.
+    unmodified against every supported graph/vector backend. It never writes
+    graph or vector data. With access control on, entering the dataset context
+    may provision that dataset's databases on first use. It reads the whole
+    graph with ``get_graph_data()`` and looks up vector points for each checked
+    collection.
 
     Every named dataset must exist and be readable by ``user``, which is checked
     with ``get_authorized_existing_datasets(..., "read", user)``. The first dataset
