@@ -14,9 +14,10 @@ entities and facts are written straight into the graph with no LLM calls. Each e
 gets the id that Cognee's own extraction would give it (``Entity.id_for(name)``), so
 same-named entities merge and later cognified content connects to the same nodes. Fact
 validity lands on the edge as ``valid_at``/``invalid_at`` properties. Episodes become
-timestamped transcripts, and ``hybrid`` mode cognifies them. Data ids derive from the
-source system and record id, so importing the same export again does not duplicate
-data items.
+timestamped transcripts, and ``hybrid`` mode cognifies them. Memory identifiers derive
+from the source system and record id, so importing the same export again reports
+unchanged records as ``unchanged`` instead of duplicating them, and a changed record
+replaces the item imported before.
 
 Expected shape (tolerant of key-name variants)::
 
@@ -78,8 +79,8 @@ class ZepSource(MemorySource):
         mode: Import mode (see :class:`MemorySource`). Defaults to ``"hybrid"``, which
             keeps Zep's derived graph and also cognifies the verbatim episodes.
             ``"preserve"`` stores episodes without cognify; ``"re-derive"`` renders
-            entities and facts as text digests and cognifies them with the episodes,
-            so Cognee extracts its own graph.
+            entity descriptions and facts as text digests and cognifies them with the
+            episodes, so Cognee extracts its own graph.
 
     Records that cannot be mapped are skipped: episodes without text content,
     entities without a name, and facts without both endpoints. The first label
@@ -89,7 +90,10 @@ class ZepSource(MemorySource):
     copied to ``COGXFact.provenance``; the loader does not write it to the graph.
 
     Raises:
-        ValueError: If the export is not a JSON object, or ``mode`` is unknown.
+        ValueError: At construction, if ``mode`` is unknown. While iterating
+            ``records()``, if the export is not valid JSON, is not a JSON object,
+            or its path is outside ``COGNEE_ALLOWED_LOCAL_FILE_ROOTS``.
+        FileNotFoundError: While iterating ``records()``, if the export path does not exist.
     """
 
     source_system = "zep"
