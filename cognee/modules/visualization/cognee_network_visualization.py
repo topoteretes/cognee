@@ -10,12 +10,25 @@ Single entry point ``cognee_network_visualization(graph_data, ...)``:
   4. Substitutes ``__TOKEN__`` placeholders — JS chunks first, then the
      JSON data payloads — and writes the final HTML.
 
+The module also packages the same ``preprocess()`` output for clients
+that render the graph themselves: ``build_visualization_payload``
+(the full snapshot), ``build_semantic_payload`` (the on-demand semantic
+layout) and ``build_brain_summary_payload`` (one dataset's preview for a
+multi-dataset overview). Because all of these run the same
+``preprocess()`` step, the HTML page and a JSON client show the same nodes,
+links and colors for the same input.
+
+These functions render whatever ``graph_data`` they receive; they do not
+fetch the graph or check permissions. ``cognee.api.v1.visualize``
+(``visualize_graph``, ``visualize_graph_json``, ``visualize_semantic_json``,
+``build_brains_payload``) checks read permission on the dataset, fetches a
+subgraph bounded by ``max_nodes`` unless ``full=True``, and then calls into
+this module.
+
 The split into views/ + layouts/ + preprocessor + template is the
-Phase 1c refactor described in the plan
-(``/Users/vasilije/.claude/plans/floating-snacking-waffle.md``). It
-preserves the public API for backward compatibility — every existing
-caller of ``cognee_network_visualization`` or
-``aggregate_multi_user_graphs`` continues to work without change.
+Phase 1c refactor. It preserves the public API for backward
+compatibility — every existing caller of ``cognee_network_visualization``
+or ``aggregate_multi_user_graphs`` continues to work without change.
 """
 
 import json
@@ -159,11 +172,25 @@ async def cognee_network_visualization(
 ) -> str:
     """Render the graph to a self-contained HTML file and return the HTML.
 
+    The page holds the Graph, Schema, Memory and Semantic tabs, all built
+    from one preprocessed snapshot, with the graph data embedded in the
+    file. It opens directly in a browser without a Cognee server; the
+    browser loads D3 from ``d3js.org``. The Semantic tab is best-effort:
+    when node embeddings cannot be fetched or projected, the tab shows an
+    empty state and the rest of the page still renders.
+
+    This function neither fetches the graph nor checks permissions. Use
+    ``visualize_graph`` to render a dataset with a read-permission check
+    and a bounded fetch;
+    call this directly when you already hold ``graph_data`` (for example
+    from ``aggregate_multi_user_graphs`` or a custom pipeline).
+
     Args:
         graph_data: ``(nodes_data, edges_data)`` tuple as produced by
             ``GraphDBInterface.get_graph_data()``.
         destination_file_path: Where to write the HTML.  Defaults to
-            ``~/graph_visualization.html``.
+            ``~/graph_visualization.html``. Missing parent directories are
+            created, and an existing file at the path is overwritten.
         schema_data: Optional pre-built schema payload.  When absent, the
             preprocessor derives a type-graph from the nodes/links it sees.
         search_events: Optional list of operation events shown on the Memory
@@ -255,6 +282,18 @@ async def cognee_network_visualization(
 
 async def aggregate_multi_user_graphs(user_dataset_pairs):
     """Aggregate graph data from multiple user+dataset pairs into a single graph.
+
+    Each pair's graph is read inside its own database context
+    (``set_database_global_context_variables``), so datasets stored in
+    separate per-user or per-dataset databases can be shown together. Pass
+    the result to ``cognee_network_visualization``; the ``source_user`` tag
+    feeds the page's per-user colors, so a reader can see whose data each
+    node came from.
+
+    A node id seen in several pairs is kept once, from the first pair that
+    contains it. An edge is kept once per ``(source, target, relation)``.
+    This function does not check permissions; the caller must pass only
+    pairs that the viewer may read.
 
     Args:
         user_dataset_pairs: list of ``(user, dataset)`` tuples where ``user``
