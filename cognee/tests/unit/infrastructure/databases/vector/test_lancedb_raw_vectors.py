@@ -33,6 +33,20 @@ class _RawPayload(BaseModel):
     centroid: list[float]
 
 
+async def _record_read_columns(adapter, collection, monkeypatch) -> list[set[str]]:
+    """The columns of the rows each later query on the store reads, one set per query."""
+    query_type = type((await adapter.get_collection(collection)).query())
+    to_list, read = query_type.to_list, []
+
+    async def recording(self, *args, **kwargs):
+        rows = await to_list(self, *args, **kwargs)
+        read.append({column for row in rows for column in row})
+        return rows
+
+    monkeypatch.setattr(query_type, "to_list", recording)
+    return read
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(not HAS_LANCEDB, reason="lancedb not installed")
 async def test_lancedb_upsert_raw_vectors_writes_and_updates_payload(tmp_path):
@@ -80,6 +94,26 @@ async def test_lancedb_upsert_raw_vectors_writes_and_updates_payload(tmp_path):
     )
     assert str(results[0].id) == str(point_id)
     assert results[0].payload["label"] == "updated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_LANCEDB, reason="lancedb not installed")
+async def test_lancedb_retrieve_reads_the_embedding_only_when_asked(tmp_path, monkeypatch):
+    adapter = LanceDBAdapter(
+        url=str(tmp_path / "db"), api_key=None, embedding_engine=_FakeEmbeddingEngine()
+    )
+    collection, point_id = "RawCentroid_vector", str(uuid4())
+    payload = {"slot": 0, "label": "first", "centroid": [1.0, 0.0, 0.0]}
+    point = {"id": point_id, "vector": [1.0, 0.0, 0.0], "payload": payload}
+    await adapter.upsert_raw_vectors(collection, [point], payload_schema=_RawPayload)
+    read = await _record_read_columns(adapter, collection, monkeypatch)
+
+    (plain,) = await adapter.retrieve(collection, [point_id])
+    (with_vector,) = await adapter.retrieve(collection, [point_id], include_vector=True)
+
+    assert read == [{"id", "payload"}, {"id", "payload", "vector"}]
+    assert plain.payload == payload
+    assert with_vector.payload == {**payload, "vector": [1.0, 0.0, 0.0]}
 
 
 @pytest.mark.asyncio
