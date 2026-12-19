@@ -4,9 +4,9 @@ Once tracing is on, Cognee operations such as ``add``, ``forget``, retrieval ste
 calls record OpenTelemetry spans through ``new_span``. Every finished span lands in an
 in-memory buffer, so ``get_last_trace()`` and ``get_all_traces()`` can inspect timings, the
 span hierarchy and errors without any external backend. The same spans also go to an OTLP
-backend (including Langfuse) when one is configured, and ``GET /activity/spans`` serves the
-buffered traces that belong to the caller and the caller's agents. Tracing requires the OpenTelemetry packages
-(``pip install cognee[tracing]``).
+backend (including Langfuse) when one is configured, and ``GET /api/v1/activity/spans``
+serves the buffered traces that belong to the caller and the caller's agents. Tracing
+requires the OpenTelemetry packages (``pip install cognee[tracing]``).
 """
 
 import os
@@ -63,7 +63,8 @@ def disable_tracing() -> None:
     """Disable tracing, metrics, and log bridge; shut down their providers.
 
     Pending spans are flushed to the configured exporters first. The in-memory buffer is
-    discarded, so read any traces you need before calling this.
+    discarded, so read any traces you need before calling this. If the provider was
+    installed by an external tool, that provider is shut down too.
     """
     global _tracing_enabled
     shutdown_tracing()
@@ -93,7 +94,7 @@ def is_tracing_enabled() -> bool:
     not yet initialized, lazily calls ``enable_tracing()`` if OpenTelemetry
     is available. Without OpenTelemetry it still returns True, but spans are no-ops.
 
-    ``new_span``, the LLM adapters and ``GET /activity/spans`` call this before recording
+    ``new_span``, the LLM adapters and ``GET /api/v1/activity/spans`` call this before recording
     or reading spans, so setting ``COGNEE_TRACING_ENABLED=true`` or Langfuse keys is enough
     to turn tracing on without calling ``enable_tracing()`` in code.
     """
@@ -147,7 +148,7 @@ def get_all_traces() -> list[CogneeTrace]:
 
     The buffer keeps the 50 most recent traces and evicts older ones. Returns an empty
     list when tracing is not set up. Traces of all users are included; use
-    ``GET /activity/spans`` for a per-user view.
+    ``GET /api/v1/activity/spans`` for a per-user view.
     """
     exporter = get_exporter()
     if exporter is None:
