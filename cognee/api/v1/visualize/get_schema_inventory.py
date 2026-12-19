@@ -102,8 +102,7 @@ async def get_schema_inventory(
             ``set_database_global_context_variables``. Only a UUID of an existing
             dataset is scoped: its owner is looked up in the relational database. A
             string (such as a dataset name), or a UUID with no dataset record, is not
-            resolved, and the
-            graph of the current context is read instead.
+            resolved, and the graph of the current context is read instead.
         samples_per_type: maximum number of sample instance names per type.
             Samples are the names of the instances with the most edges first, with
             ties broken by name. A negative value raises ``ValueError``.
