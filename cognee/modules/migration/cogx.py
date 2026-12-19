@@ -6,14 +6,17 @@ ingests COGX into Cognee, and a single dumper exports Cognee datasets into a
 COGX archive. Every source therefore shares one ingestion path: passing a
 source to ``cognee.remember`` routes its records through the loader. In
 ``re-derive`` mode, text records and text digests of facts and of entities
-with descriptions go through ``add + cognify``. In
-``preserve`` and ``hybrid`` modes, entities and facts are stored directly as
+with descriptions go through ``add + cognify``, except for a COGX 1.0
+bundle, whose memories are cognified directly. In ``preserve`` and
+``hybrid`` modes, entities and facts are stored directly as
 graph nodes and edges without LLM calls. ``hybrid`` also cognifies the text
 records.
 
-``cognee.export(dataset, format="cogx")`` writes an archive with this module's
-writer, and ``COGXArchiveSource`` reads it back, which gives backup/restore and
-Cognee-to-Cognee migration. The other export formats (pydantic, JSON, GraphML,
+``cognee.export(dataset, format="cogx")`` writes a COGX 1.0 bundle whose
+graph extension is written with this module's writer; ``open_archive_source``
+reads it back with ``OMPSource`` (and old 0.x archives with
+``COGXArchiveSource``), which gives backup/restore and Cognee-to-Cognee
+migration. The other export formats (pydantic, JSON, GraphML,
 Cypher) are built from the graph directly, not from COGX.
 
 An archive is a directory containing ``manifest.json`` plus one JSONL file per
