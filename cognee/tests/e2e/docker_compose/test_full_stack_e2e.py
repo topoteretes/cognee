@@ -95,7 +95,7 @@ def test_mcp_keeps_two_users_with_the_same_dataset_name_apart(api_ready, mcp_rea
     bob_dataset = wait_for_dataset(CONFIG.api_url, bob, dataset_name)
     assert alice_dataset["id"] != bob_dataset["id"]
 
-    call_tool_as(create_api_key(bob), "forget", {"dataset": dataset_name})
+    call_tool_as(create_api_key(bob), "forget", {"dataset_id": bob_dataset["id"]})
 
     assert find_dataset(CONFIG.api_url, bob, dataset_name) is None, "Bob's dataset survived"
     alice_data = list_dataset_data(CONFIG.api_url, alice, alice_dataset["id"])

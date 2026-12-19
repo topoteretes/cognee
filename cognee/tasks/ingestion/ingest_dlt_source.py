@@ -1263,7 +1263,8 @@ async def drop_dlt_dataset(dataset_id: UUID) -> None:
     Staging is keyed by dataset id, so another dataset of the same name keeps its staging
     database, pipeline state and sync cursors. Staging written before it was keyed by id
     (``dlt_database_<dataset name>``) may hold several owners' tables; the migration
-    ``drop_name_keyed_dlt_staging`` deletes it as a whole, never this.
+    ``drop_name_keyed_dlt_staging`` checks ownership before moving it. Deleting a
+    dataset here never touches name-keyed staging.
 
     Sources with no pipeline scope (database and CSV sources) share the one
     ``ingest_dlt_source`` directory across datasets. It is removed only when its last

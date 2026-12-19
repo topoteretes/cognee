@@ -329,3 +329,15 @@ def stored_text(row) -> str:
     if not path.is_file():
         return ""
     return path.read_text(errors="ignore").lower()
+
+
+async def row_containing(dataset_id: Any, user, needle: str):
+    """The single ``Data`` row whose stored text contains ``needle`` (lowercase)."""
+    import cognee
+
+    rows = await cognee.datasets.list_data(as_uuid(dataset_id), user)
+    matches = [row for row in rows if needle in stored_text(row)]
+    assert len(matches) == 1, (
+        f"expected exactly one data row containing {needle!r}, found {len(matches)} of {len(rows)}"
+    )
+    return matches[0]
