@@ -1,5 +1,9 @@
 """Export a Cognee dataset's knowledge graph to portable formats.
 
+The ``cogx`` formats round-trip: ``cognee.remember(open_archive_source(path))``
+restores one into another Cognee store, for backup or for moving memory between
+stores. The other formats hand the graph to Python code or external graph tools.
+
 Formats:
 
 - ``pydantic`` — a :class:`GraphSnapshot` of typed DataPoint instances (the
@@ -75,6 +79,8 @@ _FORMAT_SUFFIX = {"json": ".json", "graphml": ".graphml", "cypher": ".cypher"}
 
 @dataclass
 class ExportResult:
+    """What a file or directory export wrote: where, for which dataset, and how many records."""
+
     format: str
     destination: str
     dataset_name: str
@@ -1114,6 +1120,13 @@ async def export_dataset(
     ``format="cogx_inline"`` writes the same memories and tombstones as one
     JSON file (the inline form of an OMP export), without the graph.
 
+    ``cognee.remember(open_archive_source(destination))`` restores either
+    form into a target dataset. A ``preserve`` import (the default) restores
+    a bundle's graph without running extraction. A graph record that names
+    the memories it was derived from is owned by those memories on the
+    receiver, so forgetting a memory there removes the elements only it
+    produced; a record none of whose memories landed is not imported.
+
     ``include_permissions`` (cogx only): additionally write the dataset's
     social layer — owner and ACL grants WITH user credentials — into
     ``permissions.json`` so a cognee-to-cognee restore recreates functional
@@ -1125,6 +1138,15 @@ async def export_dataset(
     All other formats write a file and return an :class:`ExportResult`.
     ``link_relations`` (pydantic only) re-attaches edges as object references
     on declared relation fields, e.g. ``entity.is_a``.
+
+    Without ``destination``, file formats write ``<dataset>_export.<ext>``,
+    ``cogx`` the directory ``<dataset>_cogx`` and ``cogx_inline`` the file
+    ``<dataset>_cogx.json``, in the working directory.
+
+    Raises ``ValueError`` for an unknown format or for ``include_permissions``
+    with ``cogx_inline``, ``DatasetNotFoundError`` when a dataset name matches
+    no dataset the user owns, and ``PermissionDeniedError`` when the user
+    cannot read a dataset given by id.
     """
     if format not in EXPORT_FORMATS:
         raise ValueError(f"Unknown export format {format!r}. Expected one of {EXPORT_FORMATS}.")
