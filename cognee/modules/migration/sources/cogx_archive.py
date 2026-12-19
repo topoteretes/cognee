@@ -46,7 +46,8 @@ class COGXArchiveSource(MemorySource):
       missing owner and grantee accounts (existing accounts are matched by
       email and left unchanged), runs as the archived owner when one is
       recorded (otherwise as the caller) and re-applies the dataset grants.
-      importing user must be a superuser; otherwise the import raises
+      That file holds emails and password hashes, so the importing user must
+      be a superuser; otherwise the import raises
       PermissionDeniedError.
 
     Raises ValueError when the archive was written by a newer major COGX
