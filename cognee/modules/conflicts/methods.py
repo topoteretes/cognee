@@ -185,8 +185,8 @@ async def resolve_conflict(
     ids. A decision is idempotent over the same facts and a new one revises it; automatic
     improve preserves it while a fact it stands on exists.
 
-    This release refuses an explanation with ``ExplanationsNotEnabled`` (see
-    ``EXPLANATIONS_WRITABLE``), so choosing a fact is currently the only way to resolve a
+    While ``EXPLANATIONS_WRITABLE`` is false, an explanation is refused with
+    ``ExplanationsNotEnabled``, so choosing a fact is the only way to resolve a
     conflict. Requires write permission on the dataset (the default user when ``user`` is
     omitted). The graph write holds the same dataset lock as ingestion and improve. After
     the write, cached session answers that used a competing fact, the conflict or one of

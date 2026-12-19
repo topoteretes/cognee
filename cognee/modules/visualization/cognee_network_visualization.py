@@ -181,9 +181,9 @@ async def cognee_network_visualization(
 
     This function neither fetches the graph nor checks permissions. Use
     ``visualize_graph`` to render a dataset with a read-permission check
-    and a bounded fetch;
-    call this directly when you already hold ``graph_data`` (for example
-    from ``aggregate_multi_user_graphs`` or a custom pipeline).
+    and a bounded fetch; call this directly when you already hold
+    ``graph_data`` (for example from ``aggregate_multi_user_graphs`` or a
+    custom pipeline).
 
     Args:
         graph_data: ``(nodes_data, edges_data)`` tuple as produced by

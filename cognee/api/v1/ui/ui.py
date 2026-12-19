@@ -524,14 +524,14 @@ def start_ui(
     """
     Start the cognee frontend UI server, optionally with the backend API server and MCP server.
 
-    This is the launcher behind `cognee-cli -ui`, which enables all three servers. One call
+    This is the launcher behind ``cognee-cli -ui``, which enables all three servers. One call
     gives a local web interface on this machine. The frontend runs in local mode
     (``NEXT_PUBLIC_IS_CLOUD_ENVIRONMENT=false`` unless the environment already sets it), so
     it talks to a cognee API at ``http://localhost:8000`` instead of the cloud service. The
     frontend does not follow ``backend_port``; set ``COGNEE_BACKEND_URL`` to point it at
-    another address. With ``start_backend=True`` this call
-    also starts that API; otherwise the caller must already serve it, as the cookbook UI
-    scripts do with an in-process uvicorn server on port 8000.
+    another address. With ``start_backend=True`` this call also starts that API; otherwise
+    the caller must already serve it, as the cookbook UI scripts do with an in-process
+    uvicorn server on port 8000.
 
     This function will:
     1. Check that the frontend port and, if requested, the backend port are free
@@ -543,23 +543,26 @@ def start_ui(
     7. Start the frontend server (``npm run dev``)
     8. Optionally open the browser
 
-    The backend and MCP server bind to localhost only. The backend runs ``cognee.api.client:app`` with
-    ``DEFAULT_USER_PASSWORD`` set to ``default_password`` unless the environment already
-    sets it. This lets the login form sign in as the default user on a fresh install.
+    The backend and MCP server bind to localhost only. The backend runs
+    ``cognee.api.client:app`` with ``DEFAULT_USER_PASSWORD`` set to ``default_password``
+    unless the environment already sets it. This lets the login form sign in as the default
+    user on a fresh install.
 
     The MCP server is optional, and its failures do not stop the launch. It runs the
     ``cognee/cognee-mcp:main`` Docker image with the SSE transport. If its port is in use,
-    the Docker daemon is unreachable, or the image pull or container start fails, the
-    launcher logs the reason and continues without it. When ``start_backend`` is True, MCP
-    runs in API mode: it sends requests to the started backend, and each MCP client sends an
-    API key of that backend. The MCP server forwards that key in the ``X-Api-Key`` header,
-    where the API reads API keys. Otherwise it runs in direct mode: it reads
-    ``.env`` from the current working directory and needs an account that callers can sign
-    in with, such as ``DEFAULT_USER_PASSWORD`` in that file.
+    the Docker daemon is unreachable, the image pull fails or ``docker run`` cannot be
+    launched, the launcher logs the reason and continues without it. A container that exits
+    after launch is not detected; its error shows in the ``[MCP]`` output. When
+    ``start_backend`` is True, MCP runs in API mode: it sends requests to the started
+    backend, and each MCP client sends an API key of that backend. The MCP server forwards
+    that key in the ``X-Api-Key`` header, where the API reads API keys. Otherwise it runs in
+    direct mode: it reads ``.env`` from the current working directory and needs an account
+    that callers can sign in with, such as ``DEFAULT_USER_PASSWORD`` in that file.
 
     A checkout that contains ``cognee-frontend/`` uses it directly. A pip install downloads
-    the frontend from the GitHub release that matches the installed cognee version and
-    caches it in ``~/.cognee/ui-cache/`` until that version changes.
+    the source archive of the GitHub tag that matches the installed cognee version, takes
+    ``cognee-frontend/`` from it and caches it in ``~/.cognee/ui-cache/`` until that version
+    changes.
 
     This call blocks for several seconds while servers start (longer on the first download
     or ``npm install``). In async code, run it in a worker thread, for example with
@@ -582,7 +585,8 @@ def start_ui(
     Returns:
         subprocess.Popen object representing the running frontend server, or None if failed
         A busy frontend or backend port, an early backend or frontend exit, a declined or
-        failed download, or missing Node.js/npm causes a None result.
+        failed download, missing Node.js/npm, a failed ``npm install`` or any other startup
+        exception (which is logged) causes a None result.
         The UI is reachable once Next.js finishes compiling, which can be after this returns.
         Failed startup cleans up processes and containers created by this call.
         After successful startup, the caller owns shutdown of all resources reported
