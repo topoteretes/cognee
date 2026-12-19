@@ -35,8 +35,9 @@ async def run_migrations():
     The relational schema is upgraded first, or built from the migration chain for a
     fresh database; then every graph and vector database runs its pending revisions.
     The whole sequence runs under one global migration lock, so concurrent processes
-    take turns. The API server start and the first ``cognify()`` / ``remember()`` call
-    in a process already run this; call it explicitly to migrate before other work.
+    take turns. The API server start and the first write call in a process (``add()``,
+    ``cognify()``, ``remember()``, ``improve()`` or ``memify()``) already run this; call
+    it explicitly to migrate before other work.
 
     It runs at most once per process: after a clean run, later calls return ``[]``
     immediately, and a run with failures is retried on the next call. With
