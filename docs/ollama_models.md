@@ -68,6 +68,7 @@ Notes:
 ### 1. Recommended / Validated Models
 These models consistently format output correctly according to abstract JSON schemas, making them highly reliable for Cognee's graph extraction:
 
+- **Llama 3** (e.g., `llama3`) — Recommended in `ollama_support.py`.
 - **Llama 3.1 (8B, 70B)** (e.g., `llama3.1:8b`, `llama3.1:70b`) — **Highly Recommended**
 - **Llama 3.2 (3B)** (e.g., `llama3.2:3b`) — Recommended for lightweight or resource-constrained environments.
 - **Llama 3.3 (70B)** (e.g., `llama3.3`) — Outstanding extraction capability if hardware permits.
@@ -79,7 +80,7 @@ These models have high failure rates during structured JSON schema extraction. T
 - **Mistral (7B)** (e.g., `mistral`, `mistral:7b`) — Unstable structured JSON output, prone to schema format violations.
 - **Phi 3 / Phi 3.5** (e.g., `phi3`, `phi3.5`) — Fails to consistently adhere to Pydantic schemas.
 - **Qwen 2.5 (7B and smaller)** (e.g., `qwen2.5:7b`, `qwen2.5:3b`, `qwen2.5:1.5b`) — Struggles with complex schemas compared to the larger $14\text{B}+$ variants.
-- **Gemma 2 (2B, 9B)** (e.g., `gemma2:2b`, `gemma2:9b`) — Prone to schema validation drops.
+- **Gemma 2 (2B, 9B)** (e.g., `gemma2:2b`, `gemma2:9b`) — Not currently classified as `problematic` in `ollama_support.py` (falls back to `unknown`/unvalidated warnings).
 
 ### 3. Unknown / Experimental Models
 Any model not listed above is treated as unvalidated/experimental. If you choose to run an unvalidated model, Cognee will emit a warning but will **not** block execution.
