@@ -1,8 +1,10 @@
 """SDK-1953: what an empty or failed dlt read does to what the dataset already holds.
 
-A table source (a database, a CSV file) whose tables loaded and hold no row is a confirmed
-empty snapshot: its records are forgotten, as a document is when its row leaves a connector.
-A source that fails while it is read, or that stages no table, changes nothing. Whatever
+A table source (a database, a dlt resource) whose tables loaded and hold no row is kept,
+and the add says so: an empty read is also what a truncated table or a wrong database looks
+like. With ``forget_empty_source`` its records are forgotten, as a document is when its row
+leaves a connector, but only when the load read every table the source's record holds. A
+source that fails while it is read, or that stages no table, changes nothing. Whatever
 happens to the forgetting is reported on the add's result as ``dlt_cleanup``.
 
 Real add + cognify against local stores; the DLT route is LLM-free, and embeddings are
@@ -30,6 +32,8 @@ from cognee.modules.users.methods import get_default_user
 from cognee.tasks.ingestion.dlt_utils import (
     DLT_CLEANUP_COMPLETED,
     DLT_CLEANUP_SKIPPED_BACKGROUND,
+    DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
+    DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
 )
 from cognee.tasks.ingestion.exceptions.exceptions import DLTIngestionError
 
@@ -100,6 +104,25 @@ def _table(rows, name, fails_after: int | None = None):
     return table
 
 
+def _two_tables(orders, invoices, name):
+    """A source of two tables, ``orders_partial`` and ``invoices_partial``."""
+    import dlt
+
+    @dlt.resource(name="orders_partial", primary_key="id", write_disposition="replace")
+    def orders_table():
+        yield from orders
+
+    @dlt.resource(name="invoices_partial", primary_key="id", write_disposition="replace")
+    def invoices_table():
+        yield from invoices
+
+    @dlt.source(name=name)
+    def tables():
+        return orders_table, invoices_table
+
+    return tables()
+
+
 async def _records(dataset_name) -> list:
     """The dataset's table-source records; none when the dataset does not exist."""
     datasets = await get_authorized_existing_datasets(
@@ -125,18 +148,54 @@ async def _row_texts() -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_table_source_that_loads_empty_is_forgotten(clean_env):
+async def test_a_table_source_that_loads_empty_is_kept_and_reported(clean_env):
+    dataset = "kept_empty_ds"
+    await cognee.add(_table(ROWS, "orders_kept_empty"), dataset_name=dataset, **KWARGS)
+    await cognee.cognify(datasets=[dataset])
+    before = [(record.id, record.content_hash) for record in await _records(dataset)]
+
+    emptied = await cognee.add(_table([], "orders_kept_empty"), dataset_name=dataset, **KWARGS)
+
+    assert emptied.dlt_cleanup == DLT_CLEANUP_SKIPPED_EMPTY_SOURCE
+    assert [(record.id, record.content_hash) for record in await _records(dataset)] == before
+    assert "pending" in await _row_texts()
+
+
+@pytest.mark.asyncio
+async def test_a_table_source_that_loads_empty_is_forgotten_when_asked(clean_env):
     dataset = "emptied_ds"
     loaded = await cognee.add(_table(ROWS, "orders_emptied"), dataset_name=dataset, **KWARGS)
     await cognee.cognify(datasets=[dataset])
     assert loaded.dlt_cleanup == DLT_CLEANUP_COMPLETED
     assert "pending" in await _row_texts()
 
-    emptied = await cognee.add(_table([], "orders_emptied"), dataset_name=dataset, **KWARGS)
+    emptied = await cognee.add(
+        _table([], "orders_emptied"), dataset_name=dataset, forget_empty_source=True, **KWARGS
+    )
 
     assert emptied.dlt_cleanup == DLT_CLEANUP_COMPLETED
     assert await _records(dataset) == []
     assert "pending" not in await _row_texts()
+
+
+@pytest.mark.asyncio
+async def test_an_empty_read_of_some_tables_keeps_the_source(clean_env):
+    """Zero rows in the tables read say nothing about the ones that were not."""
+    dataset = "partial_ds"
+    await cognee.add(_two_tables(ROWS, ROWS, "shop"), dataset_name=dataset, **KWARGS)
+    await cognee.cognify(datasets=[dataset])
+    before = [(record.id, record.content_hash) for record in await _records(dataset)]
+
+    emptied = await cognee.add(
+        _two_tables([], ROWS, "shop").with_resources("orders_partial"),
+        dataset_name=dataset,
+        forget_empty_source=True,
+        **KWARGS,
+    )
+
+    assert emptied.dlt_cleanup == DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
+    assert [(record.id, record.content_hash) for record in await _records(dataset)] == before
+    assert "pending" in await _row_texts()
 
 
 @pytest.mark.asyncio
@@ -174,7 +233,9 @@ async def test_emptying_one_source_keeps_the_other_sources_of_the_dataset(clean_
     await cognee.add(_table(ROWS, "orders_two"), dataset_name=dataset, **KWARGS)
     await cognee.add(_table(ROWS, "invoices_two"), dataset_name=dataset, **KWARGS)
 
-    await cognee.add(_table([], "orders_two"), dataset_name=dataset, **KWARGS)
+    await cognee.add(
+        _table([], "orders_two"), dataset_name=dataset, forget_empty_source=True, **KWARGS
+    )
 
     assert [record.system_metadata["source_name"] for record in await _records(dataset)] == [
         "invoices_two"

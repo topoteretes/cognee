@@ -1,11 +1,13 @@
 import csv
+import hashlib
 import ipaddress
+import json
 import os
 import re
 
 from cognee.shared.logging_utils import get_logger
 
-from .dlt_utils import SOURCE_LABEL_ATTR, apply_dlt_runtime_defaults
+from .dlt_utils import SOURCE_LABEL_ATTR, SOURCE_NAME_ATTR, apply_dlt_runtime_defaults
 
 logger = get_logger("create_dlt_source")
 
@@ -76,13 +78,20 @@ def create_dlt_source_from_connection_string(
     engine_kwargs: dict = {}
     if connection_string.startswith("sqlite:///"):
         connection_string = _allowed_sqlite_connection_string(connection_string)
+        source_name = _database_source_name(connection_string)
     else:
+        # Named before the host is pinned to an address, which may differ per call.
+        source_name = _database_source_name(connection_string)
         addresses = _require_foreign_database_server(connection_string)
         if is_remote_caller():
             connection_string, engine_kwargs = _pin_to_addresses(connection_string, addresses)
 
     try:
-        return _build_sql_source(sql_database, sqlalchemy, connection_string, query, engine_kwargs)
+        source = _build_sql_source(
+            sql_database, sqlalchemy, connection_string, query, engine_kwargs
+        )
+        setattr(source, SOURCE_NAME_ATTR, source_name)
+        return source
     except CogneeValidationError:
         raise
     except Exception as error:
@@ -135,6 +144,22 @@ def _build_sql_source(
 
     setattr(source, SOURCE_LABEL_ATTR, _database_label(connection_string))
     return source
+
+
+def _database_source_name(connection_string: str) -> str:
+    """The name the manifest of a connection-string source is stored under: one per
+    database, so two databases added to one dataset are two sources.
+
+    Derived from the kind of database, its host, port and database (a SQLite file's
+    absolute path), not from the user, password, driver or query options, so the same
+    database keeps its name whoever reads it. A digest, since the name is stored on the
+    record and shown with it, and the host is not for every reader of the dataset.
+    """
+    from sqlalchemy.engine import make_url
+
+    url = make_url(connection_string)
+    identity = [url.get_backend_name(), (url.host or "").lower(), url.port, url.database]
+    return "sql_database_" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
 
 
 def _database_label(connection_string: str) -> str:
