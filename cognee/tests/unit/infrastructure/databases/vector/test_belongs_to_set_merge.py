@@ -15,6 +15,7 @@ try:
     from cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter import (
         IndexSchema,
         LanceDBAdapter,
+        TagLookupError,
     )
 
     HAS_LANCEDB = True
@@ -67,6 +68,52 @@ async def test_belongs_to_set_merges_across_upserts(tmp_path):
     results = await adapter.retrieve(collection, [point_id])
     assert len(results) == 1
     assert sorted(results[0].payload["belongs_to_set"]) == ["DatasetA", "DatasetB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_LANCEDB, reason="lancedb not installed")
+async def test_tag_lookup_failure_is_not_treated_as_no_tags(tmp_path, monkeypatch):
+    """A failed lookup must not fall through to an upsert without the prior tags."""
+    adapter = LanceDBAdapter(
+        url=str(tmp_path / "db"),
+        api_key=None,
+        embedding_engine=_FakeEmbeddingEngine(),
+    )
+    collection = "Tagged_text"
+    point_id = str(uuid4())
+
+    first = _TaggedPoint(id=point_id, text="shared", belongs_to_set=["DatasetA"])
+    await adapter.create_collection(collection, type(first))
+    await adapter.create_data_points(collection, [first])
+
+    async def fail_lookup(*_args, **_kwargs):
+        raise TagLookupError("injected tag lookup failure")
+
+    monkeypatch.setattr(adapter, "_stored_belongs_to_set", fail_lookup)
+    second = _TaggedPoint(id=point_id, text="shared", belongs_to_set=["DatasetB"])
+
+    with pytest.raises(TagLookupError, match="injected"):
+        await adapter.create_data_points(collection, [second])
+
+    results = await adapter.retrieve(collection, [point_id])
+    assert results[0].payload["belongs_to_set"] == ["DatasetA"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not HAS_LANCEDB, reason="lancedb not installed")
+async def test_stored_tag_query_failure_raises(tmp_path):
+    adapter = LanceDBAdapter(
+        url=str(tmp_path / "db"),
+        api_key=None,
+        embedding_engine=_FakeEmbeddingEngine(),
+    )
+
+    class FailingCollection:
+        def query(self):
+            raise RuntimeError("injected query failure")
+
+    with pytest.raises(TagLookupError, match="Could not read stored"):
+        await adapter._stored_belongs_to_set(FailingCollection(), "Tagged_text", ["id"])
 
 
 @pytest.mark.asyncio
