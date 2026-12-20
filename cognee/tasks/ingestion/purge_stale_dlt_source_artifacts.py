@@ -70,11 +70,11 @@ async def purge_stale_dlt_source_artifacts(
     from cognee.tasks.ingestion.dlt_utils import load_dlt_manifest
 
     for doc in manifest_docs:
-        manifest = await load_dlt_manifest(doc.raw_data_location)
         applied = await _applied_rows(ctx.dataset.id, doc.id)
         if applied is None:
             await _purge_whole_source(doc, ctx)
             continue
+        manifest = await load_dlt_manifest(doc.raw_data_location)
         await _replace_changed_rows(doc, manifest, applied, ctx)
 
     return documents
