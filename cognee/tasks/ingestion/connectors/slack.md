@@ -520,7 +520,7 @@ naming who can. A thread's first message taken out leaves its replies in memory.
   of state JSON (`state.json` in the dlt working directory) and a 0.94 MB compressed row in
   `_dlt_pipeline_state`. dlt appends such a row for every run that changes the state (an idle
   run changes nothing and appends nothing), and after each load cognee deletes the pipeline's
-  rows other than the one dlt restores from, so one row is kept.
+  rows older than the one dlt restores from, so one row is kept.
 - **What the text leaves out** (decided before the first release, since changing the rendered
   text re-cognifies every synced channel): two people with one full name still merge into one
   entity (G8).
