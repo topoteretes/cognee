@@ -80,9 +80,10 @@ def create_dlt_source_from_connection_string(
         connection_string = _allowed_sqlite_connection_string(connection_string)
         source_name = _database_source_name(connection_string)
     else:
-        # Named before the host is pinned to an address, which may differ per call.
-        source_name = _database_source_name(connection_string)
         addresses = _require_foreign_database_server(connection_string)
+        # Named once the string is known to be well formed, and before the host is pinned
+        # to an address, which may differ per call.
+        source_name = _database_source_name(connection_string)
         if is_remote_caller():
             connection_string, engine_kwargs = _pin_to_addresses(connection_string, addresses)
 
