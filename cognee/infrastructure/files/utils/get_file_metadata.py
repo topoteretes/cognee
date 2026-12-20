@@ -1,6 +1,6 @@
 import io
 import os.path
-from pathlib import PureWindowsPath
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import BinaryIO, TypedDict
 from urllib.parse import unquote, urlparse
 
@@ -20,24 +20,26 @@ def _derive_basename(file_path: str) -> str | None:
     ``Path(full_path).as_uri()``), but other callers may pass a raw filesystem path.
     ``Path(file_path).stem`` alone mishandles both: it leaves ``%20`` and other
     percent-escapes in the name, and it is not OS-agnostic (POSIX ``Path`` does not
-    treat "\\" as a separator, so a Windows-style path yields the whole path as the
-    "stem", and vice versa). This normalizes both cases:
+    treat a backslash as a separator, so a Windows-style path yields the whole path
+    as the "stem"). Two path grammars need different separators, and the input says
+    which one it is:
 
-    * percent-decodes ``file://`` URIs (so "Report%20Q1.pdf" -> "Report Q1"),
-    * resolves the basename + stem with ``PureWindowsPath``, which treats both "/"
-      and "\\" as separators on every host OS (so it is OS-agnostic),
-    * strips a single trailing extension, preserving the prior ``Path(...).stem``
-      semantics (the extension is stored separately in ``FileMetadata["extension"]``).
+    * a ``file://`` URI path uses "/"; after percent-decoding, a backslash is a
+      literal filename character, so the stem comes from ``PurePosixPath`` (a POSIX
+      file named ``Region\\France.txt``, encoded as ``Region%5CFrance.txt``, keeps
+      both words; "Report%20Q1.pdf" becomes "Report Q1"),
+    * a raw filesystem path is resolved with ``PureWindowsPath``, which treats both
+      "/" and a backslash as separators on every host OS, so a Windows path passed
+      on POSIX still yields its basename,
+    * a single trailing extension is stripped, preserving the prior
+      ``Path(...).stem`` semantics (the extension is stored separately in
+      ``FileMetadata["extension"]``).
     """
-    candidate = file_path
-    if candidate.startswith("file://"):
-        candidate = unquote(urlparse(candidate).path)
+    if file_path.startswith("file://"):
+        uri_path = unquote(urlparse(file_path).path)
+        return PurePosixPath(uri_path).stem or None
 
-    # ``PureWindowsPath`` treats both "/" and "\\" as separators regardless of host
-    # OS, so basename + stem resolution is OS-independent (a plain ``Path`` /
-    # ``PurePosixPath`` would not split "\\"). Percent-decoding above is URL work
-    # that pathlib cannot do.
-    return PureWindowsPath(candidate).stem or None
+    return PureWindowsPath(file_path).stem or None
 
 
 class FileMetadata(TypedDict):
