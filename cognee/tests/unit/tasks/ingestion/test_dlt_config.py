@@ -75,6 +75,7 @@ def test_option_names_are_the_model_fields():
         "max_rows_per_table",
         "column_value_columns",
         "temporal_columns",
+        "forget_empty_source",
     }
 
 
