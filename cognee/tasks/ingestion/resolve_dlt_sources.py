@@ -40,6 +40,8 @@ from .dlt_temporal import temporal_cells
 from .dlt_utils import (
     DLT_CLEANUP_COMPLETED,
     DLT_CLEANUP_INCOMPLETE,
+    DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
+    DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
     DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
     NODE_SET_COLUMN,
     SOURCE_LABEL_ATTR,
@@ -144,10 +146,12 @@ async def resolve_dlt_sources(
     clean and no document source. Skipping it (as a background add does) loses neither data:
     the next sync deletes those rows and reads every staged row again.
 
-    A relational source whose tables loaded and hold no row is a confirmed empty
-    snapshot: its manifest is forgotten by ``orphan_cleanup``, like a document whose
-    row left its source. A source that raises while it is read fails the add before
-    anything is deleted, and one that staged no table changes nothing.
+    A relational source whose tables loaded and hold no row is forgotten by
+    ``orphan_cleanup`` only when the caller passed ``forget_empty_source`` and the load
+    read every table its manifest holds (``_kept_empty_source``); otherwise the
+    manifest is kept and the outcome says why. A source that raises while it is read
+    fails the add before anything is deleted, and one that staged no table changes
+    nothing.
     """
     # Lazy-import DLT types so the dlt package is not a hard dependency
     try:
@@ -186,6 +190,7 @@ async def resolve_dlt_sources(
     max_rows_per_table = kwargs.get("max_rows_per_table")
     column_value_columns = kwargs.get("column_value_columns")
     temporal_columns = kwargs.get("temporal_columns")
+    forget_empty_source = bool(kwargs.get("forget_empty_source"))
 
     # Normalise to list for uniform processing
     data_list = data if isinstance(data, list) else [data]
@@ -265,11 +270,12 @@ async def resolve_dlt_sources(
     # --- Relational sources: one manifest DataItem per source -----------
     expanded_items: list[DataItem] = []
     manifest_data_ids: set[UUID] = set()
-    # Sources whose tables loaded and hold no row: a confirmed empty snapshot, so the
-    # source's manifest is forgotten like any other record that left its source. A run
-    # that staged no table (an incremental source with nothing new, a source that has
-    # never loaded) is not one, and changes nothing.
-    emptied_source_names: set[str] = set()
+    # Sources whose tables loaded and hold no row. A run that staged no table (an
+    # incremental source with nothing new, a source that has never loaded) is not one,
+    # and changes nothing. The manifests to forget, by id, with the content hash each
+    # had when its source was read empty; and why the others are kept.
+    emptied_manifests: dict[UUID, str] = {}
+    kept_empty_outcomes: list[str] = []
     for dlt_item in relational_items:
         rows = await ingest_dlt_source(
             dlt_item,
@@ -281,7 +287,15 @@ async def resolve_dlt_sources(
         )
         source_name = getattr(dlt_item, "name", None) or dataset_name
         if not rows and rows.loaded_tables:
-            emptied_source_names.add(source_name)
+            if write_disposition != "append":
+                # A source the dataset holds no manifest for owes nothing.
+                stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
+                if stored is not None:
+                    kept = _kept_empty_source(stored, rows.loaded_tables, forget_empty_source)
+                    if kept is None:
+                        emptied_manifests[stored.id] = stored.content_hash
+                    else:
+                        kept_empty_outcomes.append(kept)
             continue
         item = await _build_source_manifest_item(
             rows,
@@ -333,23 +347,25 @@ async def resolve_dlt_sources(
     # Each document source's loads are recorded last, once its rows are committed and
     # its stale documents handled: a failed add leaves them to be read again
     # (_settle_document_syncs).
-    do_manifest_cleanup = write_disposition != "append" and bool(
-        manifest_data_ids or emptied_source_names
-    )
+    do_manifest_cleanup = write_disposition != "append" and bool(manifest_data_ids)
     do_document_cleanup = bool(document_syncs)
 
     orphan_cleanup: Callable[[], Any] | None = None
-    if do_manifest_cleanup or do_document_cleanup:
+    if do_manifest_cleanup or do_document_cleanup or emptied_manifests or kept_empty_outcomes:
 
         async def _after_commit() -> str:
-            outcomes = [DLT_CLEANUP_COMPLETED]
+            outcomes = [DLT_CLEANUP_COMPLETED, *kept_empty_outcomes]
+            if emptied_manifests:
+                outcomes.append(
+                    await _forget_emptied_sources(emptied_manifests, dataset_name, user, dataset_id)
+                )
             if do_manifest_cleanup:
                 outcomes.append(
                     await _delete_dlt_orphans(
                         dataset_name,
                         user,
                         manifest_data_ids,
-                        manifest_source_names=ingested_source_names | emptied_source_names,
+                        manifest_source_names=ingested_source_names,
                         dataset_id=dataset_id,
                     )
                 )
@@ -415,6 +431,66 @@ def _log_structured_inputs_without_dlt(data_list: list) -> None:
             csv_paths,
             connection_strings,
             csv_uploads,
+        )
+
+
+async def _stored_manifest(source_name: str, dataset_name: str, user: User, dataset_id: UUID):
+    """The manifest record the dataset holds for a table source, or None."""
+    from cognee.modules.data.methods.get_dataset_data_by_ids import get_dataset_data_by_ids
+
+    manifest_id = await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user)
+    for record in await get_dataset_data_by_ids(dataset_id, [manifest_id]):
+        scope = _metadata_scope(record.system_metadata)
+        if scope is not None and scope[0] == "dlt_source":
+            return record
+    return None
+
+
+def _kept_empty_source(stored, loaded_tables: frozenset[str], forget: bool) -> str | None:
+    """Why the manifest ``stored`` of a source that loaded empty is kept, as a
+    ``DLT_CLEANUP_*`` outcome; None when it is to be forgotten.
+
+    Zero rows prove nothing about a table the load did not read, so a manifest holding
+    one is kept whole (a source loaded with some of its resources selected). An empty
+    read of every table is still what a table truncated for a reload, a wrong database
+    or a permission that hides the rows looks like, so the caller says it is real
+    (``forget_empty_source``).
+    """
+    if not set(stored.system_metadata["tables"]) <= loaded_tables:
+        return DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
+    if not forget:
+        return DLT_CLEANUP_SKIPPED_EMPTY_SOURCE
+    return None
+
+
+async def _forget_emptied_sources(
+    emptied: dict[UUID, str], dataset_name: str, user: User, dataset_id: UUID
+) -> str:
+    """Forget the manifests of sources that loaded empty, each only while it still has the
+    content hash it had when its source was read. Returns the outcome
+    (``_delete_dlt_orphans``).
+
+    Checked under the dataset lock: a sync that refilled the source since stored another
+    manifest under the same id, which is not this load's to delete.
+    """
+    from cognee.infrastructure.locks import dataset_lock
+    from cognee.modules.data.methods.get_dataset_data_by_ids import get_dataset_data_by_ids
+
+    async with dataset_lock(dataset_id):
+        unchanged = {
+            record.id
+            for record in await get_dataset_data_by_ids(dataset_id, list(emptied))
+            if record.content_hash == emptied[record.id]
+        }
+        if not unchanged:
+            return DLT_CLEANUP_COMPLETED
+        return await _delete_dlt_orphans(
+            dataset_name,
+            user,
+            set(),
+            sources=("dlt_source",),
+            dataset_id=dataset_id,
+            candidate_ids=unchanged,
         )
 
 

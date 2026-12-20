@@ -177,9 +177,18 @@ DLT_CLEANUP_SKIPPED_RUN_NOT_COMPLETED = "skipped_run_not_completed"
 DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION = "skipped_no_delete_permission"
 # Some records could not be deleted (logged with their ids): the next sync retries them.
 DLT_CLEANUP_INCOMPLETE = "incomplete"
+# A table source loaded empty and its record is kept, since nothing tells a source that
+# lost its rows from one read at the wrong moment or from the wrong place: sync again
+# with ``forget_empty_source`` (``dlt_config``) to forget it.
+DLT_CLEANUP_SKIPPED_EMPTY_SOURCE = "skipped_empty_source"
+# The tables read are empty, but the source's record holds tables this load did not read,
+# so the record is kept whole: sync the whole source.
+DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ = "skipped_empty_partial_read"
 # Worst last: an add with several sources reports the worst outcome of any of them.
 _DLT_CLEANUP_SEVERITY = (
     DLT_CLEANUP_COMPLETED,
+    DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
+    DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
     DLT_CLEANUP_INCOMPLETE,
     DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
 )

@@ -45,7 +45,7 @@ class PipelineRunInfo(BaseModel):
     # and "data_label", so ids can be mapped back to inputs. Read ``data_ids``
     # for just the ids.
     data_ingestion_info: list | None = None
-    # Set by ``add()`` for a dlt source (a connector, a database, a CSV file): what became
+    # Set by ``add()`` for a dlt source (a connector, a database, a dlt resource): what became
     # of forgetting the records that left the source, one of the ``DLT_CLEANUP_*`` outcomes
     # (``cognee/tasks/ingestion/dlt_utils.py``). Any value but ``"completed"`` means data
     # removed upstream is still in the dataset. Left out of the serialized run when unset.
