@@ -356,7 +356,8 @@ async def test_health_reports_each_source_with_its_last_sync_and_issues(store):
         connection("theirs", synced_ago=timedelta(hours=1), user=TEAMMATE),
         connection("gone", status="revoked"),
         sync_run(healthy, "failed", reason="provider_error", started_ago=timedelta(days=1)),
-        sync_run(healthy, "succeeded", dataset_id=DATASET),
+        # Ended before the stamp of 2 hours ago, so the stamp is the last sync.
+        sync_run(healthy, "succeeded", dataset_id=DATASET, started_ago=timedelta(hours=3)),
         sync_run(failing, "succeeded", started_ago=timedelta(days=3)),
         sync_run(failing, "failed", reason="rate_limited", dataset_id=OTHER_DATASET),
     )
@@ -430,6 +431,32 @@ async def test_health_calls_a_source_stale_only_when_given_an_age(store):
         "recent": [],
     }
     assert bounded["status"] == "degraded"
+
+
+async def test_a_succeeded_sync_run_is_a_last_sync_for_a_connection_with_no_stamp(store):
+    """Slack's sync writes its runs and never stamps the connection row."""
+    unstamped = connection("slack")
+    await store(unstamped, sync_run(unstamped, "succeeded", started_ago=timedelta(hours=2)))
+
+    health = await memory_health_mod.get_memory_health(
+        ME, SINCE, UNTIL, stale_after=timedelta(days=1)
+    )
+
+    (source,) = health["sources"]
+    assert source["issues"] == []
+    assert source["seconds_since_sync"] == pytest.approx(2 * 3600 - 60, abs=30)
+    assert health["status"] == "ok"
+
+
+async def test_a_sync_run_that_did_not_succeed_is_not_a_last_sync(store):
+    unstamped = connection("slack")
+    await store(unstamped, sync_run(unstamped, "failed", reason="provider_error"))
+
+    health = await memory_health_mod.get_memory_health(ME, SINCE, UNTIL)
+
+    (source,) = health["sources"]
+    assert source["last_synced_at"] is None
+    assert source["issues"] == ["never_synced", "sync_failed:provider_error"]
 
 
 async def test_health_calls_a_source_that_never_synced_stale_when_given_an_age(store):

@@ -46,8 +46,9 @@ async def get_memory_health(
     - ``checked_at``: when this was read (ISO, UTC).
     - ``sources``: every active integration connection of the caller and its
       agents, by provider then account. Each has ``connection_id``,
-      ``provider``, ``account``, ``last_synced_at``, ``seconds_since_sync``
-      (None when it never synced), ``sync_status`` (the stored ``"ok"`` /
+      ``provider``, ``account``, ``last_synced_at`` (the later of the time
+      stamped on the connection and the end of a succeeded newest sync run),
+      ``seconds_since_sync`` (None when it never synced), ``sync_status`` (the stored ``"ok"`` /
       ``"degraded"`` / None), ``latest_sync`` (None, or ``state``, ``phase``,
       ``reason``, ``started_at``, ``ended_at`` and ``dataset_id`` of its newest
       sync run) and ``issues``: ``never_synced``, ``sync_degraded``,
@@ -178,7 +179,13 @@ def _source(
     stale_after: timedelta | None,
 ) -> dict:
     """One connection's freshness, and what is wrong with it."""
-    last_synced_at = _in_utc(credential.last_synced_at)
+    # Two records say when a connection synced: the stamp on its row, which only
+    # the shared ingestion path writes, and its sync runs, which every connector
+    # writes. The later of the stamp and a succeeded newest run is the last sync.
+    synced = [_in_utc(credential.last_synced_at)]
+    if latest_sync is not None and latest_sync.state == "succeeded":
+        synced.append(_in_utc(latest_sync.ended_at))
+    last_synced_at = max((moment for moment in synced if moment), default=None)
     age = checked_at - last_synced_at if last_synced_at else None
 
     issues = []
