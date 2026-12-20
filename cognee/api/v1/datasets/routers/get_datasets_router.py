@@ -86,7 +86,10 @@ class LessonsPayloadDTO(InDTO):
         examples=[None],
         description=(
             "Path of the project's checkout folder on the server. When enola can read "
-            "it, each lesson of the project says whether the code it names changed."
+            "it, each lesson of the project says whether the code it names changed. "
+            "When the server may read it, a lesson that only repeats the checkout's "
+            "instruction files (`CLAUDE.md`, `AGENTS.md` and what they import) word "
+            "for word is left out, before `limit`."
         ),
     )
     git_branch: str | None = Field(
@@ -95,7 +98,11 @@ class LessonsPayloadDTO(InDTO):
         description="Return only the to-do items of this git branch. Omit for all of them.",
     )
     include_failed: bool = Field(
-        default=False, description="Also return the lessons that failed the quality gate."
+        default=False,
+        description=(
+            "Also return the lessons that failed the quality gate, and those that "
+            "repeat the checkout's instruction files."
+        ),
     )
     projects: Literal["all", "own", "others"] = Field(
         default="all",
@@ -1059,7 +1066,8 @@ def get_datasets_router() -> APIRouter:
           each with its `distance`. Without it the project's lessons come back most
           used first.
         - **checkout** (Optional[str]): Path of the project's checkout folder on the
-          server, for the stamp status.
+          server, for the stamp status. A lesson that repeats the checkout's
+          instruction files word for word is then left out, before `limit`.
         - **gitBranch** (Optional[str]): Return only the to-do items of this branch.
         - **includeFailed** (bool): Also return lessons that failed the quality gate.
         - **projects** (str): With a query, read the lessons of every project (`all`,

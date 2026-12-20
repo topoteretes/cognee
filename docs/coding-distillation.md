@@ -385,6 +385,17 @@ project's lessons and open to-do items in one answer:
   hold without `limit`;
 - `gateStatus` is `passed`, `failed` or `unjudged`; failed lessons are left out unless
   `includeFailed`;
+- with a `checkout` the server may read (enola is not needed), a lesson whose statement
+  stands word for word, whitespace aside, in the checkout's instruction files is left out
+  before `limit` and `totalLessons`, unless `includeFailed`. The files are the root
+  `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` and the files they
+  import (`@AGENTS.md`, relative to the importing file, not in code spans or code blocks),
+  inside the checkout only. The agent is given those files anyway. Such a lesson exists
+  because a run without a checkout, such as the automatic improve after a session's
+  `remember`, stores its lessons `unjudged`: the gate's copy test never ran on them. With
+  a checkout the gate rejects it when it is distilled, and `judge_stored_lessons` fails a
+  stored one. A reworded copy is left to the gate. Without a readable checkout the server
+  has no instruction text, and the lesson is returned;
 - with a `checkout` enola can read, each lesson of the project has its `stamps` with a
   `status` each, and one `stampStatus`: `unchanged` when every stamp is, otherwise the
   status of the first stamp that is neither unchanged nor `not_checked`: `changed`, `moved`

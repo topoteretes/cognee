@@ -14,10 +14,17 @@ the words of its code, configuration and script files say which other names (a t
 a setting) the project knows. ``open_gate`` returns None when enola cannot read the
 checkout, and the caller then runs without a gate. Opening a gate reads the whole
 checkout, so one run opens it once and uses it for every lesson.
+
+One test needs neither enola nor an LLM, and the lessons request runs it on every
+answer (``lessons.read_lessons``): whether a statement stands word for word in the
+checkout's instruction files (``instruction_texts``, ``restates_instructions``). A
+lesson stored on a run without a checkout was never put through the copy test above,
+and an agent already has those files as its instructions.
 """
 
 import asyncio
 import math
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -62,6 +69,8 @@ MIN_COPY_WINDOW_WORDS = 10
 JUDGE_PROMPT_FILE = "coding/lesson_gate_judge_system.txt"
 AGENT_FILE_NAMES = ("CLAUDE.md", "AGENTS.md")
 MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdx")
+# The files a coding agent loads as its instructions from the root of a checkout.
+INSTRUCTION_FILES = ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
 
 # The hidden folders and files whose words the gate still reads: CI files and the
 # templates of the environment file. ``.env`` itself is never read.
@@ -75,6 +84,9 @@ COMMAND_FILE_NAMES = frozenset({"pyproject.toml", "package.json", "Makefile", "m
 SHELL_SUFFIXES = frozenset({".sh", ".bash", ".zsh"})
 
 _CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+# An import in an instruction file: ``@AGENTS.md``. Code blocks and code spans hold none.
+_IMPORT_RE = re.compile(r"(?:^|\s)@([^\s`]+)")
+_CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 _SENTENCE_END_RE = re.compile(r"[.!?]+[\"')\]]*\s+(?=[A-Z\"'(\[`])")
 _LABEL_RE = re.compile(r"^\s*[A-Z][A-Za-z]*:\s")
 _WORD_RE = re.compile(r"[a-z0-9_]+")
@@ -215,6 +227,41 @@ def is_copied(statement: str, index: MarkdownIndex) -> bool:
     return has_long_quote(statement, index) or (
         copy_window_score(statement, index) >= COPY_WINDOW_LIMIT
     )
+
+
+def instruction_texts(root: Path) -> list[str]:
+    """The text of the files a coding agent loads as the instructions of a checkout.
+
+    ``INSTRUCTION_FILES`` of the checkout's root and the files they import
+    (``@AGENTS.md``, also from an imported file; a relative path counts from the
+    importing file), each with its whitespace collapsed. Only files inside the
+    checkout are read, so an import or a symlink that leaves it holds nothing, and
+    neither does a file that cannot be read. Reads files: call it off the event loop.
+    """
+    root = Path(os.path.realpath(root))
+    waiting = [root / name for name in INSTRUCTION_FILES]
+    seen: set[Path] = set()
+    texts: list[str] = []
+    while waiting:
+        path = Path(os.path.realpath(waiting.pop()))
+        if path in seen or not path.is_relative_to(root):
+            continue
+        seen.add(path)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        texts.append(" ".join(text.split()))
+        for target in _IMPORT_RE.findall(_CODE_RE.sub(" ", text)):
+            waiting.append(path.parent / target.rstrip(".,;:!?)"))
+    return texts
+
+
+def restates_instructions(statement: str, texts: list[str]) -> bool:
+    """Whether one of the instruction texts (``instruction_texts``) holds the
+    statement word for word, whitespace aside."""
+    statement = " ".join(statement.split())
+    return bool(statement) and any(statement in text for text in texts)
 
 
 @dataclass(frozen=True, slots=True)
