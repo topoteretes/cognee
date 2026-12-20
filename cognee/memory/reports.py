@@ -15,7 +15,7 @@ Under ``cognee.serve()`` each call is answered by the remote instance.
 """
 
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 from uuid import UUID
 
 from cognee.modules.operations.memory_reports import MemoryReport, memory_report, report_window
@@ -45,13 +45,14 @@ async def _report(
 
     if user is None:
         user = await get_default_user()
-    dataset_id = None
+    dataset_id: UUID | None = None
     if dataset is not None:
         # A name resolves among the caller's own datasets; one that is missing
         # or unreadable raises instead of reporting on everything.
-        (found,) = await get_authorized_existing_datasets([dataset], "read", user, strict=True)
-        dataset_id = found.id
-    return await memory_report(report, user.id, since, until, dataset_id, stale_after)
+        named = cast("list[str] | list[UUID]", [dataset])
+        (found,) = await get_authorized_existing_datasets(named, "read", user, strict=True)
+        dataset_id = cast(UUID, found.id)
+    return await memory_report(report, cast(UUID, user.id), since, until, dataset_id, stale_after)
 
 
 async def usage(

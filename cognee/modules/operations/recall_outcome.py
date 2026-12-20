@@ -43,6 +43,8 @@ _MARKER_SOURCE = "system"
 # Recall's graph lane: its entries count as found only when a dataset's
 # retrieval was not empty, since a completion is written either way.
 _GRAPH_SOURCE = "graph"
+# An entry that names no source: counted as found, under this name.
+_UNNAMED_SOURCE = "unknown"
 
 
 def _recorded_operation() -> OperationContext | None:
@@ -102,11 +104,14 @@ def note_recall_entries(entries: Iterable[Any]) -> None:
     operation = _recorded_operation()
     if operation is None:
         return
-    entries = list(entries)
-    markers = [entry for entry in entries if entry.source == _MARKER_SOURCE]
-    sources = Counter(entry.source for entry in entries if entry.source != _MARKER_SOURCE)
+    # Read with getattr: a note is a record of the recall and must not fail it,
+    # whatever a source hands back as an entry.
+    named = [(getattr(entry, "source", _UNNAMED_SOURCE), entry) for entry in entries]
+    markers = [entry for source, entry in named if source == _MARKER_SOURCE]
+    sources = Counter(source for source, _ in named if source != _MARKER_SOURCE)
     previous = (operation.run_info or {}).get(RECALL_OUTCOME_KEY, {})
     found_outside_graph = sum(count for source, count in sources.items() if source != _GRAPH_SOURCE)
     hit = found_outside_graph > 0 or previous.get("datasets_answered", 0) > 0
-    miss_cause = None if hit else (markers[0].status if markers else MISS_NO_MATCH)
+    marker_status = getattr(markers[0], "status", None) if markers else None
+    miss_cause = None if hit else (marker_status or MISS_NO_MATCH)
     _note(operation, sources=dict(sources), hit=hit, miss_cause=miss_cause)

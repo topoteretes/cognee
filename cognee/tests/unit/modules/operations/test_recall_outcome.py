@@ -132,6 +132,14 @@ def test_widening_is_kept_with_what_is_noted_after_it(operation):
     assert outcome_of(context)["datasets_answered"] == 1
 
 
+def test_an_entry_that_names_no_source_is_counted_and_never_fails_the_recall(operation):
+    context = operation("recall")
+
+    note_recall_entries([SimpleNamespace(text="from the session")])
+
+    assert outcome_of(context) == {"sources": {"unknown": 1}, "hit": True, "miss_cause": None}
+
+
 @pytest.mark.parametrize("name", [None, "improve", "remember"])
 def test_nothing_is_recorded_outside_a_recall_or_search(operation, name):
     context = operation(name) if name else None
