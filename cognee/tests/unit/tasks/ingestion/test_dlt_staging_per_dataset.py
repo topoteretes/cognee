@@ -16,6 +16,7 @@ import pytest
 from cognee.tasks.ingestion.dlt_utils import (
     DOCUMENT_SOURCE_ATTR,
     PIPELINE_SCOPE_ATTR,
+    SOURCE_NAME_ATTR,
     UNSCOPED_PIPELINE_NAME,
     pipeline_name_for_scope,
     pipeline_name_for_source,
@@ -139,6 +140,28 @@ async def test_a_csv_or_database_load_never_waits_for_another_datasets(
 
     assert not list(tmp_path.glob(f"dlt_database_{ALICE.hex}*"))
     assert not (pipelines / alices).exists()
+
+
+def test_two_databases_of_one_dataset_have_a_pipeline_each():
+    """dlt names every database source ``sql_database``. Scoped by that name, two databases
+    of one dataset shared a pipeline and with it a cursor, so one was read from the other's
+    position. The pipeline follows the name the manifest is stored under."""
+
+    def database(name):
+        source = _customers([])
+        setattr(source, SOURCE_NAME_ATTR, name)
+        return source
+
+    first = pipeline_name_for_source(database("sql_database_0123456789abcdef"), ALICE)
+    second = pipeline_name_for_source(database("sql_database_fedcba9876543210"), ALICE)
+
+    assert first != second
+    assert first == pipeline_name_for_source(database("sql_database_0123456789abcdef"), ALICE)
+    assert first == pipeline_name_for_scope("source:sql_database_0123456789abcdef", ALICE)
+    # A source without a name of its own keeps the pipeline of its dlt name.
+    assert pipeline_name_for_source(_customers([]), ALICE) == pipeline_name_for_scope(
+        "source:customers", ALICE
+    )
 
 
 @pytest.mark.asyncio

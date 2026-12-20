@@ -238,13 +238,14 @@ async def test_another_selection_of_cells_replaces_the_rows_it_changes(embedded,
     before = await _rows()
     embedded.clear()
 
-    await source.sync(row_text_columns={"orders": ["status"], "*": ["*"]})
+    # No cell of an order is a value node any more; a customer's are as they were.
+    await source.sync(column_value_columns={"orders": [], "*": ["*"]})
 
     assert await _rows() == before
     assert sorted(_row_texts(embedded)) == [
-        "Table: orders\nRow Data:\n  status: closed",
-        "Table: orders\nRow Data:\n  status: open",
-        "Table: orders\nRow Data:\n  status: open",
+        "Table: orders\nRow Data:\n  id: 10\n  customer_id: 1\n  status: open",
+        "Table: orders\nRow Data:\n  id: 11\n  customer_id: 1\n  status: closed",
+        "Table: orders\nRow Data:\n  id: 12\n  customer_id: 2\n  status: open",
     ]
 
 
