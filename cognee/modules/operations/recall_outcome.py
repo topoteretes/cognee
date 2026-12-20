@@ -86,6 +86,20 @@ def _note(operation: OperationContext, **facts: Any) -> dict:
 
 
 @_never_fails_the_call
+def note_searched_datasets(dataset_ids: Iterable[UUID] | None) -> None:
+    """Bind the recall to its dataset when it was asked to search exactly one.
+
+    The same rule ``search`` follows, so usage and coverage for one dataset count
+    the recalls that named it. A recall over several datasets, or over every
+    readable one, stays without a dataset.
+    """
+    operation = _recorded_operation()
+    searched = list(dataset_ids or ())
+    if operation is not None and len(searched) == 1:
+        operation.set_dataset(searched[0])
+
+
+@_never_fails_the_call
 def note_dataset_routing_widened() -> None:
     """Record that the search went past the datasets routing picked."""
     operation = _recorded_operation()

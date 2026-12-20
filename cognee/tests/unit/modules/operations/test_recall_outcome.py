@@ -25,6 +25,7 @@ from cognee.modules.operations.recall_outcome import (
     note_dataset_routing_widened,
     note_recall_entries,
     note_search_results,
+    note_searched_datasets,
 )
 from cognee.modules.search.models.Query import Query
 
@@ -138,6 +139,24 @@ def test_an_entry_that_names_no_source_is_counted_and_never_fails_the_recall(ope
     note_recall_entries([SimpleNamespace(text="from the session")])
 
     assert outcome_of(context) == {"sources": {"unknown": 1}, "hit": True, "miss_cause": None}
+
+
+def test_a_recall_over_exactly_one_dataset_is_bound_to_it(operation):
+    context = operation("recall")
+    dataset_id = uuid4()
+
+    note_searched_datasets([dataset_id])
+
+    assert context.dataset_id == dataset_id
+
+
+@pytest.mark.parametrize("dataset_ids", [None, [], [uuid4(), uuid4()]])
+def test_a_recall_over_no_single_dataset_stays_without_one(operation, dataset_ids):
+    context = operation("recall")
+
+    note_searched_datasets(dataset_ids)
+
+    assert context.dataset_id is None
 
 
 def test_an_entry_whose_source_is_none_is_counted_as_unknown(operation):

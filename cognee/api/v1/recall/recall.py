@@ -30,7 +30,11 @@ from cognee.modules.observability import (
     new_span,
 )
 from cognee.modules.operations import get_current_operation, record_operation
-from cognee.modules.operations.recall_outcome import note_recall_entries, note_search_results
+from cognee.modules.operations.recall_outcome import (
+    note_recall_entries,
+    note_search_results,
+    note_searched_datasets,
+)
 from cognee.modules.recall.methods.graph_warmup import (
     STATE_BUILD_FAILED,
     STATE_EMPTY,
@@ -1128,6 +1132,7 @@ async def recall(
                     ]
                     if not search_dataset_ids:
                         raise DatasetNotFoundError(message="No datasets found.")
+                note_searched_datasets(search_dataset_ids)
 
                 from cognee.modules.recall.config import get_recall_config
 
@@ -1485,6 +1490,7 @@ async def recall(
                     ]
                     if not search_dataset_ids:
                         raise DatasetNotFoundError(message="No datasets found.")
+                note_searched_datasets(search_dataset_ids)
 
                 try:
                     code_results = await authorized_search(
