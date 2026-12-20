@@ -1,8 +1,63 @@
+import importlib
 import os
+import shutil
+import tempfile
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+
+CACHED_CONFIGS = [
+    ("cognee.base_config", "get_base_config"),
+    ("cognee.infrastructure.databases.relational.config", "get_relational_config"),
+    ("cognee.infrastructure.databases.relational.get_relational_engine", "get_relational_engine"),
+    ("cognee.infrastructure.databases.graph.config", "get_graph_config"),
+    ("cognee.infrastructure.databases.vector.config", "get_vectordb_config"),
+    ("cognee.infrastructure.databases.cache.config", "get_cache_config"),
+    ("cognee.infrastructure.databases.cache.get_cache_engine", "create_cache_engine"),
+    ("cognee.infrastructure.databases.vector.embeddings.config", "get_embedding_config"),
+    (
+        "cognee.infrastructure.databases.vector.embeddings.get_embedding_engine",
+        "create_embedding_engine",
+    ),
+    ("cognee.infrastructure.llm.config", "get_llm_config"),
+]
+
+
+def _clear_config_caches():
+    for module_name, factory_name in CACHED_CONFIGS:
+        try:
+            getattr(importlib.import_module(module_name), factory_name).cache_clear()
+        except (ImportError, AttributeError):
+            pass
+
+
+@pytest.fixture(scope="module")
+def local_env():
+    """The default local stack (sqlite, lancedb, kuzu) in a directory of its own, with
+    mock embeddings and access control off, for the tests of one module. No API keys."""
+    root = Path(tempfile.mkdtemp(prefix="cognee_local_env_test_"))
+    import cognee  # (cognee's import runs load_dotenv(override=True))
+
+    mp = pytest.MonkeyPatch()
+    for key, value in {
+        "DB_PROVIDER": "sqlite",
+        "VECTOR_DB_PROVIDER": "lancedb",
+        "GRAPH_DATABASE_PROVIDER": "kuzu",
+        "CACHE_BACKEND": "sqlite",
+        "MOCK_EMBEDDING": "true",
+        "TELEMETRY_DISABLED": "1",
+        "DATA_ROOT_DIRECTORY": str(root / "data"),
+        "SYSTEM_ROOT_DIRECTORY": str(root / "system"),
+        "ENABLE_BACKEND_ACCESS_CONTROL": "false",
+    }.items():
+        mp.setenv(key, value)
+    _clear_config_caches()
+    yield root
+    mp.undo()
+    _clear_config_caches()
+    shutil.rmtree(root, ignore_errors=True)
 
 
 async def _run_admin(url: str, statement: str) -> None:

@@ -247,6 +247,8 @@ class HybridRetriever(BaseRetriever):
         entity_hits = pin_grounded_entities(entity_hits, concepts)
         from cognee.modules.retrieval.utils.resolved_context import (
             apply_entity_resolutions,
+            attach_fact_explanations,
+            read_user_explanations,
             read_user_resolutions,
         )
 
@@ -274,7 +276,11 @@ class HybridRetriever(BaseRetriever):
         )
         apply_entity_resolutions(entities, resolutions)
         return entities, FactCandidates(
-            facts=fact_candidates(fact_bullets),
+            facts=fact_candidates(
+                attach_fact_explanations(
+                    fact_bullets, await read_user_explanations(self._unified_engine.graph)
+                )
+            ),
             facts_top_k=self.facts_top_k,
         )
 
@@ -406,7 +412,7 @@ class HybridRetriever(BaseRetriever):
         so a caller acting on a reference (e.g. forgetting its data_id) acts on
         the source of the answer. Reads the chunks append_references stored for
         the answer just generated, so it must run after that answer; with no
-        answer (only_context, an empty context, an acknowledged turn) it is [].
+        answer (only_context, an empty context) it is [].
         """
         return chunk_context_evidence(
             self._cited_chunks, dataset_id=dataset_id, role="supports_assertion"

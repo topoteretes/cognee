@@ -413,13 +413,15 @@ class SQLAlchemyAdapter:
             original_data_location = data_entity.original_data_location
 
             await session.execute(delete(Data).where(Data.id == data_id))
+            # Edge-evidence rows have no foreign key to Data, so they go in the same
+            # transaction: a failed sweep rolls the Data delete back and the delete
+            # can be retried, instead of leaving rows a later review would cite.
+            from cognee.modules.provenance.edge_evidence.cleanup import (
+                evidence_delete_statement,
+            )
+
+            await session.execute(evidence_delete_statement(dataset_id, data_id))
             await session.commit()
-
-        # Edge-evidence rows have no foreign key to Data (graph deletion must
-        # never depend on the sidecar), so they are swept here explicitly.
-        from cognee.modules.provenance.edge_evidence.cleanup import delete_edge_evidence
-
-        await delete_edge_evidence(dataset_id, data_id)
 
         # Storage cleanup runs after the commit so the reference count reflects
         # the deletion. Both the derived text (raw_data_location) and the

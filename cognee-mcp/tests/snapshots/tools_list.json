@@ -1,0 +1,1438 @@
+{
+  "all": [
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "session"
+          ]
+        }
+      },
+      "description": "Rate one answer in a session (feedback: a score and a comment) so improve can learn from it.\n\nUse it when the user says an answer was right or wrong, or rates it.\nBoth are stored on the turn; rating it again replaces both. improve reads\nthe comment when it distills lessons from the session, so always say in\nit which part was right or wrong. The score moves graph weights only for\nanswers recall generated in the session (they record the graph elements\nthey used), and those weights change ranking only when the server sets\nDEFAULT_FEEDBACK_INFLUENCE above 0.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Which part of the answer was right or wrong, in a sentence."
+          },
+          "qa_id": {
+            "description": "The answer's qa_id, from remember_turn's reply or from get_session.",
+            "type": "string"
+          },
+          "score": {
+            "description": "1 (worst) to 5 (best). A thumbs up is 5, a thumbs down 1.",
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "session_id": {
+            "description": "The session the answer belongs to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "qa_id",
+          "score"
+        ],
+        "type": "object"
+      },
+      "name": "add_feedback",
+      "title": "Add Feedback"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default"
+          ]
+        }
+      },
+      "description": "Search Cognee's indexed code graph with a structured operation.\n\nThis tool is for source-code structure, symbols, call/dependency paths,\nimpact, architecture, and index changes. It does not search conversational\nmemory. Choose an operation and pass its operation-specific fields in\n``arguments``. For example, use operation=\"query_facts\" with\narguments={\"kinds\": [\"module\", \"symbol\"], \"limit\": 100}, or\noperation=\"impact_analysis\" with arguments={\"targets\": [\"UserService\"]}.\nIf an \"explore\" name matches several nodes, the result lists them as\ncandidates (id, name, kind, file, repo; the 10 most referenced, or every\none with \"all_candidates\": true); call again with\noperation=\"explore\" and arguments={\"id\": <the id you meant>}.\nFor a question in plain words (\"how does checkout work?\"), use\noperation=\"ask\" with the question as ``query``: it returns matching\nsymbols, entry-point flows, their neighbourhood and file:line citations.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Operation-specific structured arguments. Do not include an \"operation\"\nkey here; select it with the operation parameter."
+          },
+          "dataset_ids": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
+          },
+          "operation": {
+            "description": "Code-graph operation: query_facts, explore, traverse, find_path,\nimpact_analysis, insights, architecture, delta, capabilities, search,\nneighbors, subgraph, flows, hubs, or ask.",
+            "enum": [
+              "query_facts",
+              "explore",
+              "traverse",
+              "find_path",
+              "impact_analysis",
+              "insights",
+              "architecture",
+              "delta",
+              "capabilities",
+              "search",
+              "neighbors",
+              "subgraph",
+              "flows",
+              "hubs",
+              "ask"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "default": "",
+            "description": "Optional seed text, used by explore when no explicit seed is supplied\nin arguments, and the text or question for search and ask.",
+            "type": "string"
+          },
+          "top_k": {
+            "default": 15,
+            "description": "Maximum number of results to return (default: 15).",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation"
+        ],
+        "type": "object"
+      },
+      "name": "code_search",
+      "title": "Code Search"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "status"
+          ]
+        }
+      },
+      "description": "Check the progress of background ingestion started by remember(background=True). Reports active and completed pipeline jobs, including failures. Pass the same dataset_id as remember. Omit only for default memory.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "pipelines": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "type": "object"
+      },
+      "name": "cognify_status",
+      "title": "Cognify Status"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "datasets"
+          ]
+        }
+      },
+      "description": "Create an empty dataset you own, only when the user requests a new one.\n\nPass a new name without spaces or dots. Existing datasets, including\nshared ones, use the UUID from list_datasets. Never create a copy to\nwork around missing permissions. Use the returned dataset_id for writes.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "create_dataset",
+      "title": "Create Dataset"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "session"
+          ]
+        }
+      },
+      "description": "Start a new memory session for this conversation and return its session_id.\n\nA session is Cognee's short-term memory of one conversation (chat), the\nsame memory the Cognee Claude Code plugin keeps for every coding session.\nUse the returned session_id for the rest of the conversation:\n\n- remember_turn(session_id, question, answer) after each answer worth\n  keeping, to store the turn;\n- add_feedback(session_id, qa_id, score, comment) when the user says an\n  answer was right or wrong;\n- improve(session_ids=session_id, run_in_background=True) every few turns\n  and when the conversation ends, to turn the session into permanent\n  graph memory.\n\nFor knowledge lookups call recall(query) without session_id: the\nconversation is already in your context, and a recall with a session_id\nanswers from the session's own turns first and stores its lookup in the\nsession as a turn.\n\nNothing is stored yet: Cognee creates the session with its first stored\nturn, in that turn's dataset. To continue one of your earlier\nconversations, reuse its session_id instead (find it with list_sessions).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "create_session",
+      "title": "Create Session"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "memory"
+          ]
+        }
+      },
+      "description": "Delete data from memory.\n\nCan target a single data item, a specific dataset by UUID,\neverything the user owns, or one session. Removes data from the\nrelational DB, graph DB, and vector DB.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clean_history": {
+            "default": false,
+            "description": "If true, also delete the user's own search and recall history (in\nevery dataset) before the data is deleted; alone, with no target,\ndelete only the history. Default false: forgetting one item keeps the\nhistory; forgetting a dataset or everything purges that data's\nhistory regardless.",
+            "type": "boolean"
+          },
+          "data_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "UUID of a single data item to delete. Pair it with dataset_id.\nUse recall with include_references=true to find both IDs."
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "everything": {
+            "default": false,
+            "description": "If true, delete ALL data across all datasets.",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Delete this one of your sessions (see list_sessions): its stored\nturns, tool calls and session context. Pass it alone. Lessons improve\nalready made from the session stay in the graph; forget those by\ndata_id."
+          }
+        },
+        "type": "object"
+      },
+      "name": "forget",
+      "title": "Forget"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "session"
+          ]
+        }
+      },
+      "description": "Read one memory session (one conversation): its latest turns, status and dataset.\n\nShow the question/answer turns stored in the session, newest last, and its\nlatest tool calls, each turn with the qa_id add_feedback takes and any\nrating it already has. Use it to pick up an earlier conversation or to look\nup a qa_id. A session of another user or agent is marked read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "last_n": {
+            "default": 10,
+            "description": "How many of the latest turns to show, 1-20 (default 10).",
+            "type": "integer"
+          },
+          "session_id": {
+            "description": "The session to read, e.g. from create_session or list_sessions.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_session",
+      "title": "Get Session"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "improve",
+            "session"
+          ]
+        }
+      },
+      "description": "Run the self-improvement loop over a dataset and report what each stage did.\n\nCall it with session_ids=<session_id> every few stored turns and when a\nconversation ends, to turn the session into permanent graph memory: its\nQ&A turns, and lessons distilled from it and from the feedback comments\nadd_feedback stored. The Cognee Claude Code plugin runs the same call for\nevery coding session. It makes LLM calls, so pass run_in_background=True\nand do not run it after every turn. Without a dataset, sessions are\nimproved in the dataset they belong to.\n\nTen stages run in a fixed order; each first declines work it cannot do\nunder the current settings (no LLM calls) and only then runs:\n1. feedback_weights        - scored session answers move graph weights\n2. persist_session_qa      - session Q&A is cognified into the graph\n3. persist_agent_traces    - tool-call trace feedback is cognified\n4. extract_agent_context   - pending traces become agent-profile lessons\n5. distill_sessions        - gated guidance becomes entity-anchored lessons\n6. update_user_preferences - ratings fold into preference weights\n7. build_truth_subspace    - opt-in (build_truth_subspace=True)\n8. judge_stored_lessons    - coding distillation with a checkout; this tool passes none,\n                             so the stage is skipped with `no_checkout`\n9. review_conflicts        - on unless IMPROVE_REVIEW_CONFLICTS=false; needs an LLM\n10. global_context_index   - on unless IMPROVE_GLOBAL_CONTEXT_INDEX=false\n\nStages 1-8 need session_ids and are skipped with `no_session_ids`\notherwise. The reply lists every stage with its status (completed,\nalready_completed, skipped, errored) and the skip reason.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "build_global_context_index": {
+            "default": false,
+            "description": "Also build the global context index.",
+            "type": "boolean"
+          },
+          "build_truth_subspace": {
+            "default": false,
+            "description": "Also build the truth subspace from the sessions' distilled learnings\n(needs session_ids and a graph backend with truth state).",
+            "type": "boolean"
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "run_in_background": {
+            "default": false,
+            "description": "Return at once while the stages go on, for a dataset whose improve\noutlasts a tool call. The reply then lists no stages, and their\noutcome is only logged. No tool reports it. In direct mode the run\nends with the MCP server.",
+            "type": "boolean"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Comma-separated session IDs to bridge into the permanent graph."
+          }
+        },
+        "type": "object"
+      },
+      "name": "improve",
+      "title": "Improve"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "datasets",
+            "default"
+          ]
+        }
+      },
+      "description": "List the datasets I have access to, including names, UUIDs and ownership.\n\nUse the matching UUID for both owned and shared datasets. Ask which\none if the name is ambiguous. Read access alone does not grant write\naccess. Pass dataset_ids to recall or code_search and dataset_id to\nremember, remember_turn, cognify_status, improve or forget. If\ncreate_dataset is unlisted, find it with search_tools and use call_tool.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_datasets",
+      "title": "List Datasets"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "session"
+          ]
+        }
+      },
+      "description": "List your memory sessions (past conversations, chats), most recently active first.\n\nEach session is one conversation or coding session a client stored turns\nin, listed with its status, dataset and last activity: your chat history.\nSessions of your agents (such as the Cognee Claude Code plugin's) and of\ndatasets shared with you are listed too, marked read-only: they can be\nread with get_session but not continued, rated or deleted from here. Use\nit to find one of your past conversations to continue (pass its\nsession_id to remember_turn), to read one with get_session, to improve\none, or to delete one with forget(session_id=...).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 20,
+            "description": "Sessions per page, 1-100 (default 20).",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Sessions to skip, to read the next page.",
+            "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "running",
+                  "completed",
+                  "failed",
+                  "abandoned"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Only running, completed, failed or abandoned sessions. \"abandoned\" is a\nrunning session idle for over 30 minutes."
+          },
+          "time_range": {
+            "default": "7d",
+            "description": "Sessions active in the last 24h (day), 7d (week, the default), 30d\n(month), or all.",
+            "enum": [
+              "24h",
+              "7d",
+              "30d",
+              "all"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_sessions",
+      "title": "List Sessions"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "memory"
+          ]
+        }
+      },
+      "description": "Search memory with auto-routing and session awareness.\n\nWhen a dataset is mentioned, find its UUID with list_datasets and\npass dataset_ids. Ask which dataset if ambiguous. Never widen a failed\nsearch by dropping the filter. For unlisted tools, use search_tools\nthen call_tool.\n\nWhen session_id is provided without a dataset filter or search_type,\nsearches session cache first by keyword matching. Falls through\nto the permanent knowledge graph if no session results match.\n\nAuto-routing picks the best search strategy when search_type\nis not specified.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "code_query": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "'code' scope only: structured operation and arguments for the\ndeterministic code-graph query, e.g. {\"operation\": \"query_facts\",\n\"property\": \"language\", \"limit\": 500}. Supported operations:\nquery_facts, explore, traverse, find_path, impact_analysis, insights,\narchitecture, delta, capabilities, search, neighbors, subgraph, flows,\nhubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the\nquery text. If an 'explore' name matches several nodes, the result\nlists them as candidates (id, name, kind, file, repo; the 10 most\nreferenced, or every one with \"all_candidates\": true); call again with\n{\"operation\": \"explore\", \"id\": <the id you meant>}. Most operations take exact node names/IDs or structured\nfilters; search and ask take natural-language text."
+          },
+          "dataset_ids": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
+          },
+          "include_references": {
+            "default": false,
+            "description": "Show the ids `forget` needs to delete one stored item. Use it when\nasked to forget something specific, then pass a data_id together\nwith its dataset_id to `forget`.\nEach hit backed by stored data gets\n`refs: data_id=..., dataset_id=..., document=...` lines, at most 5 per\nhit, best match first. A chunk hit lists the one item its text came\nfrom, and the default answer the items its `Evidence:` block cites. A\nRAG or graph-completion answer lists every item in its context, and so\ndoes the default answer when it falls back to graph completion (e.g.\nno chunk index yet). To find one fact, prefer CHUNKS. Session hits\nare not stored data and get no refs. With backend\naccess control off, ids are only shown when recall is scoped to a\nsingle dataset.",
+            "type": "boolean"
+          },
+          "only_context": {
+            "default": false,
+            "description": "Return the context a completion search type retrieved instead of the\nanswer written from it. Set search_type with it, since auto-routing\nmay pick a type with a different context.",
+            "type": "boolean"
+          },
+          "query": {
+            "description": "Natural language query to search for.",
+            "type": "string"
+          },
+          "retriever_specific_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Options for the retriever behind search_type, as a JSON object. For\nHYBRID_COMPLETION and HYBRID_COMPLETION_DECOMPOSITION: chunks_top_k,\nentities_top_k and facts_top_k (results per search lane); for\nHYBRID_COMPLETION_DECOMPOSITION also max_subqueries and\ndecomposition_system_prompt (the prompt that plans the sub-questions).\nKeys the chosen search type does not read are ignored; known keys get\nthe same checks as POST /api/v1/recall. Merged over\nCOGNEE_MCP_RECALL_RETRIEVER_CONFIG / _FILE if configured on the server;\nkeys sent here win."
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Comma-separated memory sources to include: 'graph', 'session',\n'session_first', 'trace', 'session_context', 'tools', 'code', 'all',\n'auto'. Defaults to 'auto' (session first when session_id is set,\nelse graph). 'tools' and 'code' are explicit opt-in only. 'code' runs\na deterministic code-graph query and tags results source='code'."
+          },
+          "search_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Override auto-routing with one SearchType name. Completion types\n(answer written by an LLM): HYBRID_COMPLETION (the default when\nrouting is off), HYBRID_COMPLETION_DECOMPOSITION (hybrid search, then\nsub-questions planned from the first results and searched again; for\nquestions that ask several things or need several pages),\nGRAPH_COMPLETION, GRAPH_COMPLETION_COT,\nGRAPH_COMPLETION_CONTEXT_EXTENSION, GRAPH_COMPLETION_DECOMPOSITION,\nGRAPH_SUMMARY_COMPLETION, RAG_COMPLETION, TEMPORAL, BROAD,\nAGENTIC_COMPLETION. Retrieval-only types (no LLM):\nCHUNKS, CHUNKS_LEXICAL, SUMMARIES, SKILLS, CODE. Other: CYPHER,\nNATURAL_LANGUAGE, CODING_RULES, GRAPH_REPORT, FEELING_LUCKY.\nAn unknown name is rejected with a validation error. When omitted\nand no session_id is sent, falls back to COGNEE_MCP_RECALL_SEARCH_TYPE\nif configured on the server, else auto-routing."
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Session ID for session-first search: a stored turn that shares a word\nwith the query answers it instead of the graph, and an answer written\nby an LLM is stored in the session as a turn. For knowledge lookups\nduring a conversation, omit it. When omitted, the call runs in the\ndefault session, or in a new session of its own when\nCOGNEE_MCP_RECALL_FRESH_SESSION is set on the server."
+          },
+          "system_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Override the synthesis prompt for completion searches. When omitted,\nfalls back to COGNEE_MCP_RECALL_SYSTEM_PROMPT / _FILE if configured\non the server."
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Maximum results to return. When omitted, falls back to\nCOGNEE_MCP_RECALL_TOP_K if configured on the server, else 15."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "recall",
+      "title": "Recall"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "memory"
+          ]
+        }
+      },
+      "description": "Store data in memory.\n\nWhen a dataset is mentioned, use list_datasets and pass its UUID as\ndataset_id. If several match, ask which one. Only use create_dataset\nif the user wants a new dataset. Never retry a failed write without its ID.\n\nTwo modes depending on whether session_id is provided:\n\nWithout session_id (permanent memory): Runs the full add + cognify\npipeline to ingest data and build the knowledge graph, then the\nself-improvement loop (improve) unless self_improvement=False.\n\nWith session_id (session memory): Stores the data in the session\ncache. Direct mode may also bridge it to the graph in the background;\nAPI mode uses typed cache entries and does not bridge to the graph.\nOmit session_id when the content should be stored as permanent graph memory.\n\nPass either `data` (text) or `filename` + `content_base64` (a file\nupload, up to 10 MB), not both. File uploads are permanent-memory\nonly and don't support session_id.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "background": {
+            "default": false,
+            "description": "Queue permanent ingestion as a background task and return immediately\ninstead of waiting for the pipeline. Use when the caller has a request\ndeadline shorter than ingestion takes. Ignored with session_id, which\nis already fast. Errors surface via cognify_status, not the return\nvalue.",
+            "type": "boolean"
+          },
+          "content_base64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Base64-encoded file content to ingest. Requires filename."
+          },
+          "custom_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Custom prompt for entity extraction (permanent mode only)."
+          },
+          "data": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The text content to store. Mutually exclusive with\nfilename/content_base64."
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Original filename for a file upload. Used to derive the stored\ndocument's name. Requires content_base64."
+          },
+          "node_set": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Node-set names to file the data under, the same names recall filters\non with node_name. Permanent memory tags the ingested data. With\nsession_id the first write that carries one pins it on the session;\nlater writes must repeat it or omit it, and a different set is\nrefused, so one session never spans two node sets. improve() keeps\nthe pinned set on everything it bridges from the session into the\ngraph. Used for per-project memory."
+          },
+          "ontology_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "One or more uploaded ontology keys for extraction (permanent mode only).\nAPI mode uses ontologies uploaded by the authenticated API user. Local\nmode uses the calling user's ontology store. Omit to keep the configured\nserver ontology."
+          },
+          "self_improvement": {
+            "default": true,
+            "description": "False skips automatic improvement after permanent ingestion; add and\ncognify still run. In direct session mode, False disables the background\nsession-to-graph bridge. API session entries are cache-only regardless\nof this flag. Default True.",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Session ID. Stores in cache; direct mode may also bridge to the graph\nunless self_improvement is False."
+          }
+        },
+        "type": "object"
+      },
+      "name": "remember",
+      "title": "Remember"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "session"
+          ]
+        }
+      },
+      "description": "Store one turn of the conversation, the user's question and your answer, in a session.\n\nThis is how a session gets its content, the way the Cognee Claude Code\nplugin saves every turn: call it after each answer worth remembering.\nimprove(session_ids=...) later makes the stored turns permanent graph\nmemory. The reply carries the turn's qa_id, which add_feedback takes to\nrate the answer.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "description": "The answer you gave, in full or summarized.",
+            "type": "string"
+          },
+          "context": {
+            "default": "",
+            "description": "What the answer was based on, e.g. its sources or the memory it used.",
+            "type": "string"
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "node_set": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Node-set names to file the session's memory under, e.g. a project.\nThe first write that carries one pins it on the session; later writes\nmust repeat it or omit it. improve keeps it on what it bridges into\nthe graph."
+          },
+          "question": {
+            "description": "What the user asked, in full or summarized.",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "The conversation's session: from create_session, or one of your\nearlier sessions from list_sessions to continue it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "question",
+          "answer"
+        ],
+        "type": "object"
+      },
+      "name": "remember_turn",
+      "title": "Remember Turn"
+    }
+  ],
+  "default": [
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "description": "Call a tool by name with the given arguments.\n\nUse this to execute tools discovered via search_tools.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Arguments to pass to the tool"
+          },
+          "name": {
+            "description": "The name of the tool to call",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "call_tool",
+      "title": "Call Tool"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default"
+          ]
+        }
+      },
+      "description": "Search Cognee's indexed code graph with a structured operation.\n\nThis tool is for source-code structure, symbols, call/dependency paths,\nimpact, architecture, and index changes. It does not search conversational\nmemory. Choose an operation and pass its operation-specific fields in\n``arguments``. For example, use operation=\"query_facts\" with\narguments={\"kinds\": [\"module\", \"symbol\"], \"limit\": 100}, or\noperation=\"impact_analysis\" with arguments={\"targets\": [\"UserService\"]}.\nIf an \"explore\" name matches several nodes, the result lists them as\ncandidates (id, name, kind, file, repo; the 10 most referenced, or every\none with \"all_candidates\": true); call again with\noperation=\"explore\" and arguments={\"id\": <the id you meant>}.\nFor a question in plain words (\"how does checkout work?\"), use\noperation=\"ask\" with the question as ``query``: it returns matching\nsymbols, entry-point flows, their neighbourhood and file:line citations.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Operation-specific structured arguments. Do not include an \"operation\"\nkey here; select it with the operation parameter."
+          },
+          "dataset_ids": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
+          },
+          "operation": {
+            "description": "Code-graph operation: query_facts, explore, traverse, find_path,\nimpact_analysis, insights, architecture, delta, capabilities, search,\nneighbors, subgraph, flows, hubs, or ask.",
+            "enum": [
+              "query_facts",
+              "explore",
+              "traverse",
+              "find_path",
+              "impact_analysis",
+              "insights",
+              "architecture",
+              "delta",
+              "capabilities",
+              "search",
+              "neighbors",
+              "subgraph",
+              "flows",
+              "hubs",
+              "ask"
+            ],
+            "type": "string"
+          },
+          "query": {
+            "default": "",
+            "description": "Optional seed text, used by explore when no explicit seed is supplied\nin arguments, and the text or question for search and ask.",
+            "type": "string"
+          },
+          "top_k": {
+            "default": 15,
+            "description": "Maximum number of results to return (default: 15).",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation"
+        ],
+        "type": "object"
+      },
+      "name": "code_search",
+      "title": "Code Search"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "session"
+          ]
+        }
+      },
+      "description": "Start a new memory session for this conversation and return its session_id.\n\nA session is Cognee's short-term memory of one conversation (chat), the\nsame memory the Cognee Claude Code plugin keeps for every coding session.\nUse the returned session_id for the rest of the conversation:\n\n- remember_turn(session_id, question, answer) after each answer worth\n  keeping, to store the turn;\n- add_feedback(session_id, qa_id, score, comment) when the user says an\n  answer was right or wrong;\n- improve(session_ids=session_id, run_in_background=True) every few turns\n  and when the conversation ends, to turn the session into permanent\n  graph memory.\n\nFor knowledge lookups call recall(query) without session_id: the\nconversation is already in your context, and a recall with a session_id\nanswers from the session's own turns first and stores its lookup in the\nsession as a turn.\n\nNothing is stored yet: Cognee creates the session with its first stored\nturn, in that turn's dataset. To continue one of your earlier\nconversations, reuse its session_id instead (find it with list_sessions).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "create_session",
+      "title": "Create Session"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "memory"
+          ]
+        }
+      },
+      "description": "Delete data from memory.\n\nCan target a single data item, a specific dataset by UUID,\neverything the user owns, or one session. Removes data from the\nrelational DB, graph DB, and vector DB.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "clean_history": {
+            "default": false,
+            "description": "If true, also delete the user's own search and recall history (in\nevery dataset) before the data is deleted; alone, with no target,\ndelete only the history. Default false: forgetting one item keeps the\nhistory; forgetting a dataset or everything purges that data's\nhistory regardless.",
+            "type": "boolean"
+          },
+          "data_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "UUID of a single data item to delete. Pair it with dataset_id.\nUse recall with include_references=true to find both IDs."
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "everything": {
+            "default": false,
+            "description": "If true, delete ALL data across all datasets.",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Delete this one of your sessions (see list_sessions): its stored\nturns, tool calls and session context. Pass it alone. Lessons improve\nalready made from the session stay in the graph; forget those by\ndata_id."
+          }
+        },
+        "type": "object"
+      },
+      "name": "forget",
+      "title": "Forget"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "improve",
+            "session"
+          ]
+        }
+      },
+      "description": "Run the self-improvement loop over a dataset and report what each stage did.\n\nCall it with session_ids=<session_id> every few stored turns and when a\nconversation ends, to turn the session into permanent graph memory: its\nQ&A turns, and lessons distilled from it and from the feedback comments\nadd_feedback stored. The Cognee Claude Code plugin runs the same call for\nevery coding session. It makes LLM calls, so pass run_in_background=True\nand do not run it after every turn. Without a dataset, sessions are\nimproved in the dataset they belong to.\n\nTen stages run in a fixed order; each first declines work it cannot do\nunder the current settings (no LLM calls) and only then runs:\n1. feedback_weights        - scored session answers move graph weights\n2. persist_session_qa      - session Q&A is cognified into the graph\n3. persist_agent_traces    - tool-call trace feedback is cognified\n4. extract_agent_context   - pending traces become agent-profile lessons\n5. distill_sessions        - gated guidance becomes entity-anchored lessons\n6. update_user_preferences - ratings fold into preference weights\n7. build_truth_subspace    - opt-in (build_truth_subspace=True)\n8. judge_stored_lessons    - coding distillation with a checkout; this tool passes none,\n                             so the stage is skipped with `no_checkout`\n9. review_conflicts        - on unless IMPROVE_REVIEW_CONFLICTS=false; needs an LLM\n10. global_context_index   - on unless IMPROVE_GLOBAL_CONTEXT_INDEX=false\n\nStages 1-8 need session_ids and are skipped with `no_session_ids`\notherwise. The reply lists every stage with its status (completed,\nalready_completed, skipped, errored) and the skip reason.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "build_global_context_index": {
+            "default": false,
+            "description": "Also build the global context index.",
+            "type": "boolean"
+          },
+          "build_truth_subspace": {
+            "default": false,
+            "description": "Also build the truth subspace from the sessions' distilled learnings\n(needs session_ids and a graph backend with truth state).",
+            "type": "boolean"
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "run_in_background": {
+            "default": false,
+            "description": "Return at once while the stages go on, for a dataset whose improve\noutlasts a tool call. The reply then lists no stages, and their\noutcome is only logged. No tool reports it. In direct mode the run\nends with the MCP server.",
+            "type": "boolean"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Comma-separated session IDs to bridge into the permanent graph."
+          }
+        },
+        "type": "object"
+      },
+      "name": "improve",
+      "title": "Improve"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "datasets",
+            "default"
+          ]
+        }
+      },
+      "description": "List the datasets I have access to, including names, UUIDs and ownership.\n\nUse the matching UUID for both owned and shared datasets. Ask which\none if the name is ambiguous. Read access alone does not grant write\naccess. Pass dataset_ids to recall or code_search and dataset_id to\nremember, remember_turn, cognify_status, improve or forget. If\ncreate_dataset is unlisted, find it with search_tools and use call_tool.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_datasets",
+      "title": "List Datasets"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "memory"
+          ]
+        }
+      },
+      "description": "Search memory with auto-routing and session awareness.\n\nWhen a dataset is mentioned, find its UUID with list_datasets and\npass dataset_ids. Ask which dataset if ambiguous. Never widen a failed\nsearch by dropping the filter. For unlisted tools, use search_tools\nthen call_tool.\n\nWhen session_id is provided without a dataset filter or search_type,\nsearches session cache first by keyword matching. Falls through\nto the permanent knowledge graph if no session results match.\n\nAuto-routing picks the best search strategy when search_type\nis not specified.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "code_query": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "'code' scope only: structured operation and arguments for the\ndeterministic code-graph query, e.g. {\"operation\": \"query_facts\",\n\"property\": \"language\", \"limit\": 500}. Supported operations:\nquery_facts, explore, traverse, find_path, impact_analysis, insights,\narchitecture, delta, capabilities, search, neighbors, subgraph, flows,\nhubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the\nquery text. If an 'explore' name matches several nodes, the result\nlists them as candidates (id, name, kind, file, repo; the 10 most\nreferenced, or every one with \"all_candidates\": true); call again with\n{\"operation\": \"explore\", \"id\": <the id you meant>}. Most operations take exact node names/IDs or structured\nfilters; search and ask take natural-language text."
+          },
+          "dataset_ids": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
+          },
+          "include_references": {
+            "default": false,
+            "description": "Show the ids `forget` needs to delete one stored item. Use it when\nasked to forget something specific, then pass a data_id together\nwith its dataset_id to `forget`.\nEach hit backed by stored data gets\n`refs: data_id=..., dataset_id=..., document=...` lines, at most 5 per\nhit, best match first. A chunk hit lists the one item its text came\nfrom, and the default answer the items its `Evidence:` block cites. A\nRAG or graph-completion answer lists every item in its context, and so\ndoes the default answer when it falls back to graph completion (e.g.\nno chunk index yet). To find one fact, prefer CHUNKS. Session hits\nare not stored data and get no refs. With backend\naccess control off, ids are only shown when recall is scoped to a\nsingle dataset.",
+            "type": "boolean"
+          },
+          "only_context": {
+            "default": false,
+            "description": "Return the context a completion search type retrieved instead of the\nanswer written from it. Set search_type with it, since auto-routing\nmay pick a type with a different context.",
+            "type": "boolean"
+          },
+          "query": {
+            "description": "Natural language query to search for.",
+            "type": "string"
+          },
+          "retriever_specific_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Options for the retriever behind search_type, as a JSON object. For\nHYBRID_COMPLETION and HYBRID_COMPLETION_DECOMPOSITION: chunks_top_k,\nentities_top_k and facts_top_k (results per search lane); for\nHYBRID_COMPLETION_DECOMPOSITION also max_subqueries and\ndecomposition_system_prompt (the prompt that plans the sub-questions).\nKeys the chosen search type does not read are ignored; known keys get\nthe same checks as POST /api/v1/recall. Merged over\nCOGNEE_MCP_RECALL_RETRIEVER_CONFIG / _FILE if configured on the server;\nkeys sent here win."
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Comma-separated memory sources to include: 'graph', 'session',\n'session_first', 'trace', 'session_context', 'tools', 'code', 'all',\n'auto'. Defaults to 'auto' (session first when session_id is set,\nelse graph). 'tools' and 'code' are explicit opt-in only. 'code' runs\na deterministic code-graph query and tags results source='code'."
+          },
+          "search_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Override auto-routing with one SearchType name. Completion types\n(answer written by an LLM): HYBRID_COMPLETION (the default when\nrouting is off), HYBRID_COMPLETION_DECOMPOSITION (hybrid search, then\nsub-questions planned from the first results and searched again; for\nquestions that ask several things or need several pages),\nGRAPH_COMPLETION, GRAPH_COMPLETION_COT,\nGRAPH_COMPLETION_CONTEXT_EXTENSION, GRAPH_COMPLETION_DECOMPOSITION,\nGRAPH_SUMMARY_COMPLETION, RAG_COMPLETION, TEMPORAL, BROAD,\nAGENTIC_COMPLETION. Retrieval-only types (no LLM):\nCHUNKS, CHUNKS_LEXICAL, SUMMARIES, SKILLS, CODE. Other: CYPHER,\nNATURAL_LANGUAGE, CODING_RULES, GRAPH_REPORT, FEELING_LUCKY.\nAn unknown name is rejected with a validation error. When omitted\nand no session_id is sent, falls back to COGNEE_MCP_RECALL_SEARCH_TYPE\nif configured on the server, else auto-routing."
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Session ID for session-first search: a stored turn that shares a word\nwith the query answers it instead of the graph, and an answer written\nby an LLM is stored in the session as a turn. For knowledge lookups\nduring a conversation, omit it. When omitted, the call runs in the\ndefault session, or in a new session of its own when\nCOGNEE_MCP_RECALL_FRESH_SESSION is set on the server."
+          },
+          "system_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Override the synthesis prompt for completion searches. When omitted,\nfalls back to COGNEE_MCP_RECALL_SYSTEM_PROMPT / _FILE if configured\non the server."
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Maximum results to return. When omitted, falls back to\nCOGNEE_MCP_RECALL_TOP_K if configured on the server, else 15."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "recall",
+      "title": "Recall"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "memory"
+          ]
+        }
+      },
+      "description": "Store data in memory.\n\nWhen a dataset is mentioned, use list_datasets and pass its UUID as\ndataset_id. If several match, ask which one. Only use create_dataset\nif the user wants a new dataset. Never retry a failed write without its ID.\n\nTwo modes depending on whether session_id is provided:\n\nWithout session_id (permanent memory): Runs the full add + cognify\npipeline to ingest data and build the knowledge graph, then the\nself-improvement loop (improve) unless self_improvement=False.\n\nWith session_id (session memory): Stores the data in the session\ncache. Direct mode may also bridge it to the graph in the background;\nAPI mode uses typed cache entries and does not bridge to the graph.\nOmit session_id when the content should be stored as permanent graph memory.\n\nPass either `data` (text) or `filename` + `content_base64` (a file\nupload, up to 10 MB), not both. File uploads are permanent-memory\nonly and don't support session_id.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "background": {
+            "default": false,
+            "description": "Queue permanent ingestion as a background task and return immediately\ninstead of waiting for the pipeline. Use when the caller has a request\ndeadline shorter than ingestion takes. Ignored with session_id, which\nis already fast. Errors surface via cognify_status, not the return\nvalue.",
+            "type": "boolean"
+          },
+          "content_base64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Base64-encoded file content to ingest. Requires filename."
+          },
+          "custom_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Custom prompt for entity extraction (permanent mode only)."
+          },
+          "data": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The text content to store. Mutually exclusive with\nfilename/content_base64."
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Original filename for a file upload. Used to derive the stored\ndocument's name. Requires content_base64."
+          },
+          "node_set": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Node-set names to file the data under, the same names recall filters\non with node_name. Permanent memory tags the ingested data. With\nsession_id the first write that carries one pins it on the session;\nlater writes must repeat it or omit it, and a different set is\nrefused, so one session never spans two node sets. improve() keeps\nthe pinned set on everything it bridges from the session into the\ngraph. Used for per-project memory."
+          },
+          "ontology_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "One or more uploaded ontology keys for extraction (permanent mode only).\nAPI mode uses ontologies uploaded by the authenticated API user. Local\nmode uses the calling user's ontology store. Omit to keep the configured\nserver ontology."
+          },
+          "self_improvement": {
+            "default": true,
+            "description": "False skips automatic improvement after permanent ingestion; add and\ncognify still run. In direct session mode, False disables the background\nsession-to-graph bridge. API session entries are cache-only regardless\nof this flag. Default True.",
+            "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Session ID. Stores in cache; direct mode may also bridge to the graph\nunless self_improvement is False."
+          }
+        },
+        "type": "object"
+      },
+      "name": "remember",
+      "title": "Remember"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "default",
+            "session"
+          ]
+        }
+      },
+      "description": "Store one turn of the conversation, the user's question and your answer, in a session.\n\nThis is how a session gets its content, the way the Cognee Claude Code\nplugin saves every turn: call it after each answer worth remembering.\nimprove(session_ids=...) later makes the stored turns permanent graph\nmemory. The reply carries the turn's qa_id, which add_feedback takes to\nrate the answer.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "description": "The answer you gave, in full or summarized.",
+            "type": "string"
+          },
+          "context": {
+            "default": "",
+            "description": "What the answer was based on, e.g. its sources or the memory it used.",
+            "type": "string"
+          },
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "node_set": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Node-set names to file the session's memory under, e.g. a project.\nThe first write that carries one pins it on the session; later writes\nmust repeat it or omit it. improve keeps it on what it bridges into\nthe graph."
+          },
+          "question": {
+            "description": "What the user asked, in full or summarized.",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "The conversation's session: from create_session, or one of your\nearlier sessions from list_sessions to continue it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "question",
+          "answer"
+        ],
+        "type": "object"
+      },
+      "name": "remember_turn",
+      "title": "Remember Turn"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": []
+        }
+      },
+      "description": "Search for tools using natural language.\n\nReturns matching tool definitions ranked by relevance,\nin the same format as list_tools.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "description": "Natural language query to search for tools",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_tools",
+      "outputSchema": {
+        "properties": {
+          "result": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            ]
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object",
+        "x-fastmcp-wrap-result": true
+      },
+      "title": "Search Tools"
+    }
+  ]
+}

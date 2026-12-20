@@ -14,6 +14,7 @@ from cognee.infrastructure.databases.exceptions import DatabaseNotCreatedError
 from cognee.infrastructure.databases.vector.embeddings.config import EmbeddingConfig
 from cognee.infrastructure.llm.config import LLMConfig
 from cognee.memory.entries import normalize_scope
+from cognee.modules.cognify.memory_status import MEMORY_EMPTY, MEMORY_STAGED, get_memory_status
 from cognee.modules.data.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.engine.models.node_set import NodeSet
@@ -29,7 +30,13 @@ from cognee.modules.observability import (
     new_span,
 )
 from cognee.modules.operations import get_current_operation, record_operation
-from cognee.modules.recall.methods.graph_warmup import STATE_BUILD_FAILED, STATE_PARTIAL
+from cognee.modules.recall.methods.graph_warmup import (
+    STATE_BUILD_FAILED,
+    STATE_EMPTY,
+    STATE_NEVER_BUILT,
+    STATE_PARTIAL,
+    WarmupProbe,
+)
 from cognee.modules.recall.types.RecallResponse import (
     RecallResponse,
     ResponseAgentTraceEntry,
@@ -41,14 +48,16 @@ from cognee.modules.recall.types.RecallResponse import (
     ResponseSkillEntry,
     ResponseToolEntry,
 )
-from cognee.modules.recall.types.SearchResultItem import SearchResultItem
+from cognee.modules.recall.types.SearchResultItem import SearchResultItem, SearchResultKind
 from cognee.modules.retrieval.broad_retriever import BroadLimitError, BroadNoTextError
 from cognee.modules.retrieval.broad_store import BroadQueryError
 from cognee.modules.retrieval.code_retriever import CodeSeedNotFoundError
 from cognee.modules.retrieval.exceptions import SearchTypeNotSupported
 from cognee.modules.retrieval.exceptions.exceptions import NoDataError
+from cognee.modules.search.dataset_routing import validate_max_routed_datasets
 from cognee.modules.search.exceptions import UnsupportedSearchTypeError
 from cognee.modules.search.methods.node_name_scope import node_name_scope
+from cognee.modules.search.methods.search import NoSearchableMemoryError
 from cognee.modules.search.models.SearchResultPayload import SearchResultPayload
 from cognee.modules.search.types import SearchResult, SearchType
 from cognee.modules.search.types.SearchType import resolve_deprecated_search_type
@@ -84,6 +93,94 @@ def _code_hits(payloads: list[SearchResultPayload]) -> list[SearchResultPayload]
     ]
 
 
+def _broad_found_no_text(error: NoSearchableMemoryError) -> bool:
+    """BROAD found no document text in any searched dataset, and a graph holds data.
+
+    The search reports each dataset's BroadNoTextError inside the error; a
+    populated graph may still answer another search type (code, custom
+    DataPoints). When every graph is empty no search type can answer.
+    """
+    return not error.every_graph_is_empty and all(
+        isinstance(dataset_error.retriever_error, BroadNoTextError)
+        for dataset_error in error.dataset_errors
+    )
+
+
+def _ambiguous_code_entry(
+    marker: dict,
+    *,
+    dataset_id: str | None = None,
+    dataset_name: str | None = None,
+) -> ResponseCodeEntry:
+    """The code entry for a name the graph has in several places (SDK-1894).
+
+    ``marker`` is ``CodeSeedNotFoundError.marker()`` of an ambiguous explore
+    name: ``code`` ``"ambiguous"``, ``operation``, ``seed``, ``candidates``
+    (``id``, ``name``, ``kind``, ``file``, ``repo``) and
+    ``candidates_total``. The entry carries it as ``raw``, so a caller can tell
+    an ambiguous name from one the graph does not have and ask again by a
+    candidate's ``id``. Its ``text`` lists the same candidates, for callers
+    that read only ``text`` (the MCP tools); ``raw["error"]`` keeps the error
+    message.
+    """
+    return ResponseCodeEntry(
+        kind=SearchResultKind.CODE,
+        search_type=SearchType.CODE,
+        text=_ambiguous_code_text(marker),
+        dataset_id=dataset_id,
+        dataset_name=dataset_name,
+        raw=dict(marker),
+        source="code",
+    )
+
+
+def _ambiguous_code_text(marker: dict) -> str:
+    """The candidates of an ambiguous code name as text, in ``raw``'s order.
+
+    Example::
+
+        CODE explore name 'remember' matches 12 nodes; showing 10, most referenced
+        first. Set "all_candidates": true to list every one.
+        Call explore again with {"id": <id>}:
+        1. pkg/api.remember (symbol, pkg/api.py, repo=r, id=n1)
+    """
+    candidates = marker.get("candidates") or []
+    total = marker.get("candidates_total", len(candidates))
+    lines = [
+        (
+            f"CODE {marker.get('operation') or 'explore'} name {marker.get('seed')!r} "
+            f"matches {total} nodes; showing {len(candidates)}, most referenced first."
+        )
+    ]
+    if len(candidates) < total:
+        lines.append('Set "all_candidates": true to list every one.')
+    lines.append('Call explore again with {"id": <id>}:')
+    for position, candidate in enumerate(candidates, start=1):
+        details = ", ".join(
+            str(value)
+            for value in (
+                candidate.get("kind"),
+                candidate.get("file"),
+                f"repo={candidate['repo']}" if candidate.get("repo") else None,
+                f"id={candidate.get('id')}",
+            )
+            if value
+        )
+        lines.append(f"{position}. {candidate.get('name')} ({details})")
+    return "\n".join(lines)
+
+
+def _is_ambiguous_code_entry(entry: RecallResponse) -> bool:
+    """An ambiguous code name's entry: a request to pick a node, not data."""
+    raw = getattr(entry, "raw", None)
+    return (
+        isinstance(entry, ResponseCodeEntry)
+        and isinstance(raw, dict)
+        and bool(raw.get("seed_not_found"))
+        and raw.get("code") == "ambiguous"
+    )
+
+
 # The searches that answer from chunks alone, before the graph exists (SDK-397).
 _CHUNK_LEVEL_TYPES = frozenset(
     {
@@ -98,7 +195,8 @@ _CHUNK_LEVEL_TYPES = frozenset(
 def _warmup_marker(probe, recall_config) -> ResponseMarkerEntry:
     """The ``source="system"`` item recall returns instead of searching a memory with no graph.
 
-    ``build_failed`` names the failure of the last build; otherwise the memory
+    ``build_failed`` names the failure of the last build; ``memory_empty`` says
+    nothing was added (no dataset, or no pipeline ever ran); otherwise the memory
     is still warming up.
     """
     if probe.state == STATE_BUILD_FAILED:
@@ -110,6 +208,12 @@ def _warmup_marker(probe, recall_config) -> ResponseMarkerEntry:
             "Memory build failed: the last ingestion for the requested "
             f"datasets ended in an error ({failure_desc}). Fix the cause "
             "and re-run remember() or cognify()."
+        )
+    elif probe.state == STATE_EMPTY:
+        status = f"memory_{MEMORY_EMPTY}"
+        text = (
+            "No searchable memory: nothing has been added for the requested "
+            "datasets; add data and run cognify before searching."
         )
     else:
         status = "memory_warming_up"
@@ -126,6 +230,35 @@ def _warmup_marker(probe, recall_config) -> ResponseMarkerEntry:
         error_class=probe.error_class,
         error_message=probe.error_message,
     )
+
+
+def _empty_graph_status(error: NoSearchableMemoryError) -> str:
+    """The ``memory_<state>`` status for searched graphs that are all empty.
+
+    ``memory_staged`` when any searched dataset holds data items that were never
+    built (run cognify), else ``memory_empty`` (nothing was added, or there is no
+    dataset): the states ``GET /api/v1/datasets/status/memory`` reports, so a client
+    that waits on ``memory_warming_up`` never waits on data that nothing is building.
+    """
+    staged = any(dataset_error.data_item_count for dataset_error in error.dataset_errors)
+    return f"memory_{MEMORY_STAGED if staged else MEMORY_EMPTY}"
+
+
+async def _empty_graph_marker(error: NoSearchableMemoryError, recall_config) -> ResponseMarkerEntry:
+    """The marker for searched graphs that are all empty, as the search observed them.
+
+    A build that is running reads ``memory_warming_up`` whatever the data item
+    count says: the readiness check calls a dataset warm once any earlier run
+    completed (a ``forget(memory_only=True)`` leaves those rows), so it cannot see
+    the rebuild. The memory status cannot name the empty graph itself (it reads
+    ``ready`` after that forget with nothing running), so without a running
+    build the count decides: ``memory_staged`` or ``memory_empty``.
+    """
+    dataset_ids = [dataset_error.dataset.id for dataset_error in error.dataset_errors]
+    marker = _warmup_marker(WarmupProbe(STATE_NEVER_BUILT, 0), recall_config)
+    if any(status.is_active for status in (await get_memory_status(dataset_ids)).values()):
+        return marker
+    return marker.model_copy(update={"status": _empty_graph_status(error), "text": error.message})
 
 
 def _partial_memory_marker(probe, recall_config) -> ResponseMarkerEntry:
@@ -146,6 +279,30 @@ def _partial_memory_marker(probe, recall_config) -> ResponseMarkerEntry:
         error_class=probe.error_class,
         error_message=probe.error_message,
     )
+
+
+def _graph_lane_without_memory(
+    marker: ResponseMarkerEntry,
+    *,
+    sources: list[str],
+    only_context: bool,
+    held_markers: list[ResponseMarkerEntry],
+) -> list[RecallResponse]:
+    """What the graph lane returns when the memory has nothing it can read.
+
+    A graph-only recall gets ``marker``. A multi-source recall gets nothing from
+    this lane, so the other lanes, and the tools "on_empty" fallback that fires
+    only on an empty merge, behave as if it found no results; the marker waits
+    in ``held_markers`` and is appended after the lanes are merged. An
+    ``only_context`` caller gets no marker at all: agent plugins inject the text
+    of every item they receive into the prompt as memory.
+    """
+    if only_context:
+        return []
+    if sources != ["graph"]:
+        held_markers.append(marker)
+        return []
+    return [marker]
 
 
 class RecallKwargs(TypedDict, total=False):
@@ -496,6 +653,7 @@ async def recall(
     user: object | None = None,
     llm_config: LLMConfig | None = None,
     embedding_config: EmbeddingConfig | None = None,
+    max_routed_datasets: int | None = None,
 ) -> list[RecallResponse]:
     """Search Cognee's memory, the memory API's default read path.
 
@@ -525,11 +683,16 @@ async def recall(
 
     Memory that is not fully built is reported instead of answered from. If a dataset's
     graph is still cold or its last build failed, a graph-only recall returns one
-    ``source="system"`` marker that names the state. If chunks are indexed but the graph
-    is not yet built, a marker saying so is appended to the graph results, and an
+    ``source="system"`` marker that names the state (``memory_empty`` when nothing was
+    added); when the search rather than the readiness check finds every searched graph
+    empty (``memory_staged`` or ``memory_empty``), the marker's text is the search's reason
+    for each dataset. A multi-source recall gets that marker appended after its other
+    results. If chunks are indexed but the
+    graph is not yet built, a marker saying so is appended to the graph results, and an
     unpinned recall that picked a graph-based type answers from the chunks with
-    RAG_COMPLETION. ``RECALL_WARMUP_*`` settings control this; it is skipped when
-    ``only_context=True``.
+    RAG_COMPLETION. ``RECALL_WARMUP_*`` settings control this. ``only_context=True``
+    skips the readiness check and never gets a marker: an empty graph contributes
+    nothing, and ``cognee.datasets.get_memory_status(dataset_ids)`` says why.
 
     When ``"graph"`` is among the sources and one dataset is targeted, a
     procedural-looking query also starts a metadata-only SKILLS lookup alongside the
@@ -540,11 +703,11 @@ async def recall(
     When ``cognee.serve()`` has connected a remote Cognee server, the call goes to that
     server and returns its results. Only the query, ``query_type``, dataset, ``top_k``,
     ``scope``, ``system_prompt``, node filter, session, ``only_context``, ``verbose``,
-    ``include_references``, ``response_model`` and tool/code arguments are sent;
+    ``include_references``, ``response_model``, ``retriever_specific_config``,
+    ``max_routed_datasets`` and tool/code arguments are sent;
     ``llm_config``, ``embedding_config``, ``auto_route``, ``user``,
-    ``system_prompt_path``, ``node_name_filter_operator``, the graph tuning arguments
-    and the rest of ``retriever_specific_config`` are dropped, and the server applies
-    its own settings.
+    ``system_prompt_path``, ``node_name_filter_operator`` and the graph tuning arguments
+    are dropped, and the server applies its own settings.
 
     Args:
         query_text: Natural-language query.
@@ -571,7 +734,7 @@ async def recall(
             skipping the graph and any source listed after it),
             ``"all"`` (graph, session, trace and session_context), ``"tools"`` and
             ``"code"``. ``"tools"`` and ``"code"`` are never implied by ``"auto"`` or
-            ``"all"``. Unknown names raise ``ValueError``.
+            ``"all"``. Unknown names raise ``UnknownRecallScopeError``, a ``ValueError``.
         session_id: Session whose short-term memory the session lanes read. You can
             read another user's session when you have read access to its dataset.
             When set, model and embedding usage for the whole recall is attributed
@@ -616,17 +779,32 @@ async def recall(
         tools_trigger: When to run the ``"tools"`` scope: ``"always"``
             (default) or ``"on_empty"`` — go back to the original data source
             only when every other requested source returned nothing, i.e. when
-            cognee lacks the context to answer.
+            cognee lacks the context to answer. An ambiguous code name's entry
+            counts as nothing.
         code_query: Structured operation and arguments for the ``"code"``
             scope (same dict format and operations as ``search(code_query=...)``,
-            e.g. ``{"operation": "impact_analysis", "seeds": ["UserService"]}`` or
+            e.g. ``{"operation": "impact_analysis", "targets": ["UserService"]}`` or
             ``{"operation": "ask", "question": "where are tokens validated?"}``).
             ``None`` runs the default ``explore`` operation with the query
             text as seed. Only valid when ``scope`` includes ``"code"``
             (which is never implied by ``"auto"`` or ``"all"``); results are
-            tagged ``source="code"``. A seed the code graph cannot resolve, a
+            tagged ``source="code"``. A name the code graph does not have, a
             dataset without a code graph, or flows on a graph without them
-            contribute nothing rather than failing the recall.
+            contribute nothing rather than failing the recall. An ``explore``
+            name (also the default without ``code_query``) that matches
+            several nodes returns one ``source="code"`` entry whose ``text``
+            lists the candidates and whose ``raw`` has ``code="ambiguous"``, ``operation``, ``seed`` (the ambiguous
+            name), ``candidates`` (``id``, ``name``, ``kind``, ``file``,
+            ``repo``; the 10 most referenced, every one with
+            ``"all_candidates": True`` in ``code_query``) and
+            ``candidates_total``; ask again with
+            ``{"operation": "explore", "id": <candidate id>}``. Other
+            operations contribute nothing for an ambiguous name.
+        max_routed_datasets: How many datasets the graph lane of a recall that names no
+            dataset is routed to, for this call only (positive integer); ``None`` (the
+            default) uses ``DATASET_ROUTING_TOP_K`` (default 3). Where routing does not run
+            anyway (backend access control off, a single readable dataset, no graph lane)
+            it has no effect.
 
     Returns:
         One merged list, lane by lane in the resolved source order (``"session_first"``
@@ -637,20 +815,32 @@ async def recall(
         markers. Lanes with nothing to contribute add nothing.
 
     Raises:
+        UnknownRecallScopeError: A name in ``scope`` is not a known source. Also a
+            ``ValueError``, so existing ``except ValueError`` code keeps working.
         CogneeValidationError: Cognee has no database or default user yet when the
             graph or code lane runs; the two
             ``response_model`` values conflict; ``tools_trigger`` is invalid;
             ``code_query`` was given without the ``"code"`` scope; the ``"tools"`` lane
-            runs while tool calls are disabled; or ``session_id`` is not a string.
+            runs while tool calls are disabled; ``session_id`` is not a string; or
+            ``max_routed_datasets`` is not a positive integer or comes with
+            ``datasets``/``dataset_ids``.
         DatasetNotFoundError: When the graph or code lane runs, a name in
             ``datasets`` did not resolve to a dataset the user owns.
         PermissionDeniedError: When the graph or code lane runs, the user cannot
             read one of the ``dataset_ids``.
+        NoDataError: The graph lane found nothing to search and not every searched
+            graph was empty (a populated graph missing a collection), or
+            ``RECALL_WARMUP_SHORTCIRCUIT`` is off.
+        ValidationError: When the graph lane runs, a ``RECALL_WARMUP_*`` value does
+            not parse.
     """
     # Before any lane or the remote branch: a blank session id is no session.
     session_id = normalize_session_id(session_id)
     # 3: the warning skips this frame and @telemetry_on_error's wrapper.
     query_type = resolve_deprecated_search_type(query_type, stacklevel=3)
+    # Before the remote branch, so a call is refused the same way locally and under
+    # serve(). The scope is the one the graph lane resolves below.
+    validate_max_routed_datasets(max_routed_datasets, dataset_ids or datasets)
     from cognee import __version__ as cognee_version
     from cognee.shared.utils import send_telemetry
 
@@ -769,6 +959,11 @@ async def recall(
             # and results come back with the validated dict in `structured`.
             # Read from the merged config so the dict form travels too.
             remote_response_model = (retriever_specific_config or {}).get("response_model")
+            remote_config = {
+                key: value
+                for key, value in (retriever_specific_config or {}).items()
+                if key != "response_model"
+            }
             results = await client.recall(
                 query_text,
                 query_type,
@@ -793,6 +988,8 @@ async def recall(
                 tool_connections=tool_connections,
                 tools_trigger=tools_trigger,
                 code_query=code_query,
+                max_routed_datasets=max_routed_datasets,
+                retriever_specific_config=remote_config or None,
             )
             span.set_attribute(COGNEE_RECALL_SOURCE, "cloud")
             span.set_attribute(COGNEE_RESULT_COUNT, len(results) if results else 0)
@@ -801,6 +998,9 @@ async def recall(
         usage_scope = await _session_usage_scope(session_id, user)
         async with usage_scope, record_operation("recall", user=user, session_ids=[session_id]):
             merged: list[RecallResponse] = []
+            # What the graph lane found about the memory's state, appended after the
+            # merge so it cannot stop the tools "on_empty" fallback from firing.
+            held_markers: list[ResponseMarkerEntry] = []
 
             async def _run_session() -> list[RecallResponse]:
                 if not session_id:
@@ -930,24 +1130,13 @@ async def recall(
 
                 from cognee.modules.recall.config import get_recall_config
 
-                # Warm-up short-circuit. Config errors fail open (skip the
-                # guard) so a malformed RECALL_WARMUP_* value can never take
-                # recall down; only_context callers skip it too because they
-                # expect context, not a marker.
-                recall_config = None
-                try:
-                    recall_config = get_recall_config()
-                except Exception as error:
-                    logger.warning(
-                        "Recall warm-up config failed to load; skipping guard: %s",
-                        error,
-                        exc_info=True,
-                    )
-                guard_active = (
-                    recall_config is not None
-                    and recall_config.recall_warmup_shortcircuit
-                    and not only_context
-                )
+                # Warm-up short-circuit. A malformed RECALL_WARMUP_* value raises
+                # here: the setting decides whether an empty graph answers or
+                # raises NoDataError, so it is never skipped. only_context callers
+                # skip the guard because they expect context, not a marker.
+                recall_config = get_recall_config()
+                shortcircuit_on = recall_config.recall_warmup_shortcircuit
+                guard_active = shortcircuit_on and not only_context
                 probe_dataset_ids = search_dataset_ids
                 if guard_active and dataset_ids:
                     from cognee.modules.users.exceptions import PermissionDeniedError
@@ -1019,14 +1208,12 @@ async def recall(
                         )
                         span.set_attribute("cognee.recall.warmup_shortcircuit", True)
                         span.set_attribute("cognee.recall.warmup_state", probe.state)
-                        if sources != ["graph"]:
-                            # Multi-source recall: a cold graph contributes
-                            # nothing, so other lanes — and the tools
-                            # "on_empty" fallback, which fires only when the
-                            # merged result is empty — behave exactly as if
-                            # the graph lane returned no results.
-                            return []
-                        return [_warmup_marker(probe, recall_config)]
+                        return _graph_lane_without_memory(
+                            _warmup_marker(probe, recall_config),
+                            sources=sources,
+                            only_context=only_context,
+                            held_markers=held_markers,
+                        )
 
                 async def _search(
                     search_type: SearchType, config: dict | None = retriever_specific_config
@@ -1053,6 +1240,7 @@ async def recall(
                         include_references=include_references,
                         llm_config=llm_config,
                         embedding_config=embedding_config,
+                        max_routed_datasets=max_routed_datasets,
                     )
 
                 # The router picked something other than the default, so the
@@ -1072,14 +1260,18 @@ async def recall(
                         BroadQueryError,
                         BroadLimitError,
                         BroadNoTextError,
+                        NoSearchableMemoryError,
                     ) as error:
-                        if not routed_guess:
+                        if not routed_guess or (
+                            isinstance(error, NoSearchableMemoryError)
+                            and not _broad_found_no_text(error)
+                        ):
                             raise
                         # The backend rejected a routed guess — a deployment-level
                         # choice, not the caller's — or its lane cannot answer these
                         # datasets (no code symbol or code graph, no working BROAD
-                        # query, a BROAD limit hit, no document text); either way the
-                        # default substitutes.
+                        # query, a BROAD limit hit, no document text in a populated
+                        # graph); either way the default substitutes.
                         logger.info(
                             "Rule %s routed to %s, which could not answer (%s); retrying as %s.",
                             routed_rule,
@@ -1106,9 +1298,42 @@ async def recall(
                         local_query_type = fallback_decision.search_type
                         search_only_context = only_context or fallback_decision.only_context
                         graph_results = await _search(local_query_type)
-                except NoDataError:
+                except NoDataError as error:
                     if partial_probe is None:
-                        raise
+                        # The cold path's state, seen by the search instead of the
+                        # probe: the probe reads pipeline runs, not the graph (it
+                        # calls staged-only memory warm, since a custom pipeline
+                        # may build graphs without logging runs), and only_context
+                        # skips it. The search's reason, which names each dataset
+                        # and what to run, becomes the marker text.
+                        if not (
+                            shortcircuit_on
+                            and isinstance(error, NoSearchableMemoryError)
+                            and error.every_graph_is_empty
+                        ):
+                            raise
+                        span.set_attribute("cognee.recall.warmup_shortcircuit", True)
+                        span.set_attribute("cognee.recall.warmup_state", STATE_NEVER_BUILT)
+                        # An only_context caller gets no marker, so it does not pay
+                        # for the memory status read that builds one.
+                        lane = (
+                            []
+                            if only_context
+                            else _graph_lane_without_memory(
+                                await _empty_graph_marker(error, recall_config),
+                                sources=sources,
+                                only_context=only_context,
+                                held_markers=held_markers,
+                            )
+                        )
+                        logger.info(
+                            "The search found every searched knowledge graph empty; "
+                            "returning %s instead of raising NoDataError.",
+                            "the memory status marker"
+                            if lane or held_markers
+                            else "no graph results",
+                        )
+                        return lane
                     # The memory's state promised chunks the store does not have
                     # for this search (a pinned type that needs the graph, or the
                     # chunks of another dataset): answer with the state the memory
@@ -1119,9 +1344,12 @@ async def recall(
                         local_query_type.value,
                         partial_probe.memory_state,
                     )
-                    if sources != ["graph"]:
-                        return []
-                    return [_partial_memory_marker(partial_probe, recall_config)]
+                    return _graph_lane_without_memory(
+                        _partial_memory_marker(partial_probe, recall_config),
+                        sources=sources,
+                        only_context=only_context,
+                        held_markers=held_markers,
+                    )
 
                 # A fallback above may have changed the type that answered; the
                 # span recorded the routed one before the search ran.
@@ -1139,12 +1367,21 @@ async def recall(
                     tagged.extend(
                         [ResponseGraphEntry(**item.model_dump(), source="graph") for item in items]
                     )
-                # Graph-only recalls always learn the memory's state; a
-                # multi-source recall only when this lane answered, so the
-                # tools "on_empty" fallback (which fires on an empty merge)
-                # keeps firing.
-                if partial_probe is not None and (sources == ["graph"] or tagged):
-                    tagged.append(_partial_memory_marker(partial_probe, recall_config))
+                # Every recall learns a partially built memory's state. An
+                # empty graph lane hands the marker to the lane helper, which
+                # holds it for a multi-source recall until the lanes are merged,
+                # so the tools "on_empty" fallback keeps firing.
+                if partial_probe is not None:
+                    marker = _partial_memory_marker(partial_probe, recall_config)
+                    if tagged:
+                        tagged.append(marker)
+                    else:
+                        tagged = _graph_lane_without_memory(
+                            marker,
+                            sources=sources,
+                            only_context=only_context,
+                            held_markers=held_markers,
+                        )
                 return tagged
 
             async def _run_tools() -> list[RecallResponse]:
@@ -1251,12 +1488,21 @@ async def recall(
                         top_k=top_k,
                         retriever_specific_config=code_query,
                     )
-                except CodeSeedNotFoundError:
+                except CodeSeedNotFoundError as error:
                     # A seed the code graph cannot resolve means "no code facts
                     # for this prompt", not an error — the lane contributes
-                    # nothing, like an empty session lane. Invalid operations or
+                    # nothing, like an empty session lane. An ambiguous explore
+                    # name is the exception: the nodes it may mean come back,
+                    # so the caller can ask again by id. Invalid operations or
                     # arguments still raise: those are caller bugs.
-                    return []
+                    if not error.lists_candidates:
+                        return []
+                    single_id = (
+                        str(search_dataset_ids[0])
+                        if search_dataset_ids and len(search_dataset_ids) == 1
+                        else None
+                    )
+                    return [_ambiguous_code_entry(error.marker(), dataset_id=single_id)]
 
                 tagged: list[RecallResponse] = []
                 for payload in code_results:
@@ -1266,7 +1512,18 @@ async def recall(
                     ):
                         # Multi-dataset searches soften per-dataset seed misses
                         # into marker payloads; they carry no facts, so drop
-                        # them here for the same reason as the except above.
+                        # them here for the same reason as the except above,
+                        # except an ambiguous explore name's candidates.
+                        if isinstance(completion, dict) and "candidates" in completion:
+                            tagged.append(
+                                _ambiguous_code_entry(
+                                    completion,
+                                    dataset_id=(
+                                        str(payload.dataset_id) if payload.dataset_id else None
+                                    ),
+                                    dataset_name=payload.dataset_name,
+                                )
+                            )
                         continue
                     items: list[SearchResultItem] = normalize_search_payload(payload)
                     tagged.extend(
@@ -1367,7 +1624,12 @@ async def recall(
                         break
                     # on_empty: the other sources gave cognee enough context — don't
                     # go back to the external database.
-                    if src == "tools" and tools_trigger == "on_empty" and merged:
+                    # An ambiguous code name is no data: it still counts as empty.
+                    if (
+                        src == "tools"
+                        and tools_trigger == "on_empty"
+                        and not all(_is_ambiguous_code_entry(entry) for entry in merged)
+                    ):
                         continue
                     part = await runner()
                     if src == "session":
@@ -1380,6 +1642,7 @@ async def recall(
 
             if skills_task is not None:
                 merged.extend(await skills_task)
+            merged.extend(held_markers)
 
             if session_result_count:
                 span.set_attribute(COGNEE_SESSION_ENTRY_COUNT, session_result_count)

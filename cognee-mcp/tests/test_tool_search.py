@@ -24,6 +24,11 @@ from src.tool_registry import DEFAULT_TAG, MEMORY_TAG  # noqa: E402
 
 SYNTHETIC_TOOLS = {"search_tools", "call_tool"}
 MEMORY_TOOLS = {"remember", "recall", "forget"}
+# The per-turn steps of the loop the Claude Code plugin runs: start a session,
+# store its turns, write the session into the graph. Pinned so an agent sees them
+# without searching first; rating an answer (add_feedback) is found by search.
+SESSION_LOOP_TOOLS = {"create_session", "remember_turn", "improve"}
+PINNED_TOOLS = MEMORY_TOOLS | {"code_search", "list_datasets"} | SESSION_LOOP_TOOLS
 
 # Deliberately not enumerated: the unpinned tools are derived from the registry so
 # this file keeps working as the catalog changes. Only the pinned sets are spelled
@@ -39,6 +44,9 @@ class FakeImproveClient:
     def __init__(self):
         self.calls: list[dict] = []
 
+    async def get_session(self, session_id, *, last_n):
+        return None
+
     async def improve(self, **kwargs):
         self.calls.append(kwargs)
         return {"status": "completed", "stages": []}
@@ -48,12 +56,13 @@ class FakeStatusClient:
     """Drives cognify_status down its API-mode path with no real backend."""
 
     use_api = True
+    dataset_id = "00000000-0000-0000-0000-000000000001"
 
     async def list_datasets(self):
-        return [{"id": "id-1", "name": "main_dataset"}]
+        return [{"id": self.dataset_id, "name": "main_dataset"}]
 
     async def get_pipeline_status(self, dataset_ids, pipeline_name):
-        return {"id-1": "DATASET_PROCESSING_COMPLETED"}
+        return {self.dataset_id: "DATASET_PROCESSING_COMPLETED"}
 
 
 @pytest.fixture(autouse=True)
@@ -95,14 +104,14 @@ async def test_every_tool_declares_a_tier():
 
 def test_pinned_sets_are_derived_from_tags():
     assert set(server.registry.names_with_tag(MEMORY_TAG)) == MEMORY_TOOLS
-    assert set(server.registry.names_with_tag(DEFAULT_TAG)) == MEMORY_TOOLS | {"code_search"}
+    assert set(server.registry.names_with_tag(DEFAULT_TAG)) == PINNED_TOOLS
 
 
 # --- what each mode advertises ------------------------------------------------
 
 
 async def test_default_mode_advertises_pinned_plus_synthetic():
-    assert await advertised("default") == MEMORY_TOOLS | {"code_search"} | SYNTHETIC_TOOLS
+    assert await advertised("default") == PINNED_TOOLS | SYNTHETIC_TOOLS
 
 
 async def test_minimal_mode_advertises_only_the_memory_api():
@@ -117,9 +126,7 @@ async def test_all_mode_restores_the_flat_surface():
 
 async def test_unknown_mode_falls_back_to_default():
     assert server.apply_tool_mode("banana") == "default"
-    assert {tool.name for tool in await server.mcp.list_tools()} == (
-        MEMORY_TOOLS | {"code_search"} | SYNTHETIC_TOOLS
-    )
+    assert {tool.name for tool in await server.mcp.list_tools()} == (PINNED_TOOLS | SYNTHETIC_TOOLS)
 
 
 async def test_apply_tool_mode_is_idempotent():
@@ -153,8 +160,13 @@ async def test_result_window_is_not_the_binding_constraint():
         ("is my background ingestion finished?", "cognify_status"),
         ("check the progress of a pipeline job", "cognify_status"),
         ("did remember fail in the background", "cognify_status"),
-        ("improve", "improve"),
-        ("write my session into the graph", "improve"),
+        ("list my recent sessions", "list_sessions"),
+        ("which conversations did I have this week", "list_sessions"),
+        ("show my chat history", "list_sessions"),
+        ("show the turns stored in a session", "get_session"),
+        ("create a new dataset", "create_dataset"),
+        ("rate an answer", "add_feedback"),
+        ("the user says the answer was wrong", "add_feedback"),
     ],
 )
 async def test_natural_language_queries_rank_their_tool_first(query, expected):
@@ -168,6 +180,12 @@ async def test_natural_language_queries_rank_their_tool_first(query, expected):
     assert results and results[0] == expected, f"{query!r} -> {results}"
 
 
+async def test_minimal_mode_can_still_find_datasets():
+    server.apply_tool_mode("minimal")
+    async with Client(server.mcp) as client:
+        assert (await search(client, "what datasets do I have"))[0] == "list_datasets"
+
+
 async def test_search_matches_on_vocabulary_not_everything():
     """BM25 drops zero-scoring tools: a query sharing no vocabulary with a tool's
     description returns nothing, which makes tool *descriptions* the lever for
@@ -178,7 +196,11 @@ async def test_search_matches_on_vocabulary_not_everything():
 
     async with Client(server.mcp) as client:
         unrelated = set(await search(client, "banana smoothie recipe"))
-        combined = set(await search(client, "background ingestion pipeline status progress"))
+        combined = set(
+            await search(
+                client, "background ingestion pipeline status progress sessions datasets feedback"
+            )
+        )
 
     assert not unrelated
     assert combined == hidden
@@ -209,7 +231,9 @@ async def test_hidden_tool_is_callable_directly(monkeypatch):
     async with Client(server.mcp) as client:
         assert "cognify_status" not in {tool.name for tool in await client.list_tools()}
 
-        result = await client.call_tool("cognify_status", {"dataset_name": "main_dataset"})
+        result = await client.call_tool(
+            "cognify_status", {"dataset_id": FakeStatusClient.dataset_id}
+        )
         assert "DATASET_PROCESSING_COMPLETED" in result.content[0].text
 
 
@@ -221,7 +245,7 @@ async def test_hidden_tool_is_callable_through_the_proxy(monkeypatch):
     async with Client(server.mcp) as client:
         result = await client.call_tool(
             "call_tool",
-            {"name": "cognify_status", "arguments": {"dataset_name": "main_dataset"}},
+            {"name": "cognify_status", "arguments": {"dataset_id": FakeStatusClient.dataset_id}},
         )
         assert "DATASET_PROCESSING_COMPLETED" in result.content[0].text
 
@@ -245,7 +269,7 @@ async def test_hidden_tools_keep_their_schemas():
         tools = {tool["name"]: tool for tool in json.loads(result.content[0].text)}
 
     # Full input schema, so the agent can call it straight away.
-    assert "dataset_name" in tools["cognify_status"]["inputSchema"]["properties"]
+    assert "dataset_id" in tools["cognify_status"]["inputSchema"]["properties"]
 
 
 async def test_usage_logging_name_survives_the_registry_wrapper():
@@ -276,19 +300,16 @@ async def test_usage_logging_name_survives_the_registry_wrapper():
     assert calls[0]["log_type"] == "mcp_tool"
 
 
-async def test_improve_is_hidden_and_reaches_a_dataset_by_id(monkeypatch):
+async def test_improve_is_advertised_and_reaches_a_dataset_by_id(monkeypatch):
     dataset_id = "00000000-0000-0000-0000-000000000001"
     fake_client = FakeImproveClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
     server.apply_tool_mode("default")
 
     async with Client(server.mcp) as client:
-        assert "improve" not in {tool.name for tool in await client.list_tools()}
+        assert "improve" in {tool.name for tool in await client.list_tools()}
 
-        result = await client.call_tool(
-            "call_tool",
-            {"name": "improve", "arguments": {"dataset_id": dataset_id, "session_ids": "s1"}},
-        )
+        result = await client.call_tool("improve", {"dataset_id": dataset_id, "session_ids": "s1"})
 
     assert result.content[0].text.startswith(f"Improve completed for dataset '{dataset_id}'.")
     assert fake_client.calls[0]["dataset_id"] == UUID(dataset_id)

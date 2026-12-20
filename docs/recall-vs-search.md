@@ -30,6 +30,22 @@ Source of truth: `cognee/api/v1/recall/recall.py` and `cognee/api/v1/search/sear
    with `SKILL_GATE_ENABLED=false`).
 5. **Structured output shorthand.** `response_model=` validates the LLM answer against a
    Pydantic model and returns it in the result's `structured` field.
+6. **Memory state instead of a 404.** On datasets that exist but have no knowledge graph yet
+   (nothing added, or added and never cognified), `search()` with a type that needs the graph
+   raises `NoDataError` (HTTP 404) naming each dataset and what to run. A graph-only
+   `recall()` returns one `source="system"` marker instead: `status="build_failed"` with the
+   failure when the last build failed, `"memory_empty"` when nothing was added (no dataset, or
+   no pipeline ever ran), `"memory_warming_up"` while the readiness check sees a build that has
+   indexed nothing yet, and `"memory_staged"` (run cognify) or `"memory_empty"` when the search,
+   rather than the readiness check, found the graph empty, its text naming each dataset and
+   what to run. A build that runs over a graph the search finds empty (a rebuild after
+   `forget(memory_only=True)`) reads `"memory_warming_up"` there too. A multi-source recall gets that marker appended after its other results, once
+   the tools `on_empty` fallback has seen an empty merge. An `only_context` recall gets no marker,
+   because agent plugins inject every item they receive into the prompt as memory; such a caller
+   reads `GET /api/v1/datasets/status/memory` (`cognee.datasets.get_memory_status(dataset_ids)`),
+   where `empty` means add data and `staged` means run cognify. A populated graph its retriever
+   cannot search, such as one missing a collection, still raises. `RECALL_WARMUP_SHORTCIRCUIT=false`
+   restores the 404.
 
 Dataset routing is not on this list because it lives one level down and is shared by `recall()` and `search()` through the same authorized search path. See [dataset routing](retrieval-internals.md#search-retrieval) for details.
 
@@ -51,7 +67,7 @@ Dataset routing is not on this list because it lives one level down and is share
 | `session_id` | Makes the session cache a *source* (and may short-circuit the graph) | Only adds session history to the retrieval *context*; never searches the cache as a source |
 | omitted `query_type` | Router picks one; `HYBRID_COMPLETION` if routing is off | Always `HYBRID_COMPLETION` |
 | `top_k` | default 15 | default 15 (the CLI's `recall --top-k` defaults to 10) |
-| `only_context=True` | Same as `search()`; pin `query_type` so the hybrid retriever cannot defer to `GRAPH_COMPLETION` behind your back | Returns what the LLM would have received instead of its answer: for completion types the user prompt (history, rendered question and context, session guidance) with the system prompt (the task template) alongside; retrieval-only types return their context |
+| `only_context=True` | Same as `search()`, except on an empty graph (item 6 above); pin `query_type` so the hybrid retriever cannot defer to `GRAPH_COMPLETION` behind your back | Returns what the LLM would have received instead of its answer: for completion types the user prompt (history, rendered question and context, session guidance) with the system prompt (the task template) alongside; retrieval-only types return their context |
 
 ## Quick reference
 
@@ -72,7 +88,7 @@ results = await cognee.recall("timeline of the migration", query_type=SearchType
 raw = await cognee.search(
     "Which functions call UserService?",
     query_type=SearchType.CODE,
-    code_query={"operation": "impact_analysis", "seeds": ["UserService"]},
+    code_query={"operation": "impact_analysis", "targets": ["UserService"]},
 )
 ```
 

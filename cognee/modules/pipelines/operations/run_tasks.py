@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -36,6 +36,7 @@ from cognee.modules.pipelines.operations import (
     log_pipeline_run_progress,
     log_pipeline_run_start,
 )
+from cognee.modules.pipelines.operations.reserve_pipeline_run import ReservedPipelineRun
 from cognee.modules.pipelines.run_ownership import pipeline_run_ownership
 from cognee.modules.pipelines.utils import generate_pipeline_id
 from cognee.modules.users.methods import get_default_user
@@ -45,7 +46,7 @@ from cognee.shared.utils import send_telemetry, telemetry_exception_properties, 
 from cognee.tasks.ingestion import resolve_data_directories
 
 from ..tasks.task import Task
-from .run_tasks_data_item import _source_fields, run_tasks_data_item
+from .run_tasks_data_item import _source_fields, find_pinned_data, run_tasks_data_item
 from .run_tasks_with_telemetry import (
     PIPELINE_RUN_COMPLETED,
     PIPELINE_RUN_ERRORED,
@@ -115,6 +116,10 @@ class DataItemRunner:
     progress_state: dict[str, Any] | None = None
     # Awaited when an item ends, however it ended.
     on_item_done: Callable[[], Awaitable[None]] | None = None
+    # The row each pinned DataItem of the run names, read once by ``run_tasks``
+    # (``find_pinned_data``). A shard's items are rows it read itself, judged as
+    # given, or values with no pin, so it has none.
+    pinned_data: dict[UUID, Data] = field(default_factory=dict)
 
     def __post_init__(self):
         self._semaphore = asyncio.Semaphore(self.settings.data_per_batch)
@@ -143,6 +148,7 @@ class DataItemRunner:
                     self.user,
                     run.incremental_loading,
                     run.data_cache,
+                    self.pinned_data,
                     self.progress_state,
                 )
         finally:
@@ -173,6 +179,7 @@ async def run_tasks(
     after_run_completed: Callable[[], Awaitable[Any]] | None = None,
     after_items_ran: Callable[[], Awaitable[Any]] | None = None,
     data_item_executor: DataItemExecutor | None = None,
+    reserved_run: ReservedPipelineRun | None = None,
 ):
     """Run a pipeline over a dataset as ONE logical run.
 
@@ -214,6 +221,14 @@ async def run_tasks(
     resolved to different lists still share this run's lifecycle — one run
     record, one database context, one rollback, one terminal status.
 
+    With ``incremental_loading`` or ``data_cache`` an item this pipeline already
+    completed is skipped. A ``Data`` row or a pinned ``DataItem`` is judged by its
+    state when the run starts: the row as given (``run_pipeline_per_dataset``
+    reads them under the dataset lock), a pin as ``find_pinned_data`` read it
+    with all the run's pins. So such an item listed twice is processed once per
+    copy, as copies running at the same time always were, and a change another
+    process makes during the run is not seen.
+
     ``after_run_completed`` is awaited once the run is recorded and reported
     complete, still inside this dataset's database context (cognify uses it
     to compact the vector store, see ``compact_vector_store``). It sits
@@ -232,6 +247,11 @@ async def run_tasks(
     run can leave this one (``execution.portable_spec`` says when); it comes before
     an executor registered for the process. The run stays this function's: its
     record, its database context, its rollback and its terminal status.
+
+    ``reserved_run`` is a run of this pipeline on this dataset that was recorded as
+    started before this call (``reserve_pipeline_run``). This call continues it, under
+    its id and its ownership lock, instead of starting a run of its own; one reserved
+    for another pipeline, dataset or user raises ``ValueError``.
     """
     task_resolver = tasks if callable(tasks) else None
     if not user:
@@ -242,11 +262,25 @@ async def run_tasks(
 
         dataset = await session.get(Dataset, dataset_id)
 
-    with pipeline_run_ownership() as ownership:
-        pipeline_id = generate_pipeline_id(user.id, dataset.id, pipeline_name)
+    pipeline_id = generate_pipeline_id(user.id, dataset.id, pipeline_name)
+    if reserved_run is not None:
+        # Before its lock is entered below: a refused run stays its reserver's to close.
+        reserved_run.require_pipeline(pipeline_id)
+
+    with pipeline_run_ownership(reserved_run.ownership if reserved_run else None) as ownership:
+        # A continued run records this start under its reserved id: other runs may have
+        # written rows for the dataset since it was reserved, and a dataset's status is
+        # its newest row.
         pipeline_run = await log_pipeline_run_start(
-            pipeline_id, pipeline_name, dataset.id, user=user, recovery_token=ownership.token
+            pipeline_id,
+            pipeline_name,
+            dataset.id,
+            user=user,
+            recovery_token=ownership.token,
+            pipeline_run_id=reserved_run.pipeline_run_id if reserved_run else None,
         )
+        if reserved_run is not None:
+            reserved_run.continued = True
         pipeline_run_id = pipeline_run.pipeline_run_id
         # getattr (not attribute access) because unit tests stub
         # log_pipeline_run_start with plain namespaces lacking the field.
@@ -292,6 +326,7 @@ async def run_tasks(
                 if not isinstance(data, list):
                     data = [data]
 
+                pinned_data = {}
                 if data_cache or incremental_loading:
                     data = await resolve_data_directories(
                         data,
@@ -299,6 +334,7 @@ async def run_tasks(
                         dataset_id=dataset.id,
                         branch=(extras or {}).get("repo_branch"),
                     )
+                    pinned_data = await find_pinned_data(data, dataset.id)
 
                 # Build (item, item_tasks) work pairs: a resolver picks each
                 # item's task list; a plain list applies uniformly. Validate each
@@ -389,6 +425,7 @@ async def run_tasks(
                     user,
                     progress_state=progress_state,
                     on_item_done=_record_item_progress,
+                    pinned_data=pinned_data,
                 )
 
                 # A data item executor may run the items in other processes,

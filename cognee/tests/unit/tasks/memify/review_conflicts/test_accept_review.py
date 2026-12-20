@@ -137,6 +137,20 @@ def test_a_user_decision_whose_selected_fact_is_gone_retires_with_its_subjects_r
     assert batch.dropped_conflict_ids == ([conflict_id] if retired else [])
 
 
+@pytest.mark.parametrize("covers, retired", [(["e1"], True), (["e1", "e2"], False)])
+def test_an_explanation_retires_with_its_subjects_review_only_when_every_fact_it_covers_is_gone(
+    scope, covers, retired
+):
+    """A response that leaves the explanation out keeps it while one covered fact exists."""
+    conflict_id = existing_conflict(scope)
+    scope.conflicts[conflict_id].update(
+        resolution_source="user", selected_fact_id=None, kept_fact_ids=covers
+    )
+    del scope.facts["e1"]
+    batch = accept(scope, schema.ReviewResponse(reviewed=["n1", "n2", "n3"]))
+    assert batch.dropped_conflict_ids == ([conflict_id] if retired else [])
+
+
 def test_partial_answer_writes_nothing_for_an_unreviewed_subject(scope):
     existing_conflict(scope)
     output = response()

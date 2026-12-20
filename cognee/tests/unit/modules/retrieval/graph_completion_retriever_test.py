@@ -2,24 +2,29 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge
+from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge, Node
 from cognee.modules.retrieval.graph_completion_retriever import GraphCompletionRetriever
 
 
 def _make_unified_mock(graph_engine=None):
     if graph_engine is None:
         graph_engine = AsyncMock()
+    # No user decision is stored; reading decisions needs the (nodes, edges) pair.
+    graph_engine.get_filtered_graph_data = AsyncMock(return_value=([], []))
     unified = AsyncMock()
     unified.graph = graph_engine
     unified.vector = MagicMock()
     return unified
 
 
+def _edge(source="n1", target="n2", text="mock edge"):
+    """A real edge: the conflict block reads its attributes and the ids of its nodes."""
+    return Edge(Node(source), Node(target), attributes={"edge_text": text})
+
+
 @pytest.fixture
 def mock_edge():
-    """Create a mock edge."""
-    edge = MagicMock(spec=Edge)
-    return edge
+    return _edge()
 
 
 @pytest.mark.asyncio
@@ -592,6 +597,39 @@ async def test_empty_graph_raises_no_data_error():
         pytest.raises(NoDataError, match="knowledge graph is empty"),
     ):
         await retriever.get_retrieved_objects(query="test query")
+
+
+@pytest.mark.asyncio
+async def test_memory_retrieval_excludes_skill_collections_and_projection():
+    from cognee.modules.engine.models import Skill
+
+    assert Skill.__name__ == "Skill"
+    retriever = GraphCompletionRetriever()
+    with patch(
+        "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
+        return_value=[],
+    ) as search:
+        await retriever.get_triplets("What do we know about the company?")
+    kwargs = search.call_args.kwargs
+    assert "Skill_search_text" not in kwargs["collections"]
+    assert kwargs["excluded_node_types"] == ("Skill",)
+
+
+def test_custom_skill_class_is_not_suppressed_by_vector_collection_discovery():
+    from pydantic import Field
+
+    from cognee.infrastructure.engine import DataPoint
+    from cognee.modules.engine.models import Skill as ProceduralSkill
+
+    class Skill(DataPoint):
+        metadata: dict = Field(default={"index_fields": ["user_knowledge"]})
+
+    with patch(
+        "cognee.modules.retrieval.graph_completion_retriever.get_all_subclasses",
+        return_value=[ProceduralSkill, Skill],
+    ):
+        collections = GraphCompletionRetriever._get_vector_index_collections()
+    assert collections == ["Skill_user_knowledge"]
 
 
 def test_vector_index_collections_leave_out_the_edge_text_collection():

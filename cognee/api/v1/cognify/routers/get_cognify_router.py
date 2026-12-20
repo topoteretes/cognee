@@ -11,8 +11,9 @@ from starlette.status import (
 )
 
 from cognee import __version__ as cognee_version
+from cognee.api.codegraph_config_field import checked_codegraph_config
 from cognee.api.DTO import ErrorResponse, InDTO
-from cognee.exceptions import CogneeApiError
+from cognee.exceptions import CogneeApiError, CogneeValidationError
 from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
 from cognee.modules.data.exceptions.exceptions import DatasetNotFoundError
 from cognee.modules.data.methods import get_authorized_dataset
@@ -57,6 +58,23 @@ class CognifyPayloadDTO(InDTO):
             "Takes precedence over the datasets name list when both are provided."
         ),
     )
+    data_ids: list[UUID] | None = Field(
+        default=None,
+        description=(
+            "Build only these data items in exactly one dataset. An empty selection, or "
+            "an id that is not a data item of that dataset, is rejected with HTTP 422."
+        ),
+    )
+    codegraph_config: dict | None = Field(
+        default=None,
+        examples=[None],
+        description=(
+            "Options for the code files and repositories this run builds: 'index_vectors' "
+            "(also embed the code facts; default false, since code search reads the graph) "
+            "and 'batch_size' (nodes per graph write, default 2000). The keys the add route "
+            "reads are accepted and ignored. An unknown key or a mistyped value is a 400."
+        ),
+    )
     run_in_background: bool | None = Field(
         default=False,
         description=(
@@ -88,8 +106,9 @@ class CognifyPayloadDTO(InDTO):
         default=None,
         examples=[None],
         description=(
-            "Maximum tokens per chunk (e.g. 4096). Leave null for automatic model-based "
-            "sizing. Larger chunks give more context per LLM extraction pass; smaller "
+            "Maximum tokens per chunk (e.g. 4096). Leave null for the server's default: "
+            "its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the configured "
+            "models take less. Larger chunks give more context per LLM extraction pass; smaller "
             "chunks give finer-grained extraction at higher LLM cost."
         ),
     )
@@ -154,8 +173,9 @@ def get_cognify_router() -> APIRouter:
         - **run_in_background** (Optional[bool]): Whether to execute processing asynchronously. Defaults to False (blocking).
         - **graph_model** (Optional[dict]): JSON schema describing a custom graph model for entity extraction. When omitted or {}, the default KnowledgeGraph model is used.
         - **custom_prompt** (Optional[str]): Custom prompt for entity extraction and graph generation. If provided, this prompt will be used instead of the default prompts for knowledge graph extraction.
-        - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, Cognee chooses
-          a size from the configured LLM and embedding limits.
+        - **chunk_size** (Optional[int]): Maximum tokens per chunk. If omitted, the server's
+          default applies: its DEFAULT_CHUNK_SIZE setting, else 2048, or less where the
+          configured models take less.
         - **ontology_key** (Optional[List[str]]): Reference to one or more previously uploaded ontology files to use for knowledge graph construction.
         - **chunks_per_batch** (Optional[int]): Number of chunks to process per task batch in Cognify. Uses the pipeline default when omitted.
         - **data_per_batch** (Optional[int]): Maximum number of data items to process concurrently within a dataset. Defaults to 20.
@@ -203,11 +223,20 @@ def get_cognify_router() -> APIRouter:
                 ).model_dump(),
             )
 
+        # Outside the try below: an invalid config is the caller's 400.
+        code_options = checked_codegraph_config(payload.codegraph_config)
+
         from cognee.api.v1.cognify import cognify as cognee_cognify
         from cognee.api.v1.ontologies.ontologies import OntologyService
 
         try:
             datasets = payload.dataset_ids if payload.dataset_ids else payload.datasets
+            if payload.data_ids is not None and (not payload.data_ids or len(datasets) != 1):
+                # cognify() raises ValueError for both, which this route answers with the
+                # 409 of a missing ontology key: a rejected selection is a 422.
+                raise CogneeValidationError(
+                    "data_ids requires exactly one dataset and at least one data item."
+                )
             config_to_use = None
 
             if payload.ontology_key:
@@ -244,6 +273,8 @@ def get_cognify_router() -> APIRouter:
                 chunk_size=payload.chunk_size,
                 chunks_per_batch=payload.chunks_per_batch,
                 data_per_batch=payload.data_per_batch,
+                data=payload.data_ids,
+                **({"codegraph_config": code_options} if code_options else {}),
                 # HTTP contract: clients poll run status from the returned run
                 # info (and /datasets/status); an errored run is a valid
                 # response body here, not an exception.

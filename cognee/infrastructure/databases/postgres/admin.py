@@ -8,16 +8,26 @@ credentials came from.
 """
 
 import json
+import logging
 import os
 import re
 from uuid import UUID
 
 from sqlalchemy import URL, text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DDLElement
 
+from cognee.infrastructure.databases.exceptions.exceptions import (
+    DatasetDatabaseLimitError,
+    DatasetStorageMissingError,
+)
+
+logger = logging.getLogger(__name__)
+
 _MAINTENANCE_DB_NAME = "postgres"
+_confirmed_databases: set[tuple[str, int, str]] = set()
 
 # Advisory locks that make the create helpers atomic across every process in
 # the cluster: a fixed namespace hash plus the hash of the resource being
@@ -31,6 +41,18 @@ _RELEASE_PROVISIONING_LOCK = (
 )
 _ACQUIRE_PROVISIONING_XACT_LOCK = (
     "SELECT pg_advisory_xact_lock(hashtext('cognee_provisioning'), hashtext(:key))"
+)
+# Ends the sessions connected to a database that this role may signal: DROP DATABASE and
+# ALTER DATABASE ... RENAME both refuse a database another session is connected to.
+_TERMINATE_PERMITTED_SESSIONS = (
+    "SELECT pg_terminate_backend(pid) "
+    "FROM pg_stat_activity AS activity "
+    "JOIN pg_roles AS target_role ON target_role.oid = activity.usesysid "
+    "WHERE datname = :db AND pid <> pg_backend_pid() "
+    "AND (current_setting('is_superuser')::boolean OR "
+    "(NOT target_role.rolsuper AND "
+    "(pg_has_role(activity.usesysid, 'USAGE') OR "
+    "pg_has_role('pg_signal_backend', 'USAGE'))))"
 )
 # Dataset databases are named after dataset UUIDs (hyphens, leading digits), so
 # this is looser than an unquoted Postgres identifier; the compiled DDL below
@@ -56,6 +78,12 @@ class DropDatabaseIfExists(DDLElement):
         self.db_name = _validate_database_identifier(db_name)
 
 
+class RenameDatabase(DDLElement):
+    def __init__(self, db_name: str, new_name: str) -> None:
+        self.db_name = _validate_database_identifier(db_name)
+        self.new_name = _validate_database_identifier(new_name)
+
+
 @compiles(CreateDatabase)
 def _compile_create_database(element: CreateDatabase, compiler, **kwargs) -> str:
     return "CREATE DATABASE " + compiler.preparer.quote(element.db_name)
@@ -64,6 +92,12 @@ def _compile_create_database(element: CreateDatabase, compiler, **kwargs) -> str
 @compiles(DropDatabaseIfExists)
 def _compile_drop_database_if_exists(element: DropDatabaseIfExists, compiler, **kwargs) -> str:
     return "DROP DATABASE IF EXISTS " + compiler.preparer.quote(element.db_name)
+
+
+@compiles(RenameDatabase)
+def _compile_rename_database(element: RenameDatabase, compiler, **kwargs) -> str:
+    quote = compiler.preparer.quote
+    return f"ALTER DATABASE {quote(element.db_name)} RENAME TO {quote(element.new_name)}"
 
 
 def dataset_schema_name(dataset_id: UUID | str) -> str:
@@ -135,6 +169,18 @@ def _build_db_url(db_name: str, host: str, port: int | str, username: str, passw
     )
 
 
+async def lock_provisioning(connection: AsyncConnection, key: str) -> None:
+    """Serialize the provisioning of ``key`` for the rest of this transaction.
+
+    Take it before DDL that checks and then creates (``CREATE SCHEMA`` or ``CREATE
+    EXTENSION IF NOT EXISTS``, ``create_all(checkfirst=True)``): the check is not
+    race-free. Needs an open transaction: an AUTOCOMMIT connection releases the lock
+    at once. Advisory locks are per database, so it serializes the callers connected
+    to the same database.
+    """
+    await connection.execute(text(_ACQUIRE_PROVISIONING_XACT_LOCK), {"key": key})
+
+
 async def create_pg_schema_if_not_exists(
     db_name: str,
     schema: str,
@@ -164,7 +210,7 @@ async def create_pg_schema_if_not_exists(
     )
     try:
         async with engine.begin() as connection:
-            await connection.execute(text(_ACQUIRE_PROVISIONING_XACT_LOCK), {"key": db_name})
+            await lock_provisioning(connection, db_name)
             if with_vector_extension:
                 await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
             await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}";'))
@@ -233,6 +279,43 @@ async def drop_pg_schema_if_exists(
         await engine.dispose()
 
 
+async def ensure_pg_database_exists(
+    db_name: str,
+    host: str,
+    port: int | str,
+    username: str,
+    password: str,
+    *,
+    use_cache: bool = True,
+) -> None:
+    """Confirm registered storage without recreating it or acquiring a DDL lock.
+
+    Successful checks are memoized per process and invalidated by Cognee's drop
+    helper. This is a provisioning preflight, not continuous drift detection:
+    later external deletion is reported by the normal store connection path.
+    Missing storage and connection failures are never cached. Deletion uses
+    ``use_cache=False`` to detect storage removed outside this process.
+    """
+    key = (_direct_host(host), int(port), db_name)
+    if use_cache and key in _confirmed_databases:
+        return
+    _confirmed_databases.discard(key)
+    engine = create_async_engine(
+        _build_maintenance_url(host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        async with engine.connect() as connection:
+            result = await connection.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :db"), {"db": db_name}
+            )
+            if not result.scalar():
+                raise DatasetStorageMissingError()
+        _confirmed_databases.add(key)
+    finally:
+        await engine.dispose()
+
+
 async def create_pg_database_if_not_exists(
     db_name: str,
     host: str,
@@ -268,7 +351,19 @@ async def create_pg_database_if_not_exists(
                 )
                 if result.scalar():
                     return False
-                await connection.execute(CreateDatabase(db_name))
+                try:
+                    await connection.execute(CreateDatabase(db_name))
+                except DBAPIError as error:
+                    # Neon's control-plane quota arrives through asyncpg as XX000
+                    # (HTTP 422 embedded in its message), not a Postgres quota code.
+                    # Match only this observed provider error; auth/network/SQL errors
+                    # retain their original type and are never reported as capacity.
+                    if "databases limit exceeded" in str(error.orig).lower():
+                        logger.warning(
+                            "Database provider refused CREATE DATABASE: database limit exceeded"
+                        )
+                        raise DatasetDatabaseLimitError() from error
+                    raise
                 return True
             finally:
                 await connection.execute(text(_RELEASE_PROVISIONING_LOCK), {"key": db_name})
@@ -294,6 +389,7 @@ async def drop_pg_database_if_exists(
     superuser sessions. If an unpermitted session still uses the database, DROP
     must fail visibly so cleanup can be retried once that session closes.
     """
+    _confirmed_databases.discard((_direct_host(host), int(port), db_name))
     engine = create_async_engine(
         _build_maintenance_url(host, port, username, password),
         connect_args=_admin_connect_args(),
@@ -302,21 +398,57 @@ async def drop_pg_database_if_exists(
         connection = await engine.connect()
         try:
             connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
-            await connection.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) "
-                    "FROM pg_stat_activity AS activity "
-                    "JOIN pg_roles AS target_role ON target_role.oid = activity.usesysid "
-                    "WHERE datname = :db AND pid <> pg_backend_pid() "
-                    "AND (current_setting('is_superuser')::boolean OR "
-                    "(NOT target_role.rolsuper AND "
-                    "(pg_has_role(activity.usesysid, 'USAGE') OR "
-                    "pg_has_role('pg_signal_backend', 'USAGE'))))"
-                ),
-                {"db": db_name},
-            )
+            await connection.execute(text(_TERMINATE_PERMITTED_SESSIONS), {"db": db_name})
             await connection.execute(DropDatabaseIfExists(db_name))
         finally:
             await connection.close()
     finally:
+        try:
+            await engine.dispose()
+        finally:
+            # A concurrent check can repopulate this while DROP/close awaits.
+            _confirmed_databases.discard((_direct_host(host), int(port), db_name))
+
+
+async def rename_pg_database(
+    db_name: str,
+    new_name: str,
+    host: str,
+    port: int | str,
+    username: str,
+    password: str,
+) -> None:
+    """Rename a Postgres database after terminating backends this role can signal.
+
+    Connects to the cluster's 'postgres' maintenance database in AUTOCOMMIT mode, like
+    ``drop_pg_database_if_exists``, and runs ``ALTER DATABASE ... RENAME TO``. Postgres
+    refuses the rename while a session is connected to ``db_name`` or when ``new_name``
+    exists, and that error is raised: the database keeps its name.
+    """
+    for name in (db_name, new_name):
+        _confirmed_databases.discard((_direct_host(host), int(port), name))
+    engine = create_async_engine(
+        _build_maintenance_url(host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )
+    try:
+        connection = await engine.connect()
+        try:
+            connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await connection.execute(text(_TERMINATE_PERMITTED_SESSIONS), {"db": db_name})
+            await connection.execute(RenameDatabase(db_name, new_name))
+        finally:
+            await connection.close()
+    finally:
         await engine.dispose()
+
+
+def create_pg_database_engine(
+    db_name: str, host: str, port: int | str, username: str, password: str
+) -> AsyncEngine:
+    """An engine on the existing database ``db_name``, reached like the maintenance
+    database is (direct endpoint, ``DATABASE_CONNECT_ARGS``). The caller disposes it."""
+    return create_async_engine(
+        _build_db_url(db_name, host, port, username, password),
+        connect_args=_admin_connect_args(),
+    )

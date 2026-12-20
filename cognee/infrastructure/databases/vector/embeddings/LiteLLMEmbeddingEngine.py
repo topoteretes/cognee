@@ -12,7 +12,6 @@ import numpy as np
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
@@ -38,8 +37,13 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     sane_limit,
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
+    embedding_attempt_deadline,
     embedding_retry_condition,
+    embedding_retry_stop_condition,
+    embedding_timeout_message,
+    get_embedding_http_timeout,
 )
+from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
     count_input_tokens,
     handle_embedding_response,
@@ -145,6 +149,16 @@ def _uses_nvidia_nim(provider: str | None, model: str | None) -> bool:
     )
 
 
+class _ZeroClientRetries(int):
+    """Keep numeric zero through LiteLLM 1.105's ``max_retries or default``."""
+
+    def __new__(cls):
+        return super().__new__(cls, 0)
+
+    def __bool__(self):
+        return True
+
+
 class LiteLLMEmbeddingEngine(EmbeddingEngine):
     """
     Engine for embedding text using a specific LLM model, supporting mock and actual
@@ -181,6 +195,7 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
         self.endpoint = endpoint
         self.api_version = api_version
         self.provider = provider
+        self.http_timeout = get_embedding_http_timeout()
         self.model = model
         self.dimensions = dimensions
         self.tokenizer = self.get_tokenizer()
@@ -219,8 +234,31 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                 )
 
     @observe(as_type="embeddings")
+    async def embed_text(self, text: list[str]) -> EmbeddingResult:
+        """
+        Embed a list of text strings; returns their vectors and the input-token count.
+
+        A text longer than the model's input limit is embedded as consecutive token
+        windows in the same request, and its vector is their token-weighted mean
+        (embeddings/token_windows.py). A window the provider still rejects, when the
+        tokenizer counts fewer tokens than the provider does, is recovered by
+        :meth:`_embed_request`, which also retries: each request by itself, so a
+        failure never sends again a request of the same call that already succeeded.
+
+        Parameters:
+        -----------
+
+            - text (List[str]): A list of strings to be embedded.
+
+        Returns:
+        --------
+
+            - EmbeddingResult: A vector per input text and the input tokens consumed.
+        """
+        return await embed_in_windows(self, text, self._embed_request)
+
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(2, 128),
         # Skip the retry chain for terminal error classes. Authentication /
         # authorization / not-found / bad-request / unprocessable errors will
@@ -248,12 +286,13 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
-    async def embed_text(self, text: list[str]) -> EmbeddingResult:
+    async def _embed_request(self, text: list[str]) -> EmbeddingResult:
         """
-        Embed a list of text strings; returns their vectors and the input-token count.
+        Send ``text`` (already cut into windows by :meth:`embed_text`) in one request,
+        retried on a transient failure.
 
-        If the input exceeds the model's context window, the method will recursively split the
-        input and combine the results. It handles both mock and live embedding scenarios,
+        If the provider still rejects the input as too long, the method will recursively split
+        the input and combine the results. It handles both mock and live embedding scenarios,
         logging errors for any encountered exceptions, and raising specific exceptions for
         context window issues and embedding failures.
 
@@ -322,17 +361,17 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
                     if self.input_type:
                         embedding_kwargs["input_type"] = self.input_type
 
-                    # Ensure each attempt does not hang indefinitely. The
-                    # deadline is TOTAL per attempt and starts before any
-                    # network I/O. LiteLLM's HTTP client keeps at most 500
-                    # connections per host, so under large loads a request
-                    # can spend most of the deadline waiting client-side for
-                    # one; 600s absorbs that while still catching a genuinely
-                    # hung request (matches the OpenAI-compatible engine's
-                    # deadline).
+                    # Tenacity retries each window. A nested provider retry
+                    # would send the same input again before we see the timeout.
+                    embedding_kwargs["timeout"] = self.http_timeout
+                    embedding_kwargs["num_retries"] = 0
+                    embedding_kwargs["max_retries"] = _ZeroClientRetries()
+                    # Backstop above the pool wait plus full attempts: LiteLLM's
+                    # aiohttp transport has no write timeout, so an upload to a
+                    # server that stopped reading would otherwise never end.
                     response = await asyncio.wait_for(
                         litellm.aembedding(**embedding_kwargs),
-                        timeout=600.0,
+                        timeout=embedding_attempt_deadline(self.http_timeout),
                     )
 
                 embedding_response = [
@@ -411,18 +450,16 @@ class LiteLLMEmbeddingEngine(EmbeddingEngine):
             logger.error("Embedding input exceeds the model's max length: %s", str(error))
             raise
 
-        except asyncio.TimeoutError as e:
+        except (litellm.exceptions.Timeout, httpx.TimeoutException, asyncio.TimeoutError) as e:
             # Per-attempt timeout – likely an unreachable endpoint
             logger.error(
                 "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'. "
                 "Verify that the endpoint is reachable and correct.",
                 str(self.endpoint),
             )
-            raise EmbeddingException(
-                "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
-            ) from e
+            raise EmbeddingException(embedding_timeout_message(self.http_timeout)) from e
 
-        except (httpx.ConnectError, httpx.ReadTimeout) as e:
+        except httpx.ConnectError as e:
             logger.error(
                 "Failed to connect to embedding endpoint. EMBEDDING_ENDPOINT='%s'. "
                 "Ensure the URL is correct and the server is running.",

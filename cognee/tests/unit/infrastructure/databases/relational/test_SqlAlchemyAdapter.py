@@ -339,3 +339,83 @@ class TestSQLAlchemyAdapterSqlitePoolArgs:
                 return (await session.execute(text("select 41 + 1"))).scalar()
 
         assert asyncio.run(run()) == 42
+
+
+async def _adapter_with_one_data_row(tmp_path):
+    from uuid import uuid4
+
+    from cognee.infrastructure.databases.relational import Base
+    from cognee.modules.data.models import Data, Dataset
+
+    adapter = SQLAlchemyAdapter(f"sqlite+aiosqlite:///{tmp_path}/db.sqlite")
+    async with adapter.engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    dataset_id, data_id = uuid4(), uuid4()
+    async with adapter.get_async_session() as session:
+        session.add(Dataset(id=dataset_id, name="d", owner_id=uuid4()))
+        session.add(Data(id=data_id, dataset_id=dataset_id, name="x", owner_id=uuid4()))
+        await session.commit()
+    return adapter, dataset_id, data_id
+
+
+async def _data_count(adapter, data_id):
+    from sqlalchemy import func, select
+
+    from cognee.modules.data.models import Data
+
+    async with adapter.get_async_session() as session:
+        return await session.scalar(select(func.count()).where(Data.id == data_id))
+
+
+@pytest.mark.asyncio
+async def test_delete_data_entity_deletes_its_evidence_in_the_same_transaction(tmp_path):
+    from uuid import uuid4
+
+    from sqlalchemy import func, select
+
+    from cognee.modules.provenance.edge_evidence.models import ProvenanceEdgeEvidence
+
+    adapter, dataset_id, data_id = await _adapter_with_one_data_row(tmp_path)
+    async with adapter.get_async_session() as session:
+        for owner in (data_id, uuid4()):
+            session.add(
+                ProvenanceEdgeEvidence(
+                    user_id=uuid4(),
+                    dataset_id=dataset_id,
+                    data_id=owner,
+                    chunk_id=uuid4(),
+                    edge_id=uuid4(),
+                    source_node_id=uuid4(),
+                    destination_node_id=uuid4(),
+                    relationship_name="is_a",
+                )
+            )
+        await session.commit()
+
+    await adapter.delete_data_entity(data_id, dataset_id)
+
+    async with adapter.get_async_session() as session:
+        left = await session.scalars(select(ProvenanceEdgeEvidence.data_id))
+        assert data_id not in set(left)
+        assert await session.scalar(select(func.count()).select_from(ProvenanceEdgeEvidence)) == 1
+    assert await _data_count(adapter, data_id) == 0
+    await adapter.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_evidence_delete_rolls_the_data_delete_back(tmp_path, monkeypatch):
+    """No row is left that a later review would cite: the delete fails whole and can be retried."""
+    from sqlalchemy import text as sql_text
+
+    from cognee.modules.provenance.edge_evidence import cleanup
+
+    adapter, dataset_id, data_id = await _adapter_with_one_data_row(tmp_path)
+    monkeypatch.setattr(
+        cleanup, "evidence_delete_statement", lambda *args: sql_text("DELETE FROM missing_table")
+    )
+
+    with pytest.raises(Exception, match="missing_table"):
+        await adapter.delete_data_entity(data_id, dataset_id)
+
+    assert await _data_count(adapter, data_id) == 1
+    await adapter.engine.dispose()
