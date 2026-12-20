@@ -36,3 +36,43 @@ def test_chunk_by_word_splits(input_text):
     space_test = np.array([" " not in chunk[0].strip() for chunk in chunks])
 
     assert np.all(space_test), f"These chunks contain spaces within them: {chunks[~space_test]}"
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
+        (
+            "Pi is 3.14 roughly. Done.",
+            [
+                ("Pi ", "word"),
+                ("is ", "word"),
+                ("3.14 ", "word"),
+                ("roughly. ", "sentence_end"),
+                ("Done.", "sentence_end"),
+            ],
+        ),
+        (
+            "Version 1.2.3 shipped. Nice.",
+            [
+                ("Version ", "word"),
+                ("1.2.3 ", "word"),
+                ("shipped. ", "sentence_end"),
+                ("Nice.", "sentence_end"),
+            ],
+        ),
+        # A sentence-final period after a number still ends the sentence.
+        (
+            "It is 3. Done.",
+            [
+                ("It ", "word"),
+                ("is ", "word"),
+                ("3. ", "sentence_end"),
+                ("Done.", "sentence_end"),
+            ],
+        ),
+    ],
+)
+def test_chunk_by_word_decimal_point_is_not_a_sentence_end(input_text, expected):
+    chunks = list(chunk_by_word(input_text))
+    assert chunks == expected
+    assert "".join(chunk[0] for chunk in chunks) == input_text

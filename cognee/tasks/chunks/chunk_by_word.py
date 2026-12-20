@@ -68,6 +68,18 @@ def chunk_by_word(data: str) -> Iterator[tuple[str, str]]:
             i += 1
             continue
 
+        # A "." between two digits is a decimal/version separator (3.14,
+        # 1.2.3), not a sentence ending; splitting there cuts the number
+        # across two sentences downstream in chunk_by_sentence.
+        if (
+            character == "."
+            and 0 < i < len(data) - 1
+            and data[i - 1].isdecimal()
+            and data[i + 1].isdecimal()
+        ):
+            i += 1
+            continue
+
         if re.match(SENTENCE_ENDINGS, character):
             # Look ahead for whitespace
             next_i = i + 1
