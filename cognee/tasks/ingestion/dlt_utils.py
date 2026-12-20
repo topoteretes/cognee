@@ -324,12 +324,13 @@ async def load_dlt_manifest(raw_data_location: str) -> dict:
         return json.loads(file.read())
 
 
-def manifest_row_revision(row: dict, foreign_keys: list) -> str:
+def manifest_row_revision(row: dict, foreign_keys: list, node_set: list[str]) -> str:
     """Hash of what cognee emits for one manifest row, apart from the rows it points at.
 
     Its text, its value cells and its time cells, which the selections of ``add()``
-    decide, and its table's foreign-key definitions. Not the ids of the rows its foreign
-    keys resolve to: when such a row changes, only the edge to it is written again
+    decide, its table's foreign-key definitions, and the node sets the source is added
+    under (``node_set``), which every row of it belongs to. Not the ids of the rows its
+    foreign keys resolve to: when such a row changes, only the edge to it is written again
     (``extract_dlt_source_edges``), not this row.
     """
     import hashlib
@@ -339,6 +340,7 @@ def manifest_row_revision(row: dict, foreign_keys: list) -> str:
         "column_values": row.get("column_values") or {},
         "timestamps": row.get("timestamps") or {},
         "foreign_keys": foreign_keys,
+        "node_set": sorted(node_set),
     }
     return hashlib.sha256(json.dumps(emitted, sort_keys=True, default=str).encode()).hexdigest()
 

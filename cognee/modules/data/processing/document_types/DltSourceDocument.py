@@ -31,12 +31,17 @@ class DltSourceDocument(Document):
     # whole. Private: a fact about one run, never a node property.
     _applied_row_ids: set = PrivateAttr(default_factory=set)
 
+    def node_set_names(self) -> list[str]:
+        """The node sets the source was added under; each of its rows belongs to them."""
+        return [getattr(node_set, "name", node_set) for node_set in self.belongs_to_set or []]
+
     async def read(self, chunker_cls: builtins.type[Chunker], max_chunk_size: int):
         from cognee.modules.chunking.models.DltRow import DltRow
         from cognee.tasks.ingestion.dlt_utils import load_dlt_manifest, manifest_row_revision
 
         manifest = await load_dlt_manifest(self.raw_data_location)
         tables = manifest.get("tables", {})
+        node_set = self.node_set_names()
 
         for chunk_index, row in enumerate(manifest.get("rows", [])):
             if row["node_id"] in self._applied_row_ids:
@@ -50,7 +55,7 @@ class DltSourceDocument(Document):
                 name=f"{row['table_name']}:{row['primary_key_value']}",
                 text=text,
                 row_revision=manifest_row_revision(
-                    row, tables.get(row["table_name"], {}).get("foreign_keys", [])
+                    row, tables.get(row["table_name"], {}).get("foreign_keys", []), node_set
                 ),
                 chunk_size=len(text.split()),
                 chunk_index=chunk_index,
