@@ -50,6 +50,8 @@ from .dlt_utils import (
     column_selected,
     document_source_tag,
     document_write_disposition,
+    load_dlt_manifest,
+    table_source_name,
     worst_dlt_cleanup,
 )
 from .ingest_dlt_source import (
@@ -108,14 +110,27 @@ async def check_dlt_replacement(
             ),
             name="DltDocumentSourceNotUpdatable",
         )
-    source_name = getattr(dlt_item, "name", None) or dataset_name
+    source_name = table_source_name(dlt_item, dataset_name)
     manifest_id = await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user)
     if manifest_id != pinned_id:
+        hint = ""
+        dlt_name = getattr(dlt_item, "name", None)
+        if dlt_name and dlt_name != source_name:
+            shared_id = await get_unique_data_id(
+                dlt_manifest_identifier(dataset_name, dlt_name), user
+            )
+            if shared_id == pinned_id:
+                # A database stored before each database had a name of its own.
+                hint = (
+                    f" Document {pinned_id} was stored under the name {dlt_name!r}, which "
+                    "every database shared; this database is now stored under its own. "
+                    "Add it again with add() and forget that document."
+                )
         raise CogneeValidationError(
             message=(
                 f"DLT source {source_name!r} resolves to manifest {manifest_id}, not the "
                 f"document {pinned_id} being updated. update() replaces a DLT source under "
-                "the same source name."
+                f"the same source name.{hint}"
             ),
             name="DltSourceIdentityMismatch",
         )
@@ -286,7 +301,7 @@ async def resolve_dlt_sources(
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
         )
-        source_name = getattr(dlt_item, "name", None) or dataset_name
+        source_name = table_source_name(dlt_item, dataset_name)
         if not rows and rows.loaded_tables:
             if write_disposition != "append":
                 # A source the dataset holds no manifest for owes nothing.
@@ -306,6 +321,9 @@ async def resolve_dlt_sources(
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
             source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
+            unread=await _unread_stored_tables(
+                source_name, dataset_name, user, dataset_id, rows.loaded_tables
+            ),
         )
         if item is not None:
             if item.data_id in manifest_data_ids:
@@ -447,6 +465,64 @@ async def _stored_manifest(source_name: str, dataset_name: str, user: User, data
     return None
 
 
+async def _unread_stored_tables(
+    source_name: str,
+    dataset_name: str,
+    user: User,
+    dataset_id: UUID,
+    loaded_tables: frozenset[str],
+) -> dict | None:
+    """The tables and rows a source's stored manifest holds that this load did not read,
+    as ``{"tables": ..., "rows": ...}``; None when it read every stored table.
+
+    A load reads the tables it selected (a source loaded with some of its resources, a
+    database read with a ``query`` on one table). What it read replaces what is stored
+    for those tables, and says nothing about the others, whose rows the new manifest
+    keeps (``_carry_unread_tables``).
+    """
+    stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
+    if stored is None or set(stored.system_metadata["tables"]) <= loaded_tables:
+        return None
+    manifest = await load_dlt_manifest(stored.raw_data_location)
+    return {
+        "tables": {
+            name: table for name, table in manifest["tables"].items() if name not in loaded_tables
+        },
+        "rows": [row for row in manifest["rows"] if row["table_name"] not in loaded_tables],
+    }
+
+
+def _carry_unread_rows(
+    unread: dict, fk_lookup: dict, key_columns: dict[str, list[str]], column_lookup
+) -> list[dict]:
+    """The rows of the tables a load did not read (``_unread_stored_tables``), as they go
+    into the new manifest.
+
+    A row is kept as it was stored. Its foreign keys into a table that was read are
+    pointed at the rows now loaded, by the value recorded with each (a row's node id
+    changes with its content), and one whose target is gone is dropped, as it would be
+    had the row been read.
+    """
+    rows = []
+    for stored_row in unread["rows"]:
+        references = []
+        for reference in stored_row["fk_references"]:
+            target_table = reference["target_table"]
+            if target_table not in unread["tables"]:
+                value = reference["target_pk_value"]
+                if reference["target_column"] == ", ".join(key_columns.get(target_table, [])):
+                    node_id = fk_lookup.get((target_table, value))
+                else:
+                    columns = tuple(reference["target_column"].split(", "))
+                    node_id = column_lookup(target_table, columns).get(value)
+                if node_id is None:
+                    continue
+                reference = {**reference, "target_node_id": str(node_id)}
+            references.append(reference)
+        rows.append({**stored_row, "fk_references": references})
+    return rows
+
+
 def _kept_empty_source(stored, loaded_tables: frozenset[str], forget: bool) -> str | None:
     """Why the manifest ``stored`` of a source that loaded empty is kept, as a
     ``DLT_CLEANUP_*`` outcome; None when it is to be forgotten.
@@ -503,8 +579,16 @@ async def _build_source_manifest_item(
     column_value_columns: dict | None = None,
     temporal_columns: dict | None = None,
     source_label: str | None = None,
+    unread: dict | None = None,
 ) -> DataItem | None:
     """Build a single manifest DataItem describing a whole DLT source.
+
+    ``unread`` holds the tables and rows of the source's stored manifest that this load
+    did not read (``_unread_stored_tables``): the rows are kept as stored, so a load of some of
+    a source's tables replaces those tables only. A new row's foreign key into such a
+    table finds its target when it references the table's key; one that references
+    another column (a UNIQUE column) does not, since a manifest keeps a row's key and
+    text, not its cells.
 
     ``source_label`` names the database a connection-string source reads
     (``SOURCE_LABEL_ATTR``); the manifest records it so the source's table nodes
@@ -562,6 +646,13 @@ async def _build_source_manifest_item(
     # The columns each table's rows are keyed on: an FK to those finds its target
     # row through fk_lookup; an FK to other columns through an index of their values.
     key_columns = {row.table_name: row.primary_key_columns for row in unique_rows.values()}
+    read_key_columns = dict(key_columns)
+    if unread is not None:
+        # The rows of the tables this load did not read are targets too.
+        for stored_row in unread["rows"]:
+            table_name = stored_row["table_name"]
+            fk_lookup[(table_name, stored_row["primary_key_value"])] = UUID(stored_row["node_id"])
+            key_columns[table_name] = stored_row["primary_key_column"].split(", ")
     rows_of: dict[str, list[tuple[DltRowData, UUID]]] = {}
     for key, row in unique_rows.items():
         rows_of.setdefault(row.table_name, []).append((row, node_ids[key]))
@@ -626,6 +717,10 @@ async def _build_source_manifest_item(
             ref_col,
             ref,
         )
+
+    if unread is not None:
+        tables.update(unread["tables"])
+        manifest_rows.extend(_carry_unread_rows(unread, fk_lookup, read_key_columns, column_lookup))
 
     # Deterministic ordering so the manifest content hash is stable across
     # re-ingests of unchanged data (content change drives reprocessing).
@@ -1562,10 +1657,9 @@ def _resolve_fk_references(
     Both lookups hold only the rows of this manifest, so an FK finds its target
     only when both tables are loaded by the same ``add()``. A target loaded by an
     earlier or a later ``add()`` is never linked, and nothing revisits this row
-    when it arrives. Loading the tables separately does not help within one dataset
-    either: every connection-string source is named ``sql_database``, so a second
-    ``add()`` of the same database maps to the same manifest id and is skipped as
-    already completed.
+    when it arrives. The exception is a source loaded a few tables at a time: the
+    rows its manifest keeps for the tables a load did not read are in
+    ``row_id_lookup`` too (``_build_source_manifest_item``).
     """
     references = []
     key_columns = key_columns or {}
