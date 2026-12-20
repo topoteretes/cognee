@@ -32,7 +32,10 @@ export default async function getSkills(
       headers: { "Content-Type": "application/json" },
     });
     const data: SkillRaw[] = await response.json();
-    if (!Array.isArray(data)) break;
+    // An error object on any page means the list is incomplete; return
+    // empty (the pre-pagination behaviour) instead of a partial list
+    // that looks successful.
+    if (!Array.isArray(data)) return [];
 
     // A pod that honours limit but ignores offset returns the same full
     // page forever; stop instead of paging (and growing memory) endlessly.

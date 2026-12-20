@@ -99,4 +99,18 @@ describe("getSkills", () => {
 
     await expect(getSkills(instance, "dataset-1")).resolves.toEqual([]);
   });
+
+  it("returns an empty list when a later page is a non-array error", async () => {
+    const firstPage = rawSkills(1000);
+    const fetch = jest
+      .fn()
+      .mockResolvedValueOnce({ json: async () => firstPage } as Response)
+      .mockResolvedValueOnce({
+        json: async () => ({ error: "nope" }),
+      } as Response);
+    const instance = { fetch } as unknown as CogneeInstance;
+
+    await expect(getSkills(instance, "dataset-1")).resolves.toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
 });
