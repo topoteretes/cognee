@@ -766,9 +766,15 @@ def document_revision(item: DataItem) -> str:
     rendered = {
         "text": item.data,
         "url": item.system_metadata.get("url"),
-        "node_set": sorted(item.node_set or []),
+        "node_set": row_node_set(item),
     }
     return hashlib.sha256(json.dumps(rendered, sort_keys=True).encode()).hexdigest()
+
+
+def row_node_set(item: DataItem) -> list[str]:
+    """The node sets a document row names, as recorded on its document
+    (``ROW_NODE_SET_KEY``)."""
+    return sorted(item.node_set or [])
 
 
 def _external_id(row: DltRowData) -> str | None:
@@ -782,9 +788,12 @@ def _external_id(row: DltRowData) -> str | None:
 # (``document_revision``), kept apart from the document's id. The pending revision is that
 # hash of a newer row that waits in staging: the document still holds the revision before,
 # and the next cognify builds the new one from the staged row
-# (``pending_document_revisions``).
+# (``pending_document_revisions``). The row's own node sets are kept beside the revision:
+# an edit that changes them cannot be applied chunk by chunk, and the revision alone does
+# not say whether it did.
 RECORD_KEY = "record_key"
 REVISION_KEY = "revision"
+ROW_NODE_SET_KEY = "row_node_set"
 PENDING_REVISION_KEY = "pending_revision"
 
 
@@ -888,6 +897,7 @@ async def _sync_document_source(
         item.data_id = identity.data_id
         item.system_metadata[RECORD_KEY] = row.primary_key_value
         item.system_metadata[REVISION_KEY] = revision
+        item.system_metadata[ROW_NODE_SET_KEY] = row_node_set(item)
         items.append(item)
     await _refresh_row_metadata(items, dataset_id)
     await _mark_pending_revisions(
@@ -1253,17 +1263,18 @@ async def _stable_row_ids(rows: list[DltRowData], user: User, dataset_id: UUID) 
 
 
 async def _refresh_row_metadata(items: list[DataItem], dataset_id: UUID) -> None:
-    """Write the tree position, the record key and the revision onto rows that are already
-    ingested. add() skips a record whose content is unchanged, so a moved row would
-    otherwise keep its old parent, and a document stored before record keys and revisions
-    were recorded would never get them. Only these keys change, and only where they differ."""
+    """Write the tree position, the record key, the revision and the row's node sets onto
+    rows that are already ingested. add() skips a record whose content is unchanged, so a
+    moved row would otherwise keep its old parent, and a document stored before record keys
+    and revisions were recorded would never get them. Only these keys change, and only
+    where they differ."""
     wanted = {
         item.data_id: refreshed
         for item in items
         if (
             refreshed := {
                 key: item.system_metadata[key]
-                for key in ("structure", RECORD_KEY, REVISION_KEY)
+                for key in ("structure", RECORD_KEY, REVISION_KEY, ROW_NODE_SET_KEY)
                 if key in item.system_metadata
             }
         )
