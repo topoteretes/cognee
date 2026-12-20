@@ -1,7 +1,7 @@
 """Which ``pipeline_runs`` rows a user may read.
 
-One predicate for every reader of the table (the activity feed, memory stats,
-memory gaps), so they cannot disagree about what a caller sees.
+One predicate for every reader of the table (the activity feed, memory usage,
+coverage and health), so they cannot disagree about what a caller sees.
 """
 
 from uuid import UUID

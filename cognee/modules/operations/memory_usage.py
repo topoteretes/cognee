@@ -1,6 +1,6 @@
 """Memory usage, aggregated from the operation records in ``pipeline_runs``.
 
-``get_memory_stats`` answers "who used memory, for what, and what did it cost":
+``get_memory_usage`` answers "who used memory, for what, and what did it cost":
 calls, failures, latency and tokens per operation, user, dataset and day. It
 reads the single row every ``remember``, ``recall``, ``search``, ``forget``,
 ``improve``, ``delete`` and ``prune`` call writes (``record_operation``) and
@@ -49,7 +49,7 @@ def _count_outcome(outcome: OperationOutcome) -> ColumnElement[int]:
     return func.sum(case((PipelineRun.outcome == outcome.value, 1), else_=0))
 
 
-async def get_memory_stats(
+async def get_memory_usage(
     user_id: UUID, since: datetime, until: datetime, dataset_id: UUID | None = None
 ) -> list[dict]:
     """Memory operations in ``[since, until)``, one entry per day, operation, user and dataset.

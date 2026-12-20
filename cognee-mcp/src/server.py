@@ -1485,18 +1485,31 @@ async def cognify_status(
 
 
 ReportDays = Annotated[int, Field(ge=1, description="How many days back from now to report on.")]
+StaleAfterHours = Annotated[
+    float | None,
+    Field(
+        gt=0,
+        description=(
+            "Report a data source as stale when its last sync is older than this many hours. "
+            "Omit to report the age of each sync without calling any stale."
+        ),
+    ),
+]
 
 
-async def _memory_report(report: str, days: int, dataset_id: str | None) -> list:
-    """The ``stats`` or ``gaps`` report of the last ``days`` days, as one JSON text reply."""
+async def _memory_report(
+    report: str, days: int, dataset_id: str | None, stale_after_hours: float | None = None
+) -> list:
+    """The ``usage``, ``coverage`` or ``health`` report of the last ``days`` days, as JSON text."""
     parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
     if invalid:
         return invalid
     until = datetime.now(timezone.utc)
+    stale_after = timedelta(hours=stale_after_hours) if stale_after_hours else None
     with redirect_stdout(sys.stderr):
         try:
             result = await cognee_client.get_memory_report(
-                report, until - timedelta(days=days), until, parsed_dataset_id
+                report, until - timedelta(days=days), until, parsed_dataset_id, stale_after
             )
         except Exception as e:
             error_msg = _tool_error_text(f"Memory {report} failed", e)
@@ -1506,7 +1519,7 @@ async def _memory_report(report: str, days: int, dataset_id: str | None) -> list
 
 
 @registry.tool(tags={"status"})
-async def memory_stats(days: ReportDays = 7, dataset_id: DatasetId = None) -> list:
+async def memory_usage(days: ReportDays = 7, dataset_id: DatasetId = None) -> list:
     """How memory was used: calls, failures, latency and tokens.
 
     One entry per day, operation (remember, recall, search, forget, improve),
@@ -1515,22 +1528,40 @@ async def memory_stats(days: ReportDays = 7, dataset_id: DatasetId = None) -> li
     do. Token fields are null when no call in the entry measured them. Pass
     dataset_id to report on one dataset.
     """
-    return await _memory_report("stats", days, dataset_id)
+    return await _memory_report("usage", days, dataset_id)
 
 
 @registry.tool(tags={"status"})
-async def memory_gaps(days: ReportDays = 7, dataset_id: DatasetId = None) -> list:
-    """Whether memory is answering: hit rate, why recalls missed, missed questions.
+async def memory_coverage(days: ReportDays = 7, dataset_id: DatasetId = None) -> list:
+    """How much of what was asked memory could answer: hit rate, miss causes, missed questions.
 
     Reports recall and search calls as hits (returned stored memory), misses,
     failed and unmeasured, the misses per cause (`no_match`, or the memory
-    state reported instead of searching, such as `build_failed`), the
+    state reported instead of searching, such as `build_failed`), and the
     questions that missed or were asked again and whether a later call
-    answered them, and every other failed run (remember, improve, pipelines).
-    Questions are only my own and my agents'. Pass dataset_id to report on one
-    dataset.
+    answered them. Questions are only my own and my agents'. Pass dataset_id
+    to report on one dataset.
     """
-    return await _memory_report("gaps", days, dataset_id)
+    return await _memory_report("coverage", days, dataset_id)
+
+
+@registry.tool(tags={"status"})
+async def memory_health(
+    days: ReportDays = 7,
+    dataset_id: DatasetId = None,
+    stale_after_hours: StaleAfterHours = None,
+) -> list:
+    """Whether memory is in a state to answer, and whether its data is fresh.
+
+    `status` is `ok` or `degraded`. `sources` lists each connected data source
+    with when it last synced, how long ago, its latest sync and `issues`
+    (`never_synced`, `sync_degraded`, `sync_failed:<reason>`, `stale`).
+    `datasets` gives the memory state of each dataset I can read and when it
+    was last built. `failed_runs` are the remember, improve and pipeline runs
+    that failed in the last `days` days. Use this when answers look out of
+    date or empty.
+    """
+    return await _memory_report("health", days, dataset_id, stale_after_hours)
 
 
 # ---------------------------------------------------------------------------

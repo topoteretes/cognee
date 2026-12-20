@@ -5,7 +5,7 @@ record per non-pipeline operation — plus in-memory OTEL spans, so the
 frontend can render an activity timeline and trace viewer.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
@@ -32,17 +32,6 @@ _SINCE_DESCRIPTION = (
     "Defaults to seven days before `until`."
 )
 _UNTIL_DESCRIPTION = "End of the window, exclusive, ISO-8601. Defaults to now."
-_DEFAULT_WINDOW = timedelta(days=7)
-
-
-def _window(since: datetime | None, until: datetime | None) -> tuple[datetime, datetime]:
-    """The ``[since, until)`` window of an aggregate, both in UTC."""
-    until = _in_utc(until) if until else datetime.now(timezone.utc)
-    return (_in_utc(since) if since else until - _DEFAULT_WINDOW), until
-
-
-def _in_utc(moment: datetime) -> datetime:
-    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
 
 
 def get_activity_router() -> APIRouter:
@@ -294,8 +283,8 @@ def get_activity_router() -> APIRouter:
             for run, ds_name, owner_id, owner_email in rows
         ]
 
-    @router.get("/stats")
-    async def get_stats(
+    @router.get("/usage")
+    async def get_usage(
         dataset_id: UUID | None = Query(None, description=_DATASET_DESCRIPTION),
         since: datetime | None = Query(None, description=_SINCE_DESCRIPTION),
         until: datetime | None = Query(None, description=_UNTIL_DESCRIPTION),
@@ -309,7 +298,7 @@ def get_activity_router() -> APIRouter:
         aggregated from their operation records.
 
         ## Response
-        `{"since", "until", "stats": [...]}`. Each entry of `stats`:
+        `{"since", "until", "usage": [...]}`. Each entry of `usage`:
         - **day** (str): `YYYY-MM-DD`, UTC. **operation** (str).
         - **user_id** (str|null), **dataset_id** (str|null; null for a call that
           named no single dataset).
@@ -323,23 +312,18 @@ def get_activity_router() -> APIRouter:
         Work an operation launches (the pipelines and the improve of a
         `remember`) is counted in that operation's entry, not on its own.
         """
-        from cognee.modules.operations.memory_stats import get_memory_stats
+        from cognee.modules.operations.memory_reports import memory_report
 
-        since, until = _window(since, until)
-        return {
-            "since": since.isoformat(),
-            "until": until.isoformat(),
-            "stats": await get_memory_stats(user.id, since, until, dataset_id),
-        }
+        return await memory_report("usage", user.id, since, until, dataset_id)
 
-    @router.get("/gaps")
-    async def get_gaps(
+    @router.get("/coverage")
+    async def get_coverage(
         dataset_id: UUID | None = Query(None, description=_DATASET_DESCRIPTION),
         since: datetime | None = Query(None, description=_SINCE_DESCRIPTION),
         until: datetime | None = Query(None, description=_UNTIL_DESCRIPTION),
         user: User = Depends(get_authenticated_user),
     ):
-        """Where memory failed to answer: hit rate, miss causes, missed questions.
+        """Memory coverage: hit rate, miss causes, missed questions.
 
         Reads what each `recall` and `search` recorded about its result, over
         the calls the caller may see. Calls made before results were recorded
@@ -364,17 +348,63 @@ def get_activity_router() -> APIRouter:
           later call for the same question was a hit. Only the caller's own
           and its agents' questions, and none where `COGNEE_LOG_SEARCH_HISTORY`
           is off: question text lives in search history.
-        - **failed_runs** (list): every other failed run (remember, improve,
-          pipelines): `{name, error_class, count, last_failed_at}`.
-        """
-        from cognee.modules.operations.memory_gaps import get_memory_gaps
 
-        since, until = _window(since, until)
-        return {
-            "since": since.isoformat(),
-            "until": until.isoformat(),
-            **await get_memory_gaps(user.id, since, until, dataset_id),
-        }
+        Failed store, build and improve runs are in `GET /activity/health`.
+        """
+        from cognee.modules.operations.memory_reports import memory_report
+
+        return await memory_report("coverage", user.id, since, until, dataset_id)
+
+    @router.get("/health")
+    async def get_health(
+        dataset_id: UUID | None = Query(None, description=_DATASET_DESCRIPTION),
+        since: datetime | None = Query(None, description=_SINCE_DESCRIPTION),
+        until: datetime | None = Query(None, description=_UNTIL_DESCRIPTION),
+        stale_after_hours: float | None = Query(
+            None,
+            gt=0,
+            description=(
+                "Report a data source as `stale` when its last sync is older than this "
+                "many hours, or it never synced. Without it no age is called stale."
+            ),
+        ),
+        user: User = Depends(get_authenticated_user),
+    ):
+        """Memory health: is memory in a state to answer, and is its data fresh.
+
+        The data sources and datasets are read as they are now; `since` and
+        `until` bound `failed_runs` only.
+
+        ## Response
+        - **since** / **until** (str).
+        - **status** (str): `ok` when no source has issues, no dataset is in a
+          failed state (`indexing_failed`, `extraction_failed`) and
+          `failed_runs` is empty; otherwise `degraded`.
+        - **checked_at** (str): when the sources and datasets were read.
+        - **sources** (list): the active integration connections of the caller
+          and its agents: `{connection_id, provider, account, last_synced_at,
+          seconds_since_sync, sync_status, latest_sync, issues}`. `latest_sync`
+          is null or `{state, phase, reason, started_at, ended_at, dataset_id}`
+          of the newest sync run. `issues` (list[str]) is empty when nothing is
+          wrong, else any of `never_synced`, `sync_degraded`,
+          `sync_<state>[:<reason>]` (the newest sync ended `failed`, `partial`,
+          `blocked` or `cancelled`) and `stale`. With `dataset_id`, only the
+          sources whose newest sync wrote to that dataset.
+        - **datasets** (list): the datasets the caller can read: `{dataset_id,
+          name, state, search_level, searchable, graph_ready, message,
+          indexing_status, cognify_status, error_class, error_message,
+          last_built_at}`, as `GET /datasets/status/memory` reports them, plus
+          the time of the newest completed run that built the dataset (adding
+          or indexing data is not a build).
+        - **failed_runs** (list): every failed run in the window that is not a
+          recall, a search or a source sync (remember, improve, pipelines):
+          `{name, error_class, count, last_failed_at}`. A source's newest sync
+          speaks for it under `sources`.
+        """
+        from cognee.modules.operations.memory_reports import memory_report
+
+        stale_after = timedelta(hours=stale_after_hours) if stale_after_hours else None
+        return await memory_report("health", user.id, since, until, dataset_id, stale_after)
 
     @router.get("/spans")
     async def get_spans(user: User = Depends(get_authenticated_user)):

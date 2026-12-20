@@ -1,7 +1,7 @@
-"""GET /activity/stats and /activity/gaps: the window they pass on, and who may read.
+"""GET /activity/usage, /coverage and /health: the window they pass on, and who may read.
 
-The aggregates have their own tests against a database
-(``modules/operations/test_memory_stats_and_gaps.py``); here they are stood in
+The reports have their own tests against a database
+(``modules/operations/test_memory_reports.py``); here they are stood in
 for, and the real ``run_visibility`` decides which rows a caller sees.
 """
 
@@ -21,8 +21,9 @@ from cognee.modules.users.exceptions import PermissionDeniedError
 
 router_module = importlib.import_module("cognee.api.v1.activity.routers.get_activity_router")
 run_visibility_module = importlib.import_module("cognee.modules.operations.run_visibility")
-memory_stats_module = importlib.import_module("cognee.modules.operations.memory_stats")
-memory_gaps_module = importlib.import_module("cognee.modules.operations.memory_gaps")
+memory_usage_module = importlib.import_module("cognee.modules.operations.memory_usage")
+memory_coverage_module = importlib.import_module("cognee.modules.operations.memory_coverage")
+memory_health_module = importlib.import_module("cognee.modules.operations.memory_health")
 
 USER_ID = uuid4()
 
@@ -44,44 +45,49 @@ def _client() -> TestClient:
 
 @pytest.fixture
 def calls(monkeypatch):
-    """Stand in for both aggregates and record the arguments each was called with."""
+    """Stand in for the three reports and record the arguments each was called with."""
     seen = {}
 
-    async def fake_stats(user_id, since, until, dataset_id=None):
-        seen["stats"] = (user_id, since, until, dataset_id)
+    async def fake_usage(user_id, since, until, dataset_id=None):
+        seen["usage"] = (user_id, since, until, dataset_id)
         return [{"operation": "recall", "calls": 2}]
 
-    async def fake_gaps(user_id, since, until, dataset_id=None):
-        seen["gaps"] = (user_id, since, until, dataset_id)
+    async def fake_coverage(user_id, since, until, dataset_id=None):
+        seen["coverage"] = (user_id, since, until, dataset_id)
         return {"recalls": 2, "hits": 1, "misses": 1, "hit_rate": 0.5}
 
-    monkeypatch.setattr(memory_stats_module, "get_memory_stats", fake_stats)
-    monkeypatch.setattr(memory_gaps_module, "get_memory_gaps", fake_gaps)
+    async def fake_health(user_id, since, until, dataset_id=None, stale_after=None):
+        seen["health"] = (user_id, since, until, dataset_id, stale_after)
+        return {"status": "ok", "sources": [], "datasets": [], "failed_runs": []}
+
+    monkeypatch.setattr(memory_usage_module, "get_memory_usage", fake_usage)
+    monkeypatch.setattr(memory_coverage_module, "get_memory_coverage", fake_coverage)
+    monkeypatch.setattr(memory_health_module, "get_memory_health", fake_health)
     return seen
 
 
-def test_stats_default_to_the_last_seven_days_for_the_caller(calls):
+def test_usage_defaults_to_the_last_seven_days_for_the_caller(calls):
     before = datetime.now(timezone.utc)
 
-    response = _client().get("/activity/stats")
+    response = _client().get("/activity/usage")
 
     assert response.status_code == 200
-    user_id, since, until, dataset_id = calls["stats"]
+    user_id, since, until, dataset_id = calls["usage"]
     assert (user_id, dataset_id) == (USER_ID, None)
     assert before <= until <= datetime.now(timezone.utc)
     assert until - since == timedelta(days=7)
     assert response.json() == {
         "since": since.isoformat(),
         "until": until.isoformat(),
-        "stats": [{"operation": "recall", "calls": 2}],
+        "usage": [{"operation": "recall", "calls": 2}],
     }
 
 
-def test_gaps_pass_on_the_window_and_dataset_they_were_given(calls):
+def test_coverage_passes_on_the_window_and_dataset_it_was_given(calls):
     dataset_id = uuid4()
 
     response = _client().get(
-        "/activity/gaps",
+        "/activity/coverage",
         params={
             "since": "2026-12-01T00:00:00",
             "until": "2026-12-08T12:00:00+02:00",
@@ -90,7 +96,7 @@ def test_gaps_pass_on_the_window_and_dataset_they_were_given(calls):
     )
 
     assert response.status_code == 200
-    _, since, until, seen_dataset = calls["gaps"]
+    _, since, until, seen_dataset = calls["coverage"]
     # A time with no offset is UTC; one with an offset keeps it.
     assert since == datetime(2026, 12, 1, tzinfo=timezone.utc)
     assert until == datetime(2026, 12, 8, 10, tzinfo=timezone.utc)
@@ -100,7 +106,55 @@ def test_gaps_pass_on_the_window_and_dataset_they_were_given(calls):
     assert body["since"] == "2026-12-01T00:00:00+00:00"
 
 
-@pytest.mark.parametrize("route", ["stats", "gaps"])
+def test_health_defaults_to_the_last_seven_days_and_no_staleness_threshold(calls):
+    response = _client().get("/activity/health")
+
+    assert response.status_code == 200
+    user_id, since, until, dataset_id, stale_after = calls["health"]
+    assert (user_id, dataset_id, stale_after) == (USER_ID, None, None)
+    assert until - since == timedelta(days=7)
+    assert response.json() == {
+        "since": since.isoformat(),
+        "until": until.isoformat(),
+        "status": "ok",
+        "sources": [],
+        "datasets": [],
+        "failed_runs": [],
+    }
+
+
+def test_health_passes_on_the_window_dataset_and_staleness_threshold(calls):
+    dataset_id = uuid4()
+
+    response = _client().get(
+        "/activity/health",
+        params={
+            "since": "2026-12-01T00:00:00",
+            "until": "2026-12-08T12:00:00+02:00",
+            "dataset_id": str(dataset_id),
+            "stale_after_hours": "1.5",
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls["health"] == (
+        USER_ID,
+        datetime(2026, 12, 1, tzinfo=timezone.utc),
+        datetime(2026, 12, 8, 10, tzinfo=timezone.utc),
+        dataset_id,
+        timedelta(minutes=90),
+    )
+
+
+@pytest.mark.parametrize("hours", ["0", "-1"])
+def test_health_refuses_a_staleness_threshold_that_is_not_positive(calls, hours):
+    response = _client().get("/activity/health", params={"stale_after_hours": hours})
+
+    assert response.status_code == 422
+    assert "health" not in calls
+
+
+@pytest.mark.parametrize("route", ["usage", "coverage", "health"])
 def test_a_dataset_the_caller_cannot_read_is_a_403(monkeypatch, route):
     async def denied(_user_id, _permission, _dataset_ids):
         raise PermissionDeniedError("User does not have read permission on dataset")

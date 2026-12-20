@@ -1,10 +1,11 @@
-"""Where memory failed to answer, read from the operation records.
+"""Memory coverage: where memory failed to answer, read from the operation records.
 
-``get_memory_gaps`` answers "is memory working": how often a recall or search
+``get_memory_coverage`` answers "is memory working": how often a recall or search
 found stored memory, why the others missed, which questions keep missing or
-being asked again, and which store, build and improve runs failed. It reads what
-``recall_outcome`` keeps on each recall and search record, so it only covers
-calls made since that was recorded; older ones are reported as ``unmeasured``.
+being asked again. It reads what ``recall_outcome`` keeps on each recall and
+search record, so it only covers calls made since that was recorded; older ones
+are reported as ``unmeasured``. Failed store, build and improve runs are in
+``memory_health``.
 """
 
 from datetime import datetime
@@ -17,7 +18,7 @@ from cognee.modules.pipelines.models import OperationOutcome, PipelineRun
 from cognee.modules.search.models.Query import Query
 from cognee.modules.users.methods.get_visible_user_ids import get_visible_user_ids
 
-from .memory_stats import top_level_operations
+from .memory_usage import top_level_operations
 from .recall_outcome import RECALL_OPERATION, RECALL_OUTCOME_KEY, SEARCH_OPERATION
 from .run_visibility import visible_runs
 
@@ -31,10 +32,10 @@ def _count_if(condition) -> func.sum:
     return func.sum(case((condition, 1), else_=0))
 
 
-async def get_memory_gaps(
+async def get_memory_coverage(
     user_id: UUID, since: datetime, until: datetime, dataset_id: UUID | None = None
 ) -> dict:
-    """What recalls and searches in ``[since, until)`` found, and what failed.
+    """What recalls and searches in ``[since, until)`` found.
 
     Covers the rows ``user_id`` may read (``visible_runs``). Returns:
 
@@ -50,8 +51,6 @@ async def get_memory_gaps(
       ``answered_since`` (a later call for the same question was a hit). Only the
       caller's own and its agents' questions: question text is search history,
       which is private to the user who asked. Empty where search history is off.
-    - ``failed_runs``: every other failed run (remember, improve, pipelines) per
-      name and error class, with ``count`` and ``last_failed_at``.
     """
     visibility, _ = await visible_runs(user_id, dataset_id)
     in_window = top_level_operations(since, until)
@@ -104,32 +103,11 @@ async def get_memory_gaps(
         .order_by(missed_count.desc(), asked_count.desc(), question)
     )
 
-    name = func.coalesce(PipelineRun.pipeline_name, PipelineRun.operation_name)
-    failed_runs = (
-        select(
-            name.label("name"),
-            PipelineRun.error_class,
-            func.count(distinct(run)).label("count"),
-            func.max(PipelineRun.ended_at).label("last_failed_at"),
-        )
-        .where(
-            visibility,
-            _FAILED,
-            # A pipeline row has no operation name, and NOT IN over NULL matches nothing.
-            PipelineRun.operation_name.is_(None) | ~is_recall,
-            PipelineRun.started_at >= since,
-            PipelineRun.started_at < until,
-        )
-        .group_by(name, PipelineRun.error_class)
-        .order_by(func.count(distinct(run)).desc(), name, PipelineRun.error_class)
-    )
-
     async with get_relational_engine().get_async_session() as session:
         total = (await session.execute(totals)).one()
         cause_rows = (await session.execute(by_cause)).all()
         error_rows = (await session.execute(by_error)).all()
         question_rows = (await session.execute(questions)).all()
-        failed_run_rows = (await session.execute(failed_runs)).all()
 
     hits, misses, failed = total.hits or 0, total.misses or 0, total.failed or 0
     return {
@@ -154,15 +132,6 @@ async def get_memory_gaps(
                 ),
             }
             for row in question_rows
-        ],
-        "failed_runs": [
-            {
-                "name": row.name,
-                "error_class": row.error_class,
-                "count": row.count,
-                "last_failed_at": _iso(row.last_failed_at),
-            }
-            for row in failed_run_rows
         ],
     }
 

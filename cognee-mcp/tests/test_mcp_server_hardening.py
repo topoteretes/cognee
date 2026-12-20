@@ -111,8 +111,9 @@ STATUS_TOOLS = {
     # through a status call.
     "cognify_status",
     # Whether memory is used and answering: read on request, not part of the loop.
-    "memory_stats",
-    "memory_gaps",
+    "memory_usage",
+    "memory_coverage",
+    "memory_health",
 }
 # Writes a session into the graph, which in API mode no memory tool does.
 IMPROVE_TOOLS = {"improve"}

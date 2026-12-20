@@ -800,17 +800,25 @@ class CogneeClient:
             return _status_values(status)
 
     async def get_memory_report(
-        self, report: str, since: datetime, until: datetime, dataset_id: UUID | None = None
+        self,
+        report: str,
+        since: datetime,
+        until: datetime,
+        dataset_id: UUID | None = None,
+        stale_after: timedelta | None = None,
     ) -> dict[str, Any]:
-        """Memory usage (``report="stats"``) or memory gaps (``"gaps"``) in ``[since, until)``.
+        """The ``usage``, ``coverage`` or ``health`` report of memory in ``[since, until)``.
 
         The answer of ``GET /api/v1/activity/<report>``, read from that route in
-        API mode and from the same aggregates over the local store in direct mode.
+        API mode and built by the same function over the local store in direct
+        mode. ``stale_after`` applies to ``health`` only.
         """
         if self.use_api:
             params = {"since": since.isoformat(), "until": until.isoformat()}
             if dataset_id is not None:
                 params["dataset_id"] = str(dataset_id)
+            if stale_after is not None:
+                params["stale_after_hours"] = str(stale_after.total_seconds() / 3600)
             response = await self.client.get(
                 f"{self.api_url}/api/v1/activity/{report}",
                 params=params,
@@ -820,16 +828,11 @@ class CogneeClient:
             response.raise_for_status()
             return response.json()
 
-        from cognee.modules.operations.memory_gaps import get_memory_gaps
-        from cognee.modules.operations.memory_stats import get_memory_stats
+        from cognee.modules.operations.memory_reports import memory_report
 
         with redirect_stdout(sys.stderr):
             user_id = (await get_caller_user()).id
-            window = {"since": since.isoformat(), "until": until.isoformat()}
-            if report == "stats":
-                stats = await get_memory_stats(user_id, since, until, dataset_id)
-                return {**window, "stats": stats}
-            return {**window, **await get_memory_gaps(user_id, since, until, dataset_id)}
+            return await memory_report(report, user_id, since, until, dataset_id, stale_after)
 
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """

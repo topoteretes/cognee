@@ -449,7 +449,7 @@
           ]
         }
       },
-      "description": "Whether memory is answering: hit rate, why recalls missed, missed questions.\n\nReports recall and search calls as hits (returned stored memory), misses,\nfailed and unmeasured, the misses per cause (`no_match`, or the memory\nstate reported instead of searching, such as `build_failed`), the\nquestions that missed or were asked again and whether a later call\nanswered them, and every other failed run (remember, improve, pipelines).\nQuestions are only my own and my agents'. Pass dataset_id to report on one\ndataset.",
+      "description": "How much of what was asked memory could answer: hit rate, miss causes, missed questions.\n\nReports recall and search calls as hits (returned stored memory), misses,\nfailed and unmeasured, the misses per cause (`no_match`, or the memory\nstate reported instead of searching, such as `build_failed`), and the\nquestions that missed or were asked again and whether a later call\nanswered them. Questions are only my own and my agents'. Pass dataset_id\nto report on one dataset.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -474,8 +474,57 @@
         },
         "type": "object"
       },
-      "name": "memory_gaps",
-      "title": "Memory Gaps"
+      "name": "memory_coverage",
+      "title": "Memory Coverage"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "status"
+          ]
+        }
+      },
+      "description": "Whether memory is in a state to answer, and whether its data is fresh.\n\n`status` is `ok` or `degraded`. `sources` lists each connected data source\nwith when it last synced, how long ago, its latest sync and `issues`\n(`never_synced`, `sync_degraded`, `sync_failed:<reason>`, `stale`).\n`datasets` gives the memory state of each dataset I can read and when it\nwas last built. `failed_runs` are the remember, improve and pipeline runs\nthat failed in the last `days` days. Use this when answers look out of\ndate or empty.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "days": {
+            "default": 7,
+            "description": "How many days back from now to report on.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "stale_after_hours": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Report a data source as stale when its last sync is older than this many hours. Omit to report the age of each sync without calling any stale."
+          }
+        },
+        "type": "object"
+      },
+      "name": "memory_health",
+      "title": "Memory Health"
     },
     {
       "_meta": {
@@ -510,8 +559,8 @@
         },
         "type": "object"
       },
-      "name": "memory_stats",
-      "title": "Memory Stats"
+      "name": "memory_usage",
+      "title": "Memory Usage"
     },
     {
       "_meta": {

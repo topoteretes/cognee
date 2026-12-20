@@ -2,7 +2,7 @@
 
 A ``recall`` or ``search`` row in ``pipeline_runs`` says the call ran and how
 long it took, not whether it found anything. The helpers here add that to the
-row's ``run_info`` under ``RECALL_OUTCOME_KEY``, so memory gaps (hit rate, why a
+row's ``run_info`` under ``RECALL_OUTCOME_KEY``, so memory coverage (hit rate, why a
 recall missed, which questions keep missing) can be read from stored rows:
 
 - ``hit`` (bool): the call returned stored memory. A completion written over an
