@@ -1,6 +1,6 @@
 """SDK-1465: dlt adds a ``_dlt_pipeline_state`` row per state-changing load and never
-deletes one, so the table grew with every sync. After a load cognee keeps only the row dlt
-restores from, the one of the newest completed load."""
+deletes one, so the table grew with every sync. After a load cognee deletes the rows older
+than the one dlt restores from, the one of the newest completed load."""
 
 import shutil
 import sqlite3
@@ -79,6 +79,63 @@ async def test_another_pipelines_state_row_is_left_alone(staging, tmp_path):
         await _sync(cursor)
 
     assert sorted(count for _, count in _state_rows(tmp_path)) == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_the_state_row_of_a_load_still_running_is_kept(staging, tmp_path):
+    """Another worker's load writes its state row before it marks the load complete: that
+    row is the cursor the worker reached, and it is newer than the one dlt restores now."""
+    await _sync("1")
+    (dataset,) = tmp_path.glob("dlt_database_*__brain")
+    with sqlite3.connect(dataset) as connection:
+        connection.execute(
+            "INSERT INTO _dlt_pipeline_state (version, engine_version, pipeline_name, state, "
+            "created_at, _dlt_load_id, _dlt_id) SELECT version + 100, engine_version, "
+            "pipeline_name, state, created_at, '9999999999.0', 'still-running' "
+            "FROM _dlt_pipeline_state"
+        )
+
+    await _sync("2")
+
+    with sqlite3.connect(dataset) as connection:
+        load_ids = [
+            load_id
+            for (load_id,) in connection.execute(
+                "SELECT _dlt_load_id FROM _dlt_pipeline_state ORDER BY _dlt_load_id"
+            )
+        ]
+    assert len(load_ids) == 2
+    assert load_ids[-1] == "9999999999.0"
+
+
+@pytest.mark.asyncio
+async def test_a_load_with_a_failed_job_keeps_the_state_rows_it_had(staging, tmp_path, monkeypatch):
+    """The rows are deleted once the load is known to be good, not before."""
+    await _sync("1")
+    pruned = []
+    monkeypatch.setattr(ingest, "_prune_pipeline_state", pruned.append)
+
+    class _Job:
+        failed_message = "rejected"
+
+        class job_file_info:
+            table_name = "docs"
+
+    class _Package:
+        jobs = {"failed_jobs": [_Job()], "completed_jobs": []}
+
+    class _LoadInfo:
+        load_packages = [_Package()]
+
+    async def rejected(pipeline, dlt_source, run_kwargs):
+        return _LoadInfo()
+
+    monkeypatch.setattr(ingest, "_run_walk", rejected)
+
+    with pytest.raises(ingest.DLTIngestionError, match="failed job"):
+        await _sync("2")
+
+    assert pruned == []
 
 
 @pytest.mark.asyncio
