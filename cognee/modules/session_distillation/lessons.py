@@ -5,7 +5,9 @@ selects the lesson rows of a dataset by the metadata cognee wrote
 (``lesson_store``) and returns each with what the plugin decides on: the quality
 gate's verdict, the status of its stamps in the caller's checkout, how often it
 was used, and, with a query text, its distance from the query. The to-do items the
-project's sessions left unfinished (``summary``) come back in the same answer.
+project's sessions left unfinished (``summary``) and the files that have a stamped
+lesson come back in the same answer. A request for one file reads only the lessons
+stamped on that file.
 Each lesson says where it comes from (``origin``): ``session`` for a lesson learned in
 a session, ``markdown`` for a first lesson, which is the repository's own text.
 
@@ -49,19 +51,43 @@ LessonProjects = Literal["all", "own", "others"]
 LESSON_PROJECTS = get_args(LessonProjects)
 
 
-async def lesson_rows(dataset_id: UUID) -> list[Data]:
+def _has_stamp_on(file: str, dialect: str):
+    """The condition that a row's metadata holds a stamp on ``file``.
+
+    ``stamps`` is a JSON array inside a JSON column, and SQL has no common way to look
+    into one: PostgreSQL unnests it with ``json_array_elements``, SQLite with
+    ``json_each``.
+    """
+    from sqlalchemy import JSON, column, func, select
+
+    if dialect == "postgresql":
+        stamp = func.json_array_elements(Data.system_metadata["stamps"]).table_valued(
+            column("value", JSON), name="stamp"
+        )
+        stamp_file = stamp.c.value["file"].as_string()
+    else:
+        stamp = func.json_each(Data.system_metadata, "$.stamps").table_valued("value", name="stamp")
+        stamp_file = func.json_extract(stamp.c.value, "$.file")
+    return select(1).select_from(stamp).where(stamp_file == file).correlate(Data).exists()
+
+
+async def lesson_rows(dataset_id: UUID, file: str | None = None) -> list[Data]:
     """The dataset's rows that cognee stored as a coding lesson (``system_metadata``
-    carries ``lesson_type``; see ``lesson_store``)."""
+    carries ``lesson_type``; see ``lesson_store``). With ``file``, only the lessons
+    with a stamp on that file, selected in the database."""
     from sqlalchemy import select
 
     from cognee.infrastructure.databases.relational import get_relational_engine
 
+    engine = get_relational_engine()
     query = select(Data).where(
         Data.dataset_id == dataset_id,
         # NULL (no metadata, no key) compares as unknown, so only lesson rows match.
         Data.system_metadata["lesson_type"].as_string() != "",
     )
-    async with get_relational_engine().get_async_session() as session:
+    if file is not None:
+        query = query.where(_has_stamp_on(file, engine.engine.dialect.name))
+    async with engine.get_async_session() as session:
         return list((await session.execute(query)).scalars().all())
 
 
@@ -166,9 +192,10 @@ async def read_lessons(
     about code this project does not have, and ``max_distance`` leaves out the
     lessons farther from the query (and those with no distance). ``file`` keeps only
     the lessons with a stamp on that file (its path in the repository, as the stamps
-    record it). ``limit`` returns at most that many, after the order above. Every
-    filter is off by default; ``projects``, ``only_unstamped_from_other_projects``
-    and ``max_distance`` need a ``query``.
+    record it); such a request reads only those lessons, so its answer has no
+    ``stamped_files`` and no to-do items. ``limit`` returns at most that many, after
+    the order above. Every filter is off by default; ``projects``,
+    ``only_unstamped_from_other_projects`` and ``max_distance`` need a ``query``.
 
     Each lesson is ``{"data_id", "statement", "origin", "project_node_sets", "metadata",
     "gate_status", "gate_reason", "use_count"}`` plus ``"distance"`` with a query.
@@ -185,6 +212,11 @@ async def read_lessons(
     ``changed``, ``moved`` (with ``"moved_to"``), ``removed``, ``several_matches`` or
     ``not_checked`` (the code's file changed after enola's last index);
     ``stamps_checked`` says whether that happened.
+
+    ``stamped_files`` are the files that have a stamp of at least one lesson of the
+    project, sorted: the values of ``file`` for which a request without ``query`` (and
+    with the same ``include_failed``) returns a lesson, so a client asks for no other
+    file. It depends on no other option and is not cut by ``limit``.
 
     ``todo_items`` are the items the project's sessions left unfinished, of
     ``git_branch`` when given: ``{"id", "text", "git_branch", "session_id", "updated_at"}``.
@@ -203,16 +235,19 @@ async def read_lessons(
         raise ValueError(f"limit must be at least 1, not {limit}")
 
     scope = list(project_node_sets(project))
-    rows = await lesson_rows(dataset.id)
+    rows = await lesson_rows(dataset.id, file)
     in_project = {row.id for row in lessons_in_scope(rows, scope)}
     if not include_failed:
         rows = [row for row in rows if row.system_metadata.get("gate_status") != GATE_FAILED]
-    if file is not None:
-        rows = [
-            row
+    stamped_files = sorted(
+        {
+            stamp["file"]
             for row in rows
-            if any(stamp.get("file") == file for stamp in row.system_metadata.get("stamps") or [])
-        ]
+            if row.id in in_project
+            for stamp in row.system_metadata.get("stamps") or []
+            if stamp.get("file")
+        }
+    )
 
     distances: dict[str, float] | None = None
     if query is None:
@@ -266,15 +301,20 @@ async def read_lessons(
             lesson.update(lesson_status(checked[row.id]))
         lessons.append(lesson)
 
-    summaries = summaries_in_scope(await summary_rows(dataset.id), scope) if scope else []
-    return {
+    answer = {
         "dataset_id": str(dataset.id),
         "project_node_sets": scope,
         "stamps_checked": checked is not None,
         "total_lessons": total_lessons,
         "lessons": lessons,
-        "todo_items": open_todo_items(summaries, git_branch),
+        "todo_items": [],
     }
+    if file is None:
+        answer["stamped_files"] = stamped_files
+        if scope:
+            summaries = summaries_in_scope(await summary_rows(dataset.id), scope)
+            answer["todo_items"] = open_todo_items(summaries, git_branch)
+    return answer
 
 
 async def update_lesson_metadata(dataset_id: UUID, changes: dict[UUID, dict]) -> list[UUID]:
