@@ -187,7 +187,6 @@ async def resolve_dlt_sources(
     max_rows_per_table = kwargs.get("max_rows_per_table")
     column_value_columns = kwargs.get("column_value_columns")
     temporal_columns = kwargs.get("temporal_columns")
-    row_text_columns = kwargs.get("row_text_columns")
 
     # Normalise to list for uniform processing
     data_list = data if isinstance(data, list) else [data]
@@ -292,7 +291,6 @@ async def resolve_dlt_sources(
             user,
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
-            row_text_columns=row_text_columns,
             source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
         )
         if item is not None:
@@ -429,7 +427,6 @@ async def _build_source_manifest_item(
     column_value_columns: dict | None = None,
     temporal_columns: dict | None = None,
     source_label: str | None = None,
-    row_text_columns: dict | None = None,
 ) -> DataItem | None:
     """Build a single manifest DataItem describing a whole DLT source.
 
@@ -447,10 +444,7 @@ async def _build_source_manifest_item(
     emission ({"table": ["col", ...]}, "*" wildcards); None falls back to the
     ``dlt_column_value_columns`` ingestion config setting. ``temporal_columns``
     selects the date cells that become Timestamp edges the same way (default
-    setting ``dlt_temporal_columns``: every date cell). ``row_text_columns`` selects
-    the cells that make up each row's text, likewise (default setting
-    ``dlt_row_text_columns``: every cell); a row of a table with none selected has
-    no text and is not embedded.
+    setting ``dlt_temporal_columns``: every date cell).
     """
     if not rows:
         return None
@@ -459,8 +453,6 @@ async def _build_source_manifest_item(
         column_value_columns = get_ingestion_config().dlt_column_value_columns
     if temporal_columns is None:
         temporal_columns = get_ingestion_config().dlt_temporal_columns
-    if row_text_columns is None:
-        row_text_columns = get_ingestion_config().dlt_row_text_columns
 
     dlt_db_name = rows[0].dlt_db_name
     unique_rows = _dedupe_rows(rows, source_name)
@@ -528,7 +520,7 @@ async def _build_source_manifest_item(
             "primary_key_column": ", ".join(row.primary_key_columns),
             "primary_key_value": row.primary_key_value,
             "content_hash": row.content_hash,
-            "text": _build_schema_context_text(row, row_text_columns),
+            "text": _build_schema_context_text(row),
             "fk_references": _resolve_fk_references(
                 row, fk_lookup, missing_fk_targets, key_columns, column_lookup, ambiguous_fks
             ),
@@ -1436,27 +1428,18 @@ def _clean(value: Any) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def _build_schema_context_text(dlt_row: DltRowData, selection: dict | None) -> str:
-    """Build the text of a DLT row: its table, then one line per selected cell.
+def _build_schema_context_text(dlt_row: DltRowData) -> str:
+    """Build the text of a DLT row: its table, then one line per cell.
 
     The text is the row's document content and what vector search embeds, so it
     holds only what is specific to the row; the table's columns and foreign keys
     are on its SchemaTable node. DLT rows bypass LLM extraction — their graph is
     built deterministically from the relational schema by
     ``extract_dlt_source_edges``.
-
-    ``selection`` maps table name to the columns the text holds ("*" wildcards on
-    either side, as for value nodes). A row of a table with no column selected has
-    no text, "": it keeps its node and is not embedded (``DltSourceDocument.read``).
     """
-    cells = [
-        f"  {key}: {value}"
-        for key, value in dlt_row.row_data.items()
-        if column_selected(selection, dlt_row.table_name, key)
-    ]
-    if not cells:
-        return ""
-    return "\n".join([f"Table: {dlt_row.table_name}", "Row Data:", *cells])
+    lines = [f"Table: {dlt_row.table_name}", "Row Data:"]
+    lines.extend(f"  {key}: {value}" for key, value in dlt_row.row_data.items())
+    return "\n".join(lines)
 
 
 def _resolve_fk_references(

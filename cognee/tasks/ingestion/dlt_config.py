@@ -8,10 +8,9 @@ compatibility; an option given both ways is an error, never a merge.
 
 The read options (``primary_key``, ``write_disposition``, ``query``,
 ``max_rows_per_table``) decide what dlt reads from the source and apply to
-every dlt source, connectors included. The three selections
-(``column_value_columns``, ``temporal_columns``, ``row_text_columns``) shape the
-graph and the vectors built from relational rows and are ignored by
-document-tagged connector sources. A key
+every dlt source, connectors included. The two selections
+(``column_value_columns``, ``temporal_columns``) shape the graph built from
+relational rows and are ignored by document-tagged connector sources. A key
 left unset falls back to its ``IngestionConfig`` (``DLT_*`` env) default
 where the option is consumed.
 """
@@ -36,7 +35,6 @@ class DltConfig(BaseModel):
     max_rows_per_table: int | None = None
     column_value_columns: dict[str, list[str]] | None = None
     temporal_columns: dict[str, list[str]] | None = None
-    row_text_columns: dict[str, list[str]] | None = None
 
 
 DLT_OPTION_NAMES = frozenset(DltConfig.model_fields)

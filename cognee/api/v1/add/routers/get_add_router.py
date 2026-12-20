@@ -107,8 +107,7 @@ def get_add_router() -> APIRouter:
                 "JSON object of options for table sources (CSV files and database "
                 'connection strings), e.g. {"primary_key": "id", "write_disposition": '
                 '"replace"}. Keys: primary_key, write_disposition, query, '
-                "max_rows_per_table, column_value_columns, temporal_columns, "
-                "row_text_columns. Applies to "
+                "max_rows_per_table, column_value_columns, temporal_columns. Applies to "
                 "every table source in the request; an unknown key is rejected."
             ),
         ),
