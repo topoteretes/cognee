@@ -398,3 +398,58 @@ async def test_a_value_another_source_still_holds_stays_and_that_source_is_untou
 
     assert "orders:status:closed" not in await _values()
     assert set(await _rows()) == {"orders:1", "orders:7"}
+
+
+def _orders(rows: list[dict]):
+    import dlt
+
+    @dlt.resource(name="orders", primary_key="id")
+    def orders():
+        yield from rows
+
+    return orders()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_disposition", ["merge", "append"])
+async def test_an_update_after_a_full_load_keeps_the_rows_it_does_not_name(
+    embedded, write_disposition
+):
+    """A replace load leaves no row in staging, so the update that follows staged one row.
+    Read as the whole table, it removed every other row from the dataset."""
+    await cognee.add(
+        _orders([{"id": 1, "status": "open"}, {"id": 2, "status": "open"}]), dataset_name=DATASET
+    )
+    await cognee.cognify(datasets=[DATASET])
+    before = await _rows()
+    assert set(before) == {"orders:1", "orders:2"}
+
+    await cognee.add(
+        _orders([{"id": 3, "status": "open"}]),
+        dataset_name=DATASET,
+        write_disposition=write_disposition,
+    )
+    await cognee.cognify(datasets=[DATASET])
+
+    after = await _rows()
+    assert set(after) == {"orders:1", "orders:2", "orders:3"}
+    assert (after["orders:1"], after["orders:2"]) == (before["orders:1"], before["orders:2"])
+
+
+@pytest.mark.asyncio
+async def test_a_merge_update_after_a_full_load_replaces_the_row_with_its_key(embedded):
+    await cognee.add(
+        _orders([{"id": 1, "status": "open"}, {"id": 2, "status": "open"}]), dataset_name=DATASET
+    )
+    await cognee.cognify(datasets=[DATASET])
+    before = await _rows()
+
+    await cognee.add(
+        _orders([{"id": 2, "status": "closed"}]), dataset_name=DATASET, write_disposition="merge"
+    )
+    await cognee.cognify(datasets=[DATASET])
+
+    after = await _rows()
+    assert set(after) == {"orders:1", "orders:2"}
+    assert after["orders:1"] == before["orders:1"]
+    assert after["orders:2"] != before["orders:2"]
