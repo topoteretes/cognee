@@ -445,6 +445,78 @@
       "_meta": {
         "fastmcp": {
           "tags": [
+            "status"
+          ]
+        }
+      },
+      "description": "Whether memory is answering: hit rate, why recalls missed, missed questions.\n\nReports recall and search calls as hits (returned stored memory), misses,\nfailed and unmeasured, the misses per cause (`no_match`, or the memory\nstate reported instead of searching, such as `build_failed`), the\nquestions that missed or were asked again and whether a later call\nanswered them, and every other failed run (remember, improve, pipelines).\nQuestions are only my own and my agents'. Pass dataset_id to report on one\ndataset.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "days": {
+            "default": 7,
+            "description": "How many days back from now to report on.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "memory_gaps",
+      "title": "Memory Gaps"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
+            "status"
+          ]
+        }
+      },
+      "description": "How memory was used: calls, failures, latency and tokens.\n\nOne entry per day, operation (remember, recall, search, forget, improve),\nuser and dataset, over the calls I may see: my own and my agents', and\nthose of datasets shared with me. `noop` calls ran and found nothing to\ndo. Token fields are null when no call in the entry measured them. Pass\ndataset_id to report on one dataset.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dataset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Dataset UUID from list_datasets. Ask the user if multiple datasets match."
+          },
+          "days": {
+            "default": 7,
+            "description": "How many days back from now to report on.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "memory_stats",
+      "title": "Memory Stats"
+    },
+    {
+      "_meta": {
+        "fastmcp": {
+          "tags": [
             "default",
             "memory"
           ]

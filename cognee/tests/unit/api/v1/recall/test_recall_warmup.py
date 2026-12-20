@@ -205,7 +205,11 @@ async def test_empty_graph_returns_marker_and_skips_search(
     assert marker.datapoint_count == 0
     assert marker.threshold == 1
     assert authorized_calls == []
-    assert history_calls == []
+    # No search ran, and the question memory could not answer is still logged,
+    # with no results, so memory gaps can name it.
+    assert [(call[0], call[1], call[3]) for call in history_calls] == [
+        ("q", "GRAPH_COMPLETION", [])
+    ]
     # The guard authorized the caller-supplied ids before probing.
     assert len(stub_dataset_auth) == 1
 

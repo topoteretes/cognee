@@ -3,11 +3,12 @@ import asyncio
 import base64
 import importlib.metadata
 import importlib.util
+import json
 import os
 import sys
 from collections import deque
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Literal
@@ -1481,6 +1482,55 @@ async def cognify_status(
             error_msg = _with_task_errors(f"❌ Failed to get cognify status: {e!s}", labels)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
+
+
+ReportDays = Annotated[int, Field(ge=1, description="How many days back from now to report on.")]
+
+
+async def _memory_report(report: str, days: int, dataset_id: str | None) -> list:
+    """The ``stats`` or ``gaps`` report of the last ``days`` days, as one JSON text reply."""
+    parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+    until = datetime.now(timezone.utc)
+    with redirect_stdout(sys.stderr):
+        try:
+            result = await cognee_client.get_memory_report(
+                report, until - timedelta(days=days), until, parsed_dataset_id
+            )
+        except Exception as e:
+            error_msg = _tool_error_text(f"Memory {report} failed", e)
+            logger.exception(error_msg)
+            return [types.TextContent(type="text", text=f"Error: {error_msg}")]
+    return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+
+@registry.tool(tags={"status"})
+async def memory_stats(days: ReportDays = 7, dataset_id: DatasetId = None) -> list:
+    """How memory was used: calls, failures, latency and tokens.
+
+    One entry per day, operation (remember, recall, search, forget, improve),
+    user and dataset, over the calls I may see: my own and my agents', and
+    those of datasets shared with me. `noop` calls ran and found nothing to
+    do. Token fields are null when no call in the entry measured them. Pass
+    dataset_id to report on one dataset.
+    """
+    return await _memory_report("stats", days, dataset_id)
+
+
+@registry.tool(tags={"status"})
+async def memory_gaps(days: ReportDays = 7, dataset_id: DatasetId = None) -> list:
+    """Whether memory is answering: hit rate, why recalls missed, missed questions.
+
+    Reports recall and search calls as hits (returned stored memory), misses,
+    failed and unmeasured, the misses per cause (`no_match`, or the memory
+    state reported instead of searching, such as `build_failed`), the
+    questions that missed or were asked again and whether a later call
+    answered them, and every other failed run (remember, improve, pipelines).
+    Questions are only my own and my agents'. Pass dataset_id to report on one
+    dataset.
+    """
+    return await _memory_report("gaps", days, dataset_id)
 
 
 # ---------------------------------------------------------------------------

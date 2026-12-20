@@ -799,6 +799,38 @@ class CogneeClient:
                 )
             return _status_values(status)
 
+    async def get_memory_report(
+        self, report: str, since: datetime, until: datetime, dataset_id: UUID | None = None
+    ) -> dict[str, Any]:
+        """Memory usage (``report="stats"``) or memory gaps (``"gaps"``) in ``[since, until)``.
+
+        The answer of ``GET /api/v1/activity/<report>``, read from that route in
+        API mode and from the same aggregates over the local store in direct mode.
+        """
+        if self.use_api:
+            params = {"since": since.isoformat(), "until": until.isoformat()}
+            if dataset_id is not None:
+                params["dataset_id"] = str(dataset_id)
+            response = await self.client.get(
+                f"{self.api_url}/api/v1/activity/{report}",
+                params=params,
+                headers=self._get_headers(),
+                timeout=READ_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            return response.json()
+
+        from cognee.modules.operations.memory_gaps import get_memory_gaps
+        from cognee.modules.operations.memory_stats import get_memory_stats
+
+        with redirect_stdout(sys.stderr):
+            user_id = (await get_caller_user()).id
+            window = {"since": since.isoformat(), "until": until.isoformat()}
+            if report == "stats":
+                stats = await get_memory_stats(user_id, since, until, dataset_id)
+                return {**window, "stats": stats}
+            return {**window, **await get_memory_gaps(user_id, since, until, dataset_id)}
+
     async def list_datasets(self, *, timeout: float | None = None) -> list[dict[str, Any]]:
         """
         List all datasets.

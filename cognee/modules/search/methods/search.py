@@ -23,6 +23,10 @@ from cognee.modules.observability import (
     COGNEE_SEARCH_TYPE,
     new_span,
 )
+from cognee.modules.operations.recall_outcome import (
+    note_dataset_routing_widened,
+    note_search_results,
+)
 from cognee.modules.retrieval.exceptions.exceptions import NoDataError
 from cognee.modules.retrieval.only_context_prompt import SharedSessionHistory
 from cognee.modules.search.methods.get_retriever_output import get_retriever_output
@@ -218,6 +222,7 @@ async def search(
     # read". Only the completion text is stored, never the raw result_objects,
     # which run 50-100 KB each and would grow the DB without bound.
     await log_search_history(query_text, query_type.value, user.id, search_results)
+    note_search_results(search_results)
 
     return _backwards_compatible_search_results(search_results, verbose)
 
@@ -322,6 +327,7 @@ async def authorized_search(
             len(search_datasets),
             len(remaining),
         )
+        note_dataset_routing_widened()
         search_results += await _search(remaining, widening=True)
         order = {dataset.id: position for position, dataset in enumerate(search_datasets)}
         search_results.sort(key=lambda payload: order[payload.dataset_id])
