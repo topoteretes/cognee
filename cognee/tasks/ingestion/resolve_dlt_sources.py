@@ -325,9 +325,12 @@ async def resolve_dlt_sources(
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
             source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
+            # Nothing is built from a load that staged no row, so nothing is kept for it.
             unread=await _kept_stored_rows(
                 source_name, dataset_name, user, dataset_id, rows, write_disposition
-            ),
+            )
+            if rows
+            else None,
         )
         if item is not None:
             if item.data_id in manifest_data_ids:
