@@ -47,7 +47,12 @@ class PermissionDeniedError(CogneeValidationError):
         status_code=status.HTTP_403_FORBIDDEN,
         log: bool = True,
         log_level: str = "ERROR",
+        reason: str | None = None,
     ):
+        # Machine-readable cause for internal logs/telemetry. The message, name
+        # and status stay unchanged so API responses do not expose whether a
+        # resource exists or is merely unreadable.
+        self.reason = reason
         super().__init__(message, name, status_code, log, log_level)
 
 
