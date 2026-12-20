@@ -140,6 +140,46 @@ def test_an_entry_that_names_no_source_is_counted_and_never_fails_the_recall(ope
     assert outcome_of(context) == {"sources": {"unknown": 1}, "hit": True, "miss_cause": None}
 
 
+def test_an_entry_whose_source_is_none_is_counted_as_unknown(operation):
+    context = operation("recall")
+
+    note_recall_entries([SimpleNamespace(source=None)])
+
+    assert outcome_of(context)["sources"] == {"unknown": 1}
+
+
+class _RaisingSource:
+    @property
+    def source(self):
+        raise RuntimeError("source cannot be read")
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [[SimpleNamespace(source=["not", "hashable"])], [_RaisingSource()]],
+    ids=["unhashable source", "source that raises"],
+)
+def test_a_note_that_fails_is_logged_and_does_not_fail_the_recall(operation, entries, monkeypatch):
+    context = operation("recall")
+    warnings = []
+    monkeypatch.setattr(
+        recall_outcome.logger, "warning", lambda *args, **kwargs: warnings.append(args)
+    )
+
+    note_recall_entries(entries)
+
+    assert outcome_of(context) == {}
+    assert len(warnings) == 1 and warnings[0][1] == "note_recall_entries"
+
+
+def test_a_search_note_that_fails_does_not_fail_the_search(operation):
+    context = operation("search")
+
+    note_search_results([SimpleNamespace()])
+
+    assert outcome_of(context) == {}
+
+
 @pytest.mark.parametrize("name", [None, "improve", "remember"])
 def test_nothing_is_recorded_outside_a_recall_or_search(operation, name):
     context = operation(name) if name else None

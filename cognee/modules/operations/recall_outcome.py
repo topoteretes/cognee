@@ -23,14 +23,24 @@ search history is kept and goes when that history is deleted.
 
 Nothing is recorded outside a ``recall`` or ``search`` operation: a search run
 inside another operation (an improve stage, a pipeline) is that operation's work.
+
+A note is a record of the call, not part of it: like the recorder's own writes,
+a note that fails is logged and the recall or search goes on without it.
 """
 
 from collections import Counter
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from functools import wraps
+from typing import Any, ParamSpec
 from uuid import UUID
 
+from cognee.shared.logging_utils import get_logger
+
 from .record_operation import OperationContext, get_current_operation
+
+logger = get_logger("recall_outcome")
+
+Params = ParamSpec("Params")
 
 RECALL_OUTCOME_KEY = "recall_outcome"
 MISS_NO_MATCH = "no_match"
@@ -47,6 +57,21 @@ _GRAPH_SOURCE = "graph"
 _UNNAMED_SOURCE = "unknown"
 
 
+def _never_fails_the_call(note: Callable[Params, None]) -> Callable[Params, None]:
+    """Log a note's own failure instead of raising it into the recall or search."""
+
+    name = getattr(note, "__name__", repr(note))
+
+    @wraps(note)
+    def noted(*args: Params.args, **kwargs: Params.kwargs) -> None:
+        try:
+            note(*args, **kwargs)
+        except Exception as note_error:
+            logger.warning("recall_outcome: %s failed (%s)", name, note_error, exc_info=True)
+
+    return noted
+
+
 def _recorded_operation() -> OperationContext | None:
     operation = get_current_operation()
     if operation is None or operation.operation_name not in (RECALL_OPERATION, SEARCH_OPERATION):
@@ -60,6 +85,7 @@ def _note(operation: OperationContext, **facts: Any) -> dict:
     return outcome
 
 
+@_never_fails_the_call
 def note_dataset_routing_widened() -> None:
     """Record that the search went past the datasets routing picked."""
     operation = _recorded_operation()
@@ -73,6 +99,7 @@ def current_recall_operation_id() -> UUID | None:
     return operation.operation_id if operation is not None else None
 
 
+@_never_fails_the_call
 def note_search_results(search_results: Iterable[Any]) -> None:
     """Record what the dataset search retrieved.
 
@@ -95,6 +122,7 @@ def note_search_results(search_results: Iterable[Any]) -> None:
     _note(operation, **facts)
 
 
+@_never_fails_the_call
 def note_recall_entries(entries: Iterable[Any]) -> None:
     """Record what a recall returned across its sources, and whether it was a hit.
 
@@ -104,14 +132,13 @@ def note_recall_entries(entries: Iterable[Any]) -> None:
     operation = _recorded_operation()
     if operation is None:
         return
-    # Read with getattr: a note is a record of the recall and must not fail it,
-    # whatever a source hands back as an entry.
-    named = [(getattr(entry, "source", _UNNAMED_SOURCE), entry) for entry in entries]
+    named = [(getattr(entry, "source", None) or _UNNAMED_SOURCE, entry) for entry in entries]
     markers = [entry for source, entry in named if source == _MARKER_SOURCE]
     sources = Counter(source for source, _ in named if source != _MARKER_SOURCE)
     previous = (operation.run_info or {}).get(RECALL_OUTCOME_KEY, {})
     found_outside_graph = sum(count for source, count in sources.items() if source != _GRAPH_SOURCE)
     hit = found_outside_graph > 0 or previous.get("datasets_answered", 0) > 0
+    # A marker always carries a status; one without is a miss with no known cause.
     marker_status = getattr(markers[0], "status", None) if markers else None
     miss_cause = None if hit else (marker_status or MISS_NO_MATCH)
     _note(operation, sources=dict(sources), hit=hit, miss_cause=miss_cause)
