@@ -275,7 +275,7 @@ async def ingest_dlt_source(
     default_max_rows = get_ingestion_config().dlt_max_rows_per_table
     effective_max_rows = max_rows_per_table if max_rows_per_table is not None else default_max_rows
 
-    async def read_rows(staged: "StagedSource") -> list[DltRowData]:
+    async def read_rows(staged: "StagedSource") -> tuple[list[DltRowData], frozenset[str]]:
         try:
             rows = await _read_rows_from_tables(
                 dlt_db_name=staged.dlt_db_name,
@@ -290,19 +290,36 @@ async def ingest_dlt_source(
                 message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {e}"
             ) from e
         if write_disposition == "replace":
-            # The next replace load rewrites these tables from the source, and nothing
-            # reads them in between: the rows just read are all cognee keeps of them.
+            # The next replace load rewrites these tables from the source: the rows just
+            # read are all cognee keeps of them. A merge or append load that follows finds
+            # them emptied (below) and is applied to the rows cognee stored.
             await _empty_staged_tables(staged)
-        return rows
+            return rows, frozenset()
+        return rows, await _emptied_staged_tables(staged)
 
-    staged, row_data_list = await _stage_dlt_source(
+    staged, (row_data_list, emptied_tables) = await _stage_dlt_source(
         dlt_source, dataset_name, dataset_id, primary_key, write_disposition, read_rows
     )
-    return DltRows(row_data_list, loaded_tables=staged.schema)
+    return DltRows(row_data_list, loaded_tables=staged.schema, emptied_tables=emptied_tables)
+
+
+# cognee's own table in a staging dataset, like ``_DOCUMENT_LOADS_TABLE``: the staged tables
+# whose rows cognee deleted after a ``replace`` load read them. It lives with the tables it
+# describes, is written in the transaction that empties them, and goes when the staging copy
+# is dropped. A table stays in it for good: the rows a later merge or append load stages are
+# the ones that arrived since, never the whole table again.
+_EMPTIED_TABLES_TABLE = "_cognee_emptied_tables"
+
+
+def _emptied_tables_table(staged: "StagedSource") -> str:
+    schema_name = _document_loads_schema(staged)
+    table = _quote_identifier(_EMPTIED_TABLES_TABLE)
+    return table if schema_name is None else f"{_quote_identifier(schema_name)}.{table}"
 
 
 async def _empty_staged_tables(staged: "StagedSource") -> None:
-    """Delete every row of the tables a load staged, and give their space back.
+    """Delete every row of the tables a load staged, record that (``_EMPTIED_TABLES_TABLE``)
+    and give their space back.
 
     Called under the staging locks of the load. On PostgreSQL a truncate returns the
     space at once. On SQLite the deleted rows stay readable in the file's free pages, and
@@ -311,6 +328,7 @@ async def _empty_staged_tables(staged: "StagedSource") -> None:
     if not staged.schema:
         return
     tables = [_qualified_table(staged.relational_config, table) for table in staged.schema]
+    emptied = _emptied_tables_table(staged)
     sqlite = staged.relational_config.db_provider == "sqlite"
     async with _staging_connection(staged) as conn:
         if sqlite:
@@ -318,8 +336,42 @@ async def _empty_staged_tables(staged: "StagedSource") -> None:
                 await conn.execute(text(f"DELETE FROM {table}"))
         else:
             await conn.execute(text(f"TRUNCATE TABLE {', '.join(tables)}"))
+        await conn.execute(
+            text(f"CREATE TABLE IF NOT EXISTS {emptied} (table_name VARCHAR NOT NULL PRIMARY KEY)")
+        )
+        await conn.execute(
+            text(f"DELETE FROM {emptied} WHERE table_name IN :tables").bindparams(
+                bindparam("tables", value=list(staged.schema), expanding=True)
+            )
+        )
+        await conn.execute(
+            text(f"INSERT INTO {emptied} (table_name) VALUES (:table_name)"),
+            [{"table_name": table_name} for table_name in sorted(staged.schema)],
+        )
     if sqlite:
         await asyncio.to_thread(_vacuum_sqlite_staging, staged)
+
+
+async def _emptied_staged_tables(staged: "StagedSource") -> frozenset[str]:
+    """The tables of ``staged`` whose rows cognee deleted after an earlier load."""
+    if not staged.schema:
+        return frozenset()
+    schema_name = _document_loads_schema(staged)
+    async with _staging_connection(staged) as conn:
+        exists = await conn.run_sync(
+            lambda sync_conn: inspect(sync_conn).has_table(
+                _EMPTIED_TABLES_TABLE, schema=schema_name
+            )
+        )
+        if not exists:
+            return frozenset()
+        result = await conn.execute(
+            text(
+                f"SELECT table_name FROM {_emptied_tables_table(staged)} "
+                "WHERE table_name IN :tables"
+            ).bindparams(bindparam("tables", value=list(staged.schema), expanding=True))
+        )
+        return frozenset(row[0] for row in result)
 
 
 def _vacuum_sqlite_staging(staged: "StagedSource") -> None:

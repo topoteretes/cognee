@@ -36,7 +36,7 @@ from .create_dlt_source import (
     is_csv_upload,
 )
 from .data_item import DataItem
-from .dlt_row_data import DltRowData
+from .dlt_row_data import DltRowData, DltRows
 from .dlt_temporal import temporal_cells
 from .dlt_utils import (
     DLT_CLEANUP_COMPLETED,
@@ -54,6 +54,7 @@ from .dlt_utils import (
     table_source_name,
     worst_dlt_cleanup,
 )
+from .exceptions.exceptions import InvalidDLTArgumentError
 from .ingest_dlt_source import (
     DocumentRead,
     StagedSource,
@@ -302,6 +303,9 @@ async def resolve_dlt_sources(
             max_rows_per_table=max_rows_per_table,
         )
         source_name = table_source_name(dlt_item, dataset_name)
+        if not rows and rows.emptied_tables:
+            # Nothing arrived since cognee emptied the staged tables: the stored rows stand.
+            continue
         if not rows and rows.loaded_tables:
             if write_disposition != "append":
                 # A source the dataset holds no manifest for owes nothing.
@@ -321,8 +325,8 @@ async def resolve_dlt_sources(
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
             source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
-            unread=await _unread_stored_tables(
-                source_name, dataset_name, user, dataset_id, rows.loaded_tables
+            unread=await _kept_stored_rows(
+                source_name, dataset_name, user, dataset_id, rows, write_disposition
             ),
         )
         if item is not None:
@@ -465,44 +469,122 @@ async def _stored_manifest(source_name: str, dataset_name: str, user: User, data
     return None
 
 
-async def _unread_stored_tables(
+async def _kept_stored_rows(
     source_name: str,
     dataset_name: str,
     user: User,
     dataset_id: UUID,
-    loaded_tables: frozenset[str],
+    rows: DltRows,
+    write_disposition: str,
 ) -> dict | None:
-    """The tables and rows a source's stored manifest holds that this load did not read,
-    as ``{"tables": ..., "rows": ...}``; None when it read every stored table.
+    """The tables and rows of a source's stored manifest that this load does not replace,
+    as ``{"tables": ..., "rows": ..., "partial_tables": ...}``; None when it replaces all.
 
     A load reads the tables it selected (a source loaded with some of its resources, a
     database read with a ``query`` on one table). What it read replaces what is stored
-    for those tables, and says nothing about the others, whose rows the new manifest
-    keeps (``_carry_unread_tables``).
+    for those tables, and says nothing about the others (``tables``), whose rows the new
+    manifest keeps (``_carry_unread_rows``).
+
+    A table cognee emptied in staging after an earlier ``replace`` load
+    (``DltRows.emptied_tables``) holds only what a merge or append load staged since, so
+    such a load is applied to the stored rows of the table (``partial_tables``): the ones
+    it does not replace are kept too (``_rows_not_staged``).
     """
     stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
-    if stored is None or set(stored.system_metadata["tables"]) <= loaded_tables:
+    if stored is None:
+        return None
+    stored_tables = set(stored.system_metadata["tables"])
+    partial = stored_tables & rows.emptied_tables
+    if stored_tables <= rows.loaded_tables and not partial:
         return None
     manifest = await load_dlt_manifest(stored.raw_data_location)
-    return {
-        "tables": {
-            name: table for name, table in manifest["tables"].items() if name not in loaded_tables
-        },
-        "rows": [row for row in manifest["rows"] if row["table_name"] not in loaded_tables],
+    unread_tables = {
+        name: table for name, table in manifest["tables"].items() if name not in rows.loaded_tables
     }
+    kept = [row for row in manifest["rows"] if row["table_name"] in unread_tables]
+    for table_name in sorted(partial):
+        kept.extend(
+            _rows_not_staged(
+                table_name,
+                [row for row in manifest["rows"] if row["table_name"] == table_name],
+                [row for row in rows if row.table_name == table_name],
+                source_name,
+                write_disposition,
+            )
+        )
+    return {
+        "tables": unread_tables,
+        "rows": kept,
+        "partial_tables": {name: manifest["tables"][name] for name in partial},
+    }
+
+
+def _rows_not_staged(
+    table_name: str,
+    stored_rows: list[dict],
+    staged_rows: list[DltRowData],
+    source_name: str,
+    write_disposition: str,
+) -> list[dict]:
+    """The stored rows of a table emptied in staging that the staged rows do not replace.
+
+    An ``append`` load adds rows: every stored row stays, less one staged again as it is.
+    Any other load (``merge``) replaces a stored row by the staged row with its key, so
+    the rows of the table have to be told apart by key: stored or staged rows that share
+    one, or a key on other columns than the stored rows have, raise, since guessing would
+    keep a replaced row or drop a kept one. A row deleted at the source is in no such
+    load and stays until the next ``replace`` load.
+    """
+    if write_disposition == "append":
+        staged = {(row.primary_key_value, row.content_hash) for row in staged_rows}
+        return [
+            row
+            for row in stored_rows
+            if (row["primary_key_value"], row["content_hash"]) not in staged
+        ]
+
+    def unmatched(reason: str) -> InvalidDLTArgumentError:
+        return InvalidDLTArgumentError(
+            message=(
+                f"Table '{table_name}' of DLT source '{source_name}' was loaded with "
+                "write_disposition='replace' before, which leaves no row of it in staging, "
+                f"so this '{write_disposition}' load is applied to the rows cognee stored. "
+                f"They cannot be matched by key: {reason}. Load the source with "
+                "write_disposition='replace' instead."
+            )
+        )
+
+    stored_keys = [row["primary_key_value"] for row in stored_rows]
+    staged_keys = [row.primary_key_value for row in staged_rows]
+    for kind, keys in (("stored", stored_keys), ("staged", staged_keys)):
+        if len(set(keys)) != len(keys):
+            raise unmatched(f"several {kind} rows share a key")
+    if stored_rows and staged_rows:
+        stored_key, staged_key = (
+            stored_rows[0]["primary_key_column"],
+            ", ".join(staged_rows[0].primary_key_columns),
+        )
+        if stored_key != staged_key:
+            raise unmatched(
+                f"the stored rows are keyed on '{stored_key}' and the staged ones on '{staged_key}'"
+            )
+    replaced = set(staged_keys)
+    return [row for row in stored_rows if row["primary_key_value"] not in replaced]
 
 
 def _carry_unread_rows(
     unread: dict, fk_lookup: dict, key_columns: dict[str, list[str]], column_lookup
 ) -> list[dict]:
-    """The rows of the tables a load did not read (``_unread_stored_tables``), as they go
-    into the new manifest.
+    """The stored rows a load does not replace (``_kept_stored_rows``), as they go into
+    the new manifest.
 
     A row is kept as it was stored. Its foreign keys into a table that was read are
-    pointed at the rows now loaded, by the value recorded with each (a row's node id
-    changes with its content), and one whose target is gone is dropped, as it would be
-    had the row been read.
+    pointed at the rows the manifest now holds for it, by the value recorded with each
+    (a row's node id changes with its content), and one whose target is gone is dropped,
+    as it would be had the row been read. A target that is a kept row itself, which no
+    index of the rows just read finds (a foreign key to a UNIQUE column), stays.
     """
+    kept_node_ids = {stored_row["node_id"] for stored_row in unread["rows"]}
     rows = []
     for stored_row in unread["rows"]:
         references = []
@@ -516,7 +598,9 @@ def _carry_unread_rows(
                     columns = tuple(reference["target_column"].split(", "))
                     node_id = column_lookup(target_table, columns).get(value)
                 if node_id is None:
-                    continue
+                    if reference["target_node_id"] not in kept_node_ids:
+                        continue
+                    node_id = reference["target_node_id"]
                 reference = {**reference, "target_node_id": str(node_id)}
             references.append(reference)
         rows.append({**stored_row, "fk_references": references})
@@ -584,11 +668,12 @@ async def _build_source_manifest_item(
     """Build a single manifest DataItem describing a whole DLT source.
 
     ``unread`` holds the tables and rows of the source's stored manifest that this load
-    did not read (``_unread_stored_tables``): the rows are kept as stored, so a load of some of
-    a source's tables replaces those tables only. A new row's foreign key into such a
-    table finds its target when it references the table's key; one that references
-    another column (a UNIQUE column) does not, since a manifest keeps a row's key and
-    text, not its cells.
+    does not replace (``_kept_stored_rows``): the rows are kept as stored, so a load of
+    some of a source's tables replaces those tables only, and a merge or append load of a
+    table emptied in staging the rows it staged only. A new row's foreign key to a kept
+    row finds its target when it references the table's key; one that references another
+    column (a UNIQUE column) does not, since a manifest keeps a row's key and text, not
+    its cells.
 
     ``source_label`` names the database a connection-string source reads
     (``SOURCE_LABEL_ATTR``); the manifest records it so the source's table nodes
@@ -646,13 +731,15 @@ async def _build_source_manifest_item(
     # The columns each table's rows are keyed on: an FK to those finds its target
     # row through fk_lookup; an FK to other columns through an index of their values.
     key_columns = {row.table_name: row.primary_key_columns for row in unique_rows.values()}
-    read_key_columns = dict(key_columns)
     if unread is not None:
-        # The rows of the tables this load did not read are targets too.
+        # The stored rows this load does not replace are targets too. A row just read
+        # comes first where an append load left both under one key.
         for stored_row in unread["rows"]:
             table_name = stored_row["table_name"]
-            fk_lookup[(table_name, stored_row["primary_key_value"])] = UUID(stored_row["node_id"])
-            key_columns[table_name] = stored_row["primary_key_column"].split(", ")
+            fk_lookup.setdefault(
+                (table_name, stored_row["primary_key_value"]), UUID(stored_row["node_id"])
+            )
+            key_columns.setdefault(table_name, stored_row["primary_key_column"].split(", "))
     rows_of: dict[str, list[tuple[DltRowData, UUID]]] = {}
     for key, row in unique_rows.items():
         rows_of.setdefault(row.table_name, []).append((row, node_ids[key]))
@@ -720,7 +807,11 @@ async def _build_source_manifest_item(
 
     if unread is not None:
         tables.update(unread["tables"])
-        manifest_rows.extend(_carry_unread_rows(unread, fk_lookup, read_key_columns, column_lookup))
+        # A table emptied in staging keeps what was stored for it only when this load
+        # staged none of its rows.
+        for table_name, table in unread.get("partial_tables", {}).items():
+            tables.setdefault(table_name, table)
+        manifest_rows.extend(_carry_unread_rows(unread, fk_lookup, key_columns, column_lookup))
 
     # Deterministic ordering so the manifest content hash is stable across
     # re-ingests of unchanged data (content change drives reprocessing).

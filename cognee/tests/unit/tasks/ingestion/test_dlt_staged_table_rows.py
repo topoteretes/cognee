@@ -78,3 +78,33 @@ async def test_rows_a_later_load_builds_on_are_kept(staging, tmp_path, write_dis
     await _load(ROWS, write_disposition)
 
     assert _staged(tmp_path)[0] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_disposition", ["merge", "append"])
+async def test_a_load_that_follows_a_replace_load_says_its_table_was_emptied(
+    staging, tmp_path, write_disposition
+):
+    """What it staged is what arrived since, not the table: read as the whole table, a
+    one-row update removed every other row from the dataset."""
+    first = await _load(ROWS)
+    assert first.emptied_tables == frozenset()
+
+    update = await _load([{"id": 2, "item": "New pricing sheet."}], write_disposition)
+
+    assert [row.row_data["item"] for row in update] == ["New pricing sheet."]
+    assert update.emptied_tables == {"orders"}
+    # It stays so: the rows staged from here on never add up to the table.
+    assert (await _load([{"id": 3, "item": "Roadmap."}], write_disposition)).emptied_tables == {
+        "orders"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_disposition", ["merge", "append"])
+async def test_a_table_that_was_never_emptied_is_read_as_the_table(
+    staging, tmp_path, write_disposition
+):
+    await _load(ROWS, write_disposition)
+
+    assert (await _load(ROWS[:1], write_disposition)).emptied_tables == frozenset()
