@@ -4,7 +4,8 @@ The hooks of the Cognee plugin ask enola about a checkout on every read and
 edit of a file. Each checkout has its own process, which answers from an index
 that it keeps in memory. Three routes reach this module:
 
-- ``POST /api/v1/enola/call`` passes one tool call to enola (``call_tool``).
+- ``POST /api/v1/enola/call`` passes one tool call to enola (``call_tool``). Given
+  files, it also says which content of each the answering index holds.
 - ``POST /api/v1/enola/refresh`` asks for a new index of a checkout after an
   edit (``request_refresh``).
 - ``POST /api/v1/enola/refresh/status`` says which content of each given file
@@ -81,6 +82,12 @@ class _Checkout:
     # The SHA-256 of each file in the index that enola answers from, by its path
     # relative to the checkout. None until the first index is built.
     file_hashes: dict[str, str] | None = None
+    # enola's id of the index those hashes were read for (``_read_snapshot_id``).
+    snapshot_id: str | None = None
+    # How many builds were sent to enola, and how many of them have ended. enola
+    # changes the index it answers from once at most between the two (``call_tool_at``).
+    builds_started: int = 0
+    builds_ended: int = 0
     # Why the last load or refresh failed. Cleared by the next one that succeeds.
     last_error: str | None = None
 
@@ -260,6 +267,20 @@ async def _call_tool_in_session(record: _Checkout, tool: str, arguments: dict) -
     return {"is_error": bool(result.get("isError")), "text": text}
 
 
+async def _read_snapshot_id(record: _Checkout) -> str | None:
+    """Ask enola for the id of the index it answers from now; None when it has none.
+
+    enola derives the id from the facts it extracted, so two indexes with the same
+    id give the same answers. The id alone does not say which content a file has: a
+    change that leaves every fact as it was, such as a comment after the last
+    function, keeps the id.
+    """
+    answer = await _call_tool_in_session(record, "snapshot_receipt", {"output_mode": "full"})
+    if answer["is_error"]:
+        return None
+    return json.loads(answer["text"])["snapshot_id"]
+
+
 def _list_files(path: Path) -> dict[str, tuple[int, int]]:
     """The checkout's files: the size and change time of each, by its path inside the
     checkout (with ``/``, as enola writes it).
@@ -287,30 +308,39 @@ async def _generate_snapshot(record: _Checkout) -> dict:
     """
     started = time.time()
     files = await asyncio.to_thread(_list_files, record.path)
-    answer = await _call_tool_in_session(
-        record, "generate_snapshot", {"repo_path": str(record.path)}
-    )
-    if answer["is_error"]:
-        # enola still answers from the old index, so its files, time and hashes stay.
-        record.last_error = answer["text"]
-        return answer
+    record.builds_started += 1
     try:
-        # The file lists every file of the checkout, which is large for a large
-        # repository, so it is read outside the event loop.
-        file_hashes = await asyncio.to_thread(_read_file_hashes, record.path)
-        last_error = None
-    except (OSError, ValueError, KeyError, EnolaUnavailableError) as error:
-        # enola already answers from the new index, so the old hashes would be wrong.
-        file_hashes = None
-        last_error = f"cannot read the files of the new index: {error}"
-        logger.warning("enola: %s", last_error)
-    # Set together, with no await between them, so that index_state never gives the
-    # time of one index with the hashes of another.
-    record.indexed_files = files
-    record.indexed_at = started
-    record.file_hashes = file_hashes
-    record.last_error = last_error
-    return answer
+        answer = await _call_tool_in_session(
+            record, "generate_snapshot", {"repo_path": str(record.path)}
+        )
+        if answer["is_error"]:
+            # enola still answers from the old index, so its files, time and hashes stay.
+            record.last_error = answer["text"]
+            return answer
+        # enola answers from the new index since a moment before it returned. Builds
+        # of a checkout run one after another, so this is the id of the new index.
+        snapshot_id = await _read_snapshot_id(record)
+        try:
+            # The file lists every file of the checkout, which is large for a large
+            # repository, so it is read outside the event loop.
+            file_hashes = await asyncio.to_thread(_read_file_hashes, record.path)
+            last_error = None
+        except (OSError, ValueError, KeyError, EnolaUnavailableError) as error:
+            # enola already answers from the new index, so the old hashes would be wrong.
+            file_hashes = None
+            last_error = f"cannot read the files of the new index: {error}"
+            logger.warning("enola: %s", last_error)
+        # Set together, with no await between them, so that index_state never gives the
+        # time of one index with the hashes of another, and call_tool_at never the
+        # hashes of one index with the id of another.
+        record.indexed_files = files
+        record.indexed_at = started
+        record.file_hashes = file_hashes
+        record.snapshot_id = snapshot_id
+        record.last_error = last_error
+        return answer
+    finally:
+        record.builds_ended += 1
 
 
 async def _load_checkout(record: _Checkout) -> None:
@@ -390,15 +420,19 @@ def _existing_folder(path: Path) -> Path:
     return path
 
 
-async def call_tool(checkout: str, tool: str, arguments: dict) -> dict:
+async def call_tool(
+    checkout: str, tool: str, arguments: dict, files: list[str] | None = None
+) -> dict:
     """Pass one question a caller asks about a checkout to enola.
 
-    Return {"is_error": bool, "text": str, "indexed_at": float}.
+    Return what ``call_tool_at`` returns.
     """
-    return await call_tool_at(resolve_checkout_path(checkout), tool, arguments)
+    return await call_tool_at(resolve_checkout_path(checkout), tool, arguments, files)
 
 
-async def call_tool_at(path: Path, tool: str, arguments: dict) -> dict:
+async def call_tool_at(
+    path: Path, tool: str, arguments: dict, files: list[str] | None = None
+) -> dict:
     """Pass one question to enola for a folder that ``resolve_checkout_path`` or
     ``recorded_checkout_path`` returned.
 
@@ -406,11 +440,41 @@ async def call_tool_at(path: Path, tool: str, arguments: dict) -> dict:
     when the build of the index started (``_generate_snapshot``). It is read before
     the question, so an answer from a newer index gets the older time, never the
     reverse.
+
+    With ``files`` (paths as ``index_state`` takes them) the answer also has
+    ``"hashes"``: ``{file: sha256 or None}``, the content of each file in a build
+    whose index gives this answer, or None when the server cannot say which index
+    answered. enola changes to a new index a moment before a build returns, and the
+    hashes of that index are recorded after it, so the hashes on record can belong
+    to another index than the one that answered. enola is therefore asked for the
+    id of its index before and after the question. The hashes on record are given
+    only when both ids are the id they were read for, so the question was answered
+    from an index with that id. The same id twice does not show this when enola
+    changed its index twice in between, to another content and back. It changes
+    once per build at most, so no hashes are given when two builds ran during the
+    question.
     """
     record = await _ensure_checkout_loaded(path)
     indexed_at = record.indexed_at
+    if files is None:
+        answer = await _call_tool_in_session(record, tool, arguments)
+        return {**answer, "indexed_at": indexed_at}
+    builds_ended = record.builds_ended
+    id_before = await _read_snapshot_id(record)
     answer = await _call_tool_in_session(record, tool, arguments)
-    return {**answer, "indexed_at": indexed_at}
+    id_after = await _read_snapshot_id(record)
+    # No await from here on, so the record cannot change between the comparison and
+    # the reading of its hashes.
+    held = record.file_hashes
+    if (
+        held is not None
+        and id_before == id_after == record.snapshot_id
+        and record.builds_started - builds_ended < 2
+    ):
+        hashes = {file: held.get(file) for file in files}
+    else:
+        hashes = None
+    return {**answer, "indexed_at": indexed_at, "hashes": hashes}
 
 
 def request_refresh(checkout: str) -> None:
