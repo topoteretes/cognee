@@ -16,11 +16,29 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from uuid import NAMESPACE_OID, UUID, uuid5
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Self
 
-COGX_VERSION = "0.2"
+# The version an export is written in: an Open Memory Protocol bundle.
+COGX_VERSION = "1.0"
+# The version of the record archive this module reads and writes (a manifest
+# plus one JSONL file per record kind). It is what COGX 0.x exports were and
+# what the graph extension of a 1.0 bundle is made of.
+COGX_RECORD_ARCHIVE_VERSION = "0.2"
+
+
+def external_data_id(external_system: str, external_id: str) -> UUID:
+    """Deterministic data id of an imported record, so re-importing it is idempotent."""
+    return uuid5(NAMESPACE_OID, f"cogx:{external_system}:{external_id}")
 
 
 def parse_timestamp(value: Any) -> datetime | None:
@@ -181,6 +199,31 @@ def verify_checksum(record: BaseModel) -> bool | None:
     return checksum_of(record) == stored
 
 
+# The key under which a graph record names the memories it was derived from.
+DERIVED_FROM_FIELD = "cognee.derived_from"
+
+
+class COGXMemoryRef(BaseModel):
+    """A memory a graph element was derived from, named as OMP names it.
+
+    ``origin`` absent means the export's own origin; ``rev`` absent means the
+    current revision.
+    """
+
+    identifier: str
+    origin: str | None = None
+    rev: str | None = None
+
+
+def _derived_from_field() -> Any:
+    """``derived_from``, read from and written as ``cognee.derived_from``."""
+    return Field(
+        default=None,
+        validation_alias=AliasChoices(DERIVED_FROM_FIELD, "derived_from"),
+        serialization_alias=DERIVED_FROM_FIELD,
+    )
+
+
 class COGXRecordBase(BaseModel):
     external_system: str = "unknown"
     external_id: str
@@ -205,6 +248,9 @@ class COGXRecordBase(BaseModel):
     invalidated_by: str | None = None
     evidence: list[COGXEvidence] = Field(default_factory=list)
     confidence: COGXConfidence | None = None
+    # Graph records of an OMP bundle (COGX 1.0): the memories this element was
+    # derived from. None when the exporter states none.
+    derived_from: list[COGXMemoryRef] | None = _derived_from_field()
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -344,6 +390,8 @@ class COGXRawNode(BaseModel):
 
     kind: Literal["raw_node"] = "raw_node"
     properties: dict[str, Any] = Field(default_factory=dict)
+    # Not a node property: see COGXRecordBase.derived_from.
+    derived_from: list[COGXMemoryRef] | None = _derived_from_field()
 
 
 COGXRecord = (
@@ -478,7 +526,7 @@ PERMISSIONS_FILE = "permissions.json"
 
 
 class COGXManifest(BaseModel):
-    cogx_version: str = COGX_VERSION
+    cogx_version: str = COGX_RECORD_ARCHIVE_VERSION
     source_system: str = "unknown"
     exported_at: datetime | None = None
     counts: dict[str, int] = Field(default_factory=dict)
@@ -546,11 +594,15 @@ class COGXArchiveWriter:
             handle = open(self.directory / file_name, "a", encoding="utf-8")  # noqa: SIM115 - kept in self._handles, closed by __exit__
             self._handles[file_name] = handle
         record.checksum = checksum_of(record)
-        handle.write(record.model_dump_json(exclude_none=True) + "\n")
+        handle.write(record.model_dump_json(exclude_none=True, by_alias=True) + "\n")
         self.counts[record.kind] = self.counts.get(record.kind, 0) + 1
 
     def write_raw_node(self, node: dict[str, Any]) -> None:
-        """Persist a graph node that has no typed COGX mapping (full fidelity)."""
+        """Persist a graph node that has no typed COGX mapping (full fidelity).
+
+        The memories it was derived from travel beside its properties, under
+        ``DERIVED_FROM_FIELD``.
+        """
         handle = self._handles.get(RAW_NODES_FILE)
         if handle is None:
             handle = open(self.directory / RAW_NODES_FILE, "a", encoding="utf-8")  # noqa: SIM115 - kept in self._handles, closed by __exit__
@@ -650,4 +702,6 @@ def read_archive(directory: str | Path) -> Iterator[COGXRecord]:
             for line in handle:
                 line = line.strip()
                 if line:
-                    yield COGXRawNode(properties=json.loads(line))
+                    properties = json.loads(line)
+                    derived_from = properties.pop(DERIVED_FROM_FIELD, None)
+                    yield COGXRawNode(properties=properties, derived_from=derived_from)

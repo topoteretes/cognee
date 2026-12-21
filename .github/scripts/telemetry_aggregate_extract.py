@@ -114,7 +114,8 @@ EVENT_ALLOWLIST = (
 # recreation; emitted since ~Apr 2026) -> user_id (recreated per install/job).
 # This collapses products that mint a fresh user per agent job, so distinct
 # counts approximate deployments rather than throwaway identities.
-# Used strictly inside COUNT(DISTINCT ...) — never selected as a column.
+# Used strictly for counting (COUNT(DISTINCT ...), or as a grouping key inside a
+# CTE that the final SELECT aggregates away) — never an output column.
 _IDENT = (
     "coalesce(nullif(json_extract_string(properties, '$.api_key_hash'), ''), "
     "nullif(json_extract_string(properties, '$.persistent_id'), ''), user_id)"
@@ -215,6 +216,13 @@ _RUNS_CTE = f"""
         SELECT {_RUN_ID} AS run_id,
                min(ingestion_date) FILTER (tracking_event = 'Pipeline Run Started') AS day,
                min({_VERSION}) FILTER (tracking_event = 'Pipeline Run Started') AS version,
+               min({_provider_dimension("graph.provider")})
+                   FILTER (tracking_event = 'Pipeline Run Started') AS graph_provider,
+               min({_provider_dimension("vector.provider")})
+                   FILTER (tracking_event = 'Pipeline Run Started') AS vector_provider,
+               min({_provider_dimension("relational.provider")})
+                   FILTER (tracking_event = 'Pipeline Run Started') AS relational_provider,
+               min({_IDENT}) FILTER (tracking_event = 'Pipeline Run Started') AS identity,
                bool_or(tracking_event = 'Pipeline Run Started' AND {_RUN_SCOPE}) AS authoritative_start,
                bool_or(tracking_event = 'Pipeline Run Completed' AND {_RUN_SCOPE}) AS completed,
                bool_or(tracking_event = 'Pipeline Run Errored' AND ({_RUN_SCOPE} OR {_RECOVERED})) AS errored,
@@ -274,6 +282,36 @@ QUERIES: dict[str, str] = {
         FROM runs
         WHERE day IS NOT NULL
         GROUP BY ALL ORDER BY day, version
+    """,
+    # The same whole-run outcomes split by storage setup, so two versions can be
+    # compared on the setups they share instead of on their overall rates: a
+    # release's overall rate follows who runs it (one hosted deployment can be
+    # most of a version's runs). Also says how many deployments the silent runs
+    # come from. Only runs with an authoritative start, so every run here is
+    # completed, errored or silent. The identity is grouped on in the CTE and
+    # counted, never output.
+    "pipeline_runs_by_stack_daily": f"""
+        {_RUNS_CTE},
+        per_identity AS (
+            SELECT day, version, graph_provider, vector_provider, relational_provider, identity,
+                   count(*) AS started,
+                   count(*) FILTER (completed AND NOT errored) AS completed,
+                   count(*) FILTER (errored) AS errored,
+                   count(*) FILTER (NOT completed AND NOT errored) AS silent
+            FROM runs
+            WHERE day IS NOT NULL AND authoritative_start
+            GROUP BY ALL
+        )
+        SELECT day, version, graph_provider, vector_provider, relational_provider,
+               sum(started)::BIGINT AS runs_started,
+               sum(completed)::BIGINT AS runs_completed,
+               sum(errored)::BIGINT AS runs_errored,
+               sum(silent)::BIGINT AS runs_silent,
+               count(DISTINCT identity) AS distinct_identities,
+               count(DISTINCT identity) FILTER (silent > 0) AS identities_with_silent,
+               max(silent) AS max_silent_runs_one_identity
+        FROM per_identity
+        GROUP BY ALL ORDER BY day, version, runs_started DESC
     """,
     # Graph-build pipeline health by day and version.
     "pipeline_outcomes_daily": f"""
