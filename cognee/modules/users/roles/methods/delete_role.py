@@ -13,6 +13,7 @@ from cognee.modules.users.models.ACL import ACL
 from cognee.modules.users.models.Principal import Principal
 from cognee.modules.users.models.PrincipalCapability import PrincipalCapability
 from cognee.modules.users.permissions.methods import has_user_management_permission
+from cognee.modules.users.permissions.methods.delete_grants import delete_grants
 
 
 async def delete_role(role_id: UUID, owner_id: UUID):
@@ -49,8 +50,9 @@ async def delete_role(role_id: UUID, owner_id: UUID):
         # Remove all user-role associations
         await session.execute(delete(UserRole).where(UserRole.role_id == role_id))
 
-        # Remove all ACL entries for this role's principal
-        await session.execute(delete(ACL).where(ACL.principal_id == role_id))
+        # Remove all ACL entries for this role's principal: a revoke, which
+        # raises each dataset's acl_version.
+        await delete_grants(session, ACL.principal_id == role_id)
 
         # Remove the capabilities granted to the role. The CASCADE on
         # principal_capabilities is not enforced on SQLite, same as for ACL.

@@ -54,6 +54,8 @@ SAMPLE_ARGUMENTS = {
     # SessionNodeSetConflictError: the node_set pinned on the session vs the one requested.
     "pinned": ("project-a",),
     "requested": ["project-b"],
+    # UnknownRecallScopeError names the scopes it rejected.
+    "unknown": ["sample_scope"],
     # SyncPausedError names the row that holds the connection paused.
     "level": "default",
     # DatabaseOnObjectStoreError names the database location it refused.
