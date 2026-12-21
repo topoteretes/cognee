@@ -70,7 +70,7 @@ def get_api_key_management_router():
 
         Returns key, label, name and id. With HASH_API_KEY=true the raw key value is only
         available in this response; with the default (false) GET /api/v1/auth/api-keys
-        returns it too. A user who already holds MAX_USER_API_KEYS keys (default 10), or a
+        returns it too. A user who already holds MAX_USER_API_KEYS keys (default 100), or a
         failed write, gets 400 with an error.message body.
 
         ## Request Parameters
