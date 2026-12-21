@@ -31,7 +31,6 @@ class _FakeGraphEngine:
 class _EffectiveQueryRetriever:
     def __init__(self):
         self.preparation = SessionTurnPreparation(
-            should_answer=True,
             effective_query="What should I audit in Lisbon?",
         )
         self.retrieved_query = None
@@ -66,18 +65,6 @@ class _EffectiveQueryRetriever:
             "context": context,
         }
         return ["answer"]
-
-
-class _NoAnswerRetriever:
-    async def prepare_session_turn_for_retrieval(self, query):
-        return SessionTurnPreparation(
-            should_answer=False,
-            response_to_user="Thanks, I noted that.",
-            effective_query=query,
-        )
-
-    async def get_retrieved_objects(self, query):
-        raise AssertionError("retrieval should be skipped")
 
 
 class _DeterministicRetriever:
@@ -159,29 +146,6 @@ async def test_get_retriever_output_uses_effective_query_before_retrieval():
 
 
 @pytest.mark.asyncio
-async def test_get_retriever_output_skips_retrieval_for_no_answer_turn():
-    with (
-        patch.object(
-            get_retriever_output_module,
-            "get_graph_engine",
-            new_callable=AsyncMock,
-            return_value=_FakeGraphEngine(),
-        ),
-        patch.object(
-            get_retriever_output_module,
-            "get_search_type_retriever_instance",
-            new_callable=AsyncMock,
-            return_value=_NoAnswerRetriever(),
-        ),
-    ):
-        result = await get_retriever_output(SearchType.CHUNKS, "That was wrong.")
-
-    assert result.result_object is None
-    assert result.context is None
-    assert result.completion == ["Thanks, I noted that."]
-
-
-@pytest.mark.asyncio
 async def test_get_retriever_output_can_bypass_session_preparation_without_only_context():
     retriever = _DeterministicRetriever()
     with (
@@ -205,7 +169,7 @@ async def test_get_retriever_output_can_bypass_session_preparation_without_only_
 
 @pytest.mark.asyncio
 async def test_get_retriever_output_maps_door_result_without_extra_logic():
-    retriever = _NoAnswerRetriever()
+    retriever = _DeterministicRetriever()
     with (
         patch.object(
             get_retriever_output_module,

@@ -57,15 +57,6 @@ make the streamed text a strict prefix of what the caller finally receives:
   ``summarize_text`` alongside the answer, and a shared hook would leak the
   summariser's tokens into the user's stream — the same interleaving problem the
   two-ContextVar split exists to prevent.
-
-One case breaks that property outright, and a consumer must be ready for it:
-a concurrent session turn can discard its own answer. Turn analysis runs beside the
-answer call, and when it decides the message was feedback-only the generated text is
-replaced by a short acknowledgement — after this sink has already been closed by
-:func:`answer_scope`, so no ``reset`` can be sent. The deltas are then not a prefix of
-the payload; they are a different answer. Until the turn rather than ``answer_scope``
-owns terminating the sink, **render ``final`` over what was streamed, never append to
-it.**
 """
 
 from __future__ import annotations

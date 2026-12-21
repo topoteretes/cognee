@@ -43,7 +43,8 @@ After successful cognify processing, use `cognee search` to query the knowledge 
         parser.add_argument(
             "--chunk-size",
             type=int,
-            help="Maximum tokens per chunk. Auto-calculated based on LLM if not specified (~512-8192 tokens)",
+            help="Maximum tokens per chunk (default: the DEFAULT_CHUNK_SIZE setting, else "
+            "2048, or less where the embedding and LLM limits are lower)",
         )
         parser.add_argument(
             "--ontology-file",

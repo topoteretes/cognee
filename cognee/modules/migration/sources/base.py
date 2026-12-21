@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 from cognee.modules.migration.cogx import COGXRecord
+from cognee.modules.migration.omp import OMPMemory, OMPTombstone, OMPWithdrawal
 
 IMPORT_MODES = ("re-derive", "preserve", "hybrid")
 
@@ -76,11 +77,49 @@ class MemorySource(ABC):
     # own stamp is already correct.
     migration_revision: str | None = None
 
+    @property
+    def keeps_node_ids(self) -> bool:
+        """Whether the graph records name nodes by the ids of a Cognee store.
+
+        The import then keeps those ids, so the imported graph is an exact
+        copy; otherwise node ids are derived from entity names.
+        """
+        return self.source_system == "cognee"
+
     def __init__(self, mode: str = "re-derive"):
         if mode not in IMPORT_MODES:
             raise ValueError(f"Unknown import mode {mode!r}. Expected one of {IMPORT_MODES}.")
         self.mode = mode
 
+    @property
+    def origin(self) -> str:
+        """The OMP origin of the source's memories, for those that name none."""
+        return f"source:{self.source_system}"
+
     @abstractmethod
     def records(self) -> AsyncIterator[COGXRecord]:
         """Yield COGX records from the source."""
+
+    async def memories(self) -> AsyncIterator[OMPMemory]:
+        """Yield the source's content as OMP memory objects.
+
+        By default every content-bearing COGX record (document, episode,
+        memory, memory block) is one memory without ``rev``; graph records are
+        not memories. See :func:`cognee.modules.migration.loader.memory_from_record`.
+        """
+        from cognee.modules.migration.loader import memory_from_record
+
+        async for record in self.records():
+            memory = memory_from_record(record)
+            if memory is not None:
+                yield memory
+
+    async def tombstones(self) -> AsyncIterator[OMPTombstone]:
+        """Yield the source's forget tombstones. A source has none by default."""
+        return
+        yield
+
+    async def withdrawals(self) -> AsyncIterator[OMPWithdrawal]:
+        """Yield the source's withdrawal records. A source has none by default."""
+        return
+        yield

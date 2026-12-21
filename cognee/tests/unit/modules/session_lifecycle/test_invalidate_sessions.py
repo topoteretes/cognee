@@ -6,11 +6,12 @@ vector-index hooks and the relational session registry are patched out.
 
 import asyncio
 import tempfile
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 
+from cognee.infrastructure.session.feedback_models import SessionTurnAnalysis
 from cognee.infrastructure.session.session_persist_watermark import (
     get_persisted_qa_count,
     save_persisted_qa_count,
@@ -141,6 +142,58 @@ async def test_edge_id_intersection_matches(session_manager):
 
     assert qa_deleted == 1
     assert await session_manager.get_session(user_id=USER_ID, session_id=SESSION_ID) == []
+
+
+@pytest.mark.asyncio
+async def test_feedback_turn_answered_from_deleted_data_is_removed(session_manager):
+    """CLO-1807: a turn the analysis reads as feedback is still answered from retrieved
+    memory, so it records its graph evidence and the delete of that evidence removes it."""
+    await _seed_qa(session_manager, "qa_first", used_node_ids=["node_other"])
+
+    mock_user = MagicMock()
+    mock_user.id = USER_ID
+    with (
+        patch("cognee.infrastructure.session.session_manager.session_user") as mock_session_user,
+        patch("cognee.infrastructure.session.session_manager.CacheConfig") as mock_config_cls,
+        patch(
+            "cognee.infrastructure.session.session_turn.analyze_turn_for_session_context",
+            new_callable=AsyncMock,
+            return_value=SessionTurnAnalysis(response_to_user="Got it."),
+        ),
+        patch(
+            "cognee.infrastructure.session.session_turn.generate_session_completion_with_optional_summary",
+            new_callable=AsyncMock,
+            return_value=("TechCorp is headquartered in San Francisco.", "", None),
+        ),
+    ):
+        mock_session_user.get.return_value = mock_user
+        mock_config_cls.return_value = MagicMock(caching=True, auto_feedback=True)
+        await session_manager.generate_completion_with_session(
+            session_id=SESSION_ID,
+            query="Actually, that headquarters information is wrong.",
+            context="TechCorp is headquartered in San Francisco.",
+            user_prompt_path="user.txt",
+            system_prompt_path="sys.txt",
+            used_graph_element_ids={"node_ids": ["node_deleted"]},
+        )
+
+    stored = await session_manager.get_session(user_id=USER_ID, session_id=SESSION_ID)
+    assert [entry.question for entry in stored] == [
+        "question qa_first",
+        "Actually, that headquarters information is wrong.",
+    ]
+
+    qa_deleted, _ = await _invalidate_session_entries(
+        session_manager,
+        user_id=USER_ID,
+        session_id=SESSION_ID,
+        deleted_node_ids={"node_deleted"},
+        deleted_edge_ids=set(),
+    )
+
+    assert qa_deleted == 1
+    surviving = await session_manager.get_session(user_id=USER_ID, session_id=SESSION_ID)
+    assert [entry.qa_id for entry in surviving] == ["qa_first"]
 
 
 @pytest.mark.asyncio

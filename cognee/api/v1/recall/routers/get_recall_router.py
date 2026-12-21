@@ -320,8 +320,8 @@ def get_recall_router() -> APIRouter:
 
         ## Error Codes
         - **402/403/404/409/422**: Cognee errors (payment required, permission
-          denied, missing user, session-dataset conflict, prerequisites not met) return their own
-          status code and message via the global error handler
+          denied, missing user, session-dataset conflict, unknown scope, prerequisites not met)
+          return their own status code and message via the global error handler
         - **409 Conflict**: Unexpected non-Cognee error during recall
         """
         send_telemetry(
@@ -399,23 +399,6 @@ def get_recall_router() -> APIRouter:
             # Cognee errors carry their own status code and actionable message;
             # the global handler in cognee/api/client.py returns them.
             raise
-        except ValueError as error:
-            # normalize_scope rejects unknown scope names with ValueError;
-            # surface it as a 422 with the valid values instead of an opaque
-            # 409. The message is rebuilt here rather than echoed from the
-            # exception: any ValueError raised deeper in the recall path lands
-            # in this handler too, and its text must not reach the client.
-            from cognee.memory.entries import _VALID_SCOPES
-
-            logger = get_logger()
-            logger.warning("Recall request validation failed: %s", error)
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "error": "Invalid recall request. If a scope was given, valid values are: "
-                    f"{sorted(_VALID_SCOPES)}."
-                },
-            )
         except Exception:
             logger = get_logger()
             logger.exception("Recall endpoint error")

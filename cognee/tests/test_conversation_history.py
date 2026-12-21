@@ -16,7 +16,6 @@ from unittest.mock import patch
 import cognee
 from cognee.infrastructure.databases.cache import SessionQAEntry, get_cache_engine
 from cognee.infrastructure.databases.graph import get_graph_engine
-from cognee.infrastructure.session.session_turn import acknowledgement_for_turn, should_answer_turn
 from cognee.modules.retrieval import session_aware_completion
 from cognee.modules.search.types import SearchType
 from cognee.modules.users.methods import get_default_user
@@ -387,9 +386,7 @@ async def main():
     ###### END E2E: NEW SESSION SDK #####
 
     ###### E2E: Automatic feedback detection (when caching and auto_feedback enabled) ######
-    # Runs in the default concurrent mode: every session turn, answered or not, must land
-    # in QA history, so a feedback-only message is stored as its own acknowledgement entry
-    # rather than silently dropped or answered as a normal question.
+    # Feedback analysis still runs, but cannot replace a retrieval answer with an acknowledgement.
     logger.info("Starting e2e tests for automatic feedback detection")
     session_id_autofeedback = "test_session_autofeedback"
     await cognee.search(
@@ -413,10 +410,6 @@ async def main():
             session_id=session_id_autofeedback,
         )
     assert len(analyses) == 1, "Concurrent feedback analysis must run exactly once"
-    [feedback_analysis] = analyses
-    assert not should_answer_turn(feedback_analysis, has_previous_qa=True), (
-        "The feedback-only message should route to an acknowledgement"
-    )
     assert result_autofeedback is not None, (
         "Second search (feedback-like message) should return a result"
     )
@@ -435,34 +428,13 @@ async def main():
         "Feedback-only turn's raw message must be stored as the QA entry's question"
     )
     stored_answer_autofeedback = second_entry_autofeedback.answer or ""
-    assert stored_answer_autofeedback, (
-        "Feedback-only turn must store an acknowledgement as the QA entry's answer"
+    assert stored_answer_autofeedback, "The retrieval turn must store its generated answer"
+    assert first_entry_autofeedback.used_graph_element_ids
+    assert second_entry_autofeedback.used_graph_element_ids, (
+        "Every answered turn must keep the graph evidence it retrieved, so session "
+        "invalidation can match it against deleted data"
     )
-    # Two different contracts, and a regression could satisfy either one alone,
-    # so both are pinned.
-    #
-    # Shape (from dev): a no-answer turn claims no retrieval and no served
-    # guidance -- its used_* fields stay None -- while the answered first turn
-    # recorded its graph ids. Text bounds proved flaky here: a valid
-    # acknowledgement can run long and echo the subject.
-    assert first_entry_autofeedback.used_graph_element_ids, (
-        "Answered turn must record the graph elements its answer used"
-    )
-    assert second_entry_autofeedback.used_graph_element_ids is None, (
-        "Feedback-only turn must not claim retrieval: storing the generated answer "
-        "would carry its used_graph_element_ids; "
-        f"got {second_entry_autofeedback.used_graph_element_ids}"
-    )
-    assert not second_entry_autofeedback.used_session_context_ids, (
-        "Feedback-only turn must not claim served guidance"
-    )
-    # Text: the stored answer IS the analysis output, not the independently
-    # generated answer that was discarded. Truthiness alone would not catch that
-    # -- the generated answer is truthy too.
-    expected_ack = acknowledgement_for_turn(feedback_analysis.response_to_user)
-    assert stored_answer_autofeedback == expected_ack, (
-        "Feedback-only turn must store the analysis acknowledgement, not the generated answer"
-    )
+    assert result_autofeedback[0]["search_result"] == [stored_answer_autofeedback]
     assert getattr(second_entry_autofeedback, "feedback_text", None) is None
     assert getattr(second_entry_autofeedback, "feedback_score", None) is None
     logger.info(
