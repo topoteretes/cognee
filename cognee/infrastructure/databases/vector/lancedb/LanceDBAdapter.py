@@ -729,6 +729,9 @@ class LanceDBAdapter(VectorDBInterface):
         lance_data_points: list = []
         try:
             async with self.VECTOR_DB_LOCK:
+                # Open under the lock: a handle opened earlier reads a stale table version,
+                # so tags committed while we embedded would be missing from the union below.
+                collection = await self.get_collection(collection_name)
                 existing_belongs_to_set = await self._stored_belongs_to_set(
                     collection, collection_name, [str(dp.id) for dp in data_points]
                 )
@@ -864,6 +867,9 @@ class LanceDBAdapter(VectorDBInterface):
         raw_points: list = []
         try:
             async with self.VECTOR_DB_LOCK:
+                # Open under the lock, as create_data_points does, so the tag merge sees
+                # rows committed by writers that finished before us.
+                collection = await self.get_collection(collection_name)
                 stored_tags = await self._stored_belongs_to_set(
                     collection, collection_name, list(rows)
                 )
@@ -1857,7 +1863,6 @@ class LanceDBAdapter(VectorDBInterface):
             return
         if not await self.has_collection(collection_name):
             return
-        collection = await self.get_collection(collection_name)
 
         escaped_ids = [str(id_).replace("'", "''") for id_ in payload_updates]
         if len(escaped_ids) == 1:
@@ -1867,6 +1872,8 @@ class LanceDBAdapter(VectorDBInterface):
             where_clause = f"id IN ({id_list})"
 
         async with self.VECTOR_DB_LOCK:
+            # Open under the lock so the rows we read and rewrite are the latest version.
+            collection = await self.get_collection(collection_name)
             schema = await collection.schema()
             # The caller contract: every updated field already exists in the
             # payload struct. pyarrow silently DROPS unknown struct keys when
@@ -2021,6 +2028,11 @@ class LanceDBAdapter(VectorDBInterface):
 
             async with self.VECTOR_DB_LOCK:
                 try:
+                    # Open under the lock, as create_data_points does: the handle opened
+                    # above reads the table as it was then, and the rows are deleted and
+                    # added again from what is read here, so a tag another writer has
+                    # committed since would be dropped with them.
+                    collection = await connection.open_table(collection_name)
                     rows = await collection.query().where(where_clause).to_list()
                 except Exception as e:
                     logger.debug(

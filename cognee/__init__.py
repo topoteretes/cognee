@@ -87,6 +87,8 @@ from .api.v1 import (
     PushResult,
     export,
     ExportResult,
+    lookup,
+    resolve_memory_conflict,
 )
 from .memory import MemoryEntry, QAEntry, TraceEntry, FeedbackEntry
 from .infrastructure.session.session_node_set import SessionNodeSetConflictError
@@ -119,3 +121,4 @@ from cognee.modules.session_lifecycle.models import SessionModelUsage, SessionRe
 import cognee.modules.migrations.models  # registers global_database_version
 import cognee.modules.tools.models  # registers tool_connections
 import cognee.modules.provenance.edge_evidence.models  # registers provenance_edge_evidence
+import cognee.modules.memory_revisions.models  # registers omp_store, memory_revisions, memory_tombstones, memory_withdrawals

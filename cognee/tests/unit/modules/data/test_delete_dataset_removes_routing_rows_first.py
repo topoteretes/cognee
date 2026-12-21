@@ -83,6 +83,11 @@ def _wire(monkeypatch, *, dataset_database, data_ids, steps, remove_routes):
         "get_vector_dataset_database_handler",
         lambda row: {"handler_instance": FakeHandler("vector")},
     )
+
+    async def delete_dataset_revisions(dataset_id):
+        steps.append(("revisions", dataset_id))
+
+    monkeypatch.setattr(delete_dataset_module, "delete_dataset_revisions", delete_dataset_revisions)
     monkeypatch.setattr(routing, "remove_dataset_routes", remove_routes)
 
 
@@ -110,6 +115,8 @@ async def test_routing_rows_go_before_the_stores_and_the_rows(monkeypatch):
         ("graph", dataset_database.id),
         ("vector", dataset_database.id),
         ("relational", data_id),
+        # The revision records of its memories go last; its tombstones are not touched.
+        ("revisions", dataset_id),
     ]
 
 
