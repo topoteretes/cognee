@@ -443,6 +443,6 @@ async def test_an_edit_extracts_only_the_edited_page(clean_environment):
     await _sync(graph)
 
     after = await _documents()
-    assert after["p1"] != before["p1"] and after["p2"] == before["p2"]
+    assert after == before, "an edited page keeps its document"
     new = EXTRACTIONS[extractions:]
     assert new and all("moved on" in text for text in new)
