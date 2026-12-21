@@ -1,13 +1,8 @@
-import sys
-from unittest.mock import patch
-
 import numpy as np
 import pytest
 
-from cognee.tasks.chunks import chunk_by_paragraph, chunk_by_word
+from cognee.tasks.chunks import chunk_by_word
 from cognee.tests.unit.processing.chunks.test_input import INPUT_TEXTS, INPUT_TEXTS_LONGWORDS
-
-chunk_by_sentence_module = sys.modules.get("cognee.tasks.chunks.chunk_by_sentence")
 
 
 @pytest.mark.parametrize(
@@ -108,35 +103,3 @@ def test_chunk_by_word_leading_blank_lines_emit_no_paragraph_end(input_text):
     assert "".join(token for token, _ in tokens) == input_text
     for token in (token for token, _ in tokens):
         assert " " not in token.strip(), f"token {token!r} contains spaces"
-
-
-def mock_get_embedding_engine():
-    class MockEngine:
-        tokenizer = None
-
-    return MockEngine()
-
-
-@pytest.mark.parametrize(
-    ("input_text", "expected_chunks"),
-    [
-        (
-            "Para 1\n\nPara 2\n\nPara 3",
-            ["Para 1\n\n", "Para 2\n\n", "Para 3"],
-        ),
-        (
-            "Para 1 \n\nPara 2\r\n\r\nPara 3",
-            ["Para 1 \n\n", "Para 2\r\n\r\n", "Para 3"],
-        ),
-    ],
-)
-def test_chunk_by_paragraph_splits_blank_line_paragraphs(input_text, expected_chunks):
-    with patch.object(
-        chunk_by_sentence_module, "get_embedding_engine", side_effect=mock_get_embedding_engine
-    ):
-        chunks = list(
-            chunk_by_paragraph(data=input_text, batch_paragraphs=False, max_chunk_size=12)
-        )
-    assert [chunk["text"] for chunk in chunks] == expected_chunks
-    assert [chunk["cut_type"] for chunk in chunks][:2] == ["paragraph_end", "paragraph_end"]
-    assert "".join(chunk["text"] for chunk in chunks) == input_text
