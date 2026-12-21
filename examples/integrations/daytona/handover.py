@@ -12,7 +12,7 @@ cognee's ACLs. What changes is how the memory travels between sandboxes::
 
 A handover moves the shared dataset, by default as a **COGX** archive —
 cognee's exchange format: ``cognee.export(format="cogx",
-include_permissions=True)`` in the parent, ``cognee.remember(COGXArchiveSource)``
+include_permissions=True)`` in the parent, ``cognee.remember(OMPSource)``
 in a fresh sandbox from the snapshot (see ``cogx_handover.py``). Only the
 shared dataset travels, with its owner and ACL grants; the supervisor's private
 dataset never leaves the first sandbox. Two raw-state alternatives remain for
@@ -420,10 +420,10 @@ def cogx_into(
 
     In the parent, ``cogx_handover.py export`` runs ``cognee.export(format="cogx",
     include_permissions=True)`` on the dataset named in the token, as its owner:
-    the graph (entities, facts, chunks as raw nodes) plus the owner and ACL
-    grants. The packed archive and the token are pulled to the host and pushed
+    its memories and the graph (entities, facts, chunks as raw nodes) plus the
+    owner and ACL grants. The packed archive and the token are pulled to the host and pushed
     into a fresh sandbox, where ``cogx_handover.py import`` restores the dataset
-    under the archived owner (``cognee.remember(COGXArchiveSource)``, no LLM)
+    under the archived owner (``cognee.remember(OMPSource)``, no LLM)
     and re-issues the token with the restored dataset's id. The private dataset
     stays behind: it is not in the archive.
     """

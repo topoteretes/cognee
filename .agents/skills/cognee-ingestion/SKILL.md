@@ -76,7 +76,7 @@ All cognee functions are async. Without `dataset_name` data goes to
 | `graph_model=MyModel` | Extract into your own DataPoint model instead of the generic `KnowledgeGraph`. See the `cognee-custom-graph-models` skill. |
 | `custom_prompt` | Replaces the entity-extraction prompt (ignored by GLiNER). |
 | `config={"ontology_config": {...}}` | Ground entities in an OWL ontology (below). |
-| `chunk_size`, `chunker` | Max tokens per chunk (default: derived from the embedding and LLM limits) and the chunker class (default `TextChunker`). |
+| `chunk_size`, `chunker` | Max tokens per chunk (default: `DEFAULT_CHUNK_SIZE` when set, else 2048, or less where the embedding and LLM limits are lower) and the chunker class (default `TextChunker`). |
 | `preferred_loaders` | Choose a loader per file type (below). |
 | `self_improvement` | Default `True`: runs `improve()` after the graph is built. Its outcome is on `result.improve` / `result.improve_error`; a failed improve never fails the remember. |
 | `run_in_background=True` | Returns immediately with `status="running"`; `await result` to wait. |
