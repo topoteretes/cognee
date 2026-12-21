@@ -12,6 +12,7 @@ import pytest
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.users.methods import get_default_user
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_by_external_id
 from fake_linear import FakeLinear
 
 from cognee_connector_linear import linear_source
@@ -87,10 +88,10 @@ async def test_a_comment_only_edit_replaces_just_that_issue(clean_environment):
     await _sync(team)
     after = {d.system_metadata["external_id"]: d.id for d in await _linear_data()}
 
-    assert set(after) == set(before)
-    assert after["issue:i2"] != before["issue:i2"]
-    assert after["issue:i1"] == before["issue:i1"]
-    assert after["project:p1"] == before["project:p1"]
+    assert after == before
+    waiting = await waiting_by_external_id(DATASET_NAME)
+    assert set(waiting) == {"issue:i2"}
+    assert "Bob found a blocker." in waiting["issue:i2"].data
 
 
 @pytest.mark.asyncio
