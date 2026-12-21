@@ -46,7 +46,9 @@ def _feedback_row(qa_ids, rating, raw_text="that was wrong", row_id="f1"):
 def _session_manager(entries=None, context_rows=None, **overrides):
     manager = MagicMock()
     manager.is_available = True
-    manager.get_session = AsyncMock(return_value=entries if entries is not None else [])
+    manager.get_unapplied_feedback_entries = AsyncMock(
+        return_value=entries if entries is not None else []
+    )
     manager.get_session_context_entries = AsyncMock(
         return_value=context_rows if context_rows is not None else []
     )
@@ -206,7 +208,7 @@ def test_resolve_feedback_returns_none_without_any_rating():
 @pytest.mark.asyncio
 async def test_extract_feedback_qas_respects_session_ids(mock_user):
     session_manager = _session_manager(
-        get_session=AsyncMock(
+        get_unapplied_feedback_entries=AsyncMock(
             side_effect=[
                 [
                     _make_entry(
@@ -230,7 +232,7 @@ async def test_extract_feedback_qas_respects_session_ids(mock_user):
     extracted = await _collect(session_manager, mock_user, ["sA", "sB"])
 
     assert [item["session_id"] for item in extracted] == ["sA", "sB"]
-    assert session_manager.get_session.call_count == 2
+    assert session_manager.get_unapplied_feedback_entries.call_count == 2
     assert session_manager.get_session_context_entries.call_count == 2
 
 

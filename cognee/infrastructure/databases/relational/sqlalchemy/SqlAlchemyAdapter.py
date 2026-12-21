@@ -1,7 +1,5 @@
 import asyncio
 import gc
-import os
-import tempfile
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from os import path
@@ -87,20 +85,7 @@ class SQLAlchemyAdapter:
         final_connect_args = connect_args or {}
 
         if "sqlite" in connection_string:
-            [prefix, db_path] = connection_string.split("///")
-            self.db_path = db_path
-
-            if "s3://" in self.db_path:
-                db_dir_path = path.dirname(self.db_path)
-                file_storage = get_file_storage(db_dir_path)
-
-                run_sync(file_storage.ensure_directory_exists())
-
-                with tempfile.NamedTemporaryFile(mode="w", delete=False) as temp_file:
-                    self.temp_db_file = temp_file.name
-                    connection_string = prefix + "///" + self.temp_db_file
-
-                run_sync(self.pull_from_s3())
+            self.db_path = connection_string.split("///")[1]
 
         if "sqlite" in connection_string:
             # Pool-sizing keys opt into a bounded pool; without them the engine
@@ -171,27 +156,6 @@ class SQLAlchemyAdapter:
             )
 
         self.sessionmaker = async_sessionmaker(bind=self.engine, expire_on_commit=False)
-
-    def needs_push_to_s3(self) -> bool:
-        """Whether writes live in a local copy of an S3 database until ``push_to_s3``."""
-        return os.getenv("STORAGE_BACKEND", "").lower() == "s3" and hasattr(self, "temp_db_file")
-
-    async def push_to_s3(self) -> None:
-        if not self.needs_push_to_s3():
-            return
-        from cognee.infrastructure.files.storage.S3FileStorage import S3FileStorage
-
-        s3_file_storage = S3FileStorage("")
-        s3_file_storage.s3.put(self.temp_db_file, self.db_path, recursive=True)
-
-    async def pull_from_s3(self) -> None:
-        from cognee.infrastructure.files.storage.S3FileStorage import S3FileStorage
-
-        s3_file_storage = S3FileStorage("")
-        try:
-            s3_file_storage.s3.get(self.db_path, self.temp_db_file, recursive=True)
-        except FileNotFoundError:
-            pass
 
     def _configure_sqlite_engine(self) -> None:
         """Install the per-connection setup of a file-based engine (see ``__init__``).
@@ -449,13 +413,15 @@ class SQLAlchemyAdapter:
             original_data_location = data_entity.original_data_location
 
             await session.execute(delete(Data).where(Data.id == data_id))
+            # Edge-evidence rows have no foreign key to Data, so they go in the same
+            # transaction: a failed sweep rolls the Data delete back and the delete
+            # can be retried, instead of leaving rows a later review would cite.
+            from cognee.modules.provenance.edge_evidence.cleanup import (
+                evidence_delete_statement,
+            )
+
+            await session.execute(evidence_delete_statement(dataset_id, data_id))
             await session.commit()
-
-        # Edge-evidence rows have no foreign key to Data (graph deletion must
-        # never depend on the sidecar), so they are swept here explicitly.
-        from cognee.modules.provenance.edge_evidence.cleanup import delete_edge_evidence
-
-        await delete_edge_evidence(dataset_id, data_id)
 
         # Storage cleanup runs after the commit so the reference count reflects
         # the deletion. Both the derived text (raw_data_location) and the
@@ -805,20 +771,11 @@ class SQLAlchemyAdapter:
                         gc.collect()
                         await asyncio.sleep(0.5)
             else:
-                async with self.engine.begin() as connection:
-                    # Create a MetaData instance to load table information
-                    metadata = MetaData()
-                    # Drop all tables from the public schema
-                    schema_list = ["public", "public_staging"]
-                    for schema_name in schema_list:
-                        # Load the schema information into the MetaData object
-                        await connection.run_sync(metadata.reflect, schema=schema_name)
-                        for table in metadata.sorted_tables:
-                            drop_table_query = text(
-                                f'DROP TABLE IF EXISTS {schema_name}."{table.name}" CASCADE'
-                            )
-                            await connection.execute(drop_table_query)
-                        metadata.clear()
+                from cognee.infrastructure.databases.postgres import drop_pg_schema_tables
+
+                # Drop all tables from the public schemas, one transaction per table.
+                for schema_name in ["public", "public_staging"]:
+                    await drop_pg_schema_tables(self.engine, schema_name)
 
         except Exception as e:
             logger.error(f"Error deleting database: {e}")

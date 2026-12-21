@@ -342,7 +342,7 @@ async def test_cognify_dry_run_estimates_with_the_built_class(local_cognify):
 
 
 @pytest.fixture
-def local_remember():
+def local_remember(stub_run_reservation):
     """remember() with add() and cognify() replaced: what they are awaited with is kept."""
     user = MagicMock(id=uuid4())
     dataset = MagicMock(id=uuid4())

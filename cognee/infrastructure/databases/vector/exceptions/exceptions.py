@@ -45,10 +45,64 @@ class EmbeddingDimensionMismatchError(CogneeValidationError):
             name=name,
             status_code=status_code,
             remediation=(
+                "If cognee was just upgraded, run `cognee-cli upgrade` first: a pending "
+                "migration may re-embed this dataset with the current model. Otherwise: "
                 f"{keep_using} to keep using this dataset, or delete the dataset "
                 "(forget(dataset=...) / cognee-cli forget) and ingest it again with the "
                 "current model."
             ),
+        )
+
+
+class DatasetReembedIncompleteError(CogneeValidationError):
+    """A re-embed of the dataset started and did not finish, so its vectors are in two states."""
+
+    def __init__(
+        self,
+        dataset_id,
+        target_model: str | None,
+        name: str = "DatasetReembedIncompleteError",
+        status_code: int = status.HTTP_409_CONFLICT,
+    ):
+        self.dataset_id = dataset_id
+        self.target_model = target_model
+        super().__init__(
+            message=(
+                f"Dataset {dataset_id} is being re-embedded with '{target_model}', or a "
+                "re-embed of it stopped before it finished. It cannot be used until the "
+                "re-embed completes."
+            ),
+            name=name,
+            status_code=status_code,
+            remediation=(
+                "If a cognee upgrade or a reembed_dataset call is re-embedding it now, wait "
+                "for that to finish. If none is running, continue where it stopped: run "
+                "`cognee-cli upgrade` if it began during an upgrade, else run reembed_dataset "
+                f"for it again with '{target_model}'."
+            ),
+        )
+
+
+class CollectionNotReembeddableError(CogneeValidationError):
+    """A collection holds a row that was not embedded from its own ``text``."""
+
+    def __init__(
+        self,
+        collection_name: str,
+        data_point_id,
+        name: str = "CollectionNotReembeddableError",
+        status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT,
+    ):
+        self.collection_name = collection_name
+        self.data_point_id = data_point_id
+        super().__init__(
+            message=(
+                f"Row {data_point_id} of collection '{collection_name}' has no text in its "
+                "payload, so its vector cannot be computed again from the store. No "
+                "collection was changed."
+            ),
+            name=name,
+            status_code=status_code,
         )
 
 
@@ -111,7 +165,8 @@ class PgvectorVersionError(CogneeConfigurationError):
         super().__init__(
             message=(
                 f"The database's pgvector extension is version {installed}; cognee needs "
-                f"{required} or newer (it stores vectors as halfvec)."
+                f"{required} or newer (it stores vectors as halfvec and searches them with "
+                "iterative index scans)."
             ),
             name=name,
             status_code=status_code,
@@ -140,3 +195,59 @@ class CollectionNotFoundError(CogneeValidationError):
         log_level="DEBUG",
     ):
         super().__init__(message, name, status_code, log, log_level)
+
+
+class CollectionVectorLengthSettingError(CogneeConfigurationError):
+    """``VECTOR_COLLECTION_DIMENSIONS`` cannot be applied as it is set."""
+
+    def __init__(
+        self,
+        message: str,
+        name: str = "CollectionVectorLengthSettingError",
+        status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+    ):
+        super().__init__(
+            message=message,
+            name=name,
+            status_code=status_code,
+            remediation=(
+                "Correct VECTOR_COLLECTION_DIMENSIONS: a JSON object from collection names "
+                '(<Class>_<field>, such as "Entity_name") to a vector length between 1 and '
+                "the embedding model's length, on the LanceDB or pgvector vector store."
+            ),
+        )
+
+
+class CollectionVectorLengthMismatchError(CogneeValidationError):
+    """A collection holds vectors of another length than the one it is set to have now.
+
+    A collection keeps the length it was created with; only a re-embed changes it.
+    """
+
+    def __init__(
+        self,
+        collection_name: str,
+        stored_dimensions: int,
+        configured_dimensions: int,
+        name: str = "CollectionVectorLengthMismatchError",
+        status_code: int = status.HTTP_409_CONFLICT,
+    ):
+        self.collection_name = collection_name
+        self.stored_dimensions = stored_dimensions
+        self.configured_dimensions = configured_dimensions
+        super().__init__(
+            message=(
+                f"Collection '{collection_name}' holds vectors of {stored_dimensions} numbers, "
+                f"but it is set to take {configured_dimensions} (its VECTOR_COLLECTION_DIMENSIONS "
+                "entry, or the embedding model's length when it has none). A collection keeps "
+                "the length it was created with."
+            ),
+            name=name,
+            status_code=status_code,
+            remediation=(
+                f"Set '{collection_name}' back to {stored_dimensions} in "
+                "VECTOR_COLLECTION_DIMENSIONS (or remove the entry, if that is the model's "
+                "length), or run reembed_dataset (cognee.modules.data.methods) for the dataset "
+                "to rebuild its collections at the lengths now set."
+            ),
+        )

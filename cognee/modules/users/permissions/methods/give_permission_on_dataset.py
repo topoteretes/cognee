@@ -1,10 +1,12 @@
 from uuid import UUID
 
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.future import select
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from cognee.infrastructure.databases.relational import get_relational_engine
+from cognee.modules.data.models.Dataset import Dataset
 from cognee.modules.users.exceptions import PermissionNotFoundError
 from cognee.modules.users.permissions import PERMISSION_TYPES
 
@@ -68,6 +70,12 @@ async def give_permission_on_dataset(
             try:
                 acl = ACL(principal_id=principal.id, dataset_id=dataset_id, permission=permission)
                 session.add(acl)
+                # The dataset's grant list changed: an OMP export states its new version.
+                await session.execute(
+                    update(Dataset)
+                    .where(Dataset.id == dataset_id)
+                    .values(acl_version=Dataset.acl_version + 1)
+                )
                 await session.commit()
             except IntegrityError:
                 await session.rollback()

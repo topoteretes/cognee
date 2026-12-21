@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from cognee.base_config import get_base_config
 from cognee.exceptions import CogneeValidationError
 from cognee.infrastructure.databases.graph import get_graph_engine
+from cognee.infrastructure.databases.postgres.transient import retry_postgres
 from cognee.infrastructure.databases.vector.exceptions import CollectionNotFoundError
 from cognee.modules.chunking.models.DltRow import DltRow
 from cognee.modules.engine.models.node_set import NodeSet
@@ -60,6 +61,7 @@ async def get_memory_fragment(
     graph_engine=None,
     neighborhood_depth: int | None = None,
     neighborhood_seed_top_k: int | None = 10,
+    excluded_node_types: tuple[str, ...] = (),
 ) -> CogneeGraph:
     """Creates and initializes a CogneeGraph memory fragment with optional property projections."""
     if properties_to_project is None:
@@ -81,7 +83,7 @@ async def get_memory_fragment(
         if "feedback_weight" not in edge_properties_to_project:
             edge_properties_to_project.append("feedback_weight")
 
-    memory_fragment = CogneeGraph()
+    memory_fragment = CogneeGraph(excluded_node_types=excluded_node_types)
 
     try:
         if graph_engine is None:
@@ -90,14 +92,16 @@ async def get_memory_fragment(
         if neighborhood_depth is not None and relevant_ids_to_filter:
             # Use neighborhood-based projection with seed nodes
             seed_ids = relevant_ids_to_filter[:neighborhood_seed_top_k]
-            await memory_fragment.project_neighborhood_from_db(
-                graph_engine,
-                node_properties_to_project=node_properties_to_project,
-                edge_properties_to_project=edge_properties_to_project,
-                seed_node_ids=seed_ids,
-                depth=neighborhood_depth,
-                triplet_distance_penalty=triplet_distance_penalty,
-                feedback_influence=feedback_influence,
+            await retry_postgres(
+                lambda: memory_fragment.project_neighborhood_from_db(
+                    graph_engine,
+                    node_properties_to_project=node_properties_to_project,
+                    edge_properties_to_project=edge_properties_to_project,
+                    seed_node_ids=seed_ids,
+                    depth=neighborhood_depth,
+                    triplet_distance_penalty=triplet_distance_penalty,
+                    feedback_influence=feedback_influence,
+                )
             )
         elif neighborhood_depth is not None and not relevant_ids_to_filter:
             raise ValueError(
@@ -105,22 +109,22 @@ async def get_memory_fragment(
                 "(set wide_search_top_k to a positive integer)"
             )
         else:
-            await memory_fragment.project_graph_from_db(
-                graph_engine,
-                node_properties_to_project=node_properties_to_project,
-                edge_properties_to_project=edge_properties_to_project,
-                node_type=node_type,
-                node_name=node_name,
-                node_name_filter_operator=node_name_filter_operator,
-                relevant_ids_to_filter=relevant_ids_to_filter,
-                memory_fragment_filter=memory_fragment_filter or [],
-                triplet_distance_penalty=triplet_distance_penalty,
-                feedback_influence=feedback_influence,
+            await retry_postgres(
+                lambda: memory_fragment.project_graph_from_db(
+                    graph_engine,
+                    node_properties_to_project=node_properties_to_project,
+                    edge_properties_to_project=edge_properties_to_project,
+                    node_type=node_type,
+                    node_name=node_name,
+                    node_name_filter_operator=node_name_filter_operator,
+                    relevant_ids_to_filter=relevant_ids_to_filter,
+                    memory_fragment_filter=memory_fragment_filter or [],
+                    triplet_distance_penalty=triplet_distance_penalty,
+                    feedback_influence=feedback_influence,
+                )
             )
     except EntityNotFoundError:
         pass
-    except Exception:
-        logger.exception("Error during memory fragment creation")
 
     return memory_fragment
 
@@ -128,6 +132,7 @@ async def get_memory_fragment(
 async def _get_top_triplet_importances(
     memory_fragment: CogneeGraph | None,
     vector_search: NodeEdgeVectorSearch,
+    queries: list[str],
     properties_to_project: list[str] | None,
     node_type: type | None,
     node_name: list[str] | None,
@@ -141,12 +146,14 @@ async def _get_top_triplet_importances(
     neighborhood_depth: int | None = None,
     neighborhood_seed_top_k: int | None = 10,
     personal_weights: dict[str, float] | None = None,
+    excluded_node_types: tuple[str, ...] = (),
 ) -> list[Edge] | list[list[Edge]]:
     """Creates memory fragment (if needed), maps distances, and calculates top triplet importances.
 
     Args:
+        queries: The query, or the batch in its order; edges are scored against their words.
         query_list_length: Number of queries in batch mode (None for single-query mode).
-            When None, node_distances/edge_distances are flat lists; when set, they are list-of-lists.
+            When None, node_distances are flat lists; when set, they are list-of-lists.
         graph_engine: Optional pre-created graph engine to pass through to
             ``get_memory_fragment()``.
         neighborhood_depth: If set, extract a k-hop neighborhood around seed nodes
@@ -177,6 +184,7 @@ async def _get_top_triplet_importances(
             graph_engine=graph_engine,
             neighborhood_depth=neighborhood_depth,
             neighborhood_seed_top_k=neighborhood_seed_top_k,
+            excluded_node_types=excluded_node_types,
         )
 
         # Score only newly discovered IDs; node_name filters NodeSet membership,
@@ -213,9 +221,7 @@ async def _get_top_triplet_importances(
     await memory_fragment.map_vector_distances_to_graph_nodes(
         node_distances=vector_search.node_distances, query_list_length=query_list_length
     )
-    await memory_fragment.map_vector_distances_to_graph_edges(
-        edge_distances=vector_search.edge_distances, query_list_length=query_list_length
-    )
+    memory_fragment.map_node_distances_to_graph_edges(queries)
 
     # After projection and distance mapping so the weights land on the nodes
     # that actually made it into the fragment.
@@ -247,6 +253,7 @@ async def brute_force_triplet_search(
     neighborhood_seed_top_k: int | None = 10,
     personal_weights: dict[str, float] | None = None,
     pinned_node_ids: dict[str, list[str]] | None = None,
+    excluded_node_types: tuple[str, ...] = (),
 ) -> list[Edge] | list[list[Edge]]:
     """
     Performs a brute force search to retrieve the top triplets from the graph.
@@ -276,7 +283,7 @@ async def brute_force_triplet_search(
         List[List[Edge]]: List of top triplet results (one per query) for batch mode (list-of-lists).
 
     Note:
-        In single-query mode, node_distances and edge_distances are stored as flat lists.
+        In single-query mode, node_distances are stored as flat lists.
         In batch mode, they are stored as list-of-lists (one list per query).
     """
     is_query_valid, msg = validate_queries(query, query_batch)
@@ -315,12 +322,8 @@ async def brute_force_triplet_search(
         else:
             # Copy so the caller's list is never mutated. Callers such as
             # TripletSearchContextProvider pass a persistent ``self.collections``
-            # that is shared across concurrent per-entity searches; appending the
-            # edge collection in place would leak into that shared list.
+            # that is shared across concurrent per-entity searches.
             collections = list(collections)
-
-        if "EdgeType_relationship_name" not in collections:
-            collections.append("EdgeType_relationship_name")
 
         otel_span.set_attribute("cognee.retrieval.collection_count", len(collections))
         otel_span.set_attribute(COGNEE_VECTOR_COLLECTION, ", ".join(collections))
@@ -354,17 +357,12 @@ async def brute_force_triplet_search(
                         triplet_distance_penalty=triplet_distance_penalty,
                         feedback_influence=feedback_influence,
                         graph_engine=graph_engine,
+                        excluded_node_types=excluded_node_types,
                     )
                     if not memory_fragment.nodes:
                         return [[] for _ in range(query_list_length)] if query_list_length else []
                     node_ids = [str(node_id) for node_id in memory_fragment.nodes]
-                    edge_ids = list(memory_fragment.edges_by_distance_key)
-                    ids_by_collection = {
-                        collection: edge_ids
-                        if collection == vector_search.edge_collection
-                        else node_ids
-                        for collection in collections
-                    }
+                    ids_by_collection = {collection: node_ids for collection in collections}
                 else:
                     # Fallback for engines without ``score_by_ids``: the vector
                     # ``node_name`` filter selects NodeSet membership, which a typed
@@ -401,6 +399,7 @@ async def brute_force_triplet_search(
             results = await _get_top_triplet_importances(
                 memory_fragment,
                 vector_search,
+                query_batch if query_list_length else [query],
                 properties_to_project,
                 node_type,
                 node_name,
@@ -414,6 +413,7 @@ async def brute_force_triplet_search(
                 neighborhood_depth=neighborhood_depth,
                 neighborhood_seed_top_k=neighborhood_seed_top_k,
                 personal_weights=personal_weights,
+                excluded_node_types=excluded_node_types,
             )
 
             result_count = sum(len(r) for r in results) if query_list_length else len(results)

@@ -18,8 +18,12 @@ def read_list_property(properties: dict, name: str) -> list:
     """Read a list or Neo4j's JSON alias, preserving an explicit empty list."""
     value = properties.get(name)
     if value is None:
+        alias = properties.get(f"{name}_json")
+        # Most edges carry neither; every ranked edge is read several times.
+        if not alias:
+            return []
         try:
-            value = json.loads(properties.get(f"{name}_json") or "null")
+            value = json.loads(alias)
         except (ValueError, TypeError):
             return []
     return value if isinstance(value, list) else []
@@ -83,6 +87,16 @@ def is_user_selected_fact(properties: dict) -> bool:
         _is_user_resolution_in_scope(mark) and mark.get("status") == "current"
         for mark in read_conflict_marks(properties)
     )
+
+
+def is_user_decision_live(decision: dict, fact_ids) -> bool:
+    """Whether a user decision still stands on a fact that exists.
+
+    A choice stands on its selected fact, an explanation on the facts it covers, and it
+    holds until the last of them is forgotten. ``decision`` is a stored conflict record.
+    """
+    selected = decision.get("selected_fact_id")  # None on an explanation
+    return any(fact_id in fact_ids for fact_id in [selected, *decision["kept_fact_ids"]])
 
 
 def _is_user_resolution_in_scope(mark: dict) -> bool:

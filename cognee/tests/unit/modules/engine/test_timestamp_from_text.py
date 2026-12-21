@@ -68,6 +68,42 @@ def test_a_well_shaped_string_that_is_not_a_real_time_is_rejected(text):
     assert timestamp_from_text(text) is None
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "9999",
+        "9999-12",
+        "9999-12-31",
+        "9999-12-31 23:59:59",
+        "9999-12-31T23:59:59",
+        "2024-01-01/9999-12-31",
+    ],
+)
+def test_a_period_beyond_datetime_max_stays_an_ordinary_entity(text):
+    assert timestamp_from_text(text) is None
+
+    from cognee.modules.engine.utils.timestamp_from_text import timestamp_bounds
+
+    with pytest.raises(ValueError, match="Unsupported timestamp"):
+        timestamp_bounds(text)
+
+
+@pytest.mark.parametrize(
+    "text, upper",
+    [
+        ("9998", (9999, 1, 1)),
+        ("9999-11", (9999, 12, 1)),
+        ("9999-12-30", (9999, 12, 31)),
+        ("9999-12-31 23:59:58", (9999, 12, 31, 23, 59, 59)),
+    ],
+)
+def test_representable_periods_near_datetime_max_keep_their_upper_bound(text, upper):
+    timestamp = timestamp_from_text(text)
+
+    assert timestamp is not None
+    assert timestamp.time_until == _epoch_ms(*upper)
+
+
 def test_id_derives_from_the_normalized_string():
     assert timestamp_from_text("1969").id == timestamp_from_text(" 1969 ").id
     assert timestamp_from_text("1969").id == Timestamp.id_for("1969")

@@ -8,19 +8,27 @@ import sys
 from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
-from typing import Literal
+from ipaddress import ip_address
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
 import fastmcp
+import httpx
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.server.http import HostOriginGuardMiddleware
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.server.transforms.search.base import BaseSearchTransform
 from mcp import types
+from pydantic import Field
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
+from cognee.api.DTO import validate_retriever_specific_config
+from cognee.modules.data.methods.check_dataset_name import check_dataset_name
 from cognee.modules.operations import remote_caller_scope
 from cognee.modules.storage.utils import JSONEncoder
 
@@ -34,12 +42,30 @@ except ImportError:  # cognee-mcp pins a released cognee; older cores have no hi
 
 
 from cognee.shared.logging_utils import get_log_file_location, get_logger, setup_logging
-from cognee.shared.usage_logger import log_usage
 
 try:
     from .cognee_client import CogneeClient
 except ImportError:
     from cognee_client import CogneeClient
+
+try:
+    from .api_auth import ApiCredentialVerifier, CloudKeyVerifier
+    from .caller import CallerMiddleware, get_caller_id
+    from .oauth import (
+        CogneeOAuthProvider,
+        default_user_with_unclaimed_memory,
+        someone_can_sign_in,
+        superusers_with_public_password,
+    )
+except ImportError:
+    from api_auth import ApiCredentialVerifier, CloudKeyVerifier
+    from caller import CallerMiddleware, get_caller_id
+    from oauth import (
+        CogneeOAuthProvider,
+        default_user_with_unclaimed_memory,
+        someone_can_sign_in,
+        superusers_with_public_password,
+    )
 
 try:
     from .tool_registry import DEFAULT_TAG, MEMORY_TAG, ToolRegistry
@@ -49,7 +75,11 @@ except ImportError:
 try:
     from .server_utils import (
         RecallState,
+        dataset_owner_id,
+        format_dataset_list,
         format_recall_results,
+        format_session_detail,
+        format_session_list,
         parse_csv_list,
         recall_items,
         recall_marker_state,
@@ -58,7 +88,11 @@ try:
 except ImportError:
     from server_utils import (
         RecallState,
+        dataset_owner_id,
+        format_dataset_list,
         format_recall_results,
+        format_session_detail,
+        format_session_list,
         parse_csv_list,
         recall_items,
         recall_marker_state,
@@ -75,6 +109,7 @@ except importlib.metadata.PackageNotFoundError:  # running from a source tree
 # serverInfo, so every client showed "Cognee v3.4.6" (the FastMCP version)
 # and there was no way to tell which cognee-mcp build was running.
 mcp = FastMCP("Cognee", version=__version__)
+mcp.add_middleware(CallerMiddleware())
 
 # Tools register through this rather than @mcp.tool directly, so each one
 # declares its tier at the definition site (see apply_tool_mode()).
@@ -101,9 +136,10 @@ def _tool_error_text(prefix: str, error: Exception) -> str:
 
 
 # Per-dataset error ring buffer (bounded so long-running servers don't accumulate
-# unbounded memory). Each entry is (iso_timestamp, error_message).
+# unbounded memory). Each entry is (iso_timestamp, error_message). Keyed by the
+# caller too: dataset names repeat across users, and an error names its data.
 _TASK_ERROR_HISTORY = 50
-_task_errors: dict[str, deque[tuple[str, str]]] = {}
+_task_errors: dict[tuple[str | None, str], deque[tuple[str, str]]] = {}
 _MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 # Total budget for empty-recall diagnostics. get_recall_state derives every hop's
 # timeout from this, so it bounds the work rather than cancelling it mid-flight.
@@ -115,7 +151,7 @@ _RECALL_STATE_TIMEOUT_SECONDS = 5.0
 # done_callback removes them on completion. See:
 # https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task
 _background_tasks: set[asyncio.Task] = set()
-_background_task_datasets: dict[asyncio.Task, str] = {}
+_background_task_datasets: dict[asyncio.Task, tuple[str | None, str]] = {}
 
 
 def _track_background(coro, *, dataset: str | None = None) -> asyncio.Task:
@@ -124,15 +160,29 @@ def _track_background(coro, *, dataset: str | None = None) -> asyncio.Task:
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     if dataset is not None:
-        _background_task_datasets[task] = dataset
+        _background_task_datasets[task] = (get_caller_id(), dataset)
         task.add_done_callback(lambda done: _background_task_datasets.pop(done, None))
     return task
 
 
 def _record_task_error(dataset: str, error: str) -> None:
     """Append a background task error, bounded per-dataset."""
-    bucket = _task_errors.setdefault(dataset, deque(maxlen=_TASK_ERROR_HISTORY))
+    bucket = _task_errors.setdefault((get_caller_id(), dataset), deque(maxlen=_TASK_ERROR_HISTORY))
     bucket.append((datetime.now(timezone.utc).isoformat(), error))
+
+
+def _with_task_errors(text: str, labels: list[str]) -> str:
+    """Append the caller's background task errors recorded under ``labels``, newest first."""
+    caller_id = get_caller_id()
+    dataset_errors = [
+        error for label in labels for error in _task_errors.get((caller_id, label), [])
+    ]
+    if not dataset_errors:
+        return text
+    error_lines = ["\n\nBackground task errors:"]
+    for ts, err in sorted(dataset_errors, reverse=True):
+        error_lines.append(f"  [{ts}] {err}")
+    return text + "\n".join(error_lines)
 
 
 def _transport_security_kwargs(host: str) -> dict:
@@ -147,6 +197,8 @@ def _transport_security_kwargs(host: str) -> dict:
         MCP_ALLOWED_HOSTS: Comma-separated additional Host header patterns
             (e.g. "192.168.1.50:*,myserver.local:*"). Appended to the
             localhost defaults. Requires the ":*" port glob suffix.
+        MCP_BASE_URL: The server's public address (see _public_base_url). Its
+            host and origin are admitted without listing them again.
     """
     disable = os.getenv("MCP_DISABLE_DNS_REBINDING_PROTECTION", "false").lower() == "true"
 
@@ -155,6 +207,7 @@ def _transport_security_kwargs(host: str) -> dict:
         return {"host_origin_protection": False}
 
     extra_hosts = [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    public_url = urlsplit(os.getenv("MCP_BASE_URL", ""))
 
     # "auto" only guards loopback binds and explicit allowlists. When the user
     # binds to 0.0.0.0 or a LAN IP, we must provide the full allowed list
@@ -165,8 +218,13 @@ def _transport_security_kwargs(host: str) -> dict:
     allowed_hosts = localhost_hosts + extra_hosts
     # Derive origins from extra hosts so users don't need to set both.
     allowed_origins = localhost_origins + [f"http://{h}" for h in extra_hosts]
+    if public_url.netloc:
+        # The address clients and the login page's browser use. Its origin is
+        # taken as written, so an https address is admitted as https.
+        allowed_hosts.append(public_url.netloc)
+        allowed_origins.append(f"{public_url.scheme}://{public_url.netloc}")
 
-    if host not in ("127.0.0.1", "localhost", "::1") or extra_hosts:
+    if host not in ("127.0.0.1", "localhost", "::1") or extra_hosts or public_url.netloc:
         logger.info(
             "MCP transport security: allowed_hosts=%s",
             allowed_hosts,
@@ -285,6 +343,193 @@ class RemoteCallerMiddleware:
             await self.app(scope, receive, send)
 
 
+# The loopback names the MCP SDK accepts in a plain-http issuer address.
+_LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _public_base_url(host: str, port: int) -> str:
+    """The address clients reach this server at, which sign-in redirects to.
+
+    ``MCP_BASE_URL`` when set. A loopback bind is reachable only on this
+    machine, so that is the default: ``http://localhost:<port>`` for a
+    ``127.0.0.1`` or ``localhost`` bind, the name every documented client
+    configuration uses. The MCP client refuses a server that announces another
+    host than the one it dialled, so the two must agree. Behind any other bind
+    (Docker's 0.0.0.0, a reverse proxy, a published port) the address cannot be
+    known from here.
+
+    Sign-in sends a password and tokens to this address, so outside the machine
+    it has to be https. The MCP SDK refuses any other issuer too, with a
+    message that does not name the setting.
+    """
+    base_url = os.getenv("MCP_BASE_URL", "").strip()
+    if base_url:
+        url = urlsplit(base_url)
+        if url.scheme != "https" and url.hostname not in _LOOPBACK_NAMES:
+            raise ValueError(
+                f"MCP_BASE_URL={base_url} is not https. Sign-in sends passwords and tokens "
+                "to this address, so plain http is accepted only for localhost, 127.0.0.1 "
+                "and [::1]. Serve the MCP server over https, for example behind a reverse "
+                "proxy, and set MCP_BASE_URL to that https address."
+            )
+        return base_url.rstrip("/")
+    if host in ("127.0.0.1", "localhost"):
+        return f"http://localhost:{port}"
+    if _is_loopback(host):
+        return f"http://{'[' + host + ']' if ':' in host else host}:{port}"
+    raise ValueError(
+        f"MCP_BASE_URL is required when the server binds {host}: set it to the address "
+        "clients use to reach this server, e.g. MCP_BASE_URL=http://localhost:8001 or "
+        "https://mcp.example.com. Sign-in redirects the browser to it."
+    )
+
+
+def _network_auth(host: str, port: int, *, serve_url: str, serve_api_key: str):
+    """Who may call the sse / streamable http transports.
+
+    No network caller is served without proving who they are. What they prove
+    it with depends on where the users live:
+
+    - API mode: a credential of the cognee API, checked by that API.
+    - Cognee Cloud (--serve-url): the cloud API key this server uses.
+    - Direct mode: a sign-in with a cognee account, or one of its API keys.
+    """
+    if cognee_client.use_api:
+        return ApiCredentialVerifier(cognee_client)
+    if serve_url:
+        if not serve_api_key:
+            raise ValueError(
+                "The sse and http transports need the Cognee Cloud API key "
+                "(--serve-api-key or COGNEE_API_KEY): callers authenticate with it."
+            )
+        return CloudKeyVerifier(serve_api_key)
+
+    from cognee.base_config import get_base_config
+
+    public_url = _public_base_url(host, port)
+    # A private backend can expose registration even when the operator does
+    # not intend to open it to everyone who can reach a public MCP server.
+    local = _is_loopback(host) and urlsplit(public_url).hostname in _LOOPBACK_NAMES
+    return CogneeOAuthProvider(
+        base_url=public_url,
+        storage_directory=Path(get_base_config().system_root_directory) / "mcp_oauth",
+        allow_registration=os.getenv("MCP_ALLOW_REGISTRATION", str(local)).lower() == "true",
+    )
+
+
+def _api_mode_sign_in_notice(api_auth_scheme: str | None) -> str:
+    """What an API-mode server says at start about the credential callers send.
+
+    A launcher from before authentication was required (`cognee-cli -ui` of an
+    older cognee runs the newest image) starts this server without
+    ``--api-auth-scheme x-api-key``. Its clients then send API keys the API
+    refuses, and all they see is a 401: the server's log is where the way
+    forward can be named.
+    """
+    notice = (
+        "MCP callers authenticate with their own credential of the cognee API, sent as "
+        "'Authorization: Bearer <credential>'; the API checks it on every request."
+    )
+    if api_auth_scheme == "x-api-key":
+        return f"{notice} The API is sent it as an API key (X-Api-Key)."
+    return (
+        f"{notice} The API is sent it as a login token, so an API key gets 401 Unauthorized. "
+        "For API keys, start the server with --api-auth-scheme x-api-key "
+        "(or COGNEE_API_AUTH_SCHEME=x-api-key). Started by `cognee-cli -ui`? Upgrade to "
+        "a cognee release with the API key setting (`pip install -U cognee`), run "
+        "`cognee-cli -ui` again, and send a key from the API Keys page."
+    )
+
+
+async def _prepare_sign_in(host: str, auth: CogneeOAuthProvider) -> None:
+    """Require an existing account or a working way to create one.
+
+    Sign-in is with a cognee account. Like the API server, the default user
+    becomes loginable only when the operator configured its password: it is
+    created if missing, and a password it already has is never replaced.
+
+    A superuser whose password is the public ``default_password`` (the default
+    user from before SDK-549 or from ``cognee-cli -ui``, under whichever email
+    it was created) is an account anyone can sign in as. The server starts with
+    it, with a warning, only when both the bind ``host`` and the public address
+    are loopback. Any other bind can be reached from elsewhere (Docker always
+    binds 0.0.0.0, and the port it is published on cannot be seen from inside),
+    and the Host/Origin guard is no access control: a non-browser client sets
+    ``Host: localhost`` freely.
+
+    The loopback exception assumes that only this machine's own user reaches
+    the port. The server cannot see a reverse proxy, an ``ssh -R`` forward or a
+    tunnel that passes requests from elsewhere on to it, nor the other users of
+    a shared machine: with any of those the public password has to go first.
+    """
+    from cognee.base_config import get_base_config
+    from cognee.modules.users.methods import get_default_user
+    from cognee.modules.users.methods.set_default_user_password_if_unset import (
+        set_default_user_password_if_unset,
+    )
+
+    public_url = str(auth.base_url)
+    password = get_base_config().default_user_password
+    if password or auth.allow_registration:
+        # Reserve the default account's email before accepting self-registration.
+        await get_default_user()
+    if password:
+        await set_default_user_password_if_unset()
+    public_password_accounts = await superusers_with_public_password()
+    # Logged before the refusals below: a server that does not start says it too.
+    auth.has_unclaimed_memory = (
+        await default_user_with_unclaimed_memory(public_password_accounts) is not None
+    )
+    if auth.has_unclaimed_memory:
+        logger.warning(
+            "The default user owns memory in this database, and nobody has chosen its "
+            "password. Before cognee-mcp 1.0.0 the http and sse transports ran every call as "
+            "that account (stdio, the cognee SDK and the CLI still do), so memory stored that "
+            "way is there, and an account created on the sign-in page sees none of it. To sign "
+            "in to it with an email and password of your own, stop the server and run `python "
+            "migrations/migrate_default_user_data.py`: see 'Upgrading to v1.0.0' in "
+            "cognee-mcp/README.md. This concerns the http and sse transports only."
+        )
+    if not await someone_can_sign_in() and not (
+        auth.allow_registration and {"login", "register"} <= await auth.login_methods()
+    ):
+        raise ValueError(
+            "Nobody can sign in to this MCP server. Self-registration and login are not "
+            "both available. Provide a Cognee API key for an active account, set "
+            "DEFAULT_USER_PASSWORD if the API supports login, or use stdio."
+        )
+    if public_password_accounts:
+        message = (
+            "At least one superuser still uses the public default password. "
+            "DEFAULT_USER_PASSWORD never replaces a stored password. Sign in as each "
+            "affected superuser and change its password through the Cognee API with "
+            "PATCH /api/v1/users/me. On a docker compose stack with "
+            "no data to keep, `docker compose down -v` and a DEFAULT_USER_PASSWORD of your "
+            "own in .env start over instead."
+        )
+        if not _is_loopback(host) or urlsplit(public_url).hostname not in _LOOPBACK_NAMES:
+            raise ValueError(
+                f"{message} The server binds {host} and is reached at {public_url}, so it "
+                "does not start with it."
+            )
+        logger.warning(
+            "%s The server listens on this machine only, so it starts. That holds only "
+            "while nothing forwards requests to this port and nobody else uses this "
+            "machine: do not put a reverse proxy or a tunnel (nginx, ssh -R, ngrok, "
+            "cloudflared) in front of it before the password is changed.",
+            message,
+        )
+
+
 def _build_http_app(transport: str, host: str, path: str | None = None):
     """Build the ASGI app for an HTTP-family transport, guard and CORS included.
 
@@ -295,6 +540,9 @@ def _build_http_app(transport: str, host: str, path: str | None = None):
     without it the app always mounted at the FastMCP default while the startup
     banner advertised the requested path, so the logged URL 404'd.
     """
+    if mcp.auth is None:
+        raise RuntimeError("The sse and http transports are not served without authentication.")
+
     security_kwargs = _transport_security_kwargs(host)
     extra_middleware: list[Middleware] = []
 
@@ -375,20 +623,67 @@ async def health_check(request):
 # ---------------------------------------------------------------------------
 
 
+DatasetId = Annotated[
+    str | None,
+    Field(description="Dataset UUID from list_datasets. Ask the user if multiple datasets match."),
+]
+DatasetIds = Annotated[
+    str | None,
+    Field(
+        description="One or more comma-separated UUIDs from list_datasets. Omit for an unfiltered search."
+    ),
+]
+
+
+def _invalid_dataset_id(field: str = "dataset_id") -> list[types.TextContent]:
+    text = f"Error: invalid UUID for {field}. Use a dataset ID from list_datasets."
+    return [types.TextContent(type="text", text=text)]
+
+
+def _parse_dataset_id(value: str | None) -> tuple[UUID | None, list[types.TextContent] | None]:
+    """Parse a tool's dataset_id as (UUID, None); (None, None) when it is omitted.
+
+    A blank or malformed value is (None, error reply): it must fail the call,
+    never select the default dataset.
+    """
+    if value is None:
+        return None, None
+    try:
+        return UUID(value.strip()), None
+    except ValueError:
+        return None, _invalid_dataset_id()
+
+
+def _parse_dataset_ids(
+    value: str | None,
+) -> tuple[list[UUID] | None, list[types.TextContent] | None]:
+    """Parse comma-separated dataset_ids the way ``_parse_dataset_id`` parses one."""
+    if value is None:
+        return None, None
+    try:
+        return [UUID(item.strip()) for item in value.split(",")], None
+    except ValueError:
+        return None, _invalid_dataset_id("dataset_ids")
+
+
 @registry.tool(tags={DEFAULT_TAG, MEMORY_TAG})
 async def remember(
     data: str | None = None,
     filename: str | None = None,
     content_base64: str | None = None,
-    dataset_name: str | None = None,
     session_id: str | None = None,
     custom_prompt: str | None = None,
     background: bool = False,
     ontology_key: str | list[str] | None = None,
     self_improvement: bool = True,
     node_set: list[str] | None = None,
+    dataset_id: DatasetId = None,
 ) -> list:
     """Store data in memory.
+
+    When a dataset is mentioned, use list_datasets and pass its UUID as
+    dataset_id. If several match, ask which one. Only use create_dataset
+    if the user wants a new dataset. Never retry a failed write without its ID.
 
     Two modes depending on whether session_id is provided:
 
@@ -415,10 +710,9 @@ async def remember(
         document's name. Requires content_base64.
     content_base64 : str, optional
         Base64-encoded file content to ingest. Requires filename.
-    dataset_name : str, optional
-        Target dataset name. Defaults to the current MCP client's
-        agent-scoped dataset (e.g. "cursor_vscode_memory"), or
-        "main_dataset" if no client identity is detected.
+    dataset_id : str, optional
+        UUID of a writable dataset from list_datasets or create_dataset.
+        Omit only to use this client's default memory.
     session_id : str, optional
         Session ID. Stores in cache; direct mode may also bridge to the graph
         unless self_improvement is False.
@@ -432,7 +726,7 @@ async def remember(
     ontology_key : str or list[str], optional
         One or more uploaded ontology keys for extraction (permanent mode only).
         API mode uses ontologies uploaded by the authenticated API user. Local
-        mode uses the default user's ontology store. Omit to keep the configured
+        mode uses the calling user's ontology store. Omit to keep the configured
         server ontology.
     background : bool
         Queue permanent ingestion as a background task and return immediately
@@ -485,7 +779,15 @@ async def remember(
                 )
             ]
 
-    dataset_name = dataset_name or _agent_scoped_default_dataset()
+    parsed_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+    if parsed_id:
+        target = {"dataset_name": None, "dataset_id": parsed_id}
+        dataset_label = str(parsed_id)
+    else:
+        dataset_label = _agent_scoped_default_dataset()
+        target = {"dataset_name": dataset_label}
 
     # Permanent-memory ingestion runs add + cognify (+ improve), which routinely
     # outruns an MCP host's per-request deadline — the same constraint the
@@ -500,22 +802,22 @@ async def remember(
             try:
                 await cognee_client.remember(**kwargs)
             except Exception as e:
-                _record_task_error(dataset_name, str(e))
-                logger.exception(f"Background remember task failed for dataset '{dataset_name}'")
+                _record_task_error(dataset_label, str(e))
+                logger.exception(f"Background remember task failed for dataset '{dataset_label}'")
 
         _track_background(
             remember_task_wrapper(
                 data=data,
                 filename=filename,
                 content_base64=content_base64,
-                dataset_name=dataset_name,
+                **target,
                 session_id=None,
                 custom_prompt=custom_prompt,
                 ontology_key=ontology_key,
                 self_improvement=self_improvement,
                 node_set=node_set,
             ),
-            dataset=dataset_name,
+            dataset=dataset_label,
         )
         queued = f"'{filename}'" if content_base64 else "text"
         return [
@@ -523,7 +825,7 @@ async def remember(
                 type="text",
                 text=(
                     f"Background process launched due to MCP timeout limitations.\n"
-                    f"Queued {queued} for dataset '{dataset_name}'.\n"
+                    f"Queued {queued} for dataset '{dataset_label}'.\n"
                     f"Check progress with cognify_status, or the log file at: "
                     f"{get_log_file_location()}"
                 ),
@@ -536,7 +838,7 @@ async def remember(
                 data=data,
                 filename=filename,
                 content_base64=content_base64,
-                dataset_name=dataset_name,
+                **target,
                 session_id=session_id,
                 custom_prompt=custom_prompt,
                 ontology_key=ontology_key,
@@ -549,10 +851,10 @@ async def remember(
             elif content_base64:
                 text = (
                     f"Ingested '{filename}' ({len(decoded):,} bytes) into dataset "
-                    f"'{dataset_name}' (status={status})."
+                    f"'{dataset_label}' (status={status})."
                 )
             else:
-                text = f"Stored permanently in knowledge graph (dataset={dataset_name}, status={status})."
+                text = f"Stored permanently in knowledge graph (dataset={dataset_label}, status={status})."
             return [types.TextContent(type="text", text=text)]
         except Exception as e:
             error_msg = _tool_error_text("Remember failed", e)
@@ -564,17 +866,24 @@ async def remember(
 async def recall(
     query: str,
     search_type: str | None = None,
-    datasets: str | None = None,
     session_id: str | None = None,
     system_prompt: str | None = None,
-    top_k: int = 15,
+    top_k: int | None = None,
     scope: str | None = None,
     code_query: dict | None = None,
     include_references: bool = False,
+    only_context: bool = False,
+    retriever_specific_config: dict | None = None,
+    dataset_ids: DatasetIds = None,
 ) -> list:
     """Search memory with auto-routing and session awareness.
 
-    When session_id is provided without datasets or search_type,
+    When a dataset is mentioned, find its UUID with list_datasets and
+    pass dataset_ids. Ask which dataset if ambiguous. Never widen a failed
+    search by dropping the filter. For unlisted tools, use search_tools
+    then call_tool.
+
+    When session_id is provided without a dataset filter or search_type,
     searches session cache first by keyword matching. Falls through
     to the permanent knowledge graph if no session results match.
 
@@ -588,23 +897,35 @@ async def recall(
     search_type : str, optional
         Override auto-routing with one SearchType name. Completion types
         (answer written by an LLM): HYBRID_COMPLETION (the default when
-        routing is off), GRAPH_COMPLETION, GRAPH_COMPLETION_COT,
+        routing is off), HYBRID_COMPLETION_DECOMPOSITION (hybrid search, then
+        sub-questions planned from the first results and searched again; for
+        questions that ask several things or need several pages),
+        GRAPH_COMPLETION, GRAPH_COMPLETION_COT,
         GRAPH_COMPLETION_CONTEXT_EXTENSION, GRAPH_COMPLETION_DECOMPOSITION,
         GRAPH_SUMMARY_COMPLETION, RAG_COMPLETION, TEMPORAL, BROAD,
         AGENTIC_COMPLETION. Retrieval-only types (no LLM):
         CHUNKS, CHUNKS_LEXICAL, SUMMARIES, SKILLS, CODE. Other: CYPHER,
         NATURAL_LANGUAGE, CODING_RULES, GRAPH_REPORT, FEELING_LUCKY.
-        An unknown name is rejected with a validation error.
-    datasets : str, optional
-        Comma-separated dataset names to search within.
+        An unknown name is rejected with a validation error. When omitted
+        and no session_id is sent, falls back to COGNEE_MCP_RECALL_SEARCH_TYPE
+        if configured on the server, else auto-routing.
+    dataset_ids : str, optional
+        Comma-separated UUIDs from list_datasets. Omit to search across
+        the datasets you can read.
     session_id : str, optional
-        Session ID for session-first search.
+        Session ID for session-first search: a stored turn that shares a word
+        with the query answers it instead of the graph, and an answer written
+        by an LLM is stored in the session as a turn. For knowledge lookups
+        during a conversation, omit it. When omitted, the call runs in the
+        default session, or in a new session of its own when
+        COGNEE_MCP_RECALL_FRESH_SESSION is set on the server.
     system_prompt : str, optional
         Override the synthesis prompt for completion searches. When omitted,
         falls back to COGNEE_MCP_RECALL_SYSTEM_PROMPT / _FILE if configured
         on the server.
-    top_k : int
-        Maximum results to return (default: 15).
+    top_k : int, optional
+        Maximum results to return. When omitted, falls back to
+        COGNEE_MCP_RECALL_TOP_K if configured on the server, else 15.
     scope : str, optional
         Comma-separated memory sources to include: 'graph', 'session',
         'session_first', 'trace', 'session_context', 'tools', 'code', 'all',
@@ -618,23 +939,39 @@ async def recall(
         query_facts, explore, traverse, find_path, impact_analysis, insights,
         architecture, delta, capabilities, search, neighbors, subgraph, flows,
         hubs, ask. When omitted, 'code' scope runs an 'explore' seeded with the
-        query text. Most operations take exact node names/IDs or structured
+        query text. If an 'explore' name matches several nodes, the result
+        lists them as candidates (id, name, kind, file, repo; the 10 most
+        referenced, or every one with "all_candidates": true); call again with
+        {"operation": "explore", "id": <the id you meant>}. Most operations take exact node names/IDs or structured
         filters; search and ask take natural-language text.
     include_references : bool
         Show the ids `forget` needs to delete one stored item. Use it when
         asked to forget something specific, then pass a data_id together
         with its dataset_id to `forget`.
-        - The default answer cites its sources in an `Evidence:` block (each
-          with a data_id, best match first) and ends with a
-          `dataset: <name> (dataset_id=...)` line.
-        - CHUNKS, SUMMARIES, RAG and graph-completion hits instead get
-          `refs: data_id=..., dataset_id=..., document=...` lines, at most 5
-          per hit, best match first. A chunk hit names the one item its text
-          came from; a graph-completion answer lists every item in its
-          context, so prefer the default type or CHUNKS to find one fact.
-        Session hits are not stored data and get neither. With backend
+        Each hit backed by stored data gets
+        `refs: data_id=..., dataset_id=..., document=...` lines, at most 5 per
+        hit, best match first. A chunk hit lists the one item its text came
+        from, and the default answer the items its `Evidence:` block cites. A
+        RAG or graph-completion answer lists every item in its context, and so
+        does the default answer when it falls back to graph completion (e.g.
+        no chunk index yet). To find one fact, prefer CHUNKS. Session hits
+        are not stored data and get no refs. With backend
         access control off, ids are only shown when recall is scoped to a
         single dataset.
+    only_context : bool
+        Return the context a completion search type retrieved instead of the
+        answer written from it. Set search_type with it, since auto-routing
+        may pick a type with a different context.
+    retriever_specific_config : dict, optional
+        Options for the retriever behind search_type, as a JSON object. For
+        HYBRID_COMPLETION and HYBRID_COMPLETION_DECOMPOSITION: chunks_top_k,
+        entities_top_k and facts_top_k (results per search lane); for
+        HYBRID_COMPLETION_DECOMPOSITION also max_subqueries and
+        decomposition_system_prompt (the prompt that plans the sub-questions).
+        Keys the chosen search type does not read are ignored; known keys get
+        the same checks as POST /api/v1/recall. Merged over
+        COGNEE_MCP_RECALL_RETRIEVER_CONFIG / _FILE if configured on the server;
+        keys sent here win.
 
     Returns a one-line memory-hit or empty-state summary followed by the original
     result text. Status markers do not count as hits. Empty-state checks are
@@ -642,40 +979,56 @@ async def recall(
     """
     with redirect_stdout(sys.stderr):
         try:
-            normalized_top_k = validate_top_k(top_k)
-            dataset_list = parse_csv_list(datasets)
+            normalized_top_k = validate_top_k(top_k) if top_k is not None else None
+            ids, invalid = _parse_dataset_ids(dataset_ids)
+            if invalid:
+                return invalid
             scope_list = parse_csv_list(scope)
             if code_query is not None and not isinstance(code_query, dict):
                 raise ValueError("code_query must be a JSON object (dict).")
+            if retriever_specific_config is not None:
+                if not isinstance(retriever_specific_config, dict):
+                    raise ValueError("retriever_specific_config must be a JSON object (dict).")
+                # The same checks and messages as POST /api/v1/recall, so direct mode
+                # (which calls cognee.recall() without them) gets them too, and API
+                # mode fails before the round trip. Server-side defaults from the
+                # environment are the operator's and are not checked here.
+                validate_retriever_specific_config(retriever_specific_config)
+            # A misplaced filter must never turn into an unscoped read.
+            selectors = {"dataset", "datasets", "dataset_name", "dataset_id", "dataset_ids"}
+            for options in (code_query, retriever_specific_config):
+                if options and not selectors.isdisjoint(options):
+                    raise ValueError("Pass dataset_ids from list_datasets as a top-level argument.")
             results = await cognee_client.recall(
                 query_text=query,
                 search_type=search_type,
-                datasets=dataset_list,
+                dataset_ids=ids,
                 session_id=session_id,
                 system_prompt=system_prompt,
                 top_k=normalized_top_k,
                 scope=scope_list or None,
                 code_query=code_query,
                 include_references=include_references,
+                only_context=only_context,
+                retriever_specific_config=retriever_specific_config,
             )
             empty_state = recall_marker_state(results)
             items = recall_items(results)
-            queued = any(
-                not task.done() and (not dataset_list or dataset in dataset_list)
-                for task, dataset in _background_task_datasets.items()
-            )
-            if not items and queued:
+            # An ambiguous name is answered: no indexing hint, no diagnostics.
+            ambiguous = empty_state is not None and empty_state.state == "ambiguous"
+            if not items and not ambiguous and _write_is_queued(ids):
                 empty_state = RecallState("indexing")
-            elif not items and empty_state is None:
+            elif not items and not ambiguous:
+                # One budget for every lookup an empty result triggers.
                 try:
                     deadline = asyncio.get_running_loop().time() + _RECALL_STATE_TIMEOUT_SECONDS
                     empty_state = await asyncio.wait_for(
-                        cognee_client.get_recall_state(dataset_list, deadline=deadline),
+                        _empty_recall_state(ids, empty_state, deadline),
                         timeout=_RECALL_STATE_TIMEOUT_SECONDS,
                     )
                 except Exception:
                     logger.debug("Recall empty-state diagnostics unavailable", exc_info=True)
-                    empty_state = RecallState("none")
+                    empty_state = empty_state or RecallState("none")
             return [
                 types.TextContent(
                     type="text",
@@ -722,9 +1075,9 @@ async def code_search(
         "ask",
     ],
     arguments: dict | None = None,
-    datasets: str | None = None,
     query: str = "",
     top_k: int = 15,
+    dataset_ids: DatasetIds = None,
 ) -> list:
     """Search Cognee's indexed code graph with a structured operation.
 
@@ -733,7 +1086,11 @@ async def code_search(
     memory. Choose an operation and pass its operation-specific fields in
     ``arguments``. For example, use operation="query_facts" with
     arguments={"kinds": ["module", "symbol"], "limit": 100}, or
-    operation="impact_analysis" with arguments={"seeds": ["UserService"]}.
+    operation="impact_analysis" with arguments={"targets": ["UserService"]}.
+    If an "explore" name matches several nodes, the result lists them as
+    candidates (id, name, kind, file, repo; the 10 most referenced, or every
+    one with "all_candidates": true); call again with
+    operation="explore" and arguments={"id": <the id you meant>}.
     For a question in plain words ("how does checkout work?"), use
     operation="ask" with the question as ``query``: it returns matching
     symbols, entry-point flows, their neighbourhood and file:line citations.
@@ -747,8 +1104,9 @@ async def code_search(
     arguments : dict, optional
         Operation-specific structured arguments. Do not include an "operation"
         key here; select it with the operation parameter.
-    datasets : str, optional
-        Comma-separated Cognee dataset names containing indexed code.
+    dataset_ids : str, optional
+        Comma-separated UUIDs from list_datasets. Ask if the target is
+        ambiguous. Omit to search across all readable datasets.
     query : str
         Optional seed text, used by explore when no explicit seed is supplied
         in arguments, and the text or question for search and ask.
@@ -766,7 +1124,7 @@ async def code_search(
     return await recall(
         query=query,
         search_type="CODE",
-        datasets=datasets,
+        dataset_ids=dataset_ids,
         top_k=top_k,
         scope="code",
         code_query={"operation": operation, **code_arguments},
@@ -775,80 +1133,101 @@ async def code_search(
 
 @registry.tool(tags={DEFAULT_TAG, MEMORY_TAG})
 async def forget(
-    dataset: str | None = None,
     everything: bool = False,
     data_id: str | None = None,
-    dataset_id: str | None = None,
+    dataset_id: DatasetId = None,
     clean_history: bool = False,
+    session_id: str | None = None,
 ) -> list:
     """Delete data from memory.
 
-    Can target a single data item, a specific dataset (by name or id), or
-    everything the user owns. Removes data from the relational DB, graph DB,
-    and vector DB.
+    Can target a single data item, a specific dataset by UUID,
+    everything the user owns, or one session. Removes data from the
+    relational DB, graph DB, and vector DB.
 
     Parameters
     ----------
-    dataset : str, optional
-        Dataset name to delete entirely.
     everything : bool
         If true, delete ALL data across all datasets.
     data_id : str, optional
-        UUID of a single data item to delete. Must be paired with `dataset`
-        or `dataset_id` so the owning dataset is unambiguous. To find both,
-        call `recall` with include_references=true and copy them from the
-        hit to delete: from its `refs:` line, or the data_id from its
-        `Evidence:` block and the dataset_id from its `dataset:` line.
+        UUID of a single data item to delete. Pair it with dataset_id.
+        Use recall with include_references=true to find both IDs.
     dataset_id : str, optional
-        UUID of the dataset to delete entirely, or to scope `data_id`.
+        UUID from list_datasets. Ask if ambiguous. Omitting data_id
+        deletes that entire dataset.
     clean_history : bool
         If true, also delete the user's own search and recall history (in
         every dataset) before the data is deleted; alone, with no target,
         delete only the history. Default false: forgetting one item keeps the
         history; forgetting a dataset or everything purges that data's
         history regardless.
+    session_id : str, optional
+        Delete this one of your sessions (see list_sessions): its stored
+        turns, tool calls and session context. Pass it alone. Lessons improve
+        already made from the session stay in the graph; forget those by
+        data_id.
     """
     with redirect_stdout(sys.stderr):
         try:
-            if (
-                not dataset
-                and not everything
-                and not data_id
-                and not dataset_id
-                and not clean_history
-            ):
+            if session_id is not None:
+                if everything or data_id is not None or dataset_id is not None or clean_history:
+                    return [
+                        types.TextContent(
+                            type="text",
+                            text=(
+                                "Error: pass 'session_id' alone; it deletes one session "
+                                "and cannot be combined with other targets."
+                            ),
+                        )
+                    ]
+                if error := _session_id_error(session_id):
+                    return [types.TextContent(type="text", text=error)]
+                session_id = session_id.strip()
+                # Deleting only ever reaches the caller's own session; say so for
+                # one that is listed but belongs to someone else.
+                session = await cognee_client.get_session(session_id, last_n=0)
+                if refusal := _write_refusal(session, session_id, "deleted"):
+                    return [types.TextContent(type="text", text=f"Error: {refusal}")]
+                if await cognee_client.delete_session(session_id):
+                    text = (
+                        f"Session '{session_id}' deleted: its turns, tool calls and "
+                        "session context. Lessons improve made from it stay in the graph."
+                    )
+                else:
+                    text = f"Session '{session_id}' was not found; nothing was deleted."
+                return [types.TextContent(type="text", text=text)]
+            if everything and (dataset_id is not None or data_id is not None):
+                return [
+                    types.TextContent(
+                        type="text",
+                        text="Error: 'everything' cannot be combined with dataset_id or data_id.",
+                    )
+                ]
+            if dataset_id is None and data_id is not None:
+                return [
+                    types.TextContent(type="text", text="Error: 'data_id' requires 'dataset_id'.")
+                ]
+            if dataset_id is None and not everything and not clean_history:
                 return [
                     types.TextContent(
                         type="text",
                         text=(
-                            "Error: Specify 'dataset' name or set 'everything' to true. "
-                            "To remove a single item, pass 'data_id' with 'dataset' or "
-                            "'dataset_id'. To delete only your search history, set "
-                            "'clean_history' to true."
+                            "Error: Specify 'dataset_id' from list_datasets. To delete one "
+                            "session, pass 'session_id'. Use 'clean_history' for your search "
+                            "history or 'everything' for all owned memory."
                         ),
                     )
                 ]
-            if data_id and not dataset and not dataset_id:
-                return [
-                    types.TextContent(
-                        type="text",
-                        text="Error: 'data_id' requires 'dataset' or 'dataset_id'.",
-                    )
-                ]
 
-            # The UI passes ids as strings over JSON; cognee.forget() wants UUIDs.
-            # Parse here so a malformed id is a clear message rather than a
-            # cognee-internal traceback.
-            from uuid import UUID
-
+            parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+            if invalid:
+                return invalid
             try:
-                parsed_data_id = UUID(data_id) if data_id else None
-                parsed_dataset_id = UUID(dataset_id) if dataset_id else None
-            except ValueError as e:
-                return [types.TextContent(type="text", text=f"Error: invalid UUID ({e}).")]
+                parsed_data_id = UUID(data_id.strip()) if data_id is not None else None
+            except ValueError:
+                return [types.TextContent(type="text", text="Error: invalid UUID for data_id.")]
 
             result = await cognee_client.forget(
-                dataset=dataset,
                 everything=everything,
                 data_id=parsed_data_id,
                 dataset_id=parsed_dataset_id,
@@ -857,20 +1236,20 @@ async def forget(
             status = result.get("status", "unknown") if isinstance(result, dict) else "completed"
             if everything:
                 text = f"All data deleted (status={status})."
-            elif clean_history and not dataset and not parsed_dataset_id:
+            elif clean_history and not parsed_dataset_id:
                 # No target: the guards above let this through only for a history-only call.
                 text = f"Search history deleted (status={status})."
             elif parsed_data_id and status == "not_found":
                 # The receipt says nothing existed for the id: a wrong id or an
                 # already-deleted item. Never word that as a deletion.
                 text = (
-                    f"Data item '{data_id}' was not found in dataset '{dataset or dataset_id}' "
+                    f"Data item '{data_id}' was not found in dataset '{parsed_dataset_id}' "
                     "(wrong id, or already deleted); nothing was deleted (status=not_found)."
                 )
             elif parsed_data_id:
                 text = f"Data item '{data_id}' deleted (status={status})."
             else:
-                text = f"Dataset '{dataset or dataset_id}' deleted (status={status})."
+                text = f"Dataset '{parsed_dataset_id}' deleted (status={status})."
             return [types.TextContent(type="text", text=text)]
         except Exception as e:
             error_msg = _tool_error_text("Forget failed", e)
@@ -878,16 +1257,25 @@ async def forget(
             return [types.TextContent(type="text", text=f"Error: {error_msg}")]
 
 
-@log_usage(function_name="MCP improve", log_type="mcp_tool")
+@registry.tool(tags={DEFAULT_TAG, "improve", "session"})
 async def improve(
-    dataset_name: str | None = None,
     session_ids: str | None = None,
     build_global_context_index: bool = False,
     build_truth_subspace: bool = False,
+    dataset_id: DatasetId = None,
+    run_in_background: bool = False,
 ) -> list:
     """Run the self-improvement loop over a dataset and report what each stage did.
 
-    Nine stages run in a fixed order; each first declines work it cannot do
+    Call it with session_ids=<session_id> every few stored turns and when a
+    conversation ends, to turn the session into permanent graph memory: its
+    Q&A turns, and lessons distilled from it and from the feedback comments
+    add_feedback stored. The Cognee Claude Code plugin runs the same call for
+    every coding session. It makes LLM calls, so pass run_in_background=True
+    and do not run it after every turn. Without a dataset, sessions are
+    improved in the dataset they belong to.
+
+    Ten stages run in a fixed order; each first declines work it cannot do
     under the current settings (no LLM calls) and only then runs:
     1. feedback_weights        - scored session answers move graph weights
     2. persist_session_qa      - session Q&A is cognified into the graph
@@ -896,19 +1284,17 @@ async def improve(
     5. distill_sessions        - gated guidance becomes entity-anchored lessons
     6. update_user_preferences - ratings fold into preference weights
     7. build_truth_subspace    - opt-in (build_truth_subspace=True)
-    8. review_conflicts        - on unless IMPROVE_REVIEW_CONFLICTS=false; needs an LLM
-    9. global_context_index    - on unless IMPROVE_GLOBAL_CONTEXT_INDEX=false
+    8. judge_stored_lessons    - coding distillation with a checkout; this tool passes none,
+                                 so the stage is skipped with `no_checkout`
+    9. review_conflicts        - on unless IMPROVE_REVIEW_CONFLICTS=false; needs an LLM
+    10. global_context_index   - on unless IMPROVE_GLOBAL_CONTEXT_INDEX=false
 
-    Stages 1-7 need session_ids and are skipped with `no_session_ids`
+    Stages 1-8 need session_ids and are skipped with `no_session_ids`
     otherwise. The reply lists every stage with its status (completed,
     already_completed, skipped, errored) and the skip reason.
 
     Parameters
     ----------
-    dataset_name : str, optional
-        Dataset to process. Defaults to the current MCP client's
-        agent-scoped dataset, or "main_dataset" if no client identity is
-        detected.
     session_ids : str, optional
         Comma-separated session IDs to bridge into the permanent graph.
     build_global_context_index : bool
@@ -916,20 +1302,42 @@ async def improve(
     build_truth_subspace : bool
         Also build the truth subspace from the sessions' distilled learnings
         (needs session_ids and a graph backend with truth state).
+    dataset_id : str, optional
+        UUID from list_datasets. Omit for the sessions' dataset or, when
+        unbound, this client's default memory.
+    run_in_background : bool
+        Return at once while the stages go on, for a dataset whose improve
+        outlasts a tool call. The reply then lists no stages, and their
+        outcome is only logged. No tool reports it. In direct mode the run
+        ends with the MCP server.
     """
-    dataset_name = dataset_name or _agent_scoped_default_dataset()
+    parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+
     with redirect_stdout(sys.stderr):
         try:
             session_list = parse_csv_list(session_ids)
+            if session_list:
+                # An explicit UUID must agree with the session's original binding.
+                bound, refusal = await _dataset_of_sessions(session_list)
+                if refusal:
+                    return [types.TextContent(type="text", text=f"Error: {refusal}")]
+                if bound and parsed_dataset_id and bound != parsed_dataset_id:
+                    text = f"Error: these sessions belong to dataset {bound}. Use that UUID."
+                    return [types.TextContent(type="text", text=text)]
+                parsed_dataset_id = parsed_dataset_id or bound
+            dataset_name = None if parsed_dataset_id else _agent_scoped_default_dataset()
+            label = str(parsed_dataset_id) if parsed_dataset_id else dataset_name
             result = await cognee_client.improve(
                 dataset_name=dataset_name,
                 session_ids=session_list,
                 build_global_context_index=build_global_context_index,
                 build_truth_subspace=build_truth_subspace,
+                dataset_id=parsed_dataset_id,
+                run_in_background=run_in_background,
             )
-            return [
-                types.TextContent(type="text", text=format_improve_result(result, dataset_name))
-            ]
+            return [types.TextContent(type="text", text=format_improve_result(result, label))]
         except Exception as e:
             error_msg = f"Improve failed: {e!s}"
             logger.exception(error_msg)
@@ -963,7 +1371,10 @@ def format_improve_result(result, dataset_name: str) -> str:
         suffix = f" ({'; '.join(detail)})" if detail else ""
         lines.append(f"- {stage.get('stage', '?')}: {stage.get('status', '?')}{suffix}")
     if not stages and status == "running":
-        lines.append("The chain is running in the background.")
+        lines.append(
+            "The chain is running in the background. Its outcome is only logged: by the "
+            f"Cognee server when one is connected, otherwise in {get_log_file_location()}"
+        )
     if result.get("error") and status == "errored":
         lines.append(f"error: {result['error']}")
     return "\n".join(lines)
@@ -978,19 +1389,20 @@ def format_improve_result(result, dataset_name: str) -> str:
     tags={"status"},
     description=(
         "Check the progress of background ingestion started by remember(background=True). "
-        "Reports active and completed pipeline jobs for a dataset, including failures that "
-        "a backgrounded call could not return inline."
+        "Reports active and completed pipeline jobs, including failures. "
+        "Pass the same dataset_id as remember. Omit only for default memory."
     ),
 )
 async def cognify_status(
-    dataset_name: str | None = None,
     pipelines: list[str] | None = None,
+    dataset_id: DatasetId = None,
 ) -> list:
     """
     Get the current status of selected pipelines.
 
     This function retrieves information about current and recently completed
-    pipeline operations in the selected dataset. When `dataset_name` is omitted
+    pipeline operations in the selected dataset. Pass a `dataset_id` from
+    `list_datasets` to select a dataset. When omitted
     it defaults to the current MCP client's agent-scoped dataset (e.g.
     "cursor_vscode_memory") so each agent sees its own status.
 
@@ -1007,33 +1419,43 @@ async def cognify_status(
     - Use `pipelines` to restrict to specific pipeline names
     - Status information includes job progress, execution time, and completion status
     - The status is returned in string format for easy reading
-    - In API mode the dataset id is resolved over HTTP and status is read
-      from the server's `GET /api/v1/datasets/status` endpoint
+    - The UUID must belong to a dataset the caller can read.
+      In API mode, and in Cloud mode (serve URL), status is read from the
+      server's `GET /api/v1/datasets/status` endpoint
     """
-    dataset_name = dataset_name or _agent_scoped_default_dataset()
+    parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+    dataset_id = str(parsed_dataset_id) if parsed_dataset_id else None
+    default_name = _agent_scoped_default_dataset()
+    label = dataset_id or default_name
+    labels = [label]
     with redirect_stdout(sys.stderr):
         try:
-            if cognee_client.use_api:
-                # API mode: resolve the dataset id over HTTP (no local cognee
-                # instance exists in this process) before querying status.
-                datasets = await cognee_client.list_datasets()
-                dataset_id = next(
-                    (d["id"] for d in datasets if d.get("name") == dataset_name), None
-                )
-                if dataset_id is None:
-                    return [
-                        types.TextContent(
-                            type="text",
-                            text=f"❌ Dataset '{dataset_name}' not found via API",
-                        )
-                    ]
+            # Local SDK status takes raw IDs, so limit it to readable datasets too.
+            datasets = await cognee_client.list_datasets()
+            # A default write is tracked by name and an explicit one by UUID, so
+            # the caller's default dataset is looked up under both.
+            if dataset_id is None:
+                try:
+                    dataset = await _own_default_dataset(datasets)
+                except ValueError as e:
+                    return [types.TextContent(type="text", text=f"Error: {e}")]
+                if dataset is not None:
+                    labels.append(str(dataset["id"]))
             else:
-                from cognee.modules.data.methods.get_unique_dataset_id import get_unique_dataset_id
-                from cognee.modules.users.methods import get_default_user
+                dataset = next((d for d in datasets if str(d.get("id")) == dataset_id), None)
+                if dataset is not None and await _is_tracked_default(dataset, datasets):
+                    labels.append(default_name)
+            if dataset is None:
+                # A background remember creates the dataset only when it runs.
+                if (get_caller_id(), label) in _background_task_datasets.values():
+                    text = f"⏳ Dataset '{label}' has no status yet: its remember is queued"
+                else:
+                    text = f"❌ Dataset '{label}' not found"
+                return [types.TextContent(type="text", text=_with_task_errors(text, labels))]
 
-                user = await get_default_user()
-                dataset_id = await get_unique_dataset_id(dataset_name, user)
-
+            dataset_id = str(dataset["id"])
             requested_pipelines = list(dict.fromkeys(pipelines or ["cognify_pipeline"]))
 
             if len(requested_pipelines) == 1:
@@ -1049,31 +1471,619 @@ async def cognify_status(
                     if str(dataset_id) in pipeline_status:
                         status[str(dataset_id)][pipeline_name] = pipeline_status[str(dataset_id)]
 
-            # Append any background task errors
-            status_text = str(status)
-            dataset_errors = _task_errors.get(dataset_name, [])
-            if dataset_errors:
-                error_lines = ["\n\nBackground task errors:"]
-                for ts, err in sorted(dataset_errors, reverse=True):
-                    error_lines.append(f"  [{ts}] {err}")
-                status_text += "\n".join(error_lines)
-
-            return [types.TextContent(type="text", text=status_text)]
+            return [types.TextContent(type="text", text=_with_task_errors(str(status), labels))]
         except NotImplementedError:
             error_msg = "❌ Pipeline status is not available in API mode"
             logger.error(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
         except Exception as e:
-            error_msg = f"❌ Failed to get cognify status: {e!s}"
             # Still report background errors even if pipeline status fails
-            dataset_errors = _task_errors.get(dataset_name, [])
-            if dataset_errors:
-                error_lines = ["\n\nBackground task errors:"]
-                for ts, err in sorted(dataset_errors, reverse=True):
-                    error_lines.append(f"  [{ts}] {err}")
-                error_msg += "\n".join(error_lines)
+            error_msg = _with_task_errors(f"❌ Failed to get cognify status: {e!s}", labels)
             logger.exception(error_msg)
             return [types.TextContent(type="text", text=error_msg)]
+
+
+# ---------------------------------------------------------------------------
+# Sessions: the memory loop the Cognee Claude Code plugin runs
+# ---------------------------------------------------------------------------
+#
+# The plugin keeps one session per coding session: it stores every turn and
+# runs improve(session_ids=...) over the session, so the conversation becomes
+# permanent graph memory. These tools give any MCP client the same loop through
+# the same API (POST /api/v1/remember/entry, /api/v1/sessions, /api/v1/improve).
+#
+# Two facts of cognee's session model shape them. A session is bound to one
+# dataset by its first write, and later writes must use it. And session reads
+# show every session the caller may see (its agents' too: on Cognee Cloud the
+# plugin writes as an agent of the user), while writes and deletes only reach
+# the caller's own; another identity's session is read-only here.
+
+_MAX_SESSION_PAGE = 100
+# GET /api/v1/sessions/{id} returns at most the latest 20 turns.
+_MAX_SESSION_TURNS = 20
+_NOT_YOURS = (
+    "Session '{session_id}' belongs to another user or agent (for example the Cognee "
+    "Claude Code plugin's agent): it can be read with get_session but not {action} "
+    "from here. Start your own session with create_session."
+)
+_OWNER_UNKNOWN = (
+    "Session '{session_id}' exists, but the server did not say whose it is, so it was "
+    "not {action}: a write to another user's or agent's session would silently start a "
+    "second session under the same id. Start a new session with create_session."
+)
+
+
+def _write_refusal(session: dict | None, session_id: str, action: str) -> str | None:
+    """Why the caller may not write to ``session``, or None when it may.
+
+    A write reaches only the caller's own session, so it goes ahead for a
+    session that does not exist yet (None) or is known to be the caller's.
+    One whose owner is unknown is refused like another identity's.
+    """
+    if session is None or session.get("owned_by_caller") is True:
+        return None
+    message = _NOT_YOURS if session.get("owned_by_caller") is False else _OWNER_UNKNOWN
+    return message.format(session_id=session_id, action=action)
+
+
+def _new_session_id() -> str:
+    """A fresh session id, prefixed with the calling client like the plugin's
+    ``claude_<id>`` sessions, so a session list shows who started it."""
+    return f"{_client_slug() or 'mcp'}_{uuid4().hex[:16]}"
+
+
+def _session_id_error(session_id: str | None) -> str | None:
+    """Why ``session_id`` cannot name a session, or None when it can."""
+    if not (session_id or "").strip():
+        return "Error: 'session_id' is empty."
+    if "/" in session_id:
+        # The sessions API addresses a session in the URL path, where a "/" ends the id.
+        return "Error: a session_id cannot contain '/'."
+    return None
+
+
+def _unlisted_hint(*names: str) -> str:
+    """How to reach tools a client may not list: only when the search transform hides them."""
+    hidden = [n for n in names if DEFAULT_TAG not in registry.tags.get(n, set())]
+    if not hidden or not any(isinstance(t, BaseSearchTransform) for t in mcp._transforms):
+        return ""
+    return (
+        f" ({', '.join(hidden)} may not be listed: find {'it' if len(hidden) == 1 else 'them'} "
+        "with search_tools and call through call_tool.)"
+    )
+
+
+async def _dataset_names() -> dict[str, str]:
+    """Dataset id -> name, to show names next to ids; empty when unavailable.
+
+    For labels only. A decision that depends on a name reads the datasets
+    itself, so a failed read fails the call instead of skipping the check.
+    """
+    try:
+        datasets = await cognee_client.list_datasets()
+    except Exception:
+        logger.debug("Dataset names unavailable; showing ids only", exc_info=True)
+        return {}
+    return _names_by_id(datasets)
+
+
+def _names_by_id(datasets: list[dict]) -> dict[str, str]:
+    return {str(d["id"]): str(d.get("name") or "") for d in datasets if d.get("id")}
+
+
+async def _dataset_of_sessions(session_ids: list[str]) -> tuple[UUID | None, str | None]:
+    """The one dataset the caller's ``session_ids`` are bound to, as (UUID, None).
+
+    (None, None) when none of them is bound yet; (None, reason) when one is not
+    known to be the caller's or they are bound to different datasets.
+    """
+    sessions = await asyncio.gather(
+        *(cognee_client.get_session(session_id, last_n=0) for session_id in session_ids)
+    )
+    bound: set[str] = set()
+    for session_id, session in zip(session_ids, sessions):
+        if refusal := _write_refusal(session, session_id, "improved"):
+            return None, refusal
+        if session and session.get("dataset_id"):
+            bound.add(str(session["dataset_id"]))
+    if len(bound) > 1:
+        return None, (
+            "these sessions belong to different datasets "
+            f"({', '.join(sorted(bound))}); improve them one at a time."
+        )
+    return (UUID(bound.pop()) if bound else None), None
+
+
+@registry.tool(tags={DEFAULT_TAG, "session"})
+async def create_session() -> list:
+    """Start a new memory session for this conversation and return its session_id.
+
+    A session is Cognee's short-term memory of one conversation (chat), the
+    same memory the Cognee Claude Code plugin keeps for every coding session.
+    Use the returned session_id for the rest of the conversation:
+
+    - remember_turn(session_id, question, answer) after each answer worth
+      keeping, to store the turn;
+    - add_feedback(session_id, qa_id, score, comment) when the user says an
+      answer was right or wrong;
+    - improve(session_ids=session_id, run_in_background=True) every few turns
+      and when the conversation ends, to turn the session into permanent
+      graph memory.
+
+    For knowledge lookups call recall(query) without session_id: the
+    conversation is already in your context, and a recall with a session_id
+    answers from the session's own turns first and stores its lookup in the
+    session as a turn.
+
+    Nothing is stored yet: Cognee creates the session with its first stored
+    turn, in that turn's dataset. To continue one of your earlier
+    conversations, reuse its session_id instead (find it with list_sessions).
+    """
+    session_id = _new_session_id()
+    dataset_name = _agent_scoped_default_dataset()
+    text = (
+        f"Created session '{session_id}'. Use session_id='{session_id}' for the rest of "
+        "this conversation:\n"
+        "- remember_turn(session_id, question, answer) after each answer worth keeping\n"
+        "- add_feedback(session_id, qa_id, score, comment) when the user says an answer "
+        "was right or wrong; the comment is what improve learns from\n"
+        f"- improve(session_ids='{session_id}', run_in_background=True) every few turns "
+        "and when the conversation ends, to make it permanent memory\n"
+        "Use recall(query) without session_id for knowledge lookups.\n"
+        f"Nothing is stored until the first turn. Turns go to dataset '{dataset_name}' "
+        "unless you pass a dataset_id from list_datasets to remember_turn."
+        + _unlisted_hint("add_feedback")
+    )
+    return [
+        types.TextContent(
+            type="text",
+            text=text,
+            _meta={"cognee/session": {"session_id": session_id, "dataset_name": dataset_name}},
+        )
+    ]
+
+
+@registry.tool(tags={DEFAULT_TAG, "session"})
+async def remember_turn(
+    session_id: str,
+    question: str,
+    answer: str,
+    context: str = "",
+    node_set: list[str] | None = None,
+    dataset_id: DatasetId = None,
+) -> list:
+    """Store one turn of the conversation, the user's question and your answer, in a session.
+
+    This is how a session gets its content, the way the Cognee Claude Code
+    plugin saves every turn: call it after each answer worth remembering.
+    improve(session_ids=...) later makes the stored turns permanent graph
+    memory. The reply carries the turn's qa_id, which add_feedback takes to
+    rate the answer.
+
+    Parameters
+    ----------
+    session_id : str
+        The conversation's session: from create_session, or one of your
+        earlier sessions from list_sessions to continue it.
+    question : str
+        What the user asked, in full or summarized.
+    answer : str
+        The answer you gave, in full or summarized.
+    context : str, optional
+        What the answer was based on, e.g. its sources or the memory it used.
+    dataset_id : str, optional
+        UUID from list_datasets for the first turn in a selected dataset.
+        Omit to follow the session or start in this client's default memory.
+        A session stays in its original dataset.
+    node_set : list[str], optional
+        Node-set names to file the session's memory under, e.g. a project.
+        The first write that carries one pins it on the session; later writes
+        must repeat it or omit it. improve keeps it on what it bridges into
+        the graph.
+    """
+    if error := _session_id_error(session_id):
+        return [types.TextContent(type="text", text=error)]
+    if not (question or "").strip() or not (answer or "").strip():
+        return [
+            types.TextContent(
+                type="text", text="Error: pass both the user's 'question' and your 'answer'."
+            )
+        ]
+    session_id = session_id.strip()
+    parsed_dataset_id, invalid = _parse_dataset_id(dataset_id)
+    if invalid:
+        return invalid
+    dataset_id = str(parsed_dataset_id) if parsed_dataset_id else None
+    with redirect_stdout(sys.stderr):
+        try:
+            # Looked up first, in every mode: a write only ever reaches the caller's
+            # own session, so another identity's session with this id would be
+            # silently forked; and a bound session takes the dataset it is bound to.
+            session = await cognee_client.get_session(session_id, last_n=0)
+            if refusal := _write_refusal(session, session_id, "continued"):
+                return [types.TextContent(type="text", text=f"Error: {refusal}")]
+            bound = (session or {}).get("dataset_id")
+            if bound and dataset_id and str(bound) != dataset_id:
+                text = (
+                    f"Error: session '{session_id}' belongs to dataset {bound}. "
+                    "Start a new session to use another dataset."
+                )
+                return [types.TextContent(type="text", text=text)]
+            target_id = dataset_id or (str(bound) if bound else None)
+            result = await cognee_client.remember_turn(
+                session_id=session_id,
+                question=question,
+                answer=answer,
+                context=context or "",
+                dataset_name=None if target_id else _agent_scoped_default_dataset(),
+                dataset_id=target_id,
+                node_set=node_set,
+            )
+        except Exception as e:
+            error_msg = _tool_error_text("Remember turn failed", e)
+            logger.exception(error_msg)
+            return [types.TextContent(type="text", text=f"Error: {error_msg}")]
+
+    qa_id = result.get("qa_id")
+    if result.get("status") == "errored" or not qa_id:
+        reason = result.get("error") or "the server returned no qa_id"
+        return [types.TextContent(type="text", text=f"Error: Remember turn failed: {reason}")]
+    dataset = result.get("dataset_name")
+    if not dataset and not target_id:
+        dataset = _agent_scoped_default_dataset()
+    text = (
+        f"Stored the turn in session '{session_id}' (dataset '{dataset or target_id}', qa_id={qa_id}). "
+        f"If the user rates this answer: add_feedback(session_id='{session_id}', "
+        f"qa_id='{qa_id}', score=1-5, comment=...)." + _unlisted_hint("add_feedback")
+    )
+    return [
+        types.TextContent(
+            type="text",
+            text=text,
+            _meta={
+                "cognee/session": {
+                    "session_id": session_id,
+                    "qa_id": qa_id,
+                    "dataset_name": dataset,
+                    "dataset_id": result.get("dataset_id") or target_id,
+                }
+            },
+        )
+    ]
+
+
+@registry.tool(tags={"session"})
+async def add_feedback(
+    session_id: str,
+    qa_id: str,
+    score: Annotated[int, Field(ge=1, le=5, strict=True)],
+    comment: str | None = None,
+) -> list:
+    """Rate one answer in a session (feedback: a score and a comment) so improve can learn from it.
+
+    Use it when the user says an answer was right or wrong, or rates it.
+    Both are stored on the turn; rating it again replaces both. improve reads
+    the comment when it distills lessons from the session, so always say in
+    it which part was right or wrong. The score moves graph weights only for
+    answers recall generated in the session (they record the graph elements
+    they used), and those weights change ranking only when the server sets
+    DEFAULT_FEEDBACK_INFLUENCE above 0.
+
+    Parameters
+    ----------
+    session_id : str
+        The session the answer belongs to.
+    qa_id : str
+        The answer's qa_id, from remember_turn's reply or from get_session.
+    score : int
+        1 (worst) to 5 (best). A thumbs up is 5, a thumbs down 1.
+    comment : str, optional
+        Which part of the answer was right or wrong, in a sentence.
+    """
+    if error := _session_id_error(session_id):
+        return [types.TextContent(type="text", text=error)]
+    if not (qa_id or "").strip():
+        return [types.TextContent(type="text", text="Error: 'qa_id' is empty.")]
+    if isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 5:
+        return [
+            types.TextContent(
+                type="text", text="Error: 'score' must be a whole number from 1 to 5."
+            )
+        ]
+    session_id, qa_id = session_id.strip(), qa_id.strip()
+    with redirect_stdout(sys.stderr):
+        try:
+            session = await cognee_client.get_session(session_id, last_n=0)
+            if session is None:
+                return [
+                    types.TextContent(
+                        type="text",
+                        text=f"Error: no session '{session_id}'; nothing was saved.",
+                    )
+                ]
+            if refusal := _write_refusal(session, session_id, "rated"):
+                return [types.TextContent(type="text", text=f"Error: {refusal}")]
+            result = await cognee_client.add_feedback(
+                session_id=session_id,
+                qa_id=qa_id,
+                score=score,
+                comment=comment,
+                dataset_id=str(session["dataset_id"]) if session.get("dataset_id") else None,
+            )
+        except Exception as e:
+            error_msg = _tool_error_text("Add feedback failed", e)
+            logger.exception(error_msg)
+            return [types.TextContent(type="text", text=f"Error: {error_msg}")]
+    if not result.get("updated"):
+        return [
+            types.TextContent(
+                type="text",
+                text=(
+                    f"Error: session '{session_id}' has no answer with qa_id '{qa_id}'; "
+                    "nothing was saved. get_session lists a session's answers and their "
+                    "qa_ids." + _unlisted_hint("get_session")
+                ),
+            )
+        ]
+    note = "" if comment else " Add a comment next time: it is what improve learns from."
+    return [
+        types.TextContent(
+            type="text",
+            text=(
+                f"Saved feedback {score}/5 on answer {qa_id} in session '{session_id}'. "
+                f"improve(session_ids='{session_id}') reads it.{note}"
+            ),
+        )
+    ]
+
+
+@registry.tool(tags={"session"})
+async def list_sessions(
+    time_range: Literal["24h", "7d", "30d", "all"] = "7d",
+    status: Literal["running", "completed", "failed", "abandoned"] | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> list:
+    """List your memory sessions (past conversations, chats), most recently active first.
+
+    Each session is one conversation or coding session a client stored turns
+    in, listed with its status, dataset and last activity: your chat history.
+    Sessions of your agents (such as the Cognee Claude Code plugin's) and of
+    datasets shared with you are listed too, marked read-only: they can be
+    read with get_session but not continued, rated or deleted from here. Use
+    it to find one of your past conversations to continue (pass its
+    session_id to remember_turn), to read one with get_session, to improve
+    one, or to delete one with forget(session_id=...).
+
+    Parameters
+    ----------
+    time_range : str
+        Sessions active in the last 24h (day), 7d (week, the default), 30d
+        (month), or all.
+    status : str, optional
+        Only running, completed, failed or abandoned sessions. "abandoned" is a
+        running session idle for over 30 minutes.
+    limit : int
+        Sessions per page, 1-100 (default 20).
+    offset : int
+        Sessions to skip, to read the next page.
+    """
+    if not 1 <= limit <= _MAX_SESSION_PAGE:
+        return [
+            types.TextContent(
+                type="text", text=f"Error: 'limit' must be from 1 to {_MAX_SESSION_PAGE}."
+            )
+        ]
+    if offset < 0:
+        return [types.TextContent(type="text", text="Error: 'offset' cannot be negative.")]
+    with redirect_stdout(sys.stderr):
+        try:
+            page = await cognee_client.list_sessions(
+                time_range=time_range, status=status, limit=limit, offset=offset
+            )
+            names = await _dataset_names() if page.get("sessions") else {}
+        except Exception as e:
+            error_msg = _tool_error_text("List sessions failed", e)
+            logger.exception(error_msg)
+            return [types.TextContent(type="text", text=f"Error: {error_msg}")]
+    return [types.TextContent(type="text", text=format_session_list(page, names, time_range))]
+
+
+@registry.tool(tags={"session"})
+async def get_session(session_id: str, last_n: int = 10) -> list:
+    """Read one memory session (one conversation): its latest turns, status and dataset.
+
+    Show the question/answer turns stored in the session, newest last, and its
+    latest tool calls, each turn with the qa_id add_feedback takes and any
+    rating it already has. Use it to pick up an earlier conversation or to look
+    up a qa_id. A session of another user or agent is marked read-only.
+
+    Parameters
+    ----------
+    session_id : str
+        The session to read, e.g. from create_session or list_sessions.
+    last_n : int
+        How many of the latest turns to show, 1-20 (default 10).
+    """
+    if error := _session_id_error(session_id):
+        return [types.TextContent(type="text", text=error)]
+    if not 1 <= last_n <= _MAX_SESSION_TURNS:
+        return [
+            types.TextContent(
+                type="text", text=f"Error: 'last_n' must be from 1 to {_MAX_SESSION_TURNS}."
+            )
+        ]
+    session_id = session_id.strip()
+    with redirect_stdout(sys.stderr):
+        try:
+            record = await cognee_client.get_session(session_id, last_n=last_n)
+            names = await _dataset_names() if record and record.get("dataset_id") else {}
+        except Exception as e:
+            error_msg = _tool_error_text("Get session failed", e)
+            logger.exception(error_msg)
+            return [types.TextContent(type="text", text=f"Error: {error_msg}")]
+    if record is None:
+        return [
+            types.TextContent(
+                type="text",
+                text=(
+                    f"No session '{session_id}'. A session exists once a turn is stored in "
+                    "it; list_sessions shows yours."
+                ),
+            )
+        ]
+    return [types.TextContent(type="text", text=format_session_detail(record, names))]
+
+
+async def _dataset_caller_id(datasets: list[dict]) -> str | None:
+    """Look up the caller only when the listing includes ownership information."""
+    if not any(dataset_owner_id(d) for d in datasets):
+        return None
+    try:
+        return await cognee_client.caller_user_id()
+    except (httpx.HTTPError, ValueError):
+        logger.warning("Dataset ownership unavailable", exc_info=True)
+        return None
+
+
+async def _own_default_dataset(datasets: list[dict]) -> dict | None:
+    """The caller's own dataset with this client's default name, or None if it has none.
+
+    A dataset shared with the caller may have the same name, even when it is
+    the only one, so a match counts only once its owner ID is the caller's.
+    Raises ValueError when ownership cannot be established: the listing has no
+    owner IDs, the caller is unknown, or the caller owns several.
+    """
+    default_name = _agent_scoped_default_dataset()
+    matches = [d for d in datasets if d.get("name") == default_name]
+    if not matches:
+        return None
+    caller = await _dataset_caller_id(matches)
+    if not caller:
+        raise ValueError(
+            "cannot identify your default dataset. Pass dataset_id from list_datasets."
+        )
+    matches = [d for d in matches if dataset_owner_id(d) == caller]
+    if len(matches) > 1:
+        raise ValueError(
+            f"several datasets are named '{default_name}'. Pass dataset_id from list_datasets."
+        )
+    return matches[0] if matches else None
+
+
+async def _is_tracked_default(dataset: dict, datasets: list[dict]) -> bool:
+    """Whether ``dataset`` is the caller's default and a write was tracked by its name."""
+    default_name = _agent_scoped_default_dataset()
+    if dataset.get("name") != default_name:
+        return False
+    tracked = (get_caller_id(), default_name)
+    if tracked not in _task_errors and tracked not in _background_task_datasets.values():
+        return False
+    try:
+        return await _own_default_dataset(datasets) is dataset
+    except ValueError:
+        return False
+
+
+def _pending_write_labels() -> set[str]:
+    """The labels the caller's background remembers that are still running were tracked under."""
+    caller_id = get_caller_id()
+    return {
+        label
+        for task, (owner, label) in _background_task_datasets.items()
+        if not task.done() and owner == caller_id
+    }
+
+
+def _write_is_queued(dataset_ids: list[UUID] | None) -> bool:
+    """Whether a background remember is still running for the datasets a recall reads."""
+    pending = _pending_write_labels()
+    if dataset_ids is None:
+        return bool(pending)
+    return not pending.isdisjoint(str(dataset_id) for dataset_id in dataset_ids)
+
+
+async def _empty_recall_state(
+    dataset_ids: list[UUID] | None, marker: RecallState | None, deadline: float
+) -> RecallState:
+    """Why a recall came back empty: a queued default write, else ``marker`` or the diagnostics.
+
+    A default write is tracked by the default dataset's name, so a recall
+    filtered by UUID checks whether one of its IDs is the caller's own default.
+    The dataset listing that takes is handed on to the diagnostics.
+    """
+    visible = None
+    if dataset_ids is not None and _agent_scoped_default_dataset() in _pending_write_labels():
+        hop = max(0.2, deadline - asyncio.get_running_loop().time())
+        visible = await cognee_client.list_datasets(timeout=hop)
+        try:
+            own_default = await _own_default_dataset(visible)
+        except ValueError:
+            own_default = None
+        if own_default and str(own_default["id"]) in {str(i) for i in dataset_ids}:
+            return RecallState("indexing")
+    if marker is not None:
+        return marker
+    return await cognee_client.get_recall_state(
+        dataset_ids=dataset_ids, deadline=deadline, visible=visible
+    )
+
+
+@registry.tool(tags={"datasets"})
+async def create_dataset(name: str) -> list:
+    """Create an empty dataset you own, only when the user requests a new one.
+
+    Pass a new name without spaces or dots. Existing datasets, including
+    shared ones, use the UUID from list_datasets. Never create a copy to
+    work around missing permissions. Use the returned dataset_id for writes.
+    """
+    with redirect_stdout(sys.stderr):
+        try:
+            if not name.strip():
+                raise ValueError("Choose a nonempty dataset name.")
+            check_dataset_name(name)
+            matches = [d for d in await cognee_client.list_datasets() if d.get("name") == name]
+            if matches:
+                ids = ", ".join(str(d["id"]) for d in matches)
+                text = (
+                    f"Error: '{name}' already exists ({ids}). No dataset created. "
+                    "Check ownership with list_datasets. Ask the user which UUID to use "
+                    "or what to name the new dataset."
+                )
+                return [types.TextContent(type="text", text=text)]
+            dataset_id = await cognee_client.create_dataset(name)
+        except Exception as e:
+            error_msg = _tool_error_text("Create dataset failed", e)
+            logger.exception(error_msg)
+            return [types.TextContent(type="text", text=f"Error: {error_msg}")]
+    return [
+        types.TextContent(
+            type="text",
+            text=f"Created empty dataset '{name}'. Use dataset_id='{dataset_id}' with remember.",
+            _meta={"cognee/dataset": {"dataset_id": str(dataset_id), "name": name}},
+        )
+    ]
+
+
+@registry.tool(tags={DEFAULT_TAG, "datasets"})
+async def list_datasets() -> list:
+    """List the datasets I have access to, including names, UUIDs and ownership.
+
+    Use the matching UUID for both owned and shared datasets. Ask which
+    one if the name is ambiguous. Read access alone does not grant write
+    access. Pass dataset_ids to recall or code_search and dataset_id to
+    remember, remember_turn, cognify_status, improve or forget. If
+    create_dataset is unlisted, find it with search_tools and use call_tool.
+    """
+    with redirect_stdout(sys.stderr):
+        try:
+            datasets = await cognee_client.list_datasets()
+            caller_id = await _dataset_caller_id(datasets)
+        except Exception as e:
+            error_msg = _tool_error_text("List datasets failed", e)
+            logger.exception(error_msg)
+            return [types.TextContent(type="text", text=f"Error: {error_msg}")]
+    return [types.TextContent(type="text", text=format_dataset_list(datasets, caller_id=caller_id))]
 
 
 def _sanitize_client_name(name: str) -> str:
@@ -1099,29 +2109,34 @@ def _is_agent_scoping_enabled() -> bool:
 def _agent_scoped_default_dataset() -> str:
     """Return the default dataset for the current MCP request.
 
-    With agent scoping enabled (default), reads clientInfo.name from the
+    With agent scoping enabled (default), reads client_info.name from the
     active request context and returns '{sanitized}_memory' (e.g.
     'cursor_vscode_memory'). Falls back to 'main_dataset' when:
       - agent scoping is disabled via COGNEE_MCP_AGENT_SCOPED=false, or
       - no client identity is available on the request.
 
-    Used as the runtime default for tool params like dataset_name so each
-    MCP client writes to its own scope automatically when the LLM omits
-    the argument.
+    Only used for implicit, per-client memory. An agent selects a specific
+    dataset by UUID.
     """
     if not _is_agent_scoping_enabled():
         return "main_dataset"
+    client = _client_slug()
+    return f"{client}_memory" if client else "main_dataset"
 
-    from mcp.server.lowlevel.server import request_ctx
 
+def _client_slug() -> str | None:
+    """The calling client's sanitized name, or None outside a named client session."""
+    from fastmcp.server.dependencies import get_context
+
+    # Outside a request there is no context and no session; both raise
+    # RuntimeError, which is the "no client identity" case.
     try:
-        ctx = request_ctx.get()
-        params = getattr(ctx.session, "client_params", None)
-        if params and params.clientInfo and params.clientInfo.name:
-            return f"{_sanitize_client_name(params.clientInfo.name)}_memory"
-    except LookupError:
-        pass
-    return "main_dataset"
+        params = get_context().session.client_params
+    except RuntimeError:
+        return None
+    if params and params.client_info and params.client_info.name:
+        return _sanitize_client_name(params.client_info.name)
+    return None
 
 
 async def main():
@@ -1292,6 +2307,20 @@ async def main():
     elif not is_remote:
         logger.info("Skipping DB migrations")
 
+    housekeeping = None
+    if args.transport != "stdio":
+        mcp.auth = _network_auth(host, port, serve_url=serve_url, serve_api_key=serve_api_key)
+        if isinstance(mcp.auth, CogneeOAuthProvider):
+            await _prepare_sign_in(host, mcp.auth)
+            housekeeping = asyncio.create_task(mcp.auth.remove_expired_entries())
+            logger.info(
+                "MCP callers sign in with a cognee account at %s, or send a cognee API key "
+                "as 'Authorization: Bearer <key>'.",
+                mcp.auth.base_url,
+            )
+        elif isinstance(mcp.auth, ApiCredentialVerifier):
+            logger.info(_api_mode_sign_in_notice(args.api_auth_scheme))
+
     try:
         match args.transport.lower():
             case "sse":
@@ -1310,6 +2339,8 @@ async def main():
                 # makes a network call on every startup.
                 await mcp.run_stdio_async(show_banner=False)
     finally:
+        if housekeeping is not None:
+            housekeeping.cancel()
         # Drain background tasks with a bounded timeout so a hung cognify can't
         # block shutdown indefinitely. Then close the HTTP client pool.
         if _background_tasks:

@@ -23,6 +23,10 @@ model ("mock LLM by default").
 ```bash
 # 1. Bring the stack up with the same profiles CI uses.
 cp .env.template .env            # set LLM_API_KEY only if you want the LLM leg
+# Compose does not start without DEFAULT_USER_PASSWORD, and the suite signs
+# in with it (export it for step 2 too).
+echo "DEFAULT_USER_PASSWORD=choose-a-password" >> .env
+export DEFAULT_USER_PASSWORD=choose-a-password
 docker compose --profile postgres --profile mcp up -d --build
 
 # 2. Run the suite (compose-driving tests need COGNEE_E2E_MANAGE_COMPOSE=1).
