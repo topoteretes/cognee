@@ -44,7 +44,6 @@ class LoaderEngine:
             # preferred_loaders={"csv_loader": {}}.
             "dlt_csv_loader",
             "csv_loader",
-            "unstructured_loader",
             "advanced_pdf_loader",
             "docling_loader",
         ]
@@ -206,7 +205,7 @@ class LoaderEngine:
         if extra:
             message += (
                 f" '.{ext}' files need an optional document loader that is not installed. "
-                f"Install it with `pip install cognee[{extra}]` (or `cognee[unstructured]`) and retry."
+                f"Install it with `pip install cognee[{extra}]` and retry."
             )
 
         message += f" Supported extensions: {supported}."

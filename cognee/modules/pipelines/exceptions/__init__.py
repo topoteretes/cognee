@@ -3,4 +3,5 @@ from .exceptions import (
     CognifyFailedError,
     AbandonedPipelineRunError,
     AfterRunHookError,
+    PipelineRunNotStartedError,
 )

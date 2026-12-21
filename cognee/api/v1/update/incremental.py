@@ -115,6 +115,7 @@ from cognee.modules.pipelines.operations.log_pipeline_run_complete import (
 from cognee.modules.pipelines.operations.log_pipeline_run_error import log_pipeline_run_error
 from cognee.modules.pipelines.operations.log_pipeline_run_start import log_pipeline_run_start
 from cognee.modules.pipelines.utils import generate_pipeline_id
+from cognee.modules.provenance.edge_evidence.persistence import flush_context_provenance
 from cognee.modules.users.exceptions import PermissionDeniedError
 from cognee.modules.users.models import User
 from cognee.shared.data_models import KnowledgeGraph
@@ -1286,6 +1287,8 @@ async def _write_and_publish(
             chunk.source_node_set = document.source_node_set
         summaries = await extract(batch, context)
         await add_data_points(summaries, ctx=context)
+    # This path calls storage directly, bypassing run_tasks_data_item's final flush.
+    await flush_context_provenance(context)
     if reused_chunks:
         await _restore_repositioned_chunks(reused_chunks, context)
 

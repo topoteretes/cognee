@@ -34,17 +34,19 @@ SOURCE_LABEL_ATTR = "cognee_source_label"
 UNSCOPED_PIPELINE_NAME = "ingest_dlt_source"
 
 
-def pipeline_name_for_source(source, dataset_name: str) -> str:
+def pipeline_name_for_source(source, dataset_id) -> str:
     scope = getattr(source, PIPELINE_SCOPE_ATTR, None)
     if not isinstance(scope, str) or not scope:
         return UNSCOPED_PIPELINE_NAME
-    return pipeline_name_for_scope(scope, dataset_name)
+    return pipeline_name_for_scope(scope, dataset_id)
 
 
-def pipeline_name_for_scope(scope: str, dataset_name: str) -> str:
+def pipeline_name_for_scope(scope: str, dataset_id) -> str:
+    """The dlt pipeline of one scope in one dataset. Keyed by the dataset id, not its name:
+    same-named datasets of two owners would share one pipeline's state and sync cursor."""
     from hashlib import sha256
 
-    digest = sha256(json.dumps([dataset_name, scope]).encode()).hexdigest()[:32]
+    digest = sha256(json.dumps([str(dataset_id), scope]).encode()).hexdigest()[:32]
     return f"ingest_dlt_{digest}"
 
 

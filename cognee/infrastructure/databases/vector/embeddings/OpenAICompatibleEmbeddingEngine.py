@@ -52,6 +52,8 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
     embedding_retry_stop_condition,
+    embedding_timeout_message,
+    get_embedding_http_timeout,
 )
 from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
@@ -135,7 +137,13 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
             base = base[: -len("/embeddings")]
         if not base.endswith("/v1"):
             base = base + "/v1"
-        self._client = AsyncOpenAI(api_key=self.api_key, base_url=base, timeout=120)
+        self.http_timeout = get_embedding_http_timeout()
+        self._client = AsyncOpenAI(
+            api_key=self.api_key,
+            base_url=base,
+            timeout=self.http_timeout,
+            max_retries=0,
+        )
 
     @observe(as_type="embeddings")
     async def embed_text(self, text: list[str]) -> EmbeddingResult:
@@ -216,12 +224,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                 create_kwargs["extra_body"] = {"input_type": self.input_type}
 
             async with embedding_rate_limiter_context_manager():
-                # TOTAL per attempt, client-side queueing included (matches the
-                # LiteLLM engine's deadline).
-                response = await asyncio.wait_for(
-                    self._client.embeddings.create(**create_kwargs),
-                    timeout=600.0,
-                )
+                response = await self._client.embeddings.create(**create_kwargs)
             embeddings = [
                 decode_embedding(item.embedding, self.encoding_format) for item in response.data
             ]
@@ -283,23 +286,14 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                         tokens=left_result.tokens + right_result.tokens,
                     )
 
-            if isinstance(error, (asyncio.TimeoutError, openai.APITimeoutError)):
+            if isinstance(
+                error, (asyncio.TimeoutError, openai.APITimeoutError, httpx.TimeoutException)
+            ):
                 logger.error(
                     "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,
                 )
-                raise EmbeddingTimeoutError(
-                    "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
-                ) from error
-
-            if isinstance(error, httpx.TimeoutException):
-                logger.error(
-                    "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
-                    self.endpoint,
-                )
-                raise EmbeddingTimeoutError(
-                    "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
-                ) from error
+                raise EmbeddingTimeoutError(embedding_timeout_message(self.http_timeout)) from error
 
             if isinstance(error, httpx.ConnectError):
                 logger.error(

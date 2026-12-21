@@ -38,7 +38,6 @@ generic ``{provider}`` routes so ``plugins`` is never captured as a
 provider name.
 """
 
-import asyncio
 import hmac
 import logging
 import secrets
@@ -157,13 +156,6 @@ logger = logging.getLogger(__name__)
 def _as_set(selection: list[str] | None) -> frozenset[str] | None:
     """A selection compared without its order; ``None`` (everything) stays ``None``."""
     return None if selection is None else frozenset(selection)
-
-
-# How long a disconnect waits for its staging copy to be dropped before it answers and lets
-# the drop finish in the background. The drop takes the lock every dlt run in the process
-# holds, which another connection's backfill can keep for minutes; a drop that fails within
-# the wait is reported to the owner.
-STAGING_DROP_WAIT_SECONDS = 10
 
 
 class AuthorizeUrlDTO(OutDTO):
@@ -592,25 +584,6 @@ def _start_authorization(provider: str, user: User) -> tuple[str, str]:
         )
 
 
-async def _drop_staging_copy(provider: str, dataset_name: str, drop_dlt_dataset) -> None:
-    """Drop the staging copy, waiting at most ``STAGING_DROP_WAIT_SECONDS``.
-
-    A failure within the wait raises, so the owner is told. The drop is background work from
-    the start, so whatever ends the wait (the timeout, a cancelled request) it still finishes,
-    the shutdown drains it, and a failure is logged.
-    """
-    drop = asyncio.ensure_future(drop_dlt_dataset(dataset_name))
-    spawn_background(_finish(drop), description=f"{provider} staging copy drop on disconnect")
-    try:
-        await asyncio.wait_for(asyncio.shield(drop), timeout=STAGING_DROP_WAIT_SECONDS)
-    except asyncio.TimeoutError:
-        logger.info("%s staging copy drop continues in the background", provider)
-
-
-async def _finish(task: asyncio.Future) -> None:
-    await task
-
-
 def _set_install_nonce(response: Response, request: Request, provider: str, nonce: str) -> None:
     response.set_cookie(
         _install_nonce_cookie_name(provider, nonce),
@@ -858,7 +831,7 @@ def get_integrations_router():
         returned key is shown once and never retrievable again.
 
         Provisioning never deletes a key. An agent already holding
-        ``MAX_USER_API_KEYS`` keys (default 10) answers 409 and nothing changes:
+        ``MAX_USER_API_KEYS`` keys (default 100) answers 409 and nothing changes:
         free a slot through ``DELETE /plugins/{plugin_key}/keys/{key_id}``.
         Provisioning does not revoke a leaked key either: revoke it the same
         way, or every key through ``DELETE /plugins/{plugin_key}``.
@@ -1688,10 +1661,8 @@ def get_integrations_router():
           provider that exposes no deletable dataset returns 400, and a sync of the connection
           still running returns 409, both before anything is revoked; a deletion that fails after
           the disconnect returns 502, unless the deletion itself answered with an HTTP error,
-          whose status is kept. A staging copy still waiting for its lock after
-          ``STAGING_DROP_WAIT_SECONDS`` is dropped in the background, and a failure there is
-          logged. Ignored when account_id is omitted and the caller has no connection. Defaults
-          to False.
+          whose status is kept. Ignored when account_id is omitted and the caller has no
+          connection. Defaults to False.
 
         ## Response
         - **disconnected** (bool): Whether a connection was revoked locally.
@@ -1759,22 +1730,18 @@ def get_integrations_router():
             if delete_data:
                 from cognee.api.v1.forget.forget import forget
                 from cognee.modules.data.exceptions import DatasetNotFoundError
-                from cognee.tasks.ingestion.ingest_dlt_source import drop_dlt_dataset
 
                 try:
                     try:
-                        try:
-                            await forget(dataset=dataset_name, user=user)
-                        except DatasetNotFoundError:
-                            pass  # nothing was synced yet, so there is no dataset to delete
+                        # Deletes dlt's staging copy, state and load packages with the
+                        # dataset: they hold every synced row's text.
+                        await forget(dataset=dataset_name, user=user)
+                    except DatasetNotFoundError:
+                        pass  # nothing was synced yet, so there is no dataset to delete
                     finally:
                         # The credential is already revoked, so this is the only chance to
                         # delete the app's own data: it runs whatever the dataset did.
                         await integration.forget_related_data(credential, user)
-                    # forget leaves dlt's staging copy, state and load packages, which hold
-                    # every synced row's text: the next connect and sync would build every
-                    # document again.
-                    await _drop_staging_copy(provider, dataset_name, drop_dlt_dataset)
                 except HTTPException:
                     raise
                 except Exception:

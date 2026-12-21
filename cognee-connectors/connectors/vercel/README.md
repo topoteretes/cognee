@@ -522,7 +522,7 @@ DEBUG where those ids must not be logged.
 the next sync builds them again while the deployment exists at Vercel. Erasure goes through
 Vercel (delete the deployment) or the selection (deselect the project, or switch build output
 off). A disconnect with delete (`forget(dataset=...)` plus
-`ingest_dlt_source.drop_dlt_dataset(dataset)`) leaves nothing for the next connect.
+`ingest_dlt_source.drop_dlt_dataset(dataset_id)`) leaves nothing for the next connect.
 
 ## Changes from the community connector
 

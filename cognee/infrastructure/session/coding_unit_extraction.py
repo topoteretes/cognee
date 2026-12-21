@@ -959,9 +959,9 @@ async def extract_coding_unit_context(
     MEMORY section are searched; without it the section is left out. Serialized per
     (user, session): a concurrent trigger waits, then finds the watermark at the total
     and extracts nothing. The settled traces are walked in windows of
-    ``TRACE_WINDOW_SIZE``, oldest first, the watermark sealed after each; an LLM failure
-    propagates before its window's watermark moves, so that window and the ones after
-    it are retried by the next improve.
+    ``TRACE_WINDOW_SIZE``, oldest first, the watermark sealed after each; an LLM failure,
+    or a lesson the session cache does not store, propagates before its window's watermark
+    moves, so that window and the ones after it are retried by the next improve.
     """
     if not llm_available():
         return []

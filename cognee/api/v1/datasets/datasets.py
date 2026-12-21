@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 from cognee.api.v1.datasets.dto import DataDTO, DatasetDTO, DeleteDataReceiptDTO
@@ -31,13 +33,42 @@ from cognee.modules.pipelines.operations.get_pipeline_status import (
     get_pipeline_progress,
     get_pipeline_status,
 )
+from cognee.modules.provenance.edge_evidence import delete_edge_evidence
 from cognee.modules.provenance.tombstones import tombstone_data_item, tombstone_dataset
 from cognee.modules.users.exceptions import PermissionDeniedError
 from cognee.modules.users.methods import get_default_user
 from cognee.modules.users.models import User
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import CODE_GRAPH_PIPELINE_NAME, COGNIFY_PIPELINE_NAME
 
 logger = get_logger()
+
+
+# Code repositories are built under cognify_pipeline; before SDK-793
+# remember(content_type="code") ran them under code_graph_pipeline. A status
+# query for the old name is a query for cognify_pipeline, answered under the
+# name that was asked for; a dataset with no cognify run yet answers with the
+# run recorded under the old name (see _fan_out_by_pipeline).
+_legacy_alias_warned = False
+
+
+def status_pipeline_name(pipeline_name: str) -> str:
+    """The pipeline a status query reads: ``code_graph_pipeline`` is a deprecated
+    alias of ``cognify_pipeline``. Warns once per process, since pollers ask every
+    few seconds."""
+    global _legacy_alias_warned
+    if pipeline_name != CODE_GRAPH_PIPELINE_NAME:
+        return pipeline_name
+    if not _legacy_alias_warned:
+        _legacy_alias_warned = True
+        logger.warning(
+            "Pipeline status for '%s' is deprecated: code repositories are built under "
+            "'%s', whose status it now reports. Query '%s' instead. Logged once per process.",
+            CODE_GRAPH_PIPELINE_NAME,
+            COGNIFY_PIPELINE_NAME,
+            COGNIFY_PIPELINE_NAME,
+        )
+    return COGNIFY_PIPELINE_NAME
 
 
 async def _fan_out_by_pipeline(dataset_ids: list[UUID], pipeline_names: list[str] | None, fetch):
@@ -46,24 +77,42 @@ async def _fan_out_by_pipeline(dataset_ids: list[UUID], pipeline_names: list[str
     ``fetch`` is get_pipeline_status or get_pipeline_progress — only the
     per-dataset value type differs (a bare status vs. {status, progress});
     the flat-vs-nested decision based on how many pipeline names were
-    requested is identical either way, so it lives here once.
+    requested is identical either way, so it lives here once. Each name is
+    read through ``status_pipeline_name`` and reported under the name asked
+    for. A pipeline is read once per call, so two names that read the same
+    pipeline report the same run.
     """
+    read: dict[str, dict] = {}
+
+    async def latest(pipeline_name: str) -> dict:
+        if pipeline_name not in read:
+            read[pipeline_name] = await fetch(dataset_ids, pipeline_name=pipeline_name)
+        return read[pipeline_name]
+
+    async def answer(pipeline_name: str) -> dict:
+        resolved = status_pipeline_name(pipeline_name)
+        statuses = await latest(resolved)
+        if resolved == pipeline_name:
+            return statuses
+        # A dataset whose code was built before SDK-793 and has not been cognified
+        # since has its run recorded under the old name only.
+        return {**(await latest(pipeline_name)), **statuses}
+
     # Backward-compatible default: cognify-only flat map.
     if not pipeline_names:
-        return await fetch(dataset_ids, pipeline_name="cognify_pipeline")
+        return await latest(COGNIFY_PIPELINE_NAME)
 
     # Preserve order while removing duplicates.
     requested_pipelines = list(dict.fromkeys(pipeline_names))
 
     # For one pipeline, keep flat shape.
     if len(requested_pipelines) == 1:
-        return await fetch(dataset_ids, pipeline_name=requested_pipelines[0])
+        return await answer(requested_pipelines[0])
 
     # For multiple pipelines, return nested shape.
     statuses_by_dataset = {str(dataset_id): {} for dataset_id in dataset_ids}
     for pipeline_name in requested_pipelines:
-        pipeline_status = await fetch(dataset_ids, pipeline_name=pipeline_name)
-        for dataset_id, status in pipeline_status.items():
+        for dataset_id, status in (await answer(pipeline_name)).items():
             statuses_by_dataset.setdefault(dataset_id, {})[pipeline_name] = status
 
     return statuses_by_dataset
@@ -142,6 +191,28 @@ async def _delete_dataset_if_empty(dataset, requested: bool, user: User) -> bool
     await delete_dataset(dataset)
     await tombstone_dataset(dataset.id, user=user)
     return True
+
+
+@asynccontextmanager
+async def _staging_claimed_if_dataset_goes(
+    dataset, requested: bool, data_id: UUID
+) -> AsyncIterator[None]:
+    """Claim the dataset's dlt staging when deleting ``data_id`` will also delete the dataset.
+
+    ``_delete_dataset_if_empty`` drops the staging with the dataset, and waits for a dlt
+    load running on the dataset to do it. Waited for here, before the item is removed, a
+    delete cancelled meanwhile leaves the item in place. A delete that keeps the dataset
+    claims nothing and waits for no load. Entered under the dataset's lock, so no other
+    item is deleted between this and the delete, and before the dataset's database
+    context, so no dataset queue slot is held while it waits.
+    """
+    if not requested or await has_dataset_data(dataset.id, except_data_id=data_id):
+        yield
+        return
+    from cognee.tasks.ingestion.ingest_dlt_source import claim_dlt_staging
+
+    async with claim_dlt_staging(dataset.id):
+        yield
 
 
 def _delete_data_receipt(
@@ -428,6 +499,80 @@ class datasets:
         return await has_dataset_data(dataset.id)
 
     @staticmethod
+    async def lessons(
+        dataset_id: UUID,
+        project_node_sets: list[str],
+        *,
+        query: str | None = None,
+        checkout: str | None = None,
+        git_branch: str | None = None,
+        include_failed: bool = False,
+        projects: str = "all",
+        only_unstamped_from_other_projects: bool = False,
+        file: str | None = None,
+        max_distance: float | None = None,
+        limit: int | None = None,
+        user: User | None = None,
+    ) -> dict:
+        """The coding lessons and open to-do items of one project of a dataset.
+
+        The lessons are the ones coding distillation stored (``DISTILLATION_MODE=coding``).
+        ``project_node_sets`` is the project the sessions were pinned to (``[]`` for
+        none). Without ``query`` the project's lessons come back most used first; with
+        ``query`` every lesson of the dataset comes back nearest first, each with its
+        ``distance``; ``projects`` (``all``, ``own`` or ``others``),
+        ``only_unstamped_from_other_projects`` and ``max_distance`` narrow a query.
+        ``file`` keeps the lessons with a stamp on that file and ``limit`` returns at
+        most that many. ``checkout`` is the folder of the project's checkout on this
+        machine: when enola can read it, each lesson of the project says whether the
+        code it names changed. Requires read access and always runs locally; a
+        dataset that does not exist or that the user may not read raises
+        ``PermissionDeniedError``. The answer is described on
+        ``cognee.modules.session_distillation.lessons.read_lessons``.
+        """
+        from cognee.modules.session_distillation.lessons import read_lessons
+
+        if not user:
+            user = await get_default_user()
+
+        dataset = await get_authorized_dataset(user, dataset_id)
+
+        return await read_lessons(
+            dataset,
+            project_node_sets,
+            query=query,
+            checkout=checkout,
+            git_branch=git_branch,
+            include_failed=include_failed,
+            projects=projects,
+            only_unstamped_from_other_projects=only_unstamped_from_other_projects,
+            file=file,
+            max_distance=max_distance,
+            limit=limit,
+        )
+
+    @staticmethod
+    async def increase_lesson_use(
+        dataset_id: UUID, lesson_ids: list[UUID | str], user: User | None = None
+    ) -> dict:
+        """Add one use to each named coding lesson of a dataset.
+
+        A client calls it when it showed the lessons to its agent; ``lessons()``
+        returns a project's lessons most used first. Requires write access and always
+        runs locally; a dataset that does not exist or that the user may not write to
+        raises ``PermissionDeniedError``. Returns ``{"increased": [ids], "unknown":
+        [ids]}``, where ``unknown`` are the ids that are not lessons of the dataset.
+        """
+        from cognee.modules.session_distillation.lessons import increase_use_counts
+
+        if not user:
+            user = await get_default_user()
+
+        dataset = await get_authorized_dataset(user, dataset_id, "write")
+
+        return await increase_use_counts(dataset.id, lesson_ids)
+
+    @staticmethod
     async def get_status(dataset_ids: list[UUID], pipeline_names: list[str] | None = None) -> dict:
         """Status of each dataset's latest pipeline run, keyed by dataset id string.
 
@@ -494,9 +639,14 @@ class datasets:
         stops the delete before anything else is removed, so it can be
         retried; a failed session cleanup is logged and does not fail it.
         Requires delete permission, else ``PermissionDeniedError``.
+
+        A dlt load (a CSV, database or connector source) running on the dataset
+        is waited for before anything is removed, as a pipeline run on it is: the
+        delete drops the staging that load is writing.
         """
         from cognee.modules.data.methods import delete_data, delete_dataset
         from cognee.modules.search.operations import delete_dataset_search_history
+        from cognee.tasks.ingestion.ingest_dlt_source import claim_dlt_staging
 
         if not user:
             user = await get_default_user()
@@ -507,9 +657,14 @@ class datasets:
             raise UnauthorizedDataAccessError(f"Dataset {dataset_id} not accessible.")
 
         # Same per-dataset lock as pipeline runs: wait for any in-flight pipeline
-        # on this dataset and exclude concurrent deletes.
+        # on this dataset and exclude concurrent deletes. Then the dataset's dlt
+        # staging, which delete_dataset drops at the end: claimed before anything
+        # is removed and before a dataset queue slot is taken, so the delete waits
+        # for a running dlt load while the dataset is whole, and none can start on
+        # that staging until the delete is over.
         async with (
             dataset_lock(dataset.id),
+            claim_dlt_staging(dataset.id),
             set_database_global_context_variables(dataset.id, dataset.owner_id),
         ):
             # Every user's search history on the dataset keeps answer text that
@@ -584,6 +739,10 @@ class datasets:
           is never ``True`` on a returned receipt (that case raises).
         - ``dataset_deleted``: whether ``delete_dataset_if_empty`` removed the
           now-empty dataset.
+
+        With ``delete_dataset_if_empty``, deleting the dataset's last item while a
+        dlt load runs on the dataset waits for that load before the item is
+        removed: the dataset's delete drops the staging that load is writing.
         """
         async with record_operation(
             "delete", user=user, dataset_id=dataset_id
@@ -619,7 +778,10 @@ class datasets:
                     # reported as status "not_found", never as a success. Owned
                     # elements that other data still shares survive; their removed
                     # ownership is still a success.
-                    async with set_database_global_context_variables(dataset_id, dataset.owner_id):
+                    async with (
+                        _staging_claimed_if_dataset_goes(dataset, delete_dataset_if_empty, data_id),
+                        set_database_global_context_variables(dataset_id, dataset.owner_id),
+                    ):
                         deleted_elements = await delete_data_nodes_and_edges(
                             dataset_id, data_id, user.id
                         )
@@ -656,7 +818,18 @@ class datasets:
 
                 was_code_repo = is_code_repo_sourced(data)
 
-                async with set_database_global_context_variables(dataset_id, dataset.owner_id):
+                async with (
+                    _staging_claimed_if_dataset_goes(dataset, delete_dataset_if_empty, data_id),
+                    set_database_global_context_variables(dataset_id, dataset.owner_id),
+                ):
+                    # The document's evidence goes first. Decisions are re-read below
+                    # while the Data row still makes it readable, and conflict review
+                    # refuses evidence citing a chunk the graph delete removed. Before
+                    # the graph, so a failure here leaves the graph for a retry, which
+                    # gets the deleted elements its session invalidation needs. The
+                    # delete permission was checked when the dataset was read.
+                    await delete_edge_evidence(dataset_id, data_id)
+
                     # Delete mode is exclusive: ledger rows imply the relational-ledger
                     # path; only ledger-free data probes the graph marker to distinguish
                     # graph-provenance data from legacy data without graph ownership.

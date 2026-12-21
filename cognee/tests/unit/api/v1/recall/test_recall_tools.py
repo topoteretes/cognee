@@ -248,6 +248,55 @@ async def test_tools_trigger_on_empty_skips_tools_when_other_sources_hit(
 
 
 @pytest.mark.asyncio
+async def test_tools_trigger_on_empty_still_fires_when_the_graph_is_empty_and_the_marker_follows(
+    monkeypatch, api_recall_mod, no_remote_client, tools_enabled
+):
+    """The empty-graph marker joins the result after 'on_empty' decided on an empty merge."""
+    text_to_sql_mod = importlib.import_module("cognee.modules.tools.text_to_sql")
+    engine_mod = importlib.import_module("cognee.modules.tools.text_to_sql.engine")
+    search_methods = importlib.import_module("cognee.modules.search.methods.search")
+
+    tool_calls = []
+
+    async def fake_run(user_id, connection_name, question):
+        tool_calls.append(connection_name)
+        return engine_mod.TextToSqlResult(
+            connection=connection_name,
+            dialect="sqlite",
+            question=question,
+            success=True,
+            sql="SELECT 1",
+            rows=[{"n": 1}],
+            row_count=1,
+            attempts=1,
+        )
+
+    monkeypatch.setattr(text_to_sql_mod, "run_text_to_sql", fake_run)
+
+    async def graph_is_empty(**kwargs):
+        raise search_methods.NoSearchableMemoryError([])
+
+    async def dummy_set_user(_user):
+        return None
+
+    monkeypatch.setattr(api_recall_mod, "set_session_user_context_variable", dummy_set_user)
+    monkeypatch.setattr(search_methods, "authorized_search", graph_is_empty)
+
+    results = await api_recall_mod.recall(
+        query_text="q",
+        scope=["graph", "tools"],
+        tool_connections=["analytics"],
+        tools_trigger="on_empty",
+        auto_route=False,
+        user=_make_user(),
+    )
+
+    assert tool_calls == ["analytics"]
+    assert [entry.source for entry in results] == ["tools", "system"]
+    assert results[1].status == "memory_empty"
+
+
+@pytest.mark.asyncio
 async def test_tools_trigger_on_empty_treats_an_ambiguous_code_name_as_empty(
     monkeypatch, api_recall_mod, no_remote_client, tools_enabled
 ):

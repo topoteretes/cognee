@@ -191,6 +191,16 @@ class RecallPayloadDTO(InDTO):
             "server-side."
         ),
     )
+    max_routed_datasets: int | None = Field(
+        default=None,
+        ge=1,
+        examples=[None],
+        description=(
+            "How many datasets a recall that names no dataset is routed to, for this request "
+            "only. Omit to use the server's DATASET_ROUTING_TOP_K (default 3); rejected "
+            "together with datasets or dataset_ids."
+        ),
+    )
     retriever_specific_config: RetrieverSpecificConfig = None
 
 
@@ -289,6 +299,9 @@ def get_recall_router() -> APIRouter:
         - **code_query** (Optional[dict]): "code" scope only — operation and arguments
           for the code-graph query (same format as /v1/search code_query); omit for
           the default "explore" with the query text as seed
+        - **max_routed_datasets** (Optional[int]): How many datasets a recall that names
+          no dataset is routed to, for this request only (>= 1; default: the server's
+          DATASET_ROUTING_TOP_K). Rejected with datasets or dataset_ids
         - **response_schema** (Optional[dict]): JSON Schema for structured
           completion output; validated results land in each result's
           ``structured`` field. 422 on schemas outside the supported subset.
@@ -307,8 +320,8 @@ def get_recall_router() -> APIRouter:
 
         ## Error Codes
         - **402/403/404/409/422**: Cognee errors (payment required, permission
-          denied, missing user, session-dataset conflict, prerequisites not met) return their own
-          status code and message via the global error handler
+          denied, missing user, session-dataset conflict, unknown scope, prerequisites not met)
+          return their own status code and message via the global error handler
         - **409 Conflict**: Unexpected non-Cognee error during recall
         """
         send_telemetry(
@@ -359,6 +372,7 @@ def get_recall_router() -> APIRouter:
                 tools_trigger=payload.tools_trigger,
                 code_query=payload.code_query,
                 retriever_specific_config=payload.retriever_specific_config,
+                max_routed_datasets=payload.max_routed_datasets,
             )
 
         streaming = wants_event_stream(request.headers.get("accept"), payload.stream)
@@ -385,23 +399,6 @@ def get_recall_router() -> APIRouter:
             # Cognee errors carry their own status code and actionable message;
             # the global handler in cognee/api/client.py returns them.
             raise
-        except ValueError as error:
-            # normalize_scope rejects unknown scope names with ValueError;
-            # surface it as a 422 with the valid values instead of an opaque
-            # 409. The message is rebuilt here rather than echoed from the
-            # exception: any ValueError raised deeper in the recall path lands
-            # in this handler too, and its text must not reach the client.
-            from cognee.memory.entries import _VALID_SCOPES
-
-            logger = get_logger()
-            logger.warning("Recall request validation failed: %s", error)
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "error": "Invalid recall request. If a scope was given, valid values are: "
-                    f"{sorted(_VALID_SCOPES)}."
-                },
-            )
         except Exception:
             logger = get_logger()
             logger.exception("Recall endpoint error")

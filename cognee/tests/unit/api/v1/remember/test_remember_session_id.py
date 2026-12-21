@@ -8,7 +8,9 @@ import pytest
 
 from cognee.modules.improve.config import ImproveConfig
 
-pytestmark = pytest.mark.usefixtures("stub_dataset_context", "stub_session_dataset")
+pytestmark = pytest.mark.usefixtures(
+    "stub_dataset_context", "stub_session_dataset", "stub_run_reservation"
+)
 
 remember_module = importlib.import_module("cognee.api.v1.remember.remember")
 debounce_module = importlib.import_module("cognee.api.v1.remember.auto_improve_debounce")
