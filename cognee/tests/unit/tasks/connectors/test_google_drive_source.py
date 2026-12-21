@@ -1824,3 +1824,17 @@ def test_unknown_format_state_fails_before_reading_or_mutating(version):
     with pytest.raises(ValueError, match="format_version"):
         list(gd_source._iter_rows(object(), _config(), state))
     assert state == {"page_token": "t0", "format_version": version}
+
+
+def test_logical_drive_path_reconstruction():
+    from cognee.tasks.ingestion.connectors.google_drive import _logical_drive_path
+
+    folders = {
+        "d1": {"id": "d1", "name": "drafts", "parents": ["root"]},
+        "d2": {"id": "d2", "name": "2026", "parents": ["d1"]},
+    }
+    nested = {"name": "note.txt", "parents": ["d2"]}
+    assert _logical_drive_path(nested, folders, "root") == "drafts/2026/note.txt"
+    top = {"name": "top.md", "parents": ["root"]}
+    assert _logical_drive_path(top, folders, "root") == "top.md"
+    assert _logical_drive_path(top, {}, "root") == "top.md"

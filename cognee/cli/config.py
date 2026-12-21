@@ -36,6 +36,7 @@ COMMAND_DESCRIPTIONS = {
     "doctor": "Diagnose configuration and local services (config traps, databases, providers)",
     "telemetry": "Generate local telemetry pseudonyms for sensitive values",
     "provenance": "Inspect, verify, anchor and export the audit provenance ledger",
+    "ignore": "Create or check the .cogneeignore file required at ingested folder roots",
 }
 
 # Cognify processing modes (FR-0025). "sequential" = one data item and one GLiNER runtime batch

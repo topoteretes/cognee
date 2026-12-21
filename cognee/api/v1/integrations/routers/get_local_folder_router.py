@@ -9,6 +9,7 @@ routes. The schedule itself is the generic sync-policy surface
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -33,6 +34,9 @@ class LocalFolderOptionsIn(BaseModel):
     chunks_per_batch: int | None = None
     node_set: list[str] | None = None
     exclude: list[str] | None = None
+    cogneeignore_choice: str | None = None
+    custom_cogneeignore_text: str | None = None
+    cogneeignore_template_version: int | None = None
 
     def merged_over(self, current: LocalFolderOptions) -> LocalFolderOptions:
         data = {**current.to_dict(), **self.model_dump(exclude_unset=True)}
@@ -58,6 +62,11 @@ def _http(error: Exception) -> HTTPException:
     if isinstance(error, service.SourcePermissionError):
         return HTTPException(status_code=403, detail=str(error))
     if isinstance(error, service.BlockedRunError):
+        if error.reason.startswith("cogneeignore"):
+            # Structured gate refusal (FR-0033): the UI branches on `code`.
+            return HTTPException(
+                status_code=422, detail={"code": error.reason, "message": error.message}
+            )
         return HTTPException(status_code=422, detail=error.message)
     if isinstance(error, LookupError):
         return HTTPException(status_code=404, detail=str(error))
@@ -116,6 +125,47 @@ def get_local_folder_router() -> APIRouter:
             return browse(path)
         except service.BlockedRunError as error:
             raise _http(error) from error
+
+    @router.get("/local_folder/cogneeignore-template")
+    async def cogneeignore_template(user: User = Depends(get_authenticated_user)):
+        """FR-0033: the standard template, for download onto read-only mounts.
+
+        Content-Disposition pins the exact hidden filename so browsers do not
+        append `.txt` (a leading-dot, extension-less name saved via Blob
+        otherwise arrives as `cogneeignore.txt`, which the gate cannot see).
+        """
+        from cognee.tasks.ingestion.ignore import DEFAULT_COGNEEIGNORE_TEXT
+
+        return PlainTextResponse(
+            DEFAULT_COGNEEIGNORE_TEXT,
+            headers={"Content-Disposition": 'attachment; filename=".cogneeignore"'},
+        )
+
+    @router.get("/local_folder/cogneeignore-template.zip")
+    async def cogneeignore_template_zip(user: User = Depends(get_authenticated_user)):
+        """FR-0033 iteration 2: browsers strip leading dots from download names
+        (and append `.txt`), so the exact dotfile travels inside an archive
+        whose single entry is `.cogneeignore`; the outer name needs no dot."""
+        import io
+        import zipfile
+
+        from cognee.tasks.ingestion.ignore import DEFAULT_COGNEEIGNORE_TEXT
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(".cogneeignore", DEFAULT_COGNEEIGNORE_TEXT)
+        return Response(
+            buffer.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="cogneeignore.zip"'},
+        )
+
+    @router.get("/local_folder/sources/{source_id}/cogneeignore-state")
+    async def cogneeignore_state(source_id: UUID, user: User = Depends(get_authenticated_user)):
+        """FR-0033 probe for UI gating: present / writable here / host path."""
+        credential = await _source_or_404(user, source_id)
+        await _require(user, credential, "read")
+        return await service.cogneeignore_state(credential)
 
     @router.get("/local_folder/detected")
     async def detected_mappings(user: User = Depends(get_authenticated_user)):
@@ -349,6 +399,21 @@ def get_local_folder_router() -> APIRouter:
             service.SourceConflictError,
             service.BlockedRunError,
         ) as error:
+            raise _http(error) from error
+
+    @router.post("/local_folder/sources/{source_id}/restore-cogneeignore")
+    async def restore_cogneeignore(
+        source_id: UUID,
+        body: dict | None = None,
+        user: User = Depends(get_authenticated_user),
+    ):
+        """FR-0033: rewrite the recorded approved `.cogneeignore` at the source root."""
+        credential = await _source_or_404(user, source_id)
+        await _require(user, credential, "write")
+        custom_text = (body or {}).get("custom_cogneeignore_text")
+        try:
+            return await service.restore_cogneeignore(credential, custom_text)
+        except service.BlockedRunError as error:
             raise _http(error) from error
 
     @router.post("/local_folder/sources/{source_id}/items/{data_id}/forget-and-exclude")

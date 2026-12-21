@@ -10,6 +10,7 @@ import type { TeamConnectorCfg } from "./types";
 export const DATA_SOURCE_CARDS: TeamConnectorCfg[] = [
   {
     key: "slack",
+    ignorePolicy: "attachments-only",
     name: "Slack",
     description: "Turn channels and threads into searchable memory.",
     initials: "Sl",
@@ -52,6 +53,7 @@ export const DATA_SOURCE_CARDS: TeamConnectorCfg[] = [
   },
   {
     key: "linear",
+    ignorePolicy: "records-only",
     name: "Linear",
     description: "Turn issues, comments and projects from the teams you select into searchable memory.",
     initials: "Li",
@@ -72,6 +74,7 @@ export const DATA_SOURCE_CARDS: TeamConnectorCfg[] = [
   },
   {
     key: "notion",
+    ignorePolicy: "attachments-only",
     name: "Notion",
     description: "Turn the pages and databases you select into searchable memory.",
     initials: "No",
@@ -95,6 +98,7 @@ export const DATA_SOURCE_CARDS: TeamConnectorCfg[] = [
   },
   {
     key: "google_drive",
+    ignorePolicy: "remote-paths",
     name: "Google Drive",
     description: "Turn the Drive folders and shared drives you select into searchable memory.",
     initials: "Dr",
@@ -126,6 +130,7 @@ export const DATA_SOURCE_CARDS: TeamConnectorCfg[] = [
   },
   {
     key: "gmail",
+    ignorePolicy: "attachments-only",
     name: "Gmail",
     description: "Turn the Gmail labels you select into searchable memory.",
     initials: "Gm",
@@ -146,6 +151,7 @@ export const DATA_SOURCE_CARDS: TeamConnectorCfg[] = [
   },
   {
     key: "google_calendar",
+    ignorePolicy: "records-only",
     name: "Google Calendar",
     description: "Turn the events in the calendars you select into searchable memory.",
     initials: "Ca",

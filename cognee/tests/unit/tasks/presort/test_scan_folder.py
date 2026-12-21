@@ -16,10 +16,11 @@ async def test_scan_keeps_real_files_and_flags_junk(messy_folder):
     assert "main.py" in kept_names
 
     junk_by_name = {Path(j.path).name: j.reason for j in junk}
-    assert "junk" in junk_by_name[".DS_Store"]
-    assert "junk extension" in junk_by_name["partial.crdownload"]
+    # FR-0033: junk reasons now come from the consolidated CogneeIgnore matcher.
+    assert "cogneeignore" in junk_by_name[".DS_Store"]
+    assert "cogneeignore" in junk_by_name["partial.crdownload"]
     assert junk_by_name["empty.log"] == "empty file"
-    assert any("hidden directory" in j.reason for j in junk if "blob.bin" in j.path)
+    assert any("cogneeignore" in j.reason for j in junk if "blob.bin" in j.path)
 
     for record in files:
         assert record.size_bytes > 0
@@ -68,3 +69,16 @@ async def test_structured_text_files_get_the_pii_content_scan(tmp_path, name, bo
 
     assert files[0].is_text
     assert {finding.category for finding in await detect_pii(files)} == {"email_address"}
+
+
+@pytest.mark.asyncio
+async def test_scan_with_default_choice_creates_cogneeignore(tmp_path):
+    """FR-0033: SDK presort choice travels via ingest_ignore_scope into the scan gate."""
+    from cognee.tasks.ingestion.ignore import ingest_ignore_scope
+
+    (tmp_path / "a.md").write_text("hello")
+    (tmp_path / ".cogneeignore").unlink()  # remove the conftest seed (gate must create it)
+    with ingest_ignore_scope(None, True, cogneeignore_choice="default"):
+        files, _junk = await scan_folder(tmp_path)
+    assert (tmp_path / ".cogneeignore").exists()
+    assert {record.name for record in files} == {"a.md"}

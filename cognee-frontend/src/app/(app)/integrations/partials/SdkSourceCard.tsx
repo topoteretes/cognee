@@ -41,6 +41,8 @@ interface SdkSourceCardProps {
   color: string;
   /** Undefined while the connection is still being read. */
   status: SdkSourceStatus | undefined;
+  /** FR-0033 display label mirroring the server provider registry ignore_policy. */
+  ignorePolicy?: "remote-paths" | "attachments-only" | "records-only";
   healthText: string;
   actionLabel: string;
   onAction: () => void;
@@ -50,7 +52,7 @@ interface SdkSourceCardProps {
 // connector cards (accounts, workspaces, per-tenant health) are not synced to
 // this repo, so this one carries only what a single-user install has.
 export default function SdkSourceCard({
-  name, description, logo, initials, color, status, healthText, actionLabel, onAction,
+  name, description, logo, initials, color, status, ignorePolicy, healthText, actionLabel, onAction,
 }: SdkSourceCardProps): ReactElement {
   const look = status ? STATUS[status] : undefined;
   return (
@@ -71,6 +73,15 @@ export default function SdkSourceCard({
         {look ? <span className={classNames(PILL, look.pill)}>{look.label}</span> : <SkeletonBar width={78} height={17} />}
       </div>
       <p className="m-0 text-[13px] text-[var(--color-cognee-fg,#EDECEA)]/55">{description}</p>
+      {ignorePolicy && (
+        <p className="m-0 text-[11px] text-[var(--color-cognee-fg,#EDECEA)]/45">
+          {ignorePolicy === "remote-paths"
+            ? "Folder ignore rules (.cogneeignore) applied"
+            : ignorePolicy === "attachments-only"
+              ? "Attachments are named, not downloaded"
+              : "Records only — no file gate"}
+        </p>
+      )}
       {status === "connected" || status === "needs_attention" ? (
         <p className="m-0 text-[12px] text-[var(--color-cognee-fg,#EDECEA)]/55">{healthText}</p>
       ) : null}

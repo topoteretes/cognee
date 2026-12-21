@@ -46,6 +46,9 @@ export interface BrainUploadParams {
   options?: RememberOptions;
   // Selection exceeded MAX_FILES_PER_UPLOAD — nothing was uploaded.
   onLimitExceeded?: (files: File[]) => void;
+  // FR-0033: files filtered out client-side as no-value junk (matched the
+  // standard .cogneeignore deny names) — they were not uploaded.
+  onFilesSkipped?: (files: File[]) => void;
   // Every batch landed. Fires before graph-build polling.
   onUploaded?: (ctx: BrainUploadContext) => void;
   // Polling reached a COMPLETED terminal status.
@@ -54,6 +57,52 @@ export interface BrainUploadParams {
   onUploadError?: (error: unknown, ctx: BrainUploadContext) => void;
   // The add succeeded but the knowledge-graph build failed or timed out.
   onProcessingError?: (error: unknown, ctx: BrainUploadContext) => void;
+}
+
+// FR-0033 client-side mirror of the standard deny names (server stays the
+// authority): OS metadata, editor temps, caches, archives/binaries, DB state.
+const JUNK_UPLOAD_NAMES = new Set([
+  ".ds_store",
+  "thumbs.db",
+  "thumbs.db:encryptable",
+  "ehthumbs.db",
+  "ehthumbs_vista.db",
+  "desktop.ini",
+  ".localized",
+  ".directory",
+  "icon\r",
+]);
+const JUNK_UPLOAD_EXTENSIONS = new Set([
+  "tmp", "temp", "part", "partial", "crdownload", "download", "aria2",
+  "bak", "orig", "swp", "swo", "un~", "pyc", "pyo",
+  "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar",
+  "dmg", "iso", "img", "deb", "rpm", "msi", "pkg", "apk", "whl",
+  "exe", "dll", "so", "dylib", "class", "wasm",
+  "db", "sqlite", "sqlite3",
+]);
+const JUNK_UPLOAD_DIRS = new Set([
+  "node_modules", "__pycache__", ".venv", "venv", ".cache", ".git",
+]);
+
+export function isJunkUploadFile(file: File): boolean {
+  const name = file.name;
+  const lower = name.toLowerCase();
+  if (JUNK_UPLOAD_NAMES.has(lower) || lower.startsWith("._")) return true;
+  if (name.endsWith("~") || name.startsWith("~$") || name.startsWith(".#")) return true;
+  if (name.startsWith("#") && name.endsWith("#") && name.length > 1) return true;
+  const extension = lower.includes(".") ? lower.slice(lower.lastIndexOf(".") + 1) : "";
+  if (JUNK_UPLOAD_EXTENSIONS.has(extension)) return true;
+  const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath ?? "";
+  return relativePath
+    .split("/")
+    .some((segment) => JUNK_UPLOAD_DIRS.has(segment) || segment.startsWith("."));
+}
+
+export function filterJunkUploadFiles(files: File[]): { kept: File[]; skipped: File[] } {
+  const kept: File[] = [];
+  const skipped: File[] = [];
+  for (const file of files) (isJunkUploadFile(file) ? skipped : kept).push(file);
+  return { kept, skipped };
 }
 
 // Kept as the historical alias so existing call sites and their prop types
@@ -337,7 +386,27 @@ export function useBrainUpload(instance: CogneeInstance | null): UseBrainUploadR
   const upload = useCallback(
     async (params: BrainUploadParams): Promise<void> => {
       if (!instance) return;
-      const { datasetId, files, datasetName, options } = params;
+      const { datasetId, datasetName, options } = params;
+      // FR-0033: drop no-value junk client-side and tell the caller what was
+      // skipped; the server re-checks built-in denies regardless.
+      const { kept: files, skipped: skippedJunk } = filterJunkUploadFiles(params.files);
+      if (skippedJunk.length > 0) params.onFilesSkipped?.(skippedJunk);
+      if (files.length === 0) {
+        params.onUploadError?.(
+          new Error(
+            `All ${skippedJunk.length} selected file(s) match Cognee's standard ignore rules and were skipped.`,
+          ),
+          {
+            datasetId,
+            files: params.files,
+            totalBytes: sumBytes(params.files),
+            fileTypes: params.files.map((f) => f.type || "unknown"),
+            durationMs: 0,
+            filesUploaded: 0,
+          },
+        );
+        return;
+      }
 
       if (files.length > MAX_FILES_PER_UPLOAD) {
         params.onLimitExceeded?.(files);

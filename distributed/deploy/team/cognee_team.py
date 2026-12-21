@@ -557,6 +557,29 @@ def run_checks(http_port: int) -> None:
         mismatches.extend(collect_worker_mismatches(ps_result.stdout))
     else:
         mismatches.append("could not read the container process list for the worker check")
+    # FR-0034: the baked GLiNER runtime must import DeBERTa-v2 (torch>=2.16
+    # removed torch.jit.script, which transformers uses at import time).
+    gliner_result = run_compose(
+        [
+            "exec",
+            "-T",
+            "cognee",
+            "python",
+            "-c",
+            (
+                "import torch; assert hasattr(torch.jit, 'script'); "
+                "from transformers.models.deberta_v2.modeling_deberta_v2 import DebertaV2Model"
+            ),
+        ],
+        env=runtime_env,
+        capture_output=True,
+    )
+    if gliner_result.returncode != 0:
+        mismatches.append(
+            "GLiNER runtime probe failed in the API container (keyless entity "
+            "extraction will fail): rebuild the API image "
+            "(docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .)"
+        )
     pool_raw = container_env.get("KUZU_BUFFER_POOL_SIZE", "")
     if pool_raw:
         try:
@@ -657,16 +680,31 @@ def command_up(args: argparse.Namespace) -> None:
     runtime_env = compose_runtime_env()
     # The shell value beats a stale .env for Compose interpolation, so pin the resolved image.
     runtime_env[IMAGE_ENV_KEY] = image
-    compose_args = ["up", "-d"]
+
     if not args.no_ui:
         ensure_ui_image(runtime_env)
-        compose_args = ["--profile", "ui", *compose_args]
 
-    up_result = run_compose(compose_args, env=runtime_env, capture_output=True)
+    # Two-phase up: the frontend shares the API container's network namespace
+    # (network_mode: service:cognee), and a single combined recreate can bind
+    # it to the previous API container ("joining network namespace of
+    # container: No such container"). Start the API first, wait healthy, then
+    # force-recreate the frontend against the current API container.
+    up_result = run_compose(["up", "-d", "cognee"], env=runtime_env, capture_output=True)
     if up_result.returncode != 0:
         raise TeamDeployError("docker compose up failed:\n" + up_result.stderr.strip())
 
     wait_for_health(http_port=args.http_port, timeout_seconds=args.timeout_seconds)
+
+    if not args.no_ui:
+        frontend_result = run_compose(
+            ["--profile", "ui", "up", "-d", "--force-recreate", "frontend"],
+            env=runtime_env,
+            capture_output=True,
+        )
+        if frontend_result.returncode != 0:
+            raise TeamDeployError(
+                "docker compose up (frontend) failed:\n" + frontend_result.stderr.strip()
+            )
 
     if not args.skip_check:
         run_checks(http_port=args.http_port)

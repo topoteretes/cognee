@@ -1,6 +1,12 @@
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _gate_seed(tmp_path):
+    # FR-0033: presort scans are folder ingests; seed the required root file.
+    (tmp_path / ".cogneeignore").write_text("")
+
+
 @pytest.fixture
 def messy_folder(tmp_path):
     """A miniature messy Downloads folder."""

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import stat
 import sys
+import tempfile
 import types
 from pathlib import Path
 from typing import Self
@@ -427,7 +428,7 @@ def test_config_includes_the_target_directorys_own_cogneeignore(tmp_path: Path) 
     text, _ = ingest.gitleaks_config_text(tmp_path, [])
 
     assert "scratch" in text
-    assert "html" not in text
+    assert "\\.html" not in text  # file patterns stay out; FR-0033 htmlcov/ dir is built-in
 
 
 def _finding(
@@ -516,7 +517,15 @@ def test_review_file_requires_mode_0600(tmp_path: Path) -> None:
 def _subcommand_env(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str, object]]:
     """Stub env/key lookup and record api_request calls as (method, path, payload)."""
     calls: list[tuple[str, str, str, object]] = []
-    monkeypatch.setattr(ingest, "parse_env_file", lambda path: {"HTTP_PORT": "8000"})
+    # FR-0033: host-side reconcile resolves /sources/1/docs against this host root.
+    host_root = Path(tempfile.mkdtemp()) / "host"
+    (host_root / "docs").mkdir(parents=True)
+    (host_root / "docs" / ".cogneeignore").write_text("")
+    monkeypatch.setattr(
+        ingest,
+        "parse_env_file",
+        lambda path: {"HTTP_PORT": "8000", "COGNEE_SOURCE_1": str(host_root)},
+    )
     monkeypatch.setattr(ingest, "get_write_api_key", lambda: "test-key")
     return calls
 
@@ -567,15 +576,21 @@ def test_subcommand_source_list_and_add_map_to_one_rest_call(
 def test_subcommand_sync_preview_and_run_send_cli_trigger(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = _fake_api(monkeypatch, lambda m, p, b: {"accepted": True})
+    def handler(method, path, payload):
+        if method == "GET":  # FR-0033 host-side reconcile lookup
+            return {"root_uri": "file:///sources/1/docs"}
+        return {"accepted": True}
+
+    calls = _fake_api(monkeypatch, handler)
     assert ingest.run_subcommand(["sync", "preview", "src-1"]) == 0
     assert ingest.run_subcommand(["sync", "run", "src-1"]) == 0
-    assert calls[0] == (
+    posts = [call for call in calls if call[0] == "POST"]
+    assert posts[0] == (
         "POST",
         "/integrations/local_folder/sources/src-1/preview",
         {"trigger": "cli"},
     )
-    assert calls[1][1] == "/integrations/local_folder/sources/src-1/sync"
+    assert posts[1][1] == "/integrations/local_folder/sources/src-1/sync"
 
 
 def test_subcommand_sync_history_pages_through_all_file_rows(

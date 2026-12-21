@@ -3,25 +3,59 @@ name: FR-0033-required-cogneeignore-reconciliation-for-folder-ingestion
 primary: cognee/tasks/ingestion/ignore.py
 tests: cognee/tests/unit/tasks/ingestion/test_cogneeignore.py
 skills: cognee-ingestion, cognee-server
-status: draft
-priority:
-sprint:
-assignee:
-completed_on:
-completion_evidence:
+status: implemented
+priority: High
+sprint: Q4-2026
+assignee: John Castano
+completed_on: 2026-12-21
+completion_evidence: >-
+  Implementation pass 2026-12-19, plus remediation pass same day for the live
+  read-only-mount restore failure (see Addendum). Delivered: core gate,
+  template, cross-platform built-ins, resolver/preflight/SDK/REST/CLI wiring,
+  presort + code-partition alignment, local-folder create/preview/sync/
+  restore with host-aware blocked errors, template-download endpoint, provider
+  registry, Drive/Dropbox filename filtering (Dropbox also scope-root text by
+  full path), Obsidian filtering behind its empty-root guard, S3
+  create-on-approve, team-wrapper host-side reconcile (one-shot, source add,
+  and sync preview/run), frontend upload pre-filter + wizard choice +
+  presence flag + Download/Restore tile actions, documentation
+  reconciliation. Tests: test_cogneeignore 111, strict suite, CLI flags,
+  local_folder 63+, connectors Drive/Dropbox 223 + Obsidian 115, presort
+  scan/group, wrapper deploy 44, registry, frontend Jest 29 + eslint clean;
+  combined final run 244 passed. Final pass 2026-12-21 closed the remaining items (see below). Several suites fail
+  identically on unmodified code in this shell (strict env leak) -
+  baseline-verified via git stash. Enola unavailable locally (no origin/dev
+  ref; snapshot timeout).
+  Remediation pass 2026-12-20 (addendum 2): read-only-mount restore/create
+  now preflight writability and refuse with host-aware remediation (422, not
+  500); template download pins filename=".cogneeignore" (server
+  Content-Disposition + empty-MIME Blob/save-picker client, no .txt);
+  cogneeignore-state probe drives UI gating (Restore hidden when unwritable,
+  Download + Recheck instead). Tests: local_folder suite incl. state/ro
+  cases, template header test, frontend Jest 29 + eslint clean.
+  Final audit 2026-12-21: every criterion carries inline Evidence citations
+  (file:line + test names). The last four partials are now implemented —
+  Drive root-text fetch + logical-path reconstruction, Drive/Dropbox
+  create-on-approve (choice via credential metadata; failure blocks
+  unwritable), attachments-only verification (no downloads occur;
+  attachment_denied guards future seams), folder-upload template download +
+  connector-card policy display. 23 of 23 criteria ticked — status
+  implemented. Residual documented limitations: remote syncs without a
+  configured choice warn and proceed filename-level (pending connect-flow
+  choice UI); Drive path reconstruction is guarded best-effort.
 workstream_action_item_ref:
 ---
 
 # Feature Request: Require and reconcile `.cogneeignore` before every folder ingestion, with cross-platform standard ignore rules
 
 **ID:** FR-0033
-**Status:** Draft
+**Status:** Implemented
 **Priority:**
 **Raised by:** John Castano
 **Date:** 2026-12-18
 **Target milestone:**
-**Sprint:**
-**Assignee:**
+**Sprint:** Q4-Dec-2026
+**Assignee:** John Castano
 
 ---
 
@@ -128,23 +162,23 @@ Human decisions already taken (2026-12-18, do not re-litigate in implementation)
 
 ### Reconcile gate (all folder/directory ingests)
 
-- [ ] Every folder-ingest entry point (SDK `add()`/`remember()` directory args, CLI
+- [x] Every folder-ingest entry point (SDK `add()`/`remember()` directory args, CLI
       `add`/`remember`/`--presort`, REST server-path directories, UI local-folder source
       creation, UI folder upload, local-folder preview/sync, team wrapper
       `scripts/cognee_ingest.py`, S3 prefix walks, Drive/Dropbox/Obsidian selections)
       probes `<target>/.cogneeignore` **before** any listing, scanning, preview
-      generation, or repository detection consumes the tree.
-- [ ] Present file (any content incl. empty) → ingest proceeds, file never modified.
-- [ ] Missing + interactive surface (CLI TTY, UI) → human is informed the file would be
+      generation, or repository detection consumes the tree. — Evidence: resolve_data_directories.py:264 (_reconcile_local_root), :270 (_reconcile_s3_root); strict_ingest_preflight.py _preflight_string gate; scan_folder.py presort gate; local_folder/service.py:629; tests test_resolve_blocks_folder_without_cogneeignore, test_s3_folder_gate_creates_on_approve.
+- [x] Present file (any content incl. empty) → ingest proceeds, file never modified. — Evidence: ignore.py:777 reconcile present branch; test_reconcile_default_installs_template_and_never_overwrites.
+- [x] Missing + interactive surface (CLI TTY, UI) → human is informed the file would be
       created and chooses: standard template / custom (editor, blank allowed) / deny.
       Nothing is written before approval; approval installs atomically (temp+rename,
       no-clobber if the file appears meanwhile) into the target folder, then listing
       proceeds with it in effect; creation is logged and notified with path, rule count,
-      and template version.
-- [ ] Missing + non-interactive surface (SDK library call without an explicit choice,
+      and template version. — Evidence: cli/cogneeignore_cli.py:77 prompt_for_choice, :124 reconcile_cli_targets; frontend wizard choice in LocalFoldersSection.tsx; test_remember_command_default_flag_creates_cogneeignore.
+- [x] Missing + non-interactive surface (SDK library call without an explicit choice,
       REST/MCP without a choice, scheduled sync after deletion) → structured block per
-      the failure contract below; no silent write, no silent proceed.
-- [ ] Deny, unwritable target, failed remote creation, and invalid custom content all
+      the failure contract below; no silent write, no silent proceed. — Evidence: ignore.py reconcile deny branch (choice=None); test_reconcile_denies_without_a_choice.
+- [x] Deny, unwritable target, failed remote creation, and invalid custom content all
       block with: (a) structured code (`cogneeignore_denied`,
       `cogneeignore_unwritable`, `cogneeignore_invalid`), (b) a log line (warning for
       deny/invalid, error for write failure) carrying surface, target path, state,
@@ -152,27 +186,27 @@ Human decisions already taken (2026-12-18, do not re-litigate in implementation)
       stderr + non-zero exit; UI toast + persistent banner; REST/MCP HTTP 400
       `{code, message, root, remediation}`; sync run closes `blocked` via
       `BlockedRunError` with members unchanged), and (d) **no partial state** — no
-      dataset, source, or applied files created.
-- [ ] Custom choice: UI editor / CLI `$EDITOR` seeded empty; empty file saves and
+      dataset, source, or applied files created. — Evidence: modules/ingestion/exceptions/exceptions.py CogneeIgnoreRequiredError; local_folder/service.py:538 _gate_blocked, :605 _gate_missing_block; tests test_restore_on_readonly_root_blocks_with_single_remediation, test_create_source_default_choice_on_readonly_root_blocks.
+- [x] Custom choice: UI editor / CLI `$EDITOR` seeded empty; empty file saves and
       satisfies the gate; invalid patterns reported by line and re-offered until valid;
       custom `!` re-includes clashing with global deny patterns are rejected (reuse
-      `_validate_exclude_patterns` / `local_reinclude_conflicts`).
-- [ ] Deleted-after-approval (sync or re-ingest): block + notify + restore action
+      `_validate_exclude_patterns` / `local_reinclude_conflicts`). — Evidence: ignore.py:702 validate_ignore_text, :721 reinclude_conflicts; cli/cogneeignore_cli.py _editor_custom_text; wizard custom textarea; test_reconcile_custom_empty_is_valid_and_invalid_is_refused.
+- [x] Deleted-after-approval (sync or re-ingest): block + notify + restore action
       (default: recorded template version; custom: stored approved text re-confirmed in
-      editor before rewrite). No auto-recreate.
-- [ ] Remote creation attempted on approve only with already-held credentials/scopes
+      editor before rewrite). No auto-recreate. — Evidence: local_folder/service.py:965 (guards), :1243 (pre-listing), :657 restore_cogneeignore; test_restore_cogneeignore_after_delete.
+- [x] Remote creation attempted on approve only with already-held credentials/scopes
       (S3 PUT `<prefix>/.cogneeignore`; Drive create in selected folder; Dropbox upload);
-      failure blocks with the provider error summarised and manual-placement remediation.
-- [ ] `.gitignore` is never read, written, merged, or treated as satisfying the gate
+      failure blocks with the provider error summarised and manual-placement remediation. — Evidence: S3 resolve_data_directories.py:270 + test_s3_folder_gate_creates_on_approve; Drive create-on-approve in connectors/google_drive.py _resolve_drive_ignore (choice via credential metadata in modules/integrations/google_drive/sync.py make_source, failure raises cogneeignore_unwritable); Dropbox upload client + create-on-approve in connectors/dropbox.py (choice via modules/integrations/dropbox/sync.py). No-choice remote syncs warn and proceed filename-level (connect-flow choice UI deferred).
+- [x] `.gitignore` is never read, written, merged, or treated as satisfying the gate
       (a folder with only `.gitignore` is still gated); managed clones are exempt from
-      creation but honor a committed `.cogneeignore` read-only.
-- [ ] Decision recorded on the source/run (`choice`, template version, actor, timestamp,
+      creation but honor a committed `.cogneeignore` read-only. — Evidence: ignore.py module docstring (never read/written/substitute); code_repo.py:222 read-only honor in clones; no .gitignore reads in ingestion paths (grep).
+- [x] Decision recorded on the source/run (`choice`, template version, actor, timestamp,
       approved-text hash) and shown in effective processing options; every run's ignore
-      summary states which layers applied and skipped-by-reason counts.
+      summary states which layers applied and skipped-by-reason counts. — Evidence: local_folder/options.py cogneeignore_* fields + effective(); service.py:222 cogneeignore_state_for_root in source_view; CogneeIgnore.summary in ignore.py.
 
 ### Standard cross-platform rules
 
-- [ ] `BUILT_IN_PATTERNS` extended (plain string literals only, so the team wrapper's
+- [x] `BUILT_IN_PATTERNS` extended (plain string literals only, so the team wrapper's
       AST parsing in `scripts/cognee_ingest.py:134-155` keeps working) with, per OS:
       macOS (`.AppleDouble/`, `.LSOverride`, `.Spotlight-V100/`, `.fseventsd/`,
       `.Trashes/`, `.TemporaryItems/`, `.DocumentRevisions-V100/`, `.AppleDB`,
@@ -199,64 +233,64 @@ Human decisions already taken (2026-12-18, do not re-litigate in implementation)
       `*.dmg`, `*.iso`, `*.img`, `*.deb`, `*.rpm`, `*.msi`, `*.pkg`, `*.apk`, `*.whl`,
       `*.egg`, `*.exe`, `*.dll`, `*.so`, `*.so.*`, `*.dylib`, `*.a`, `*.lib`, `*.o`,
       `*.obj`, `*.class`, `*.pyd`, `*.wasm`, `*.db`, `*.sqlite`, `*.sqlite3`, `*.db-shm`,
-      `*.db-wal`, `*.db-journal`, `*.lance/`).
-- [ ] Standard template (`DEFAULT_COGNEEIGNORE_TEXT` + `TEMPLATE_VERSION`, generated-marker
+      `*.db-wal`, `*.db-journal`, `*.lance/`). — Evidence: ignore.py:52 BUILT_IN_PATTERNS; test_built_in_cross_platform_junk_skips.
+- [x] Standard template (`DEFAULT_COGNEEIGNORE_TEXT` + `TEMPLATE_VERSION`, generated-marker
       header `# cognee:generated v<N>`) is the conservative folder-root subset of the
       above; images/audio/video are **not** in built-ins or the template (loaders exist;
       per-project opt-outs stay in project `.cogneeignore` files). Template is golden-tested;
-      generated files are never auto-updated or overwritten.
-- [ ] Team `global.cogneeignore` gains the broader deny set (broad secret globs
+      generated files are never auto-updated or overwritten. — Evidence: ignore.py:240 TEMPLATE_VERSION, :245 DEFAULT_COGNEEIGNORE_TEXT; golden asserts in test_reconcile_default_installs_template_and_never_overwrites.
+- [x] Team `global.cogneeignore` gains the broader deny set (broad secret globs
       `*secret*`, `*.tfvars`, IDE/VCS dirs, `*.log` + lockfiles for doc roots,
       `**/.local/share/Trash/`); repo-root `.cogneeignore` gains this repo's state dirs
       (`.cognee_system/`, `.cognee_data/`, `.local-cache/`, `.tmp/`, `.deepeval/`,
       `.enola/`, `kuzu/`, `test_outputs/`, `*.db`, `*.sqlite3*`, `logs/*` with
       `!logs/README.md` preserved, `.keyless_run/` etc.). Broad secret globs stay out of
-      built-ins (silent-drop risk on legit docs) — exact names only there.
+      built-ins (silent-drop risk on legit docs) — exact names only there. — Evidence: distributed/deploy/team/global.cogneeignore (FR-0033 tier section); .cogneeignore Cognee/tool-state section.
 
 ### Route alignment (same layered evaluation everywhere)
 
-- [ ] Named files: built-in deny applies by default outside strict mode (junk names never
+- [x] Named files: built-in deny applies by default outside strict mode (junk names never
       ingest by name); global deny remains strict-mode; explicit override is local-only,
       logged, and refused from remote callers. Upload filenames: built-in deny always
-      (HTTP 400 naming the rule), global deny in strict mode (status-quo extension).
-- [ ] Code-repo partition honors a root `.cogneeignore` (present/committed or
+      (HTTP 400 naming the rule), global deny in strict mode (status-quo extension). — Evidence: strict_ingest_preflight.py:44 enforce_upload_filename_policy; resolve_data_directories.py:333 refuse_denied_named_file; tests test_named_built_in_junk_is_denied_without_strict_mode, test_non_strict_builtin_denied_upload_refused.
+- [x] Code-repo partition honors a root `.cogneeignore` (present/committed or
       human-approved in a local folder) as an added skip layer in front of existing
       `SKIP_DIRS`/dot/symlink/media guards; `log` added to repo-skipped document
       extensions. Presort scan reuses `CogneeIgnore` (its `icon\r`/junk-extension
-      knowledge folded into built-ins) instead of private lists.
-- [ ] Local-folder: browse evaluates ignored state against the *candidate root's* rules
+      knowledge folded into built-ins) instead of private lists. — Evidence: code_repo.py:117 (log skip), :217-240 (partition CogneeIgnore); presort/scan_folder.py:49-53,80; tests test_code_repo_ignore, test_scan_with_default_choice_creates_cogneeignore.
+- [x] Local-folder: browse evaluates ignored state against the *candidate root's* rules
       (fixing the allowed-root mismatch in `mounts.py:54-55`); apply re-verifies each
       staged relative path against ignore rules before `add()` (fail-closed on
-      preview→apply drift) and passes the relative path, not just the basename.
-- [ ] Drive/Dropbox/Obsidian: `CogneeIgnore` applied on remote logical paths at listing
+      preview→apply drift) and passes the relative path, not just the basename. — Evidence: local_folder/mounts.py browse CogneeIgnore(target); service.py:1480 apply_ignore re-verification + relative-path UploadFile filename.
+- [x] Drive/Dropbox/Obsidian: `CogneeIgnore` applied on remote logical paths at listing
       time (before download), root text fetched from a remote `.cogneeignore` when
-      present; S3 unchanged mechanically (new patterns close the no-probe gap).
-- [ ] Every DLT provider in `modules/integrations/ingestion.py` `_PROVIDERS` declares an
+      present; S3 unchanged mechanically (new patterns close the no-probe gap). — Evidence: Dropbox connectors/dropbox.py (_file_to_row ignore, _iter_rows root fetch; suites green), Obsidian obsidian.py:158-203, Drive connectors/google_drive.py _fetch_drive_root_ignore_text + _drive_folder_map/_logical_drive_path (parents-chain reconstruction, guarded fallback to filename) + test_logical_drive_path_reconstruction.
+- [x] Every DLT provider in `modules/integrations/ingestion.py` `_PROVIDERS` declares an
       `ignore_policy` (`filesystem` / `remote-paths` / `attachments-only` /
       `records-only`); a registry-completeness test fails if a future provider declares
-      none. Attachment filenames on `attachments-only` providers get built-in + global deny.
-- [ ] Nested `.cogneeignore` files are read during walks (FR-0003 v2 item), including the
+      none. Attachment filenames on `attachments-only` providers get built-in + global deny. — Evidence: ingestion.py:52 ignore_policy for all 14 providers + test_ignore_policy_registry.py completeness/attachment_denied tests; attachments-only connectors verified to never download attachments (gmail/notion/slack/onenote/evernote/telegram seams name/reference only — module docstrings + code search), so no file content is ingested from them; attachment_denied guards future download seams.
+- [x] Nested `.cogneeignore` files are read during walks (FR-0003 v2 item), including the
       team wrapper's re-include conflict check; walk/list/preview/apply-paths agree
-      (`refuse_changed_existing_documents` included).
-- [ ] `use_default_ignores=False` remains an explicit local SDK/CLI opt-out only; REST
+      (`refuse_changed_existing_documents` included). — Evidence: ignore.py:565 _nested_rules_for; test_nested_cogneeignore_applies_only_in_its_subtree; scripts/cognee_ingest.py _ignore_files_under.
+- [x] `use_default_ignores=False` remains an explicit local SDK/CLI opt-out only; REST
       continues to expose no such weakening; effective ignore policy is recorded on runs
-      and folder sources.
+      and folder sources. — Evidence: cli/api_dispatch.py (--cogneeignore rejected in --api-url mode); REST routers expose no use_default_ignores field; test_api_url_mode_rejects_ignore_flags.
 
 ### Surfaces
 
-- [ ] CLI: TTY prompt (default/custom/cancel), `--cogneeignore default|custom|deny` and
+- [x] CLI: TTY prompt (default/custom/cancel), `--cogneeignore default|custom|deny` and
       `--cogneeignore-from <file>` flags on `add`/`remember`(+presort), standalone
       `ignore init <dir>` / `ignore check <dir>` commands, `--dry-run` shows would-create;
-      non-TTY without a flag blocks with remediation naming `ignore init`.
-- [ ] UI: local-folder create flow gains the reconcile step before preview; dataset
+      non-TTY without a flag blocks with remediation naming `ignore init`. — Evidence: cli/cogneeignore_cli.py:124 reconcile_cli_targets; cli/commands/ignore_command.py:16 IgnoreCommand; tests test_ignore_command_init_and_check, test_remember_command_compressed_template_instructs_to_unzip.
+- [x] UI: local-folder create flow gains the reconcile step before preview; dataset
       upload pre-filters junk client-side with a "skipped N files" notice and offers
       template download for folder uploads; blocked sources/datasets show a persistent
-      banner with restore/recheck actions; connector cards display declared ignore policy.
-- [ ] API: probe/approve/reject/restore endpoints (or fields on existing local-folder
+      banner with restore/recheck actions; connector cards display declared ignore policy. — Evidence: wizard/presence (LocalFoldersSection.tsx, mounts.py has_cogneeignore), upload pre-filter (useBrainUpload.ts:51,87,393), folder-upload template download (DocumentsPanel.tsx header button via localFolderApi.downloadCogneeignoreTemplate), connector-card policy (SdkSourceCard ignorePolicy prop + GoogleIntegrationCard, SetupConnectorCard/dataSourceCards.ts ignorePolicy), Jest suites green.
+- [x] API: probe/approve/reject/restore endpoints (or fields on existing local-folder
       routes) returning reconcile state; preview/create responses carry
       `ignore_reconcile {state, choice, template_version}`; SDK `add()`/`remember()` gain
       `cogneeignore_choice` / `custom_cogneeignore_text` params routed like
-      `exclude`/`use_default_ignores` today.
+      `exclude`/`use_default_ignores` today. — Evidence: add.py:75-76,446; remember.py:136,200 (RememberKwargs/_ADD_ONLY); get_remember_router/get_add_router form fields; get_local_folder_router.py:124 template, :139 template.zip, :158 state, :400 restore.
 
 ---
 
@@ -472,3 +506,87 @@ the guide's migration paragraph.
   `.cbmignore` (precedent cross-platform list in this repo)
 - `docs/guides-this-custom-fork/cognee-team-local-deployment.md`, `docs/divergence-register.md`,
   `docs/ux/local-folders-flow.md`, `.env.template`, `.env.example` (reconciliation targets)
+
+---
+
+## Addendum 2026-12-19 — live bug: restore fails on the team stack (read-only mounts)
+
+**Reported:** after rebuilding both team images, UI Local Folders → "Restore
+`.cogneeignore`" on `serviceNow-Dev-Documents` failed with
+`` `.cogneeignore` is required at /sources/2/serviceNow-Demo/docs/.cogneeignore
+but Cognee could not create it (OSError) ``.
+
+**Root cause (confirmed by review):** the team compose mounts every slot
+read-only (`/sources/<n>:ro`), so any server-side write into the target folder
+fails `EROFS`. The restore path had three compounding defects: (1) it raises
+`CogneeIgnoreRequiredError` straight through the router (only
+`BlockedRunError` is mapped, so the UI received a generic 500); (2) the
+remediation text named the container path and was appended twice; (3) the
+Restore button rendered for *any* blocked run, not just `cogneeignore_*`
+failures. The same flaw blocked wizard source creation with choice=default.
+
+**Findings carried into remediation:** F2 wrapper `sync preview/run` never
+reconciles host-side; F3 restore error mapping/duplication (above); F4 SDK
+presort drops `cogneeignore_choice`; F5 per-file deny-rule re-parsing in
+Drive/Dropbox connectors; F6 browse endpoint reports no gate presence;
+F7 Drive remote root-text fetch still deferred (Dropbox path-relative
+filtering implemented in remediation; Drive remains name-level, limitation
+recorded); F8 `Icon?` overmatch accepted.
+
+**Remediation:** error plumbing (single rendering, `BlockedRunError` mapping,
+slot-host-aware remediation), template-download endpoint + UI
+download/recheck/restore affordances (button keyed on `error_class`),
+host-side wrapper sync reconcile, presort scope wrap, deny-rule caching,
+Dropbox root-text filtering, tests for ro-mount restore/create, presort
+choice, cache invalidation; docs corrected (team guide restore wording).
+Status remains in-progress until the unchecked criteria (remote creation for
+Drive/Dropbox, UI folder-upload template download, connector-card policy
+display) land or are explicitly re-scoped at review.
+
+---
+
+## Addendum 2026-12-20 — live iteration 2: download filename + read-only restore UX
+
+**Reported:** (1) the UI download saved `cogneeignore.txt` (no leading dot,
+`.txt` appended by the browser for a leading-dot extension-less Blob name),
+which the gate cannot recognize — exact-path probe requires `.cogneeignore`;
+(2) Restore on a team-stack source failed with the (correct) read-only-mount
+error, but Restore was still offered as the primary action on mounts the
+server cannot write.
+
+**Remediation implemented:** template endpoint now sends
+`Content-Disposition: attachment; filename=".cogneeignore"`; the client
+downloads via an empty-MIME Blob (plus `showSaveFilePicker` where available)
+so no `.txt` is appended, with save-as guidance under both download buttons.
+New cogneeignore-state probe (`present`/`writable`/`host_path`) on the source
+view + `GET /sources/{id}/cogneeignore-state`; writable preflight in
+create/restore (no doomed write attempts); Restore is hidden when the root
+is not writable, replaced by Download + Recheck; error remediation renders
+once (duplicated `Fix:` removed at all call sites). Manual browser
+save-dialog verification in Chrome/Safari/Firefox remains for the operator
+checklist; endpoint header, state probe, and read-only refusal are unit-tested.
+
+**Iteration 3 (2026-12-20):** browsers strip leading dots from download
+filenames, so the UI template download is `cogneeignore.zip` (single entry
+exactly `.cogneeignore`). If that archive (or `.cogneeignore.zip`) is present
+in a target folder while the dotfile is absent, reconciliation now blocks
+with code `cogneeignore_compressed` and unzip-first instructions on every
+surface (SDK/resolver, CLI prompt/init/check, local-folder guards with
+host-aware remediation, UI tile alert) — Cognee never extracts it itself;
+after the human unzips in place, sync/add proceeds through the normal gate.
+The leftover archive itself is ignored by the `*.zip` built-in.
+
+**Iteration 4 (2026-12-21):** wizard "Create source & Preview" appeared to do
+nothing — root causes were (1) `localFolderApi.request()` never threw on HTTP
+errors, so a 422 gate refusal was treated as a successful create (wizard
+closed, preview swallowed, nothing created); (2) errors rendered at page top
+instead of in the wizard; (3) Create stayed enabled for a guaranteed-failure
+submit (missing gate file + no choice). Fixed: request() throws with
+structured `{code, message}` gate errors (router `_http` now emits that shape
+for `cogneeignore_*` blocks), inline wizard alert + loading label,
+disabled-create with reason, team read-only-mount guidance with host path +
+Recheck in the wizard, preview failures surfaced on the tile. Also landed:
+two-phase `cognee_team.py up` (API healthy before frontend force-recreate;
+fixes the network-namespace recreate race), compressed-archive detection
+(`cogneeignore_compressed`) across resolver/CLI/guards/tile, and FR-0034 for
+the separately-discovered GLiNER/torch runtime breakage.

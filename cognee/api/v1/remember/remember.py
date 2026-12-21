@@ -133,6 +133,8 @@ class RememberKwargs(TypedDict, total=False):
     preferred_loaders: dict[str, dict[str, Any]] | list[str | dict[str, dict[str, Any]]]
     exclude: list[str]
     use_default_ignores: bool
+    cogneeignore_choice: str
+    custom_cogneeignore_text: str
     documents_only: bool
     incremental_loading: bool
     data_cache: bool
@@ -195,6 +197,8 @@ _ADD_ONLY = frozenset(
         "preferred_loaders",
         "exclude",
         "use_default_ignores",
+        "cogneeignore_choice",
+        "custom_cogneeignore_text",
         "documents_only",
         "importance_weight",
         "dlt_config",
@@ -1764,17 +1768,26 @@ async def remember(
                     "cognee_version": cognee_version,
                 },
             )
-            report = await run_presort(
-                data,
-                include_subdirectories=kwargs.get("include_subdirectories", True),
-                use_llm=kwargs.get("use_llm", False),
-                detect_pii=kwargs.get("detect_pii", True),
-                check_existing=kwargs.get("check_existing", True),
-                relationship_spec=kwargs.get("relationship_spec"),
-                dataset_prefix=kwargs.get("dataset_prefix", ""),
-                max_sample_bytes=kwargs.get("max_sample_bytes", 65536),
-                user=kwargs.get("user"),
-            )
+            # FR-0033: the scan's reconcile gate sees the caller's approved choice.
+            from cognee.tasks.ingestion.ignore import ingest_ignore_scope
+
+            with ingest_ignore_scope(
+                None,
+                True,
+                cogneeignore_choice=kwargs.get("cogneeignore_choice"),
+                custom_cogneeignore_text=kwargs.get("custom_cogneeignore_text"),
+            ):
+                report = await run_presort(
+                    data,
+                    include_subdirectories=kwargs.get("include_subdirectories", True),
+                    use_llm=kwargs.get("use_llm", False),
+                    detect_pii=kwargs.get("detect_pii", True),
+                    check_existing=kwargs.get("check_existing", True),
+                    relationship_spec=kwargs.get("relationship_spec"),
+                    dataset_prefix=kwargs.get("dataset_prefix", ""),
+                    max_sample_bytes=kwargs.get("max_sample_bytes", 65536),
+                    user=kwargs.get("user"),
+                )
             if not kwargs.get("auto_apply", False):
                 return report
 

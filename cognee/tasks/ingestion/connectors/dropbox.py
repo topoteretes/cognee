@@ -294,6 +294,22 @@ class DropboxClient:
 
         return self._retried(endpoint, attempt, check_active, budget)
 
+    def upload(
+        self, endpoint: str, arg: dict, content: bytes, *, check_active=None, budget=None
+    ) -> None:
+        """Write ``content`` to a content route (FR-0033 create-on-approve)."""
+
+        def attempt():
+            headers = {
+                **self._headers(),
+                "Dropbox-API-Arg": json.dumps(arg),
+                "Content-Type": "application/octet-stream",
+            }
+            with self._send(endpoint, _CONTENT, headers, content) as response:
+                _read_body(response, endpoint)
+
+        return self._retried(endpoint, attempt, check_active, budget)
+
     def download(self, endpoint: str, arg: dict, *, check_active=None, budget=None) -> Any:
         """A rewound spooled temporary file holding the body of a content route; close it."""
 
@@ -493,6 +509,11 @@ class _Session:
     def download(self, endpoint: str, arg: dict) -> Any:
         return self.client.download(
             endpoint, arg, check_active=self.check_active, budget=self.budget
+        )
+
+    def upload(self, endpoint: str, arg: dict, content: bytes) -> None:
+        return self.client.upload(
+            endpoint, arg, content, check_active=self.check_active, budget=self.budget
         )
 
 
@@ -733,6 +754,7 @@ def _file_to_row(
     stats,
     last: dict | None,
     note: dict,
+    ignore=None,
 ) -> Any:
     """A row, None when the file is skipped, or ``_RETRY`` for a failure worth retrying.
 
@@ -742,6 +764,23 @@ def _file_to_row(
     the day and whether the text is the one already stored.
     """
     stats["scanned"] += 1
+    # FR-0033: deny before any download — by full logical path when the
+    # scope-root ignore text was fetched, else by filename (built-in+global).
+    if ignore is not None:
+        from pathlib import PurePosixPath
+
+        if ignore.should_skip(PurePosixPath(entry["path_display"]))[0]:
+            _count_skip(stats, "cogneeignore")
+            return None
+    else:
+        from cognee.tasks.ingestion.ignore import check_upload_filename_deny_rules
+
+        denied, _reason, _detail = check_upload_filename_deny_rules(
+            entry.get("name", ""), include_global=True
+        )
+        if denied:
+            _count_skip(stats, "cogneeignore")
+            return None
     size = entry.get("size")
     # Checked first, so an exported Paper doc is held to the limit too and never downloaded.
     if max_bytes is not None and isinstance(size, int) and size > max_bytes:
@@ -847,6 +886,8 @@ def _iter_rows(
     state: dict[str, Any],
     stats: dict[str, int],
     max_bytes: float | None,
+    cogneeignore_choice: str | None = None,
+    custom_cogneeignore_text: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield one row per new or changed file of the folder, plus hard-delete tombstones.
 
@@ -1016,6 +1057,75 @@ def _iter_rows(
     rows_stored = 0
     present = set(index.values())
 
+    # FR-0033: fetch the scope root's `.cogneeignore` text when this run listed
+    # it, and judge work entries by full logical path under it.
+    ignore = None
+    if root is not None:
+        from pathlib import PurePosixPath
+
+        from cognee.tasks.ingestion.ignore import CogneeIgnore
+
+        root_lower, root_display = root
+        wanted = f"{root_lower}/.cogneeignore" if root_lower else "/.cogneeignore"
+        for entry in changed.values():
+            if entry.get("path_lower") == wanted and entry.get("name") == ".cogneeignore":
+                try:
+                    with session.download("files/download", {"path": entry["id"]}) as stream:
+                        root_text = _decode(stream)
+                except Exception:  # noqa: BLE001 - fall back to name-level filtering
+                    logger.warning(
+                        "Dropbox: could not read the root .cogneeignore; "
+                        "falling back to filename deny rules."
+                    )
+                    break
+                ignore = CogneeIgnore(
+                    PurePosixPath(root_display or "/"), directory_ignore_text=root_text
+                )
+                break
+        if ignore is None and cogneeignore_choice is not None:
+            # Not listed this run (incremental) and a gate choice is configured:
+            # probe the root file directly before the creation attempt below.
+            # (No choice configured: no extra download — changed-entry text and
+            # filename filtering cover the run, preserving download scripting.)
+            try:
+                with session.download("files/download", {"path": wanted}) as stream:
+                    ignore = CogneeIgnore(
+                        PurePosixPath(root_display or "/"),
+                        directory_ignore_text=_decode(stream),
+                    )
+            except Exception:  # noqa: BLE001 - missing/unreadable: creation gate below
+                logger.debug("Dropbox: root .cogneeignore probe found nothing at %s", wanted)
+        if ignore is None and cogneeignore_choice in ("default", "custom"):
+            from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+            from cognee.tasks.ingestion.ignore import DEFAULT_COGNEEIGNORE_TEXT
+
+            create_text = (
+                DEFAULT_COGNEEIGNORE_TEXT
+                if cogneeignore_choice == "default"
+                else (custom_cogneeignore_text or "")
+            )
+            try:
+                session.upload(
+                    "files/upload", {"path": wanted, "mode": "add"}, create_text.encode("utf-8")
+                )
+            except Exception as error:
+                raise CogneeIgnoreRequiredError(
+                    f"`.cogneeignore` is required at Dropbox path {wanted} but Cognee "
+                    f"could not create it ({type(error).__name__}).",
+                    code="cogneeignore_unwritable",
+                    root=wanted,
+                    remediation="Place a `.cogneeignore` (an empty one is accepted) "
+                    "in that Dropbox folder, or reconnect with write access, then retry.",
+                ) from error
+            ignore = CogneeIgnore(
+                PurePosixPath(root_display or "/"), directory_ignore_text=create_text
+            )
+        elif ignore is None:
+            logger.warning(
+                "Dropbox: no .cogneeignore at the selected folder; filename-level "
+                "deny rules only (place one there to apply folder rules)."
+            )
+
     def tombstone(file_id: str) -> dict[str, Any]:
         if file_id in stored:
             stored.discard(file_id)
@@ -1066,7 +1176,7 @@ def _iter_rows(
                 identical += 1
                 continue
             note = {"hash": entry.get("content_hash"), "path": entry["path_display"]}
-            row = _file_to_row(session, entry, ancestors, max_bytes, stats, last, note)
+            row = _file_to_row(session, entry, ancestors, max_bytes, stats, last, note, ignore)
         except (DropboxAuthError, DropboxRateLimitedError) as error:
             if isinstance(error, DropboxAuthError) and not (rows_stored or stats["deleted"]):
                 # Nothing done yet: a bad token, said as such.
@@ -1165,6 +1275,8 @@ def dropbox_source(
     check_active: Callable[[], None] | None = None,
     service: Any = None,
     max_file_size_mb: float | None = None,
+    cogneeignore_choice: str | None = None,
+    custom_cogneeignore_text: str | None = None,
 ):
     """Return a ``dlt`` merge resource that syncs one Dropbox folder.
 
@@ -1250,6 +1362,8 @@ def dropbox_source(
                 state=dlt.current.resource_state(),
                 stats=stats,
                 max_bytes=max_bytes,
+                cogneeignore_choice=cogneeignore_choice,
+                custom_cogneeignore_text=custom_cogneeignore_text,
             )
             yield from dlt_utils.guarded_rows(rows, check_active)
         finally:

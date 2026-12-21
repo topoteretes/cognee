@@ -16,7 +16,7 @@ from datetime import date
 from fnmatch import fnmatch
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import keyring
@@ -102,26 +102,100 @@ def load_global_patterns() -> list[str]:
     return patterns
 
 
-def local_reinclude_conflicts(host_path: Path, global_patterns: list[str]) -> list[str]:
-    local_ignore = host_path / ".cogneeignore"
-    if not local_ignore.exists():
-        return []
+_NESTED_SCAN_PRUNE = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__"})
 
+
+def _ignore_files_under(host_path: Path) -> list[Path]:
+    """Root and nested `.cogneeignore` files (FR-0033), skipping dependency trees."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(host_path):
+        dirnames[:] = [d for d in dirnames if d not in _NESTED_SCAN_PRUNE]
+        if ".cogneeignore" in filenames:
+            found.append(Path(dirpath) / ".cogneeignore")
+    return found
+
+
+def local_reinclude_conflicts(host_path: Path, global_patterns: list[str]) -> list[str]:
     conflicts: list[str] = []
-    for raw_line in local_ignore.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line.startswith("!"):
-            continue
-        reinclude_pattern = line[1:].strip()
-        if not reinclude_pattern:
-            continue
-        for global_pattern in global_patterns:
-            if fnmatch(reinclude_pattern, global_pattern) or fnmatch(
-                global_pattern, reinclude_pattern
-            ):
-                conflicts.append(line)
-                break
+    for local_ignore in _ignore_files_under(host_path):
+        where = (
+            ""
+            if local_ignore.parent == host_path
+            else f" ({local_ignore.parent.relative_to(host_path)})"
+        )
+        for raw_line in local_ignore.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line.startswith("!"):
+                continue
+            reinclude_pattern = line[1:].strip()
+            if not reinclude_pattern:
+                continue
+            for global_pattern in global_patterns:
+                if fnmatch(reinclude_pattern, global_pattern) or fnmatch(
+                    global_pattern, reinclude_pattern
+                ):
+                    conflicts.append(f"{line}{where}")
+                    break
     return conflicts
+
+
+def default_ignore_template_text() -> str:
+    """The standard template text, read from its source like built_in_patterns()."""
+    tree = ast.parse(INGEST_IGNORE_SOURCE.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "DEFAULT_COGNEEIGNORE_TEXT"
+                for t in node.targets
+            )
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    raise IngestError(
+        "DEFAULT_COGNEEIGNORE_TEXT not found; cannot create a standard .cogneeignore."
+    )
+
+
+def reconcile_host_cogneeignore(host_path: Path, choice: str | None, from_file: str | None) -> None:
+    """FR-0033 host-side gate: the target folder must carry a `.cogneeignore`."""
+    target = host_path / ".cogneeignore"
+    if target.exists():
+        return
+    if from_file:
+        text = Path(from_file).expanduser().read_text(encoding="utf-8")
+        choice = "custom"
+    elif choice is None and sys.stdin.isatty():
+        print(f"No .cogneeignore at {target}. Cognee would create the standard one there.")
+        answer = input("Choose [1] default template, [2] deny/block: ").strip().lower()
+        choice = "default" if answer in ("1", "default") else "deny"
+    if choice == "custom" and not from_file:
+        raise IngestError(
+            f"Blocked: custom .cogneeignore for {host_path} needs --cogneeignore-from <file> "
+            "in non-interactive runs. Create the file at the target root, then retry."
+        )
+    if choice != "default" and choice != "custom":
+        raise IngestError(
+            f"Blocked: `.cogneeignore` is required to ingest {host_path} and creation was "
+            "declined or unavailable. Create the standard file with --cogneeignore default, "
+            f"or place any `.cogneeignore` (an empty one is accepted) at {target}, then retry."
+        )
+    text = default_ignore_template_text() if choice == "default" else text
+    fd, temp_name = tempfile.mkstemp(dir=host_path, prefix=".cogneeignore-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        try:
+            os.link(temp_name, target)
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+    print(f"Created .cogneeignore at {target}")
 
 
 def run_team_check(http_port: int) -> None:
@@ -443,6 +517,13 @@ def _options_from_args(args: argparse.Namespace) -> dict[str, object]:
         options["exclude"] = list(args.exclude)
     if getattr(args, "node_set", None):
         options["node_set"] = list(args.node_set)
+    if getattr(args, "cogneeignore", None):
+        options["cogneeignore_choice"] = args.cogneeignore
+    if getattr(args, "cogneeignore_from", None):
+        options["custom_cogneeignore_text"] = (
+            Path(args.cogneeignore_from).expanduser().read_text(encoding="utf-8")
+        )
+        options["cogneeignore_choice"] = "custom"
     return options
 
 
@@ -456,6 +537,18 @@ def _add_option_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--node-set", action="append", default=None, help="Repeatable node set label."
+    )
+    parser.add_argument(
+        "--cogneeignore",
+        choices=["default", "custom", "deny"],
+        default=None,
+        help="FR-0033 reconcile choice when the source root has no .cogneeignore.",
+    )
+    parser.add_argument(
+        "--cogneeignore-from",
+        default=None,
+        metavar="FILE",
+        help="Copy this file into the source root as its custom .cogneeignore.",
     )
 
 
@@ -492,6 +585,19 @@ def run_subcommand(argv: list[str]) -> int:
     for name in ("preview", "run", "stop", "status"):
         sub = sync_sub.add_parser(name)
         sub.add_argument("source_id")
+        if name in ("preview", "run"):
+            sub.add_argument(
+                "--cogneeignore",
+                choices=["default", "custom", "deny"],
+                default=None,
+                help="FR-0033: reconcile the source root's .cogneeignore host-side first.",
+            )
+            sub.add_argument(
+                "--cogneeignore-from",
+                default=None,
+                metavar="FILE",
+                help="Copy this file into the source root as its custom .cogneeignore.",
+            )
     history_parser = sync_sub.add_parser("history")
     history_parser.add_argument("source_id")
     history_parser.add_argument("--run", default=None, help="Run id (default: latest)")
@@ -521,6 +627,8 @@ def run_subcommand(argv: list[str]) -> int:
 
         if args.group == "source":
             if args.source_command == "add":
+                _slot, host_path = resolve_container_path(args.root, env_values)
+                reconcile_host_cogneeignore(host_path, args.cogneeignore, args.cogneeignore_from)
                 payload = api_request(
                     http_port,
                     api_key,
@@ -578,6 +686,21 @@ def run_subcommand(argv: list[str]) -> int:
             return 0
 
         if args.group == "sync":
+            if args.sync_command in ("preview", "run"):
+                # FR-0033: reconcile host-side before the server previews/applies
+                # (the container mount is read-only; the server cannot write).
+                source_view = api_request(
+                    http_port,
+                    api_key,
+                    "GET",
+                    f"{base}/sources/{args.source_id}",
+                    None,
+                    args.timeout,
+                )
+                root_uri = str(source_view.get("root_uri") or "")
+                container_root = urlparse(root_uri).path if root_uri else ""
+                _slot, host_path = resolve_container_path(container_root, env_values)
+                reconcile_host_cogneeignore(host_path, args.cogneeignore, args.cogneeignore_from)
             if args.sync_command == "preview":
                 _print_payload(
                     api_request(
@@ -732,6 +855,22 @@ def main() -> int:
         help="Ingest only .md, .mdx, and .html files from the repository.",
     )
     parser.add_argument(
+        "--cogneeignore",
+        choices=["default", "custom", "deny"],
+        default=None,
+        help=(
+            "FR-0033: when the target folder has no .cogneeignore, create the standard "
+            "template ('default'), copy --cogneeignore-from as custom, or block ('deny'). "
+            "Default: prompt on a TTY, otherwise block."
+        ),
+    )
+    parser.add_argument(
+        "--cogneeignore-from",
+        default=None,
+        metavar="FILE",
+        help="Copy this file into the target folder as its custom .cogneeignore.",
+    )
+    parser.add_argument(
         "--processing-mode",
         choices=PROCESSING_MODES,
         default=None,
@@ -763,6 +902,7 @@ def main() -> int:
         http_port = detect_http_port(args.http_port, env_values)
 
         _, host_path = resolve_container_path(args.path, env_values)
+        reconcile_host_cogneeignore(host_path, args.cogneeignore, args.cogneeignore_from)
         global_patterns = load_global_patterns()
         conflicts = local_reinclude_conflicts(host_path, global_patterns)
         if conflicts:

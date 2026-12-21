@@ -23,6 +23,9 @@ def isolated_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("COGNEE_ALLOWED_LOCAL_FILE_ROOTS", raising=False)
+    # Hermetic suite: developer shells may export strict mode (FR-0029 note);
+    # strict tests opt back in with setenv("true").
+    monkeypatch.setenv("COGNEE_STRICT_INGEST_PATHS", "false")
     return home
 
 
@@ -30,6 +33,8 @@ def isolated_home(tmp_path_factory, monkeypatch):
 def root(tmp_path):
     folder = tmp_path / "docs"
     folder.mkdir()
+    # FR-0033: folder ingests require a .cogneeignore at the root (empty is valid).
+    (folder / ".cogneeignore").write_text("")
     return folder
 
 
@@ -344,10 +349,23 @@ async def test_explicit_arguments_override_scope(tree):
 
 @pytest.mark.asyncio
 async def test_explicitly_named_files_bypass_all_filters(tree):
-    named = [str(tree / ".env"), str(tree / ".DS_Store"), str(tree / "report.pdf")]
+    # FR-0033: directory filters (root file, inline exclude) still do not apply
+    # to files named directly — only the built-in deny layer does (below).
+    named = [str(tree / "report.pdf"), str(tree / "notes.md")]
     (tree / ".cogneeignore").write_text("*\n")
     resolved = await resolve_data_directories(named, exclude=["*.pdf"])
     assert sorted(resolved) == sorted(str(Path(p).resolve()) for p in named)
+
+
+@pytest.mark.asyncio
+async def test_named_built_in_junk_is_denied_without_strict_mode(tree):
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+
+    for name in (".env", ".DS_Store"):
+        with pytest.raises(CogneeIgnoreRequiredError) as exc:
+            await resolve_data_directories(str(tree / name))
+        assert exc.value.code == "cogneeignore_denied"
+        assert exc.value.status_code == 400
 
 
 @pytest.mark.asyncio
@@ -394,7 +412,12 @@ async def test_no_summary_when_nothing_is_skipped(root, caplog):
     _touch(root, "a.md")
     with caplog.at_level(logging.INFO):
         await resolve_data_directories(str(root))
-    assert not [r for r in caplog.records if "Skipped " in r.getMessage()]
+    # The seeded empty .cogneeignore is itself built-in-skipped; nothing else is.
+    assert not [
+        r
+        for r in caplog.records
+        if "Skipped " in r.getMessage() and ".cogneeignore" not in r.getMessage()
+    ]
 
 
 def test_update_check_lists_the_same_files_as_ingestion(tree):
@@ -642,13 +665,14 @@ def test_listing_gives_the_same_files_as_before_and_reports_pruned_directories(
 def test_update_check_lists_only_prose_files_for_a_documents_only_ingest(root, monkeypatch):
     from cognee.tasks.ingestion.refuse_changed_existing_documents import _local_files
 
-    _touch(root, "docs/a.md", "docs/b.mdx", "docs/c.html", "src/app.py", "data/db.sqlite", "x.json")
+    # data/dump.sql stands in for a non-prose file; *.sqlite is built-in-denied since FR-0033.
+    _touch(root, "docs/a.md", "docs/b.mdx", "docs/c.html", "src/app.py", "data/dump.sql", "x.json")
     monkeypatch.setenv("COGNEE_STRICT_INGEST_PATHS", "false")
 
     everything = {p.relative_to(root).as_posix() for p in _local_files(root)}
     prose = {p.relative_to(root).as_posix() for p in _local_files(root, documents_only=True)}
 
-    assert {"src/app.py", "data/db.sqlite", "x.json"} <= everything
+    assert {"src/app.py", "data/dump.sql", "x.json"} <= everything
     assert prose == {"docs/a.md", "docs/b.mdx", "docs/c.html"}
 
 
@@ -731,3 +755,184 @@ def test_the_scope_is_restored_and_two_argument_callers_still_work():
             assert scoped_documents_only() is True
         assert scoped_documents_only() is False
     assert scoped_ignore_options() == (None, True)
+
+
+# --- FR-0033 reconcile gate ---------------------------------------------------
+
+
+def _bare_root(tmp_path, name="bare"):
+    folder = tmp_path / name
+    folder.mkdir()
+    _touch(folder, "a.md")
+    return folder
+
+
+def test_reconcile_denies_without_a_choice(tmp_path):
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import reconcile_cogneeignore
+
+    folder = _bare_root(tmp_path)
+    with pytest.raises(CogneeIgnoreRequiredError) as exc:
+        reconcile_cogneeignore(folder, surface="test")
+    assert exc.value.code == "cogneeignore_denied"
+    assert exc.value.status_code == 400
+    assert not (folder / ".cogneeignore").exists()
+
+
+def test_reconcile_default_installs_template_and_never_overwrites(tmp_path):
+    from cognee.tasks.ingestion.ignore import (
+        DEFAULT_COGNEEIGNORE_TEXT,
+        reconcile_cogneeignore,
+        validate_ignore_text,
+    )
+
+    folder = _bare_root(tmp_path)
+    result = reconcile_cogneeignore(folder, choice="default", surface="test")
+    assert result["state"] == "created"
+    assert (folder / ".cogneeignore").read_text(encoding="utf-8") == DEFAULT_COGNEEIGNORE_TEXT
+    assert validate_ignore_text(DEFAULT_COGNEEIGNORE_TEXT) == []
+    # Second call: present, untouched even if the template would differ.
+    (folder / ".cogneeignore").write_text("custom-after-create\n")
+    again = reconcile_cogneeignore(folder, choice="default", surface="test")
+    assert again["state"] == "present"
+    assert (folder / ".cogneeignore").read_text(encoding="utf-8") == "custom-after-create\n"
+
+
+def test_reconcile_custom_empty_is_valid_and_invalid_is_refused(tmp_path):
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import reconcile_cogneeignore
+
+    folder = _bare_root(tmp_path)
+    result = reconcile_cogneeignore(folder, choice="custom", custom_text="", surface="test")
+    assert result["state"] == "created"
+    assert (folder / ".cogneeignore").read_text(encoding="utf-8") == ""
+
+    other = _bare_root(tmp_path, name="other")
+    with pytest.raises(CogneeIgnoreRequiredError) as exc:
+        reconcile_cogneeignore(other, choice="custom", custom_text="[z-a]\n", surface="test")
+    assert exc.value.code == "cogneeignore_invalid"
+    assert not (other / ".cogneeignore").exists()
+
+
+@pytest.mark.asyncio
+async def test_resolve_blocks_folder_without_cogneeignore(tmp_path):
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+
+    folder = _bare_root(tmp_path)
+    with pytest.raises(CogneeIgnoreRequiredError) as exc:
+        await resolve_data_directories(str(folder))
+    assert exc.value.code == "cogneeignore_denied"
+
+
+@pytest.mark.asyncio
+async def test_resolve_with_default_choice_creates_and_proceeds(tmp_path):
+    from cognee.tasks.ingestion.ignore import ingest_ignore_scope
+
+    folder = _bare_root(tmp_path)
+    _touch(folder, ".DS_Store", "notes.tmp", "sub/b.md")
+    with ingest_ignore_scope(None, True, cogneeignore_choice="default"):
+        resolved = await resolve_data_directories(str(folder))
+    assert (folder / ".cogneeignore").exists()
+    assert _names(resolved, folder) == ["a.md", "sub/b.md"]
+
+
+def test_nested_cogneeignore_applies_only_in_its_subtree(root):
+    _touch(root, "sub/keep.md", "sub/skip.md", "top.md")
+    (root / "sub" / ".cogneeignore").write_text("skip.md\n")
+    ignore = CogneeIgnore(root)
+    assert _skipped(ignore, root, "sub/skip.md")[0] is True
+    assert _skipped(ignore, root, "sub/keep.md")[0] is False
+    assert _skipped(ignore, root, "top.md")[0] is False
+
+
+def test_built_in_cross_platform_junk_skips(root):
+    for name in (
+        ".Spotlight-V100/db",
+        ".fseventsd/guid",
+        ".AppleDouble/._a.md",
+        "Thumbs.db:encryptable",
+        "RECYCLER/x.md",
+        ".directory",
+        ".Trash-1000/x.md",
+        ".hg/store",
+        ".idea/workspace.xml",
+        "notes.md~",
+        ".aws_dummy",
+    ):
+        path = root / name if not name.startswith(".aws") else root / ".aws" / "credentials"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        skip, reason = CogneeIgnore(root).should_skip(path)
+        assert skip and reason == REASON_BUILT_IN, (name, skip, reason)
+
+
+@pytest.mark.asyncio
+async def test_s3_folder_gate_creates_on_approve(s3_enabled):
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import ingest_ignore_scope
+
+    class _Writer:
+        def __init__(self, store, path):
+            self.store, self.path = store, path
+
+        def __enter__(self):
+            self.buffer = bytearray()
+            return self
+
+        def __exit__(self, *exc):
+            self.store[self.path] = bytes(self.buffer)
+            return False
+
+        def write(self, data):
+            self.buffer.extend(data)
+
+    class _GateS3(_FakeS3):
+        def __init__(self, keys):
+            super().__init__(keys, ignore_text=None)
+            self.written = {}
+
+        def isdir(self, key):
+            return key.rstrip("/").endswith("docs")
+
+        def open(self, path, mode="rb"):
+            assert mode == "wb"
+            return _Writer(self.written, path)
+
+    fake = _GateS3(["bucket/docs/a.md", "bucket/docs/.DS_Store"])
+    s3_enabled(fake)
+
+    with pytest.raises(CogneeIgnoreRequiredError):
+        await resolve_data_directories("s3://bucket/docs")
+
+    with ingest_ignore_scope(None, True, cogneeignore_choice="default"):
+        resolved = await resolve_data_directories("s3://bucket/docs")
+    assert resolved == ["s3://bucket/docs/a.md"]
+    created = fake.written["bucket/docs/.cogneeignore"].decode()
+    assert created.startswith("# cognee:generated v1")
+
+
+def test_global_deny_cache_picks_up_file_edits(isolated_home):
+    from cognee.tasks.ingestion.ignore import check_named_file_deny_rules
+
+    global_dir = isolated_home / ".cognee"
+    global_dir.mkdir()
+    target = global_dir / ".cogneeignore"
+    target.write_text("*.zzz1\n")
+    assert check_named_file_deny_rules("x.zzz1")[0] is True
+    target.write_text("*.yyy22222\n")
+    assert check_named_file_deny_rules("x.zzz1")[0] is False
+    assert check_named_file_deny_rules("x.yyy22222")[0] is True
+
+
+def test_reconcile_detects_compressed_template_and_blocks(tmp_path):
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import reconcile_cogneeignore
+
+    folder = _bare_root(tmp_path)
+    (folder / "cogneeignore.zip").write_bytes(b"PK\x03\x04 fake")
+    with pytest.raises(CogneeIgnoreRequiredError) as exc:
+        # Even an approved default creation must not bypass the unzip instruction.
+        reconcile_cogneeignore(folder, choice="default", surface="test")
+    assert exc.value.code == "cogneeignore_compressed"
+    assert "Unzip" in str(exc.value)
+    assert not (folder / ".cogneeignore").exists()

@@ -338,6 +338,14 @@ export function useBrainsData(): UseBrainsDataResult {
       // Belt-and-suspenders: the check above already blocks this case, but if
       // that check is ever removed/changed the hook's own guard must still
       // surface an error instead of silently no-opping.
+      onFilesSkipped: (skipped) => {
+        setUploadError(
+          `Skipped ${skipped.length} file(s) matching Cognee's standard ignore rules (.cogneeignore): ${skipped
+            .slice(0, 3)
+            .map((f) => f.name)
+            .join(", ")}${skipped.length > 3 ? ", …" : ""}.`,
+        );
+      },
       onLimitExceeded: (selected) => {
         setUploadError(`You selected ${selected.length} files. Please upload ${MAX_FILES_PER_UPLOAD} or fewer at a time.`);
       },

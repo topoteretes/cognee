@@ -20,6 +20,8 @@ def strict_sources_env(monkeypatch, tmp_path, tmp_path_factory):
     monkeypatch.setenv("USERPROFILE", str(home))
     sources = tmp_path / "sources"
     (sources / "1").mkdir(parents=True)
+    # FR-0033: the slot root satisfies the folder gate (empty file is valid).
+    (sources / "1" / ".cogneeignore").write_text("", encoding="utf-8")
     monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(sources))
     monkeypatch.setenv(STRICT_INGEST_PATHS_ENV, "true")
     return sources
@@ -66,6 +68,7 @@ async def test_strict_resolve_denies_named_pem_and_credentials(strict_sources_en
 async def test_strict_directory_walk_still_allows_safe_files(strict_sources_env):
     safe_dir = strict_sources_env / "1" / "docs"
     safe_dir.mkdir()
+    (safe_dir / ".cogneeignore").write_text("", encoding="utf-8")
     (safe_dir / "readme.md").write_text("hello", encoding="utf-8")
     resolved = await resolve_data_directories(str(safe_dir))
     assert any(p.endswith("readme.md") for p in resolved)
@@ -169,10 +172,12 @@ async def test_strict_safe_upload_is_saved():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filename", DENIED_UPLOAD_NAMES)
-async def test_non_strict_denied_upload_still_saved(monkeypatch, filename):
+async def test_non_strict_builtin_denied_upload_refused(monkeypatch, filename):
+    # FR-0033: built-in denies apply outside strict mode too (global stays strict).
     monkeypatch.delenv(STRICT_INGEST_PATHS_ENV)
-    stored = await save_data_item_to_storage(_upload(filename))
-    assert stored
+    with pytest.raises(IngestionError) as exc:
+        await save_data_item_to_storage(_upload(filename))
+    assert exc.value.status_code == 400
 
 
 def test_preflight_rejects_each_refusal_class(strict_sources_env):
@@ -230,10 +235,14 @@ def test_preflight_does_not_read_upload_bytes():
     preflight_strict_ingest(upload)
 
 
-def test_preflight_is_a_noop_outside_strict_mode(monkeypatch):
+def test_preflight_outside_strict_mode_keeps_path_noop_but_denies_builtin(monkeypatch):
+    # FR-0033: path-shape/root checks stay strict-only, but built-in upload
+    # deny and the folder gate apply in every mode.
     monkeypatch.delenv(STRICT_INGEST_PATHS_ENV)
-    preflight_strict_ingest(["/etc/hostname", _upload(".env")])
+    preflight_strict_ingest(["/etc/hostname"])
     preflight_strict_code_repos("/definitely/not/there")
+    with pytest.raises(IngestionError):
+        preflight_strict_ingest([_upload(".env")])
 
 
 @pytest.mark.asyncio

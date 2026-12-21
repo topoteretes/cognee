@@ -67,6 +67,7 @@ async def test_document_rows_are_staged_without_nul_and_their_neighbours_load(st
 async def test_obsidian_note_with_nul_is_staged_without_it(staging, tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
+    (vault / ".cogneeignore").write_text("")  # FR-0033 gate
     (vault / "Note.md").write_bytes(b"alpha\x00beta\n")
     (vault / "Other.md").write_bytes(b"clean note\n")
 

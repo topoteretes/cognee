@@ -45,6 +45,11 @@ class _Provider:
     prefix: str
     source_module: str
     source_name: str
+    # FR-0033: how `.cogneeignore` rules apply to this provider's payloads.
+    # "remote-paths": files are the payload — name/pkg deny at listing.
+    # "attachments-only": records pass through; downloaded attachments are denied by name.
+    # "records-only": no files are downloaded; the FR-0033 folder gate does not apply.
+    ignore_policy: str
     service_builder: Callable[[str], Any] | None = None
     # Maps a failure the source raised to the stats key it counted it under, so the host does
     # not count the same failure a second time (see ``sync_scopes``).
@@ -129,24 +134,28 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="google_drive_files",
         source_module="cognee.tasks.ingestion.connectors.google_drive",
         source_name="google_drive_source",
+        ignore_policy="remote-paths",
         service_builder=_google_service_builder("drive", "v3"),
     ),
     "gmail": _Provider(
         prefix="gmail_messages",
         source_module="cognee.tasks.ingestion.connectors.gmail",
         source_name="gmail_source",
+        ignore_policy="attachments-only",
         service_builder=_google_service_builder("gmail", "v1"),
     ),
     "google_calendar": _Provider(
         prefix="google_calendar_events",
         source_module="cognee.tasks.ingestion.connectors.google_calendar",
         source_name="google_calendar_source",
+        ignore_policy="records-only",
         service_builder=_google_service_builder("calendar", "v3"),
     ),
     "linear": _Provider(
         prefix="linear",
         source_module="cognee.tasks.ingestion.connectors.linear",
         source_name="linear_source",
+        ignore_policy="records-only",
         service_builder=_linear_service,
     ),
     # ``notion_source`` takes the token itself, so there is no service to build.
@@ -154,6 +163,7 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="notion_pages",
         source_module="cognee.tasks.ingestion.connectors.notion",
         source_name="notion_source",
+        ignore_policy="attachments-only",
     ),
     # No service builder: ``onenote_source`` takes the delegated token itself, and the host
     # injects any HTTP client through ``service=`` or ``http_client=``.
@@ -161,17 +171,20 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="onenote",
         source_module="cognee.tasks.ingestion.connectors.onenote",
         source_name="onenote_source",
+        ignore_policy="attachments-only",
     ),
     "apollo": _Provider(
         prefix="apollo",
         source_module="cognee.tasks.ingestion.connectors.apollo",
         source_name="apollo_source",
+        ignore_policy="records-only",
         service_builder=_apollo_service,
     ),
     "asana": _Provider(
         prefix="asana",
         source_module="cognee.tasks.ingestion.connectors.asana",
         source_name="asana_source",
+        ignore_policy="records-only",
         service_builder=_asana_service,
     ),
     # One source per selected folder; the scope is the folder id (``id:...``).
@@ -179,6 +192,7 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="dropbox",
         source_module="cognee.tasks.ingestion.connectors.dropbox",
         source_name="dropbox_source",
+        ignore_policy="remote-paths",
         service_builder=_dropbox_service,
     ),
     # SDK-only: Evernote authorizes with OAuth 1.0a, and the builder takes the resulting token
@@ -187,6 +201,7 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="evernote",
         source_module="cognee.tasks.ingestion.connectors.evernote",
         source_name="evernote_source",
+        ignore_policy="attachments-only",
         service_builder=_evernote_service,
     ),
     # One resource per channel: the scope is the channel id.
@@ -194,12 +209,14 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="slack_channel",
         source_module="cognee.tasks.ingestion.connectors.slack",
         source_name="slack_source",
+        ignore_policy="attachments-only",
         service_builder=_slack_service,
     ),
     "vercel": _Provider(
         prefix="vercel",
         source_module="cognee.tasks.ingestion.connectors.vercel",
         source_name="vercel_source",
+        ignore_policy="records-only",
         service_builder=_vercel_service,
     ),
     # An API key (personal or workspace), sent as ``Authorization: Bearer``: Granola has no
@@ -208,6 +225,7 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="granola",
         source_module="cognee.tasks.ingestion.connectors.granola",
         source_name="granola_source",
+        ignore_policy="records-only",
         service_builder=_granola_service,
     ),
     # A bot token from @BotFather, not an OAuth access token: Telegram has no OAuth for bots,
@@ -216,6 +234,7 @@ _PROVIDERS: dict[str, _Provider] = {
         prefix="telegram",
         source_module="cognee.tasks.ingestion.connectors.telegram",
         source_name="telegram_source",
+        ignore_policy="attachments-only",
         service_builder=_telegram_service,
         classify_error=_telegram_error,
     ),
@@ -227,6 +246,19 @@ def _provider(provider: str) -> _Provider:
         return _PROVIDERS[provider]
     except KeyError:
         raise KeyError(f"Unsupported document provider: {provider!r}") from None
+
+
+def provider_ignore_policy(provider: str) -> str:
+    """FR-0033: the declared `.cogneeignore` policy for a provider (see ``_Provider``)."""
+    return _provider(provider).ignore_policy
+
+
+def attachment_denied(filename: str) -> bool:
+    """FR-0033: built-in + global deny for a downloaded attachment's filename."""
+    from cognee.tasks.ingestion.ignore import check_upload_filename_deny_rules
+
+    denied, _reason, _detail = check_upload_filename_deny_rules(filename, include_global=True)
+    return denied
 
 
 def resource_name(provider: str, credential: Any, scope: str = "") -> str:

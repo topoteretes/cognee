@@ -112,6 +112,9 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
                 "node_modules/, ...) when walking a directory"
             ),
         )
+        from cognee.cli.cogneeignore_cli import add_cogneeignore_flags
+
+        add_cogneeignore_flags(parser)
         parser.add_argument(
             "--documents-only",
             action="store_true",
@@ -249,6 +252,10 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
                 "step will stage files (add) without building graphs (cognify skipped)."
             )
 
+        from cognee.cli.cogneeignore_cli import reconcile_cli_targets
+
+        reconcile_cli_targets(args, [folder], surface="cli-presort")
+
         fmt.echo(f"Presorting '{folder}'...")
 
         async def run_presort():
@@ -334,6 +341,11 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
                 "graphs; run cognify on the datasets once a key is set."
             )
 
+        if report.root_path:
+            from cognee.cli.cogneeignore_cli import reconcile_cli_targets
+
+            reconcile_cli_targets(args, [report.root_path], surface="cli-apply")
+
         fmt.echo(f"Applying presort report for '{report.root_path}'...")
 
         async def run_apply():
@@ -370,6 +382,15 @@ After completion, use `cognee recall` (or `cognee search`) to query the graph.
             if args.allow_root and args.data:
                 # Opted-in folder scans need access to the local file root.
                 self._extend_allowed_roots(args.data)
+
+            if args.data:
+                from cognee.cli.cogneeignore_cli import reconcile_cli_targets
+
+                reconcile_cli_targets(
+                    args,
+                    [str(item) for item in args.data],
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                )
 
             if args.sample_data:
                 if args.data:

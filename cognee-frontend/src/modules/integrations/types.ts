@@ -24,6 +24,8 @@ export interface SetupConnectorCfg {
   name: string;
   cta: string;
   description: string;
+  /** FR-0033 display label mirroring the server provider registry ignore_policy. */
+  ignorePolicy?: "remote-paths" | "attachments-only" | "records-only";
   /** Icon shown in the card badge and the modal header (24px) */
   icon: ReactNode;
   /**
@@ -67,6 +69,8 @@ export interface TeamConnectorCfg {
   key: string;
   name: string;
   description: string;
+  /** FR-0033 display label mirroring the server provider registry ignore_policy. */
+  ignorePolicy?: "remote-paths" | "attachments-only" | "records-only";
   initials: string;
   /**
    * Monochrome glyph filename (no extension) under

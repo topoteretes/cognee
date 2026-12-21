@@ -208,6 +208,7 @@ async def _sync_source(
     cut_scopes = 0
 
     def make_source(folder_id: str, resource_name: str, check_active):
+        meta = credential.provider_metadata or {}
         sources[folder_id] = source = source_factory(
             folder_id=folder_id,
             account_id=str(credential.provider_account_id),
@@ -215,6 +216,8 @@ async def _sync_source(
             token=fresh_token,
             check_active=check_active,
             max_file_size_mb=dropbox_settings.max_file_size_mb,
+            cogneeignore_choice=meta.get("cogneeignore_choice"),
+            custom_cogneeignore_text=meta.get("custom_cogneeignore_text"),
         )
         return source
 

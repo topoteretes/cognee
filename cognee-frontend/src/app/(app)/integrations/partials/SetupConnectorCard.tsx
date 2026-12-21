@@ -85,6 +85,15 @@ export default function SetupConnectorCard({ card, isActive, hasSignal, isConnec
             {card.name}
           </span>
         </div>
+        {card.ignorePolicy && (
+          <span style={{ fontSize: 11, color: "rgba(237,236,234,0.45)" }}>
+            {card.ignorePolicy === "remote-paths"
+              ? "Folder ignore rules (.cogneeignore) applied"
+              : card.ignorePolicy === "attachments-only"
+                ? "Attachments are named, not downloaded"
+                : "Records only — no file gate"}
+          </span>
+        )}
         {hasSignal && (
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             {isConnected ? (

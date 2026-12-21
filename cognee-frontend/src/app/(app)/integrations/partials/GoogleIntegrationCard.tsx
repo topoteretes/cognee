@@ -187,6 +187,7 @@ export default function GoogleIntegrationCard({ provider, connecting, setConnect
         logo={isDrive ? "googledrive" : "gmail"}
         color={isDrive ? "#4285F4" : "#EA4335"}
         status={cardStatus}
+        ignorePolicy={isDrive ? "remote-paths" : "attachments-only"}
         healthText={syncSummary}
         actionLabel={statusError ? "Retry" : connection?.connected ? "Manage" : "Connect"}
         onAction={statusError ? () => void refreshStatus() : openManage}

@@ -1,14 +1,18 @@
-"""Strict-ingest checks that run before anything is written (FR-0019).
+"""Pre-dataset ingest checks that run before anything is written (FR-0019, FR-0033).
 
 With ``COGNEE_STRICT_INGEST_PATHS=true`` a request is validated here, before
 ``remember()``/``add()`` resolve (and so create) the dataset, so a refused
 request leaves no empty dataset behind. Everything in this module is pure: it
-stats paths and matches names, never reads upload bytes and never writes.
+stats paths and matches names, never reads upload bytes and never writes —
+except the FR-0033 reconcile gate, which may create an approved
+``.cogneeignore`` at a folder target.
 
 The checks mirror what the pipeline would do later -- ``resolve_data_directories``
 for strings, ``save_data_item_to_storage`` for uploads -- and reuse their rule
 helpers, so a request cannot pass here and then be refused for a different reason.
-Outside strict mode every function returns without doing anything.
+Since FR-0033, the built-in deny rules (named files, upload filenames) and the
+folder ``.cogneeignore`` gate apply in every mode; strict mode adds the global
+deny layer and the allowed-roots path policy.
 """
 
 from __future__ import annotations
@@ -22,9 +26,13 @@ from cognee.infrastructure.files.utils.local_path_safety import (
     is_strict_ingest_paths_enabled,
     resolve_caller_ingest_path,
 )
-from cognee.modules.ingestion.exceptions import IngestionError
+from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError, IngestionError
 from cognee.tasks.ingestion.data_item import DataItem
-from cognee.tasks.ingestion.ignore import check_upload_filename_deny_rules
+from cognee.tasks.ingestion.ignore import (
+    check_upload_filename_deny_rules,
+    reconcile_cogneeignore,
+    scoped_reconcile_options,
+)
 from cognee.tasks.ingestion.resolve_data_directories import (
     _resolve_existing_local_path,
     refuse_denied_named_file,
@@ -34,29 +42,39 @@ _NOT_LOCAL_SCHEMES = {"s3", "http", "https"}
 
 
 def enforce_upload_filename_policy(filename: Any) -> None:
-    """Strict mode: refuse (400) an upload whose filename a built-in/global rule denies."""
-    if not is_strict_ingest_paths_enabled() or not isinstance(filename, str) or not filename:
+    """Refuse (400) an upload whose filename a built-in (always) / global (strict) rule denies."""
+    if not isinstance(filename, str) or not filename:
         return
-    denied, reason, detail = check_upload_filename_deny_rules(filename)
+    denied, reason, detail = check_upload_filename_deny_rules(
+        filename, include_global=is_strict_ingest_paths_enabled()
+    )
     if denied:
-        raise IngestionError(
-            message=f"Uploaded file is denied by ingest rules ({reason}: {detail}).",
-            status_code=400,
+        raise CogneeIgnoreRequiredError(
+            f"Uploaded file is denied by ingest rules ({reason}: {detail}).",
+            code="cogneeignore_denied",
+            root=filename,
+            remediation="Remove the file from the upload, or rename it so it no "
+            "longer matches a built-in deny pattern.",
         )
 
 
-def _preflight_string(item: str) -> None:
+def _preflight_string(item: str, strict: bool) -> None:
     if "\n" in item or "\r" in item:
         return  # multi-line text is never a path
     if urlparse(item).scheme in _NOT_LOCAL_SCHEMES:
         return  # web pages, git URLs and S3 keys are not local paths
     local_path = _resolve_existing_local_path(item)  # 400 outside roots / managed roots
     if local_path is not None and local_path.is_dir():
+        # FR-0033 gate runs here too, so a refusal leaves no dataset behind.
+        choice, custom_text = scoped_reconcile_options()
+        reconcile_cogneeignore(
+            local_path, choice=choice, custom_text=custom_text, surface="preflight"
+        )
         return  # directory walks filter their own files
     if local_path is not None and local_path.is_file():
         refuse_denied_named_file(local_path)
         return
-    if is_path_shaped_ingest_input(item):
+    if strict and is_path_shaped_ingest_input(item):
         raise IngestionError(
             message=(
                 "Path-shaped input is outside allowed ingest roots, missing, "
@@ -67,14 +85,14 @@ def _preflight_string(item: str) -> None:
 
 
 def preflight_strict_ingest(data: Any) -> None:
-    """Refuse the whole request (400) if any item would be refused by strict ingest.
+    """Refuse the whole request (400) if any item would be refused by ingest rules.
 
     Items are inspected like the saver would: uploads by filename, strings as
     local paths. Other objects (streams without a filename, DLT sources, ...) are
-    left to the pipeline.
+    left to the pipeline. Built-in denies and the FR-0033 folder gate apply in
+    every mode; strict mode adds global denies and allowed-roots checks.
     """
-    if not is_strict_ingest_paths_enabled():
-        return
+    strict = is_strict_ingest_paths_enabled()
     for item in data if isinstance(data, list) else [data]:
         if isinstance(item, DataItem):
             if item.literal_text:
@@ -83,7 +101,7 @@ def preflight_strict_ingest(data: Any) -> None:
         elif hasattr(item, "file"):
             enforce_upload_filename_policy(getattr(item, "filename", None))
         elif isinstance(item, str):
-            _preflight_string(item)
+            _preflight_string(item, strict)
 
 
 def preflight_strict_code_repos(repo_specs: Any) -> None:

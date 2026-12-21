@@ -9,6 +9,7 @@ import type { BrainUploadStage } from "@/modules/ingestion/useBrainUpload";
 import type { UploadProgress } from "@/modules/ingestion/uploadProgress";
 import { MAX_RENDERED_ROWS } from "@/modules/datasets/maxRenderedRows";
 import type { DatasetProcessing } from "@/modules/datasets/useDatasetProcessing";
+import { localFolderApi } from "@/modules/integrations/localFolderApi";
 import UploadProgressBar from "./UploadProgressBar";
 import ScrollLoader from "./ScrollLoader";
 import ProcessingSummary from "./ProcessingSummary";
@@ -134,6 +135,14 @@ export default function DocumentsPanel<T extends DocRow>({
                   <button onClick={onShare} className="hover:bg-white/10 cursor-pointer" style={{ background: "rgba(255,255,255,0.06)", color: "#EDECEA", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 500, cursor: "pointer" }}>Share</button>
                 )}
                 <button onClick={() => fileInputRef.current?.click()} className="hover:bg-[#5A0ED6] cursor-pointer" style={{ background: "#6510F4", color: "#fff", border: "none", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 500, cursor: "pointer" }}>Add files</button>
+                <button
+                  onClick={() => void localFolderApi.downloadCogneeignoreTemplate().catch(() => undefined)}
+                  title="Download cogneeignore.zip — unzip it in a folder you plan to ingest so it contains .cogneeignore there"
+                  className="hover:bg-white/10 cursor-pointer"
+                  style={{ background: "rgba(255,255,255,0.06)", color: "#EDECEA", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 500, cursor: "pointer" }}
+                >
+                  .cogneeignore template
+                </button>
                 <button onClick={onPaste} className="hover:bg-[#5A0ED6] cursor-pointer" style={{ background: "#6510F4", color: "#fff", border: "none", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 500, cursor: "pointer" }}>Paste text</button>
               </div>
             </>

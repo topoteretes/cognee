@@ -177,3 +177,18 @@ applied counts `{}` — while the tile read "Synced" from *planned* counts.
 3. Batch is a tray of singles: convenience without weakening per-source gates.
 4. Detection before creation: the common path (already ingested) is one scope
    click, not a form.
+
+## Revision 2026-12-19 (FR-0033): required `.cogneeignore` at the source root
+
+Folder-source creation now reconciles `<root>/.cogneeignore` before the source
+exists (after overlap checks, before insert): present proceeds untouched;
+missing requires the recorded choice (standard template or custom content,
+chosen in the wizard's ".cogneeignore at the folder root" select) installed
+atomically at the target root; no choice blocks creation with
+`cogneeignore_missing` and creates no source. Preview/sync runs re-check
+presence before listing: a deleted file closes the run `blocked`
+(`cogneeignore_missing`, members unchanged) and the tile offers **Restore
+.cogneeignore**, which rewrites the recorded approved template/custom content.
+Preview generation is gated on the same check, so drift counts never appear
+for a root that would be refused. Browse marks ignored folders using the
+candidate folder's own rules. See `docs/guides-this-custom-fork/cogneeignore.md`.

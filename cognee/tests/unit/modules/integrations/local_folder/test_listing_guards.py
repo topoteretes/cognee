@@ -144,6 +144,7 @@ def test_guard_scheduled_forget_all_but_manual_allowed(tmp_path):
 
     root = tmp_path / "root"
     root.mkdir()
+    (root / ".cogneeignore").write_text("", encoding="utf-8")  # FR-0033 gate
     (root / "keep.txt").write_text("x")
     rows = [ClassifiedFile("a.md", CLASS_MISSING, "forget", data_id="id-a")]
     credential = _credential({"requires_preview": False})

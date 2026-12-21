@@ -56,6 +56,7 @@ def cloned(monkeypatch, tmp_path):
         seen.branches.append(branch)
         clone = tmp_path / "clone"
         clone.mkdir(exist_ok=True)
+        (clone / ".cogneeignore").write_text("")  # FR-0033 gate (fake clone is a local target)
         return clone
 
     async def fake_resolve_code_repository(directory, **kwargs):
@@ -248,6 +249,7 @@ async def test_tenants_naming_one_url_clone_into_separate_directories(
         clones_dirs.append(clones_dir)
         clone = tmp_path / "clone"
         clone.mkdir(exist_ok=True)
+        (clone / ".cogneeignore").write_text("")  # FR-0033 gate (fake clone is a local target)
         return clone
 
     async def fake_resolve_code_repository(directory, **kwargs):

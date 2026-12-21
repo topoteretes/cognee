@@ -20,6 +20,7 @@ from cognee.tasks.code_graph.code_repo import (
 
 
 def _make_repo(tmp_path):
+    (tmp_path / ".cogneeignore").write_text("")  # FR-0033 gate
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "sample"\n')
     (tmp_path / "app.py").write_text("def main():\n    pass\n")
     (tmp_path / "lib").mkdir()
@@ -63,6 +64,7 @@ def test_partition_buckets(tmp_path):
     # Dotfiles (secrets), caches, and binaries are never ingested — so one
     # .pyc can no longer abort a directory add.
     assert skipped_names == {
+        ".cogneeignore",  # FR-0033 gate file (seeded by _make_repo)
         ".env",
         "__pycache__/app.cpython-311.pyc",
         "model.bin",
@@ -145,6 +147,7 @@ async def test_directory_with_project_resolves_to_repo_item_plus_documents(tmp_p
 async def test_directory_without_project_still_flattens(tmp_path):
     from cognee.tasks.ingestion.resolve_data_directories import resolve_data_directories
 
+    (tmp_path / ".cogneeignore").write_text("")  # FR-0033 gate
     (tmp_path / "a.md").write_text("# a")
     (tmp_path / "b.txt").write_text("b")
 
