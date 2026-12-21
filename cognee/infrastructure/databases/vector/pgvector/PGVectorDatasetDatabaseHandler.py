@@ -6,6 +6,7 @@ from cognee.infrastructure.databases.dataset_database_handler import DatasetData
 from cognee.infrastructure.databases.postgres import (
     create_pg_database_if_not_exists,
     drop_pg_database_if_exists,
+    lock_provisioning,
 )
 from cognee.infrastructure.databases.vector import get_vectordb_config
 from cognee.infrastructure.databases.vector.create_vector_engine import (
@@ -51,6 +52,9 @@ class PGVectorDatasetDatabaseHandler(DatasetDatabaseHandlerInterface):
             vector_dataset_database_handler="pgvector",
         )
         async with new_vector_engine.engine.begin() as connection:
+            # IF NOT EXISTS is not race-free: two first uses of a dataset (a recall
+            # racing an add) collide on pg_extension's unique index unless serialized.
+            await lock_provisioning(connection, vector_db_name)
             await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
 
         return {
