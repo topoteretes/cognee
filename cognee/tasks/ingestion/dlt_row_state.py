@@ -33,6 +33,7 @@ from cognee.modules.data.methods.get_existing_data_ids import id_batches
 from cognee.shared.logging_utils import get_logger
 
 from .dlt_row_data import DltRowData
+from .exceptions.exceptions import InvalidDLTArgumentError
 from .ingest_dlt_source import (
     _DETECTION_HASH_COLUMN,
     _FK_TARGET_KEY_PREFIX,
@@ -180,6 +181,9 @@ class StoredManifest:
     settings: dict
     raw_data_location: str | None = None
     system_metadata: dict | None = None
+    # Whether a manifest is stored for the source at all: it is, with no ``content_hash``,
+    # when the source has to be built whole.
+    exists: bool = False
 
 
 # Set in a stored manifest's ``system_metadata`` by cognify when the graph does not hold
@@ -575,6 +579,14 @@ class RowState:
         )
         return [AppliedRow(table_name, row_key, node_id) for row_key, node_id in result]
 
+    async def applied_count(self, table_name: str) -> int:
+        """How many rows of a table are applied."""
+        result = await self.conn.execute(
+            text(f"SELECT COUNT(*) FROM {self.rows} WHERE source_name = :s AND table_name = :t"),
+            {**self._source, "t": table_name},
+        )
+        return result.scalar_one()
+
     async def applied(self, table_name: str, row_keys: list[str]) -> dict[str, str]:
         """The node id applied for each of these keys of a table that has one."""
         found: dict[str, str] = {}
@@ -591,7 +603,10 @@ class RowState:
 
 
 async def read_source_changes(
-    staged: StagedSource, stored: StoredManifest, primary_key: str | None
+    staged: StagedSource,
+    stored: StoredManifest,
+    primary_key: str | None,
+    emptied: frozenset[str] = frozenset(),
 ) -> tuple[list[DltRowData], SourceChanges] | None:
     """Read a staged table source through its row state.
 
@@ -599,6 +614,12 @@ async def read_source_changes(
     manifest when the row records continue it, else the whole source, with the records
     started over. None when the records cannot describe the source, because two staged
     rows of a table share a key: its rows are then read as they are without them.
+
+    ``emptied`` are the staged tables cognee emptied after an earlier ``replace`` load,
+    on a load that is not one (``DltRows.emptied_tables``): they hold what arrived since,
+    not the tables. An applied row that is not staged in one of them is therefore not
+    gone, and such a load cannot stand for the whole source when the records have to be
+    started over.
 
     Called under the staging locks of the load, before its staged rows are emptied.
     """
@@ -657,6 +678,16 @@ async def read_source_changes(
             await state.promote()
 
         if not state.continues(stored, emission):
+            if emptied and stored.exists:
+                raise InvalidDLTArgumentError(
+                    message=(
+                        f"DLT source '{stored.source_name}' has to be read whole (its output "
+                        "settings or tables changed, or its last sync was not applied), and "
+                        f"its staged table(s) {sorted(emptied)} hold only what arrived since "
+                        "an earlier load with write_disposition='replace'. Load the source "
+                        "with write_disposition='replace' instead."
+                    )
+                )
             await state.reset()
             rows: list[DltRowData] = []
             for table_name, table_info in staged.schema.items():
@@ -703,7 +734,14 @@ async def read_source_changes(
             applied = await state.applied(table_name, list(changed[table_name]))
             for row_key, node_id in applied.items():
                 changes.replaces.setdefault((table_name, row_key), set()).add(node_id)
-            changes.removed.extend(await state.removed_rows(table_name, keys[table_name]))
+            if table_name in emptied:
+                # What is staged is what arrived since: the applied rows that are not
+                # staged stand, and the table is them and the rows that are new.
+                tables[table_name]["row_count"] = (
+                    await state.applied_count(table_name) + len(found) - len(applied)
+                )
+            else:
+                changes.removed.extend(await state.removed_rows(table_name, keys[table_name]))
         if carries_waiting:
             for waiting in await state.waiting_nodes():
                 if waiting.row_key in changed.get(waiting.table_name, {}):

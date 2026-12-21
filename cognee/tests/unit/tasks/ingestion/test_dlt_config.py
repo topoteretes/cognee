@@ -75,7 +75,7 @@ def test_option_names_are_the_model_fields():
         "max_rows_per_table",
         "column_value_columns",
         "temporal_columns",
-        "row_text_columns",
+        "forget_empty_source",
     }
 
 
@@ -85,30 +85,3 @@ def test_every_column_becomes_value_nodes_by_default(monkeypatch):
 
     monkeypatch.delenv("DLT_COLUMN_VALUE_COLUMNS", raising=False)
     assert IngestionConfig().dlt_column_value_columns == {"*": ["*"]}
-
-
-def test_a_rows_text_holds_the_selected_columns_and_none_means_no_text():
-    from cognee.tasks.ingestion.dlt_row_data import DltRowData
-    from cognee.tasks.ingestion.resolve_dlt_sources import _build_schema_context_text
-
-    row = DltRowData(
-        table_name="tickets",
-        primary_key_columns=["id"],
-        primary_key_value="1",
-        row_data={"id": "1", "subject": "Refund", "status": "open"},
-        content_hash="h",
-        schema_info=[],
-        schema_hash="s",
-        foreign_keys=[],
-        dlt_db_name="db",
-        dataset_name="ds",
-    )
-
-    everything = "Table: tickets\nRow Data:\n  id: 1\n  subject: Refund\n  status: open"
-    assert _build_schema_context_text(row, {"*": ["*"]}) == everything
-    assert _build_schema_context_text(row, {"tickets": ["subject"]}) == (
-        "Table: tickets\nRow Data:\n  subject: Refund"
-    )
-    # A table named in the selection gets exactly its list; the wildcard is for the others.
-    assert _build_schema_context_text(row, {"tickets": [], "*": ["*"]}) == ""
-    assert _build_schema_context_text(row, {}) == ""
