@@ -17,6 +17,7 @@ from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.users.methods import get_default_user
 from cognee.tasks.ingestion.connectors import list_onenote_notebooks, onenote, onenote_source
+from cognee.tests.integration.tasks.connectors.waiting_revisions import waiting_revisions
 from cognee.tests.unit.tasks.connectors.fake_onenote import Graph
 
 DATASET = "onenote_integration_test"
@@ -107,9 +108,11 @@ async def test_an_edit_replaces_only_that_pages_document(clean_environment):
     await _sync(graph)
     after = await _documents()
 
-    assert after["p1"].id != before["p1"]
-    assert "Edited body" in _stored_text(after["p1"])
-    assert after["p2"].id == before["p2"]
+    # The page keeps its document, which waits for the revision with the edited body.
+    assert {k: d.id for k, d in after.items()} == before
+    waiting = await waiting_revisions(DATASET)
+    assert set(waiting) == {before["p1"]}
+    assert "Edited body" in waiting[before["p1"]].data
 
 
 @pytest.mark.asyncio
