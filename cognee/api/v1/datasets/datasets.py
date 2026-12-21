@@ -525,7 +525,8 @@ class datasets:
         ``file`` keeps the lessons with a stamp on that file and ``limit`` returns at
         most that many. ``checkout`` is the folder of the project's checkout on this
         machine: when enola can read it, each lesson of the project says whether the
-        code it names changed. Requires read access and always runs locally; a
+        code it names changed, and a lesson that repeats the checkout's instruction
+        files word for word is left out. Requires read access and always runs locally; a
         dataset that does not exist or that the user may not read raises
         ``PermissionDeniedError``. The answer is described on
         ``cognee.modules.session_distillation.lessons.read_lessons``.

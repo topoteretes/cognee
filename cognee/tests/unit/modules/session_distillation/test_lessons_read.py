@@ -393,6 +393,41 @@ async def test_no_stamp_status_when_enola_cannot_read_the_checkout(monkeypatch):
     assert answer["stamps_checked"] is False and "stamps" not in answer["lessons"][0]
 
 
+# Three passages of this repository's AGENTS.md that one measured session got as
+# lessons "from an earlier session", as the file wraps them.
+AGENTS_MD = """# Repository guidance
+
+This file provides shared project instructions for coding agents. `CLAUDE.md` imports it.
+Update this file when a rule applies across the repository. Put feature behavior,
+configuration tables, debugging notes, and worked examples in the relevant topic docs or
+source docstrings. Link to references an agent should consult for specific tasks.
+
+**Methodology**: surgical changes only; evidence-based debugging (minimal, targeted
+logging); fix root causes, not symptoms. Debug like a detective: form the theory of the
+crime, collect evidence, and change code only once the evidence proves it.
+
+- [`cognee_db_workers/`](cognee_db_workers/) contains subprocess workers for the embedded
+  graph and vector engines.
+"""
+RESTATED = (
+    (
+        "This file provides shared project instructions for coding agents. `CLAUDE.md` imports "
+        "it. Update this file when a rule applies across the repository. Put feature behavior, "
+        "configuration tables, debugging notes, and worked examples in the relevant topic docs "
+        "or source docstrings. Link to references an agent should consult for specific tasks."
+    ),
+    (
+        "**Methodology**: surgical changes only; evidence-based debugging (minimal, targeted "
+        "logging); fix root causes, not symptoms. Debug like a detective: form the theory of "
+        "the crime, collect evidence, and change code only once the evidence proves it."
+    ),
+    (
+        "[`cognee_db_workers/`](cognee_db_workers/) contains subprocess workers for the "
+        "embedded graph and vector engines."
+    ),
+)
+
+
 @pytest.fixture
 def no_enola(monkeypatch):
     """The real check of the checkout runs; reaching enola at all fails the test."""
@@ -528,3 +563,77 @@ async def test_each_named_lesson_gets_one_more_use_and_unknown_ids_are_reported(
         "unknown": [str(document.id), str(missing)],
     }
     assert used.system_metadata["use_count"] == 3 and fresh.system_metadata["use_count"] == 1
+
+
+# -- Lessons that restate the checkout's instruction files ---------------------------
+
+
+def _instruction_checkout(monkeypatch, tmp_path):
+    """A checkout the server may read whose ``CLAUDE.md`` imports ``AGENTS_MD``."""
+    (tmp_path / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text(AGENTS_MD, encoding="utf-8")
+    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", True)
+    monkeypatch.delenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, raising=False)
+    return str(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_a_lesson_that_restates_the_instruction_files_is_left_out_before_the_limit(
+    monkeypatch, tmp_path, no_enola
+):
+    """A run without a checkout stores such a lesson unjudged. The agent has the file
+    as its instructions, so the request's limit is filled with the other lessons."""
+    restated = [_lesson(statement, use_count=9) for statement in RESTATED]
+    learned = [_lesson(f"Use {name}.", use_count=count) for name, count in (("A", 3), ("B", 2))]
+    reworded = _lesson("Make surgical changes only and fix root causes.", use_count=1)
+    _patch_rows(monkeypatch, [*restated, *learned, reworded])
+    checkout = _instruction_checkout(monkeypatch, tmp_path)
+
+    answer = await read_lessons(DATASET, PROJECT, checkout=checkout, limit=3)
+
+    assert [lesson["statement"] for lesson in answer["lessons"]] == [
+        "Use A.",
+        "Use B.",
+        "Make surgical changes only and fix root causes.",
+    ]
+    assert answer["total_lessons"] == 3
+    # enola was not needed, and the lessons were never judged.
+    assert answer["stamps_checked"] is True
+    assert {lesson["gate_status"] for lesson in answer["lessons"]} == {GATE_UNJUDGED}
+
+
+@pytest.mark.asyncio
+async def test_restated_lessons_are_left_out_of_a_query_too(monkeypatch, tmp_path, no_enola):
+    restated = _lesson(RESTATED[2])
+    learned = _lesson("Use A.")
+    _patch_rows(monkeypatch, [restated, learned])
+
+    async def fake_distances(dataset, query):
+        return {str(restated.id): 0.1, str(learned.id): 0.4}
+
+    monkeypatch.setattr(lessons, "lesson_distances", fake_distances)
+    checkout = _instruction_checkout(monkeypatch, tmp_path)
+
+    answer = await read_lessons(
+        DATASET, PROJECT, query="db workers", projects="own", checkout=checkout, limit=1
+    )
+
+    assert [lesson["statement"] for lesson in answer["lessons"]] == ["Use A."]
+    assert answer["total_lessons"] == 1
+
+
+@pytest.mark.asyncio
+async def test_restated_lessons_stay_when_the_server_has_no_instruction_text_or_all_is_asked(
+    monkeypatch, tmp_path, no_enola
+):
+    """Without a checkout the server may read it has nothing to compare with, and
+    ``include_failed`` asks for every lesson the server would leave out."""
+    _patch_rows(monkeypatch, [_lesson(RESTATED[2]), _lesson("Use A.")])
+    checkout = _instruction_checkout(monkeypatch, tmp_path)
+
+    assert (await read_lessons(DATASET, PROJECT))["total_lessons"] == 2
+    assert (await read_lessons(DATASET, PROJECT, checkout=checkout, include_failed=True))[
+        "total_lessons"
+    ] == 2
+    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", False)
+    assert (await read_lessons(DATASET, PROJECT, checkout=checkout))["total_lessons"] == 2

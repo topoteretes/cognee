@@ -26,11 +26,13 @@ from cognee.modules.session_distillation.lesson_gate import (
     build_markdown_index,
     copy_window_score,
     has_long_quote,
+    instruction_texts,
     is_copied,
     is_one_sentence,
     judge_statement,
     named_things,
     project_words,
+    restates_instructions,
     starts_with_label,
 )
 
@@ -489,3 +491,69 @@ async def test_a_recorded_path_opens_the_gate_where_caller_paths_are_refused(mon
 
     assert await lesson_gate.open_gate(str(tmp_path)) is None
     assert (await lesson_gate.open_gate(str(tmp_path), recorded=True)).root == tmp_path.resolve()
+
+
+# -- The instruction files of a checkout -----------------------------------------------
+
+
+def test_instruction_texts_are_the_agent_files_of_the_root_and_what_they_import(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "CLAUDE.md").write_text(
+        "@AGENTS.md\n\nRead @docs/rules.md first, not `@docs/spans.md`.\n"
+        "```\n@docs/blocks.md\n```\n@../outside.md @docs/missing.md\n",
+        encoding="utf-8",
+    )
+    (repo / "AGENTS.md").write_text("Keep  names in\n`snake_case`.\n", encoding="utf-8")
+    (repo / "docs" / "rules.md").write_text("Run `ruff` first. @more.md\n", encoding="utf-8")
+    (repo / "docs" / "more.md").write_text("Sign off every commit.\n", encoding="utf-8")
+    (repo / "docs" / "spans.md").write_text("Never read.\n", encoding="utf-8")
+    (repo / "docs" / "blocks.md").write_text("Never read either.\n", encoding="utf-8")
+    (repo / "README.md").write_text("A README is no instruction file.\n", encoding="utf-8")
+    (tmp_path / "outside.md").write_text("Outside the checkout.\n", encoding="utf-8")
+    (repo / "CLAUDE.local.md").symlink_to(tmp_path / "outside.md")
+
+    texts = instruction_texts(repo)
+
+    assert sorted(texts) == [
+        (
+            "@AGENTS.md Read @docs/rules.md first, not `@docs/spans.md`. "
+            "``` @docs/blocks.md ``` @../outside.md @docs/missing.md"
+        ),
+        "Keep names in `snake_case`.",
+        "Run `ruff` first. @more.md",
+        "Sign off every commit.",
+    ]
+
+
+def test_a_statement_restates_the_instructions_only_word_for_word():
+    texts = ["# Rules Keep names in `snake_case`. Sign off every commit."]
+
+    assert restates_instructions("Keep names in `snake_case`.", texts)
+    assert restates_instructions(" Keep names\n in  `snake_case`. Sign off every commit.", texts)
+    assert not restates_instructions("Keep the names in `snake_case`.", texts)
+    assert not restates_instructions("  ", texts)
+    assert not restates_instructions("Keep names in `snake_case`.", [])
+
+
+@pytest.mark.asyncio
+async def test_the_gate_fails_the_passages_of_an_instruction_file_a_session_restated(monkeypatch):
+    """With a checkout, none of the three measured passages is stored: two are not one
+    sentence and the third is a copy. They are stored only on a run without a gate."""
+    from cognee.tests.unit.modules.session_distillation.test_lessons_read import (
+        AGENTS_MD,
+        RESTATED,
+    )
+
+    gate = _gate(monkeypatch, markdown={"AGENTS.md": AGENTS_MD})
+
+    reasons = [
+        (await gate.check_statement(statement, has_source=True)).reason for statement in RESTATED
+    ]
+
+    assert reasons == [
+        REASON_NOT_ONE_SENTENCE,
+        REASON_NOT_ONE_SENTENCE,
+        REASON_COPIED_FROM_MARKDOWN,
+    ]
+    assert all(is_copied(statement, gate.markdown_index) for statement in RESTATED)

@@ -14,6 +14,7 @@ and ``increase_use_counts`` adds one under a row lock, so two increases at the s
 moment are both kept.
 """
 
+import asyncio
 from typing import Literal, get_args
 from uuid import UUID
 
@@ -27,7 +28,7 @@ from cognee.shared.async_utils import gather_with_concurrency_limit
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.code_graph import enola_serve
 
-from .lesson_gate import GATE_FAILED, GATE_UNJUDGED
+from .lesson_gate import GATE_FAILED, GATE_UNJUDGED, instruction_texts, restates_instructions
 from .lesson_stamps import lesson_status, stamp_statuses
 from .lesson_store import (
     LESSON_TYPE_HEADER,
@@ -138,6 +139,26 @@ async def _checked_stamps(checkout: str | None, rows: list) -> dict[UUID, list[d
     }
 
 
+async def _instruction_texts(checkout: str | None) -> list[str]:
+    """The instruction texts of the caller's checkout; none when there is no checkout
+    or the server may not read it. enola is not needed for them."""
+    if not checkout:
+        return []
+    try:
+        root = enola_serve.resolve_checkout_path(checkout)
+    except enola_serve.EnolaUnavailableError:
+        return []
+    return await asyncio.to_thread(instruction_texts, root)
+
+
+async def _read_statements(rows: list) -> dict[UUID, str]:
+    """The statement of each row by lesson id, ``LESSON_READ_CONCURRENCY`` files at a time."""
+    statements = await gather_with_concurrency_limit(
+        [lambda row=row: read_statement(row) for row in rows], LESSON_READ_CONCURRENCY
+    )
+    return {row.id: statement for row, statement in zip(rows, statements, strict=True)}
+
+
 async def read_lessons(
     dataset,
     project: list[str],
@@ -237,17 +258,24 @@ async def read_lessons(
                 if distances.get(str(row.id)) is not None and distances[str(row.id)] <= max_distance
             ]
         rows.sort(key=lambda row: distances.get(str(row.id), float("inf")))
+    # Before the limit, so that the limit is filled with lessons the agent does not
+    # have. It needs the statement of every lesson left, not only of the first ``limit``.
+    statements: dict[UUID, str] = {}
+    instructions = [] if include_failed else await _instruction_texts(checkout)
+    if instructions:
+        statements = await _read_statements(rows)
+        rows = [row for row in rows if not restates_instructions(statements[row.id], instructions)]
     total_lessons = len(rows)
     if limit is not None:
         rows = rows[:limit]
 
     checked = await _checked_stamps(checkout, [row for row in rows if row.id in in_project])
-    statements = await gather_with_concurrency_limit(
-        [lambda row=row: read_statement(row) for row in rows], LESSON_READ_CONCURRENCY
-    )
+    if not instructions:
+        statements = await _read_statements(rows)
 
     lessons = []
-    for row, statement in zip(rows, statements, strict=True):
+    for row in rows:
+        statement = statements[row.id]
         metadata = row.system_metadata
         lesson = {
             "data_id": str(row.id),
