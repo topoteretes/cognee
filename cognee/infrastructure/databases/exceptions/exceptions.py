@@ -137,6 +137,23 @@ class EmbeddingException(CogneeConfigurationError):
         super().__init__(message, name, status_code)
 
 
+class EmbeddingTimeoutError(EmbeddingException):
+    """The embedding provider did not answer before the request deadline.
+
+    This is not a configuration rejection: the settings may be correct and the
+    request may succeed when retried, but the provider was too slow. Reporting
+    it as 504 lets a caller distinguish it from a 422 (bad endpoint, model or
+    input) and back off or raise the deadline instead of changing settings.
+    """
+
+    def __init__(
+        self,
+        message: str = "Embedding request timed out.",
+        name: str = "EmbeddingTimeoutError",
+    ):
+        super().__init__(message, name, status.HTTP_504_GATEWAY_TIMEOUT)
+
+
 class EmbeddingContextWindowTooSmallError(EmbeddingException):
     """Raised when over-length embedding input cannot be split any further."""
 
