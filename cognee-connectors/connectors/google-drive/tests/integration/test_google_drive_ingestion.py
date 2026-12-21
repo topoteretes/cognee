@@ -305,9 +305,10 @@ async def test_incremental_resync_and_deletion_propagate(clean_environment, monk
     # fileB was removed from Drive -> forgotten via orphan_cleanup.
     assert "fileB" not in final_by_file
 
-    # fileA's content changed -> new content-hash-based data_id (old version
-    # gone, new version present) — existing dlt versioning behavior.
-    assert final_by_file["fileA"].id != initial_ids_by_file["fileA"]
+    # fileA's content changed -> the same document, which waits for its new revision
+    # (the next cognify builds it).
+    assert final_by_file["fileA"].id == initial_ids_by_file["fileA"]
+    assert final_by_file["fileA"].system_metadata["pending_revision"]
 
     # fileC was untouched -> same data_id, not re-created.
     assert final_by_file["fileC"].id == initial_ids_by_file["fileC"]
