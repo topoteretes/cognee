@@ -116,10 +116,11 @@ async def test_emit_stamps_writes_and_skips_ledger_on_graph_provenance(monkeypat
         "source_ref_key": source_key,
         "pipeline_run_id": "run-id",
     }
-    written = {
-        call.kwargs["source_ref_key"]: {edge[2] for edge in call.args[0]}
-        for call in graph.add_edges.await_args_list
-    }
+    written: dict[str, set] = {}
+    for call in graph.add_edges.await_args_list:
+        written.setdefault(call.kwargs["source_ref_key"], set()).update(
+            edge[2] for edge in call.args[0]
+        )
     assert all(
         call.kwargs["pipeline_run_id"] == "run-id" for call in graph.add_edges.await_args_list
     )
@@ -144,11 +145,49 @@ async def test_emit_writes_every_edge_in_one_call_where_the_graph_takes_an_owner
 
     await emit_dlt_schema_graph(_tables(), records, _ctx())
 
-    graph.add_edges.assert_awaited_once()
-    owners = graph.add_edges.await_args.kwargs["source_ref_key"]
-    by_relationship = {edge[2]: owner for edge, owner in owners.items()}
+    # Two writes: every edge but a row's edge to its table, then those.
+    assert graph.add_edges.await_count == 2
+    by_relationship = {
+        edge[2]: owner
+        for call in graph.add_edges.await_args_list
+        for edge, owner in call.kwargs["source_ref_key"].items()
+    }
     assert by_relationship["is_row_of"] == by_relationship["status"] == row_key
     assert by_relationship["has_value"] == source_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_row_source_refs", [False, True])
+async def test_a_rows_edge_to_its_table_is_written_after_every_other_edge(
+    monkeypatch, per_row_source_refs
+):
+    """It is what tells a later run the row was written whole, so a run that stops
+    before it leaves the row to be written again."""
+    graph = SimpleNamespace(
+        add_nodes=AsyncMock(),
+        add_edges=AsyncMock(),
+        supports_per_row_source_refs=per_row_source_refs,
+    )
+    source_key = make_source_ref_key(uuid4(), uuid4())
+    _wire(monkeypatch, graph, {"source_ref_key": source_key, "pipeline_run_id": "run-id"})
+
+    await emit_dlt_schema_graph(_tables(), _row_records(), _ctx())
+
+    writes = [{edge[2] for edge in call.args[0]} for call in graph.add_edges.await_args_list]
+    assert writes[-1] == {"is_row_of"}
+    assert not any("is_row_of" in names for names in writes[:-1])
+    assert {"references_customers", "status", "has_value"} <= set().union(*writes[:-1])
+
+
+@pytest.mark.asyncio
+async def test_a_graph_that_keeps_no_ownership_takes_every_edge_in_one_write(monkeypatch):
+    graph = SimpleNamespace(add_nodes=AsyncMock(), add_edges=AsyncMock())
+    _wire(monkeypatch, graph, {"source_ref_key": None, "pipeline_run_id": None})
+
+    await emit_dlt_schema_graph(_tables(), _row_records(), _ctx())
+
+    graph.add_edges.assert_awaited_once()
+    assert "is_row_of" in {edge[2] for edge in graph.add_edges.await_args.args[0]}
 
 
 @pytest.mark.asyncio

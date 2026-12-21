@@ -298,17 +298,60 @@ async def test_another_selection_of_cells_replaces_the_rows_it_changes(embedded,
     before = await _rows()
     embedded.clear()
 
+    # No cell of an order is a value node any more; a customer's are as they were.
     # PostgreSQL staging names a table with its dataset, and a selection names it as staged.
-    await source.sync(
-        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]}
-    )
+    await source.sync(column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]})
 
     assert await _rows() == before
     assert sorted(_row_texts(embedded)) == [
-        "Table: orders\nRow Data:\n  status: closed",
-        "Table: orders\nRow Data:\n  status: open",
-        "Table: orders\nRow Data:\n  status: open",
+        "Table: orders\nRow Data:\n  id: 10\n  customer_id: 1\n  status: open",
+        "Table: orders\nRow Data:\n  id: 11\n  customer_id: 1\n  status: closed",
+        "Table: orders\nRow Data:\n  id: 12\n  customer_id: 2\n  status: open",
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_source_added_under_other_node_sets_moves_every_row(embedded, tmp_path):
+    """One row changed and the source was added under another node set: the rows that
+    did not change stayed in the old one, so a search of either set saw part of it."""
+    source = Source(tmp_path / "shop.db")
+    await source.sync(node_set=["sales"])
+    embedded.clear()
+
+    source.run("UPDATE orders SET status = 'closed' WHERE id = 10")
+    await source.sync(node_set=["finance"])
+
+    assert len(_row_texts(embedded)) == 5, "every row is written under the new node set"
+    nodes, _ = await _graph()
+    sets = [str(props.get("belongs_to_set")) for _, props in nodes if props.get("type") == "DltRow"]
+    assert len(sets) == 5
+    assert all("finance" in names and "sales" not in names for names in sets)
+
+
+async def _instants() -> set[str]:
+    nodes, _ = await _graph()
+    return {props["timestamp_str"] for _, props in nodes if props.get("type") == "Timestamp"}
+
+
+@pytest.mark.asyncio
+async def test_a_removed_row_goes_with_the_instant_only_it_held(embedded, tmp_path):
+    """A time node is the source's, like a value node: it was left behind, with its edge
+    from the column, when the last row that stated it was removed."""
+    source = Source(
+        tmp_path / "shop.db",
+        SHOP
+        + "CREATE TABLE visits (id INTEGER PRIMARY KEY, day TEXT);"
+        + "INSERT INTO visits VALUES (1, '2024-03-01'), (2, '2024-03-01'), (3, '2024-06-20');",
+    )
+    await source.sync()
+    assert {"2024-03-01", "2024-06-20"} <= await _instants()
+
+    source.run("DELETE FROM visits WHERE id IN (2, 3)")
+    await source.sync()
+
+    instants = await _instants()
+    assert "2024-06-20" not in instants, "no row states it any more"
+    assert "2024-03-01" in instants, "a row still states it"
 
 
 @pytest.mark.asyncio
@@ -422,3 +465,58 @@ async def test_a_value_another_source_still_holds_stays_and_that_source_is_untou
 
     assert "orders:status:closed" not in await _values()
     assert set(await _rows()) == {"orders:1", "orders:7"}
+
+
+def _orders(rows: list[dict]):
+    import dlt
+
+    @dlt.resource(name="orders", primary_key="id")
+    def orders():
+        yield from rows
+
+    return orders()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_disposition", ["merge", "append"])
+async def test_an_update_after_a_full_load_keeps_the_rows_it_does_not_name(
+    embedded, write_disposition
+):
+    """A replace load leaves no row in staging, so the update that follows staged one row.
+    Read as the whole table, it removed every other row from the dataset."""
+    await cognee.add(
+        _orders([{"id": 1, "status": "open"}, {"id": 2, "status": "open"}]), dataset_name=DATASET
+    )
+    await cognee.cognify(datasets=[DATASET])
+    before = await _rows()
+    assert set(before) == {"orders:1", "orders:2"}
+
+    await cognee.add(
+        _orders([{"id": 3, "status": "open"}]),
+        dataset_name=DATASET,
+        write_disposition=write_disposition,
+    )
+    await cognee.cognify(datasets=[DATASET])
+
+    after = await _rows()
+    assert set(after) == {"orders:1", "orders:2", "orders:3"}
+    assert (after["orders:1"], after["orders:2"]) == (before["orders:1"], before["orders:2"])
+
+
+@pytest.mark.asyncio
+async def test_a_merge_update_after_a_full_load_replaces_the_row_with_its_key(embedded):
+    await cognee.add(
+        _orders([{"id": 1, "status": "open"}, {"id": 2, "status": "open"}]), dataset_name=DATASET
+    )
+    await cognee.cognify(datasets=[DATASET])
+    before = await _rows()
+
+    await cognee.add(
+        _orders([{"id": 2, "status": "closed"}]), dataset_name=DATASET, write_disposition="merge"
+    )
+    await cognee.cognify(datasets=[DATASET])
+
+    after = await _rows()
+    assert set(after) == {"orders:1", "orders:2"}
+    assert after["orders:1"] == before["orders:1"]
+    assert after["orders:2"] != before["orders:2"]

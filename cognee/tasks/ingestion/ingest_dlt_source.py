@@ -298,12 +298,35 @@ async def ingest_dlt_source(
     staged, (row_data_list, changes) = await _stage_dlt_source(
         dlt_source, dataset_name, dataset_id, primary_key, write_disposition, reader
     )
-    return DltRows(row_data_list, loaded_tables=staged.schema, changes=changes)
+    return DltRows(
+        row_data_list,
+        loaded_tables=staged.schema,
+        emptied_tables=reader.emptied,
+        changes=changes,
+        after_commit=reader.empty_read_cursor_rows if reader.read_cursor_loads else None,
+    )
 
 
-async def _empty_staged_tables(staged: "StagedSource", names: list[str] | None = None) -> None:
+# cognee's own table in a staging dataset, like ``_DOCUMENT_LOADS_TABLE``: the staged tables
+# whose rows cognee deleted after a ``replace`` load read them. It lives with the tables it
+# describes, is written in the transaction that empties them, and goes when the staging copy
+# is dropped. A table stays in it for good: the rows a later merge or append load stages are
+# the ones that arrived since, never the whole table again.
+_EMPTIED_TABLES_TABLE = "_cognee_emptied_tables"
+
+
+def _emptied_tables_table(staged: "StagedSource") -> str:
+    schema_name = _document_loads_schema(staged)
+    table = _quote_identifier(_EMPTIED_TABLES_TABLE)
+    return table if schema_name is None else f"{_quote_identifier(schema_name)}.{table}"
+
+
+async def _empty_staged_tables(
+    staged: "StagedSource", names: list[str] | None = None, record: bool = True
+) -> None:
     """Delete every row of the tables a load staged (or of ``names`` among them, as
-    staged), and give their space back.
+    staged), record that for the source's own tables (``_EMPTIED_TABLES_TABLE``) unless
+    ``record`` is False, and give their space back.
 
     Called under the staging locks of the load. On PostgreSQL a truncate returns the
     space at once. On SQLite the deleted rows stay readable in the file's free pages, and
@@ -314,6 +337,8 @@ async def _empty_staged_tables(staged: "StagedSource", names: list[str] | None =
     if not names:
         return
     tables = [_qualified_table(staged.relational_config, table) for table in names]
+    emptied = _emptied_tables_table(staged)
+    recorded = sorted(name for name in names if name in staged.schema) if record else []
     sqlite = staged.relational_config.db_provider == "sqlite"
     async with _staging_connection(staged) as conn:
         if sqlite:
@@ -321,8 +346,83 @@ async def _empty_staged_tables(staged: "StagedSource", names: list[str] | None =
                 await conn.execute(text(f"DELETE FROM {table}"))
         else:
             await conn.execute(text(f"TRUNCATE TABLE {', '.join(tables)}"))
+        if recorded:
+            await conn.execute(
+                text(
+                    f"CREATE TABLE IF NOT EXISTS {emptied} "
+                    "(table_name VARCHAR NOT NULL PRIMARY KEY)"
+                )
+            )
+            await conn.execute(
+                text(f"DELETE FROM {emptied} WHERE table_name IN :tables").bindparams(
+                    bindparam("tables", value=recorded, expanding=True)
+                )
+            )
+            await conn.execute(
+                text(f"INSERT INTO {emptied} (table_name) VALUES (:table_name)"),
+                [{"table_name": table_name} for table_name in recorded],
+            )
     if sqlite:
         await asyncio.to_thread(_vacuum_sqlite_staging, staged)
+
+
+async def _staged_load_ids(staged: "StagedSource", tables: list[str]) -> dict[str, list[str]]:
+    """The dlt loads the rows staged in each of these tables came with."""
+    loads: dict[str, list[str]] = {}
+    async with _staging_connection(staged) as conn:
+        for table_name in tables:
+            table = _qualified_table(staged.relational_config, table_name)
+            result = await conn.execute(
+                text(f"SELECT DISTINCT {_quote_identifier(_DLT_LOAD_ID_COLUMN)} FROM {table}")
+            )
+            loads[table_name] = [load_id for load_id in result.scalars().all() if load_id]
+    return loads
+
+
+async def _delete_staged_loads(staged: "StagedSource", loads: dict[str, list[str]]) -> None:
+    """Delete the staged rows of these dlt loads, by table, and give their space back.
+
+    Takes the staging locks of the pipeline: a load that staged rows since is not among
+    these loads, and its rows stay for the sync that reads them.
+    """
+    if not any(loads.values()):
+        return
+    async with _staging(staged.pipeline_name, staged.dlt_db_name):
+        async with _staging_connection(staged) as conn:
+            for table_name, load_ids in loads.items():
+                if not load_ids:
+                    continue
+                table = _qualified_table(staged.relational_config, table_name)
+                await conn.execute(
+                    text(
+                        f"DELETE FROM {table} "
+                        f"WHERE {_quote_identifier(_DLT_LOAD_ID_COLUMN)} IN :loads"
+                    ).bindparams(bindparam("loads", value=load_ids, expanding=True))
+                )
+        if staged.relational_config.db_provider == "sqlite":
+            await asyncio.to_thread(_vacuum_sqlite_staging, staged)
+
+
+async def _emptied_staged_tables(staged: "StagedSource") -> frozenset[str]:
+    """The tables of ``staged`` whose rows cognee deleted after an earlier load."""
+    if not staged.schema:
+        return frozenset()
+    schema_name = _document_loads_schema(staged)
+    async with _staging_connection(staged) as conn:
+        exists = await conn.run_sync(
+            lambda sync_conn: inspect(sync_conn).has_table(
+                _EMPTIED_TABLES_TABLE, schema=schema_name
+            )
+        )
+        if not exists:
+            return frozenset()
+        result = await conn.execute(
+            text(
+                f"SELECT table_name FROM {_emptied_tables_table(staged)} "
+                "WHERE table_name IN :tables"
+            ).bindparams(bindparam("tables", value=list(staged.schema), expanding=True))
+        )
+        return frozenset(row[0] for row in result)
 
 
 def _vacuum_sqlite_staging(staged: "StagedSource") -> None:
@@ -484,13 +584,6 @@ async def _stage_dlt_source(
                     f"could not be deleted for dataset '{original_dataset_name}'; "
                     f"forget it again: {e}"
                 ) from e
-        try:
-            await asyncio.to_thread(_prune_pipeline_state, pipeline)
-        except Exception as e:
-            raise DLTIngestionError(
-                message=f"The dlt load for dataset '{original_dataset_name}' finished but its "
-                f"older pipeline state rows could not be deleted: {e}"
-            ) from e
         key_hints = _dlt_key_hints(_source_tables(pipeline, dlt_source))
 
         # An incremental source can emit no rows (or only update its cursor),
@@ -558,6 +651,18 @@ async def _stage_dlt_source(
                 of_table = table_name.removeprefix(KEYS_TABLE_PREFIX)
                 key_tables[f"{prefix}.{of_table}" if prefix else of_table] = qualified_name
 
+        # Once the load is known to be good: a load with a failed job keeps the rows it
+        # had. The delete only takes rows older than the newest completed load's, and no
+        # load writes or restores one of those. Before the caller uses the staged rows,
+        # so a failure here leaves them as the load staged them.
+        try:
+            await asyncio.to_thread(_prune_pipeline_state, pipeline)
+        except Exception as e:
+            raise DLTIngestionError(
+                message=f"The dlt load for dataset '{original_dataset_name}' finished but its "
+                f"older pipeline state rows could not be deleted: {e}"
+            ) from e
+
         staged = StagedSource(
             dlt_db_name=dlt_db_name,
             dataset_name=dataset_name,
@@ -623,6 +728,11 @@ def _load_parts(dlt_source, primary_key: str | None) -> list:
     from .dlt_row_state import foreign_key_groups
 
     if not isinstance(dlt_source, DltSource) or len(dlt_source.resources.selected) < 2:
+        return [dlt_source]
+    if any(resource.is_transformer for resource in dlt_source.resources.selected.values()):
+        # A transformer is fed by another resource, which may feed several: run apart,
+        # each load would draw on it again, and one that keeps state between runs (a
+        # cursor, a one-shot iterator) would have nothing left for the second.
         return [dlt_source]
     cursor_tables: dict[str, str] = getattr(dlt_source, CURSOR_TABLES_ATTR, None) or {}
     resource_of: dict[str, str] = {}
@@ -736,16 +846,18 @@ def _empty_tables(client, tables: list[str]) -> None:
 
 
 def _keep_restorable_state_row(client, pipeline_names: set[str]) -> None:
-    """Delete every state row of the pipelines but the one dlt restores from; dlt has no API
-    for it.
+    """Delete the state rows of the pipelines that are older than the one dlt restores from;
+    dlt has no API for it.
 
     dlt adds a state row per state-changing load and never deletes one, so the table grows
     with every run, and a source that keeps text in its state leaves it in every older row.
     dlt restores from the destination the row of the newest completed load
     (``get_stored_state`` joins ``_dlt_loads`` on status 0), and only one at least as new as a
     worker's local copy. Each pipeline keeps that row: a worker with its own pipeline directory
-    must find it, or it keeps its old cursor. A row of a load that did not complete is never
-    restored, so it goes too, and with no completed load every row does.
+    must find it, or it keeps its old cursor. A newer row stays too: it is the row of a load
+    still running, here or in another worker, which becomes the restored one when that load
+    completes. One left by a load that never completes goes once a later load does. With no
+    completed load nothing is deleted.
     """
     if not _table_exists(client, "_dlt_pipeline_state"):
         return
@@ -753,11 +865,10 @@ def _keep_restorable_state_row(client, pipeline_names: set[str]) -> None:
     loads = client.make_qualified_table_name("_dlt_loads")
     for name in sorted(pipeline_names):
         client.execute_sql(
-            f"DELETE FROM {state} WHERE pipeline_name = %s AND _dlt_load_id NOT IN ("
+            f"DELETE FROM {state} WHERE pipeline_name = %s AND _dlt_load_id < ("
             f"SELECT restored.load_id FROM (SELECT MAX(s._dlt_load_id) AS load_id "
             f"FROM {state} s JOIN {loads} l ON l.load_id = s._dlt_load_id "
-            "WHERE s.pipeline_name = %s AND l.status = 0) restored "
-            "WHERE restored.load_id IS NOT NULL)",
+            "WHERE s.pipeline_name = %s AND l.status = 0) restored)",
             name,
             name,
         )

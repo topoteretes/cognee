@@ -270,6 +270,35 @@ async def test_a_changed_row_keeps_the_edges_of_the_rows_that_point_at_it(
 
 
 @pytest.mark.asyncio
+async def test_a_sync_of_one_table_leaves_the_rows_of_the_others(embedded, tmp_path, rows_read):
+    """A sync may read some of a source's tables (a ``query`` on one of them). The rows of
+    the tables it did not stage are not gone from the source."""
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    source.run("UPDATE customers SET name = 'Ada L.' WHERE id = 1")
+    await source.sync()
+    assert "base" in await _manifest(), "the stored manifest is one of changes"
+    rows_read.clear()
+
+    source.run("UPDATE orders SET status = 'closed' WHERE id = 10")
+    await source.sync(query="SELECT * FROM orders WHERE id > 0")
+
+    assert rows_read == ["orders:10"]
+    assert set(await _rows()) == {
+        "customers:1",
+        "customers:2",
+        "orders:10",
+        "orders:11",
+        "orders:12",
+    }
+    assert await _references() == {
+        ("orders:10", "customers:1"),
+        ("orders:11", "customers:1"),
+        ("orders:12", "customers:2"),
+    }
+
+
+@pytest.mark.asyncio
 async def test_changes_made_before_cognify_ran_are_carried_by_the_next_sync(
     embedded, tmp_path, rows_read
 ):
@@ -336,13 +365,11 @@ async def test_changed_output_settings_read_the_source_whole(embedded, tmp_path,
     embedded.clear()
 
     # PostgreSQL staging names a table with its dataset, and a selection names it as staged.
-    await source.sync(
-        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]}
-    )
+    await source.sync(column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]})
 
     assert len(rows_read) == 5, "what is emitted for a row changed, for every row"
     assert "base" not in await _manifest()
-    assert len(_row_texts(embedded)) == 3, "and the rows whose text changed are embedded again"
+    assert len(_row_texts(embedded)) == 3, "and the rows whose output changed are written again"
 
 
 @pytest.mark.asyncio
@@ -529,7 +556,7 @@ async def test_a_source_read_whole_forgets_its_cursors(embedded, tmp_path, stage
 
     # What is emitted for a row changed, so every row is read again.
     await source.sync(
-        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]},
+        column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]},
         **BY_CURSOR,
     )
 
@@ -539,10 +566,50 @@ async def test_a_source_read_whole_forgets_its_cursors(embedded, tmp_path, stage
 
     source.run("DELETE FROM orders")
     await source.sync(
-        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]},
+        column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]},
         **BY_CURSOR,
     )
     assert sorted(await _rows()) == ["customers:1", "customers:2"]
+
+
+@pytest.mark.asyncio
+async def test_an_add_that_fails_after_a_cursor_load_is_made_up_by_the_next(
+    embedded, tmp_path, monkeypatch
+):
+    """dlt does not send a row twice once its cursor is past it. The rows a sync read were
+    deleted from staging at once, so an add that failed after that lost them for good."""
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+    source.run("UPDATE orders SET status = 'shipped', updated_at = 4 WHERE id = 11")
+    resolve = importlib.import_module("cognee.tasks.ingestion.resolve_dlt_sources")
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("the add failed after the rows were read")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(resolve, "_build_source_manifest_item", failing)
+        with pytest.raises(Exception, match="after the rows were read"):
+            await source.sync(**BY_CURSOR)
+    assert "orders:status:shipped" not in await _values()
+
+    await source.sync(**BY_CURSOR)
+
+    assert "orders:status:shipped" in await _values()
+    assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_another_query_reads_a_table_read_by_a_cursor_whole(embedded, tmp_path):
+    """What a cursor has read past depends on the rows the query selects. Under another
+    query the old cursor skipped rows it had never seen, while the key scan removed the
+    rows of the old one: the source ended up empty."""
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(query="SELECT * FROM orders WHERE customer_id = 2", **BY_CURSOR)
+    assert set(await _rows()) == {"orders:12"}
+
+    await source.sync(query="SELECT * FROM orders WHERE customer_id = 1", **BY_CURSOR)
+
+    assert set(await _rows()) == {"orders:10", "orders:11"}
 
 
 @pytest.mark.asyncio

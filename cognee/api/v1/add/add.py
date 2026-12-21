@@ -225,7 +225,7 @@ async def add(
         dlt_config: Options that apply only to dlt sources (connection strings, dlt
                     resources, CSV files): ``primary_key``, ``write_disposition``,
                     ``query``, ``max_rows_per_table``, ``column_value_columns``,
-                    ``temporal_columns``, ``row_text_columns``, ``cursor_columns``. See
+                    ``temporal_columns``, ``forget_empty_source``, ``cursor_columns``. See
                     ``cognee.tasks.ingestion.dlt_config``.
                     The same options are still accepted as bare keyword arguments;
                     giving one both ways raises.
@@ -283,14 +283,17 @@ async def add(
               a directory yields one id per file, and duplicates and items that
               failed are left out. ``None`` with ``run_in_background=True``,
               since the items are not stored yet when ``add()`` returns
-            - ``dlt_cleanup``, for a dlt source only (a connector, a database, a CSV
-              file): what became of forgetting the records that left the source.
+            - ``dlt_cleanup``, for a dlt source only (a connector, a database, a dlt
+              resource): what became of forgetting the records that left the source.
               ``"completed"``, or the reason data removed upstream is still in the
               dataset: ``"skipped_background"`` (sync again in the foreground),
               ``"skipped_run_not_completed"`` (fix the failure and sync again),
               ``"skipped_no_delete_permission"`` (sync as a user who may delete from
-              the dataset) or ``"incomplete"`` (some records could not be deleted;
-              the next sync retries them)
+              the dataset), ``"incomplete"`` (some records could not be deleted;
+              the next sync retries them), ``"skipped_empty_source"`` (a table source
+              loaded empty and is kept; sync with ``forget_empty_source`` to forget
+              it) or ``"skipped_empty_partial_read"`` (the tables read are empty but
+              the source holds others; sync the whole source)
             - Execution timestamps and metadata
 
     Next Steps:
@@ -558,6 +561,8 @@ async def add(
         dataset_name=authorized_dataset.name,
         user=user,
         dataset_id=authorized_dataset.id,
+        # A table source under another node set is built whole (stored_table_manifest).
+        node_set=node_set,
         **dlt_options,
     )
 
