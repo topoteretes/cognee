@@ -162,3 +162,25 @@ async def test_a_blanked_row_keeps_its_document_in_a_table_compared_whole(clean_
     assert blanked.id in {document.id for document in await _documents(dataset)}
     assert (await _staged_content(dataset))["p1"] == BLANKED_CONTENT
     assert await _graph_has(ALPHA)
+
+
+@pytest.mark.asyncio
+async def test_a_row_staged_again_with_a_newer_text_is_not_blanked(clean_environment):
+    """A row is blanked by its id once its document is stored. A sync that staged the
+    record again in between left a newer text there, which only staging holds."""
+    dataset_name = "blank_newer_ds"
+    await _sync(dataset_name, [_page(ALPHA)], blank=False)
+    (dataset,) = await get_authorized_existing_datasets(
+        user=await get_default_user(), permission_type="read", datasets=[dataset_name]
+    )
+    staged = await pending._staging_of(dataset)
+    built = _page(ALPHA)["content"]
+    await _sync(dataset_name, [_page(BRAVO)], blank=False)
+
+    await ingest.blank_staged_documents(staged, {"pages": [("p1", built)]})
+
+    assert BRAVO in (await _staged_content(dataset_name))["p1"]
+
+    await ingest.blank_staged_documents(staged, {"pages": [("p1", _page(BRAVO)["content"])]})
+
+    assert await _staged_content(dataset_name) == {"p1": BLANKED_CONTENT}

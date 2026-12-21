@@ -253,16 +253,28 @@ async def _apply_pending_revisions(
                     vector_db_config=vector_db_config,
                     graph_db_config=graph_db_config,
                 )
-                if await publish_document_revision(
+                nothing_waits = await publish_document_revision(
                     revision.data_id, dataset.id, revision.item, revision.marked
-                ):
-                    # A newer revision that waits is built from the same staged row.
-                    await blank_built_revision(dataset, revision)
+                )
             except Exception as error:
                 failures.setdefault(dataset.id, []).append(error)
                 logger.exception(
                     "Dataset %r: the new revision of document %s could not be built; it "
                     "stays pending and the next cognify tries again.",
+                    dataset.name,
+                    revision.data_id,
+                )
+                continue
+            if not nothing_waits:
+                # A newer revision waits, and is built from the same staged row.
+                continue
+            try:
+                await blank_built_revision(dataset, revision)
+            except Exception:
+                # The revision is built and published: only its staged text is still there.
+                logger.exception(
+                    "Dataset %r: document %s holds its new revision, but the staged text it "
+                    "was built from could not be removed.",
                     dataset.name,
                     revision.data_id,
                 )

@@ -77,8 +77,8 @@ class PendingRevision:
     # another one meanwhile is told by it (``publish_document_revision``).
     marked: str | None = None
     # For a document of a source that blanks its staged text: the staged row the item was
-    # built from, as (table, row id), to blank once the revision is built.
-    staged_row: tuple[str, Any] | None = None
+    # built from, as (table, row id, content), to blank once the revision is built.
+    staged_row: tuple[str, Any, Any] | None = None
 
 
 async def pending_document_revisions(
@@ -111,8 +111,9 @@ async def pending_document_revisions(
     for data_id, meta in pending.items():
         staged = rows.get((meta.get("table_name"), meta.get("external_id")), [])
         items = [_build_document_data_item(row, data_id, meta["source"]) for row in staged]
-        row_ids = {
-            id(item): row.row_data.get(DOCUMENT_ID_COLUMN) for item, row in zip(items, staged)
+        rows_read = {
+            id(item): (row.row_data.get(DOCUMENT_ID_COLUMN), row.row_data.get("content"))
+            for item, row in zip(items, staged)
         }
         item = _item_of(items, meta)
         node_set_changed = False
@@ -123,7 +124,7 @@ async def pending_document_revisions(
             node_set_changed = meta.get(ROW_NODE_SET_KEY) != row_node_set(item)
         staged_row = None
         if item is not None and meta.get(BLANK_STAGED_KEY):
-            staged_row = (meta["table_name"], row_ids[id(item)])
+            staged_row = (meta["table_name"], *rows_read[id(item)])
         revisions.append(
             PendingRevision(
                 data_id,
@@ -143,8 +144,8 @@ async def blank_built_revision(dataset: Dataset, revision: PendingRevision) -> N
         return
     staged = await _staging_of(dataset)
     if staged is not None:
-        table_name, row_id = revision.staged_row
-        await blank_staged_documents(staged, {table_name: [row_id]})
+        table_name, row_id, content = revision.staged_row
+        await blank_staged_documents(staged, {table_name: [(row_id, content)]})
 
 
 async def publish_document_revision(

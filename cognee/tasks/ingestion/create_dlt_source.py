@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import re
+from functools import partial
 
 from cognee.shared.logging_utils import get_logger
 
@@ -15,6 +16,7 @@ from .dlt_utils import (
     WHOLE_SOURCE_ATTR,
     apply_dlt_runtime_defaults,
 )
+from .exceptions.exceptions import InvalidDLTArgumentError
 
 logger = get_logger("create_dlt_source")
 
@@ -186,6 +188,19 @@ def _build_sql_source(
     return source
 
 
+def _require_cursor_value(table_name: str, column: str, row):
+    """Refuse a row of a table read by a cursor that has no value in the cursor column."""
+    if row.get(column) is None:
+        raise InvalidDLTArgumentError(
+            message=(
+                f"Table '{table_name}' has a row with no value in '{column}', the column it "
+                "is read by a cursor on (cursor_columns). Every row needs a value there: "
+                "fill it in, or read the table without a cursor."
+            )
+        )
+    return row
+
+
 def _read_by_cursor(
     source, cursor_columns: dict[str, str], primary_key: str | None, keys_of
 ) -> None:
@@ -198,6 +213,15 @@ def _read_by_cursor(
     A row that left the table is in no such load, so a second resource, built by
     ``keys_of(table, key columns)``, reads the keys of all its rows and nothing else on
     every sync (``CURSOR_TABLES_ATTR``).
+
+    The rows at the last value seen are read again by every sync. dlt drops those whose
+    key it has seen, so a row changed a second time under the same cursor value (a
+    cursor that counts in seconds or days) would never be read: that is turned off
+    (``primary_key=()``), and the comparison with the applied rows leaves out the ones
+    that did not change. A row with no cursor value cannot be placed, and SQL leaves it
+    out of every read past a value without a word: it is read (``include``) and refused
+    by name. A row changed under an older value than the last one seen is never read:
+    the column has to grow with every change.
     """
     import dlt
 
@@ -221,8 +245,12 @@ def _read_by_cursor(
             list(columns),
         )
         resource.apply_hints(
-            incremental=dlt.sources.incremental(column), write_disposition="append"
+            incremental=dlt.sources.incremental(
+                column, primary_key=(), on_cursor_value_missing="include"
+            ),
+            write_disposition="append",
         )
+        resource.add_map(partial(_require_cursor_value, table_name, column))
         keys_resource = keys_of(table_name, keys).with_name(f"{KEYS_TABLE_PREFIX}{table_name}")
         keys_resource.apply_hints(table_name=keys_resource.name)
         source.resources[keys_resource.name] = keys_resource

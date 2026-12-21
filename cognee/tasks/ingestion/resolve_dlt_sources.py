@@ -49,6 +49,7 @@ from .dlt_utils import (
     DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
     LEGACY_DATABASE_SOURCE_NAME,
     NODE_SET_COLUMN,
+    REMOVED_TABLES_KEY,
     SOURCE_LABEL_ATTR,
     SOURCE_NAME_ATTR,
     STRUCTURE_COLUMN,
@@ -59,6 +60,7 @@ from .dlt_utils import (
     load_dlt_manifest,
     table_source_name,
     tables_gone_from_source,
+    tables_not_among,
     worst_dlt_cleanup,
 )
 from .exceptions.exceptions import InvalidDLTArgumentError
@@ -375,6 +377,9 @@ async def resolve_dlt_sources(
             else None,
         )
         if item is not None:
+            item.system_metadata[REMOVED_TABLES_KEY] = await _tables_left_in_graph(
+                source_name, dataset_name, user, dataset_id, item
+            )
             if item.data_id in manifest_data_ids:
                 # Stable ids are seeded from (dataset, source name): two
                 # resources sharing a name would silently overwrite each
@@ -732,13 +737,36 @@ def _kept_empty_source(
     read of every table is still what a table truncated for a reload, a wrong database
     or a permission that hides the rows looks like, so the caller says it is real
     (``forget_empty_source``).
+
+    A table dlt made of a nested value is read with its table: an empty load stages the
+    table and none of the tables its rows' lists went to (``tables_not_among``).
     """
     stored_tables = set(stored.system_metadata["tables"])
-    if not stored_tables - tables_gone_from_source(stored_tables, source_tables) <= loaded_tables:
+    still_in_source = stored_tables - tables_gone_from_source(stored_tables, source_tables)
+    if tables_not_among(still_in_source, loaded_tables):
         return DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
     if not forget:
         return DLT_CLEANUP_SKIPPED_EMPTY_SOURCE
     return None
+
+
+async def _tables_left_in_graph(
+    source_name: str, dataset_name: str, user: User, dataset_id: UUID, item: DataItem
+) -> list[str]:
+    """The tables the graph may hold a node for that the new manifest ``item`` no longer
+    has (``REMOVED_TABLES_KEY``): the ones the stored manifest has, and the ones it was
+    to remove itself while cognify has not built it."""
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+
+    stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
+    if stored is None:
+        return []
+    metadata = stored.system_metadata or {}
+    earlier = set(metadata.get("tables", []))
+    if not is_item_stamped(stored, COGNIFY_PIPELINE_NAME, dataset_id):
+        earlier |= set(metadata.get(REMOVED_TABLES_KEY, []))
+    return sorted(earlier - set(item.system_metadata["tables"]))
 
 
 async def _superseded_database_record(
@@ -1445,8 +1473,9 @@ class _DocumentSync:
     seen: frozenset[UUID] = frozenset()
     revisions: dict[UUID, str] = field(default_factory=dict)
     # For a source that blanks its staged text (``BLANK_STAGED_CONTENT_ATTR``): the staged
-    # row, as (table, row id), of each document the sync added or found stored as read.
-    to_blank: dict[UUID, tuple[str, Any]] = field(default_factory=dict)
+    # row, as (table, row id, content), of each document the sync added or found stored
+    # as read.
+    to_blank: dict[UUID, tuple[str, Any, Any]] = field(default_factory=dict)
 
 
 async def _sync_document_source(
@@ -1549,7 +1578,11 @@ async def _sync_document_source(
         seen=frozenset(document.id for documents in stored.values() for document in documents),
         revisions={identity.data_id: revision for revision, identity in zip(revisions, identities)},
         to_blank={
-            identity.data_id: (row.table_name, row.row_data.get(DOCUMENT_ID_COLUMN))
+            identity.data_id: (
+                row.table_name,
+                row.row_data.get(DOCUMENT_ID_COLUMN),
+                row.row_data.get("content"),
+            )
             for row, identity in zip(rows, identities)
             if blanks and not identity.pending
         },
@@ -1623,11 +1656,11 @@ async def _settle_document_syncs(
                     # again by the next sync.
                     async with get_relational_engine().get_async_session() as session:
                         kept = await get_existing_data_ids(session, list(sync.to_blank), dataset_id)
-                    ids_by_table: dict[str, list] = defaultdict(list)
+                    rows_by_table: dict[str, list] = defaultdict(list)
                     for data_id in kept:
-                        table_name, row_id = sync.to_blank[data_id]
-                        ids_by_table[table_name].append(row_id)
-                    await blank_staged_documents(sync.staged, ids_by_table)
+                        table_name, row_id, content = sync.to_blank[data_id]
+                        rows_by_table[table_name].append((row_id, content))
+                    await blank_staged_documents(sync.staged, rows_by_table)
                 continue
             (source_tag,) = {source for source, _ in sync.scopes}
             logger.warning(

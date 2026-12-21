@@ -759,7 +759,8 @@ async def test_a_table_read_by_a_cursor_stages_only_its_new_rows(
     stored = await _manifest()
     await source.sync(**BY_CURSOR)
 
-    assert staged_orders == [0] and rows_read == []
+    assert staged_orders == [1], "the row at the last value seen is staged again"
+    assert rows_read == [], "and not read: it is as it was applied"
     assert await _manifest() == stored
     assert await _rows() == after, "a table with nothing new is not a table that is gone"
 
@@ -889,6 +890,34 @@ async def test_a_waiting_row_that_left_a_cursor_table_is_not_kept(embedded, tmp_
 
     assert "orders:13" not in await _rows()
     assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_row_changed_again_at_the_last_cursor_value_is_read(embedded, tmp_path):
+    """A cursor that counts in whole seconds or days gives several changes the same value.
+    dlt reads the rows at the last value seen again and drops the ones whose key it has
+    seen, so a row changed a second time within that value was never read."""
+    source = Source(tmp_path / "ledger.db", LEDGER)
+    await source.sync(**BY_CURSOR)
+
+    source.run("UPDATE orders SET status = 'held' WHERE id = 12")
+    await source.sync(**BY_CURSOR)
+
+    values = await _values()
+    assert "orders:status:held" in values
+    assert len(await _rows()) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_column_with_an_empty_value_is_refused_by_name(embedded, tmp_path):
+    source = Source(
+        tmp_path / "ledger.db", LEDGER.replace("updated_at INTEGER NOT NULL", "updated_at INTEGER")
+    )
+    await source.sync(**BY_CURSOR)
+
+    source.run("INSERT INTO orders VALUES (13, 2, 'new', NULL)")
+    with pytest.raises(Exception, match="orders.*updated_at|updated_at.*orders"):
+        await source.sync(**BY_CURSOR)
 
 
 @pytest.mark.asyncio

@@ -76,22 +76,35 @@ def whole_source_tables(dlt_source) -> frozenset[str] | None:
     return frozenset(naming.normalize_table_identifier(name) for name in dlt_source.resources)
 
 
+# Key in a table source's stored system_metadata: the tables an earlier manifest of the
+# source had that the stored one no longer has, whose table nodes the graph may still
+# hold. Cognify removes them (``purge_stale_dlt_source_artifacts``).
+REMOVED_TABLES_KEY = "removed_tables"
+
+
+def tables_not_among(table_names, tables) -> set[str]:
+    """The ``table_names`` that are neither one of ``tables`` nor made of one. A name may
+    carry the staging schema in front (PostgreSQL). A table dlt made of a nested value
+    (``<table>__<field>``) goes with its table."""
+    bare_tables = {name.split(".")[-1] for name in tables}
+
+    def among(table_name: str) -> bool:
+        bare = table_name.split(".")[-1]
+        return bare in bare_tables or any(bare.startswith(f"{name}__") for name in bare_tables)
+
+    return {table_name for table_name in table_names if not among(table_name)}
+
+
 def tables_gone_from_source(stored_tables, source_tables: frozenset[str] | None) -> set[str]:
     """The tables stored for a source that it no longer has: dropped, or renamed.
 
     ``source_tables`` are the tables the source has now (``whole_source_tables``); with
-    None nothing is known to be gone. A stored name may carry the staging schema in front
-    (PostgreSQL). A table dlt made of a nested value (``<table>__<field>``) stays while
-    its table does.
+    None nothing is known to be gone. A table dlt made of a nested value stays while its
+    table does (``tables_not_among``).
     """
     if source_tables is None:
         return set()
-
-    def in_source(table_name: str) -> bool:
-        bare = table_name.split(".")[-1]
-        return bare in source_tables or any(bare.startswith(f"{name}__") for name in source_tables)
-
-    return {table_name for table_name in stored_tables if not in_source(table_name)}
+    return tables_not_among(stored_tables, source_tables)
 
 
 def table_source_name(source, dataset_name: str) -> str:

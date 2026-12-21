@@ -33,7 +33,10 @@ at any more are removed once the run has written its rows (``dlt_unheld_values``
 
 Tables and columns are the source's too. They are written with the first rows a run
 emits; a run that emits none (only removals, or a change to the source that leaves every
-row as it was, such as its label) writes the tables here.
+row as it was, such as its label) writes the tables here. The node of a table the
+manifest no longer has, and of a foreign key its table no longer has, is removed here
+(``_remove_stale_schema_nodes``); a column node that is left with no value, after the
+run's writes (``dlt_unheld_values``).
 
 The source is purged whole, as before, when its rows cannot be told apart in the graph:
 it was built before rows owned their output, or the graph keeps no ownership in it. That
@@ -41,6 +44,7 @@ is a no-op on first processing. The window where a row is absent is inside this 
 run; between add and cognify, search returns the old rows: stale beats absent.
 """
 
+import json
 from typing import TYPE_CHECKING, Optional
 from uuid import UUID
 
@@ -258,9 +262,7 @@ async def _replace_changed_rows(
     tasks that follow which rows to leave alone."""
     from cognee.infrastructure.databases.provenance import make_chunk_source_ref_key
     from cognee.infrastructure.databases.unified import get_unified_engine
-    from cognee.modules.data.methods import get_authorized_dataset
     from cognee.modules.graph.methods.deleted_graph_elements import DeletedGraphElements
-    from cognee.modules.users.exceptions import PermissionDeniedError
     from cognee.tasks.ingestion.dlt_row_state import MOVED_LINKS_KEY
     from cognee.tasks.ingestion.dlt_schema_graph import (
         column_value_node_id,
@@ -293,13 +295,7 @@ async def _replace_changed_rows(
     if stale:
         # Replacing rows deletes from the dataset, as purging the source does: a denial
         # is raised, since skipping would present stale rows as fresh.
-        if await get_authorized_dataset(ctx.user, ctx.dataset.id, "delete") is None:
-            raise PermissionDeniedError(
-                message=(
-                    f"{len(stale)} row(s) of a DLT source in dataset {ctx.dataset.id} changed. "
-                    "Replacing them needs delete permission on the dataset."
-                )
-            )
+        await _require_delete_permission(ctx, f"{len(stale)} row(s) of a DLT source")
         unified = await get_unified_engine()
         moved = await _edges_to_replaced_rows(manifest, set(stale), str(doc.id))
         if moved:
@@ -315,6 +311,9 @@ async def _replace_changed_rows(
             ctx.dataset.id, doc.id, ctx.user.id, removal.deleted_edges, set(stale)
         )
         await _invalidate_sessions(ctx, deleted.node_ids, deleted.edge_ids)
+
+    # After the rows: no row is left of a table the manifest no longer has.
+    await _remove_stale_schema_nodes(doc, manifest, ctx)
 
     doc._applied_row_ids = kept
     # The tasks that follow take these as written by an earlier batch of the run: a kept
@@ -358,6 +357,126 @@ async def _replace_changed_rows(
     )
 
 
+async def _require_delete_permission(ctx: "PipelineContext", changed: str) -> None:
+    from cognee.modules.data.methods import get_authorized_dataset
+    from cognee.modules.users.exceptions import PermissionDeniedError
+
+    if await get_authorized_dataset(ctx.user, ctx.dataset.id, "delete") is None:
+        raise PermissionDeniedError(
+            message=(
+                f"{changed} in dataset {ctx.dataset.id} changed. "
+                "Replacing them needs delete permission on the dataset."
+            )
+        )
+
+
+def _foreign_key(fk: dict) -> tuple[str, str, str] | None:
+    """A foreign key as ``emit_dlt_schema_graph`` names its node, or None for one it
+    writes no node for."""
+    column, ref_table = fk.get("column", ""), fk.get("ref_table", "")
+    if not column or not ref_table:
+        return None
+    return column, ref_table, fk.get("ref_column", "")
+
+
+def _written_with(table_node, name: str) -> list:
+    """What a table node holds under ``name``, which it keeps as JSON text."""
+    value = table_node.node_properties.get(name)
+    return json.loads(value) if isinstance(value, str) else value or []
+
+
+async def _remove_stale_schema_nodes(
+    doc: DltSourceDocument, manifest: dict, ctx: "PipelineContext"
+) -> None:
+    """Remove the table and foreign-key nodes of the source that the manifest no longer has.
+
+    They are the source's, not its rows', so they do not go with the rows. The graph is
+    the record of what was written: a table node keeps the foreign keys it was written
+    with, so the ones the manifest's table no longer has are known from it. A table the
+    manifest no longer has is named by the stored record (``REMOVED_TABLES_KEY``): the
+    source dropped it, or it holds no row in a manifest of every row. Its node goes with
+    its foreign keys; its column nodes go once they hold no value (``dlt_unheld_values``).
+    Removing what is not there is a no-op, so a run that failed after this is run again.
+    """
+    from cognee.infrastructure.databases.graph import get_graph_engine
+    from cognee.infrastructure.databases.provenance import make_source_ref_key
+    from cognee.infrastructure.databases.provenance.delete_data import EdgeIdentity
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.infrastructure.databases.unified import get_unified_engine
+    from cognee.infrastructure.databases.unified.provenance_delete_planner import (
+        execute_source_ref_removal,
+    )
+    from cognee.modules.data.models import Data
+    from cognee.modules.graph.methods.deleted_graph_elements import DeletedGraphElements
+    from cognee.tasks.ingestion.dlt_schema_graph import _table_node_id, relationship_node_id
+    from cognee.tasks.ingestion.dlt_utils import REMOVED_TABLES_KEY
+
+    async with get_relational_engine().get_async_session() as session:
+        stored = await session.get(Data, doc.id)
+    tables = manifest.get("tables", {})
+    removed_tables = set(((stored and stored.system_metadata) or {}).get(REMOVED_TABLES_KEY, []))
+    removed_tables -= set(tables)
+    scope = str(doc.id)
+    table_ids = {name: str(_table_node_id(name, scope)) for name in [*tables, *removed_tables]}
+
+    graph = await get_graph_engine()
+    written = {
+        node_id: node
+        for node_id, node in (await graph.get_node_delete_data(sorted(table_ids.values()))).items()
+        if node.node_type == "SchemaTable"
+    }
+    stale: set[str] = set()
+    edges: set[EdgeIdentity] = set()
+    for name, table_id in table_ids.items():
+        if table_id not in written:
+            continue
+        gone = {_foreign_key(fk) for fk in _written_with(written[table_id], "foreign_keys")}
+        if name in removed_tables:
+            stale.add(table_id)
+        else:
+            gone -= {_foreign_key(fk) for fk in tables[name].get("foreign_keys", [])}
+        for column, ref_table, ref_column in gone - {None}:
+            relationship_id = str(relationship_node_id(name, column, ref_table, ref_column, scope))
+            stale.add(relationship_id)
+            edges.add(EdgeIdentity(table_id, relationship_id, "has_foreign_key"))
+    # A foreign key the manifest keeps to a table it no longer has.
+    for name, table in tables.items():
+        for fk in map(_foreign_key, table.get("foreign_keys", [])):
+            if fk is not None and table_ids.get(fk[1]) in stale:
+                relationship_id = str(relationship_node_id(name, *fk, scope))
+                edges.add(EdgeIdentity(relationship_id, table_ids[fk[1]], "references_table"))
+    if not stale:
+        return
+
+    nodes = await graph.get_node_delete_data(sorted(stale))
+    if not nodes:
+        return
+    await _require_delete_permission(ctx, f"{len(nodes)} table or foreign key(s) of a DLT source")
+    edges |= {
+        EdgeIdentity(str(source_id), str(target_id), relationship_name)
+        for source_id, target_id, relationship_name in await graph.get_outgoing_edge_keys(
+            sorted(nodes)
+        )
+    }
+    edge_data = await graph.get_edge_delete_data(sorted(edges, key=str))
+    source_key = make_source_ref_key(ctx.dataset.id, doc.id)
+    removal = await execute_source_ref_removal(
+        graph,
+        (await get_unified_engine()).vector,
+        node_data=nodes,
+        edge_data=edge_data,
+        refs_by_node={node_id: [source_key] for node_id in nodes},
+        refs_by_edge={edge: [source_key] for edge in edge_data},
+    )
+    deleted = DeletedGraphElements.from_source_ref_removal(removal)
+    await _invalidate_sessions(ctx, deleted.node_ids, deleted.edge_ids)
+    logger.info(
+        "DLT source data item %s: removed %d table or foreign-key node(s) it no longer has.",
+        doc.id,
+        len(deleted.node_ids),
+    )
+
+
 async def _edges_to_replaced_rows(manifest: dict, stale: set[str], scope: str) -> dict:
     """The foreign-key edges other rows have to the rows about to be deleted that a row
     of the manifest replaces, as the records ``emit_dlt_schema_graph`` writes them again
@@ -366,6 +485,12 @@ async def _edges_to_replaced_rows(manifest: dict, stale: set[str], scope: str) -
     A row's node id follows its content, so a changed row is a new node, and the edges
     that pointed at the old one go with it. The rows that hold them did not change and
     are not in the manifest: the graph is where their edges are read.
+
+    A known limit: the edges are moved as they are. One of a foreign key to a column other
+    than the table's key (a UNIQUE column) stays on the row although the row's value in
+    that column changed, and a row that now matches it gets none, until the row that holds
+    the foreign key changes or the source is read whole. Matching them again takes the
+    staged rows, which are not read here.
     """
     from cognee.infrastructure.databases.graph import get_graph_engine
 

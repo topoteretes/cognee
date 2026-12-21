@@ -196,3 +196,16 @@ def test_an_emptied_source_is_forgotten_only_when_asked_and_read_whole():
         resolve._kept_empty_source(stored, frozenset({"orders"}), True)
         == DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
     )
+
+
+def test_an_emptied_source_with_nested_tables_is_read_whole_by_its_own_tables():
+    """An empty load stages a table and none of the tables dlt made of its rows' lists."""
+    stored = SimpleNamespace(
+        system_metadata={"tables": ["staging.orders", "staging.orders__items", "invoices"]}
+    )
+
+    assert resolve._kept_empty_source(stored, frozenset({"orders", "invoices"}), True) is None
+    assert (
+        resolve._kept_empty_source(stored, frozenset({"orders"}), True)
+        == DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
+    )

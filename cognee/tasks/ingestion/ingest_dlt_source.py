@@ -328,11 +328,12 @@ async def _empty_staged_tables(
 ) -> None:
     """Delete every row of the tables a load staged (or of ``names`` among them, as
     staged), record that for the source's own tables (``_EMPTIED_TABLES_TABLE``) unless
-    ``record`` is False, and give their space back.
+    ``record`` is False.
 
     Called under the staging locks of the load. On PostgreSQL a truncate returns the
-    space at once. On SQLite the deleted rows stay readable in the file's free pages, and
-    the file keeps its size, until it is vacuumed.
+    space at once. On SQLite the file keeps its size and later loads reuse the space;
+    nothing is vacuumed, so the deleted rows stay in the file's free pages until they
+    are overwritten.
     """
     if names is None:
         names = [*staged.schema, *staged.key_tables.values()]
@@ -341,9 +342,8 @@ async def _empty_staged_tables(
     tables = [_qualified_table(staged.relational_config, table) for table in names]
     emptied = _emptied_tables_table(staged)
     recorded = sorted(name for name in names if name in staged.schema) if record else []
-    sqlite = staged.relational_config.db_provider == "sqlite"
     async with _staging_connection(staged) as conn:
-        if sqlite:
+        if staged.relational_config.db_provider == "sqlite":
             for table in tables:
                 await conn.execute(text(f"DELETE FROM {table}"))
         else:
@@ -364,8 +364,6 @@ async def _empty_staged_tables(
                 text(f"INSERT INTO {emptied} (table_name) VALUES (:table_name)"),
                 [{"table_name": table_name} for table_name in recorded],
             )
-    if sqlite:
-        await asyncio.to_thread(_vacuum_sqlite_staging, staged)
 
 
 async def _staged_load_ids(staged: "StagedSource", tables: list[str]) -> dict[str, list[str]]:
@@ -382,27 +380,26 @@ async def _staged_load_ids(staged: "StagedSource", tables: list[str]) -> dict[st
 
 
 async def _delete_staged_loads(staged: "StagedSource", loads: dict[str, list[str]]) -> None:
-    """Delete the staged rows of these dlt loads, by table, and give their space back.
+    """Delete the staged rows of these dlt loads, by table. Later loads reuse the space.
 
     Takes the staging locks of the pipeline: a load that staged rows since is not among
     these loads, and its rows stay for the sync that reads them.
     """
     if not any(loads.values()):
         return
-    async with _staging(staged.pipeline_name, staged.dlt_db_name):
-        async with _staging_connection(staged) as conn:
-            for table_name, load_ids in loads.items():
-                if not load_ids:
-                    continue
-                table = _qualified_table(staged.relational_config, table_name)
-                await conn.execute(
-                    text(
-                        f"DELETE FROM {table} "
-                        f"WHERE {_quote_identifier(_DLT_LOAD_ID_COLUMN)} IN :loads"
-                    ).bindparams(bindparam("loads", value=load_ids, expanding=True))
-                )
-        if staged.relational_config.db_provider == "sqlite":
-            await asyncio.to_thread(_vacuum_sqlite_staging, staged)
+    async with (
+        _staging(staged.pipeline_name, staged.dlt_db_name),
+        _staging_connection(staged) as conn,
+    ):
+        for table_name, load_ids in loads.items():
+            if not load_ids:
+                continue
+            table = _qualified_table(staged.relational_config, table_name)
+            await conn.execute(
+                text(
+                    f"DELETE FROM {table} WHERE {_quote_identifier(_DLT_LOAD_ID_COLUMN)} IN :loads"
+                ).bindparams(bindparam("loads", value=load_ids, expanding=True))
+            )
 
 
 async def _emptied_staged_tables(staged: "StagedSource") -> frozenset[str]:
@@ -425,19 +422,6 @@ async def _emptied_staged_tables(staged: "StagedSource") -> frozenset[str]:
             ).bindparams(bindparam("tables", value=list(staged.schema), expanding=True))
         )
         return frozenset(row[0] for row in result)
-
-
-def _vacuum_sqlite_staging(staged: "StagedSource") -> None:
-    import sqlite3
-
-    path = os.path.join(
-        staged.relational_config.db_path, f"{staged.dlt_db_name}__{staged.dataset_name}"
-    )
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute("VACUUM")
-    finally:
-        connection.close()
 
 
 async def _require_dataset(dataset_id: UUID) -> None:
@@ -565,6 +549,13 @@ async def _stage_dlt_source(
             # run it on a walk thread to avoid blocking the async event loop.
             load_info = await _run_walk(pipeline, dlt_source, kwargs)
         except Exception as e:
+            # What cognee refused in a row while dlt read it is the caller's to fix: it
+            # is raised as it is, not as a failed load.
+            cause: BaseException | None = e
+            while cause is not None:
+                if isinstance(cause, InvalidDLTArgumentError):
+                    raise cause from e
+                cause = cause.__cause__ or cause.__context__
             raise DLTIngestionError(
                 message=f"DLT pipeline execution failed for dataset '{original_dataset_name}': {e}"
             ) from e
@@ -1288,29 +1279,33 @@ async def read_staged_documents(
     return DltRows(rows, loaded_tables=staged.schema)
 
 
-async def blank_staged_documents(staged: StagedSource, ids_by_table: dict[str, list]) -> None:
-    """Replace the ``content`` of these staged document rows, by table and row id, with
-    ``BLANKED_CONTENT`` (``BLANK_STAGED_CONTENT_ATTR``). Under the staging locks, so no
-    load is writing the rows. The space is reused by later loads; nothing is vacuumed."""
-    from cognee.modules.data.methods.get_existing_data_ids import id_batches
-
-    if not any(ids_by_table.values()):
+async def blank_staged_documents(staged: StagedSource, rows_by_table: dict[str, list]) -> None:
+    """Replace the ``content`` of these staged document rows with ``BLANKED_CONTENT``
+    (``BLANK_STAGED_CONTENT_ATTR``). ``rows_by_table`` holds, by table, each row as (row
+    id, the content the stored document was built from): a row whose content is another
+    by now was staged again with a newer text, which only staging holds, and is left.
+    Under the staging locks, so no load is writing the rows. The space is reused by later
+    loads; nothing is vacuumed."""
+    if not any(rows_by_table.values()):
         return
     async with (
         _staging(staged.pipeline_name, staged.dlt_db_name),
         _staging_connection(staged) as conn,
     ):
-        for table_name, ids in ids_by_table.items():
+        for table_name, rows in rows_by_table.items():
+            if not rows:
+                continue
             table = _qualified_table(staged.relational_config, table_name)
-            for batch in id_batches(list(ids)):
-                await conn.execute(
-                    text(
-                        f"UPDATE {table} SET content = :blank "
-                        f"WHERE {_quote_identifier(DOCUMENT_ID_COLUMN)} IN :ids "
-                        "AND content <> :blank"
-                    ).bindparams(bindparam("ids", value=batch, expanding=True)),
-                    {"blank": BLANKED_CONTENT},
-                )
+            await conn.execute(
+                text(
+                    f"UPDATE {table} SET content = :blank "
+                    f"WHERE {_quote_identifier(DOCUMENT_ID_COLUMN)} = :id AND content = :built"
+                ),
+                [
+                    {"blank": BLANKED_CONTENT, "id": row_id, "built": content}
+                    for row_id, content in rows
+                ],
+            )
 
 
 def _document_loads_schema(staged: StagedSource) -> str | None:
