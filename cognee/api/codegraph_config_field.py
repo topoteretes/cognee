@@ -11,7 +11,9 @@ CODEGRAPH_CONFIG_DESCRIPTION = (
     "false indexes the code graph only, leaving the README and docs out), "
     "'treat_as_repository' (every raw_data entry is a repository path or git URL, cloned "
     "or used in place without detection), 'repo_credentials' (a token for cloning private "
-    "repository URLs), 'index_vectors' (also embed the code facts) and 'batch_size'."
+    "repository URLs), 'branch' (the branch to clone for repository URLs instead of the "
+    "remote's default; not for local paths), 'index_vectors' (also embed the code facts) "
+    "and 'batch_size'."
 )
 
 

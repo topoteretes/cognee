@@ -592,7 +592,8 @@ def check_declared_repositories(data, branch: str | None = None) -> list[tuple]:
         if local_spec is not None:
             raise CodeRepositoryError(
                 message=f"branch is only supported for remote repositories, but '{local_spec}' "
-                "is a local path. Check the branch out in that directory instead."
+                "is a local path. Check the branch out in that directory instead.",
+                status_code=400,  # a caller mistake, not a failure
             )
     return wrapped
 

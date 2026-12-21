@@ -284,7 +284,6 @@ async def test_a_key_given_both_ways_with_different_values_raises(env):
     ("kwargs", "message"),
     [
         ({"content_type": "code", "session_id": "s1"}, "session_id is not applicable"),
-        ({"content_type": "code", "branch": "dev"}, "branch is supported only without"),
         ({"codegraph_config": CODE_ONLY, "session_id": "s1"}, "only for permanent ingestion"),
         ({"codegraph_config": CODE_ONLY, "content_type": "skills"}, "only for permanent"),
         ({"codegraph_config": CODE_ONLY, "dry_run": True}, "only for permanent ingestion"),
@@ -299,6 +298,17 @@ async def test_options_no_path_would_read_are_refused(env, kwargs, message):
         await _remember(env, "/local/repo", **kwargs)
 
     env.add.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore::FutureWarning")
+@pytest.mark.parametrize(
+    "kwargs", [{"codegraph_config": {"branch": "dev"}}, {"branch": "dev"}], ids=["key", "alias"]
+)
+async def test_the_code_content_type_clones_the_branch_asked_for(env, kwargs):
+    await _remember(env, "https://github.com/org/repo", content_type="code", **kwargs)
+
+    assert env.add.await_args.kwargs["codegraph_config"] == {**CODE_ONLY, "branch": "dev"}
 
 
 @pytest.mark.asyncio

@@ -63,6 +63,7 @@ from cognee.shared.session_id import normalize_session_id
 from cognee.tasks.code_graph.config import (
     CodeGraphConfig,
     add_codegraph_options,
+    apply_branch_argument,
     cognify_codegraph_options,
     validate_codegraph_config,
 )
@@ -226,6 +227,7 @@ class RememberKwargs(TypedDict, total=False):
     # same name. index_vectors also has its cogx-archive meaning.
     index_vectors: bool
     repo_credentials: str
+    # Deprecated alias of codegraph_config["branch"] (FutureWarning); never forwarded.
     branch: str
     skills_text: str
     skill_name: str
@@ -270,7 +272,6 @@ _ADD_ONLY = frozenset(
         "write_disposition",
         "query",
         "max_rows_per_table",
-        "branch",
     }
 )
 _COGNIFY_ONLY = frozenset(
@@ -391,7 +392,7 @@ async def _remember_repositories(
     from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError, redact_repo_spec
 
     if not isolate_failures:
-        check_declared_repositories(specs, branch=add_kwargs.get("branch"))
+        check_declared_repositories(specs, branch=codegraph_config.get("branch"))
 
     # A code-only add makes no LLM or embedding call, so it must not demand a key;
     # with index_vectors the code facts are embedded, so the checks stay on.
@@ -1502,8 +1503,9 @@ async def remember(
     While ``cognee.serve(url=...)`` is active, typed entries and ordinary
     remember calls are sent to that instance; ``MemorySource`` imports and
     dry runs raise ``ValueError`` instead. Options the remote request would
-    drop (``extractor``, ``summary_method``, ``branch``,
-    ``early_chunk_indexing``, ``session_ids``) raise ``ValueError`` too.
+    drop (``extractor``, ``summary_method``, ``early_chunk_indexing``,
+    ``session_ids``) raise ``ValueError`` too; ``codegraph_config``, its branch
+    included, is sent.
 
     Args:
         data: The data to store: text, file paths, URLs, ``DataItem``s, typed memory
@@ -1578,7 +1580,10 @@ async def remember(
         codegraph_config: Options for the code repositories of this call (see
             ``CodeGraphConfig``), handed to both ``add()`` and ``cognify()``.
             ``index_vectors`` also embeds the code facts, ``repo_credentials``
-            clones private repository URLs, and ``include_documents=False``
+            clones private repository URLs, ``branch`` clones that branch of the
+            repository URLs instead of the remote's default (also with
+            ``content_type="code"``; refused for a local path and with
+            ``session_id``), and ``include_documents=False``
             indexes the code graph only, leaving the README and docs out.
             ``treat_as_repository=True`` takes ``data`` as a repository path or
             git URL (or a list of them), also where ``add()`` detects none: an
@@ -1613,8 +1618,9 @@ async def remember(
         **kwargs: Additional options -- see ``RememberKwargs``. On the
             add+cognify path each option is forwarded to ``add()``,
             ``cognify()``, or both, and an option outside that routing raises
-            ``TypeError``. ``branch`` (without ``content_type``) clones that branch
-            of a repository URL; see ``add()``.
+            ``TypeError``. ``branch`` is deprecated: pass
+            ``codegraph_config={"branch": ...}``. It still works, with a
+            ``FutureWarning``, and acts exactly as that key; passing both raises.
 
     Returns:
         RememberResult, DryRunEstimate, PresortReport, or dict: a promise-like
@@ -1662,6 +1668,12 @@ async def remember(
         raise ValueError(
             "codegraph_config is supported only for permanent ingestion: not with dry_run, "
             "memory entries or MemorySource imports."
+        )
+    if "branch" in kwargs:
+        # The deprecated argument becomes codegraph_config["branch"]; past here nothing
+        # reads it. After the check above, so those calls ignore it as they always did.
+        kwargs["codegraph_config"] = apply_branch_argument(
+            kwargs.get("codegraph_config"), kwargs.pop("branch")
         )
     # A graph_model schema is checked here, before add() stores anything: in background
     # mode add() and cognify() run after this call returns. cognify() still receives the
@@ -1928,7 +1940,12 @@ async def remember(
         raise ValueError("extractor is not supported when session_id is provided.")
     if session_id is not None and kwargs.get("summary_method") is not None:
         raise ValueError("summary_method is not supported when session_id is provided.")
-    if session_id is not None and kwargs.get("branch") is not None:
+    codegraph_config = kwargs.get("codegraph_config")
+    if (
+        session_id is not None
+        and isinstance(codegraph_config, dict)
+        and codegraph_config.get("branch") is not None
+    ):
         # The session path never calls add(), so the branch would be dropped silently.
         raise ValueError("branch is not supported when session_id is provided.")
     if session_id is not None and kwargs.get("data_item_executor") is not None:
@@ -2059,12 +2076,6 @@ async def _remember_inner(
                 "summary_method is not supported while connected to a remote Cognee "
                 "instance. Call cognee.disconnect() to choose the summary method locally."
             )
-        if kwargs.get("branch") is not None:
-            # Same as extractor: client.remember() would drop it.
-            raise ValueError(
-                "branch is not supported while connected to a remote Cognee instance. "
-                "Call cognee.disconnect() to clone the branch locally."
-            )
         if kwargs.get("early_chunk_indexing") is not None:
             # Same as extractor: the remote runs its own setting, and
             # client.remember() would drop this one, as cognify() refuses it.
@@ -2136,12 +2147,6 @@ async def _remember_inner(
             raise ValueError(
                 "session_id is not applicable to content_type='code'; code graphs are "
                 "stored in the permanent graph, not a session cache."
-            )
-        if kwargs.get("branch") is not None:
-            # Kept refused for the deprecated spelling; codegraph_config takes a branch.
-            raise ValueError(
-                "branch is supported only without content_type: pass the repository URL "
-                "to remember() directly."
             )
         kwargs.pop("content_type")
         codegraph_config = _code_content_type_config(
@@ -2223,12 +2228,6 @@ async def _remember_inner(
         raise ValueError(
             "repo_credentials is supported only for content_type='code'; pass "
             "codegraph_config={'repo_credentials': ...} instead."
-        )
-    if kwargs.get("branch") is not None and content_type is not None:
-        # Only the add() route reads it, so a content_type call would drop it silently.
-        raise ValueError(
-            "branch is supported only without content_type: pass the repository URL "
-            "to remember() directly."
         )
     if declared_repositories:
         from cognee.tasks.code_graph.code_repo import (
