@@ -5,6 +5,7 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cognee.exceptions import CogneeConfigurationError
+from cognee.infrastructure.databases.vector.config import get_vectordb_config
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.overload_policy import OverloadPolicy, PacingBudget
 
@@ -92,14 +93,18 @@ def default_max_concurrent_requests(provider: str | None, model: str | None) -> 
     return HOSTED_DEFAULT_EMBEDDING_MAX_CONCURRENT_REQUESTS
 
 
-def cap_from_max_concurrent_data_points(default_cap: int, data_points: int) -> int:
+def cap_from_max_concurrent_data_points(data_points: int, request_size: int) -> int:
     """The request cap an EMBEDDING_MAX_CONCURRENT_DATA_POINTS value stands for.
 
-    The default cap scaled by how far the value is from its old default, so a
-    deployment that doubled it gets twice the default cap.
+    The setting counts data points in flight, so the cap is as many requests as hold
+    that many texts, at least one: the meaning it had as the per-step bound.
     """
-    scaled = default_cap * data_points / LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS
-    return max(1, round(scaled))
+    return max(1, data_points // request_size)
+
+
+def _request_size(config) -> int:
+    """Texts per embedding request: the batch size, or a smaller vector write batch."""
+    return min(config.embedding_batch_size, get_vectordb_config().vector_write_batch_size)
 
 
 class KeylessEmbedderNotInstalledError(CogneeConfigurationError):
@@ -201,8 +206,9 @@ class EmbeddingConfig(BaseSettings):
     # shared by every caller; 0 means no cap. Holds only an explicit value: unset,
     # effective_max_concurrent_requests works the default out per request.
     embedding_max_concurrent_requests: int | None = Field(default=None, ge=0)
-    # The old per-storage-step bound, still set by existing deployments; a value other
-    # than its default scales the request cap (cap_from_max_concurrent_data_points).
+    # The old per-storage-step bound on data points in flight, still set by existing
+    # deployments; a value other than its default sets the request cap to that many
+    # data points in requests (cap_from_max_concurrent_data_points).
     embedding_max_concurrent_data_points: int = Field(
         default=LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS, ge=1
     )
@@ -343,20 +349,20 @@ def resolve_embedding_defaults(config, llm_config) -> tuple[str | None, str | No
 def effective_max_concurrent_requests(config, llm_config) -> int:
     """The embedding request cap in force now; 0 means no cap.
 
-    An explicit EMBEDDING_MAX_CONCURRENT_REQUESTS wins. Otherwise the default comes
-    from the provider and model the engine runs with (the keyless fastembed default
-    included), scaled by EMBEDDING_MAX_CONCURRENT_DATA_POINTS when a deployment
-    changed it. Worked out per request, so a provider switched through the
+    An explicit EMBEDDING_MAX_CONCURRENT_REQUESTS wins. Next, an
+    EMBEDDING_MAX_CONCURRENT_DATA_POINTS a deployment changed sets the cap as data
+    points in flight, divided by the request size. Otherwise the default comes from
+    the provider and model the engine runs with (the keyless fastembed default
+    included). Worked out per request, so a provider switched through the
     configuration API gets its own default.
     """
     if config.embedding_max_concurrent_requests is not None:
         return config.embedding_max_concurrent_requests
-    provider, model = resolve_embedding_names(config, llm_config)
-    cap = default_max_concurrent_requests(provider, model)
     data_points = config.embedding_max_concurrent_data_points
     if data_points != LEGACY_DEFAULT_EMBEDDING_MAX_CONCURRENT_DATA_POINTS:
-        cap = cap_from_max_concurrent_data_points(cap, data_points)
-    return cap
+        return cap_from_max_concurrent_data_points(data_points, _request_size(config))
+    provider, model = resolve_embedding_names(config, llm_config)
+    return default_max_concurrent_requests(provider, model)
 
 
 @lru_cache
