@@ -12,7 +12,9 @@ the revision of what was emitted for them (``manifest_row_revision``):
 * a row the manifest no longer has, or has with another revision, is deleted here: its
   node, its vector and its edges, and with them the edges other rows had to it;
 * a row the graph holds as the manifest has it is left alone: the run does not read,
-  write or embed it (``DltSourceDocument._applied_row_ids``);
+  write or embed it (``DltSourceDocument._applied_row_ids``). It has to hold the row
+  whole: a row's edge to its table is the last thing written for it, so a row a run
+  stopped in the middle of has none and is replaced like a changed one;
 * every other row of the manifest is emitted by the tasks that follow, which also write
   again the foreign-key edges of kept rows that point at a row emitted now.
 
@@ -25,9 +27,13 @@ since the manifest it is built on, the unchanged rows linked with them, and the 
 delete. Those are then all that is compared (``_examined_rows``): the rest of the source
 is neither read from the graph nor touched.
 
-Value nodes belong to the source, not to its rows, so a value many rows share carries
-one owner. The ones the deleted rows pointed at are noted, and those no row points at any
-more are removed once the run has written its rows (``dlt_unheld_values``).
+Value and time nodes belong to the source, not to its rows, so one many rows share
+carries one owner. The ones the deleted rows pointed at are noted, and those no row points
+at any more are removed once the run has written its rows (``dlt_unheld_values``).
+
+Tables and columns are the source's too. They are written with the first rows a run
+emits; a run that emits none (only removals, or a change to the source that leaves every
+row as it was, such as its label) writes the tables here.
 
 The source is purged whole, as before, when its rows cannot be told apart in the graph:
 it was built before rows owned their output, or the graph keeps no ownership in it. That
@@ -214,18 +220,23 @@ async def _replace_changed_rows(
     from cognee.tasks.ingestion.extract_dlt_source_edges import manifest_tables
 
     tables = manifest.get("tables", {})
+    node_set = doc.node_set_names()
     wanted = {
         row["node_id"]: manifest_row_revision(
-            row, tables.get(row["table_name"], {}).get("foreign_keys", [])
+            row, tables.get(row["table_name"], {}).get("foreign_keys", []), node_set
         )
         for row in manifest.get("rows", [])
     }
-    stale = sorted(
-        node_id
-        for node_id, revision in applied.items()
-        if node_id not in wanted or wanted[node_id] != revision
+    kept = await _rows_written_whole(
+        doc,
+        manifest,
+        {
+            node_id
+            for node_id, revision in applied.items()
+            if node_id in wanted and wanted[node_id] == revision
+        },
     )
-    kept = set(applied) - set(stale)
+    stale = sorted(set(applied) - kept)
 
     if stale:
         # Replacing rows deletes from the dataset, as purging the source does: a denial
@@ -266,9 +277,10 @@ async def _replace_changed_rows(
         )
 
     emitted = len(wanted) - len(kept)
-    if stale and not emitted:
-        # No row follows to carry the tables through the tasks after this one, and a
-        # table's row count changed.
+    if not emitted:
+        # No row follows to carry the tables through the tasks after this one, and the
+        # manifest differs from the one the graph was built from: a table's row count,
+        # or something of the source that is in no row, such as its label.
         await emit_dlt_schema_graph(manifest_tables(str(doc.id), manifest), [], ctx)
     logger.info(
         "DLT source data item %s: %d row(s) kept, %d deleted, %d to emit.",
@@ -303,6 +315,34 @@ async def _values_the_source_holds(
     return {
         by_text[node_id] for node_id, data in found.items() if source_key in data.source_ref_keys
     }
+
+
+async def _rows_written_whole(doc: Document, manifest: dict, row_ids: set[str]) -> set[str]:
+    """The rows of ``row_ids`` that have their edge to their table.
+
+    That edge is the last thing ``emit_dlt_schema_graph`` writes for a row, after its node,
+    its vector and its other edges. A run that stopped between those writes without
+    rolling back (the process was killed, or the rollback failed too) left the row with
+    its node and revision and without some of its edges; taking it for written would
+    leave them missing for good.
+    """
+    from cognee.infrastructure.databases.graph import get_graph_engine
+    from cognee.tasks.ingestion.dlt_schema_graph import ROW_OF_TABLE_EDGE, _table_node_id
+
+    if not row_ids:
+        return set()
+    scope = str(doc.id)
+    table_node_ids: dict[str, str] = {}
+    edges = []
+    for row in manifest.get("rows", []):
+        if row["node_id"] not in row_ids:
+            continue
+        table_name = row["table_name"]
+        if table_name not in table_node_ids:
+            table_node_ids[table_name] = str(_table_node_id(table_name, scope))
+        edges.append((row["node_id"], table_node_ids[table_name], ROW_OF_TABLE_EDGE))
+    graph = await get_graph_engine()
+    return {str(source_id) for source_id, _, _ in await graph.has_edges(edges)}
 
 
 async def _invalidate_sessions(ctx: "PipelineContext", node_ids, edge_ids) -> None:

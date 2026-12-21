@@ -231,13 +231,11 @@ async def test_changed_output_settings_read_the_source_whole(embedded, tmp_path,
     embedded.clear()
 
     # PostgreSQL staging names a table with its dataset, and a selection names it as staged.
-    await source.sync(
-        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]}
-    )
+    await source.sync(column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]})
 
     assert len(rows_read) == 5, "what is emitted for a row changed, for every row"
     assert "base" not in await _manifest()
-    assert len(_row_texts(embedded)) == 3, "and the rows whose text changed are embedded again"
+    assert len(_row_texts(embedded)) == 3, "and the rows whose output changed are written again"
 
 
 @pytest.mark.asyncio

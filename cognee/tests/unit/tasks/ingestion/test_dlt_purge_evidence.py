@@ -35,6 +35,21 @@ def _patch(monkeypatch, order, graph_error=None):
         "cognee.modules.graph.methods.delete_data_nodes_and_edges"
     )
     monkeypatch.setattr(graph_module, "delete_data_nodes_and_edges", _delete_graph)
+
+    async def _no_rows_to_tell_apart(dataset_id, data_id):
+        return None
+
+    # A source whose rows cannot be told apart in the graph is purged whole.
+    purge_module = importlib.import_module(
+        "cognee.tasks.ingestion.purge_stale_dlt_source_artifacts"
+    )
+    monkeypatch.setattr(purge_module, "_applied_rows", _no_rows_to_tell_apart)
+
+    async def _whole_manifest(raw_data_location):
+        return {"version": 1, "tables": {}, "rows": []}
+
+    # The manifest says whether it is one of every row or one of changes.
+    monkeypatch.setattr("cognee.tasks.ingestion.dlt_utils.load_dlt_manifest", _whole_manifest)
     monkeypatch.setattr(
         "cognee.modules.provenance.edge_evidence.delete_edge_evidence", _delete_evidence
     )
@@ -48,7 +63,7 @@ def _patch(monkeypatch, order, graph_error=None):
 async def test_evidence_of_a_purged_source_is_deleted_after_its_graph_and_sessions(monkeypatch):
     order = []
     _patch(monkeypatch, order)
-    doc = DltSourceDocument.model_construct(id=uuid4())
+    doc = DltSourceDocument.model_construct(id=uuid4(), raw_data_location="manifest")
 
     await purge_stale_dlt_source_artifacts([doc], ctx=_ctx())
 
@@ -60,7 +75,7 @@ async def test_a_refused_graph_delete_leaves_the_evidence(monkeypatch):
     """The graph delete authorizes; evidence must not go when it is refused."""
     order = []
     _patch(monkeypatch, order, graph_error=PermissionError("no delete permission"))
-    doc = DltSourceDocument.model_construct(id=uuid4())
+    doc = DltSourceDocument.model_construct(id=uuid4(), raw_data_location="manifest")
 
     with pytest.raises(PermissionError):
         await purge_stale_dlt_source_artifacts([doc], ctx=_ctx())
@@ -80,7 +95,7 @@ async def test_a_failed_evidence_delete_still_invalidates_the_sessions(monkeypat
     monkeypatch.setattr(
         "cognee.modules.provenance.edge_evidence.delete_edge_evidence", _failing_evidence
     )
-    doc = DltSourceDocument.model_construct(id=uuid4())
+    doc = DltSourceDocument.model_construct(id=uuid4(), raw_data_location="manifest")
 
     with pytest.raises(OSError):
         await purge_stale_dlt_source_artifacts([doc], ctx=_ctx())

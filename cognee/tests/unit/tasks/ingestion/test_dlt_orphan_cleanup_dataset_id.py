@@ -16,6 +16,8 @@ import pytest
 from cognee.tasks.ingestion.dlt_utils import (
     DLT_CLEANUP_COMPLETED,
     DLT_CLEANUP_INCOMPLETE,
+    DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
+    DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
     DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
     worst_dlt_cleanup,
 )
@@ -154,3 +156,43 @@ async def test_resolve_dlt_sources_cleanup_passes_dataset_id_through():
     assert orphans.await_count >= 1
     for call in orphans.await_args_list:
         assert call.kwargs["dataset_id"] == shared_dataset_id
+
+
+@pytest.mark.asyncio
+async def test_a_manifest_stored_since_the_empty_read_is_not_forgotten(monkeypatch):
+    """A sync that refilled the source stored another manifest under the same id: the empty
+    load forgets only the one it read."""
+    dataset_id, refilled, unchanged = uuid4(), uuid4(), uuid4()
+    stored = [
+        SimpleNamespace(id=refilled, content_hash="refilled"),
+        SimpleNamespace(id=unchanged, content_hash="as read"),
+    ]
+    monkeypatch.setattr(
+        importlib.import_module("cognee.modules.data.methods.get_dataset_data_by_ids"),
+        "get_dataset_data_by_ids",
+        AsyncMock(return_value=stored),
+    )
+    orphans = AsyncMock(return_value=DLT_CLEANUP_COMPLETED)
+    monkeypatch.setattr(resolve, "_delete_dlt_orphans", orphans)
+
+    outcome = await resolve._forget_emptied_sources(
+        {refilled: "as read", unchanged: "as read"},
+        "notes",
+        SimpleNamespace(id=uuid4()),
+        dataset_id,
+    )
+
+    assert outcome == DLT_CLEANUP_COMPLETED
+    assert orphans.await_args.kwargs["candidate_ids"] == {unchanged}
+
+
+def test_an_emptied_source_is_forgotten_only_when_asked_and_read_whole():
+    stored = SimpleNamespace(system_metadata={"tables": ["invoices", "orders"]})
+    whole = frozenset({"orders", "invoices"})
+
+    assert resolve._kept_empty_source(stored, whole, True) is None
+    assert resolve._kept_empty_source(stored, whole, False) == DLT_CLEANUP_SKIPPED_EMPTY_SOURCE
+    assert (
+        resolve._kept_empty_source(stored, frozenset({"orders"}), True)
+        == DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
+    )

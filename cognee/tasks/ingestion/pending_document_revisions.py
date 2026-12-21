@@ -42,9 +42,11 @@ from .resolve_dlt_sources import (
     PENDING_REVISION_KEY,
     RECORD_KEY,
     REVISION_KEY,
+    ROW_NODE_SET_KEY,
     _build_document_data_item,
     _external_id,
     document_revision,
+    row_node_set,
 )
 
 logger = get_logger("pending_document_revisions")
@@ -60,10 +62,13 @@ class PendingRevision:
     ``item`` is what the sync would have added for the row, pinned to the document's id;
     None when the row cannot be read from staging (it left staging, the staging database
     is gone, or several staged rows could be the one), so the revision stays pending.
+    ``node_set_changed``: the row names other node sets than the document was built with,
+    or the document predates their recording, so they cannot be compared.
     """
 
     data_id: UUID
     item: DataItem | None
+    node_set_changed: bool = False
 
 
 async def pending_document_revisions(
@@ -99,10 +104,13 @@ async def pending_document_revisions(
             for row in rows.get((meta.get("table_name"), meta.get("external_id")), [])
         ]
         item = _item_of(items, meta)
+        node_set_changed = False
         if item is not None:
             item.system_metadata[RECORD_KEY] = meta.get(RECORD_KEY)
             item.system_metadata[REVISION_KEY] = document_revision(item)
-        revisions.append(PendingRevision(data_id, item))
+            item.system_metadata[ROW_NODE_SET_KEY] = row_node_set(item)
+            node_set_changed = meta.get(ROW_NODE_SET_KEY) != row_node_set(item)
+        revisions.append(PendingRevision(data_id, item, node_set_changed))
     return revisions
 
 
