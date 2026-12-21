@@ -116,7 +116,8 @@ class LessonsPayloadDTO(InDTO):
         examples=[None],
         description=(
             "Return only the lessons with a stamp on this file: its path in the "
-            "repository, as the stamps record it."
+            "repository, as the stamps record it. Such a request reads only those "
+            "lessons: its answer has no `stampedFiles` and no to-do items."
         ),
     )
     max_distance: float | None = Field(
@@ -229,6 +230,15 @@ class LessonsResponseDTO(OutDTO):
     )
     lessons: list[LessonDTO]
     todo_items: list[TodoItemDTO]
+    stamped_files: list[str] | None = Field(
+        default=None,
+        description=(
+            "The files that have a stamp of at least one lesson of the project, each "
+            "its path in the repository, sorted: the values of `file` for which a "
+            "request returns a lesson, so a client asks for no other file. Not cut by "
+            "`limit`. Absent from the answer to a request with `file`."
+        ),
+    )
 
 
 class LessonUseResponseDTO(OutDTO):
@@ -1031,7 +1041,7 @@ def get_datasets_router() -> APIRouter:
         "/{dataset_id}/lessons",
         response_model=LessonsResponseDTO,
         # A key the answer does not hold stays out: `distance` without a query,
-        # the stamp keys without a checked checkout.
+        # the stamp keys without a checked checkout, `stampedFiles` with a file.
         response_model_exclude_unset=True,
         responses={403: {"model": ErrorResponseDTO}},
     )
@@ -1068,7 +1078,8 @@ def get_datasets_router() -> APIRouter:
         - **onlyUnstampedFromOtherProjects** (bool): With a query, leave out the
           lessons of other projects that have a stamp.
         - **file** (Optional[str]): Return only the lessons with a stamp on this file,
-          its path in the repository.
+          its path in the repository. Only those lessons are read: the answer has
+          no `stampedFiles` and an empty `todoItems`.
         - **maxDistance** (Optional[float]): With a query, leave out the lessons
           farther from the query than this distance, and those with no distance.
         - **limit** (Optional[int]): Return at most this many lessons, after ordering.
@@ -1094,7 +1105,12 @@ def get_datasets_router() -> APIRouter:
           for it.
         - **todoItems**: the items the project's sessions left unfinished, each
           `{"id", "text", "gitBranch", "sessionId", "updatedAt"}`. Empty for an
-          empty `projectNodeSets`.
+          empty `projectNodeSets` and for a request with `file`.
+        - **stampedFiles**: the files that have a stamp of at least one lesson of
+          the project (of a failed lesson only with `includeFailed`), each its path
+          in the repository, sorted and not cut by `limit`. A request with `file`
+          returns a lesson only for these, so a client that has this list asks for
+          no other file. Absent from the answer to a request with `file`.
 
         ## Error Codes
         - **403 Forbidden**: Dataset doesn't exist or user doesn't have read access
