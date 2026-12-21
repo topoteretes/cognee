@@ -16,6 +16,10 @@ from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.data.methods.get_dataset_data import get_dataset_data
 from cognee.modules.data.models import Data
 from cognee.modules.users.methods import get_default_user
+from cognee.tests.integration.tasks.connectors.waiting_revisions import (
+    waiting_by_external_id,
+    waiting_revisions,
+)
 from fake_apollo import FakeApollo, serve_over_http
 
 from cognee_connector_apollo import apollo_source
@@ -109,9 +113,11 @@ async def test_a_first_sync_stores_tagged_documents_and_a_quiet_one_changes_noth
 
 
 @pytest.mark.asyncio
-async def test_a_different_node_set_gives_every_document_a_new_id(clean_environment, monkeypatch):
-    """The node set is hashed into a document's identity. That is why it is fixed before the
-    first release: a later change re-extracts every record on the tenant's own LLM key."""
+async def test_a_different_node_set_is_a_new_revision_of_every_document(
+    clean_environment, monkeypatch
+):
+    """The node set is part of a document's revision. That is why it is fixed before the
+    first release: a later change rebuilds every record on the tenant's own LLM key."""
     fake = _workspace()
     await _sync(fake)
     before = {k: d.id for k, d in (await _documents()).items()}
@@ -122,9 +128,9 @@ async def test_a_different_node_set_gives_every_document_a_new_id(clean_environm
     await _sync(fake)
     after = {k: d.id for k, d in (await _documents()).items()}
 
-    assert set(after) == set(before)
-    assert all(after[key] != before[key] for key in before)
-    # _documents() keeps one row per record, so count the rows: the old ones are gone.
+    # Every document keeps its id and waits for the revision with the new node set.
+    assert after == before
+    assert set(await waiting_revisions(DATASET)) == set(before.values())
     assert len(await _rows()) == len(before)
 
 
@@ -138,11 +144,8 @@ async def test_an_enrollment_replaces_only_that_contacts_document(clean_environm
     await _sync(fake)
     after = {k: d.id for k, d in (await _documents()).items()}
 
-    assert set(after) == set(before)
-    assert after["contact:c1"] != before["contact:c1"]
-    assert {k: v for k, v in after.items() if k != "contact:c1"} == {
-        k: v for k, v in before.items() if k != "contact:c1"
-    }
+    assert after == before
+    assert set(await waiting_by_external_id(DATASET)) == {"contact:c1"}
 
 
 @pytest.mark.asyncio
@@ -217,10 +220,11 @@ async def test_a_custom_field_value_is_stored_only_when_its_id_is_listed(clean_e
     assert all(PHONE not in _stored_text(doc) for doc in (await _documents()).values())
 
     await _sync(fake, custom_field_ids=["contact.f1"])
-    assert PHONE in _stored_text((await _documents())["contact:c1"])
+    assert PHONE in (await waiting_by_external_id(DATASET))["contact:c1"].data
 
-    # dropping the field from the list replaces the document again, without the value
+    # dropping the field from the list withdraws that revision: the document is as stored
     await _sync(fake)
+    assert await waiting_revisions(DATASET) == {}
     assert PHONE not in _stored_text((await _documents())["contact:c1"])
 
 
