@@ -253,6 +253,28 @@ async def test_a_revision_that_cannot_be_built_stays_pending_and_is_built_later(
 
 
 @pytest.mark.asyncio
+async def test_a_revision_that_cannot_be_built_is_reported_when_nothing_is_raised(
+    clean_environment, monkeypatch
+):
+    dataset = "reported_build_ds"
+    await _add(dataset, [_page(ALPHA)])
+    await cognee.cognify(datasets=[dataset])
+    await _add(dataset, [_page(BRAVO)])
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("the graph store is unreachable")
+
+    monkeypatch.setattr(incremental_module, "incremental_update", unreachable)
+
+    result = await cognee.cognify(datasets=[dataset], raise_on_error=False)
+
+    (run,) = result.values()
+    assert "ConnectionError" in run.pending_revision_error
+    (document,) = await _documents(dataset)
+    assert document.system_metadata[resolve.PENDING_REVISION_KEY]
+
+
+@pytest.mark.asyncio
 async def test_a_revision_whose_staged_row_is_gone_stays_pending(clean_environment):
     from cognee.tasks.ingestion.ingest_dlt_source import drop_dlt_dataset
 

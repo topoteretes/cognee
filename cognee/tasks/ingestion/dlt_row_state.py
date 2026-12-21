@@ -33,14 +33,16 @@ from cognee.modules.data.methods.get_existing_data_ids import id_batches
 from cognee.shared.logging_utils import get_logger
 
 from .dlt_row_data import DltRowData
-from .exceptions.exceptions import DLTIngestionError
+from .exceptions.exceptions import DLTIngestionError, InvalidDLTArgumentError
 from .ingest_dlt_source import (
     _DETECTION_HASH_COLUMN,
     _FK_TARGET_KEY_PREFIX,
     _ROW_KEY_COLUMN,
     StagedSource,
     _compute_schema_hash,
+    _delete_staged_loads,
     _document_loads_schema,
+    _emptied_staged_tables,
     _empty_staged_tables,
     _is_dlt_column,
     _own_columns,
@@ -49,6 +51,7 @@ from .ingest_dlt_source import (
     _read_rows_from_tables,
     _read_single_table,
     _resolve_primary_key,
+    _staged_load_ids,
     _staging,
     _staging_connection,
 )
@@ -183,6 +186,9 @@ class StoredManifest:
     settings: dict
     raw_data_location: str | None = None
     system_metadata: dict | None = None
+    # Whether a manifest is stored for the source at all: it is, with no ``content_hash``,
+    # when the source has to be built whole.
+    exists: bool = False
 
 
 # Set in a stored manifest's ``system_metadata`` by cognify when the graph does not hold
@@ -597,16 +603,13 @@ class RowState:
         )
         return [AppliedRow(table_name, row_key, node_id) for row_key, node_id in result]
 
-    async def applied_rows_outside(self, table_names: list[str]) -> list[AppliedRow]:
-        """The applied rows of every table of the source other than these."""
+    async def applied_count(self, table_name: str) -> int:
+        """How many rows of a table are applied."""
         result = await self.conn.execute(
-            text(
-                f"SELECT table_name, row_key, node_id FROM {self.rows} "
-                "WHERE source_name = :s AND table_name NOT IN :tables"
-            ).bindparams(bindparam("tables", value=table_names, expanding=True)),
-            self._source,
+            text(f"SELECT COUNT(*) FROM {self.rows} WHERE source_name = :s AND table_name = :t"),
+            {**self._source, "t": table_name},
         )
-        return [AppliedRow(*record) for record in result]
+        return result.scalar_one()
 
     async def applied(self, table_name: str, row_keys: list[str]) -> dict[str, str]:
         """The node id applied for each of these keys of a table that has one."""
@@ -641,6 +644,13 @@ class SourceRead:
     ``read`` returns False when a load shows that the loads before it were read the wrong
     way (a table's key or foreign keys changed, or its rows came to share a key): every
     load is then staged and read again.
+
+    ``emptied`` collects the staged tables cognee emptied after an earlier ``replace``
+    load, on a sync that is not one (``DltRows.emptied_tables``): they hold what arrived
+    since, not the tables. An applied row that is not staged in one of them is therefore
+    not gone, and such a load cannot stand for the whole source when the records have to
+    be started over. The applied rows of a table no load of the sync staged stand too: a
+    sync may read some of a source's tables.
     """
 
     def __init__(
@@ -661,6 +671,7 @@ class SourceRead:
         self.max_rows = max_rows
         self.empty_after_read = empty_after_read
         self.mode: str | None = "plain" if stored is None or max_rows > 0 else None
+        self._stored_table_records: dict[str, dict] | None = None
         self.settings = emission_fingerprint(settings=stored.settings) if stored else ""
         self._start_over()
 
@@ -672,14 +683,47 @@ class SourceRead:
         self.structure: dict[str, str] = {}
         self.changed: dict[str, dict[str, DltRowData]] = {}
         self.changes: SourceChanges | None = None
+        self.emptied: frozenset[str] = frozenset()
+        # (staged load, {table read by a cursor: the dlt loads its staged rows came with}).
+        self.read_cursor_loads: list[tuple[StagedSource, dict[str, list[str]]]] = []
+        # The fingerprint the applied records hold for each table, as the first load found
+        # them: a table this sync does not stage keeps its own.
+        self.applied_structure: dict[str, str] = {}
 
     @property
     def emission(self) -> str:
-        return json.dumps({"settings": self.settings, "tables": self.structure}, sort_keys=True)
+        return json.dumps(
+            {"settings": self.settings, "tables": {**self.applied_structure, **self.structure}},
+            sort_keys=True,
+        )
+
+    async def _stored_tables(self) -> dict[str, dict]:
+        """The tables the stored manifest holds for the source, each with its key and
+        size, as a manifest of changes records them. Read once, when a sync shows it reads
+        some of the source's tables: the others are known from here."""
+        if self._stored_table_records is None:
+            from .dlt_utils import load_dlt_manifest
+
+            manifest = await load_dlt_manifest(self.stored.raw_data_location)
+            tables = {name: dict(table) for name, table in manifest.get("tables", {}).items()}
+            if "base" not in manifest:
+                # A manifest of every row keeps a table's key with its rows.
+                for table in tables.values():
+                    table["row_count"] = 0
+                for row in manifest.get("rows", []):
+                    table = tables[row["table_name"]]
+                    table["primary_key"] = row["primary_key_column"]
+                    table["row_count"] += 1
+            self._stored_table_records = {
+                name: table for name, table in tables.items() if table.get("primary_key")
+            }
+        return self._stored_table_records
 
     async def read(self, staged: StagedSource) -> bool:
         try:
             read_again = await self._read(staged)
+        except InvalidDLTArgumentError:
+            raise
         except Exception as error:
             raise DLTIngestionError(
                 message=f"Failed to read rows from DLT database '{staged.dlt_db_name}': {error}"
@@ -687,25 +731,37 @@ class SourceRead:
         if read_again:
             self.read_everything = True
             return False
+        cursor_tables = [name for name in staged.key_tables if name in staged.schema]
         if self.empty_after_read:
-            # The next replace load rewrites these tables from the source, and nothing
-            # reads them in between: the rows just read are all cognee keeps of them.
-            await _empty_staged_tables(staged)
-        elif staged.key_tables:
-            # A table read by a cursor is appended to: the next load adds to what is left.
+            # The next replace load rewrites these tables from the source: the rows just
+            # read are all cognee keeps of them.
             await _empty_staged_tables(
-                staged,
-                [
-                    *(t for t in staged.key_tables if t in staged.schema),
-                    *staged.key_tables.values(),
-                ],
+                staged, [name for name in staged.schema if name not in cursor_tables]
             )
+        if staged.key_tables:
+            # The keys of a table read by a cursor are read again by every sync.
+            await _empty_staged_tables(staged, list(staged.key_tables.values()), record=False)
+        if cursor_tables:
+            # A table read by a cursor is appended to, and dlt will not send these rows
+            # again: they stay staged until the add has stored what was read from them
+            # (``empty_read_cursor_rows``), so an add that fails finds them at its retry.
+            self.read_cursor_loads.append((staged, await _staged_load_ids(staged, cursor_tables)))
         return True
+
+    async def empty_read_cursor_rows(self) -> None:
+        """Delete the rows this sync read from tables read by a cursor, by the dlt loads
+        they came with. Called once the add stored the manifest built from them."""
+        for staged, loads in self.read_cursor_loads:
+            await _delete_staged_loads(staged, loads)
 
     async def _read(self, staged: StagedSource) -> bool:
         """Read one load. True when every load has to be staged and read again."""
         if not staged.schema:
             return False
+        # The tables of this load cognee emptied after an earlier replace load: on a sync
+        # that is not a replace they hold what arrived since, not the tables.
+        emptied = frozenset() if self.empty_after_read else await _emptied_staged_tables(staged)
+        self.emptied |= emptied
         if self.mode != "plain":
             async with _staging_connection(staged) as conn:
                 await prepare_connection(staged, conn)
@@ -716,7 +772,7 @@ class SourceRead:
                     # The cursor tables were staged with their new rows only.
                     self._start_over()
                     return True
-                outcome = await self._read_tracked(state, staged, conn)
+                outcome = await self._read_tracked(state, staged, conn, emptied)
             if outcome is not None:
                 return outcome
         elif self.stored is not None and not self.started:
@@ -747,6 +803,7 @@ class SourceRead:
             await state.reset()
             self.changes = SourceChanges(staged, stored, "", base=None, tables=self.tables)
             return
+        self.applied_structure = dict(state.applied_structure)
         # A manifest of changes that still waits for cognify: this one takes over its rows.
         carries_waiting = state.waits_for(stored.content_hash)
         if state.pending_id is not None and not carries_waiting:
@@ -760,9 +817,21 @@ class SourceRead:
             carries_waiting=carries_waiting,
         )
 
-    async def _read_tracked(self, state: "RowState", staged: StagedSource, conn) -> bool | None:
+    async def _read_tracked(
+        self, state: "RowState", staged: StagedSource, conn, emptied: frozenset[str]
+    ) -> bool | None:
         """Read one load with the row records. None when its rows cannot be tracked and
         are to be read plain; else whether every load has to be read again."""
+        if self.mode == "whole" and emptied and self.stored.exists:
+            raise InvalidDLTArgumentError(
+                message=(
+                    f"DLT source '{self.stored.source_name}' has to be read whole (its output "
+                    "settings or tables changed, or its last sync was not applied), and its "
+                    f"staged table(s) {sorted(emptied)} hold only what arrived since an "
+                    "earlier load with write_disposition='replace'. Load the source with "
+                    "write_disposition='replace' instead."
+                )
+            )
         for table_name, table_info in staged.schema.items():
             keys = key_columns(table_name, table_info, self.primary_key)
             # A table read by a cursor is staged in part: the keys of all its rows are in
@@ -836,8 +905,23 @@ class SourceRead:
             return False
 
         changes = self.changes
+        keys = self.keys
+        if any(
+            fk.get("ref_table") not in keys
+            for name in staged.schema
+            for fk in self.tables[name]["foreign_keys"]
+        ):
+            # A foreign key into a table this sync does not stage: its rows are the applied
+            # ones, found by the key the stored manifest records for the table.
+            keys = {
+                **{
+                    name: table["primary_key"].split(", ")
+                    for name, table in (await self._stored_tables()).items()
+                },
+                **keys,
+            }
         fk_groups = {
-            name: foreign_key_groups(self.tables[name]["foreign_keys"], self.keys)
+            name: foreign_key_groups(self.tables[name]["foreign_keys"], keys)
             for name in staged.schema
         }
         for table_name, table_info in staged.schema.items():
@@ -858,13 +942,20 @@ class SourceRead:
             applied = await state.applied(table_name, list(self.changed[table_name]))
             for row_key, node_id in applied.items():
                 changes.replaces.setdefault((table_name, row_key), set()).add(node_id)
-            changes.removed.extend(
-                await state.removed_rows(
-                    table_name,
-                    self.keys[table_name],
-                    staged_in=staged.key_tables.get(table_name, table_name),
+            if table_name in emptied:
+                # What is staged is what arrived since: the applied rows that are not
+                # staged stand, and the table is them and the rows that are new.
+                self.tables[table_name]["row_count"] = (
+                    await state.applied_count(table_name) + len(found) - len(applied)
                 )
-            )
+            else:
+                changes.removed.extend(
+                    await state.removed_rows(
+                        table_name,
+                        self.keys[table_name],
+                        staged_in=staged.key_tables.get(table_name, table_name),
+                    )
+                )
 
         # The unchanged rows the changed ones point at. One a foreign key finds by its
         # table's key is found among the applied rows, by that key: its table was staged
@@ -875,7 +966,7 @@ class SourceRead:
             for position, (ref_table, pairs, target_key_columns) in enumerate(
                 fk_groups[table_name]
             ):
-                if not rows_of_table or ref_table not in self.changed:
+                if not rows_of_table:
                     continue
                 if target_key_columns is None:
                     if ref_table not in staged.schema:
@@ -903,7 +994,7 @@ class SourceRead:
                 pointed_at: dict[str, str] = {}
                 for row in rows_of_table.values():
                     target_key = (row.fk_target_keys or {}).get(position)
-                    if target_key is not None and target_key not in self.changed[ref_table]:
+                    if target_key is not None and target_key not in self.changed.get(ref_table, {}):
                         pointed_at[target_key] = ":".join(
                             str(row.row_data.get(column)) for column, _ in pairs
                         )
@@ -926,10 +1017,12 @@ class SourceRead:
         changes.emission = self.emission
         if changes.base is None:
             return self.rows, changes
+        if set(self.applied_structure) - set(self.tables):
+            # The tables this sync did not stage: the source still has them, as stored.
+            for name, table in (await self._stored_tables()).items():
+                self.tables.setdefault(name, table)
         async with _staging_connection(staged) as conn:
             state = await RowState.open(staged, conn, self.stored.source_name)
-            # The rows of a table the source no longer has went with it.
-            changes.removed.extend(await state.applied_rows_outside(list(self.tables)))
             if changes.carries_waiting:
                 for waiting in await state.waiting_nodes():
                     if waiting.row_key in self.changed.get(waiting.table_name, {}):

@@ -12,12 +12,17 @@ every dlt source, connectors included. ``cursor_columns`` ({table: column})
 names, for tables of a database given as a connection string, a column that
 only grows when a row is added or changed (an update time, a sequence): a sync
 then reads only the rows past the last value it saw, and finds the rows that
-left the table by reading its keys. The three selections
-(``column_value_columns``, ``temporal_columns``, ``row_text_columns``) shape the
-graph and the vectors built from relational rows and are ignored by
-document-tagged connector sources. A key
+left the table by reading its keys. The two selections
+(``column_value_columns``, ``temporal_columns``) shape the graph built from
+relational rows and are ignored by document-tagged connector sources. A key
 left unset falls back to its ``IngestionConfig`` (``DLT_*`` env) default
 where the option is consumed.
+
+``forget_empty_source`` applies to a database or dlt resource read as tables: when
+every table of the source loads empty, its record and graph are forgotten. Unset or
+false, they are kept and the add reports ``dlt_cleanup="skipped_empty_source"``:
+an empty read is also what a table truncated for a reload, a wrong database or a
+permission that hides the rows looks like. CSV files and connectors ignore it.
 """
 
 from typing import Any
@@ -40,7 +45,7 @@ class DltConfig(BaseModel):
     max_rows_per_table: int | None = None
     column_value_columns: dict[str, list[str]] | None = None
     temporal_columns: dict[str, list[str]] | None = None
-    row_text_columns: dict[str, list[str]] | None = None
+    forget_empty_source: bool | None = None
     cursor_columns: dict[str, str] | None = None
 
 

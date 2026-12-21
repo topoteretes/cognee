@@ -36,12 +36,14 @@ from .create_dlt_source import (
     is_csv_upload,
 )
 from .data_item import DataItem
-from .dlt_row_data import DltRowData
+from .dlt_row_data import DltRowData, DltRows
 from .dlt_row_state import REBUILD_KEY, StoredManifest
 from .dlt_temporal import temporal_cells
 from .dlt_utils import (
     DLT_CLEANUP_COMPLETED,
     DLT_CLEANUP_INCOMPLETE,
+    DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
+    DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
     DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
     NODE_SET_COLUMN,
     SOURCE_LABEL_ATTR,
@@ -49,8 +51,11 @@ from .dlt_utils import (
     column_selected,
     document_source_tag,
     document_write_disposition,
+    load_dlt_manifest,
+    table_source_name,
     worst_dlt_cleanup,
 )
+from .exceptions.exceptions import InvalidDLTArgumentError
 from .ingest_dlt_source import (
     DocumentRead,
     StagedSource,
@@ -107,14 +112,27 @@ async def check_dlt_replacement(
             ),
             name="DltDocumentSourceNotUpdatable",
         )
-    source_name = getattr(dlt_item, "name", None) or dataset_name
+    source_name = table_source_name(dlt_item, dataset_name)
     manifest_id = await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user)
     if manifest_id != pinned_id:
+        hint = ""
+        dlt_name = getattr(dlt_item, "name", None)
+        if dlt_name and dlt_name != source_name:
+            shared_id = await get_unique_data_id(
+                dlt_manifest_identifier(dataset_name, dlt_name), user
+            )
+            if shared_id == pinned_id:
+                # A database stored before each database had a name of its own.
+                hint = (
+                    f" Document {pinned_id} was stored under the name {dlt_name!r}, which "
+                    "every database shared; this database is now stored under its own. "
+                    "Add it again with add() and forget that document."
+                )
         raise CogneeValidationError(
             message=(
                 f"DLT source {source_name!r} resolves to manifest {manifest_id}, not the "
                 f"document {pinned_id} being updated. update() replaces a DLT source under "
-                "the same source name."
+                f"the same source name.{hint}"
             ),
             name="DltSourceIdentityMismatch",
         )
@@ -146,10 +164,12 @@ async def resolve_dlt_sources(
     clean and no document source. Skipping it (as a background add does) loses neither data:
     the next sync deletes those rows and reads every staged row again.
 
-    A relational source whose tables loaded and hold no row is a confirmed empty
-    snapshot: its manifest is forgotten by ``orphan_cleanup``, like a document whose
-    row left its source. A source that raises while it is read fails the add before
-    anything is deleted, and one that staged no table changes nothing.
+    A relational source whose tables loaded and hold no row is forgotten by
+    ``orphan_cleanup`` only when the caller passed ``forget_empty_source`` and the load
+    read every table its manifest holds (``_kept_empty_source``); otherwise the
+    manifest is kept and the outcome says why. A source that raises while it is read
+    fails the add before anything is deleted, and one that staged no table changes
+    nothing.
     """
     # Lazy-import DLT types so the dlt package is not a hard dependency
     try:
@@ -188,7 +208,7 @@ async def resolve_dlt_sources(
     max_rows_per_table = kwargs.get("max_rows_per_table")
     column_value_columns = kwargs.get("column_value_columns")
     temporal_columns = kwargs.get("temporal_columns")
-    row_text_columns = kwargs.get("row_text_columns")
+    forget_empty_source = bool(kwargs.get("forget_empty_source"))
 
     # Normalise to list for uniform processing
     data_list = data if isinstance(data, list) else [data]
@@ -270,13 +290,16 @@ async def resolve_dlt_sources(
     # --- Relational sources: one manifest DataItem per source -----------
     expanded_items: list[DataItem] = []
     manifest_data_ids: set[UUID] = set()
-    # Sources whose tables loaded and hold no row: a confirmed empty snapshot, so the
-    # source's manifest is forgotten like any other record that left its source. A run
-    # that staged no table (an incremental source with nothing new, a source that has
-    # never loaded) is not one, and changes nothing.
-    emptied_source_names: set[str] = set()
+    # Sources whose tables loaded and hold no row. A run that staged no table (an
+    # incremental source with nothing new, a source that has never loaded) is not one,
+    # and changes nothing. The manifests to forget, by id, with the content hash each
+    # had when its source was read empty; and why the others are kept.
+    emptied_manifests: dict[UUID, str] = {}
+    kept_empty_outcomes: list[str] = []
+    # What is left to do in staging once the add stored the manifests (``DltRows.after_commit``).
+    staged_cleanups: list[Callable[[], Any]] = []
     for dlt_item in relational_items:
-        source_name = getattr(dlt_item, "name", None) or dataset_name
+        source_name = table_source_name(dlt_item, dataset_name)
         rows = await ingest_dlt_source(
             dlt_item,
             dataset_name,
@@ -292,12 +315,31 @@ async def resolve_dlt_sources(
                 primary_key=primary_key,
                 column_value_columns=column_value_columns,
                 temporal_columns=temporal_columns,
-                row_text_columns=row_text_columns,
                 source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
+                node_set=kwargs.get("node_set"),
+                # What a cursor has read past depends on the rows the query selects:
+                # under another query the cursor says nothing, so the source is read whole.
+                query=query if kwargs.get("cursor_columns") else None,
             ),
         )
+        if rows.after_commit is not None:
+            staged_cleanups.append(rows.after_commit)
+        # A source read through its row state that continues from what is applied names
+        # only what changed; any other load is the source, or the part of it that was read.
+        continuing = rows.changes is not None and rows.changes.base is not None
+        if not rows and rows.emptied_tables and not continuing:
+            # Nothing arrived since cognee emptied the staged tables: the stored rows stand.
+            continue
         if source_is_empty(rows):
-            emptied_source_names.add(source_name)
+            if write_disposition != "append":
+                # A source the dataset holds no manifest for owes nothing.
+                stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
+                if stored is not None:
+                    kept = _kept_empty_source(stored, rows.loaded_tables, forget_empty_source)
+                    if kept is None:
+                        emptied_manifests[stored.id] = stored.content_hash
+                    else:
+                        kept_empty_outcomes.append(kept)
             continue
         item = await _build_source_manifest_item(
             rows,
@@ -306,8 +348,14 @@ async def resolve_dlt_sources(
             user,
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
-            row_text_columns=row_text_columns,
             source_label=getattr(dlt_item, SOURCE_LABEL_ATTR, None),
+            # Nothing is built from a load that staged no row, so nothing is kept for it;
+            # and a manifest of changes names no row it leaves as it is.
+            unread=await _kept_stored_rows(
+                source_name, dataset_name, user, dataset_id, rows, write_disposition
+            )
+            if rows and not continuing
+            else None,
         )
         if item is not None:
             if item.data_id in manifest_data_ids:
@@ -350,23 +398,33 @@ async def resolve_dlt_sources(
     # Each document source's loads are recorded last, once its rows are committed and
     # its stale documents handled: a failed add leaves them to be read again
     # (_settle_document_syncs).
-    do_manifest_cleanup = write_disposition != "append" and bool(
-        manifest_data_ids or emptied_source_names
-    )
+    do_manifest_cleanup = write_disposition != "append" and bool(manifest_data_ids)
     do_document_cleanup = bool(document_syncs)
 
     orphan_cleanup: Callable[[], Any] | None = None
-    if do_manifest_cleanup or do_document_cleanup:
+    if (
+        do_manifest_cleanup
+        or do_document_cleanup
+        or emptied_manifests
+        or kept_empty_outcomes
+        or staged_cleanups
+    ):
 
         async def _after_commit() -> str:
-            outcomes = [DLT_CLEANUP_COMPLETED]
+            for staged_cleanup in staged_cleanups:
+                await staged_cleanup()
+            outcomes = [DLT_CLEANUP_COMPLETED, *kept_empty_outcomes]
+            if emptied_manifests:
+                outcomes.append(
+                    await _forget_emptied_sources(emptied_manifests, dataset_name, user, dataset_id)
+                )
             if do_manifest_cleanup:
                 outcomes.append(
                     await _delete_dlt_orphans(
                         dataset_name,
                         user,
                         manifest_data_ids,
-                        manifest_source_names=ingested_source_names | emptied_source_names,
+                        manifest_source_names=ingested_source_names,
                         dataset_id=dataset_id,
                     )
                 )
@@ -446,6 +504,214 @@ def _log_structured_inputs_without_dlt(data_list: list) -> None:
         )
 
 
+async def _stored_manifest(source_name: str, dataset_name: str, user: User, dataset_id: UUID):
+    """The manifest record the dataset holds for a table source, or None."""
+    from cognee.modules.data.methods.get_dataset_data_by_ids import get_dataset_data_by_ids
+
+    manifest_id = await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user)
+    for record in await get_dataset_data_by_ids(dataset_id, [manifest_id]):
+        scope = _metadata_scope(record.system_metadata)
+        if scope is not None and scope[0] == "dlt_source":
+            return record
+    return None
+
+
+async def _kept_stored_rows(
+    source_name: str,
+    dataset_name: str,
+    user: User,
+    dataset_id: UUID,
+    rows: DltRows,
+    write_disposition: str,
+) -> dict | None:
+    """The tables and rows of a source's stored manifest that this load does not replace,
+    as ``{"tables": ..., "rows": ..., "partial_tables": ...}``; None when it replaces all.
+
+    A load reads the tables it selected (a source loaded with some of its resources, a
+    database read with a ``query`` on one table). What it read replaces what is stored
+    for those tables, and says nothing about the others (``tables``), whose rows the new
+    manifest keeps (``_carry_unread_rows``).
+
+    A table cognee emptied in staging after an earlier ``replace`` load
+    (``DltRows.emptied_tables``) holds only what a merge or append load staged since, so
+    such a load is applied to the stored rows of the table (``partial_tables``): the ones
+    it does not replace are kept too (``_rows_not_staged``).
+    """
+    stored = await _stored_manifest(source_name, dataset_name, user, dataset_id)
+    if stored is None:
+        return None
+    stored_tables = set(stored.system_metadata["tables"])
+    partial = stored_tables & rows.emptied_tables
+    if stored_tables <= rows.loaded_tables and not partial:
+        return None
+    manifest = await load_dlt_manifest(stored.raw_data_location)
+    if "base" in manifest:
+        # A manifest of changes names the rows that changed, not the rows of the source.
+        raise InvalidDLTArgumentError(
+            message=(
+                f"This load reads part of DLT source '{source_name}' and has to be read "
+                "whole (its output settings or tables changed since its last sync), so the "
+                "rest of the source cannot be kept from what is stored. Load the whole "
+                "source with write_disposition='replace'."
+            )
+        )
+    unread_tables = {
+        name: table for name, table in manifest["tables"].items() if name not in rows.loaded_tables
+    }
+    kept = [row for row in manifest["rows"] if row["table_name"] in unread_tables]
+    for table_name in sorted(partial):
+        kept.extend(
+            _rows_not_staged(
+                table_name,
+                [row for row in manifest["rows"] if row["table_name"] == table_name],
+                [row for row in rows if row.table_name == table_name],
+                source_name,
+                write_disposition,
+            )
+        )
+    return {
+        "tables": unread_tables,
+        "rows": kept,
+        "partial_tables": {name: manifest["tables"][name] for name in partial},
+    }
+
+
+def _rows_not_staged(
+    table_name: str,
+    stored_rows: list[dict],
+    staged_rows: list[DltRowData],
+    source_name: str,
+    write_disposition: str,
+) -> list[dict]:
+    """The stored rows of a table emptied in staging that the staged rows do not replace.
+
+    An ``append`` load adds rows: every stored row stays, less one staged again as it is.
+    Any other load (``merge``) replaces a stored row by the staged row with its key, so
+    the rows of the table have to be told apart by key: stored or staged rows that share
+    one, or a key on other columns than the stored rows have, raise, since guessing would
+    keep a replaced row or drop a kept one. A row deleted at the source is in no such
+    load and stays until the next ``replace`` load.
+    """
+    if write_disposition == "append":
+        staged = {(row.primary_key_value, row.content_hash) for row in staged_rows}
+        return [
+            row
+            for row in stored_rows
+            if (row["primary_key_value"], row["content_hash"]) not in staged
+        ]
+
+    def unmatched(reason: str) -> InvalidDLTArgumentError:
+        return InvalidDLTArgumentError(
+            message=(
+                f"Table '{table_name}' of DLT source '{source_name}' was loaded with "
+                "write_disposition='replace' before, which leaves no row of it in staging, "
+                f"so this '{write_disposition}' load is applied to the rows cognee stored. "
+                f"They cannot be matched by key: {reason}. Load the source with "
+                "write_disposition='replace' instead."
+            )
+        )
+
+    stored_keys = [row["primary_key_value"] for row in stored_rows]
+    staged_keys = [row.primary_key_value for row in staged_rows]
+    for kind, keys in (("stored", stored_keys), ("staged", staged_keys)):
+        if len(set(keys)) != len(keys):
+            raise unmatched(f"several {kind} rows share a key")
+    if stored_rows and staged_rows:
+        stored_key, staged_key = (
+            stored_rows[0]["primary_key_column"],
+            ", ".join(staged_rows[0].primary_key_columns),
+        )
+        if stored_key != staged_key:
+            raise unmatched(
+                f"the stored rows are keyed on '{stored_key}' and the staged ones on '{staged_key}'"
+            )
+    replaced = set(staged_keys)
+    return [row for row in stored_rows if row["primary_key_value"] not in replaced]
+
+
+def _carry_unread_rows(
+    unread: dict, fk_lookup: dict, key_columns: dict[str, list[str]], column_lookup
+) -> list[dict]:
+    """The stored rows a load does not replace (``_kept_stored_rows``), as they go into
+    the new manifest.
+
+    A row is kept as it was stored. Its foreign keys into a table that was read are
+    pointed at the rows the manifest now holds for it, by the value recorded with each
+    (a row's node id changes with its content), and one whose target is gone is dropped,
+    as it would be had the row been read. A target that is a kept row itself, which no
+    index of the rows just read finds (a foreign key to a UNIQUE column), stays.
+    """
+    kept_node_ids = {stored_row["node_id"] for stored_row in unread["rows"]}
+    rows = []
+    for stored_row in unread["rows"]:
+        references = []
+        for reference in stored_row["fk_references"]:
+            target_table = reference["target_table"]
+            if target_table not in unread["tables"]:
+                value = reference["target_pk_value"]
+                if reference["target_column"] == ", ".join(key_columns.get(target_table, [])):
+                    node_id = fk_lookup.get((target_table, value))
+                else:
+                    columns = tuple(reference["target_column"].split(", "))
+                    node_id = column_lookup(target_table, columns).get(value)
+                if node_id is None:
+                    if reference["target_node_id"] not in kept_node_ids:
+                        continue
+                    node_id = reference["target_node_id"]
+                reference = {**reference, "target_node_id": str(node_id)}
+            references.append(reference)
+        rows.append({**stored_row, "fk_references": references})
+    return rows
+
+
+def _kept_empty_source(stored, loaded_tables: frozenset[str], forget: bool) -> str | None:
+    """Why the manifest ``stored`` of a source that loaded empty is kept, as a
+    ``DLT_CLEANUP_*`` outcome; None when it is to be forgotten.
+
+    Zero rows prove nothing about a table the load did not read, so a manifest holding
+    one is kept whole (a source loaded with some of its resources selected). An empty
+    read of every table is still what a table truncated for a reload, a wrong database
+    or a permission that hides the rows looks like, so the caller says it is real
+    (``forget_empty_source``).
+    """
+    if not set(stored.system_metadata["tables"]) <= loaded_tables:
+        return DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ
+    if not forget:
+        return DLT_CLEANUP_SKIPPED_EMPTY_SOURCE
+    return None
+
+
+async def _forget_emptied_sources(
+    emptied: dict[UUID, str], dataset_name: str, user: User, dataset_id: UUID
+) -> str:
+    """Forget the manifests of sources that loaded empty, each only while it still has the
+    content hash it had when its source was read. Returns the outcome
+    (``_delete_dlt_orphans``).
+
+    Checked under the dataset lock: a sync that refilled the source since stored another
+    manifest under the same id, which is not this load's to delete.
+    """
+    from cognee.infrastructure.locks import dataset_lock
+    from cognee.modules.data.methods.get_dataset_data_by_ids import get_dataset_data_by_ids
+
+    async with dataset_lock(dataset_id):
+        unchanged = {
+            record.id
+            for record in await get_dataset_data_by_ids(dataset_id, list(emptied))
+            if record.content_hash == emptied[record.id]
+        }
+        if not unchanged:
+            return DLT_CLEANUP_COMPLETED
+        return await _delete_dlt_orphans(
+            dataset_name,
+            user,
+            set(),
+            sources=("dlt_source",),
+            dataset_id=dataset_id,
+            candidate_ids=unchanged,
+        )
+
+
 async def _build_source_manifest_item(
     rows: list[DltRowData],
     source_name: str,
@@ -454,9 +720,17 @@ async def _build_source_manifest_item(
     column_value_columns: dict | None = None,
     temporal_columns: dict | None = None,
     source_label: str | None = None,
-    row_text_columns: dict | None = None,
+    unread: dict | None = None,
 ) -> DataItem | None:
     """Build a single manifest DataItem describing a whole DLT source.
+
+    ``unread`` holds the tables and rows of the source's stored manifest that this load
+    does not replace (``_kept_stored_rows``): the rows are kept as stored, so a load of
+    some of a source's tables replaces those tables only, and a merge or append load of a
+    table emptied in staging the rows it staged only. A new row's foreign key to a kept
+    row finds its target when it references the table's key; one that references another
+    column (a UNIQUE column) does not, since a manifest keeps a row's key and text, not
+    its cells.
 
     ``source_label`` names the database a connection-string source reads
     (``SOURCE_LABEL_ATTR``); the manifest records it so the source's table nodes
@@ -472,10 +746,7 @@ async def _build_source_manifest_item(
     emission ({"table": ["col", ...]}, "*" wildcards); None falls back to the
     ``dlt_column_value_columns`` ingestion config setting. ``temporal_columns``
     selects the date cells that become Timestamp edges the same way (default
-    setting ``dlt_temporal_columns``: every date cell). ``row_text_columns`` selects
-    the cells that make up each row's text, likewise (default setting
-    ``dlt_row_text_columns``: every cell); a row of a table with none selected has
-    no text and is not embedded.
+    setting ``dlt_temporal_columns``: every date cell).
 
     Rows read through their row state (``DltRows.changes``) make a manifest of the
     whole source as any other rows do, or one of changes (version 2): the changed rows,
@@ -490,8 +761,6 @@ async def _build_source_manifest_item(
         column_value_columns = get_ingestion_config().dlt_column_value_columns
     if temporal_columns is None:
         temporal_columns = get_ingestion_config().dlt_temporal_columns
-    if row_text_columns is None:
-        row_text_columns = get_ingestion_config().dlt_row_text_columns
 
     changes = getattr(rows, "changes", None)
     if changes is not None and changes.base is not None:
@@ -556,6 +825,15 @@ async def _build_source_manifest_item(
         # Every staged table has a key, also one none of these rows belongs to.
         for table_name, table in changes.tables.items():
             key_columns.setdefault(table_name, table["primary_key"].split(", "))
+    if unread is not None:
+        # The stored rows this load does not replace are targets too. A row just read
+        # comes first where an append load left both under one key.
+        for stored_row in unread["rows"]:
+            table_name = stored_row["table_name"]
+            fk_lookup.setdefault(
+                (table_name, stored_row["primary_key_value"]), UUID(stored_row["node_id"])
+            )
+            key_columns.setdefault(table_name, stored_row["primary_key_column"].split(", "))
     rows_of: dict[str, list[tuple[DltRowData, UUID]]] = {}
     for key, row in unique_rows.items():
         rows_of.setdefault(row.table_name, []).append((row, node_ids[key]))
@@ -594,7 +872,6 @@ async def _build_source_manifest_item(
             ),
             column_value_columns=column_value_columns,
             temporal_columns=temporal_columns,
-            row_text_columns=row_text_columns,
         )
         if changes is not None:
             # The nodes the graph may hold for the row as it was: deleted, and the edges
@@ -617,6 +894,14 @@ async def _build_source_manifest_item(
             ref_col,
             ref,
         )
+
+    if unread is not None:
+        tables.update(unread["tables"])
+        # A table emptied in staging keeps what was stored for it only when this load
+        # staged none of its rows.
+        for table_name, table in unread.get("partial_tables", {}).items():
+            tables.setdefault(table_name, table)
+        manifest_rows.extend(_carry_unread_rows(unread, fk_lookup, key_columns, column_lookup))
 
     # Deterministic ordering so the manifest content hash is stable across
     # re-ingests of unchanged data (content change drives reprocessing).
@@ -650,7 +935,17 @@ async def _build_source_manifest_item(
     if source_label:
         manifest["source_label"] = source_label
     manifest_text = json.dumps(manifest, sort_keys=True, separators=(",", ":"), default=str)
-    if changes is not None:
+    # The tables the record says the source has: a manifest of changes shows the tables
+    # its load staged, which may be some of them, so the ones recorded before stay.
+    record_tables = set(manifest["tables"])
+    if changes is not None and changes.base is not None:
+        record_tables |= set((changes.stored.system_metadata or {}).get("tables", []))
+    record_tables = sorted(record_tables)
+    # A manifest that keeps stored rows (``unread``) leaves rows applied that the row
+    # records, which were started over for it, do not name. Recorded, they would pass for
+    # the source and a later sync would take the kept rows for new; left empty, the next
+    # sync reads the source whole.
+    if changes is not None and unread is None:
         from cognee.modules.data.content_hash import compute_content_hash
 
         await changes.record(
@@ -685,7 +980,7 @@ async def _build_source_manifest_item(
             "source": "dlt_source",
             "source_name": source_name,
             "dlt_db_name": dlt_db_name,
-            "tables": sorted(manifest["tables"]),
+            "tables": record_tables,
             "row_count": row_count,
         },
         data_id=data_id,
@@ -693,17 +988,21 @@ async def _build_source_manifest_item(
 
 
 def source_is_empty(rows) -> bool:
-    """Whether a load staged a table source that holds no row: a confirmed empty snapshot.
+    """Whether a load staged tables of a table source that hold no row: a confirmed empty
+    read of them.
 
     A run that staged no table is not one, and neither is a source read through its row
-    state that has no change to show.
+    state that has no change to show. The tables counted are the ones this load staged:
+    the manifest of a source read by its changes also lists the tables it did not stage.
     """
     if rows or not rows.loaded_tables:
         return False
     changes = getattr(rows, "changes", None)
     if changes is None or changes.base is None:
         return True
-    return not any(table["row_count"] for table in changes.tables.values())
+    return not any(
+        table["row_count"] for name, table in changes.tables.items() if name in rows.loaded_tables
+    )
 
 
 async def stored_table_manifest(
@@ -711,6 +1010,7 @@ async def stored_table_manifest(
     dataset_name: str,
     dataset_id: UUID,
     user: User,
+    node_set: list[str] | None = None,
     **settings,
 ) -> StoredManifest | None:
     """What cognee stores for a table source, for a sync that reads only what changed.
@@ -719,12 +1019,17 @@ async def stored_table_manifest(
     configured defaults, as building the manifest does. None when the graph keeps no
     record of which row wrote what, so the rows of a source cannot be replaced one by
     one: the source is then read and built whole, as before.
+
+    ``node_set`` is the one this add gives the source (None keeps the stored one). Every
+    row of a source belongs to its node sets, so under another one the source is built
+    whole: a manifest of changes would leave the rows it does not name in the old ones.
     """
     from cognee.infrastructure.databases.graph import get_graph_engine
     from cognee.infrastructure.databases.provenance.markers import stores_provenance_in_graph
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.infrastructure.databases.unified import get_unified_engine
     from cognee.modules.data.models import Data
+    from cognee.modules.engine.models.node_set import parse_node_set_names
     from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
     from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
 
@@ -740,7 +1045,6 @@ async def stored_table_manifest(
     defaults = {
         "column_value_columns": config.dlt_column_value_columns,
         "temporal_columns": config.dlt_temporal_columns,
-        "row_text_columns": config.dlt_row_text_columns,
     }
     settings = {
         name: defaults.get(name) if value is None else value for name, value in settings.items()
@@ -748,8 +1052,13 @@ async def stored_table_manifest(
     data_id = await get_unique_data_id(dlt_manifest_identifier(dataset_name, source_name), user)
     async with get_relational_engine().get_async_session() as session:
         stored = await session.get(Data, data_id)
-    if stored is None or (stored.system_metadata or {}).get(REBUILD_KEY):
+    if stored is None:
         return StoredManifest(source_name, None, False, settings)
+    other_node_set = node_set is not None and sorted(node_set) != sorted(
+        parse_node_set_names(stored.node_set)
+    )
+    if other_node_set or (stored.system_metadata or {}).get(REBUILD_KEY):
+        return StoredManifest(source_name, None, False, settings, exists=True)
     # The hash of the manifest text, which is the record's content for a source that is
     # added as a manifest and the text derived from the file for a CSV file.
     return StoredManifest(
@@ -759,6 +1068,7 @@ async def stored_table_manifest(
         settings,
         raw_data_location=stored.raw_data_location,
         system_metadata=stored.system_metadata,
+        exists=True,
     )
 
 
@@ -801,7 +1111,6 @@ def manifest_row(
     *,
     column_value_columns: dict | None,
     temporal_columns: dict | None,
-    row_text_columns: dict | None,
 ) -> dict:
     """One row as a source manifest records it: its node id, its text, the rows its foreign
     keys resolve to and the cells that become value and time nodes."""
@@ -811,7 +1120,7 @@ def manifest_row(
         "primary_key_column": ", ".join(row.primary_key_columns),
         "primary_key_value": row.primary_key_value,
         "content_hash": row.content_hash,
-        "text": _build_schema_context_text(row, row_text_columns),
+        "text": _build_schema_context_text(row),
         "fk_references": fk_references,
     }
     timestamps = temporal_cells(row, temporal_columns)
@@ -929,9 +1238,15 @@ def document_revision(item: DataItem) -> str:
     rendered = {
         "text": item.data,
         "url": item.system_metadata.get("url"),
-        "node_set": sorted(item.node_set or []),
+        "node_set": row_node_set(item),
     }
     return hashlib.sha256(json.dumps(rendered, sort_keys=True).encode()).hexdigest()
+
+
+def row_node_set(item: DataItem) -> list[str]:
+    """The node sets a document row names, as recorded on its document
+    (``ROW_NODE_SET_KEY``)."""
+    return sorted(item.node_set or [])
 
 
 def _external_id(row: DltRowData) -> str | None:
@@ -945,9 +1260,12 @@ def _external_id(row: DltRowData) -> str | None:
 # (``document_revision``), kept apart from the document's id. The pending revision is that
 # hash of a newer row that waits in staging: the document still holds the revision before,
 # and the next cognify builds the new one from the staged row
-# (``pending_document_revisions``).
+# (``pending_document_revisions``). The row's own node sets are kept beside the revision:
+# an edit that changes them cannot be applied chunk by chunk, and the revision alone does
+# not say whether it did.
 RECORD_KEY = "record_key"
 REVISION_KEY = "revision"
+ROW_NODE_SET_KEY = "row_node_set"
 PENDING_REVISION_KEY = "pending_revision"
 
 
@@ -1051,6 +1369,7 @@ async def _sync_document_source(
         item.data_id = identity.data_id
         item.system_metadata[RECORD_KEY] = row.primary_key_value
         item.system_metadata[REVISION_KEY] = revision
+        item.system_metadata[ROW_NODE_SET_KEY] = row_node_set(item)
         items.append(item)
     await _refresh_row_metadata(items, dataset_id)
     await _mark_pending_revisions(
@@ -1416,17 +1735,18 @@ async def _stable_row_ids(rows: list[DltRowData], user: User, dataset_id: UUID) 
 
 
 async def _refresh_row_metadata(items: list[DataItem], dataset_id: UUID) -> None:
-    """Write the tree position, the record key and the revision onto rows that are already
-    ingested. add() skips a record whose content is unchanged, so a moved row would
-    otherwise keep its old parent, and a document stored before record keys and revisions
-    were recorded would never get them. Only these keys change, and only where they differ."""
+    """Write the tree position, the record key, the revision and the row's node sets onto
+    rows that are already ingested. add() skips a record whose content is unchanged, so a
+    moved row would otherwise keep its old parent, and a document stored before record keys
+    and revisions were recorded would never get them. Only these keys change, and only
+    where they differ."""
     wanted = {
         item.data_id: refreshed
         for item in items
         if (
             refreshed := {
                 key: item.system_metadata[key]
-                for key in ("structure", RECORD_KEY, REVISION_KEY)
+                for key in ("structure", RECORD_KEY, REVISION_KEY, ROW_NODE_SET_KEY)
                 if key in item.system_metadata
             }
         )
@@ -1652,27 +1972,18 @@ def _clean(value: Any) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def _build_schema_context_text(dlt_row: DltRowData, selection: dict | None) -> str:
-    """Build the text of a DLT row: its table, then one line per selected cell.
+def _build_schema_context_text(dlt_row: DltRowData) -> str:
+    """Build the text of a DLT row: its table, then one line per cell.
 
     The text is the row's document content and what vector search embeds, so it
     holds only what is specific to the row; the table's columns and foreign keys
     are on its SchemaTable node. DLT rows bypass LLM extraction — their graph is
     built deterministically from the relational schema by
     ``extract_dlt_source_edges``.
-
-    ``selection`` maps table name to the columns the text holds ("*" wildcards on
-    either side, as for value nodes). A row of a table with no column selected has
-    no text, "": it keeps its node and is not embedded (``DltSourceDocument.read``).
     """
-    cells = [
-        f"  {key}: {value}"
-        for key, value in dlt_row.row_data.items()
-        if column_selected(selection, dlt_row.table_name, key)
-    ]
-    if not cells:
-        return ""
-    return "\n".join([f"Table: {dlt_row.table_name}", "Row Data:", *cells])
+    lines = [f"Table: {dlt_row.table_name}", "Row Data:"]
+    lines.extend(f"  {key}: {value}" for key, value in dlt_row.row_data.items())
+    return "\n".join(lines)
 
 
 def _resolve_fk_references(
@@ -1708,10 +2019,9 @@ def _resolve_fk_references(
     Both lookups hold only the rows of this manifest, so an FK finds its target
     only when both tables are loaded by the same ``add()``. A target loaded by an
     earlier or a later ``add()`` is never linked, and nothing revisits this row
-    when it arrives. Loading the tables separately does not help within one dataset
-    either: every connection-string source is named ``sql_database``, so a second
-    ``add()`` of the same database maps to the same manifest id and is skipped as
-    already completed.
+    when it arrives. The exception is a source loaded a few tables at a time: the
+    rows its manifest keeps for the tables a load did not read are in
+    ``row_id_lookup`` too (``_build_source_manifest_item``).
     """
     references = []
     key_columns = key_columns or {}

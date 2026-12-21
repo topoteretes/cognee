@@ -35,13 +35,22 @@ SOURCE_LABEL_ATTR = "cognee_source_label"
 CURSOR_TABLES_ATTR = "cognee_cursor_tables"
 # What the staging table of such a keys resource is named, before the table's own name.
 KEYS_TABLE_PREFIX = "cognee_keys_of_"
+# The name a table source's manifest is stored under, when it is not the dlt source's own:
+# dlt names every connection-string source ``sql_database``, so each database carries a
+# name of its own here (``create_dlt_source._database_source_name``).
+SOURCE_NAME_ATTR = "cognee_source_name"
+
+
+def table_source_name(source, dataset_name: str) -> str:
+    """The name a table source's manifest is stored under in a dataset."""
+    return getattr(source, SOURCE_NAME_ATTR, None) or getattr(source, "name", None) or dataset_name
 
 
 # The pipeline every source without a scope (database and CSV sources) staged through
 # before each got a pipeline of its own dataset: one working directory shared across
 # datasets, whose lock a load held for its whole run, so one long load held up every other
-# such load in the process. Nothing loads through it any more; ``drop_dlt_dataset`` still
-# removes what an earlier release left in it.
+# such load in the process, another dataset's included. Nothing loads through it any more;
+# ``drop_dlt_dataset`` still removes what an earlier release left in it.
 UNSCOPED_PIPELINE_NAME = "ingest_dlt_source"
 
 
@@ -49,15 +58,19 @@ def pipeline_name_for_source(source, dataset_id) -> str:
     """The dlt pipeline a source stages through: one per scope and dataset.
 
     A connector names its scope (``PIPELINE_SCOPE_ATTR``). Any other source (a database, a
-    CSV file, a caller's own dlt source) is scoped by its name, the one its manifest is
-    identified by, so two datasets, or two sources of one dataset, never wait for each
-    other's load. A source loaded before this by the shared pipeline starts under its own
-    with no dlt state: a ``replace`` load, the default, has none to lose, and an incremental
-    one reads its source from the start once.
+    CSV file, a caller's own dlt source) is scoped by the name its manifest is stored under
+    (``table_source_name``), so each database has a pipeline, and so a cursor, of its own.
+    A load into one dataset never waits for a load into another. Two sources of one dataset
+    still load one after the other: both hold that dataset's staging lock.
+
+    A source the shared pipeline loaded before starts under its own with no dlt state. A
+    ``replace`` load, the default, has none to lose. An incremental one reads its source
+    from the start once: a ``merge`` load writes the same rows again, an ``append`` load
+    adds them to the staged table a second time.
     """
     scope = getattr(source, PIPELINE_SCOPE_ATTR, None)
     if not isinstance(scope, str) or not scope:
-        scope = f"source:{getattr(source, 'name', None) or ''}"
+        scope = f"source:{table_source_name(source, '')}"
     return pipeline_name_for_scope(scope, dataset_id)
 
 
@@ -198,9 +211,18 @@ DLT_CLEANUP_SKIPPED_RUN_NOT_COMPLETED = "skipped_run_not_completed"
 DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION = "skipped_no_delete_permission"
 # Some records could not be deleted (logged with their ids): the next sync retries them.
 DLT_CLEANUP_INCOMPLETE = "incomplete"
+# A table source loaded empty and its record is kept, since nothing tells a source that
+# lost its rows from one read at the wrong moment or from the wrong place: sync again
+# with ``forget_empty_source`` (``dlt_config``) to forget it.
+DLT_CLEANUP_SKIPPED_EMPTY_SOURCE = "skipped_empty_source"
+# The tables read are empty, but the source's record holds tables this load did not read,
+# so the record is kept whole: sync the whole source.
+DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ = "skipped_empty_partial_read"
 # Worst last: an add with several sources reports the worst outcome of any of them.
 _DLT_CLEANUP_SEVERITY = (
     DLT_CLEANUP_COMPLETED,
+    DLT_CLEANUP_SKIPPED_EMPTY_PARTIAL_READ,
+    DLT_CLEANUP_SKIPPED_EMPTY_SOURCE,
     DLT_CLEANUP_INCOMPLETE,
     DLT_CLEANUP_SKIPPED_NO_DELETE_PERMISSION,
 )
@@ -309,12 +331,13 @@ async def load_dlt_manifest(raw_data_location: str) -> dict:
         return json.loads(file.read())
 
 
-def manifest_row_revision(row: dict, foreign_keys: list) -> str:
+def manifest_row_revision(row: dict, foreign_keys: list, node_set: list[str]) -> str:
     """Hash of what cognee emits for one manifest row, apart from the rows it points at.
 
     Its text, its value cells and its time cells, which the selections of ``add()``
-    decide, and its table's foreign-key definitions. Not the ids of the rows its foreign
-    keys resolve to: when such a row changes, only the edge to it is written again
+    decide, its table's foreign-key definitions, and the node sets the source is added
+    under (``node_set``), which every row of it belongs to. Not the ids of the rows its
+    foreign keys resolve to: when such a row changes, only the edge to it is written again
     (``extract_dlt_source_edges``), not this row.
     """
     import hashlib
@@ -324,6 +347,7 @@ def manifest_row_revision(row: dict, foreign_keys: list) -> str:
         "column_values": row.get("column_values") or {},
         "timestamps": row.get("timestamps") or {},
         "foreign_keys": foreign_keys,
+        "node_set": sorted(node_set),
     }
     return hashlib.sha256(json.dumps(emitted, sort_keys=True, default=str).encode()).hexdigest()
 
