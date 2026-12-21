@@ -128,3 +128,37 @@ async def test_a_forgotten_document_is_not_built_again_from_a_blanked_row(clean_
     await _sync(dataset, [_page(ALPHA)])
 
     assert len(await _documents(dataset)) == 1, "the source sent the record again"
+
+
+@pytest.mark.asyncio
+async def test_a_blanked_row_keeps_its_document_in_a_table_compared_whole(clean_environment):
+    """A table holding a document without a record id is compared whole: a stored document
+    no row read stands for is taken for gone. A blanked row builds no document, and its
+    document was forgotten for that, with no staged text left to build it from again."""
+    from sqlalchemy import select
+
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+
+    dataset = "blank_whole_ds"
+    await _sync(dataset, [_page(ALPHA), _page(BRAVO, "p2")])
+    await cognee.cognify(datasets=[dataset])
+    blanked = next(
+        document
+        for document in await _documents(dataset)
+        if document.system_metadata["external_id"] == "p1"
+    )
+
+    # The other document as one stored without a record id, whose row keeps its text.
+    async with get_relational_engine().get_async_session() as session:
+        other = (await session.execute(select(Data).where(Data.id != blanked.id))).scalars().one()
+        other.system_metadata = {
+            key: value for key, value in other.system_metadata.items() if key != "external_id"
+        }
+        await session.commit()
+
+    await _sync(dataset, [])
+
+    assert blanked.id in {document.id for document in await _documents(dataset)}
+    assert (await _staged_content(dataset))["p1"] == BLANKED_CONTENT
+    assert await _graph_has(ALPHA)

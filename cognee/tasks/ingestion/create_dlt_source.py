@@ -12,6 +12,7 @@ from .dlt_utils import (
     KEYS_TABLE_PREFIX,
     SOURCE_LABEL_ATTR,
     SOURCE_NAME_ATTR,
+    WHOLE_SOURCE_ATTR,
     apply_dlt_runtime_defaults,
 )
 
@@ -163,6 +164,8 @@ def _build_sql_source(
     else:
         source_kwargs = {"credentials": credentials}
         source = sql_database(credentials=credentials, resolve_foreign_keys=True)
+        # Every table the database has: one that is stored and not among them is gone.
+        setattr(source, WHOLE_SOURCE_ATTR, True)
 
     if cursor_columns:
         from dlt.sources.sql_database import sql_table

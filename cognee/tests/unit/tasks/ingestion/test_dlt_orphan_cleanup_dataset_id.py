@@ -175,7 +175,7 @@ async def test_a_manifest_stored_since_the_empty_read_is_not_forgotten(monkeypat
     orphans = AsyncMock(return_value=DLT_CLEANUP_COMPLETED)
     monkeypatch.setattr(resolve, "_delete_dlt_orphans", orphans)
 
-    outcome = await resolve._forget_emptied_sources(
+    outcome = await resolve._forget_sources(
         {refilled: "as read", unchanged: "as read"},
         "notes",
         SimpleNamespace(id=uuid4()),

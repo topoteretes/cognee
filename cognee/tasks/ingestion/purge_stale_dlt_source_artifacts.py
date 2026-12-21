@@ -79,6 +79,7 @@ async def purge_stale_dlt_source_artifacts(
         if applied is None:
             await _purge_whole_source(doc, ctx)
             continue
+        await _refuse_after_lost_links(doc, manifest, ctx)
         await _replace_changed_rows(doc, manifest, applied, ctx)
 
     return documents
@@ -138,15 +139,56 @@ async def _examined_rows(
 
 async def _ask_for_whole_source(data_id: UUID) -> None:
     """Mark a stored manifest so the next sync of its source reads it whole."""
+    from cognee.tasks.ingestion.dlt_row_state import REBUILD_KEY
+
+    await _mark_stored_manifest(data_id, REBUILD_KEY)
+
+
+async def _mark_stored_manifest(data_id: UUID, key: str) -> None:
     from cognee.infrastructure.databases.relational import get_relational_engine
     from cognee.modules.data.models import Data
-    from cognee.tasks.ingestion.dlt_row_state import REBUILD_KEY
 
     async with get_relational_engine().get_async_session() as session:
         stored = await session.get(Data, data_id)
         if stored is not None:
-            stored.system_metadata = {**(stored.system_metadata or {}), REBUILD_KEY: True}
+            stored.system_metadata = {**(stored.system_metadata or {}), key: True}
             await session.commit()
+
+
+async def _refuse_after_lost_links(
+    doc: DltSourceDocument, manifest: dict, ctx: "PipelineContext"
+) -> None:
+    """Fail the run when an earlier run of this manifest deleted rows other rows had edges
+    to and did not complete (``MOVED_LINKS_KEY``).
+
+    Those edges were held by that run alone, between the delete and the write of the rows
+    that replace them. The rows that had them did not change, so no manifest of changes
+    shows them again: only one of every row does, which the next sync builds.
+    """
+    from cognee.infrastructure.databases.relational import get_relational_engine
+    from cognee.modules.data.models import Data
+    from cognee.modules.pipelines.models.DataItemStatus import is_item_stamped
+    from cognee.shared.pipeline_names import COGNIFY_PIPELINE_NAME
+    from cognee.tasks.ingestion.dlt_row_state import MOVED_LINKS_KEY
+    from cognee.tasks.ingestion.exceptions.exceptions import DLTIngestionError
+
+    async with get_relational_engine().get_async_session() as session:
+        stored = await session.get(Data, doc.id)
+    if (
+        stored is None
+        or not (stored.system_metadata or {}).get(MOVED_LINKS_KEY)
+        # The run that set it completed: the mark stays until the next sync stores a
+        # manifest, and a completed manifest that is run again changes nothing.
+        or is_item_stamped(stored, COGNIFY_PIPELINE_NAME, ctx.dataset.id)
+    ):
+        return
+    raise DLTIngestionError(
+        message=(
+            f"An earlier cognify of DLT source '{manifest.get('source_name')}' stopped after "
+            "it deleted changed rows and before it wrote them again, so the links other rows "
+            "had to them may be lost. Add the source again to build it whole."
+        )
+    )
 
 
 async def _applied_rows(dataset_id: UUID, data_id: UUID) -> dict[str, str | None] | None:
@@ -219,6 +261,7 @@ async def _replace_changed_rows(
     from cognee.modules.data.methods import get_authorized_dataset
     from cognee.modules.graph.methods.deleted_graph_elements import DeletedGraphElements
     from cognee.modules.users.exceptions import PermissionDeniedError
+    from cognee.tasks.ingestion.dlt_row_state import MOVED_LINKS_KEY
     from cognee.tasks.ingestion.dlt_schema_graph import (
         column_value_node_id,
         emit_dlt_schema_graph,
@@ -259,6 +302,10 @@ async def _replace_changed_rows(
             )
         unified = await get_unified_engine()
         moved = await _edges_to_replaced_rows(manifest, set(stale), str(doc.id))
+        if moved:
+            # From here to the write of the rows that replace them, this run alone holds
+            # these edges: a run that stops in between is told apart by the mark.
+            await _mark_stored_manifest(doc.id, MOVED_LINKS_KEY)
         removal = await unified.delete_by_source_refs(
             [make_chunk_source_ref_key(ctx.dataset.id, doc.id, UUID(node_id)) for node_id in stale]
         )

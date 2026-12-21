@@ -40,6 +40,7 @@ from cognee.tasks.ingestion.dlt_utils import (
     document_source_tag,
     pipeline_name_for_scope,
     pipeline_name_for_source,
+    whole_source_tables,
 )
 from cognee.tasks.ingestion.exceptions.exceptions import (
     DLTIngestionError,
@@ -302,6 +303,7 @@ async def ingest_dlt_source(
         row_data_list,
         loaded_tables=staged.schema,
         emptied_tables=reader.emptied,
+        source_tables=staged.source_tables,
         changes=changes,
         after_commit=reader.empty_read_cursor_rows if reader.read_cursor_loads else None,
     )
@@ -468,6 +470,8 @@ class StagedSource:
     # For a table read by a cursor: the staged table that holds the keys of all its rows,
     # by the table's name as ``schema`` has it. Not part of ``schema``.
     key_tables: dict = field(default_factory=dict)
+    # The tables the source has now, when it is a whole database (``whole_source_tables``).
+    source_tables: frozenset[str] | None = None
 
 
 async def stage_dlt_source(
@@ -707,7 +711,12 @@ async def _stage_dlt_source(
                 if not await reader.read(staged):
                     break
             else:
-                staged = dataclasses.replace(staged, schema=schema, key_tables={})
+                staged = dataclasses.replace(
+                    staged,
+                    schema=schema,
+                    key_tables={},
+                    source_tables=whole_source_tables(dlt_source),
+                )
                 return staged, await reader.finish(staged)
 
 
