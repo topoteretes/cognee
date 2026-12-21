@@ -143,7 +143,8 @@ async def test_cognify_reconciles_structure_and_compacts_after_its_run():
 
     (call,) = calls
     assert call["after_run_completed"] is compact_vector_store
-    assert call["after_items_ran"] is cognify_module.reconcile_document_structure
+    # The document structure, then the DLT values no row holds any more.
+    assert call["after_items_ran"] is cognify_module._after_items_ran
 
 
 async def _reported_failure_item(*args, **kwargs):
