@@ -270,6 +270,35 @@ async def test_a_changed_row_keeps_the_edges_of_the_rows_that_point_at_it(
 
 
 @pytest.mark.asyncio
+async def test_a_sync_of_one_table_leaves_the_rows_of_the_others(embedded, tmp_path, rows_read):
+    """A sync may read some of a source's tables (a ``query`` on one of them). The rows of
+    the tables it did not stage are not gone from the source."""
+    source = Source(tmp_path / "shop.db")
+    await source.sync()
+    source.run("UPDATE customers SET name = 'Ada L.' WHERE id = 1")
+    await source.sync()
+    assert "base" in await _manifest(), "the stored manifest is one of changes"
+    rows_read.clear()
+
+    source.run("UPDATE orders SET status = 'closed' WHERE id = 10")
+    await source.sync(query="SELECT * FROM orders WHERE id > 0")
+
+    assert rows_read == ["orders:10"]
+    assert set(await _rows()) == {
+        "customers:1",
+        "customers:2",
+        "orders:10",
+        "orders:11",
+        "orders:12",
+    }
+    assert await _references() == {
+        ("orders:10", "customers:1"),
+        ("orders:11", "customers:1"),
+        ("orders:12", "customers:2"),
+    }
+
+
+@pytest.mark.asyncio
 async def test_changes_made_before_cognify_ran_are_carried_by_the_next_sync(
     embedded, tmp_path, rows_read
 ):
@@ -336,13 +365,11 @@ async def test_changed_output_settings_read_the_source_whole(embedded, tmp_path,
     embedded.clear()
 
     # PostgreSQL staging names a table with its dataset, and a selection names it as staged.
-    await source.sync(
-        row_text_columns={"orders": ["status"], f"{DATASET}.orders": ["status"], "*": ["*"]}
-    )
+    await source.sync(column_value_columns={"orders": [], f"{DATASET}.orders": [], "*": ["*"]})
 
     assert len(rows_read) == 5, "what is emitted for a row changed, for every row"
     assert "base" not in await _manifest()
-    assert len(_row_texts(embedded)) == 3, "and the rows whose text changed are embedded again"
+    assert len(_row_texts(embedded)) == 3, "and the rows whose output changed are written again"
 
 
 @pytest.mark.asyncio

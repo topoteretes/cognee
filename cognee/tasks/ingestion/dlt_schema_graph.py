@@ -53,8 +53,8 @@ async def _add_edges_with_their_owners(
 
     A row owns its node (``chunk_ownership``) and what starts at it: its edge to its table,
     its foreign-key edges and its edges to value and time nodes. They go when the row
-    does, and nothing else of the source is touched. Tables, columns and value nodes stay
-    the source's, so a value many rows share carries one owner, not one per row.
+    does, and nothing else of the source is touched. Tables, columns, value and time nodes
+    stay the source's, so a value many rows share carries one owner, not one per row.
     """
     source_ref_key = provenance_kwargs["source_ref_key"]
     if source_ref_key is None:
@@ -83,7 +83,18 @@ async def _add_edges_with_their_owners(
 
 
 def _column_node_id(table_name: str, column: str, scope: str = "") -> UUID:
-    return uuid5(NAMESPACE_OID, name=f"dlt:column:{_table_node_id(table_name, scope)}:{column}")
+    return column_node_id_of_table(_table_node_id(table_name, scope), column)
+
+
+def column_node_id_of_table(table_node_id, column: str) -> UUID:
+    """The node of one column of the table whose node is ``table_node_id``."""
+    return uuid5(NAMESPACE_OID, name=f"dlt:column:{table_node_id}:{column}")
+
+
+# The edge from a row to its table. It is the last thing written for a row, after its
+# node, its vector and every other edge of the batch it is written in, so a row that has
+# it was written whole (``purge_stale_dlt_source_artifacts`` skips only such rows).
+ROW_OF_TABLE_EDGE = "is_row_of"
 
 
 async def emit_dlt_schema_graph(
@@ -154,6 +165,7 @@ async def emit_dlt_schema_graph(
     schema_nodes = []
     schema_edges = []
     fk_row_edges = []
+    row_table_edges = []  # each row's edge to its table, written last
     seen_row_edges = set()
     fk_defs_seen = set()  # (scope, table, column, ref_table, ref_column) for dedup
     column_value_nodes = {}  # node id -> ColumnValue, deduped across rows
@@ -342,15 +354,15 @@ async def emit_dlt_schema_graph(
         # when the table node was emitted by an earlier batch (tables omitted).
         if table_name and not record.get("fk_only"):
             table_node_id = _table_node_id(table_name, record.get("scope", ""))
-            schema_edges.append(
+            row_table_edges.append(
                 (
                     source_uuid,
                     table_node_id,
-                    "is_row_of",
+                    ROW_OF_TABLE_EDGE,
                     {
                         "source_node_id": source_id,
                         "target_node_id": str(table_node_id),
-                        "relationship_name": "is_row_of",
+                        "relationship_name": ROW_OF_TABLE_EDGE,
                     },
                 )
             )
@@ -483,19 +495,27 @@ async def emit_dlt_schema_graph(
     if emitted_value_node_ids is not None:
         emitted_value_node_ids.update(column_value_nodes.keys())
 
-    all_edges = schema_edges + fk_row_edges
+    all_edges = schema_edges + fk_row_edges + row_table_edges
+    stamped_in_graph = provenance_kwargs["source_ref_key"] is not None
+    row_ids = {record["source_id"] for record in row_records}
+    # Where rows own their output, each row's edge to its table goes in a write of its
+    # own after every other edge: a run that stops before it leaves the row without it,
+    # and the next run writes the row again instead of taking it for written. A graph
+    # that keeps no ownership in it rebuilds a changed source whole, so there the edges
+    # go in one write as before.
+    edge_writes = (
+        [schema_edges + fk_row_edges, row_table_edges] if stamped_in_graph else [all_edges]
+    )
+    for edges in edge_writes:
+        if edges:
+            await _add_edges_with_their_owners(graph_engine, edges, row_ids, provenance_kwargs)
     if all_edges:
-        await _add_edges_with_their_owners(
-            graph_engine,
-            all_edges,
-            {record["source_id"] for record in row_records},
-            provenance_kwargs,
-        )
         logger.info(
-            "Added %d edges to graph (%d schema edges, %d FK row edges).",
+            "Added %d edges to graph (%d schema edges, %d FK row edges, %d row-of-table edges).",
             len(all_edges),
             len(schema_edges),
             len(fk_row_edges),
+            len(row_table_edges),
         )
 
     # Register the schema nodes and FK edges in the relational rollback ledger
@@ -504,7 +524,6 @@ async def emit_dlt_schema_graph(
     # in the graph and the ledger is skipped (mirrors add_data_points — no dual
     # tracking). Skipped when no pipeline context is available (e.g. direct
     # task invocation).
-    stamped_in_graph = provenance_kwargs["source_ref_key"] is not None
     if (
         not stamped_in_graph
         and (nodes_to_add or all_edges)
