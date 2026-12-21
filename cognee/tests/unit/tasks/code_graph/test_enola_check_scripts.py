@@ -16,7 +16,6 @@ first two to whichever of the two fixes the doc names. The tests are skipped
 when the binary or git is not installed.
 """
 
-import importlib
 import json
 import shutil
 import subprocess
@@ -24,17 +23,10 @@ import subprocess
 import pytest
 import pytest_asyncio
 
-from cognee.base_config import get_base_config
 from cognee.tasks.code_graph import enola_serve
-from cognee.tasks.code_graph.enola import (
-    EnolaNotInstalledError,
-    find_enola_binary,
-    parse_enola_snapshot,
-    run_enola_generate,
-)
+from cognee.tasks.code_graph.enola import parse_enola_snapshot, run_enola_generate
 from cognee.tasks.code_graph.extract_code_graph import map_facts_to_data_points
-
-storage_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+from cognee.tests.utils.enola import is_enola_installed
 
 CHECK_SCRIPTS_FOLDER = ".cognee/adhoc/"
 CHECK_SCRIPT = CHECK_SCRIPTS_FOLDER + "check_x.py"
@@ -43,16 +35,8 @@ VENV_FILE = ".venv/lib/python3.12/site-packages/dep/__init__.py"
 TEST_FILE = "tests/test_billing.py"
 
 
-def _is_enola_installed() -> bool:
-    try:
-        find_enola_binary()
-        return True
-    except EnolaNotInstalledError:
-        return False
-
-
 pytestmark = [
-    pytest.mark.skipif(not _is_enola_installed(), reason="enola binary is not installed"),
+    pytest.mark.skipif(not is_enola_installed(), reason="enola binary is not installed"),
     pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed"),
 ]
 
@@ -66,15 +50,8 @@ class DefaultIgnoresReplaced(Exception):
 
 
 @pytest_asyncio.fixture
-async def repo(monkeypatch, tmp_path):
+async def repo(enola_serve_sandbox, tmp_path):
     """A checkout with a module, a test, a virtualenv and a check script that git excludes."""
-    monkeypatch.setattr(get_base_config(), "system_root_directory", str(tmp_path / "system"))
-    # enola takes the home folder from HOME, and on Windows from USERPROFILE.
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
-    monkeypatch.delenv("ENOLA_PATH", raising=False)
-    monkeypatch.setattr(storage_module.settings, "accept_local_file_path", True)
-
     # enola_serve stores a checkout under its real path, and tmp_path can lie behind a symlink.
     path = tmp_path.resolve() / "repo"
     files = {
@@ -102,7 +79,6 @@ async def repo(monkeypatch, tmp_path):
         exclude_file.write(CHECK_SCRIPTS_FOLDER + "\n")
 
     yield path
-    await enola_serve.stop()
 
 
 async def _generate(repo) -> tuple[set[str], set[str], set[str]]:
