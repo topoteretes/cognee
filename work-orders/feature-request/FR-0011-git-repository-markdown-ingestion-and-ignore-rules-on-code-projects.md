@@ -547,3 +547,15 @@ Skip: `workstream_action_item_ref` is empty and this work-order is not part of a
 - [FR-0010](FR-0010-local-extraction-apple-gpu-mps-option.md): related ingest-performance FR (out of scope here).
 - ADR-0027 (ProjectMeta `docs/adr/0027-adr-cognee-vendor-mcp-exception.md`): containment decisions.
 - `topoteretes/cognee-community` (GitHub): no repository-markdown guidance found.
+
+---
+
+## Addendum (2026-12-19, FR-0033)
+
+FR-0033 extends the ignore work documented here: the code-repo partition now
+honors a root `.cogneeignore` read-only (committed, or human-approved for a
+local folder), `log` files are skipped as documents, and every folder ingest
+reconciles a required `.cogneeignore` at its target root before listing.
+Managed clones remain creation-exempt. The documents-only behaviour
+implemented by this FR is unchanged. See
+[FR-0033](FR-0033-required-cogneeignore-reconciliation-for-folder-ingestion.md).

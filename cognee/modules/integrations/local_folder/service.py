@@ -206,8 +206,55 @@ def effective_options(credential: IntegrationCredential) -> dict:
     return options_of(credential).effective(server_default_options())
 
 
+def _host_root_for(root: Path, meta: dict) -> str | None:
+    """Host-side folder for a container root (team slots), or None off-stack."""
+    slot_host_path = meta.get("slot_host_path")
+    if not slot_host_path:
+        return None
+    slot = meta.get("slot")
+    try:
+        relative = root.relative_to(Path(f"/sources/{slot}")) if slot else Path(root.name)
+    except ValueError:
+        relative = Path(root.name)
+    return str(Path(slot_host_path) / relative)
+
+
+def cogneeignore_state_for_root(root: Path, meta: dict) -> dict:
+    """FR-0033 probe for UI gating: present? writable here? where on the host?"""
+    from cognee.tasks.ingestion.ignore import (
+        TEMPLATE_VERSION,
+        cogneeignore_present,
+        cogneeignore_zip_path,
+    )
+
+    try:
+        present = cogneeignore_present(root)
+    except OSError:
+        present = False
+    zip_path = None if present else cogneeignore_zip_path(root)
+    return {
+        "present": present,
+        "compressed_present": zip_path is not None,
+        "compressed_path": str(zip_path) if zip_path else None,
+        "writable": bool(root.is_dir() and os.access(root, os.W_OK)),
+        "host_path": _host_root_for(root, meta),
+        "root": str(root),
+        "template_version": TEMPLATE_VERSION,
+    }
+
+
+async def cogneeignore_state(credential: IntegrationCredential) -> dict:
+    meta = metadata_of(credential)
+    root = _resolve_root_input(str(meta["root_uri"]))
+    return cogneeignore_state_for_root(root, meta)
+
+
 def source_view(credential: IntegrationCredential, last_run: LocalFolderSyncRun | None) -> dict:
     meta = metadata_of(credential)
+    try:
+        gate_state = cogneeignore_state_for_root(_resolve_root_input(str(meta["root_uri"])), meta)
+    except Exception:  # noqa: BLE001 - a view must not fail on an unrelated root
+        gate_state = {"present": False, "writable": True, "host_path": None}
     return {
         "id": str(credential.provider_account_id),
         "account_id": credential.provider_account_id,
@@ -222,6 +269,7 @@ def source_view(credential: IntegrationCredential, last_run: LocalFolderSyncRun 
         "requires_preview": bool(meta.get("requires_preview")),
         "preview_generation": meta.get("preview_generation", 1),
         "status": credential.status,
+        "cogneeignore": gate_state,
         "last_run": run_view(last_run) if last_run else None,
     }
 
@@ -351,7 +399,11 @@ def list_source_files(root: Path, options: LocalFolderOptions) -> Listing:
     # file the selection dropped, with the ignore layer's reason.
     ignore = CogneeIgnore(root, exclude=options.exclude)
     skipped: list[tuple[str, str]] = []
-    has_entries = any(root.iterdir()) if root.is_dir() else False
+    # FR-0033: the gate file alone does not make an empty root "has entries" —
+    # it is created by reconcile even when the real contents failed to mount.
+    has_entries = (
+        any(entry.name != ".cogneeignore" for entry in root.iterdir()) if root.is_dir() else False
+    )
     for path in iter_repository_files(root, True, ignore, fail_closed=True):
         relative = path.relative_to(root).as_posix()
         if relative in listed_paths:
@@ -490,6 +542,157 @@ async def adopt_existing_rows(credential: IntegrationCredential, user_id: UUID) 
 # --------------------------------------------------------------------------- #
 
 
+def _gate_blocked(error, root_path: Path, slot_host_path=None, slot=None) -> BlockedRunError:
+    """Map a gate refusal to a blocked run, naming the host path on team stacks.
+
+    The container mounts are read-only, so an unwritable refusal must tell the
+    human exactly where on the host to place the file (or to download it).
+    """
+    reason = "cogneeignore_missing" if error.code == "cogneeignore_denied" else error.code
+    if error.code == "cogneeignore_unwritable" and slot_host_path:
+        host_root = Path(
+            _host_root_for(root_path, {"slot": slot, "slot_host_path": slot_host_path})
+            or slot_host_path
+        )
+        message = (
+            f"{error.message} Fix: the team mount is read-only, so Cognee cannot "
+            f"create it here. Place the file at {host_root / '.cogneeignore'} on the "
+            f"host (cognee-cli ignore init {host_root}), or download "
+            "`cogneeignore.zip` from the source view, unzip it in that folder "
+            "(it contains `.cogneeignore`), then retry."
+        )
+        return BlockedRunError(reason, message)
+    if error.code == "cogneeignore_compressed" and slot_host_path:
+        host_root = Path(
+            _host_root_for(root_path, {"slot": slot, "slot_host_path": slot_host_path})
+            or slot_host_path
+        )
+        return BlockedRunError(
+            reason,
+            f"{error.message} Fix: unzip the archive in {host_root} on the host "
+            "(it contains `.cogneeignore`; show hidden files if needed), then re-run.",
+        )
+    return BlockedRunError(reason, str(error))
+
+
+def _assert_gate_writable(root_path: Path, slot_host_path=None, slot=None) -> None:
+    """Preflight: a missing gate file on an unwritable root blocks before any write."""
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import (
+        IGNORE_FILE_NAME,
+        cogneeignore_present,
+        cogneeignore_zip_path,
+    )
+
+    if cogneeignore_present(root_path) or cogneeignore_zip_path(root_path) is not None:
+        return  # compressed archive: reconcile raises the unzip instruction itself
+    if os.access(root_path, os.W_OK):
+        return
+    raise _gate_blocked(
+        CogneeIgnoreRequiredError(
+            f"`.cogneeignore` is required at {root_path / IGNORE_FILE_NAME} but the "
+            "folder is not writable from here.",
+            code="cogneeignore_unwritable",
+            root=str(root_path),
+            remediation="Place the file at the folder root, then retry.",
+        ),
+        root_path,
+        slot_host_path,
+        slot,
+    )
+
+
+def _gate_missing_block(root_path: Path, slot_host_path=None, slot=None) -> BlockedRunError:
+    """Blocked error for a missing gate file, compressed-aware (FR-0033 iter. 2)."""
+    from cognee.tasks.ingestion.ignore import cogneeignore_zip_path
+
+    zip_path = cogneeignore_zip_path(root_path)
+    if zip_path is not None:
+        message = (
+            f"A compressed template archive was detected at {zip_path}, but folder "
+            f"sync/add requires the uncompressed `.cogneeignore` at "
+            f"{root_path / '.cogneeignore'}. Unzip the archive in that folder first "
+            "(it contains `.cogneeignore`; show hidden files if needed), then re-run."
+        )
+        if slot_host_path:
+            host_root = _host_root_for(root_path, {"slot": slot, "slot_host_path": slot_host_path})
+            message += f" On the host that is `{host_root}` (cognee-cli ignore init {host_root} also works)."
+        return BlockedRunError("cogneeignore_compressed", message)
+    return BlockedRunError(
+        "cogneeignore_missing",
+        f"`.cogneeignore` is required at {root_path / '.cogneeignore'} (FR-0033). "
+        "It is missing or was deleted; restore it from the source view, or place "
+        "any `.cogneeignore` (an empty one is accepted) at the root, then re-run.",
+    )
+
+
+def _reconcile_source_root(
+    root_path: Path,
+    options: LocalFolderOptions,
+    surface: str,
+    slot_host_path=None,
+    slot=None,
+) -> None:
+    """FR-0033 gate for a folder source root; refusal closes any run ``blocked``."""
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import (
+        cogneeignore_present,
+        reconcile_cogneeignore,
+    )
+
+    if cogneeignore_present(root_path):
+        return
+    _assert_gate_writable(root_path, slot_host_path, slot)
+    try:
+        reconcile_cogneeignore(
+            root_path,
+            choice=options.cogneeignore_choice,
+            custom_text=options.custom_cogneeignore_text,
+            surface=surface,
+        )
+    except CogneeIgnoreRequiredError as error:
+        raise _gate_blocked(error, root_path, slot_host_path, slot) from error
+
+
+async def restore_cogneeignore(
+    credential: IntegrationCredential, custom_text: str | None = None
+) -> dict:
+    """FR-0033 restore: rewrite the recorded approved `.cogneeignore` at the source root.
+
+    On team stacks the mount is read-only: restore then refuses with a
+    host-aware blocked error naming where to place the file (Step 2 download
+    endpoint in the UI covers the same need).
+    """
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import cogneeignore_present, reconcile_cogneeignore
+
+    meta = metadata_of(credential)
+    root = _resolve_root_input(str(meta["root_uri"]))
+    if cogneeignore_present(root):
+        return {"state": "present", "root": str(root)}
+    options = options_of(credential)
+    text = custom_text if custom_text is not None else options.custom_cogneeignore_text
+    if options.cogneeignore_choice == "custom" and text is None:
+        raise BlockedRunError(
+            "cogneeignore_invalid",
+            "The recorded custom `.cogneeignore` content is unavailable; supply "
+            "custom_cogneeignore_text to restore this source.",
+        )
+    choice = "custom" if options.cogneeignore_choice == "custom" else "default"
+    _assert_gate_writable(root, meta.get("slot_host_path"), meta.get("slot"))
+    try:
+        result = reconcile_cogneeignore(root, choice=choice, custom_text=text, surface="restore")
+    except CogneeIgnoreRequiredError as error:
+        raise _gate_blocked(error, root, meta.get("slot_host_path"), meta.get("slot")) from error
+    # Record a custom text supplied at restore time for future restores.
+    if choice == "custom" and custom_text is not None and options.cogneeignore_choice != "custom":
+        updated = options_of(credential)
+        updated.cogneeignore_choice = "custom"
+        updated.custom_cogneeignore_text = custom_text
+        await _update_metadata(credential, {"options": updated.to_dict()})
+    return {"state": result["state"], "root": str(root)}
+
+
 async def create_source(
     user,
     *,
@@ -513,6 +716,11 @@ async def create_source(
     if dataset is None:
         raise SourcePermissionError("Not authorized to write this dataset")
 
+    if options.cogneeignore_choice == "default" and options.cogneeignore_template_version is None:
+        from cognee.tasks.ingestion.ignore import TEMPLATE_VERSION
+
+        options.cogneeignore_template_version = TEMPLATE_VERSION
+
     from cognee.modules.integrations.credentials import upsert_credential
     from cognee.modules.integrations.local_folder.overlap import (
         check_overlap_unlocked,
@@ -524,6 +732,9 @@ async def create_source(
     # insert lands (FR-0032 acceptance: two concurrent creates, one 409).
     async with locked_dataset(dataset_id):
         await check_overlap_unlocked(dataset_id, root_path)
+        # FR-0033: reconcile after overlap (a refused source writes nothing),
+        # before the credential exists (a refusal leaves no source behind).
+        _reconcile_source_root(root_path, options, "local-folder-create", slot_host_path, slot)
         source_id = uuid4()
         credential = await upsert_credential(
             provider=PROVIDER,
@@ -746,6 +957,12 @@ def run_guards(
                 "would_forget_all",
                 "Scheduled apply would forget every member; run it manually.",
             )
+    # FR-0033 gate last: mount/slot/safety guards above keep their specific
+    # reasons; a missing or deleted `.cogneeignore` then blocks before apply.
+    from cognee.tasks.ingestion.ignore import cogneeignore_present
+
+    if not cogneeignore_present(root):
+        raise _gate_missing_block(root, meta.get("slot_host_path"), meta.get("slot"))
 
 
 # --------------------------------------------------------------------------- #
@@ -1016,6 +1233,14 @@ async def execute_run(
             # forget-all guards need the classified rows — classify first,
             # then guard, exactly so a listing error blocks before any guard
             # that would read the (possibly truncated) listing as truth.
+            # FR-0033: a deleted `.cogneeignore` blocks before the tree is reviewed.
+            # (Creation-time approval is recorded; runs never auto-recreate —
+            # restore is the explicit human action.)
+            from cognee.tasks.ingestion.ignore import cogneeignore_present
+
+            if not cogneeignore_present(root):
+                _meta = metadata_of(credential)
+                raise _gate_missing_block(root, _meta.get("slot_host_path"), _meta.get("slot"))
             try:
                 listing = await asyncio.to_thread(list_source_files, root, options)
             except Exception as error:
@@ -1247,13 +1472,28 @@ async def _apply_phases(
         await _set_run_state(run_id, phase="add")
         new_rows = [row for row in rows if row.file_class == CLASS_NEW]
         new_data_ids: list[UUID] = []
+        # FR-0033: re-verify against current ignore rules at apply time
+        # (fail-closed on preview→apply drift); the listing already filtered,
+        # so this only fires when rules or files changed since preview.
+        from cognee.tasks.ingestion.ignore import CogneeIgnore
+
+        apply_ignore = CogneeIgnore(root, exclude=options.exclude)
         for start in range(0, len(new_rows), STAGING_BATCH_SIZE):
             batch = new_rows[start : start + STAGING_BATCH_SIZE]
+            kept_rows = []
+            for row in batch:
+                if apply_ignore.should_skip(root / row.relative_path)[0]:
+                    await _set_file_outcome(
+                        file_ids[row.relative_path], "failed", error_class="cogneeignore_denied"
+                    )
+                    failed_count += 1
+                else:
+                    kept_rows.append(row)
             batch_dir = staging_root / f"add-{start}"
             staged = await asyncio.to_thread(
-                _stage_batch, batch_dir, root, [row.relative_path for row in batch]
+                _stage_batch, batch_dir, root, [row.relative_path for row in kept_rows]
             )
-            for row in batch:
+            for row in kept_rows:
                 if await _stop_requested(run_id):
                     return True, failed_count
                 pinned = uuid5(source_id, row.relative_path)
@@ -1267,7 +1507,7 @@ async def _apply_phases(
 
                 handle = open(staged[row.relative_path], "rb")  # noqa: SIM115 - closed in finally after the await
                 item = DataItem(
-                    data=UploadFile(filename=Path(row.relative_path).name, file=handle),
+                    data=UploadFile(filename=row.relative_path, file=handle),
                     data_id=pinned,
                     external_metadata={"source_uri": (root / row.relative_path).resolve().as_uri()},
                     system_metadata={"local_folder_preflight": "passed"},
@@ -1346,7 +1586,7 @@ async def _apply_phases(
                     result = await update(
                         data_id=UUID(row.data_id),
                         data=DataItem(
-                            data=UploadFile(filename=Path(row.relative_path).name, file=handle),
+                            data=UploadFile(filename=row.relative_path, file=handle),
                             system_metadata={"local_folder_preflight": "passed"},
                         ),
                         dataset_id=dataset_id,

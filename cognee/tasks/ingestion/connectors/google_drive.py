@@ -132,6 +132,7 @@ _FORGET_REASONS = (
     "skipped_too_large",
     "skipped_empty_content",
     "skipped_unsupported_type",
+    "skipped_cogneeignore",
     "failed_export_too_large",
     "failed_unreadable",
 )
@@ -155,6 +156,8 @@ class _DriveConfig:
     max_file_size_mb: int | None = None
     shared_drive_id: str | None = None
     max_workers: int = DEFAULT_MAX_WORKERS
+    cogneeignore_choice: str | None = None
+    custom_cogneeignore_text: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +701,139 @@ def _left_out(local: dict[str, int]) -> bool:
     return any(local.get(reason) for reason in _FORGET_REASONS)
 
 
+def _fetch_drive_root_ignore_text(service, config, check_active=None) -> str | None:
+    """The selected folder's `.cogneeignore` text, or None (guarded: fakes differ)."""
+    try:
+        params = {
+            "q": f"'{config.folder_id}' in parents and name = '.cogneeignore' and trashed=false",
+            "fields": "files(id,name,mimeType)",
+            "supportsAllDrives": True,
+            "includeItemsFromAllDrives": True,
+        }
+        if config.shared_drive_id:
+            params.update({"corpora": "drive", "driveId": config.shared_drive_id})
+        response = _execute(service.files().list(**params), check_active)
+        for meta in response.get("files", []) or []:
+            if meta.get("name") == ".cogneeignore":
+                with _download_media(service, meta["id"], check_active=check_active) as media:
+                    return _decode(media.read())
+    except Exception:
+        logger.debug(
+            "Drive: root .cogneeignore probe failed; continuing without it.", exc_info=True
+        )
+    return None
+
+
+def _drive_folder_map(service, config, check_active=None) -> dict[str, dict]:
+    """id → folder meta for the scope tree (guarded; {} on any failure)."""
+    if not config.include_subfolders:
+        return {}
+    folders: dict[str, dict] = {}
+    queue = [config.folder_id]
+    seen = {config.folder_id}
+    try:
+        while queue:
+            current = queue.pop(0)
+            page_token = None
+            while True:
+                response = _execute(
+                    service.files().list(
+                        q=(
+                            f"'{current}' in parents and "
+                            f"mimeType='{GOOGLE_FOLDER_MIME_TYPE}' and trashed=false"
+                        ),
+                        fields="nextPageToken, files(id,name,parents)",
+                        pageSize=LIST_PAGE_SIZE,
+                        pageToken=page_token,
+                        supportsAllDrives=True,
+                        includeItemsFromAllDrives=True,
+                    ),
+                    check_active,
+                )
+                for meta in response.get("files", []) or []:
+                    folders[meta["id"]] = meta
+                    if meta["id"] not in seen:
+                        seen.add(meta["id"])
+                        queue.append(meta["id"])
+                page_token = response.get("nextPageToken")
+                if not page_token:
+                    break
+    except Exception:
+        logger.debug("Drive: folder-name map unavailable; matching by filename.", exc_info=True)
+        return {}
+    return folders
+
+
+def _logical_drive_path(file_meta: dict, folder_map: dict[str, dict], root_id: str) -> str:
+    """Scope-relative logical path from the parents chain (name-only fallback)."""
+    parts = [file_meta.get("name", "")]
+    parents = file_meta.get("parents") or []
+    current = parents[0] if parents else None
+    seen: set[str] = set()
+    while current and current != root_id and current in folder_map and current not in seen:
+        seen.add(current)
+        meta = folder_map[current]
+        parts.insert(0, meta.get("name", ""))
+        next_parents = meta.get("parents") or []
+        current = next_parents[0] if next_parents else None
+    return "/".join(part for part in parts if part)
+
+
+def _resolve_drive_ignore(service, config, check_active=None):
+    """FR-0033: root ignore text → CogneeIgnore; create-on-approve when configured.
+
+    No choice configured: warn once and continue with filename-level filtering
+    (remote hard gate pending a connect-flow choice, FR-0033 addendum).
+    """
+    from pathlib import PurePosixPath
+
+    from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError
+    from cognee.tasks.ingestion.ignore import (
+        DEFAULT_COGNEEIGNORE_TEXT,
+        CogneeIgnore,
+    )
+
+    text = _fetch_drive_root_ignore_text(service, config, check_active)
+    if text is None and config.cogneeignore_choice in ("default", "custom"):
+        text = (
+            DEFAULT_COGNEEIGNORE_TEXT
+            if config.cogneeignore_choice == "default"
+            else (config.custom_cogneeignore_text or "")
+        )
+        try:
+            import io as _io
+
+            from googleapiclient.http import MediaIoBaseUpload
+
+            _execute(
+                service.files().create(
+                    body={"name": ".cogneeignore", "parents": [config.folder_id]},
+                    media_body=MediaIoBaseUpload(
+                        _io.BytesIO(text.encode("utf-8")), mimetype="text/plain"
+                    ),
+                    fields="id",
+                    supportsAllDrives=True,
+                ),
+                check_active,
+            )
+        except Exception as error:
+            raise CogneeIgnoreRequiredError(
+                f"`.cogneeignore` is required in Drive folder {config.folder_id} but "
+                f"Cognee could not create it ({type(error).__name__}).",
+                code="cogneeignore_unwritable",
+                root=config.folder_id,
+                remediation="Place a `.cogneeignore` (an empty one is accepted) in "
+                "that Drive folder, or reconnect with write access, then retry.",
+            ) from error
+    if text is None:
+        logger.warning(
+            "Drive: no .cogneeignore in the selected folder; filename-level "
+            "deny rules only (place one there to apply folder rules)."
+        )
+        return None
+    return CogneeIgnore(PurePosixPath("drive"), directory_ignore_text=text)
+
+
 def _iter_rows(
     service,
     config: _DriveConfig,
@@ -719,6 +855,8 @@ def _iter_rows(
         stats = {}
     stats.clear()
     stats.update(scanned=0, skipped=0, failed=0, deleted=0, unchanged=0)
+    ignore = _resolve_drive_ignore(service, config, check_active)
+    folder_map = _drive_folder_map(service, config, check_active) if ignore is not None else {}
     format_version = state.get("format_version", 0)
     if type(format_version) is not int or not 0 <= format_version <= FORMAT_SUPPORT_VERSION:
         raise ValueError(
@@ -742,7 +880,17 @@ def _iter_rows(
 
     def fetch_row(client, file_meta):
         local: dict[str, int] = {}
-        return _file_to_row(client, file_meta, config, local, check_active=check_active), local
+        if folder_map:
+            file_meta = {
+                **file_meta,
+                "_logical_path": _logical_drive_path(file_meta, folder_map, config.folder_id),
+            }
+        return (
+            _file_to_row(
+                client, file_meta, config, local, check_active=check_active, ignore=ignore
+            ),
+            local,
+        )
 
     if (
         page_token is None
@@ -1155,6 +1303,7 @@ def _file_to_row(
     stats: dict[str, int] | None = None,
     *,
     check_active: Callable[[], None] | None = None,
+    ignore=None,
 ) -> dict | None:
     if stats is None:
         stats = {}
@@ -1162,6 +1311,30 @@ def _file_to_row(
     mime_type = file_meta.get("mimeType", "")
     name = file_meta.get("name", "")
     file_id = file_meta["id"]
+
+    # FR-0033: deny before any download — folder-root rules when fetched,
+    # else built-in/global by filename.
+    if ignore is not None:
+        from pathlib import PurePosixPath
+
+        denied = ignore.should_skip(PurePosixPath("drive", file_meta.get("_logical_path") or name))[
+            0
+        ]
+        reason, detail = ("directory-cogneeignore", name) if denied else ("", "")
+    else:
+        from cognee.tasks.ingestion.ignore import check_upload_filename_deny_rules
+
+        denied, reason, detail = check_upload_filename_deny_rules(name, include_global=True)
+    if denied:
+        _count_skip(stats, "cogneeignore")
+        logger.debug(
+            "Skipping Drive file '%s' (%s): denied by ingest rules (%s: %s).",
+            name,
+            file_id,
+            reason,
+            detail,
+        )
+        return None
 
     if not is_supported_mime_type(mime_type):
         _count_skip(stats, "unsupported_type")
@@ -1245,6 +1418,8 @@ def google_drive_source(
     max_workers: int | None = None,
     service: Any = None,
     service_factory: Callable[[], Any] | None = None,
+    cogneeignore_choice: str | None = None,
+    custom_cogneeignore_text: str | None = None,
 ):
     """Return a ``dlt`` resource yielding one row per in-scope Google Drive file.
 
@@ -1322,6 +1497,8 @@ def google_drive_source(
         max_workers=_first_set(
             max_workers, _env_int("GOOGLE_DRIVE_MAX_WORKERS"), DEFAULT_MAX_WORKERS
         ),
+        cogneeignore_choice=cogneeignore_choice,
+        custom_cogneeignore_text=custom_cogneeignore_text,
     )
     if config.max_workers < 1:
         raise ValueError(

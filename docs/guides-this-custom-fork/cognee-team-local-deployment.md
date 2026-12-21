@@ -245,10 +245,14 @@ Every `up` also starts the web UI on `http://127.0.0.1:3000` (use `--no-ui` to s
 
 #### Rebuild and restart an existing stack
 
-After a code change or an upstream sync, rebuild both images (step 1), then run `up` again with
-the same `--image` and `--source` values. Your datasets stay in `~/.cognee/team-local/`. `up`
-re-creates the containers, so run it when no ingestion is running. Environment variables set in
-the shell reach the API container, for example per-step timing for a long run:
+After a code change or an upstream sync, rebuild only the image(s) your change
+touches and restart accordingly — see
+[Restarting and rebuilding: pick your scenario](#restarting-and-rebuilding-pick-your-scenario)
+below (backend-only, frontend-only, both, and plain restart after a laptop or
+Docker Desktop restart each have their own steps). Your datasets stay in
+`~/.cognee/team-local/`. `up` re-creates the containers, so run it when no
+ingestion is running. Environment variables set in the shell reach the API
+container, for example per-step timing for a long run:
 
 ```bash
 COGNEE_STEP_TIMING=true uv run --with keyring distributed/deploy/team/cognee_team.py up \
@@ -364,7 +368,8 @@ Follow [Configure MCP Clients](#configure-mcp-clients) and the per-client guides
 Later `up` runs reuse the saved image, so `--image` is optional:
 
 ```bash
-uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docscurl -X POST \uv run --with keyring distributed/deploy/team/cognee_team.py check
+uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+uv run --with keyring distributed/deploy/team/cognee_team.py check
 uv run --with keyring distributed/deploy/team/cognee_team.py down
 ```
 
@@ -398,6 +403,106 @@ Apps started from the Dock or Spotlight (for example Claude Desktop) do not inhe
 `PATH`. Use the absolute launcher path and set `env.PATH` so it includes `~/.local/bin`. The
 exact entry is in
 [the Claude Desktop guide](integrations/claudeDesktop/cognee-integration-claudeDesktop.md#step-3-add-the-server-to-the-claude-desktop-config-macos).
+
+## Restarting and rebuilding: pick your scenario
+
+Two images are involved, and they are rebuilt and restarted independently:
+the **API image** (`cognee-team:dev`, from the repository root) and the
+**fork UI image** (`cognee/cognee-ui:fork`, from `cognee-frontend`). The
+compose file recreates the frontend whenever the API container is recreated
+(the frontend shares the API's network namespace), so restart them in the
+order below. Datasets and state under `~/.cognee/team-local/` survive every
+scenario here — never prune those volumes/folders.
+
+| What changed | Rebuild | Restart |
+|---|---|---|
+| Nothing (daily start, laptop/Docker Desktop restart) | — | `up` only (scenario B) |
+| Backend only (`cognee/`, compose, `scripts/` server code) | API image | wrapper `up` (scenario C) |
+| Frontend only (`cognee-frontend/`) | UI image | frontend container only (scenario D) |
+| Both sides, or an upstream sync | Both images | wrapper `up` (scenario E) |
+| Docs, tests, host scripts only | Nothing (host runs from the checkout) | Nothing |
+
+### Scenario A — First-time setup
+
+Follow the per-OS steps above (macOS steps 1–5, or the Windows equivalents):
+build both images, install tooling, optionally seed keyring values, first
+`up` with `--skip-check`, mint the first API key, then `check`. One gotcha:
+`up` builds the UI image **only if none exists** — after the first build, you
+own rebuilding it whenever `cognee-frontend` changes (scenario D).
+
+### Scenario B — Normal start/stop (laptop restart, Docker Desktop restart/upgrade)
+
+No code changed, so nothing to rebuild:
+
+1. Start Docker Desktop and wait until its engine answers (`docker ps` works).
+2. Both containers use `restart: unless-stopped`, so the stack normally comes
+   back on its own — give the API about a minute.
+3. Verify: `docker ps` shows `cognee-team` and `cognee-team-frontend` healthy,
+   `curl http://127.0.0.1:8000/health` succeeds, then
+   `uv run --with keyring distributed/deploy/team/cognee_team.py check`.
+4. If anything is missing or stale, bring the stack up explicitly (the saved
+   image is reused, so `--image` is optional):
+
+   ```bash
+   uv run --with keyring distributed/deploy/team/cognee_team.py up --source ~/Documents/team-docs
+   ```
+
+5. Stop cleanly with `cognee_team.py down` when you are finished for the day.
+
+### Scenario C — Backend-only change (feature work in `cognee/`)
+
+1. Make sure no ingestion or folder sync is running.
+2. Rebuild only the API image (from the repository root):
+
+   ```bash
+   docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .
+   ```
+
+3. Restart with the wrapper and the same `--source` values as your first run:
+
+   ```bash
+   uv run --with keyring distributed/deploy/team/cognee_team.py up \
+     --image cognee-team:dev --source ~/Documents/team-docs
+   ```
+
+4. Verify as in B.3. If the frontend fails to start with *"joining network
+   namespace of container: No such container"* (a known recreate race — see
+   Troubleshooting), run `docker rm -f cognee-team-frontend` and repeat step 3.
+
+### Scenario D — Frontend-only change (`cognee-frontend/`)
+
+The wrapper's `up` will **not** refresh an existing UI image, so:
+
+1. Rebuild the UI image (the compose command alone does nothing new — it
+   reuses whatever `cognee/cognee-ui:fork` already exists):
+
+   ```bash
+   docker build -t cognee/cognee-ui:fork cognee-frontend
+   ```
+
+2. Recreate only the frontend container; leave the API container untouched:
+
+   ```bash
+   cd distributed/deploy/team
+   docker compose up -d --force-recreate frontend
+   ```
+
+3. Hard-refresh the browser (Cmd+Shift+R) and confirm the new screen/button.
+
+### Scenario E — Both sides changed, or an upstream sync
+
+1. Build both images (either order; they are independent):
+   the API command from scenario C.2 and the UI command from scenario D.1.
+2. Restart with the wrapper (one step recreates both containers in the safe
+   order, with the image pin saved):
+
+   ```bash
+   uv run --with keyring distributed/deploy/team/cognee_team.py up \
+     --image cognee-team:dev --source ~/Documents/team-docs
+   ```
+
+3. Verify as in B.3, then run your normal smoke check (open the UI, run a
+   folder-source preview).
 
 ## Windows
 
@@ -582,6 +687,12 @@ uv run --with keyring .\distributed\deploy\team\cognee_team.py check
 uv run --with keyring .\distributed\deploy\team\cognee_team.py down
 ```
 
+For rebuilding after code changes (backend-only, frontend-only, or both) and
+for restarts after a laptop or Docker Desktop restart, follow
+[Restarting and rebuilding: pick your scenario](#restarting-and-rebuilding-pick-your-scenario)
+above; the commands there are macOS-shell form, the PowerShell equivalents
+follow the patterns in this section.
+
 ## Configure MCP Clients
 
 Step-by-step setup for each client (Claude Code, Copilot CLI, Copilot Chat, Claude Desktop, Kiro
@@ -712,7 +823,25 @@ left empty are not cleaned up; remove them with `forget()`.
 `cognee-mcp` in API mode reads a local file and uploads its bytes, so it relies on this
 server-side check (the MCP client has no policy of its own). `cognee-mcp` in local mode is a
 trusted local process and stays outside the server path policy. Strict mode is opt-in
-(`COGNEE_STRICT_INGEST_PATHS`, off by default) and non-strict behaviour is unchanged.
+(`COGNEE_STRICT_INGEST_PATHS`, off by default) and controls path roots plus the global deny
+layer; since FR-0033 the **built-in** denies and the folder gate below apply in every mode.
+
+**Required `.cogneeignore` at every folder root (FR-0033).** Before any folder is listed,
+scanned, or previewed, Cognee checks for `<root>/.cogneeignore`. Present (any content,
+including empty) proceeds untouched. Missing requires a choice — the standard cross-platform
+template created at the target folder, a custom file, or deny — and denial, an unwritable
+target, or an invalid custom file blocks the ingest with a structured
+`cogneeignore_*` error, a log line, and a user-visible notification, leaving no dataset,
+source, or applied files behind. `scripts/cognee_ingest.py` reconciles host-side (the host
+folder is writable even though the container mount is read-only) via prompt or
+`--cogneeignore default|custom|deny` / `--cogneeignore-from <file>`; a UI-only flow against a
+read-only mount blocks until the file is placed on the host (`cognee-cli ignore init <folder>`
+creates it). A deleted `.cogneeignore` blocks folder syncs until it is restored: on
+read-only mounts the server cannot write, so download the template from the blocked
+source tile (or `cognee-cli ignore init <host-folder>`), place it at the host path named
+in the error, then re-run Preview. Cognee never reads or edits `.gitignore`; a `.gitignore` alone does not satisfy the gate.
+Managed clones are exempt from creation but honor a committed `.cogneeignore` read-only.
+See the [`.cogneeignore` guide](cogneeignore.md).
 
 When you change cognee source in a checkout, run it with `uv run` (or reinstall the tool): an
 installed `cognee-cli` can lag the checkout and will not show the change.
@@ -754,8 +883,11 @@ Preflight behavior:
 - Writes an always-redacted report to `~/.cognee/<env-name>/gitleaks-report.json` with mode
   `0600`. The previous report is deleted first; a new report exists whenever Gitleaks runs,
   including when the scan fails or findings block the request.
-- Rejects `.cogneeignore` re-includes that clash with `global.cogneeignore` deny patterns. Only
-  the `.cogneeignore` in the target directory is checked.
+- Rejects `.cogneeignore` re-includes that clash with `global.cogneeignore` deny patterns. The
+  target directory's file and nested `.cogneeignore` files are checked (FR-0033).
+- Reconciles the required `.cogneeignore` at the target root host-side before posting
+  (prompt, `--cogneeignore default`, or `--cogneeignore-from <file>`); refusal exits 1 with
+  the remediation.
 - `global.cogneeignore` also lists environments and caches the built-in skips do not cover
   (`.local-cache/`, `.venv-runtime/`, `site-packages/`, `.tox/`, `.cache/`, `htmlcov/`,
   `**/build/lib/`, `*-worktrees/`, `.terraform/`, `*.tfstate`, ...). cognee does not read
@@ -864,7 +996,9 @@ the SDK `add()`/`remember()` calls and as `documents_only=true` on `POST /api/v1
 
 Repository documents-only ingest accepts local directories and GitHub/GitLab repository URLs.
 It applies the built-in skips, the global `~/.cognee/.cogneeignore`, the target directory's
-`.cogneeignore`, and inline `exclude` patterns in the normal last-match-wins order. As in a
+`.cogneeignore` (nested files included), and inline `exclude` patterns in the normal
+last-match-wins order, after the FR-0033 reconcile gate at the local target root (cloned
+URLs are creation-exempt and honor a committed file read-only). As in a
 plain directory walk, ignored directories cannot be re-included below that ignored directory.
 The allow-list is then applied after ignore rules. It works with a keyless stack; markdown,
 MDX, and HTML are stored through the normal keyless document pipeline. The server logs bounded
@@ -1394,6 +1528,31 @@ leaves the variable unset in the UI container, so the UI always uses your own lo
   do not need this; they use the stand-in image when none resolves.
 - `up` fails with `error from registry: denied` or `pull access denied`: the image you named is
   not built locally and is not in a registry you can reach. Check `docker image ls cognee-team`.
+- `up` fails starting the frontend with `joining network namespace of container: No such
+  container`: the frontend container was created against the previous API
+  container, which Compose then replaced. The API is usually healthy; remove
+  the stale frontend (`docker rm -f cognee-team-frontend`) and run `up` again
+  so it is recreated against the current API container. No rebuild or data
+  loss is involved.
+- The UI looks unchanged after a frontend rebuild: the image was not actually
+  rebuilt (`up` only builds `cognee/cognee-ui:fork` when none exists), or the
+  browser cached the app. Rebuild explicitly
+  (`docker build -t cognee/cognee-ui:fork cognee-frontend`), recreate the
+  frontend (scenario D above), and hard-refresh the browser.
+- Local-folder wizard "Create source & preview" appears to do nothing: the
+  create was refused (usually the FR-0033 `.cogneeignore` gate: missing at the
+  selected folder root, or the mount is read-only in the container). The
+  wizard now shows the refusal inline at step 3 — place the file at the named
+  host path (Download .cogneeignore zip → unzip there), Recheck, and retry.
+  Note the wizard root is the exact folder you browsed into, subfolder
+  included.
+- Cognify logs `Could not find DebertaV2Model` and entity extraction fails
+  while chunk search still works: the baked GLiNER runtime is incompatible
+  (torch ≥2.16 removed `torch.jit.script`). Rebuild the API image
+  (`docker build --build-arg COGNEE_EXTRAS=docs -t cognee-team:dev .` — the
+  build now smoke-tests this import) and re-run Build/cognify on the dataset;
+  already-indexed chunks are reused, no re-upload needed. `cognee_team.py
+  check` probes the same import.
 - `check` fails with missing API key: run the first-run bootstrap for your OS (step 5), which
   stores `COGNEE_API_KEY`. `check` reads `COGNEE_API_KEY`, not `COGNEE_WRITE_API_KEY`.
 - Login in the bootstrap returns `LOGIN_BAD_CREDENTIALS` (HTTP 400): the keyring password does

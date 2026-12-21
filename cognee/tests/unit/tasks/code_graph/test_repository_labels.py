@@ -24,6 +24,7 @@ def _make_project(root: Path) -> Path:
     (project / "shop" / "__init__.py").write_text("")
     (project / "shop" / "prices.py").write_text("def price(q):\n    return q * 3\n")
     (project / "README.md").write_text("# Shop\n\nPrices orders.\n")
+    (project / ".cogneeignore").write_text("")  # FR-0033 gate
     return project
 
 

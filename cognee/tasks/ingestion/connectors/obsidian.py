@@ -146,11 +146,33 @@ def _list_notes(vault: Path, folders: list[str] | None) -> list[str]:
             "nothing was synced and nothing was forgotten."
         ) from None
 
+    # A root that cannot be listed is a listing error, not a gate refusal:
+    # surface it through the walk's refuse path before reconciling.
+    try:
+        os.listdir(vault)
+    except OSError as error:
+        refuse(error)
+
+    # FR-0033: the vault is a folder target; reconcile before listing it.
+    from cognee.tasks.ingestion.ignore import (
+        CogneeIgnore,
+        reconcile_cogneeignore,
+        scoped_reconcile_options,
+    )
+
+    _choice, _custom = scoped_reconcile_options()
+    reconcile_cogneeignore(vault, choice=_choice, custom_text=_custom, surface="obsidian")
+    ignore = CogneeIgnore(vault)
+
     notes = []
     visited = set()
     for directory, subdirs, files in os.walk(vault, onerror=refuse):
         visited.add(Path(directory).relative_to(vault).as_posix())
-        subdirs[:] = [name for name in subdirs if not name.startswith(".")]
+        subdirs[:] = [
+            name
+            for name in subdirs
+            if not name.startswith(".") and not ignore.should_prune(Path(directory) / name)
+        ]
         for name in files:
             path = os.path.join(directory, name)
             if (
@@ -178,6 +200,7 @@ def _list_notes(vault: Path, folders: list[str] | None) -> list[str]:
                     "symbolic link); nothing was synced and nothing was forgotten."
                 )
         notes = [n for n in notes if any(n.startswith(f"{folder}/") for folder in folders)]
+    notes = [n for n in notes if not ignore.should_skip(vault / n)[0]]
     return sorted(notes)
 
 
@@ -202,18 +225,24 @@ def _iter_rows(
             "The Obsidian vault folder is not available; nothing was synced and nothing was "
             "forgotten. Check that the drive is mounted or point vault_path at the new location."
         )
-    listed = _list_notes(vault, folders)
     previous = set(state.get("members", []))
-    # Hidden entries count: a real vault has .obsidian, so only a root with nothing in it at
-    # all is refused. A drive or bind mount that did not come up is an existing empty
-    # directory on Linux, and would otherwise look like a vault whose notes were all deleted.
-    if previous and not os.listdir(vault):
+    # Empty-root guard BEFORE the FR-0033 gate/list: a mount that did not come
+    # up must refuse as did-not-mount, never as a gate creation on an empty
+    # directory (which the gate file would then make look non-empty).
+    # Hidden entries count: a real vault has .obsidian, so only a root with
+    # nothing in it (besides the gate file) at all is refused.
+    try:
+        entries = [name for name in os.listdir(vault) if name != ".cogneeignore"]
+    except OSError:
+        entries = None  # the listing surfaces the honest error
+    if previous and entries == []:
         raise ObsidianVaultUnavailableError(
             "The Obsidian vault folder is empty, but earlier runs synced notes from it; nothing "
             "was synced and nothing was forgotten. A drive that did not mount looks exactly like "
             "this. Check the mount, or leave one file or folder in the vault to forget everything "
             "on purpose."
         )
+    listed = _list_notes(vault, folders)
     for folder in folders or []:
         # A folder that is gone with members under it was removed on purpose and forgets them.
         # One with no members and not on disk is most likely a typo and selects nothing.

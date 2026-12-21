@@ -302,7 +302,10 @@ docling-full = ["docling>=2.116,<3", "transformers>=4.55"]
 # cognee's metadata), taking torch from the PyTorch CPU index. torch is listed explicitly
 # for that (gliner2[local] requires the same range). protobuf + sentencepiece are needed
 # by the DeBERTa tokenizer fallback.
-gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<3", "protobuf>=5.29.6", "sentencepiece>=0.2.0"]
+# torch<2.16: 2.16 removed the public torch.jit.script that transformers'
+# modeling_deberta_v2 still uses at import (@torch.jit.script), which breaks
+# GLiNER's DeBERTa backbone at runtime (FR-0034). Revisit when transformers drops it.
+gliner = ["gliner2[local]>=2.0.0,<3", "torch>=2.1,<2.16", "protobuf>=5.29.6", "sentencepiece>=0.2.0"]
 # Remote GLiNER worker transports (COGNEE_GLINER_TRANSPORT, gliner_demo/remote). HTTP needs
 # no extra (httpx is a core dependency); neither needs torch or gliner2.
 gliner-remote-grpc = ["grpcio>=1.60,<2", "protobuf>=5.29.6"]

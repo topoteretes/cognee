@@ -83,6 +83,10 @@ interface WizardState {
   processingMode: "" | "parallel" | "sequential";
   dataPerBatch: string;
   chunksPerBatch: string;
+  // FR-0033: what to do when the folder has no .cogneeignore yet.
+  cogneeignoreChoice: "" | "default" | "custom";
+  customIgnoreText: string;
+  hasCogneeignore?: boolean;
 }
 
 export default function LocalFoldersSection(): ReactElement {
@@ -96,6 +100,7 @@ export default function LocalFoldersSection(): ReactElement {
   const [actingKeys, setActingKeys] = useState<Set<string>>(new Set());
   const [transportError, setTransportError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [wizardError, setWizardError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [wizard, setWizard] = useState<WizardState | null>(null);
   const [policies, setPolicies] = useState<Record<string, SyncPolicyInfo | null>>({});
@@ -269,7 +274,16 @@ export default function LocalFoldersSection(): ReactElement {
   const openBrowseInto = async (path: string) => {
     try {
       const result = await localFolderApi.browse(path || undefined);
-      setWizard((w) => (w ? { ...w, folderPath: result.path, entries: result.entries } : w));
+      setWizard((w) =>
+        w
+          ? {
+              ...w,
+              folderPath: result.path,
+              entries: result.entries,
+              hasCogneeignore: result.has_cogneeignore ?? false,
+            }
+          : w,
+      );
     } catch (err) {
       setError(localFolderError(err));
     }
@@ -285,6 +299,8 @@ export default function LocalFoldersSection(): ReactElement {
       processingMode: "",
       dataPerBatch: "",
       chunksPerBatch: "",
+      cogneeignoreChoice: "",
+      customIgnoreText: "",
     });
     if (mounts?.roots[0]) void openBrowseInto(mounts.roots[0]);
   };
@@ -300,15 +316,20 @@ export default function LocalFoldersSection(): ReactElement {
   const confirmWizard = async () => {
     if (!wizard) return;
     const custom: LocalFolderOptions = {};
+    if (wizard.cogneeignoreChoice) custom.cogneeignore_choice = wizard.cogneeignoreChoice;
+    if (wizard.cogneeignoreChoice === "custom") {
+      custom.custom_cogneeignore_text = wizard.customIgnoreText;
+    }
     if (wizard.processingMode) custom.processing_mode = wizard.processingMode;
     if (wizard.dataPerBatch) custom.data_per_batch = Number(wizard.dataPerBatch);
     if (wizard.chunksPerBatch) custom.chunks_per_batch = Number(wizard.chunksPerBatch);
     const options = optionsForPreset(wizard.preset, custom);
     const invalid = validateLocalFolderOptions(options);
     if (invalid) {
-      setError(invalid);
+      setWizardError(invalid);
       return;
     }
+    setWizardError(null);
     setBusy(true);
     try {
       const created = await localFolderApi.createSource({
@@ -318,15 +339,18 @@ export default function LocalFoldersSection(): ReactElement {
       });
       setWizard(null);
       setScope((prev) => new Set(prev).add(sourceKey(created.id)));
-      await localFolderApi.preview(created.id).catch(() => undefined);
+      await localFolderApi
+        .preview(created.id)
+        .catch((err) => setTileError(sourceKey(created.id), `Preview failed: ${localFolderError(err)}`));
       setRecentActionAt(Date.now());
     } catch (err) {
       if (isTransportError(err)) {
-        setTransportError(
-          "Can't reach the API. Is the team stack running, and did you open this UI at http://127.0.0.1:3000?",
-        );
+        const message =
+          "Can't reach the API. Is the team stack running, and did you open this UI at http://127.0.0.1:3000?";
+        setTransportError(message);
+        setWizardError(message);
       } else {
-        setError(localFolderError(err));
+        setWizardError(localFolderError(err));
       }
     } finally {
       setBusy(false);
@@ -428,6 +452,69 @@ export default function LocalFoldersSection(): ReactElement {
                     Stop
                   </button>
                 )}
+                {source.last_run?.state === "blocked" &&
+                  source.last_run?.error_class?.startsWith("cogneeignore") && (
+                    <>
+                      {source.cogneeignore?.writable !== false && (
+                        <button
+                          style={buttonStyle}
+                          disabled={busy}
+                          title="FR-0033: rewrite the approved .cogneeignore at the source root"
+                          onClick={() => {
+                            const needsCustomText =
+                              source.options?.cogneeignore_choice === "custom" &&
+                              !source.options?.custom_cogneeignore_text;
+                            const customText = needsCustomText
+                              ? window.prompt(
+                                  "Paste the custom .cogneeignore content to restore (may be empty):",
+                                )
+                              : undefined;
+                            if (needsCustomText && customText === null) return;
+                            void runFor(key, () =>
+                              localFolderApi.restoreCogneeignore(source.id, customText ?? undefined),
+                            );
+                          }}
+                        >
+                          Restore .cogneeignore
+                        </button>
+                      )}
+                      <button
+                        style={buttonStyle}
+                        disabled={busy}
+                        title="Download cogneeignore.zip containing the exact .cogneeignore template; unzip it into the source root on the host"
+                        onClick={() => {
+                          void localFolderApi
+                            .downloadCogneeignoreTemplate()
+                            .catch((err) => setTileError(key, localFolderError(err)));
+                        }}
+                      >
+                        Download .cogneeignore
+                      </button>
+                      <button
+                        style={buttonStyle}
+                        disabled={busy}
+                        title="Re-check whether .cogneeignore now exists at the source root"
+                        onClick={() => void runFor(key, () => localFolderApi.cogneeignoreState(source.id))}
+                      >
+                        Recheck
+                      </button>
+                      <p style={{ fontSize: 12, color: MUTED, margin: 0, flexBasis: "100%" }}>
+                        Downloaded `cogneeignore.zip`? Unzip it in the source folder on the
+                        host — it contains `.cogneeignore` (show hidden files if needed) —
+                        then Recheck.
+                      </p>
+                      {source.last_run?.error_class === "cogneeignore_compressed" && (
+                        <p
+                          role="alert"
+                          style={{ fontSize: 12, color: "#F59E0B", margin: 0, flexBasis: "100%" }}
+                        >
+                          A compressed `cogneeignore.zip` was detected in this folder.
+                          Unzip it there first (it contains `.cogneeignore`) — folder
+                          sync/add can then proceed.
+                        </p>
+                      )}
+                    </>
+                  )}
                 <button
                   style={buttonStyle}
                   aria-expanded={isExpanded}
@@ -722,6 +809,47 @@ export default function LocalFoldersSection(): ReactElement {
                   <option value="custom">Custom</option>
                 </select>
               </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, color: "#EDECEA" }}>
+                .cogneeignore at the folder root (required — FR-0033)
+                <select
+                  style={inputStyle}
+                  value={wizard.cogneeignoreChoice}
+                  onChange={(e) => setWizard({ ...wizard, cogneeignoreChoice: e.target.value as WizardState["cogneeignoreChoice"] })}
+                >
+                  <option value="">Already present (required, or creation below)</option>
+                  <option value="default">Create the standard template if missing</option>
+                  <option value="custom">Create my custom file if missing</option>
+                </select>
+              </label>
+              {wizard.cogneeignoreChoice === "custom" && (
+                <textarea
+                  style={{ ...inputStyle, minHeight: 90, fontFamily: "monospace" }}
+                  placeholder="Custom .cogneeignore contents (may be empty)"
+                  value={wizard.customIgnoreText}
+                  onChange={(e) => setWizard({ ...wizard, customIgnoreText: e.target.value })}
+                />
+              )}
+              <p style={{ fontSize: 12, color: MUTED, margin: 0 }}>
+                {wizard.hasCogneeignore === true
+                  ? ".cogneeignore present at the folder root ✓"
+                  : wizard.hasCogneeignore === false
+                    ? "No .cogneeignore at the folder root — choose creation above, or place one on the host first (team mounts are read-only in the container)."
+                    : ""}
+              </p>
+              <button
+                style={buttonStyle}
+                onClick={() => {
+                  void localFolderApi
+                    .downloadCogneeignoreTemplate()
+                    .catch((err) => setError(localFolderError(err)));
+                }}
+              >
+                Download standard .cogneeignore
+              </button>
+              <p style={{ fontSize: 12, color: MUTED, margin: 0 }}>
+                The download is a zip containing `.cogneeignore` — unzip it in the folder
+                above (show hidden files if you don&apos;t see it afterwards).
+              </p>
               {wizard.preset === "custom" && (
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <select
@@ -744,12 +872,51 @@ export default function LocalFoldersSection(): ReactElement {
                   ? ` · ${wizardAdoptionCount()} existing documents will be adopted`
                   : " · first apply will need a preview"}
               </p>
+              {wizard.hasCogneeignore === false && mounts?.team_stack && (
+                <p style={{ fontSize: 12, color: "#F59E0B", margin: 0 }}>
+                  Team mounts are read-only in the container: download the zip above,
+                  unzip it at{" "}
+                  {(() => {
+                    const slot = mounts.slots.find(
+                      (s) => wizard.folderPath === `/sources/${s.slot}` || wizard.folderPath.startsWith(`/sources/${s.slot}/`),
+                    );
+                    if (!slot?.host_path) return "the host folder for this slot";
+                    const suffix = wizard.folderPath.slice(`/sources/${slot.slot}`.length);
+                    return `${slot.host_path}${suffix}`;
+                  })()}{" "}
+                  on the host, then Recheck.
+                </p>
+              )}
+              {wizardError && (
+                <p role="alert" style={{ fontSize: 13, color: "#EF4444", margin: 0 }}>
+                  {wizardError}
+                </p>
+              )}
               <div style={{ display: "flex", gap: 8 }}>
                 <button style={buttonStyle} onClick={() => setWizard({ ...wizard, step: 2 })}>
                   Back
                 </button>
-                <button style={buttonStyle} disabled={busy} onClick={() => void confirmWizard()}>
-                  Create source & preview
+                {wizard.hasCogneeignore === false && (
+                  <button
+                    style={buttonStyle}
+                    disabled={busy}
+                    title="Re-check whether .cogneeignore now exists at the folder root"
+                    onClick={() => void openBrowseInto(wizard.folderPath)}
+                  >
+                    Recheck folder
+                  </button>
+                )}
+                <button
+                  style={buttonStyle}
+                  disabled={busy || (wizard.hasCogneeignore === false && !wizard.cogneeignoreChoice)}
+                  title={
+                    wizard.hasCogneeignore === false && !wizard.cogneeignoreChoice
+                      ? "Choose a .cogneeignore creation option above, or place the file on the host and Recheck"
+                      : undefined
+                  }
+                  onClick={() => void confirmWizard()}
+                >
+                  {busy ? "Creating source…" : "Create source & preview"}
                 </button>
               </div>
             </div>

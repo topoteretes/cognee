@@ -632,6 +632,16 @@ export default function DatasetDetailPage({ datasetId }: { datasetId: string }) 
       // Belt-and-suspenders: the check above already blocks this case, but if
       // that check is ever removed/changed the hook's own guard must still
       // surface an error instead of silently no-opping.
+      onFilesSkipped: (skipped) => {
+        notifications.show({
+          title: "Some files were skipped",
+          message: `Skipped ${skipped.length} file(s) matching Cognee's standard ignore rules (.cogneeignore): ${skipped
+            .slice(0, 3)
+            .map((f) => f.name)
+            .join(", ")}${skipped.length > 3 ? ", …" : ""}.`,
+          color: "yellow",
+        });
+      },
       onLimitExceeded: (selected) => {
         notifications.show({
           title: "Too many files",

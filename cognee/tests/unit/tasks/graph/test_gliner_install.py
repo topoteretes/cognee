@@ -465,3 +465,18 @@ async def test_install_events_carry_no_paths_urls_or_messages(events):
         flat = repr(properties)
         for leak in ("/home/alice", "mirror.internal", "secret", _sys.prefix, _sys.executable):
             assert leak not in flat
+
+
+def test_gliner_extra_pins_torch_below_jit_script_removal():
+    """FR-0034: torch>=2.16 removed torch.jit.script used by transformers' DeBERTa-v2."""
+    from pathlib import Path
+
+    import tomllib
+
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[5] / "pyproject.toml").read_text())
+    torch_reqs = [
+        req
+        for req in pyproject["project"]["optional-dependencies"]["gliner"]
+        if req.startswith("torch")
+    ]
+    assert torch_reqs and any("<2.16" in req for req in torch_reqs), torch_reqs

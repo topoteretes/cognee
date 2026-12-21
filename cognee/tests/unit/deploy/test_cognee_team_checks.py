@@ -404,7 +404,7 @@ def test_up_with_image_flag_persists_it_and_pins_it_for_compose(
 
     assert team.parse_env_file(image_env)["COGNEE_IMAGE"] == "cognee-team:dev"
     args, env = stubbed_up["compose"][0]
-    assert args == ["up", "-d"]
+    assert args == ["up", "-d", "cognee"]
     assert env["COGNEE_IMAGE"] == "cognee-team:dev"
     assert team.TEARDOWN_PLACEHOLDER_IMAGE not in env.values()
 
@@ -472,8 +472,9 @@ def test_up_starts_the_ui_profile_by_default_with_the_fork_tag(
 
     team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", no_ui=False))
 
-    args, env = stubbed_up["compose"][0]
-    assert args == ["--profile", "ui", "up", "-d"]
+    assert stubbed_up["compose"][0][0] == ["up", "-d", "cognee"]
+    args, env = stubbed_up["compose"][1]
+    assert args == ["--profile", "ui", "up", "-d", "--force-recreate", "frontend"]
     assert env["COGNEE_UI_TAG"] == "fork"
     assert ["docker", "image", "inspect", "cognee/cognee-ui:fork"] in inspected
     assert not any(cmd[:2] == ["docker", "build"] for cmd in inspected)
@@ -496,7 +497,14 @@ def test_up_builds_the_fork_ui_image_when_it_is_missing(
     build = next(cmd for cmd in commands if cmd[:2] == ["docker", "build"])
     assert build[2:4] == ["-t", "cognee/cognee-ui:fork"]
     assert build[-1] == str(team.FRONTEND_DIR)
-    assert stubbed_up["compose"][0][0] == ["--profile", "ui", "up", "-d"]
+    assert stubbed_up["compose"][1][0] == [
+        "--profile",
+        "ui",
+        "up",
+        "-d",
+        "--force-recreate",
+        "frontend",
+    ]
 
 
 def test_up_never_pulls_or_builds_an_explicit_ui_tag_that_is_missing(
@@ -521,7 +529,7 @@ def test_up_with_no_ui_skips_the_ui_profile_and_the_image_check(
 
     team.command_up(_up_args(stubbed_up["source"], "cognee-team:dev", no_ui=True))
 
-    assert stubbed_up["compose"][0][0] == ["up", "-d"]
+    assert stubbed_up["compose"][0][0] == ["up", "-d", "cognee"]
 
 
 def test_write_env_file_includes_fr0032_interpolation_keys(tmp_path) -> None:

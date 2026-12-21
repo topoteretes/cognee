@@ -47,10 +47,15 @@ def dispatch(args: argparse.Namespace) -> None:
             "Run without --api-url to estimate locally without remote side effects."
         )
 
-    if getattr(args, "exclude", None) or getattr(args, "no_default_ignores", False):
+    if (
+        getattr(args, "exclude", None)
+        or getattr(args, "no_default_ignores", False)
+        or getattr(args, "cogneeignore", None)
+        or getattr(args, "cogneeignore_from", None)
+    ):
         raise RuntimeError(
-            "--exclude and --no-default-ignores are not supported in --api-url mode: "
-            "the server walks directories with its own ignore rules."
+            "--exclude, --no-default-ignores and --cogneeignore are not supported in "
+            "--api-url mode: the server walks directories with its own ignore rules."
         )
 
     # Build optional auth header so the server can identify the caller.

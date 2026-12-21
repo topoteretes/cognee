@@ -72,6 +72,8 @@ async def add(
     skip_connection_test: bool = False,
     exclude: list[str] | None = None,
     use_default_ignores: bool = True,
+    cogneeignore_choice: str | None = None,
+    custom_cogneeignore_text: str | None = None,
     documents_only: bool = False,
     codegraph_config: CodeGraphConfig | None = None,
     branch: str | None = None,
@@ -259,10 +261,16 @@ async def add(
                            Tavily is configured by ``TAVILY_API_KEY``.
         exclude: Gitignore-style patterns (e.g. ["*.pdf", "drafts/"]) skipped when a directory is
                  walked. Highest precedence, above any .cogneeignore file. Files passed by name
-                 are never filtered.
+                 are filtered by the built-in deny rules (a junk-named file is refused).
         use_default_ignores: Set False to disable the built-in skips (.DS_Store, .git/, .env,
                  __pycache__/, node_modules/, ...). A .cogneeignore file in the directory (or
                  ~/.cognee/.cogneeignore) can also re-include them with `!` patterns.
+        cogneeignore_choice: FR-0033 folder gate. Every folder ingest requires a
+                 `.cogneeignore` at the target root. When one is missing: "default" creates
+                 the standard template at the target, "custom" creates
+                 `custom_cogneeignore_text` (empty when None), "deny" blocks. None (default)
+                 blocks with a structured `cogneeignore_denied` error naming the remediation.
+        custom_cogneeignore_text: File content for cogneeignore_choice="custom".
         branch: Branch to clone for the GitHub/GitLab repository URL(s) in ``data``, instead of
                 the remote's default. Each branch is cloned into its own directory, so adds on
                 different branches never touch each other's clone. A dataset holds one branch of
@@ -427,9 +435,18 @@ async def add(
     else:
         data = screen_server_paths(data)
 
-    # Strict ingest (COGNEE_STRICT_INGEST_PATHS): refuse the whole request before
-    # anything is created, so a refused request leaves no empty dataset behind.
-    preflight_strict_ingest(data)
+    # Strict ingest (COGNEE_STRICT_INGEST_PATHS) + FR-0033 folder gate: refuse the
+    # whole request before anything is created, so a refused request leaves no
+    # empty dataset behind. The reconcile choice travels in the ignore scope so
+    # the preflight gate sees the caller's approved decision.
+    with ingest_ignore_scope(
+        exclude,
+        use_default_ignores,
+        documents_only,
+        cogneeignore_choice=cogneeignore_choice,
+        custom_cogneeignore_text=custom_cogneeignore_text,
+    ):
+        preflight_strict_ingest(data)
 
     # Ingest preflight hook (FR-0032): with a hook registered (the team stack's
     # secret scan), server-path files and staged upload bytes are scanned
@@ -531,7 +548,13 @@ async def add(
     include_documents = codegraph_config.get("include_documents", True)
     treat_as_repository = codegraph_config.get("treat_as_repository", False)
     if codegraph_config.get("repo_credentials") or not include_documents or treat_as_repository:
-        with ingest_ignore_scope(exclude, use_default_ignores, documents_only):
+        with ingest_ignore_scope(
+            exclude,
+            use_default_ignores,
+            documents_only,
+            cogneeignore_choice=cogneeignore_choice,
+            custom_cogneeignore_text=custom_cogneeignore_text,
+        ):
             data = await resolve_data_directories(
                 data,
                 include_subdirectories=True,
@@ -584,7 +607,13 @@ async def add(
     # items ahead of it one by one, and point at update().
     # The scope carries exclude/use_default_ignores to every directory walk
     # below (this check and both pipeline resolution points).
-    with ingest_ignore_scope(exclude, use_default_ignores, documents_only):
+    with ingest_ignore_scope(
+        exclude,
+        use_default_ignores,
+        documents_only,
+        cogneeignore_choice=cogneeignore_choice,
+        custom_cogneeignore_text=custom_cogneeignore_text,
+    ):
         await refuse_changed_existing_documents(
             data, user, authorized_dataset, documents_only=documents_only
         )

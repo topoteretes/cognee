@@ -131,6 +131,9 @@ REPO_SKIPPED_MEDIA_EXTENSIONS = frozenset(
         "ogg",
         "wav",
         "webm",
+        # Logs are runtime output, not repository documents (FR-0033); they
+        # otherwise flow in as text-loader documents.
+        "log",
     }
 )
 
@@ -211,7 +214,12 @@ def partition_repo_files(directory: Path) -> tuple[list[Path], list[Path], list[
     not downloaded — never ingested, so one .pyc cannot abort the add.
     """
     from cognee.infrastructure.loaders.core.code_loader import SUPPORTED_CODE_EXTENSIONS
+    from cognee.tasks.ingestion.ignore import CogneeIgnore
 
+    # FR-0033: a `.cogneeignore` present at the repository root (committed, or
+    # human-approved for a local folder) is an added skip layer. Read-only:
+    # partition never creates the file (managed clones are gate-exempt).
+    ignore = CogneeIgnore(directory)
     document_extensions = _document_extensions()
     covered: list[Path] = []
     documents: list[Path] = []
@@ -229,7 +237,7 @@ def partition_repo_files(directory: Path) -> tuple[list[Path], list[Path], list[
         if not file_path.is_file():
             continue
         relative = file_path.relative_to(directory)
-        if _is_skipped_path(relative):
+        if _is_skipped_path(relative) or ignore.should_skip(file_path)[0]:
             skipped.append(file_path)
             continue
         extension = file_path.suffix.lstrip(".").lower()
@@ -610,6 +618,18 @@ async def resolve_declared_repositories(
         # Redacted: a spec may carry a token in its userinfo, and this is stored
         # on the row as repo_url.
         source_url = redact_repo_spec(item) if is_remote_repo(item) else None
+        if source_url is None:
+            # FR-0033: a locally declared repository is a human folder target;
+            # managed clones (source_url set) are gate-exempt.
+            from cognee.tasks.ingestion.ignore import (
+                reconcile_cogneeignore,
+                scoped_reconcile_options,
+            )
+
+            _choice, _custom = scoped_reconcile_options()
+            reconcile_cogneeignore(
+                repo_path, choice=_choice, custom_text=_custom, surface="declared-repository"
+            )
         manifest_item, document_paths, _skipped = await resolve_code_repository(
             repo_path,
             user=user,

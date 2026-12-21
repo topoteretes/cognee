@@ -71,12 +71,15 @@ async def _sync_source(
     folder_ids = list(dict.fromkeys(selected or ["root", *sorted(shared_drive_ids)]))
 
     def make_source(folder_id: str, resource_name: str, check_active):
+        meta = credential.provider_metadata or {}
         source_kwargs = {
             "folder_id": folder_id,
             "resource_name": resource_name,
             "service": service,
             "service_factory": lambda: ingestion.build_service("google_drive", access_token),
             "check_active": check_active,
+            "cogneeignore_choice": meta.get("cogneeignore_choice"),
+            "custom_cogneeignore_text": meta.get("custom_cogneeignore_text"),
         }
         if folder_id in shared_drive_ids:
             source_kwargs["shared_drive_id"] = folder_id

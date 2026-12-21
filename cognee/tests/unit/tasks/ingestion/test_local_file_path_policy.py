@@ -223,6 +223,7 @@ async def test_api_refuses_a_directory_before_listing_it(fresh_settings, tmp_pat
     fresh_settings()
     folder = tmp_path / "project"
     folder.mkdir()
+    (folder / ".cogneeignore").write_text("")  # FR-0033 gate
     (folder / "a.txt").write_text("a")
 
     with (

@@ -238,6 +238,20 @@ def get_remember_router() -> APIRouter:
                 "and .html files and skip code and unrelated file types."
             ),
         ),
+        cogneeignore_choice: str | None = Form(
+            default=None,
+            examples=[""],
+            description=(
+                "FR-0033 folder gate: when a directory target has no .cogneeignore, "
+                "'default' creates the standard template at the target, 'custom' creates "
+                "custom_cogneeignore_text, 'deny' blocks. Omit to block with remediation."
+            ),
+        ),
+        custom_cogneeignore_text: str | None = Form(
+            default=None,
+            examples=[""],
+            description="File content for cogneeignore_choice='custom' (empty is valid).",
+        ),
         custom_prompt: str | None = Form(
             default="",
             description=(
@@ -725,6 +739,12 @@ def get_remember_router() -> APIRouter:
                 node_set=[tag for tag in (node_set or []) if tag] or None,
                 run_in_background=run_in_background or False,
                 documents_only=documents_only,
+                **({"cogneeignore_choice": cogneeignore_choice} if cogneeignore_choice else {}),
+                **(
+                    {"custom_cogneeignore_text": custom_cogneeignore_text}
+                    if custom_cogneeignore_text is not None and cogneeignore_choice == "custom"
+                    else {}
+                ),
                 **({"self_improvement": self_improvement} if self_improvement is not None else {}),
                 custom_prompt=custom_prompt or None,
                 chunk_size=chunk_size,

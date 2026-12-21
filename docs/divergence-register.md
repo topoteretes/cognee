@@ -64,6 +64,7 @@ on top of upstream.
 | FR-0001 | Keyed telemetry pseudonymization | implemented | proprietary |
 | FR-0002 | Make bare pytest collect cleanly | implemented | proprietary |
 | FR-0003 | `.cogneeignore` directory ingestion filter | implemented | proprietary |
+| FR-0033 | Required `.cogneeignore` reconciliation for every folder ingestion (gate, standard template, deny=block) | in progress | proprietary |
 | FR-0004 | Team-local service, Compose launcher and runbook | implemented | proprietary |
 | FR-0005 | cognee-mcp dataset IDs for read-only keys | implemented | upstream-candidate |
 | FR-0006 | Host allow-list and UI default-login removal | implemented | upstream-candidate |
@@ -198,7 +199,15 @@ These paths do not exist upstream.
 | `cognee/api/trusted_hosts.py` | FR-0006 | Host-header allow-list |
 | `cognee-frontend/src/modules/config/hostAllowlist.ts` and tests | FR-0006 | UI host allow-list |
 | `cognee-frontend/src/app/api/__tests__/defaultUserLogin.test.ts` | FR-0006 | UI tests: no server-side login in any route; Host-header check |
-| `cognee/tasks/ingestion/ignore.py` | FR-0003, FR-0026 | `CogneeIgnore` matcher; `should_prune`, directory-skip summary, `documents_only` in `ingest_ignore_scope` |
+| `cognee/tasks/ingestion/ignore.py` | FR-0003, FR-0026, FR-0033 | `CogneeIgnore` matcher (nested files, FR-0033); `should_prune`, directory-skip summary, `documents_only` in `ingest_ignore_scope`; expanded cross-platform `BUILT_IN_PATTERNS`, `DEFAULT_COGNEEIGNORE_TEXT` template, reconcile probe/install/validate, scoped reconcile choice |
+| `cognee/modules/ingestion/exceptions/exceptions.py` | FR-0033 | `CogneeIgnoreRequiredError`: structured 400 block (`code`, `root`, `remediation`) for deny/unwritable/invalid gate refusals |
+| `cognee/tasks/ingestion/resolve_data_directories.py` (gate) | FR-0033 | Reconcile gate at every local/S3 folder branch before listing; named-file built-in deny always (global in strict); S3 create-on-approve |
+| `cognee/tasks/ingestion/strict_ingest_preflight.py` | FR-0019, FR-0033 | Built-in upload/name denies and folder gate in every mode (pre-dataset); strict adds global deny + root policy |
+| `cognee/cli/commands/ignore_command.py`, `cognee/cli/cogneeignore_cli.py` | FR-0033 | `cognee-cli ignore init|check`; shared TTY prompt/editor/flags for remember/add/presort |
+| `cognee/tasks/presort/scan_folder.py`, `cognee/tasks/code_graph/code_repo.py` | FR-0033 | Presort reuses `CogneeIgnore`; repo partition honors root `.cogneeignore` read-only and skips `log` documents |
+| `cognee/modules/integrations/local_folder/` (options/service/mounts) | FR-0032, FR-0033 | Recorded reconcile decision in source options; create-time gate, deleted-file blocked runs, restore endpoint, browse candidate-root rules, apply-time re-verification |
+| `cognee/modules/integrations/ingestion.py` | FR-0033 | Per-provider `ignore_policy` registry (`remote-paths`/`attachments-only`/`records-only`) + `attachment_denied` helper |
+| `distributed/deploy/team/global.cogneeignore`, `.cogneeignore` | FR-0033 | Tier B broader deny / Tier C repo-state pattern additions |
 | `cognee/cli/commands/telemetry_command.py` | FR-0001 | `cognee-cli telemetry pseudonym` |
 | `cognee/modules/pipelines/run_cancellation.py`, `cognee/modules/cognify/cancel.py`, `cognee/api/v1/cognify/cancel.py`, `cognee/cli/commands/cancel_command.py` | FR-0027 | Cancel a background cognify run: the process-local registry of driving tasks, the 409 checks, the SDK `cancel_cognify` and `cognee-cli cancel` (`--api-url` only) |
 | `cognee/api/health/` (`readiness_state.py`) | FR-0027 | Startup-recovery readiness state read by the health router |
@@ -209,7 +218,8 @@ These paths do not exist upstream.
 | `cognee/tests/unit/deploy/` | FR-0004, FR-0008, FR-0015, FR-0020 | Team stack, check, ingest and launcher tests |
 | `cognee/tests/unit/infrastructure/databases/vector/test_lancedb_step_timing.py` | FR-0026 | The `create_data_points` step-timing test (kept from the retired maintenance test file) |
 | `cognee/tests/unit/api/test_trusted_hosts.py` | FR-0006 | Tests |
-| `cognee/tests/unit/tasks/ingestion/test_cogneeignore.py`, `test_resolve_data_directories_os_metadata.py` | FR-0003, chore | Tests |
+| `cognee/tests/unit/tasks/ingestion/test_cogneeignore.py`, `test_resolve_data_directories_os_metadata.py` | FR-0003, FR-0033, chore | Tests (FR-0033 gate/template/nested cases added) |
+| `cognee/tests/unit/modules/integrations/test_ignore_policy_registry.py` | FR-0033 | Tests: provider policy completeness + attachment deny |
 | `cognee/tests/cli_tests/cli_unit_tests/test_cli_ignore_flags.py` | FR-0003 | Tests |
 | `cognee/tests/cli_tests/cli_unit_tests/test_telemetry_command.py`, `cognee/tests/unit/shared/test_telemetry_pseudonymization.py` | FR-0001 | Tests |
 | `__init__.py` files under `cognee/tests/unit/` and `cognee/tests/integration/` | FR-0002 | Package markers that prevent basename collisions |

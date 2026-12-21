@@ -10,16 +10,20 @@ from cognee.infrastructure.files.utils.local_path_safety import (
     resolve_caller_ingest_path,
     resolve_local_path,
 )
-from cognee.modules.ingestion.exceptions import IngestionError
+from cognee.modules.ingestion.exceptions import CogneeIgnoreRequiredError, IngestionError
 from cognee.shared.logging_utils import get_logger
 from cognee.tasks.ingestion.data_item import DataItem
 from cognee.tasks.ingestion.exceptions import S3FileSystemNotFoundError
 from cognee.tasks.ingestion.ignore import (
+    DEFAULT_COGNEEIGNORE_TEXT,
     IGNORE_FILE_NAME,
     CogneeIgnore,
     check_named_file_deny_rules,
+    reconcile_cogneeignore,
     scoped_documents_only,
     scoped_ignore_options,
+    scoped_reconcile_options,
+    validate_ignore_text,
 )
 from cognee.tasks.ingestion.path_shape import is_path_only_string
 from cognee.tasks.ingestion.save_data_item_to_storage import (
@@ -257,18 +261,91 @@ def _filter_s3_files(
     return kept
 
 
+def _reconcile_local_root(local_path: Path) -> None:
+    """FR-0033 gate: a folder ingest needs ``<root>/.cogneeignore`` before listing."""
+    choice, custom_text = scoped_reconcile_options()
+    reconcile_cogneeignore(local_path, choice=choice, custom_text=custom_text, surface="resolve")
+
+
+def _reconcile_s3_root(fs, directory_url: str) -> None:
+    """FR-0033 gate for an S3 folder target: probe, then create at the target on approve."""
+    root_key = directory_url.removeprefix("s3://").rstrip("/")
+    try:
+        fs.cat_file(f"{root_key}/{IGNORE_FILE_NAME}")
+        return
+    except (FileNotFoundError, PermissionError):
+        pass
+    choice, custom_text = scoped_reconcile_options()
+    if choice not in ("default", "custom"):
+        logger.warning(
+            "cogneeignore reconcile blocked (cogneeignore_denied surface=resolve root=%s "
+            "choice=%s): no .cogneeignore at S3 folder target.",
+            directory_url,
+            choice,
+        )
+        raise CogneeIgnoreRequiredError(
+            f"`.cogneeignore` is required to ingest {directory_url}. No file was found "
+            "at the S3 folder target and creation was not approved, so ingestion is blocked.",
+            code="cogneeignore_denied",
+            root=directory_url,
+            remediation=(
+                f"Place a `.cogneeignore` (an empty one is accepted) at "
+                f"s3://{root_key}/{IGNORE_FILE_NAME}, or approve creation with "
+                "cogneeignore_choice='default'."
+            ),
+        )
+    text = DEFAULT_COGNEEIGNORE_TEXT if choice == "default" else (custom_text or "")
+    invalid = validate_ignore_text(text)
+    if invalid:
+        detail = "; ".join(f"line {n}: {raw!r}" for n, raw in invalid)
+        raise CogneeIgnoreRequiredError(
+            f"Custom `.cogneeignore` for {directory_url} has invalid patterns ({detail}).",
+            code="cogneeignore_invalid",
+            root=directory_url,
+            remediation="Fix the invalid pattern lines and retry.",
+        )
+    try:
+        with fs.open(f"{root_key}/{IGNORE_FILE_NAME}", "wb") as handle:
+            handle.write(text.encode("utf-8"))
+    except OSError as error:
+        logger.error(
+            "cogneeignore reconcile blocked (cogneeignore_unwritable surface=resolve "
+            "root=%s choice=%s): S3 creation failed (%s).",
+            directory_url,
+            choice,
+            error.__class__.__name__,
+        )
+        raise CogneeIgnoreRequiredError(
+            f"`.cogneeignore` is required at s3://{root_key}/{IGNORE_FILE_NAME} but "
+            f"Cognee could not create it ({error.__class__.__name__}).",
+            code="cogneeignore_unwritable",
+            root=directory_url,
+            remediation=(
+                f"Place a `.cogneeignore` (an empty one is accepted) at "
+                f"s3://{root_key}/{IGNORE_FILE_NAME} with credentials allowed to write, then retry."
+            ),
+        ) from error
+    logger.info(
+        "Created `.cogneeignore` at s3://%s/%s (choice=%s)", root_key, IGNORE_FILE_NAME, choice
+    )
+
+
 def refuse_denied_named_file(local_path: Path) -> None:
-    """Strict mode: refuse (400) a directly named file the built-in/global rules deny.
+    """Refuse (400) a directly named file the built-in (always) / global (strict) rules deny.
 
     Shared by the resolver and the pre-dataset preflight so both apply one rule.
     """
-    if not is_strict_ingest_paths_enabled():
-        return
-    denied, reason, detail = check_named_file_deny_rules(local_path)
+    strict = is_strict_ingest_paths_enabled()
+    denied, reason, detail = check_named_file_deny_rules(local_path, include_global=strict)
     if denied:
-        raise IngestionError(
-            message=f"Directly named file is denied by ingest rules ({reason}: {detail}).",
-            status_code=400,
+        raise CogneeIgnoreRequiredError(
+            f"Directly named file is denied by ingest rules ({reason}: {detail}).",
+            code="cogneeignore_denied",
+            root=str(local_path),
+            remediation=(
+                "Remove the file from the ingest list, or rename it so it no longer "
+                "matches a built-in deny pattern."
+            ),
         )
 
 
@@ -351,6 +428,7 @@ async def _resolve_detected_repository(
     local_path = _resolve_existing_local_path(spec)
     if local_path is None or not local_path.is_dir() or not detect_code_project(local_path):
         return None
+    _reconcile_local_root(local_path)
     manifest_item, document_paths, _skipped = await resolve_code_repository(
         local_path,
         user=user,
@@ -486,6 +564,7 @@ async def resolve_data_directories(
             if include_subdirectories:
                 local_candidate = _resolve_existing_local_path(spec)
                 if local_candidate is not None and local_candidate.is_dir():
+                    _reconcile_local_root(local_candidate)
                     resolved_data.extend(
                         list_repository_documents(
                             local_candidate,
@@ -518,6 +597,8 @@ async def resolve_data_directories(
                 # local path, before anything is listed.
                 require_server_path_access()
                 if fs is not None:
+                    if include_subdirectories and fs.isdir(item):
+                        _reconcile_s3_root(fs, item)
                     if include_subdirectories:
                         base_path = item if item.endswith("/") else item + "/"
                         s3_keys = fs.glob(base_path + "**")
@@ -554,6 +635,7 @@ async def resolve_data_directories(
                         local_path,
                     )
                     continue
+                _reconcile_local_root(local_path)
                 if include_subdirectories:
                     if documents_only:
                         resolved_data.extend(

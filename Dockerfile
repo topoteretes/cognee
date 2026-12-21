@@ -111,6 +111,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN --mount=type=cache,target=/root/.cache/uv \
     /app/.venv/bin/python -m cognee.tasks.graph.gliner_demo.install
 
+# Fail the build (not a user's cognify run) if the baked runtime cannot import
+# the DeBERTa-v2 modeling module (FR-0034: torch>=2.16 removed torch.jit.script).
+RUN /app/.venv/bin/python -c "import torch; assert hasattr(torch.jit, 'script'); from transformers.models.deberta_v2.modeling_deberta_v2 import DebertaV2Model"
+
 FROM python:3.12-slim-bookworm@sha256:782412e85d0f0984994c290652577d4018aff08145c85b262bb63dc0c7522254
 
 # git: the code-graph route shallow-clones GitHub/GitLab repository URLs at

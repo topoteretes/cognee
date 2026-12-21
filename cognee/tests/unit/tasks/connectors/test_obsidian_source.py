@@ -66,6 +66,9 @@ def _write(vault: Path, notes: dict[str, str]) -> Path:
         path = vault / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text.encode())
+    # FR-0033 gate file (excluded from the empty-root guard by the connector).
+    vault.mkdir(parents=True, exist_ok=True)
+    (vault / ".cogneeignore").write_text("")
     return vault
 
 
@@ -860,6 +863,7 @@ def test_an_empty_root_with_members_raises_and_forgets_nothing(tmp_path):
 def test_an_empty_root_without_members_syncs_nothing_and_raises_nothing(tmp_path):
     empty = tmp_path / "mount"
     empty.mkdir()
+    (empty / ".cogneeignore").write_text("")  # FR-0033 gate
     state = {}
 
     assert _rows(empty, state=state) == []
@@ -869,6 +873,7 @@ def test_an_empty_root_without_members_syncs_nothing_and_raises_nothing(tmp_path
 def test_a_root_holding_only_a_hidden_folder_is_a_vault_and_forgets_its_notes(tmp_path):
     vault = tmp_path / "vault"
     (vault / ".obsidian").mkdir(parents=True)
+    (vault / ".cogneeignore").write_text("")  # FR-0033 gate
     state = {"v": 1, "members": ALL_IDS}
 
     rows = _rows(vault, state=state)

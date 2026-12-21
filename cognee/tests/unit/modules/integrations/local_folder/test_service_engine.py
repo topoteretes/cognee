@@ -54,6 +54,7 @@ def world(tmp_path, monkeypatch):
         monkeypatch.delenv(f"COGNEE_SOURCE_{slot}_HOST", raising=False)
     root = tmp_path / "docs"
     root.mkdir()
+    (root / ".cogneeignore").write_text("", encoding="utf-8")  # FR-0033 gate
 
     async def _authorized(*args, **kwargs):
         return _dataset(dataset_id_holder[0])
@@ -302,9 +303,146 @@ async def test_await_cognify_terminal_reads_real_pipeline_status_enum(monkeypatc
     async def fake_stop(run_id):
         return False
 
-    monkeypatch.setattr(
-        "cognee.modules.pipelines.methods.get_pipeline_run_by_dataset", fake_latest
-    )
+    monkeypatch.setattr("cognee.modules.pipelines.methods.get_pipeline_run_by_dataset", fake_latest)
     monkeypatch.setattr(service, "_stop_requested", fake_stop)
     outcome = await service._await_cognify_terminal(uuid4(), uuid4(), uuid4())
     assert outcome == "completed"
+
+
+@pytest.mark.asyncio
+async def test_create_source_without_cogneeignore_choice_is_blocked(db, world, tmp_path):
+    """FR-0033: no root file + no approved choice → blocked, no source created."""
+    from cognee.modules.integrations.local_folder.service import BlockedRunError
+
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "a.md").write_text("x", encoding="utf-8")
+    with pytest.raises(BlockedRunError) as raised:
+        await service.create_source(world.user, root=str(bare), dataset_id=world.dataset_id)
+    assert raised.value.reason == "cogneeignore_missing"
+    assert not (bare / ".cogneeignore").exists()
+
+
+@pytest.mark.asyncio
+async def test_create_source_default_choice_creates_template(db, world, tmp_path):
+    from cognee.modules.integrations.local_folder.options import LocalFolderOptions
+
+    bare = tmp_path / "bare2"
+    bare.mkdir()
+    (bare / "a.md").write_text("x", encoding="utf-8")
+    credential = await service.create_source(
+        world.user,
+        root=str(bare),
+        dataset_id=world.dataset_id,
+        options=LocalFolderOptions(cogneeignore_choice="default"),
+    )
+    assert credential is not None
+    text = (bare / ".cogneeignore").read_text(encoding="utf-8")
+    assert "cognee:generated v1" in text
+
+
+@pytest.mark.asyncio
+async def test_restore_cogneeignore_after_delete(db, world):
+    credential = await service.create_source(
+        world.user, root=str(world.root), dataset_id=world.dataset_id
+    )
+    (world.root / ".cogneeignore").unlink()
+    result = await service.restore_cogneeignore(credential)
+    assert result["state"] == "created"
+    assert (world.root / ".cogneeignore").exists()
+
+
+@pytest.mark.asyncio
+async def test_restore_on_readonly_root_blocks_with_single_remediation(db, world):
+    """FR-0033 remediation: ro mount → blocked (422-shaped), one Fix, host guidance absent
+    without slot config but never a raw 500/OSError."""
+    from cognee.modules.integrations.local_folder.service import BlockedRunError
+
+    credential = await service.create_source(
+        world.user, root=str(world.root), dataset_id=world.dataset_id
+    )
+    (world.root / ".cogneeignore").unlink()
+    world.root.chmod(0o555)
+    try:
+        with pytest.raises(BlockedRunError) as raised:
+            await service.restore_cogneeignore(credential)
+    finally:
+        world.root.chmod(0o755)
+    assert raised.value.reason == "cogneeignore_unwritable"
+    assert raised.value.message.count("Fix:") == 1
+
+
+@pytest.mark.asyncio
+async def test_create_source_default_choice_on_readonly_root_blocks(db, world, tmp_path):
+    from cognee.modules.integrations.local_folder.options import LocalFolderOptions
+    from cognee.modules.integrations.local_folder.service import BlockedRunError
+
+    bare = tmp_path / "ro-bare"
+    bare.mkdir()
+    (bare / "a.md").write_text("x", encoding="utf-8")
+    bare.chmod(0o555)
+    try:
+        with pytest.raises(BlockedRunError) as raised:
+            await service.create_source(
+                world.user,
+                root=str(bare),
+                dataset_id=world.dataset_id,
+                options=LocalFolderOptions(cogneeignore_choice="default"),
+            )
+    finally:
+        bare.chmod(0o755)
+    assert raised.value.reason == "cogneeignore_unwritable"
+    assert not (bare / ".cogneeignore").exists()
+
+
+@pytest.mark.asyncio
+async def test_cogneeignore_state_reports_present_and_writable(db, world):
+    credential = await service.create_source(
+        world.user, root=str(world.root), dataset_id=world.dataset_id
+    )
+    state = await service.cogneeignore_state(credential)
+    assert state["present"] is True
+    assert state["writable"] is True
+
+    (world.root / ".cogneeignore").unlink()
+    world.root.chmod(0o555)
+    try:
+        state = await service.cogneeignore_state(credential)
+    finally:
+        world.root.chmod(0o755)
+    assert state["present"] is False
+    assert state["writable"] is False
+
+
+@pytest.mark.asyncio
+async def test_template_endpoint_pins_hidden_filename():
+    from cognee.api.v1.integrations.routers.get_local_folder_router import (
+        get_local_folder_router,
+    )
+
+    route = next(
+        r for r in get_local_folder_router().routes if r.path.endswith("cogneeignore-template")
+    )
+    response = await route.endpoint()
+    assert response.headers["content-disposition"] == 'attachment; filename=".cogneeignore"'
+    assert response.body.startswith(b"# cognee:generated v1")
+
+
+@pytest.mark.asyncio
+async def test_template_zip_contains_exact_dotfile_entry():
+    """Browsers strip leading dots from download names; the zip entry keeps it."""
+    import io
+    import zipfile
+
+    from cognee.api.v1.integrations.routers.get_local_folder_router import (
+        get_local_folder_router,
+    )
+
+    route = next(
+        r for r in get_local_folder_router().routes if r.path.endswith("cogneeignore-template.zip")
+    )
+    response = await route.endpoint()
+    assert response.headers["content-disposition"] == 'attachment; filename="cogneeignore.zip"'
+    archive = zipfile.ZipFile(io.BytesIO(response.body))
+    assert archive.namelist() == [".cogneeignore"]
+    assert archive.read(".cogneeignore").startswith(b"# cognee:generated v1")

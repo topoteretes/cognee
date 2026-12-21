@@ -10,6 +10,10 @@ export interface LocalFolderOptions {
   chunks_per_batch?: number | null;
   node_set?: string[] | null;
   exclude?: string[];
+  // FR-0033 reconcile decision recorded at creation.
+  cogneeignore_choice?: "default" | "custom" | null;
+  custom_cogneeignore_text?: string | null;
+  cogneeignore_template_version?: number | null;
 }
 
 export interface LocalFolderRun {
@@ -28,6 +32,16 @@ export interface LocalFolderRun {
   ended_at?: string | null;
 }
 
+export interface CogneeignoreState {
+  present: boolean;
+  compressed_present?: boolean;
+  compressed_path?: string | null;
+  writable: boolean;
+  host_path: string | null;
+  root: string;
+  template_version: number;
+}
+
 export interface LocalFolderSource {
   id: string;
   account_id: string;
@@ -35,6 +49,7 @@ export interface LocalFolderSource {
   dataset_id: string;
   slot?: number | null;
   slot_host_path?: string | null;
+  cogneeignore?: CogneeignoreState | null;
   options?: LocalFolderOptions | null;
   effective_options?: Record<string, unknown> | null;
   server_default_options?: Record<string, unknown> | null;
@@ -130,7 +145,25 @@ export function validateLocalFolderOptions(options: LocalFolderOptions): string 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await localFetch(`/v1/integrations/local_folder/${path}`, options);
   const text = await response.text();
-  return (text ? JSON.parse(text) : {}) as T;
+  const parsed = text ? JSON.parse(text) : {};
+  if (response.ok === false) {
+    // FR-0033 iteration: HTTP errors must throw (a 422 body returned as a
+    // "successful" create made the wizard close without creating anything).
+    // Structured gate refusals carry {code, message} in detail.
+    const detail = (parsed as { detail?: unknown }).detail;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : detail && typeof detail === "object" && "message" in detail
+          ? String((detail as { message: unknown }).message)
+          : `Request failed (${response.status})`;
+    const error = new Error(message) as Error & { code?: string };
+    if (detail && typeof detail === "object" && "code" in detail) {
+      error.code = String((detail as { code: unknown }).code);
+    }
+    throw error;
+  }
+  return parsed as T;
 }
 
 export interface DetectedMapping {
@@ -190,7 +223,36 @@ export const localFolderApi = {
       method: "DELETE",
     }),
   browse: (path?: string) =>
-    request<{ path: string; entries: BrowseEntry[] }>(path ? `browse?path=${encodeURIComponent(path)}` : "browse"),
+    request<{ path: string; entries: BrowseEntry[]; has_cogneeignore?: boolean }>(
+      path ? `browse?path=${encodeURIComponent(path)}` : "browse",
+    ),
+  cogneeignoreTemplate: async (): Promise<string> => {
+    const response = await localFetch("/v1/integrations/local_folder/cogneeignore-template");
+    return response.text();
+  },
+  cogneeignoreState: (sourceId: string) =>
+    request<{
+      present: boolean;
+      writable: boolean;
+      host_path: string | null;
+      root: string;
+      template_version: number;
+    }>(`sources/${sourceId}/cogneeignore-state`),
+  // Download the template as a zip whose single entry is exactly
+  // `.cogneeignore`. Browsers strip leading dots from download filenames
+  // (and the save picker splits `.cogneeignore` into name+extension), so no
+  // download attribute can produce the dotfile name directly; the archive
+  // entry name is preserved verbatim on extraction.
+  downloadCogneeignoreTemplate: async (): Promise<void> => {
+    const response = await localFetch("/v1/integrations/local_folder/cogneeignore-template.zip");
+    const blob = new Blob([await response.blob()], { type: "application/zip" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "cogneeignore.zip";
+    anchor.click();
+    URL.revokeObjectURL(url);
+  },
   listSources: () => request<{ sources: LocalFolderSource[] }>("sources"),
   getSource: (sourceId: string) => request<LocalFolderSource>(`sources/${sourceId}`),
   createSource: (input: { root: string; dataset_id: string; options?: LocalFolderOptions }) =>
@@ -225,6 +287,11 @@ export const localFolderApi = {
     request<{ action: string }>(
       `sources/${sourceId}/items/${dataId}/forget-and-exclude`,
       json("POST", {}),
+    ),
+  restoreCogneeignore: (sourceId: string, customText?: string) =>
+    request<{ state: string; root: string }>(
+      `sources/${sourceId}/restore-cogneeignore`,
+      json("POST", customText === undefined ? {} : { custom_cogneeignore_text: customText }),
     ),
 };
 

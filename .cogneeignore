@@ -51,6 +51,56 @@ htmlcov/
 *.ogg
 *.mid
 
+# Cognee/tool state (recursive-ingest guard)
+.cognee_system/
+.cognee_data/
+.cognee_cache/
+.data/
+.data_storage/
+.local-cache/
+.enola/
+.chromadb_data/
+.deepeval/
+.artifacts/
+kuzu/
+test_outputs/
+.keyless_run/
+.chunk_budget_run/
+.crash_run/
+tmp/tests/
+
+# Logs and local databases (logs/README stays readable)
+logs/*
+!logs/README.md
+*.log
+*.db
+*.sqlite3*
+*.lance/
+
+# Editor/VCS/IDE state and dependency artifacts
+.idea/
+.vscode/
+.hypothesis/
+site-packages/
+*.egg-info/
+*~
+*.swp
+*.bak
+*.orig
+*.crdownload
+
+# Archives and binaries with no loader value here
+*.zip
+*.tar
+*.gz
+*.tgz
+*.dmg
+*.iso
+*.exe
+*.dll
+*.so
+*.dylib
+
 # Optional: exact file names, one pattern per line
 # reports/private-export.pdf
 # docs/annual report - internal.pdf

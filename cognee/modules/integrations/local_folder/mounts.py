@@ -50,9 +50,9 @@ def browse(path: str | None = None) -> dict:
     target = _resolve_browse_path(path)
     if not target.exists() or not target.is_dir():
         raise BlockedRunError("root_missing", "Path does not exist or is not a directory.")
-    roots = configured_roots()
-    ignore_root = next((r for r in roots if _is_within(target, r)), target)
-    ignore = CogneeIgnore(ignore_root)
+    # FR-0033: judge ignored state under the candidate folder's own rules
+    # (its `.cogneeignore` if present), not the allowed root's.
+    ignore = CogneeIgnore(target)
     entries = []
     for child in sorted(target.iterdir(), key=lambda item: item.name):
         if child.is_symlink() or not child.is_dir():
@@ -68,4 +68,9 @@ def browse(path: str | None = None) -> dict:
                 "ignored": bool(ignored),
             }
         )
-    return {"path": str(target), "entries": entries}
+    return {
+        "path": str(target),
+        "entries": entries,
+        # FR-0033: lets the wizard warn before submit when the gate file is missing.
+        "has_cogneeignore": (target / ".cogneeignore").is_file(),
+    }

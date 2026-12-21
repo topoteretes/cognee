@@ -66,6 +66,9 @@ After adding data, use `cognee cognify` to process it into knowledge graphs.
                 "node_modules/, ...) when walking a directory"
             ),
         )
+        from cognee.cli.cogneeignore_cli import add_cogneeignore_flags
+
+        add_cogneeignore_flags(parser)
         parser.add_argument(
             "--documents-only",
             action="store_true",
@@ -76,6 +79,9 @@ After adding data, use `cognee cognify` to process it into knowledge graphs.
         try:
             # Import cognee here to avoid circular imports
             import cognee
+            from cognee.cli.cogneeignore_cli import reconcile_cli_targets
+
+            reconcile_cli_targets(args, [str(item) for item in args.data], surface="cli")
 
             fmt.echo(f"Adding {len(args.data)} item(s) to dataset '{args.dataset_name}'...")
 

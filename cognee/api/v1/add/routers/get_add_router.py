@@ -136,6 +136,20 @@ def get_add_router() -> APIRouter:
                 "and .html files and skip code and unrelated file types."
             ),
         ),
+        cogneeignore_choice: str | None = Form(
+            default=None,
+            examples=[""],
+            description=(
+                "FR-0033 folder gate: when a directory target has no .cogneeignore, "
+                "'default' creates the standard template at the target, 'custom' creates "
+                "custom_cogneeignore_text, 'deny' blocks. Omit to block with remediation."
+            ),
+        ),
+        custom_cogneeignore_text: str | None = Form(
+            default=None,
+            examples=[""],
+            description="File content for cogneeignore_choice='custom' (empty is valid).",
+        ),
         codegraph_config: str | None = Form(
             default=None,
             examples=[""],
@@ -291,6 +305,12 @@ def get_add_router() -> APIRouter:
                 dataset_id=datasetId,
                 run_in_background=run_in_background or False,
                 documents_only=documents_only,
+                **({"cogneeignore_choice": cogneeignore_choice} if cogneeignore_choice else {}),
+                **(
+                    {"custom_cogneeignore_text": custom_cogneeignore_text}
+                    if custom_cogneeignore_text is not None and cogneeignore_choice == "custom"
+                    else {}
+                ),
                 node_set=node_set
                 if node_set != [""]
                 else None,  # Transform default node_set endpoint value to None

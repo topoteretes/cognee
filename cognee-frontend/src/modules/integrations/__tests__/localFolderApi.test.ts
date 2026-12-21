@@ -103,3 +103,17 @@ test("serverDefaultsText renders the literal server-default readout", () => {
   expect(serverDefaultsText(null)).toBeNull();
   expect(serverDefaultsText({})).toBeNull();
 });
+
+test("http errors throw with the structured gate code (wizard must surface them)", async () => {
+  mockFetch.mockResolvedValue({
+    ok: false,
+    status: 422,
+    text: async () =>
+      JSON.stringify({
+        detail: { code: "cogneeignore_unwritable", message: "not writable here" },
+      }),
+  } as unknown as Response);
+  await expect(
+    localFolderApi.createSource({ root: "/sources/1/docs", dataset_id: "ds-1", options: {} }),
+  ).rejects.toMatchObject({ message: "not writable here", code: "cogneeignore_unwritable" });
+});
