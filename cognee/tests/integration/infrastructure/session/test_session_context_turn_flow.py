@@ -6,12 +6,13 @@ the four branches:
 
   1. first-turn       -> no served context, empty block, served_ids recorded as None
   2. ordinary question-> active block built + prepended above history, served_ids on new QA
-  3. feedback-only    -> response_to_user returned, QA recorded, counters bumped, candidate applied
+  3. feedback-only    -> retrieval answer returned, QA recorded, counters bumped, candidate applied
   4. feedback+request -> answer request, new QA with served_ids, candidate applied
 
 The whole session-guidance layer is gated on caching and auto_feedback.
 """
 
+import asyncio
 import tempfile
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,27 +29,19 @@ from cognee.infrastructure.session.session_turn import apply_served_context_rati
 
 
 @pytest.fixture
-def fs_adapter():
-    """FSCacheAdapter backed by a temp directory."""
-    with (
-        tempfile.TemporaryDirectory() as tmpdir,
-        patch(
-            "cognee.infrastructure.databases.cache.fscache.FsCacheAdapter.get_storage_config",
-            return_value={"data_root_directory": tmpdir},
-        ),
-    ):
-        from cognee.infrastructure.databases.cache.fscache.FsCacheAdapter import (
-            FSCacheAdapter,
-        )
+def sql_adapter():
+    """SqlCacheAdapter backed by a temporary aiosqlite database."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        from cognee.infrastructure.databases.cache.sql.SqlCacheAdapter import SqlCacheAdapter
 
-        inst = FSCacheAdapter()
+        inst = SqlCacheAdapter(f"sqlite+aiosqlite:///{tmpdir}/cache.db")
         yield inst
-        inst.cache.close()
+        asyncio.run(inst.close())
 
 
 @pytest.fixture
-def session_manager(fs_adapter) -> SessionManager:
-    return SessionManager(cache_engine=fs_adapter)
+def session_manager(sql_adapter) -> SessionManager:
+    return SessionManager(cache_engine=sql_adapter)
 
 
 @pytest.fixture(autouse=True)
@@ -206,8 +199,10 @@ async def test_non_feedback_block_prepended_and_served_ids_recorded(session_mana
 
 
 @pytest.mark.asyncio
-async def test_feedback_only_returns_thanks_records_qa_and_applies_candidate(session_manager):
-    """Feedback-only turn: response_to_user returned, QA recorded, counter bumped, candidate stored."""
+async def test_feedback_only_returns_retrieval_answer_records_qa_and_applies_candidate(
+    session_manager,
+):
+    """Feedback-only turn: retrieval answer returned, QA recorded, counter bumped, candidate stored."""
     await _seed_context_entry(session_manager, "c-served", "rules", "Be concise.")
     # A previous QA that served c-served, so it can be rated this turn.
     await session_manager.add_qa(
@@ -230,7 +225,7 @@ async def test_feedback_only_returns_thanks_records_qa_and_applies_candidate(ses
     )
 
     user, mock_user, mock_cfg, mock_analyze, mock_gen = _patches(
-        ("ignored answer", "", None),
+        ("Retrieved answer", "", None),
         analysis_return=fb,
     )
     with (
@@ -251,14 +246,14 @@ async def test_feedback_only_returns_thanks_records_qa_and_applies_candidate(ses
             system_prompt_path="sys.txt",
         )
 
-    assert result == "Glad it helped!"
+    assert result == "Retrieved answer"
     mock_add_feedback.assert_not_called()
 
     entries = await session_manager.get_session(user_id="owner-1", session_id="s1")
     assert len(entries) == 2
     assert entries[-1].question == "that was great"
-    assert entries[-1].answer == "Glad it helped!"
-    assert entries[-1].used_session_context_ids is None
+    assert entries[-1].answer == "Retrieved answer"
+    assert entries[-1].used_session_context_ids
 
     ctx_entries = await session_manager.get_session_context_entries(
         user_id="owner-1", session_id="s1"
@@ -305,8 +300,8 @@ async def test_duplicate_served_context_ratings_accumulate(session_manager):
 
 
 @pytest.mark.asyncio
-async def test_preference_only_turn_applies_candidate_without_answering(session_manager):
-    """Instruction-only turn: preference is stored, acknowledgement is recorded."""
+async def test_preference_only_turn_applies_candidate_and_answers_from_context(session_manager):
+    """Preference analysis updates guidance and still returns a retrieval answer."""
     await session_manager.add_qa(
         user_id="owner-1",
         question="prev?",
@@ -327,7 +322,7 @@ async def test_preference_only_turn_applies_candidate_without_answering(session_
     )
 
     user, mock_user, mock_cfg, mock_analyze, mock_gen = _patches(
-        ("ignored answer", "", None),
+        ("Retrieved answer", "", None),
         analysis_return=analysis,
     )
     with mock_user as mu, mock_cfg as mc, mock_analyze, mock_gen as mg:
@@ -342,14 +337,14 @@ async def test_preference_only_turn_applies_candidate_without_answering(session_
             system_prompt_path="sys.txt",
         )
 
-    assert result == "Got it."
-    mg.assert_not_called()
+    assert result == "Retrieved answer"
+    mg.assert_awaited_once()
 
     entries = await session_manager.get_session(user_id="owner-1", session_id="s1")
     assert len(entries) == 2
     assert entries[-1].question == "For now, answer with 2 informative bullet points."
-    assert entries[-1].answer == "Got it."
-    assert entries[-1].used_session_context_ids is None
+    assert entries[-1].answer == "Retrieved answer"
+    assert entries[-1].used_session_context_ids
 
     ctx_entries = await session_manager.get_session_context_entries(
         user_id="owner-1", session_id="s1"

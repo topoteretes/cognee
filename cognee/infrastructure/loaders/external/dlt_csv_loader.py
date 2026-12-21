@@ -10,7 +10,7 @@ The loader returns a ``LoaderResult`` instead of a plain path: the manifest
 text is the derived file, and the result carries the manifest's stable
 ``data_id`` plus the ``system_metadata`` route stamp that cognify's per-item
 routing keys on. Per-call dlt options (``primary_key``, ``write_disposition``,
-``max_rows_per_table``, ``column_value_columns``) ride the standard
+``max_rows_per_table``, ``column_value_columns``, ``temporal_columns``) ride the standard
 ``preferred_loaders`` config channel:
 ``preferred_loaders={"dlt_csv_loader": {"primary_key": "id"}}``.
 """
@@ -54,6 +54,7 @@ class DltCsvLoader(LoaderInterface):
         write_disposition: str = "replace",
         max_rows_per_table: int | None = None,
         column_value_columns: dict | None = None,
+        temporal_columns: dict | None = None,
         **kwargs: Any,
     ) -> LoaderResult:
         # Task-layer imports are lazy: the loaders package must not depend on
@@ -65,10 +66,10 @@ class DltCsvLoader(LoaderInterface):
         from cognee.tasks.ingestion.ingest_dlt_source import ingest_dlt_source
         from cognee.tasks.ingestion.resolve_dlt_sources import _build_source_manifest_item
 
-        if dataset_name is None or user is None:
+        if dataset_name is None or dataset_id is None or user is None:
             raise IngestionError(
-                message="dlt_csv_loader runs only inside ingestion: dataset_name and "
-                "user must be provided by the ingest pipeline."
+                message="dlt_csv_loader runs only inside ingestion: dataset_name, "
+                "dataset_id and user must be provided by the ingest pipeline."
             )
 
         # The bytes may be a localized copy (s3 temp download, stored upload)
@@ -81,6 +82,7 @@ class DltCsvLoader(LoaderInterface):
         rows = await ingest_dlt_source(
             resource,
             dataset_name,
+            dataset_id,
             primary_key=primary_key,
             write_disposition=write_disposition,
             max_rows_per_table=max_rows_per_table,
@@ -92,6 +94,7 @@ class DltCsvLoader(LoaderInterface):
             dataset_name,
             user,
             column_value_columns=column_value_columns,
+            temporal_columns=temporal_columns,
         )
         if manifest_item is None:
             raise IngestionError(

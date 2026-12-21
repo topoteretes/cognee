@@ -156,3 +156,26 @@ async def test_items_carry_data_id_and_name_in_storage_order(monkeypatch):
             {"id": legacy_null.id, "name": "legacy.txt", "completed": False},
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_an_item_stamped_under_the_legacy_name_is_completed(monkeypatch):
+    """A code repository built before SDK-793 is stamped under code_graph_pipeline
+    only; the alias asks for both names, and either stamp counts."""
+    dataset_id = uuid.uuid4()
+    _patch_rows(
+        monkeypatch,
+        [
+            _completed_row(dataset_id, pipeline="code_graph_pipeline"),
+            _completed_row(dataset_id),
+            _row(None),
+        ],
+    )
+
+    legacy = await get_dataset_processing_status(
+        dataset_id, legacy_pipeline_name="code_graph_pipeline"
+    )
+    plain = await get_dataset_processing_status(dataset_id)
+
+    assert _completed_flags(legacy) == [True, True, False]
+    assert _completed_flags(plain) == [False, True, False]

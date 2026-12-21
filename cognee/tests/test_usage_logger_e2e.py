@@ -11,6 +11,7 @@ from cognee.api.client import app
 from cognee.infrastructure.databases.cache.config import get_cache_config
 from cognee.infrastructure.databases.cache.get_cache_engine import create_cache_engine
 from cognee.modules.users.methods import get_authenticated_user, get_default_user
+from cognee.tests.utils.ci_search_type import completion_or_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -93,10 +94,10 @@ async def mcp_data_setup():
     dataset_name = "test_mcp_dataset"
     test_text = "Germany is located in Europe right next to the Netherlands."
 
-    await cognee.add(test_text, dataset_name)
+    added = await cognee.add(test_text, dataset_name)
     await cognee.cognify([dataset_name])
 
-    yield dataset_name
+    yield str(added.dataset_id)
 
     await _reset_engines_and_prune()
 
@@ -159,7 +160,11 @@ async def test_api_endpoint_logging(e2e_config, authenticated_client, cache_engi
 
     search_response = authenticated_client.post(
         "/api/v1/search",
-        json={"query": "Germany", "search_type": "GRAPH_COMPLETION", "datasets": [dataset_name]},
+        json={
+            "query": "Germany",
+            "search_type": completion_or_chunks().value,
+            "datasets": [dataset_name],
+        },
     )
     assert search_response.status_code == 200, f"Search endpoint failed: {search_response.text}"
 
@@ -214,10 +219,8 @@ async def test_mcp_tool_logging(e2e_config, mcp_data_setup, cache_engine):
         mcp_server.cognee_client = CogneeClient()
 
     async with fastmcp.Client(mcp_server.mcp) as client:
-        # `recall` takes `datasets` as a comma-separated string; `cognify_status`
-        # takes a single `dataset_name`.
-        await client.call_tool("recall", {"query": "Germany", "datasets": mcp_data_setup})
-        await client.call_tool("cognify_status", {"dataset_name": mcp_data_setup})
+        await client.call_tool("recall", {"query": "Germany", "dataset_ids": mcp_data_setup})
+        await client.call_tool("cognify_status", {"dataset_id": mcp_data_setup})
 
     logs = await cache_engine.get_usage_logs("unknown", limit=50)
     mcp_logs = {log.get("function_name"): log for log in logs if log.get("type") == "mcp_tool"}

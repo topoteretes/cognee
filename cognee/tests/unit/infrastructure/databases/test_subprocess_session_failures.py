@@ -11,6 +11,7 @@ Covers the scenarios that used to silently hang or leak:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import multiprocessing as mp
 import sys
@@ -19,6 +20,7 @@ import time
 import pytest
 
 from cognee_db_workers.harness import (
+    HandleResult,
     ReplayStep,
     Request,
     Response,
@@ -53,6 +55,9 @@ OP_SLEEP = 2
 OP_RETURN_UNPICKLABLE = 3
 OP_SLEEP_PARAM = 4
 OP_RAISE_PICKLABLE = 5
+OP_OPEN_HANDLE = 6
+OP_READ_HANDLE = 7
+OP_CLOSE_HANDLE = 8
 
 
 def _echo(registry, req):
@@ -93,12 +98,28 @@ def _layer_b():
     raise ValueError("worker-side boom")
 
 
+def _open_handle(registry, req):
+    hid = registry.register(req.args[0])
+    return HandleResult(value=req.args[0], handle_id=hid)
+
+
+def _read_handle(registry, req):
+    return registry.get(req.handle_id)
+
+
+def _close_handle(registry, req):
+    registry.pop(req.handle_id)
+
+
 DISPATCH = {
     OP_ECHO: _echo,
     OP_SLEEP: _sleep,
     OP_SLEEP_PARAM: _sleep_param,
     OP_RETURN_UNPICKLABLE: _return_unpicklable,
     OP_RAISE_PICKLABLE: _raise_picklable,
+    OP_OPEN_HANDLE: _open_handle,
+    OP_READ_HANDLE: _read_handle,
+    OP_CLOSE_HANDLE: _close_handle,
 }
 
 
@@ -911,3 +932,287 @@ def test_concurrent_shutdown_with_inflight_call_does_not_hang():
         assert not session._proc.is_alive()
 
     assert not errors, f"unexpected exceptions across {n_iterations} iterations: {errors!r}"
+
+
+# --- intentional shutdown is terminal ------------------------------------
+#
+# The retry path treats every transport error as a crash and respawns. A
+# session its owner shut down must be the exception: a late RPC (a
+# background task that outlived ``close()``) is refused, never recovered,
+# because nothing will ever close the worker a respawn would start.
+
+
+def _count_respawns(session):
+    """Wrap the session's respawn factory; returns the list of spawned procs."""
+    real_spawn = session._respawn_factory
+    spawned = []
+
+    def counting_spawn():
+        procs = real_spawn()
+        spawned.append(procs[0])
+        return procs
+
+    session._respawn_factory = counting_spawn
+    return spawned
+
+
+def _reap(procs):
+    for proc in procs:
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5.0)
+
+
+def test_call_after_intentional_shutdown_is_refused_without_respawn():
+    session = _start_retryable_session(max_retries=2)
+    spawned = _count_respawns(session)
+    try:
+        session.shutdown()
+
+        with pytest.raises(SubprocessTransportError):
+            session.call(Request(op=OP_ECHO, args=("late",)))
+
+        assert spawned == [], "a call after shutdown() must not respawn the worker"
+        assert session._closed
+    finally:
+        _reap(spawned)
+        session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_call_async_after_intentional_shutdown_is_refused_without_respawn():
+    session = _start_retryable_session(max_retries=2)
+    spawned = _count_respawns(session)
+    try:
+        await asyncio.to_thread(session.shutdown)
+
+        with pytest.raises(SubprocessTransportError):
+            await session.call_async(Request(op=OP_ECHO, args=("late",)))
+
+        assert spawned == [], "a call after shutdown() must not respawn the worker"
+        assert session._closed
+    finally:
+        _reap(spawned)
+        session.shutdown()
+
+
+def test_shutdown_during_a_respawn_leaves_no_worker_alive():
+    """``shutdown()`` that arrives while a retry is respawning must end with the
+    new worker torn down as well, not with the dead worker reaped and the new
+    one left running."""
+    import threading
+
+    session = _start_retryable_session(max_retries=2)
+    real_spawn = session._respawn_factory
+    gate = threading.Event()
+    spawning = threading.Event()
+    spawned = []
+
+    def gated_spawn():
+        spawning.set()
+        assert gate.wait(timeout=10.0), "test did not release the respawn gate"
+        procs = real_spawn()
+        spawned.append(procs[0])
+        return procs
+
+    session._respawn_factory = gated_spawn
+    outcomes = []
+
+    def caller():
+        try:
+            outcomes.append(session.call(Request(op=OP_ECHO, args=("after",))).result)
+        except SubprocessTransportError as exc:
+            outcomes.append(exc)
+
+    try:
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        caller_thread = threading.Thread(target=caller)
+        caller_thread.start()
+        assert spawning.wait(timeout=10.0), "the retry never reached the respawn factory"
+
+        shutter = threading.Thread(target=session.shutdown)
+        shutter.start()
+        time.sleep(0.2)  # let shutdown() get as far as it will before the respawn completes
+        gate.set()
+
+        caller_thread.join(timeout=30.0)
+        shutter.join(timeout=30.0)
+        assert not caller_thread.is_alive() and not shutter.is_alive(), "shutdown vs respawn hung"
+        assert len(spawned) == 1
+        assert not spawned[0].is_alive(), "the respawned worker outlived shutdown()"
+        assert not session._proc.is_alive()
+        assert session._closed
+    finally:
+        _reap(spawned)
+        session.shutdown()
+
+
+# --- generation-scoped handle remapping ----------------------------------
+
+
+class _TestHandleProxy:
+    """Minimal proxy wrapping a worker-side handle with optional replay."""
+
+    def __init__(self, session: SubprocessSession, label: str) -> None:
+        self.session = session
+        self.label = label
+        self.handle_id: int | None = None
+        self.replay_step: ReplayStep | None = None
+
+    def open(self, *, register_replay: bool = True) -> int:
+        resp = self.session.call(Request(op=OP_OPEN_HANDLE, args=(self.label,)))
+        assert resp.new_handle_id is not None
+        self.handle_id = resp.new_handle_id
+        if register_replay:
+            self.replay_step = ReplayStep(
+                make_request=lambda: Request(op=OP_OPEN_HANDLE, args=(self.label,)),
+                apply_new_handle=self._apply_new_handle,
+            )
+            self.session.add_replay_step(self.replay_step)
+        return self.handle_id
+
+    def _apply_new_handle(self, new_id: int) -> int | None:
+        if self.handle_id is None:
+            return None
+        old_id = self.handle_id
+        self.handle_id = new_id
+        return old_id
+
+    def read(self):
+        return self.session.call(Request(op=OP_READ_HANDLE, handle_id=self.handle_id)).result
+
+    async def read_async(self):
+        resp = await self.session.call_async(Request(op=OP_READ_HANDLE, handle_id=self.handle_id))
+        return resp.result
+
+    def close(self) -> None:
+        if self.replay_step is not None:
+            self.session.remove_replay_step(self.replay_step)
+            self.replay_step = None
+        if self.handle_id is not None:
+            hid = self.handle_id
+            self.handle_id = None
+            self.session.call(Request(op=OP_CLOSE_HANDLE, handle_id=hid))
+
+
+@pytest.mark.asyncio
+async def test_single_respawn_fresh_handle_id_collision_does_not_remap():
+    """After a respawn remaps old handle id 2 -> 1, a fresh handle allocated
+    in the new generation with id 2 must NOT be rewritten to 1."""
+    session = _start_retryable_session(max_retries=2)
+    try:
+        # Gen 0: ephemeral gets id=1, P1 gets id=2, then ephemeral closes.
+        ephemeral = _TestHandleProxy(session, "ephemeral")
+        assert ephemeral.open(register_replay=False) == 1
+        p1 = _TestHandleProxy(session, "P1")
+        assert p1.open(register_replay=True) == 2
+        ephemeral.close()
+
+        # Kill worker and read P1 -> triggers respawn (Gen 0 -> Gen 1).
+        # P1 replays into id=1, so remap is {2: 1}.
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        assert p1.read() == "P1"
+        assert p1.handle_id == 1
+        assert session._generation == 1
+        assert session._generation_remaps == [{2: 1}]
+
+        # Close P1 (id=1) and open fresh Gen 1 handle P2 -> allocates id=2.
+        p1.close()
+        p2 = _TestHandleProxy(session, "P2")
+        assert p2.open(register_replay=False) == 2
+
+        # Reading P2 via both sync and async paths must target id=2, not id=1.
+        assert p2.read() == "P2"
+        assert await p2.read_async() == "P2"
+    finally:
+        session.shutdown()
+
+
+def test_single_respawn_foreign_handle_collision_two_proxies():
+    """When P1 is remapped 2 -> 1 on respawn and remains open while P2 is
+    opened in Gen 1 with id=2, reads on P1 and P2 must not cross-route."""
+    session = _start_retryable_session(max_retries=2)
+    try:
+        ephemeral = _TestHandleProxy(session, "ephemeral")
+        assert ephemeral.open(register_replay=False) == 1
+        ephemeral.close()
+
+        p1 = _TestHandleProxy(session, "P1")
+        assert p1.open(register_replay=True) == 2
+
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+
+        assert p1.read() == "P1"
+        assert p1.handle_id == 1
+
+        # Keep P1 open (id=1) and open P2 in Gen 1 -> gets id=2.
+        p2 = _TestHandleProxy(session, "P2")
+        assert p2.open(register_replay=False) == 2
+
+        assert p1.read() == "P1"
+        assert p2.read() == "P2"
+    finally:
+        session.shutdown()
+
+
+def test_two_respawn_cross_generation_handle_collision():
+    """Across two respawns (Gen 0 -> Gen 1 -> Gen 2), requests carrying the
+    same numeric handle_id=2 from different generations must hop through only
+    the remaps that occurred after their own generation."""
+    session = _start_retryable_session(max_retries=2)
+    try:
+        # Gen 0: ephemeral=1 (closed), P1=2 (replay registered).
+        ephemeral = _TestHandleProxy(session, "ephemeral")
+        assert ephemeral.open(register_replay=False) == 1
+        ephemeral.close()
+
+        p1 = _TestHandleProxy(session, "P1")
+        assert p1.open(register_replay=True) == 2
+
+        # Respawn 1 (Gen 0 -> Gen 1): P1 remaps 2 -> 1.
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+        assert p1.read() == "P1"
+        assert session._generation == 1
+        assert session._generation_remaps == [{2: 1}]
+
+        # Gen 1: open P2 -> id=2 (replay registered after P1).
+        p2 = _TestHandleProxy(session, "P2")
+        assert p2.open(register_replay=True) == 2
+
+        # Respawn 2 (Gen 1 -> Gen 2): P1 replays 1 -> 1, P2 replays 2 -> 2.
+        session._proc.kill()
+        _wait_for_worker_exit(session)
+        assert p1.read() == "P1"
+        assert p2.read() == "P2"
+        assert session._generation == 2
+        assert session._generation_remaps == [{2: 1}, {1: 1, 2: 2}]
+
+        # Gen 0 request (handle_id=2, generation=0) -> hops 2 -> 1 -> 1 ("P1").
+        req_gen0 = Request(op=OP_READ_HANDLE, handle_id=2)
+        assert session._apply_remap(req_gen0, 0).handle_id == 1
+        assert session._issue(req_gen0, None, 0).result == "P1"
+
+        # Gen 1 request (handle_id=2, generation=1) -> hops 2 -> 2 ("P2").
+        req_gen1 = Request(op=OP_READ_HANDLE, handle_id=2)
+        assert session._apply_remap(req_gen1, 1).handle_id == 2
+        assert session._issue(req_gen1, None, 1).result == "P2"
+
+        # Gen 2 request (handle_id=2, generation=2) -> untouched ("P2").
+        req_gen2 = Request(op=OP_READ_HANDLE, handle_id=2)
+        assert session._apply_remap(req_gen2, 2).handle_id == 2
+        assert session._issue(req_gen2, None, 2).result == "P2"
+
+        # Unmapped handle_id=99 and handle_id=None are returned unchanged.
+        req_unmapped = Request(op=OP_READ_HANDLE, handle_id=99)
+        assert session._apply_remap(req_unmapped, 0) is req_unmapped
+
+        req_none = Request(op=OP_ECHO, args=("ok",), handle_id=None)
+        assert session._apply_remap(req_none, 0) is req_none
+    finally:
+        session.shutdown()

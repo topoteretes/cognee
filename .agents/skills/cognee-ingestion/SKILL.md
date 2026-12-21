@@ -1,6 +1,6 @@
 ---
 name: cognee-ingestion
-description: Use when putting data into cognee memory with remember() — choosing inputs (text, files, folders, URLs, repos, databases), datasets and node_sets, loaders, ontologies, the graph extractor (LLM or GLiNER), chunking, dry-run cost estimates, temporal graphs, or when remember() raises on a keyword argument.
+description: Use when putting data into cognee memory with remember() — choosing inputs (text, files, folders, URLs, repos, databases), datasets and node_sets, loaders, ontologies, the graph extractor (LLM or GLiNER), chunking, dry-run cost estimates, or when remember() raises on a keyword argument.
 ---
 
 # Ingest data with remember()
@@ -31,15 +31,26 @@ All cognee functions are async. Without `dataset_name` data goes to
 `data` accepts a string, a list of strings, file paths (absolute, `file://`,
 `s3://`), http(s) URLs, binary streams, or a list mixing them.
 
-- **URLs** are fetched and scraped (needs `ALLOW_HTTP_REQUESTS=true`, the
-  default).
+- **URLs** are fetched and scraped (allowed by default in the SDK, CLI and MCP;
+  over HTTP the server needs `ALLOW_HTTP_REQUESTS=true`).
 - **Folders** are ingested file by file. A folder that looks like a code
   project, or a GitHub/GitLab URL, becomes one code repository (needs `git`
   on PATH).
 - **Code files** (`.py`, `.ts`, `.go`, …) go down the code-graph route: a
   deterministic graph, no LLM calls, searchable only with
-  `SearchType.CODE`. To index a whole repository explicitly, pass
-  `content_type="code"`.
+  `SearchType.CODE`. Options for repositories go in `codegraph_config`:
+  `{"include_documents": False}` indexes the code graph only (no README or
+  docs), `{"treat_as_repository": True}` takes every item
+  as a repository where none is detected (an ssh remote, a forge URL without
+  `.git`, a tree with no build manifest), `{"repo_credentials": token}`
+  clones private URLs, `{"index_vectors": True}` also embeds the code.
+  `remember()` needs no LLM key only with the first two together
+  (`{"treat_as_repository": True, "include_documents": False}`): without the
+  declaration it checks the LLM provider before it knows the data is a
+  repository. Over HTTP, `codegraph_config` is a JSON string form field on
+  `POST /add` and `/remember` and an object in the `POST /cognify` body.
+  After `cognee.serve(url)` the client sends it and refuses a server too old
+  to read it, rather than let the options be dropped.
 - **Databases and dlt sources**: a SQL connection string, a dlt
   `DltResource` / `DltSource`, or a CSV. dlt is a core dependency, so no
   extra is needed (`cognee[dlt]` is an empty compatibility extra). Options: `primary_key` (default `"id"`),
@@ -54,7 +65,7 @@ All cognee functions are async. Without `dataset_name` data goes to
 | Argument | What it does |
 |---|---|
 | `dataset_name` / `dataset_id` | Target dataset. `dataset_id` wins. A dataset is the unit of permissions and isolation. |
-| `node_set=["AI", "FinTech"]` | Tags the data so recall can filter to it later with `recall(..., node_name=["AI"])`. |
+| `node_set=["AI", "FinTech"]` | Tags the data so recall can filter to it later with `recall(..., node_name=["AI"])`. With `session_id` it pins the session's node set instead (first write wins, a different set later is a 409); `improve()` carries it into the graph. See the `cognee-improve-sessions` skill. |
 | `session_id="chat_1"` | Writes to the fast session cache instead of the graph; `improve()` bridges it into the graph in the background. See the `cognee-improve-sessions` skill. Requires `CACHING=true`. |
 
 ### How the graph is built
@@ -65,8 +76,7 @@ All cognee functions are async. Without `dataset_name` data goes to
 | `graph_model=MyModel` | Extract into your own DataPoint model instead of the generic `KnowledgeGraph`. See the `cognee-custom-graph-models` skill. |
 | `custom_prompt` | Replaces the entity-extraction prompt (ignored by GLiNER). |
 | `config={"ontology_config": {...}}` | Ground entities in an OWL ontology (below). |
-| `temporal_cognify=True` | Builds an event/timestamp graph for `SearchType.TEMPORAL`. |
-| `chunk_size`, `chunker` | Max tokens per chunk (default: derived from the embedding and LLM limits) and the chunker class (default `TextChunker`). |
+| `chunk_size`, `chunker` | Max tokens per chunk (default: `DEFAULT_CHUNK_SIZE` when set, else 2048, or less where the embedding and LLM limits are lower) and the chunker class (default `TextChunker`). |
 | `preferred_loaders` | Choose a loader per file type (below). |
 | `self_improvement` | Default `True`: runs `improve()` after the graph is built. Its outcome is on `result.improve` / `result.improve_error`; a failed improve never fails the remember. |
 | `run_in_background=True` | Returns immediately with `status="running"`; `await result` to wait. |
@@ -96,10 +106,10 @@ error. Over HTTP, upload the ontology to `/api/v1/ontologies` and pass its
 ### Loaders
 
 Each file is claimed by the first loader that accepts it. Default order:
-code, text, pypdf, image, audio, video, dlt_csv, csv, unstructured,
+code, text, pypdf, image, audio, video, dlt_csv, csv,
 advanced_pdf, docling. Names: `text_loader`, `code_loader`, `csv_loader`,
 `dlt_csv_loader`, `pypdf_loader`, `image_loader`, `audio_loader`,
-`video_loader`, `unstructured_loader`, `advanced_pdf_loader`,
+`video_loader`, `advanced_pdf_loader`,
 `docling_loader`, `beautiful_soup_loader`.
 
 ```python
@@ -107,8 +117,9 @@ advanced_pdf, docling. Names: `text_loader`, `code_loader`, `csv_loader`,
 await cognee.remember("./script.py", preferred_loaders={"text_loader": {}})
 ```
 
-Office formats (DOCX, PPTX, …) need the `docs` (unstructured) or `docling`
-extra. A preferred loader that is not installed is skipped with only an info
+Office formats (DOCX, PPTX, …) need the `docs` or `docling` extra; both install
+docling. `advanced_pdf_loader` needs the `docling-full` extra and raises without
+it. A preferred loader that is not installed is skipped with only an info
 log, so check the extra is installed when a file comes out wrong.
 
 ### Check the cost first
@@ -126,8 +137,8 @@ it with `await cognee.remember(report)`, or pass `auto_apply=True`.
 `extractor="gliner"` builds the graph and summaries with a local GLiNER2
 model, with no LLM call (embeddings still run). Install
 `pip install "cognee[gliner]"`; the model (about 750 MB) downloads on first use.
-It cannot be combined with a custom `graph_model`, `temporal_cognify`,
-`dry_run`, `session_id`, or a remote instance.
+It cannot be combined with a custom `graph_model`, `dry_run`, `session_id`,
+or a remote instance.
 
 > **For production:** the open-source GLiNER extractor is a demo. cognee's
 > enterprise GLiNER extraction is more accurate and covers more labels. The
@@ -143,7 +154,7 @@ It cannot be combined with a custom `graph_model`, `temporal_cognify`,
   | Option | Workaround through remember() |
   |---|---|
   | `ontology_file_path` | `config={"ontology_config": ...}` or `ONTOLOGY_FILE_PATH` (above) |
-  | `functional_relationships`, `chunk_attachment` | None yet. Only `cognee.cognify()` accepts them. |
+  | `chunk_attachment` | None yet. Only `cognee.cognify()` accepts it. |
   | `extraction_rules` | Pass it through the loader: `preferred_loaders={"beautiful_soup_loader": {"extraction_rules": {...}}}` (works in `remember()` and `add()`). Needs the `scraping` extra: without it the loader is not registered and the rules are silently ignored |
   | `tavily_config`, `soup_crawler_config` | Not honoured by `add()` or `remember()`; only the `cognee/tasks/web_scraper` tasks use them |
   | `column_value_columns` (dlt) | None yet. Only `cognee.add()` accepts it. |
@@ -157,8 +168,10 @@ It cannot be combined with a custom `graph_model`, `temporal_cognify`,
   only the changed chunks and keeps the document's id. Identical content is
   a no-op.
 - **`content_type` is strict.** Only `None`, `"skills"`, or `"code"`.
-  `"code"` rejects `session_id` and needs repository paths or git URLs;
-  `"skills"` ingests into the target dataset like any other call (default
+  `"code"` is deprecated: it is a spelling of
+  `codegraph_config={"treat_as_repository": True, "include_documents": False}`,
+  emits a `FutureWarning` (the call still runs), rejects `session_id` and
+  needs repository paths or git URLs; `"skills"` ingests into the target dataset like any other call (default
   `main_dataset`); pass `dataset_name` to keep skills in their own dataset.
 - **Session mode needs `CACHING=true`**, and `extractor` cannot be combined
   with `session_id`.

@@ -159,7 +159,7 @@ Configuration changes will affect how cognee processes and stores data.
             config_key_defaults = {
                 # LLM configuration
                 "llm_provider": "openai",
-                "llm_model": "gpt-5.6-luna",
+                "llm_model": "gpt-6-luna",
                 "llm_api_key": "",
                 "llm_endpoint": "",
                 # Database configuration
@@ -167,9 +167,6 @@ Configuration changes will affect how cognee processes and stores data.
                 "vector_db_provider": "lancedb",
                 "vector_db_url": "",
                 "vector_db_key": "",
-                # Chunking configuration
-                "chunk_size": 1500,
-                "chunk_overlap": 10,
             }
 
             if args.key in config_key_defaults:
@@ -197,7 +194,6 @@ Configuration changes will affect how cognee processes and stores data.
             fmt.echo("  llm_provider, llm_model, llm_api_key, llm_endpoint")
             fmt.echo("  graph_database_provider, vector_db_provider")
             fmt.echo("  vector_db_url, vector_db_key")
-            fmt.echo("  chunk_size, chunk_overlap")
             fmt.echo("")
             fmt.echo("Commands:")
             fmt.echo("  cognee config get [key]     - View configuration")

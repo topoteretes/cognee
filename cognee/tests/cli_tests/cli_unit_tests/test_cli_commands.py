@@ -397,8 +397,8 @@ class TestCognifyCommand:
         assert "background" in actions
         assert "verbose" in actions
 
-        # Check default values
-        assert actions["chunker"].default == "TextChunker"
+        # No --chunker: the DEFAULT_CHUNKER setting decides, not the CLI.
+        assert actions["chunker"].default is None
 
     @patch(_RESOLVE_USER_PATCH, new_callable=lambda: AsyncMock(return_value=_mock_user()))
     @patch("cognee.cli.commands.cognify_command.asyncio.run", side_effect=_mock_run)
@@ -434,6 +434,26 @@ class TestCognifyCommand:
             chunks_per_batch=None,
             dry_run=False,
         )
+
+    @patch(_RESOLVE_USER_PATCH, new_callable=lambda: AsyncMock(return_value=_mock_user()))
+    @patch("cognee.cli.commands.cognify_command.asyncio.run", side_effect=_mock_run)
+    def test_execute_without_chunker_leaves_it_to_the_default(self, mock_asyncio_run, _mock):
+        """No --chunker passes chunker=None, so cognify() uses DEFAULT_CHUNKER."""
+        mock_cognee = MagicMock()
+        mock_cognee.cognify = AsyncMock(return_value="success")
+
+        with patch.dict(sys.modules, {"cognee": mock_cognee}):
+            args = argparse.Namespace(
+                datasets=None,
+                chunk_size=None,
+                ontology_file=None,
+                chunker=None,
+                background=False,
+                verbose=False,
+            )
+            CognifyCommand().execute(args)
+
+        assert mock_cognee.cognify.await_args.kwargs["chunker"] is None
 
     @patch(_RESOLVE_USER_PATCH, new_callable=lambda: AsyncMock(return_value=_mock_user()))
     @patch("cognee.cli.commands.cognify_command.asyncio.run", side_effect=_mock_run)
@@ -724,6 +744,8 @@ class TestForgetCommand:
         assert "everything" in actions
         assert "memory_only" in actions
         assert actions["memory_only"].default is False
+        assert "clean_history" in actions
+        assert actions["clean_history"].default is False
 
     @patch("cognee.cli.commands.forget_command.asyncio.run", side_effect=_mock_run)
     def test_execute_threads_memory_only_flag(self, mock_asyncio_run):
@@ -741,6 +763,7 @@ class TestForgetCommand:
                 data_id=None,
                 everything=False,
                 memory_only=True,
+                clean_history=False,
             )
             command.execute(args)
 
@@ -750,7 +773,40 @@ class TestForgetCommand:
             dataset_id=None,
             everything=False,
             memory_only=True,
+            clean_history=False,
         )
+
+    @patch("cognee.cli.commands.forget_command.fmt.success")
+    @patch("cognee.cli.commands.forget_command.fmt.warning")
+    @patch("cognee.cli.commands.forget_command.asyncio.run", side_effect=_mock_run)
+    def test_execute_reports_not_found_instead_of_success(
+        self, mock_asyncio_run, mock_warning, mock_success
+    ):
+        """A ``not_found`` receipt (wrong id, or already deleted) must not print the
+        green 'Done' line: nothing was deleted."""
+        data_id = "11111111-1111-1111-1111-111111111111"
+        mock_cognee = MagicMock()
+        mock_cognee.forget = AsyncMock(
+            return_value={"status": "not_found", "dataset_id": "ds", "data_id": data_id}
+        )
+
+        with patch.dict(sys.modules, {"cognee": mock_cognee}):
+            command = ForgetCommand()
+            args = argparse.Namespace(
+                dataset="my_dataset",
+                dataset_id=None,
+                data_id=data_id,
+                everything=False,
+                memory_only=False,
+                clean_history=False,
+            )
+            command.execute(args)
+
+        mock_success.assert_not_called()
+        mock_warning.assert_called_once()
+        message = mock_warning.call_args.args[0]
+        assert "not found" in message and data_id in message
+        assert "Done" not in message
 
     def test_execute_everything_with_memory_only_errors(self):
         """--memory-only has no effect with --everything (which deletes
@@ -761,7 +817,12 @@ class TestForgetCommand:
         with patch.dict(sys.modules, {"cognee": mock_cognee}):
             command = ForgetCommand()
             args = argparse.Namespace(
-                dataset=None, dataset_id=None, data_id=None, everything=True, memory_only=True
+                dataset=None,
+                dataset_id=None,
+                data_id=None,
+                everything=True,
+                memory_only=True,
+                clean_history=False,
             )
             # Should not raise, just print an error and return without calling forget().
             command.execute(args)
@@ -771,7 +832,12 @@ class TestForgetCommand:
     def test_execute_no_forget_target(self):
         command = ForgetCommand()
         args = argparse.Namespace(
-            dataset=None, dataset_id=None, data_id=None, everything=False, memory_only=False
+            dataset=None,
+            dataset_id=None,
+            data_id=None,
+            everything=False,
+            memory_only=False,
+            clean_history=False,
         )
 
         # Should not raise, just print an error and return.
@@ -788,6 +854,7 @@ class TestForgetCommand:
             data_id=None,
             everything=False,
             memory_only=False,
+            clean_history=False,
         )
 
         with pytest.raises(CliCommandException):
@@ -867,7 +934,7 @@ class TestConfigCommand:
         mock_import.return_value = mock_cognee
 
         command = ConfigCommand()
-        args = argparse.Namespace(config_action="set", key="chunk_size", value="1024")
+        args = argparse.Namespace(config_action="set", key="kuzu_num_threads", value="4")
 
         command.execute(args)
 
@@ -935,14 +1002,14 @@ class TestConfigGetSetPersistence:
             cognee.config.get("not_a_real_config_key")
 
     def test_get_reflects_in_process_set(self):
-        from cognee.infrastructure.data.chunking.config import get_chunk_config
+        from cognee.infrastructure.databases.graph.config import get_graph_config
 
-        original = get_chunk_config().chunk_size
+        original = get_graph_config().kuzu_num_threads
         try:
-            cognee.config.set("chunk_size", 777)
-            assert cognee.config.get("chunk_size") == 777
+            cognee.config.set("kuzu_num_threads", 7)
+            assert cognee.config.get("kuzu_num_threads") == 7
         finally:
-            cognee.config.set_chunk_size(original)
+            get_graph_config().kuzu_num_threads = original
 
     def test_get_masks_secret_by_default(self):
         from cognee.infrastructure.llm.config import get_llm_config
@@ -966,8 +1033,6 @@ class TestConfigGetSetPersistence:
         for key in (
             "llm_provider",
             "llm_model",
-            "chunk_size",
-            "chunk_overlap",
             "vector_db_provider",
             "graph_database_provider",
         ):
@@ -982,7 +1047,7 @@ class TestConfigGetSetPersistence:
         re-reads the file."""
         import subprocess
 
-        from cognee.infrastructure.data.chunking.config import get_chunk_config
+        from cognee.infrastructure.databases.graph.config import get_graph_config
         from cognee.shared import env_file
 
         # Persist writes into the .env this process loaded. Pretend none was
@@ -992,28 +1057,28 @@ class TestConfigGetSetPersistence:
         monkeypatch.setattr(env_file, "_resolved", None)
         monkeypatch.chdir(tmp_path)
 
-        original_chunk_size = get_chunk_config().chunk_size
+        original_threads = get_graph_config().kuzu_num_threads
         try:
-            result = cognee.config.set("chunk_size", "999", persist=True)
+            result = cognee.config.set("kuzu_num_threads", "7", persist=True)
         finally:
-            get_chunk_config().chunk_size = original_chunk_size
+            get_graph_config().kuzu_num_threads = original_threads
 
         env_path = tmp_path / ".env"
         assert result["created"] is True
         assert result["path"] == str(env_path)
-        # dotenv.set_key quotes values, e.g. CHUNK_SIZE='999'.
-        assert "CHUNK_SIZE=" in env_path.read_text()
-        assert "999" in env_path.read_text()
+        # dotenv.set_key quotes values, e.g. KUZU_NUM_THREADS='7'.
+        assert result["env_var"] in env_path.read_text()
+        assert "7" in env_path.read_text()
 
         # The next cognee-cli invocation: a new interpreter started in the same
-        # directory, with no CHUNK_SIZE and no pinned file inherited from here.
+        # directory, with no value and no pinned file inherited from here.
         child_env = {
-            k: v for k, v in os.environ.items() if k not in ("CHUNK_SIZE", "COGNEE_ENV_FILE")
+            k: v for k, v in os.environ.items() if k not in (result["env_var"], "COGNEE_ENV_FILE")
         }
         code = (
             "import cognee\n"
-            "from cognee.infrastructure.data.chunking.config import get_chunk_config\n"
-            "print(get_chunk_config().chunk_size)"
+            "from cognee.infrastructure.databases.graph.config import get_graph_config\n"
+            "print(get_graph_config().kuzu_num_threads)"
         )
         child = subprocess.run(
             [sys.executable, "-c", code],
@@ -1025,7 +1090,7 @@ class TestConfigGetSetPersistence:
             check=False,
         )
         assert child.returncode == 0, child.stderr[-2000:]
-        assert child.stdout.strip().splitlines()[-1] == "999"
+        assert child.stdout.strip().splitlines()[-1] == "7"
 
 
 class TestFeedbackCommand:

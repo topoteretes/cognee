@@ -33,6 +33,27 @@ class TestAuthFlow:
         with TestClient(app) as client:
             yield client
 
+    def test_sign_up_cannot_name_a_parent(self, client):
+        """A parent is set only by create_agent; a sign-up body naming one is ignored."""
+        suffix = uuid.uuid4().hex[:8]
+        parent = client.post(
+            "/api/v1/auth/register",
+            json={"email": f"parent_{suffix}@example.com", "password": TEST_USER_PASSWORD},
+        )
+        assert parent.status_code == 201, parent.text
+
+        puppet = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": f"puppet_{suffix}@example.com",
+                "password": TEST_USER_PASSWORD,
+                "parent_user_id": parent.json()["id"],
+            },
+        )
+
+        assert puppet.status_code == 201, puppet.text
+        assert puppet.json()["parent_user_id"] is None
+
     def test_register_login_create_api_key_and_authenticate(self, client):
         # Register a new user (ignore if already exists)
         register_response = client.post(
@@ -51,7 +72,7 @@ class TestAuthFlow:
         assert access_token
 
         # Create an API key using the bearer token
-        # Note: There is a maximum number of API keys allowed per user (10)
+        # Note: There is a maximum number of API keys allowed per user (MAX_USER_API_KEYS, default 100)
         create_key_response = client.post(
             "/api/v1/auth/api-keys",
             json={"name": "integration test key"},
@@ -103,6 +124,45 @@ class TestAuthFlow:
             "Bearer token should still work after logging out and deleting API key"
         )
 
+    def test_a_browser_stays_logged_in_through_the_refresh_cookie(self, client):
+        """The refresh cookie replaces a lost access token, until sign-out or a password change.
+
+        Dropping the access cookie stands for what a browser has after
+        JWT_LIFETIME_SECONDS or a restart: the refresh cookie and nothing else.
+        """
+        email = f"refresh_{uuid.uuid4().hex[:8]}@example.com"
+        credentials = {"username": email, "password": TEST_USER_PASSWORD}
+        register_response = client.post(
+            "/api/v1/auth/register", json={"email": email, "password": TEST_USER_PASSWORD}
+        )
+        assert register_response.status_code == 201, register_response.text
+
+        assert client.post("/api/v1/auth/login", data=credentials).status_code == 200
+        client.cookies.delete("auth_token")
+        assert client.get("/api/v1/auth/me").status_code == 401
+
+        assert client.post("/api/v1/auth/refresh").status_code == 200
+        assert client.get("/api/v1/auth/me").json() == {"email": email}
+
+        # Signing out ends the login, also once the access token is gone, and
+        # a copy of the refresh token kept elsewhere stops working with it.
+        client.cookies.delete("auth_token")
+        refresh_token = client.cookies.get("auth_token_refresh")
+        assert client.post("/api/v1/auth/logout").status_code == 200
+        assert client.cookies.get("auth_token_refresh") is None
+        client.cookies.set("auth_token_refresh", refresh_token)
+        assert client.post("/api/v1/auth/refresh").status_code == 401
+
+        # A password change ends the logins opened under the old password.
+        client.cookies.clear()
+        assert client.post("/api/v1/auth/login", data=credentials).status_code == 200
+        change_response = client.patch(
+            "/api/v1/users/me", json={"password": "another-secure-password-456!"}
+        )
+        assert change_response.status_code == 200, change_response.text
+        client.cookies.delete("auth_token")
+        assert client.post("/api/v1/auth/refresh").status_code == 401
+
 
 class TestHashApiKey:
     """
@@ -138,7 +198,7 @@ class TestHashApiKey:
         access_token = login_response.json()["access_token"]
 
         # Create an API key with HASH_API_KEY=True active
-        # Note: There is a maximum number of API keys allowed per user (10)
+        # Note: There is a maximum number of API keys allowed per user (MAX_USER_API_KEYS, default 100)
         with patch("cognee.modules.users.api_key.hash_api_key.HASH_API_KEY", True):
             create_key_response = client.post(
                 "/api/v1/auth/api-keys",

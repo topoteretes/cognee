@@ -211,6 +211,15 @@ def enhance_spec(spec: dict) -> dict:
         for media in content.values():
             media.setdefault("example", example)
 
+    # FastAPI describes a declared response by Python's HTTP status phrase, and
+    # Python 3.13 renamed 422 from "Unprocessable Entity" to RFC 9110's
+    # "Unprocessable Content". Pin the current name so the published spec does
+    # not flip with the Python version the release sync happens to run on.
+    for operation in operations:
+        response = operation.get("responses", {}).get("422")
+        if isinstance(response, dict) and response.get("description") == "Unprocessable Entity":
+            response["description"] = "Unprocessable Content"
+
     # Last, so the extras added above are escaped along with what FastAPI emitted.
     escape_descriptions(spec)
 

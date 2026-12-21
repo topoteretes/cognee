@@ -1,9 +1,9 @@
-"""E2E: export a cognified dataset as a COGX archive, restore it into a fresh
+"""E2E: export a cognified dataset as a COGX 1.0 bundle, restore it into a fresh
 store, and search the restored knowledge graph.
 
 This is the Cognee-to-Cognee instance-migration path (the local half of
 push/pull): ``cognee.export(format="cogx")`` on the source machine,
-``cognee.remember(COGXArchiveSource(...))`` on the target. The test covers
+``cognee.remember(open_archive_source(...))`` on the target. The test covers
 the full system contract:
 
 - the preserve-mode import survives the pipeline context adaptation
@@ -16,9 +16,10 @@ the full system contract:
 The test runs in multi-user mode (backend access control enabled — pinned
 below): each dataset_database row must be head-stamped when the import
 creates it. It also asserts DB input == output across the roundtrip: the
-restored graph carries the exact source node ids and edge count (cognee
-archives preserve source UUIDs verbatim), and the social layer exported via
-``include_permissions=True`` is restored — the archived owner owns the
+restored graph carries the exact source node ids and edge count (the graph
+extension of a bundle preserves source UUIDs verbatim), and the social layer
+exported via ``include_permissions=True`` is restored when the import asks
+for it (``OMPSource(..., apply_permissions=True)``) — the archived owner owns the
 dataset, granted users exist with their original credentials, and their
 grants hold.
 """
@@ -29,7 +30,8 @@ import pathlib
 import tempfile
 
 import cognee
-from cognee.modules.migration.sources.cogx_archive import COGXArchiveSource
+from cognee.modules.migration.omp_bundle import GRAPH_DIRECTORY
+from cognee.modules.migration.sources.omp import OMPSource, open_archive_source
 from cognee.modules.search.types import SearchType
 from cognee.shared.logging_utils import get_logger
 
@@ -61,6 +63,120 @@ async def _graph_snapshot(dataset_name, user):
         nodes, edges = await engine.get_graph_data()
     real_edges = [e for e in edges if not (e[2] == "SELF" and e[0] == e[1])]
     return {str(node_id) for node_id, _ in nodes}, len(real_edges)
+
+
+def _header_records(archive_dir) -> dict:
+    """The typed records of the bundle's graph extension (entities, facts), by kind and id."""
+    from cognee.modules.migration.cogx import read_archive
+
+    return {
+        (record.kind, record.external_id): record
+        for record in read_archive(archive_dir / GRAPH_DIRECTORY)
+        if record.kind in ("entity", "fact")
+    }
+
+
+def _assert_memories_verify(archive_dir) -> None:
+    """The bundle carries the dataset's content as memories whose checksums verify."""
+    from cognee.modules.migration.omp import verify_memory
+
+    memories = list(OMPSource(archive_dir).payload.memories())
+    assert memories, "Export carries no memories."
+    for memory in memories:
+        assert verify_memory(memory) == "verified", f"{memory.identifier} does not verify"
+
+
+def _assert_export_states_provenance(archive_dir, owner_email: str) -> None:
+    """A cognified dataset's export states every OMP header field cognee can
+    know, and leaves the ones it cannot unstated."""
+    records = _header_records(archive_dir)
+    for record in records.values():
+        _assert_common_header(record)
+        if record.kind == "entity":
+            _assert_entity_header(record, owner_email)
+        else:
+            _assert_fact_header(record, owner_email)
+    assert any(
+        record.kind == "fact" and record.ai_involvement == "full" for record in records.values()
+    ), "No exported fact carries the evidence its extraction recorded."
+
+
+def _assert_common_header(record) -> None:
+    from cognee.modules.migration.cogx import COGXOrigin, content_hash_of, verify_checksum
+
+    key = (record.kind, record.external_id)
+    assert record.origin == COGXOrigin(system="cognee", id=record.external_id), key
+    assert verify_checksum(record) is True, f"{key} checksum does not verify"
+    body = record.body_text()
+    assert record.content_hash == (content_hash_of(body) if body else None), key
+    assert record.content_type == ("text/plain" if body else None), key
+    # Nothing in this dataset states a kind, validity, supersession or tags.
+    assert record.semantic_kind is None, key
+    assert record.valid_from is None and record.valid_to is None, key
+    assert record.invalidated_by is None, key
+    assert record.tags == [], key
+
+
+def _assert_entity_header(record, owner_email: str) -> None:
+    from cognee.modules.migration.cogx import COGXContributor
+
+    key = (record.kind, record.external_id)
+    assert isinstance(record.version, int), key
+    assert record.subject == [record.name], key
+    assert record.evidence and all(item.role == "derived" for item in record.evidence), key
+    assert record.ai_involvement == "full", key  # extracted by cognify
+    *initiators, system = record.contributors
+    assert system == COGXContributor(
+        role="system", actor="cognee:cognify_pipeline", kind="agent"
+    ), f"{key}: {record.contributors!r}"
+    # Extraction stamps entities without the user today; a user stamp, when
+    # present, must name the owner as the accountable human.
+    if initiators:
+        assert initiators == [COGXContributor(role="initiator", actor=owner_email, kind="human")], (
+            f"{key}: {record.contributors!r}"
+        )
+        assert record.accountable == owner_email, key
+    else:
+        assert record.accountable is None, key
+    assert record.confidence is None, key
+
+
+def _assert_fact_header(record, owner_email: str) -> None:
+    key = (record.kind, record.external_id)
+    assert len(record.subject) == 2, key
+    roles = {item.role for item in record.evidence}
+    assert roles <= {"inferred", "observed"}, key
+    expected_involvement = {
+        frozenset(): None,
+        frozenset({"inferred"}): "full",
+        frozenset({"observed"}): "none",
+        frozenset({"inferred", "observed"}): "mixed",
+    }[frozenset(roles)]
+    assert record.ai_involvement == expected_involvement, key
+    # Edges carry no version, user or pipeline stamps, and nothing reviewed them.
+    assert record.version is None, key
+    assert record.contributors == [] and record.accountable is None, key
+    assert record.confidence is None, key
+
+
+def _assert_headers_kept(first_archive, second_archive) -> None:
+    """Every OMP header field of every record survives import -> re-export.
+
+    Only the per-record ``checksum`` may differ: it also covers the record's
+    timestamps, which the import restamps.
+    """
+    from cognee.modules.migration.cogx import HEADER_FIELDS
+
+    first, second = _header_records(first_archive), _header_records(second_archive)
+    assert first.keys() == second.keys(), (
+        f"Re-export changed the record set: {len(first)} -> {len(second)} records."
+    )
+    for key, record in first.items():
+        for field in HEADER_FIELDS:
+            if field == "checksum":
+                continue
+            before, after = getattr(record, field), getattr(second[key], field)
+            assert before == after, f"{key} {field} changed on re-export: {before!r} -> {after!r}"
 
 
 async def _assert_revision_at_head():
@@ -164,15 +280,17 @@ async def main():
         # The manifest must carry the source store's migration revision (this
         # store is freshly migrated, so: head) — the import uses it to avoid
         # claiming a newer revision than the exported data actually has.
-        from cognee.modules.migration.cogx import read_manifest
         from cognee.modules.migrations.migration import head_revision
         from cognee.modules.migrations.registry import MIGRATIONS
 
-        manifest = read_manifest(archive_dir)
-        assert manifest.migration_revision == head_revision(MIGRATIONS), (
-            f"Archive manifest carries migration revision {manifest.migration_revision!r}, "
+        exported_revision = OMPSource(archive_dir).migration_revision
+        assert exported_revision == head_revision(MIGRATIONS), (
+            f"Bundle manifest carries migration revision {exported_revision!r}, "
             f"expected the source store's stamp {head_revision(MIGRATIONS)!r}."
         )
+        assert export_result.num_memories > 0, "Export carries no memories."
+        _assert_memories_verify(archive_dir)
+        _assert_export_states_provenance(archive_dir, owner.email)
         logger.info(
             "Exported %d nodes, %d edges to %s",
             export_result.num_nodes,
@@ -191,8 +309,9 @@ async def main():
 
         migrations_startup._startup_migrations_done = False
 
+        # permissions.json is applied only when the import asks for it.
         import_result = await cognee.remember(
-            COGXArchiveSource(archive_dir), dataset_name=dataset_name
+            OMPSource(archive_dir, apply_permissions=True), dataset_name=dataset_name
         )
         assert import_result.status == "completed", (
             f"Import did not complete: {import_result.status!r}"
@@ -261,6 +380,13 @@ async def main():
             "DocumentChunk text was not vector-indexed."
         )
 
+        # --- Phase 3c: a re-export states the OMP header the archive carried.
+        reexport_dir = pathlib.Path(temporary_directory) / "hotel_cogx_reexport"
+        await cognee.export(
+            dataset_name, format="cogx", destination=reexport_dir, user=restored_owner
+        )
+        _assert_headers_kept(archive_dir, reexport_dir)
+
         # --- Phase 4: DEFAULT (knowledge-only) archive keeps the old contract.
         # No social layer: the importing user owns everything, no accounts are
         # created, and the knowledge still round-trips exactly.
@@ -268,7 +394,7 @@ async def main():
         migrations_startup._startup_migrations_done = False
 
         plain_result = await cognee.remember(
-            COGXArchiveSource(plain_archive_dir), dataset_name=dataset_name
+            open_archive_source(plain_archive_dir), dataset_name=dataset_name
         )
         assert plain_result.status == "completed"
 

@@ -18,14 +18,15 @@ from cognee.modules.improve import (
     evaluate_gate,
 )
 from cognee.modules.improve.stages import (
+    REASON_NO_WRITES_SINCE_LAST_IMPROVE,
     REASON_OPT_IN_DISABLED,
     REASON_PERSONALIZATION_DISABLED,
-    REASON_TRIPLET_EMBEDDING_DISABLED,
+    REASON_TURNED_OFF,
     BuildTruthSubspaceStage,
+    DistillSessionsStage,
     FeedbackWeightsStage,
     GlobalContextIndexStage,
     PersistSessionQAStage,
-    TripletEnrichmentStage,
     UpdateUserPreferencesStage,
 )
 
@@ -49,15 +50,6 @@ def _patch_base_config(monkeypatch, **fields):
     defaults = {"default_feedback_influence": 0.0, "personalization_enabled": False}
     defaults.update(fields)
     monkeypatch.setattr(base_mod, "get_base_config", lambda: types.SimpleNamespace(**defaults))
-
-
-def _patch_cognify_config(monkeypatch, triplet_embedding):
-    mod = importlib.import_module("cognee.modules.cognify.config")
-    monkeypatch.setattr(
-        mod,
-        "get_cognify_config",
-        lambda: types.SimpleNamespace(triplet_embedding=triplet_embedding),
-    )
 
 
 # --- stage 1 ---------------------------------------------------------------
@@ -106,6 +98,162 @@ async def test_feedback_weights_passes_resolved_id_and_alpha(monkeypatch):
     )
     assert result.status == "completed"
     assert result.counts == {"sessions": 2}
+
+
+# --- stage 5 ---------------------------------------------------------------
+
+
+def _distilled(status="completed"):
+    return types.SimpleNamespace(
+        status=status, documents=["lesson"], uncurated_entries=0, stored=[], rejected=[]
+    )
+
+
+@pytest.mark.asyncio
+async def test_distill_stops_at_the_first_exhausted_budget(monkeypatch):
+    """A 402 on one session ends the loop: every later session would fail the same
+    way, and the stage result must still classify the run as budget-exhausted."""
+    from cognee.infrastructure.llm.exceptions import LLMPaymentRequiredError
+
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    distill = AsyncMock(side_effect=[_distilled(), LLMPaymentRequiredError(), _distilled()])
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+
+    result = await DistillSessionsStage().run(_inputs(session_ids=("a", "b", "c")))
+
+    assert [call.args[0] for call in distill.await_args_list] == ["a", "b"]
+    assert result.status == "errored"
+    assert result.budget_exhausted
+    assert result.counts["sessions_completed"] == 1
+    assert result.counts["sessions_failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_distill_continues_past_an_ordinary_session_failure(monkeypatch):
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    distill = AsyncMock(side_effect=[RuntimeError("one session broke"), _distilled()])
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+
+    result = await DistillSessionsStage().run(_inputs(session_ids=("a", "b")))
+
+    assert distill.await_count == 2
+    assert result.status == "errored"
+    assert not result.budget_exhausted
+    assert result.counts["sessions_completed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_distill_passes_the_checkout_and_reports_the_lessons_in_coding_mode(monkeypatch):
+    """SDK-2023: the stage hands the run's checkout to each session and gathers the
+    stored and rejected lessons, also from a session whose calls partly failed."""
+    from cognee.modules.improve.result import LESSONS_RUN_INFO_KEY
+    from cognee.modules.session_distillation.distill import DistillationCallsFailedError
+
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    stored = {"data_id": "d-1", "statement": "Use `x`.", "lesson_type": "other"}
+    rejected = {"statement": "verify database credentials", "reason": "names_nothing"}
+    first = types.SimpleNamespace(
+        status="completed", documents=["doc"], uncurated_entries=0, stored=[stored], rejected=[]
+    )
+    partly_failed = DistillationCallsFailedError("one writer call failed", [], [rejected])
+    distill = AsyncMock(side_effect=[first, partly_failed])
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+    summary_mod = importlib.import_module("cognee.modules.session_distillation.summary")
+    monkeypatch.setattr(summary_mod, "publish_session_summary", AsyncMock(return_value=True))
+    inputs = _inputs(
+        session_ids=("a", "b"),
+        config=ImproveConfig(distillation_mode="coding"),
+        checkout="/work/shop",
+    )
+
+    gate_mod = importlib.import_module("cognee.modules.session_distillation.lesson_gate")
+    gate = object()
+    open_gate = AsyncMock(return_value=gate)
+    monkeypatch.setattr(gate_mod, "open_gate", open_gate)
+
+    result = await DistillSessionsStage().run(inputs)
+
+    # The gate reads the whole checkout, so one run opens it once for all its sessions.
+    open_gate.assert_awaited_once_with("/work/shop")
+    assert [call.kwargs["gate"] for call in distill.await_args_list] == [gate, gate]
+    assert result.lessons == {
+        "stored": [{"session_id": "a", **stored}],
+        "rejected": [{"session_id": "b", **rejected}],
+    }
+    assert result.run_info_stamp == {LESSONS_RUN_INFO_KEY: result.lessons}
+
+    # Outside coding distillation no gate is opened, also when a checkout is given.
+    distill.side_effect = [first]
+    plain = await DistillSessionsStage().run(_inputs(checkout="/work/shop"))
+    assert plain.lessons is None and plain.run_info_stamp is None
+    assert distill.await_args.kwargs["gate"] is None
+    open_gate.assert_awaited_once()
+
+
+# --- judge stored lessons (SDK-2023) ---------------------------------------
+
+
+def test_judging_stored_lessons_needs_coding_mode_a_checkout_and_an_llm(monkeypatch):
+    from cognee.modules.improve import stages as stages_module
+    from cognee.modules.improve.result import (
+        REASON_NO_CHECKOUT,
+        REASON_NOT_CODING_DISTILLATION,
+    )
+    from cognee.modules.improve.stages import REASON_NO_LLM_CONFIGURED, JudgeStoredLessonsStage
+
+    coding = ImproveConfig(distillation_mode="coding")
+    stage = JudgeStoredLessonsStage()
+    monkeypatch.setattr(stages_module, "llm_available", lambda: True)
+    assert stage.gate(_inputs(checkout="/work/shop")) == REASON_NOT_CODING_DISTILLATION
+    assert stage.gate(_inputs(config=coding)) == REASON_NO_CHECKOUT
+    assert stage.gate(_inputs(config=coding, checkout="/work/shop")) is None
+    monkeypatch.setattr(stages_module, "llm_available", lambda: False)
+    assert stage.gate(_inputs(config=coding, checkout="/work/shop")) == REASON_NO_LLM_CONFIGURED
+    assert evaluate_gate(stage, _inputs(session_ids=(), config=coding)) == REASON_NO_SESSION_IDS
+
+
+@pytest.mark.asyncio
+async def test_judging_stored_lessons_reports_its_counts_or_why_it_skipped(monkeypatch):
+    from cognee.modules.improve.stages import JudgeStoredLessonsStage
+
+    stored_mod = importlib.import_module("cognee.modules.session_distillation.stored_lessons")
+    judge = AsyncMock(return_value={"passed": 2, "failed": 1, "errors": 0})
+    monkeypatch.setattr(stored_mod, "judge_stored_lessons", judge)
+    inputs = _inputs(
+        session_ids=("a",), config=ImproveConfig(distillation_mode="coding"), checkout="/work/shop"
+    )
+
+    gate_mod = importlib.import_module("cognee.modules.session_distillation.lesson_gate")
+    gate = object()
+    open_gate = AsyncMock(return_value=gate)
+    monkeypatch.setattr(gate_mod, "open_gate", open_gate)
+    distill_mod = importlib.import_module("cognee.modules.session_distillation")
+    distill = AsyncMock(
+        return_value=types.SimpleNamespace(
+            status="no_new_entries", documents=[], uncurated_entries=0, stored=[], rejected=[]
+        )
+    )
+    monkeypatch.setattr(distill_mod, "distill_session", distill)
+    summary_mod = importlib.import_module("cognee.modules.session_distillation.summary")
+    monkeypatch.setattr(summary_mod, "publish_session_summary", AsyncMock(return_value=False))
+
+    await DistillSessionsStage().run(inputs)
+    result = await JudgeStoredLessonsStage().run(inputs)
+
+    assert judge.await_args.args == (inputs.dataset_id, inputs.user, ["a"], gate)
+    # The stage uses the gate the distillation stage of the same run opened.
+    open_gate.assert_awaited_once_with("/work/shop")
+    assert distill.await_args.kwargs["gate"] is gate
+    assert result.status == "completed"
+    assert result.counts == {"passed": 2, "failed": 1, "errors": 0}
+
+    judge.return_value = {"skipped": "enola_unavailable"}
+    skipped = await JudgeStoredLessonsStage().run(inputs)
+    assert skipped.status == "skipped" and skipped.reason == "enola_unavailable"
+
+    judge.side_effect = RuntimeError("database down")
+    errored = await JudgeStoredLessonsStage().run(inputs)
+    assert errored.status == "errored" and "database down" in errored.error
 
 
 # --- stage 6 ---------------------------------------------------------------
@@ -238,116 +386,73 @@ async def test_truth_subspace_maps_a_skipped_build_onto_the_stage(monkeypatch):
     assert result.reason == "backend_unsupported"
 
 
-# --- stage 8 ---------------------------------------------------------------
+# --- stage 9 ---------------------------------------------------------------
 
 
-def test_triplet_enrichment_skipped_when_triplet_embedding_off(monkeypatch):
-    _patch_cognify_config(monkeypatch, triplet_embedding=False)
-    assert TripletEnrichmentStage().gate(_inputs()) == REASON_TRIPLET_EMBEDDING_DISABLED
+def test_global_context_index_skipped_when_turned_off():
+    stage = GlobalContextIndexStage()
+    assert stage.gate(_inputs()) == REASON_TURNED_OFF
+    assert stage.gate(_inputs(build_global_context_index=True)) is None
 
 
-def test_triplet_enrichment_runs_with_flag_on(monkeypatch):
-    _patch_cognify_config(monkeypatch, triplet_embedding=True)
-    assert TripletEnrichmentStage().gate(_inputs()) is None
-
-
-def test_triplet_enrichment_custom_tasks_bypass_the_flag(monkeypatch):
-    _patch_cognify_config(monkeypatch, triplet_embedding=False)
-    inputs = _inputs(memify_kwargs={"enrichment_tasks": [object()]})
-    assert TripletEnrichmentStage().gate(inputs) is None
-
-
-@pytest.mark.asyncio
-async def test_triplet_enrichment_custom_tasks_skip_the_change_check(monkeypatch):
-    changes_mod = importlib.import_module("cognee.modules.improve.graph_changes")
-    changed = AsyncMock(return_value=False)
-    monkeypatch.setattr(changes_mod, "has_graph_changed_since_last_improve", changed)
-    memify_mod = importlib.import_module("cognee.modules.memify")
-    memify = AsyncMock(return_value={"ok": 1})
-    monkeypatch.setattr(memify_mod, "memify", memify)
-    tasks = [object()]
-    inputs = _inputs(memify_kwargs={"extraction_tasks": tasks}, node_name=["n"])
-
-    result = await TripletEnrichmentStage().run(inputs)
-
-    changed.assert_not_awaited()
-    memify.assert_awaited_once()
-    kwargs = memify.await_args.kwargs
-    assert kwargs["extraction_tasks"] == tasks
-    assert kwargs["dataset"] == inputs.dataset_id
-    assert kwargs["node_name"] == ["n"]
-    assert kwargs["run_in_background"] is False
-    assert "data" not in kwargs
-    assert result.raw_run == {"ok": 1}
-
-
-def _enrichment_stamp(result):
-    from cognee.modules.improve.graph_changes import ENRICHMENT_WATERMARK_KEY
-
-    return (result.run_info_stamp or {}).get(ENRICHMENT_WATERMARK_KEY)
-
-
-def _patch_enrichment_deps(monkeypatch, *, changed, memify_returns):
-    changes_mod = importlib.import_module("cognee.modules.improve.graph_changes")
-    monkeypatch.setattr(
-        changes_mod, "has_graph_changed_since_last_improve", AsyncMock(return_value=changed)
-    )
-    memify_mod = importlib.import_module("cognee.modules.memify")
-    monkeypatch.setattr(memify_mod, "memify", AsyncMock(return_value=memify_returns))
+def _patch_global_context_deps(monkeypatch, *, changed, pipeline_returns, shared_graph=False):
+    changes_mod = importlib.import_module("cognee.modules.improve.watermarks")
+    check = AsyncMock(return_value=changed)
+    monkeypatch.setattr(changes_mod, "has_dataset_changed_since_last_improve", check)
+    access_mod = importlib.import_module("cognee.context_global_variables")
+    monkeypatch.setattr(access_mod, "backend_access_control_enabled", lambda: not shared_graph)
+    pipeline_mod = importlib.import_module("cognee.memify_pipelines.global_context_index")
+    pipeline = AsyncMock(return_value=pipeline_returns)
+    monkeypatch.setattr(pipeline_mod, "global_context_index_pipeline", pipeline)
+    return check, pipeline
 
 
 @pytest.mark.asyncio
-async def test_triplet_enrichment_stamps_full_scope_runs(monkeypatch):
-    """The watermark's write side: a full-scope stage 8 that enriched (or
-    verified nothing changed) stamps its own START time, so a write racing
-    the operation-row close stays visible to the next run's gate."""
-    from datetime import datetime, timezone
+async def test_global_context_index_skips_the_build_when_only_reads_ran(monkeypatch):
+    from cognee.modules.improve.watermarks import GLOBAL_CONTEXT_WATERMARK_KEY
 
-    _patch_enrichment_deps(monkeypatch, changed=True, memify_returns={"ok": 1})
-    before = datetime.now(timezone.utc)
+    check, pipeline = _patch_global_context_deps(monkeypatch, changed=False, pipeline_returns={})
+    inputs = _inputs(build_global_context_index=True)
 
-    enriched = await TripletEnrichmentStage().run(_inputs())
+    result = await GlobalContextIndexStage().run(inputs)
 
-    stamp = _enrichment_stamp(enriched)
-    assert stamp["status"] == "completed"
-    assert before <= datetime.fromisoformat(stamp["started_at"]) <= datetime.now(timezone.utc)
-
-    _patch_enrichment_deps(monkeypatch, changed=False, memify_returns={"ok": 1})
-    verified = await TripletEnrichmentStage().run(_inputs())
-    assert _enrichment_stamp(verified)["status"] == "already_completed"
+    pipeline.assert_not_awaited()
+    assert result.status == "already_completed"
+    assert result.reason == REASON_NO_WRITES_SINCE_LAST_IMPROVE
+    assert result.run_info_stamp[GLOBAL_CONTEXT_WATERMARK_KEY]["status"] == "already_completed"
+    assert check.await_args.args == (inputs.dataset_id, GLOBAL_CONTEXT_WATERMARK_KEY)
+    assert check.await_args.kwargs["any_dataset"] is False
 
 
 @pytest.mark.asyncio
-async def test_triplet_enrichment_never_stamps_scoped_or_errored_runs(monkeypatch):
-    """node_name / custom-task runs do narrower or different work, and an
-    errored run enriched nothing; 'nothing changed since' for the whole
-    dataset must not be inferred from any of them."""
+async def test_global_context_index_stamps_a_completed_build_but_not_an_errored_one(monkeypatch):
+    from cognee.modules.improve.watermarks import GLOBAL_CONTEXT_WATERMARK_KEY
     from cognee.modules.pipelines.models.PipelineRunInfo import PipelineRunErrored
 
-    _patch_enrichment_deps(monkeypatch, changed=True, memify_returns={"ok": 1})
-    scoped = await TripletEnrichmentStage().run(_inputs(node_name=["only_this"]))
-    assert scoped.run_info_stamp is None
-    custom = await TripletEnrichmentStage().run(
-        _inputs(memify_kwargs={"extraction_tasks": [object()]})
-    )
-    assert custom.run_info_stamp is None
+    _, pipeline = _patch_global_context_deps(monkeypatch, changed=True, pipeline_returns={"ok": 1})
+    built = await GlobalContextIndexStage().run(_inputs(build_global_context_index=True))
+    pipeline.assert_awaited_once()
+    assert built.run_info_stamp[GLOBAL_CONTEXT_WATERMARK_KEY]["status"] == "completed"
 
     errored_run = PipelineRunErrored(
         pipeline_run_id=uuid4(), dataset_id=uuid4(), dataset_name="docs", error_message="bad"
     )
-    _patch_enrichment_deps(monkeypatch, changed=True, memify_returns=errored_run)
-    errored = await TripletEnrichmentStage().run(_inputs())
+    _patch_global_context_deps(monkeypatch, changed=True, pipeline_returns=errored_run)
+    errored = await GlobalContextIndexStage().run(_inputs(build_global_context_index=True))
     assert errored.status == "errored"
     assert errored.run_info_stamp is None
 
 
-# --- stage 9 ---------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_global_context_index_counts_every_dataset_when_the_graph_is_shared(monkeypatch):
+    """Relation and type lines read edges that any dataset in a shared graph may write."""
+    check, _ = _patch_global_context_deps(
+        monkeypatch, changed=False, pipeline_returns={}, shared_graph=True
+    )
 
+    await GlobalContextIndexStage().run(_inputs(build_global_context_index=True))
 
-def test_global_context_index_skipped_unless_opted_in():
-    stage = GlobalContextIndexStage()
-    assert stage.gate(_inputs()) == REASON_OPT_IN_DISABLED
-    assert stage.gate(_inputs(build_global_context_index=True)) is None
+    assert check.await_args.kwargs["any_dataset"] is True
 
 
 # --- inputs ----------------------------------------------------------------
@@ -357,8 +462,6 @@ def test_inputs_are_frozen():
     inputs = _inputs()
     with pytest.raises(FrozenInstanceError):
         inputs.dataset_id = uuid4()  # type: ignore[misc]
-    with pytest.raises(TypeError):
-        inputs.memify_kwargs["data"] = 1  # type: ignore[index]
     assert not hasattr(inputs, "run_in_background")
 
 
@@ -373,8 +476,11 @@ class _CoveredSessionManager:
     def __init__(self):
         self.entry = types.SimpleNamespace(question="q", answer="a")
 
-    async def get_session(self, *, user_id, session_id=None, formatted=False):
-        return [self.entry]
+    async def get_session(self, **kwargs):
+        raise AssertionError("the no-op precheck must not load QA payloads")
+
+    async def get_qa_count(self, *, user_id, session_id=None):
+        return 1
 
     async def get_agent_trace_count(self, *, user_id, session_id=None):
         return 1
@@ -448,7 +554,7 @@ async def test_persist_precheck_fails_open_to_running_the_pipeline(monkeypatch):
     class BrokenManager:
         is_available = True
 
-        async def get_session(self, **kwargs):
+        async def get_qa_count(self, **kwargs):
             raise RuntimeError("cache down")
 
     sm_module = importlib.import_module("cognee.infrastructure.session.get_session_manager")

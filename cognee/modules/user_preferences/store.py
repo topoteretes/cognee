@@ -94,7 +94,7 @@ async def upsert_preference_node(
     extension implemented only by Ladybug, so on ``NotImplementedError`` the
     write falls through to the full-node path below — safe as an update there
     because every other in-tree adapter's ``add_nodes`` is a true upsert
-    (Neo4j ``ON MATCH SET n +=``, Neptune ``ON MATCH SET n +=``,
+    (Neo4j ``ON MATCH SET n +=``,
     Postgres/Turso ``ON CONFLICT DO UPDATE``), and the full model is written
     each time so a blob replacement loses nothing. On create, the node is also
     merged into the ``user_preferences`` NodeSet so all preference nodes can be
@@ -124,9 +124,7 @@ async def upsert_preference_node(
         turn_counter=turn_counter,
         text_watermark=text_watermark,
     )
-    node_set = NodeSet(
-        id=generate_node_id(f"NodeSet:{PREFERENCE_NODE_SET}"), name=PREFERENCE_NODE_SET
-    )
+    node_set = NodeSet(name=PREFERENCE_NODE_SET)
     await graph_engine.add_nodes([preference, node_set])
     await graph_engine.add_edges(
         [

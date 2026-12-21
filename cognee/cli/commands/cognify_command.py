@@ -43,7 +43,8 @@ After successful cognify processing, use `cognee search` to query the knowledge 
         parser.add_argument(
             "--chunk-size",
             type=int,
-            help="Maximum tokens per chunk. Auto-calculated based on LLM if not specified (~512-8192 tokens)",
+            help="Maximum tokens per chunk (default: the DEFAULT_CHUNK_SIZE setting, else "
+            "2048, or less where the embedding and LLM limits are lower)",
         )
         parser.add_argument(
             "--ontology-file",
@@ -53,8 +54,9 @@ After successful cognify processing, use `cognee search` to query the knowledge 
         parser.add_argument(
             "--chunker",
             choices=CHUNKER_CHOICES,
-            default="TextChunker",
-            help="Text chunking strategy (default: TextChunker)",
+            default=None,
+            help="Text chunking strategy (default: the DEFAULT_CHUNKER setting, TextChunker "
+            "when unset)",
         )
         parser.add_argument(
             "--background",
@@ -117,21 +119,25 @@ After successful cognify processing, use `cognee search` to query the knowledge 
                     # Import chunker classes here
                     from cognee.modules.chunking.TextChunker import TextChunker
 
-                    chunker_class = TextChunker  # Default
+                    chunker_class = TextChunker if args.chunker == "TextChunker" else None
                     if args.chunker == "LangchainChunker":
                         try:
                             from cognee.modules.chunking.LangchainChunker import LangchainChunker
 
                             chunker_class = LangchainChunker
-                        except ImportError:
-                            fmt.warning("LangchainChunker not available, using TextChunker")
+                        except ImportError as error:
+                            raise CliCommandInnerException(
+                                "LangchainChunker needs langchain: pip install 'cognee[langchain]'"
+                            ) from error
                     elif args.chunker == "CsvChunker":
                         try:
                             from cognee.modules.chunking.CsvChunker import CsvChunker
 
                             chunker_class = CsvChunker
-                        except ImportError:
-                            fmt.warning("CsvChunker not available, using TextChunker")
+                        except ImportError as error:
+                            raise CliCommandInnerException(
+                                f"CsvChunker could not be imported: {error}"
+                            ) from error
 
                     # Translate --ontology-file into the canonical ontology Config
                     # structure, built with the same factory cognify() uses for

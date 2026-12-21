@@ -11,6 +11,21 @@ from cognee.infrastructure.session.feedback_models import (
 from cognee.infrastructure.session.session_manager import SessionManager
 
 
+class _InMemoryPipeline:
+    """Queues commands and runs them in order on execute(), as a Redis pipeline does."""
+
+    def __init__(self, store):
+        self.store = store
+        self.commands: list[tuple[str, tuple]] = []
+
+    def delete(self, *keys: str):
+        self.commands.append(("delete", keys))
+        return self
+
+    async def execute(self):
+        return [await getattr(self.store, name)(*args) for name, args in self.commands]
+
+
 class _InMemoryRedisList:
     """Minimal in-memory Redis list emulation."""
 
@@ -35,9 +50,26 @@ class _InMemoryRedisList:
     async def lset(self, key: str, idx: int, val: str):
         self.data[key][idx] = val
 
-    async def delete(self, key: str):
-        self.ttls.pop(key, None)
-        return 1 if self.data.pop(key, None) is not None else 0
+    async def lrem(self, key: str, count: int, val: str):
+        """Only count=0, every occurrence, is used; an emptied list disappears as in Redis."""
+        lst = self.data.get(key, [])
+        kept = [item for item in lst if item != val]
+        if kept:
+            self.data[key] = kept
+        else:
+            self.data.pop(key, None)
+            self.ttls.pop(key, None)
+        return len(lst) - len(kept)
+
+    async def delete(self, *keys: str):
+        deleted = 0
+        for key in keys:
+            self.ttls.pop(key, None)
+            deleted += self.data.pop(key, None) is not None
+        return deleted
+
+    def pipeline(self, transaction: bool = True):
+        return _InMemoryPipeline(self)
 
     async def expire(self, key: str, ttl: int):
         self.ttls[key] = ttl
@@ -148,6 +180,12 @@ async def test_add_agent_trace_step_and_get_trace_session(session_manager):
             "cognee.infrastructure.session.session_agent_trace.LLMGateway.acreate_structured_output",
             new_callable=AsyncMock,
             return_value=AgentTraceFeedbackSummary(session_feedback="Plan created successfully."),
+        ),
+        # The LLM is patched above; also report it as available so the run does
+        # not depend on an LLM key being configured (fork PRs run without one).
+        patch(
+            "cognee.infrastructure.session.session_agent_trace.llm_available",
+            return_value=True,
         ),
     ):
         trace_id_1 = await session_manager.add_agent_trace_step(
@@ -396,7 +434,7 @@ async def test_generate_completion_with_session_saves_qa(session_manager):
 
 @pytest.mark.asyncio
 async def test_generate_completion_with_session_feedback_only_records_qa(session_manager):
-    """When feedback only is detected: acknowledgement returned and recorded."""
+    """Feedback classification never replaces the retrieved answer."""
     qa_id = await session_manager.add_qa(
         user_id="u1",
         question="What is X?",
@@ -436,16 +474,16 @@ async def test_generate_completion_with_session_feedback_only_records_qa(session
             system_prompt_path="sys.txt",
         )
 
-    assert result == "Thanks for your feedback!"
+    assert result == "Generated answer"
     entries = await session_manager.get_session(user_id="u1", session_id="s1")
     assert len(entries) == 2
     assert entries[0].qa_id == qa_id
     assert entries[0].question == "What is X?"
     assert entries[-1].question == "thanks, that was helpful!"
-    assert entries[-1].answer == "Thanks for your feedback!"
+    assert entries[-1].answer == "Generated answer"
     assert entries[-1].feedback_text is None
     assert entries[-1].feedback_score is None
-    mock_generate.assert_not_called()
+    mock_generate.assert_awaited_once()
 
 
 @pytest.mark.asyncio

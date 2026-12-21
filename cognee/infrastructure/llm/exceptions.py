@@ -1,6 +1,12 @@
 import re
 
-from cognee.exceptions.exceptions import CogneeValidationError
+from fastapi import status
+
+from cognee.exceptions.exceptions import (
+    CogneeConfigurationError,
+    CogneeSystemError,
+    CogneeValidationError,
+)
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
@@ -66,6 +72,14 @@ def _redact_budget_identifiers(sentence: str) -> str:
 
 def _has_budget_message(text: str) -> bool:
     return _BUDGET_SENTENCE_RE.search(text) is not None
+
+
+def _budget_detail_from_text(text: str) -> str | None:
+    """The provider's budget sentence inside ``text``, identifiers masked, or None."""
+    match = _BUDGET_SENTENCE_RE.search(text)
+    if match is None:
+        return None
+    return _redact_budget_identifiers(match.group(0).strip())
 
 
 def _is_budget_exhausted_link(e: BaseException) -> bool:
@@ -151,9 +165,9 @@ def budget_exhaustion_detail(e: BaseException) -> str | None:
         except Exception:
             logger.debug("Ignoring exception in budget_exhaustion_detail", exc_info=True)
             text = ""
-        match = _BUDGET_SENTENCE_RE.search(text)
-        if match:
-            return _redact_budget_identifiers(match.group(0).strip())
+        detail = _budget_detail_from_text(text)
+        if detail:
+            return detail
         current = current.__cause__
     return None
 
@@ -172,6 +186,46 @@ def raise_if_budget_exhausted(error: BaseException) -> None:
     if detail:
         raise LLMPaymentRequiredError(f"LLM budget exhausted: {detail}") from error
     raise LLMPaymentRequiredError() from error
+
+
+def is_budget_exhausted_record(error_class: str | None, error_message: str | None) -> bool:
+    """Return True if a *recorded* failure signals LLM budget or payment exhaustion.
+
+    The counterpart of ``is_budget_exhausted_error`` for a failure that no
+    longer exists as an exception. A pipeline that ends ``PipelineRunErrored``
+    without raising hands back only the root error's class name and its
+    scrubbed message (``error_class`` / ``error_message``), so there is no
+    ``__cause__`` chain, status code or response body left to inspect.
+
+    Two signals, in order: the class name ``LLMPaymentRequiredError``, which is
+    what the LLM and embedding paths raise once they have classified a budget
+    rejection, and then the same whole-sentence message match
+    ``is_budget_exhausted_error`` falls back to (see ``_BUDGET_SENTENCE_RE``),
+    for a run that recorded the provider's own error instead.
+    """
+    if error_class == LLMPaymentRequiredError.__name__:
+        return True
+    if not error_message:
+        return False
+    return _has_budget_message(error_message)
+
+
+def raise_if_budget_exhausted_record(error_class: str | None, error_message: str | None) -> None:
+    """Raise ``LLMPaymentRequiredError`` (HTTP 402) for a recorded budget failure.
+
+    ``raise_if_budget_exhausted`` for the recorded shape (see
+    ``is_budget_exhausted_record``): a caller that ran a pipeline with
+    ``raise_on_error=False`` turns the errored run back into the typed error,
+    so everything above it classifies the failure the same way as a raised one.
+    The provider's budget sentence is carried over when the recorded message
+    still contains it.
+    """
+    if not is_budget_exhausted_record(error_class, error_message):
+        return
+    detail = _budget_detail_from_text(error_message or "")
+    if detail:
+        raise LLMPaymentRequiredError(f"LLM budget exhausted: {detail}")
+    raise LLMPaymentRequiredError()
 
 
 class LLMAPIKeyNotSetError(CogneeValidationError):
@@ -214,6 +268,36 @@ class LLMQuotaExceededError(CogneeValidationError):
         super().__init__(message=message, name="LLMQuotaExceededError")
 
 
+class LLMEmptyResponseError(CogneeSystemError):
+    """Raised when a structured-output call comes back with no content to parse.
+
+    Typically the model spent its whole output on hidden reasoning and wrote no
+    answer. Retryable: the next call can answer.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        finish_reason: str | None = None,
+        completion_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+    ) -> None:
+        super().__init__(
+            message=(
+                f"LLM model {model} returned an empty reply (finish_reason={finish_reason}, "
+                f"completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens})."
+            ),
+            name="LLMEmptyResponseError",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            # Raised once per attempt; the adapter logs each retry as a warning.
+            log=False,
+            remediation=(
+                "If the reasoning tokens used up the output, lower the reasoning effort "
+                "or raise LLM_MAX_COMPLETION_TOKENS."
+            ),
+        )
+
+
 class ProviderNotDeducibleError(CogneeValidationError):
     """
     Raised when ``llm_provider`` is not set and cannot be inferred from the
@@ -245,6 +329,20 @@ class MissingSystemPromptPathError(CogneeValidationError):
         name: str = "MissingSystemPromptPathError",
     ) -> None:
         message = "No system prompt path provided."
+        super().__init__(message, name)
+
+
+class PromptPathOutsideBaseDirectoryError(CogneeValidationError):
+    """Raised when a prompt file name resolves outside its prompt directory."""
+
+    def __init__(
+        self,
+        name: str = "PromptPathOutsideBaseDirectoryError",
+    ) -> None:
+        message = (
+            "Prompt file must be a file inside the prompt directory; absolute paths and "
+            "'..' segments that leave it are not allowed."
+        )
         super().__init__(message, name)
 
 
@@ -295,3 +393,62 @@ def is_structured_output_validation_error(error: BaseException) -> bool:
             return True
         current = current.__cause__
     return False
+
+
+class InstructorNotInstalledError(CogneeConfigurationError):
+    """The legacy instructor LLM client is needed, but the ``instructor`` package is missing.
+
+    Raised by ``get_llm_client`` when the legacy client is built for a provider whose
+    adapter needs ``instructor``: the ``instructor`` structured-output framework, or any
+    provider except MCP sampling. Transcription never needs it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The legacy LLM client (STRUCTURED_OUTPUT_FRAMEWORK=instructor) is needed, "
+            "but the instructor package is not installed.",
+            "InstructorNotInstalledError",
+            remediation=(
+                'Install cognee with the instructor extra: pip install "cognee[instructor]", '
+                "or use the default STRUCTURED_OUTPUT_FRAMEWORK=litellm_native."
+            ),
+        )
+
+
+class GraphExtractionReasoningEffortError(CogneeConfigurationError):
+    """``GRAPH_EXTRACTION_REASONING_EFFORT`` holds a value the extraction model does not accept.
+
+    Raised by ``extract_content_graph`` when litellm refuses to send the configured
+    ``reasoning_effort`` to the model, before any request is made.
+    """
+
+    def __init__(self, reasoning_effort: str, model: str) -> None:
+        super().__init__(
+            f"GRAPH_EXTRACTION_REASONING_EFFORT={reasoning_effort!r} was rejected: {model} does "
+            f"not accept reasoning_effort={reasoning_effort!r}, so graph extraction cannot run.",
+            "GraphExtractionReasoningEffortError",
+            remediation=(
+                "Unset GRAPH_EXTRACTION_REASONING_EFFORT, set a value this model accepts, or "
+                "point LLM_EXTRACTION_MODEL at a model that accepts it."
+            ),
+        )
+
+
+class GraphExtractionReasoningEffortBamlError(CogneeConfigurationError):
+    """``GRAPH_EXTRACTION_REASONING_EFFORT`` is set under the ``baml`` structured-output framework.
+
+    Raised by ``extract_content_graph`` before the call: the BAML framework takes no
+    per-call arguments, so the setting could not be applied.
+    """
+
+    def __init__(self, reasoning_effort: str) -> None:
+        super().__init__(
+            f"GRAPH_EXTRACTION_REASONING_EFFORT={reasoning_effort!r} cannot be applied with "
+            'STRUCTURED_OUTPUT_FRAMEWORK="baml", which takes no per-call arguments, so graph '
+            "extraction cannot run.",
+            "GraphExtractionReasoningEffortBamlError",
+            remediation=(
+                "Unset GRAPH_EXTRACTION_REASONING_EFFORT, or use the default "
+                "STRUCTURED_OUTPUT_FRAMEWORK=litellm_native."
+            ),
+        )

@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import status
 
 from cognee.exceptions import CogneeSystemError
@@ -72,3 +74,64 @@ class AbandonedPipelineRunError(CogneeSystemError):
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
     ):
         super().__init__(message, name, status_code)
+
+
+class PipelineRunNotStartedError(CogneeSystemError):
+    """A run recorded as started ahead of its pipeline, which the pipeline never reached.
+
+    Written as the error of the ERRORED row that closes a reserved run
+    (``reserve_pipeline_run``) when an earlier step failed first, such as the
+    add() before a remember()'s cognify. The message names the pipeline and the
+    failure that stopped it; ``error_class`` on the row tells such a run from one
+    that failed while it ran.
+    """
+
+    def __init__(
+        self,
+        pipeline_name: str,
+        cause: BaseException,
+        name: str = "PipelineRunNotStartedError",
+        status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
+    ):
+        super().__init__(
+            f"{pipeline_name} did not start: {type(cause).__name__}: {cause}", name, status_code
+        )
+
+
+class AfterRunHookError(CogneeSystemError):
+    """The step after a completed pipeline run failed (cognify: the document
+    structure pass or the vector store compaction).
+
+    The runs are recorded as completed and their data is stored; the step runs
+    again on the dataset's next run. ``failures`` holds ``(dataset_id,
+    dataset_name, error)`` for every dataset whose step failed, ``error`` being
+    the exception or the reason a returned run already carries
+    (``after_run_error``), and ``__cause__`` is the first of those exceptions; ``reasons`` maps each of those
+    dataset ids to its error's class and scrubbed message. ``run_info`` is what
+    the blocking executor would have returned (``{dataset_id: PipelineRunInfo}``,
+    each failed dataset's completed run carrying its reason as
+    ``after_run_error``), so a caller that treats the stored data as success can
+    still read its runs.
+    """
+
+    run_info: dict | None = None
+
+    def __init__(self, failures: list[tuple[UUID, str, BaseException | str]]):
+        from cognee.modules.operations import scrub_error_message
+
+        self.failures = failures
+        self.reasons = {
+            dataset_id: error
+            if isinstance(error, str)
+            else f"{type(error).__name__}: {scrub_error_message(error)}"
+            for dataset_id, _dataset_name, error in failures
+        }
+        described = "; ".join(
+            f"'{dataset_name}' ({self.reasons[dataset_id]})"
+            for dataset_id, dataset_name, _error in failures
+        )
+        super().__init__(
+            "The pipeline run completed and its data is stored, but the step after it "
+            f"failed for dataset {described}",
+            "AfterRunHookError",
+        )

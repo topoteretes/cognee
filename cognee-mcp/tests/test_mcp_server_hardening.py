@@ -8,9 +8,11 @@ import os
 import re
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
+from fastmcp.server.auth import AccessToken, TokenVerifier
 
 MCP_ROOT = Path(__file__).resolve().parents[1]  # cognee-mcp/
 if str(MCP_ROOT) not in sys.path:
@@ -109,7 +111,19 @@ STATUS_TOOLS = {
     # through a status call.
     "cognify_status",
 }
-EXPECTED_TOOLS = MEMORY_API_TOOLS | CODE_SEARCH_TOOLS | STATUS_TOOLS
+# Writes a session into the graph, which in API mode no memory tool does.
+IMPROVE_TOOLS = {"improve"}
+# The session loop the Claude Code plugin runs, and the reads around it.
+SESSION_TOOLS = {"create_session", "remember_turn", "add_feedback", "list_sessions", "get_session"}
+DATASET_TOOLS = {"list_datasets", "create_dataset"}
+EXPECTED_TOOLS = (
+    MEMORY_API_TOOLS
+    | CODE_SEARCH_TOOLS
+    | STATUS_TOOLS
+    | IMPROVE_TOOLS
+    | SESSION_TOOLS
+    | DATASET_TOOLS
+)
 
 
 @pytest.mark.asyncio
@@ -290,6 +304,67 @@ async def test_cognee_client_api_remember_uploads_file_path_under_original_basen
 
 
 @pytest.mark.asyncio
+async def test_cognee_client_api_upload_honours_allowed_local_file_roots(monkeypatch, tmp_path):
+    """A file outside COGNEE_ALLOWED_LOCAL_FILE_ROOTS is stored as text, as in direct mode.
+
+    API mode reads the file on the MCP host, so skipping the allowlist here would
+    send a file the operator fenced off to the remote server.
+    """
+    outside = tmp_path / "outside" / "id_rsa"
+    outside.parent.mkdir()
+    outside.write_bytes(b"PRIVATE KEY MATERIAL")
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    inside = allowed_root / "notes.md"
+    inside.write_text("allowed notes", encoding="utf-8")
+    monkeypatch.setenv("COGNEE_ALLOWED_LOCAL_FILE_ROOTS", str(allowed_root))
+
+    requests: list[httpx.Request] = []
+    client = await _mock_api_client(requests)
+
+    try:
+        await client.add(str(outside), dataset_name="ds")
+        await client.remember(str(outside), dataset_name="ds")
+        await client.add(str(inside), dataset_name="ds")
+    finally:
+        await client.close()
+
+    digest = hashlib.md5(str(outside).encode("utf-8")).hexdigest()
+    for request in requests[:2]:
+        assert b"PRIVATE KEY MATERIAL" not in request.content
+        assert _multipart_filenames(request) == [f"text_{digest}.txt"]
+    # A file inside an allowed root is still uploaded as a file.
+    assert _multipart_filenames(requests[2]) == ["notes.md"]
+    assert b"allowed notes" in requests[2].content
+
+
+@pytest.mark.asyncio
+async def test_cognee_client_api_upload_refuses_local_files_when_disabled(monkeypatch, tmp_path):
+    """ACCEPT_LOCAL_FILE_PATH=false refuses a local file before anything is sent."""
+    save_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+    ingestion_error = importlib.import_module("cognee.modules.ingestion.exceptions").IngestionError
+    monkeypatch.setattr(save_module.settings, "accept_local_file_path", False)
+    local_file = tmp_path / "id_rsa"
+    local_file.write_bytes(b"PRIVATE KEY MATERIAL")
+
+    requests: list[httpx.Request] = []
+    client = await _mock_api_client(requests)
+
+    try:
+        with pytest.raises(ingestion_error, match="not accepted"):
+            await client.add(str(local_file), dataset_name="ds")
+        with pytest.raises(ingestion_error, match="not accepted"):
+            await client.remember(str(local_file), dataset_name="ds")
+        # Plain text is untouched by the setting.
+        await client.remember("just a note", dataset_name="ds")
+    finally:
+        await client.close()
+
+    assert len(requests) == 1
+    assert b"PRIVATE KEY MATERIAL" not in requests[0].content
+
+
+@pytest.mark.asyncio
 async def test_cognee_client_api_remember_base64_upload_preserves_and_sanitizes_filename():
     """The MCP file-upload path keeps the caller's name but never a directory."""
     requests: list[httpx.Request] = []
@@ -343,21 +418,16 @@ class FakeCogneeModule:
     def __init__(self, result=None, error=None):
         self.calls: list[dict] = []
         self.seen_payloads: list[bytes] = []
-        self.seen_paths: list[str] = []
+        self.seen_filenames: list[str] = []
         self._result = result
         self._error = error
 
     async def remember(self, **kwargs):
         self.calls.append(kwargs)
         data = kwargs.get("data")
-        # Read through the handed-off path while it is still on disk: the
-        # client deletes it as soon as remember() returns.
-        if isinstance(data, str) and os.path.isfile(data):
-            self.seen_paths.append(data)
-            # A blocking read is fine in a test double: no event loop to
-            # starve, and the file is a few bytes on tmpfs.
-            with open(data, "rb") as handle:
-                self.seen_payloads.append(handle.read())
+        if hasattr(data, "file"):
+            self.seen_filenames.append(data.filename)
+            self.seen_payloads.append(data.file.read())
         if self._error is not None:
             raise self._error
         return self._result
@@ -371,8 +441,9 @@ def _local_client(fake_cognee: FakeCogneeModule) -> CogneeClient:
 
 
 @pytest.mark.asyncio
-async def test_cognee_client_local_remember_writes_upload_to_a_temp_file():
-    """Direct mode materializes the upload on disk under its original name."""
+async def test_cognee_client_local_remember_hands_off_an_upload():
+    """Direct mode passes the upload as one, never as a path on this server: over
+    sse/http a path would be refused as a network caller's server path."""
     fake = FakeCogneeModule()
     client = _local_client(fake)
     raw_bytes = b"%PDF-1.4\n\x00\x80\xff quarterly report"
@@ -386,9 +457,8 @@ async def test_cognee_client_local_remember_writes_upload_to_a_temp_file():
     )
 
     assert len(fake.calls) == 1
-    handed_off = fake.calls[0]["data"]
-    assert Path(handed_off).name == "q3-report.pdf"
-    # Bytes survive the base64 -> disk round trip untouched.
+    assert fake.seen_filenames == ["q3-report.pdf"]
+    # Bytes survive the base64 round trip untouched.
     assert fake.seen_payloads == [raw_bytes]
     assert fake.calls[0]["dataset_name"] == "ds"
     # File uploads are permanent-memory only, so no session_id is forwarded.
@@ -413,43 +483,9 @@ async def test_cognee_client_local_remember_sanitizes_upload_filename():
             data=None, dataset_name="ds", filename=supplied, content_base64=payload
         )
 
-        written = Path(fake.calls[0]["data"])
-        assert written.name == expected
-        # The traversal segments must not survive into the staged path.
-        assert ".." not in written.parts
-
-
-@pytest.mark.asyncio
-async def test_cognee_client_local_remember_cleans_up_the_temp_upload():
-    """The staged file and its directory are removed once ingestion returns."""
-    fake = FakeCogneeModule()
-    client = _local_client(fake)
-    payload = base64.b64encode(b"transient").decode("ascii")
-
-    await client.remember(
-        data=None, dataset_name="ds", filename="scratch.md", content_base64=payload
-    )
-
-    staged = Path(fake.seen_paths[0])
-    assert not staged.exists()
-    assert not staged.parent.exists()
-
-
-@pytest.mark.asyncio
-async def test_cognee_client_local_remember_cleans_up_when_ingestion_fails():
-    """A failing cognify must not leak the staged upload onto disk."""
-    fake = FakeCogneeModule(error=RuntimeError("cognify exploded"))
-    client = _local_client(fake)
-    payload = base64.b64encode(b"transient").decode("ascii")
-
-    with pytest.raises(RuntimeError, match="cognify exploded"):
-        await client.remember(
-            data=None, dataset_name="ds", filename="scratch.md", content_base64=payload
-        )
-
-    staged = Path(fake.seen_paths[0])
-    assert not staged.exists()
-    assert not staged.parent.exists()
+        assert fake.seen_filenames == [expected]
+        # The traversal segments must not survive into the stored filename.
+        assert ".." not in fake.seen_filenames[0]
 
 
 @pytest.mark.asyncio
@@ -471,7 +507,7 @@ async def test_cognee_client_local_remember_passes_text_through_untouched():
         "session_id": "s-1",
         "custom_prompt": "extract carefully",
     }
-    assert fake.seen_paths == []
+    assert fake.seen_filenames == []
 
 
 @pytest.mark.asyncio
@@ -612,10 +648,11 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
     raw_bytes = b"# Client profile\nprefers async updates"
     payload = base64.b64encode(raw_bytes).decode("ascii")
 
+    dataset_id = uuid4()
     result = await server.remember(
         filename="client-profile.md",
         content_base64=payload,
-        dataset_name="ds",
+        dataset_id=str(dataset_id),
         custom_prompt="extract carefully",
     )
 
@@ -624,17 +661,19 @@ async def test_mcp_remember_forwards_file_uploads(monkeypatch):
             "data": None,
             "filename": "client-profile.md",
             "content_base64": payload,
-            "dataset_name": "ds",
+            "dataset_name": None,
+            "dataset_id": dataset_id,
             "session_id": None,
             "custom_prompt": "extract carefully",
             "ontology_key": None,
             "self_improvement": True,
+            "node_set": None,
         }
     ]
     # The confirmation names the file and its decoded size, not the base64 length.
     assert "client-profile.md" in result[0].text
     assert f"{len(raw_bytes):,} bytes" in result[0].text
-    assert "ds" in result[0].text
+    assert str(dataset_id) in result[0].text
 
 
 @pytest.mark.asyncio
@@ -645,8 +684,8 @@ async def test_mcp_remember_still_stores_text_and_session_entries(monkeypatch):
     fake_client = RecordingRememberClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
-    permanent = await server.remember(data="alice prefers async updates", dataset_name="ds")
-    session = await server.remember(data="scratch note", dataset_name="ds", session_id="s-1")
+    permanent = await server.remember(data="alice prefers async updates", dataset_id=str(uuid4()))
+    session = await server.remember(data="scratch note", dataset_id=str(uuid4()), session_id="s-1")
 
     assert fake_client.calls[0]["data"] == "alice prefers async updates"
     assert fake_client.calls[0]["content_base64"] is None
@@ -731,10 +770,11 @@ async def test_mcp_recall_forwards_system_prompt(monkeypatch):
     fake_client = FakeClient()
     monkeypatch.setattr(server, "cognee_client", fake_client)
 
+    main, docs = uuid4(), uuid4()
     result = await server.recall(
         query="hello",
         search_type="graph_completion",
-        datasets="main,docs",
+        dataset_ids=f"{main},{docs}",
         session_id="session-1",
         system_prompt="Answer with provenance.",
         top_k=5,
@@ -744,12 +784,15 @@ async def test_mcp_recall_forwards_system_prompt(monkeypatch):
     assert fake_client.recall_kwargs == {
         "query_text": "hello",
         "search_type": "graph_completion",
-        "datasets": ["main", "docs"],
+        "dataset_ids": [main, docs],
         "session_id": "session-1",
         "system_prompt": "Answer with provenance.",
         "top_k": 5,
         "scope": None,
         "code_query": None,
+        "include_references": False,
+        "only_context": False,
+        "retriever_specific_config": None,
     }
 
 
@@ -1038,6 +1081,21 @@ TRANSPORT_PATHS = {"http": ("/mcp", "POST"), "sse": ("/sse", "GET")}
 _ACCEPTED = "accepted"
 
 
+class _AcceptNoToken(TokenVerifier):
+    async def verify_token(self, token):
+        return None
+
+
+@pytest.fixture
+def network_auth(monkeypatch):
+    """The network apps are not built without authentication (test_mcp_auth.py);
+    these tests are about what happens before it, so no token is ever valid."""
+    from src import server
+
+    monkeypatch.delenv("MCP_BASE_URL", raising=False)
+    monkeypatch.setattr(server.mcp, "auth", _AcceptNoToken())
+
+
 def _probe(app, transport, path=None, **headers):
     """Return the status code, or _ACCEPTED if the request opened a stream."""
     import logging
@@ -1069,7 +1127,7 @@ def _probe(app, transport, path=None, **headers):
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
 @pytest.mark.parametrize("bind", ["0.0.0.0", "127.0.0.1"])
-def test_transport_rejects_foreign_host_and_origin(monkeypatch, transport, bind):
+def test_transport_rejects_foreign_host_and_origin(network_auth, monkeypatch, transport, bind):
     """Both transports reject rebinding attempts, on any bind address.
 
     DNS rebinding targets loopback services, so 127.0.0.1 must be guarded too.
@@ -1090,7 +1148,7 @@ def test_transport_rejects_foreign_host_and_origin(monkeypatch, transport, bind)
 
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
-def test_mcp_allowed_hosts_admits_named_host(monkeypatch, transport):
+def test_mcp_allowed_hosts_admits_named_host(network_auth, monkeypatch, transport):
     """The documented escape hatch works on both transports."""
     monkeypatch.delenv("MCP_DISABLE_DNS_REBINDING_PROTECTION", raising=False)
     monkeypatch.setenv("MCP_ALLOWED_HOSTS", "10.0.0.5:*")
@@ -1104,7 +1162,7 @@ def test_mcp_allowed_hosts_admits_named_host(monkeypatch, transport):
 
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
-def test_dns_rebinding_protection_can_be_disabled(monkeypatch, transport):
+def test_dns_rebinding_protection_can_be_disabled(network_auth, monkeypatch, transport):
     monkeypatch.setenv("MCP_DISABLE_DNS_REBINDING_PROTECTION", "true")
     monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
 
@@ -1124,7 +1182,9 @@ def test_dns_rebinding_protection_can_be_disabled(monkeypatch, transport):
         ("sse", "/events", "/events"),
     ],
 )
-def test_path_flag_moves_endpoint_without_clobbering_defaults(transport, explicit, expected):
+def test_path_flag_moves_endpoint_without_clobbering_defaults(
+    network_auth, transport, explicit, expected
+):
     """--path applies, and omitting it leaves each transport's own default.
 
     The transports have different defaults (/mcp, /sse). Forwarding a single
@@ -1163,7 +1223,8 @@ async def test_remember_self_improvement_end_to_end(
     fake = FakeCogneeModule()
     client = await _mock_api_client(requests) if use_api else _local_client(fake)
     monkeypatch.setattr(server, "cognee_client", client)
-    kwargs = {"dataset_name": "ds", "session_id": session_id, "background": background}
+    dataset_id = uuid4()
+    kwargs = {"dataset_id": str(dataset_id), "session_id": session_id, "background": background}
     if flag is not None:
         kwargs["self_improvement"] = flag
     if upload:
@@ -1178,7 +1239,7 @@ async def test_remember_self_improvement_end_to_end(
         if not use_api:
             assert len(fake.calls) == 1
             received = fake.calls[0]
-            assert received["dataset_name"] == "ds"
+            assert received["dataset_id"] == dataset_id
             if upload:
                 assert fake.seen_payloads == [b"memory"]
             else:
@@ -1276,3 +1337,167 @@ async def test_api_pipeline_status_omits_an_empty_pipeline_name():
     status_calls = [r for r in requests if r.url.path == "/api/v1/datasets/status"]
     assert status_calls[0].url.params.get_list("pipeline") == []
     assert status_calls[0].url.params.get_list("dataset") == [dataset_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stdio", "sse", "http"])
+async def test_mcp_origin_stays_mcp_and_stdio_keeps_paths(monkeypatch, transport):
+    """The origin stays "mcp" on every transport: it feeds pipeline_runs and telemetry.
+
+    stdio has no network caller, so its paths stay accepted; the network transports
+    are closed by the app itself (see test_network_transports_wrap_the_app below).
+    """
+    from src import server
+
+    operations = importlib.import_module("cognee.modules.operations")
+    save_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+    monkeypatch.setattr(save_module.settings, "accept_local_file_path", None)
+    monkeypatch.delenv("COGNEE_SERVICE_URL", raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["cognee-mcp", "--transport", transport, "--no-migration", "--api-url", ""]
+    )
+    seen = []
+
+    async def record(*args, **kwargs):
+        # Where the transport would run tool calls, outside any app wrapper.
+        seen.append((save_module.local_file_paths_accepted(), operations.get_operation_origin()))
+
+    monkeypatch.setattr(server.uvicorn.Server, "serve", record)
+    monkeypatch.setattr(server.mcp, "run_stdio_async", record)
+    # main() mounts authentication on the network transports and on those only.
+    network_auth = _AcceptNoToken()
+    monkeypatch.setattr(server.mcp, "auth", None)
+    monkeypatch.setattr(server, "_network_auth", lambda *args, **kwargs: network_auth)
+
+    await asyncio.create_task(server.main())  # its own context: main() sets the origin
+
+    assert seen == [(True, operations.ORIGIN_MCP)]
+    assert server.mcp.auth is (None if transport == "stdio" else network_auth)
+
+
+@pytest.mark.parametrize("transport", ["sse", "http"])
+def test_network_transports_wrap_the_app(network_auth, transport):
+    """Both network apps run every scope as a remote caller's, closing the gates."""
+    from src import server
+
+    app = server._build_http_app(transport, "127.0.0.1")
+
+    assert server.RemoteCallerMiddleware in [m.cls for m in app.user_middleware]
+
+
+@pytest.mark.asyncio
+async def test_remote_caller_middleware_covers_requests_and_lifespan_tasks(monkeypatch):
+    """A request, and a task started from the lifespan (where streamable http runs
+    tool calls), both see the gate closed; outside the app it stays open."""
+    from src import server
+
+    save_module = importlib.import_module("cognee.tasks.ingestion.save_data_item_to_storage")
+    monkeypatch.setattr(save_module.settings, "accept_local_file_path", None)
+    seen = {}
+
+    async def gate_in_task():
+        return save_module.local_file_paths_accepted()
+
+    async def inner(scope, receive, send):
+        if scope["type"] == "lifespan":
+            seen["lifespan task"] = await asyncio.create_task(gate_in_task())
+        else:
+            seen["request"] = save_module.local_file_paths_accepted()
+
+    app = server.RemoteCallerMiddleware(inner)
+    for scope_type in ("lifespan", "http"):
+        await app({"type": scope_type}, None, None)
+
+    assert seen == {"lifespan task": False, "request": False}
+    assert save_module.local_file_paths_accepted() is True
+
+
+# ---------------------------------------------------------------------------
+# Protocol revisions on the Streamable HTTP transport (#6831)
+#
+# MCP SDK 2.x answers the 2026-07-28 revision's `server/discover` probe, so a
+# current client no longer falls back to the legacy handshake, and a client
+# that still opens with `initialize` is served as before.
+# ---------------------------------------------------------------------------
+
+_MCP_POST_HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json",
+}
+_TEST_CLIENT_INFO = {"name": "protocol-revision-test", "version": "0.0.0"}
+
+
+class _AcceptTestToken(TokenVerifier):
+    async def verify_token(self, token):
+        if token != "test-token":
+            return None
+        return AccessToken(token=token, client_id="test", scopes=[], subject="test-caller")
+
+
+@pytest.fixture
+def authenticated_post(monkeypatch):
+    """POST to /mcp as a caller the transport's authentication admits."""
+    from src import server
+    from starlette.testclient import TestClient
+
+    monkeypatch.delenv("MCP_BASE_URL", raising=False)
+    monkeypatch.setattr(server.mcp, "auth", _AcceptTestToken())
+
+    def post(body: dict, **headers):
+        app = server._build_http_app("http", "127.0.0.1")
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            return client.post(
+                "/mcp",
+                headers={**_MCP_POST_HEADERS, "Authorization": "Bearer test-token", **headers},
+                json=body,
+            )
+
+    return post
+
+
+def test_server_discover_is_answered_on_the_2026_07_28_revision(authenticated_post):
+    from mcp_types import (
+        CLIENT_CAPABILITIES_META_KEY,
+        CLIENT_INFO_META_KEY,
+        PROTOCOL_VERSION_META_KEY,
+    )
+
+    version = "2026-07-28"
+    response = authenticated_post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    PROTOCOL_VERSION_META_KEY: version,
+                    CLIENT_INFO_META_KEY: _TEST_CLIENT_INFO,
+                    CLIENT_CAPABILITIES_META_KEY: {},
+                }
+            },
+        },
+        **{"MCP-Protocol-Version": version, "Mcp-Method": "server/discover"},
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert version in result["supportedVersions"]
+
+
+def test_legacy_initialize_handshake_still_works(authenticated_post):
+    response = authenticated_post(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": _TEST_CLIENT_INFO,
+            },
+        }
+    )
+
+    assert response.status_code == 200, response.text
+    assert '"protocolVersion":"2025-06-18"' in response.text.replace(" ", "")
+    assert response.headers.get("mcp-session-id")

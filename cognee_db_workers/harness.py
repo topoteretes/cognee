@@ -325,6 +325,49 @@ def start_parent_liveness_watchdog(poll_interval: float = 1.0) -> None:
     t.start()
 
 
+def _windows_parent_exited(pid: int) -> bool:
+    """Confirm through a fresh handle that ``pid`` has exited. Unsure means False."""
+    import _winapi
+
+    try:
+        handle = _winapi.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    except OSError as error:
+        return getattr(error, "winerror", None) == 87  # ERROR_INVALID_PARAMETER: no such process
+    try:
+        return _winapi.GetExitCodeProcess(handle) != _winapi.STILL_ACTIVE
+    except OSError:
+        logger.debug("Could not read the parent's exit code", exc_info=True)
+        return False
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def start_windows_parent_watchdog() -> bool:
+    """Windows: exit when the launching process dies.
+
+    Windows never reparents, so ``os.getppid()`` keeps returning the dead parent's
+    PID and the ppid poll can never fire. multiprocessing's spawn bootstrap already
+    holds a SYNCHRONIZE handle to the parent (``parent_process().sentinel``), opened
+    before any worker code runs, so there is no window between spawn and arming.
+    """
+    if sys.platform != "win32":
+        return False
+    import multiprocessing
+
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return False
+
+    def _watch() -> None:
+        parent.join()
+        if _windows_parent_exited(parent.pid):
+            os._exit(0)
+        logger.debug("Parent sentinel signalled but the parent still looks alive")
+
+    threading.Thread(target=_watch, name="win32-parent-death-watchdog", daemon=True).start()
+    return True
+
+
 # Serializes all ``spawn_without_main`` enter/exit transitions. The
 # mutation is on a single, process-global object (``sys.modules["__main__"]``),
 # so two threads entering concurrently would race: thread B would capture
@@ -437,13 +480,17 @@ def run_worker_loop(
     """
     _enable_faulthandler()
     # pdeathsig is the authoritative parent-death signal on Linux. Only fall
-    # back to the portable polling watchdog when the kernel hook is
-    # unavailable (macOS, Windows) or failed to arm — that watchdog has no
-    # way to distinguish "legitimate parent happens to be pid 1" from
-    # "reparented to init", so we avoid running it whenever pdeathsig has
-    # us covered.
+    # back to a portable watchdog when the kernel hook is unavailable (macOS,
+    # Windows) or failed to arm — that watchdog has no way to distinguish
+    # "legitimate parent happens to be pid 1" from "reparented to init", so
+    # we avoid running it whenever pdeathsig has us covered. On Windows,
+    # prefer the HANDLE-based watchdog (event-driven, immune to PID reuse)
+    # over the portable ppid-polling one, which can never actually fire on
+    # Windows — see start_windows_parent_watchdog's docstring.
     if not set_pdeathsig():
-        start_parent_liveness_watchdog()
+        windows_watchdog_armed = start_windows_parent_watchdog()
+        if not windows_watchdog_armed:
+            start_parent_liveness_watchdog()
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -671,7 +718,8 @@ class SubprocessSession:
         self._respawn_factory = respawn_factory
         self._max_retries = max(0, int(max_retries)) if respawn_factory else 0
         self._replay_steps: list[ReplayStep] = []
-        self._handle_remap: dict[int, int] = {}
+        self._generation: int = 0
+        self._generation_remaps: list[dict[int, int]] = []
         # Per-request pending registry: request_id -> concurrent.futures.Future.
         # The reader thread sets ``set_result(resp)`` on the matching future;
         # both sync and async callers wait on the same primitive (sync via
@@ -697,6 +745,14 @@ class SubprocessSession:
         self._consecutive_timeouts_lock = threading.Lock()
         self._terminate_lock = threading.Lock()
         self._respawn_lock = threading.Lock()
+        # Set by ``shutdown()`` and never cleared: the owner tore the session
+        # down on purpose, so a late RPC (a background task that outlived the
+        # owner's ``close()``) is refused instead of recovered. Respawning
+        # here would start a worker nobody will ever shut down, since the
+        # owner has already dropped the session. ``_closed_event`` cannot
+        # carry this: a crash or a timeout sets it too, and those must still
+        # respawn.
+        self._shutdown_requested = False
         # Set by ``wait_for_ready`` after the worker emits its READY
         # sentinel. Used to gate registration in the global ``_all_sessions``
         # set: a session that's still waiting for its sentinel must not be
@@ -1010,7 +1066,7 @@ class SubprocessSession:
                 raise SubprocessTransportError("Subprocess session is closed")
             self._pending[rid] = fut
 
-    def _issue(self, req: Request, timeout) -> Response:
+    def _issue(self, req: Request, timeout, generation: int) -> Response:
         """Single-shot sync RPC: register a future, send the request, block
         on ``future.result(timeout)``. ``try/finally`` pops the registry
         entry on every exit path (success, timeout, exception) so the
@@ -1025,7 +1081,7 @@ class SubprocessSession:
         self._check_alive()
         rid = next(self._id_counter)
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        req_to_send = self._apply_remap(replace(req, request_id=rid))
+        req_to_send = self._apply_remap(replace(req, request_id=rid), generation)
         self._register_pending(rid, fut)
         try:
             self.touch()
@@ -1046,7 +1102,7 @@ class SubprocessSession:
             with self._pending_lock:
                 self._pending.pop(rid, None)
 
-    async def _issue_async(self, req: Request, timeout) -> Response:
+    async def _issue_async(self, req: Request, timeout, generation: int) -> Response:
         """Async counterpart of ``_issue``. Wraps the ``concurrent.futures.Future``
         for the current event loop and awaits with ``asyncio.wait_for`` so
         per-call deadlines work uniformly across sync / async callers.
@@ -1056,7 +1112,7 @@ class SubprocessSession:
         self._check_alive()
         rid = next(self._id_counter)
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        req_to_send = self._apply_remap(replace(req, request_id=rid))
+        req_to_send = self._apply_remap(replace(req, request_id=rid), generation)
         self._register_pending(rid, fut)
         try:
             self.touch()
@@ -1120,10 +1176,11 @@ class SubprocessSession:
         certainly wedged at that point and issuing the same RPC against
         it would just time out again.
         """
+        generation = self._generation
         attempts_left = self._max_retries
         while True:
             try:
-                return self._issue(req, timeout)
+                return self._issue(req, timeout, generation)
             except TimeoutError:
                 if attempts_left <= 0 or not self._can_respawn():
                     raise
@@ -1146,10 +1203,11 @@ class SubprocessSession:
         the close-error to the awaiting coroutine.
         """
         loop = asyncio.get_running_loop()
+        generation = self._generation
         attempts_left = self._max_retries
         while True:
             try:
-                return await self._issue_async(req, timeout)
+                return await self._issue_async(req, timeout, generation)
             except TimeoutError:
                 if attempts_left <= 0 or not self._can_respawn():
                     raise
@@ -1164,19 +1222,21 @@ class SubprocessSession:
                 await loop.run_in_executor(None, self._respawn)
 
     def _can_respawn(self) -> bool:
-        return self._respawn_factory is not None
+        return self._respawn_factory is not None and not self._shutdown_requested
 
-    def _apply_remap(self, req: Request) -> Request:
-        """After a successful respawn, previously-allocated handle ids are
-        dead. Any in-flight Request still referring to an old id gets
-        rewritten to the new id recorded in ``_handle_remap``.
+    def _apply_remap(self, req: Request, generation: int) -> Request:
+        """Rewrite ``req.handle_id`` across any respawns that occurred since
+        ``generation``. Requests originating in the current generation
+        (``generation >= self._generation``) are never rewritten.
         """
-        if not self._handle_remap or req.handle_id is None:
+        if req.handle_id is None or generation >= self._generation:
             return req
-        new_id = self._handle_remap.get(req.handle_id)
-        if new_id is None:
-            return req
-        return replace(req, handle_id=new_id)
+        hid: int | None = req.handle_id
+        for remap in self._generation_remaps[generation:]:
+            hid = remap.get(hid)
+            if hid is None:
+                return req
+        return replace(req, handle_id=hid) if hid != req.handle_id else req
 
     def _resolve_deadline(self, timeout) -> tuple:
         """Collapse (``...``, ``None``, float) into ``(deadline, effective_timeout)``.
@@ -1242,6 +1302,13 @@ class SubprocessSession:
             )
 
         with self._respawn_lock:
+            # ``_can_respawn`` was checked before taking the lock; a
+            # ``shutdown()`` that got the lock in between is final.
+            if self._shutdown_requested:
+                raise SubprocessTransportError(
+                    "Subprocess session was shut down; not respawning the worker"
+                )
+
             # Another concurrent retry may have already respawned successfully
             # between the moment the current caller's RPC failed and us
             # acquiring the lock. If the process is alive again, bail out —
@@ -1326,24 +1393,8 @@ class SubprocessSession:
                     if old_id is not None:
                         new_remap[old_id] = resp.new_handle_id
 
-            # Compose this respawn's remap with the accumulated one so that
-            # in-flight Requests carrying a handle id from *any* previous
-            # incarnation (not just the immediately preceding one) get
-            # rewritten to the current generation's id.
-            #
-            # Illustration across two respawns:
-            #   prior self._handle_remap = {original -> id_A}   (after respawn #1)
-            #   this respawn's new_remap = {id_A -> id_B}       (replay promoted id_A to id_B)
-            # We want the composed remap to route both ``original`` and
-            # ``id_A`` to ``id_B``. Overwriting with ``new_remap`` alone would
-            # strand ``original`` — it would keep pointing at the now-dead
-            # ``id_A``.
-            composed: dict[int, int] = {}
-            for orig, intermediate in self._handle_remap.items():
-                composed[orig] = new_remap.get(intermediate, intermediate)
-            for old, new in new_remap.items():
-                composed.setdefault(old, new)
-            self._handle_remap = composed
+            self._generation_remaps.append(new_remap)
+            self._generation += 1
 
             # Replay finished, remap is final, reader can take over.
             # Clear the close flag and start the reader in that order so
@@ -1401,11 +1452,18 @@ class SubprocessSession:
         """
         t = timeout if timeout is not None else self._shutdown_timeout
 
-        already_closed = self._closed_event.is_set()
-        # Set closed under the registry lock so any caller about to add a
-        # new entry sees the closed state and bails before inserting.
-        with self._pending_lock:
-            self._closed_event.set()
+        # Serialize with a retry that is respawning. Either it finishes first
+        # and ``self._proc`` below is the new worker, which is then torn down
+        # like any other, or the flag is set first and the respawn refuses.
+        # Without this a shutdown racing a respawn reaps the dead worker and
+        # leaves the fresh one running.
+        with self._respawn_lock:
+            self._shutdown_requested = True
+            already_closed = self._closed_event.is_set()
+            # Set closed under the registry lock so any caller about to add a
+            # new entry sees the closed state and bails before inserting.
+            with self._pending_lock:
+                self._closed_event.set()
 
         # Try to stop the reader cleanly. If it joins within ``t`` we
         # own ``_resp_q`` exclusively and can drain the SHUTDOWN ack
@@ -1467,7 +1525,7 @@ class SubprocessSession:
         # pre-PEP-442). Clearing also lets the child's worker-side state —
         # held indirectly through the proxies — become collectable sooner.
         self._replay_steps.clear()
-        self._handle_remap.clear()
+        self._generation_remaps.clear()
 
     def _terminate(self, timeout: float = 2.0) -> None:
         """Force-terminate the worker process and wait until it has actually

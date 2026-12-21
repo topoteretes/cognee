@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing as mp
+from datetime import timedelta
 from typing import Any
 
 import pyarrow as pa
@@ -25,14 +26,18 @@ from cognee_db_workers.lancedb_protocol import (
     OP_DROP_TABLE,
     OP_OPEN_TABLE,
     OP_TABLE_ADD,
+    OP_TABLE_COMPACT_FRAGMENTS,
     OP_TABLE_COUNT_ROWS,
     OP_TABLE_DELETE,
+    OP_TABLE_EVOLVE_PAYLOAD,
     OP_TABLE_MERGE_INSERT_EXECUTE,
     OP_TABLE_NAMES,
     OP_TABLE_OPTIMIZE,
+    OP_TABLE_PRUNE_VERSIONS,
     OP_TABLE_QUERY_EXECUTE,
     OP_TABLE_RELEASE,
     OP_TABLE_SCHEMA,
+    OP_TABLE_SHORTEN_VECTORS,
     OP_TABLE_TO_ARROW,
     OP_TABLE_VECTOR_SEARCH_EXECUTE,
 )
@@ -118,6 +123,12 @@ class RemoteQuery(_BuilderChain):
 
     def where(self, predicate: str) -> RemoteQuery:
         return self._add("where", predicate)
+
+    def select(self, columns: list[str]) -> RemoteQuery:
+        return self._add("select", columns)
+
+    def limit(self, limit: int) -> RemoteQuery:
+        return self._add("limit", limit)
 
     async def to_list(self) -> list:
         return await self._terminal("to_list")
@@ -253,9 +264,14 @@ class RemoteLanceDBTable:
         except Exception:
             logger.debug("Ignoring exception in RemoteLanceDBTable.__del__", exc_info=True)
 
-    async def count_rows(self) -> int:
+    async def count_rows(self, filter: str | None = None) -> int:
+        """Mirrors ``lancedb.AsyncTable.count_rows`` (an optional SQL filter)."""
         resp = await self._session.call_async(
-            Request(op=OP_TABLE_COUNT_ROWS, handle_id=self.handle_id)
+            Request(
+                op=OP_TABLE_COUNT_ROWS,
+                handle_id=self.handle_id,
+                args=() if filter is None else (filter,),
+            )
         )
         return int(resp.result)
 
@@ -293,15 +309,105 @@ class RemoteLanceDBTable:
             Request(op=OP_TABLE_DELETE, handle_id=self.handle_id, args=(where_expr,))
         )
 
-    async def optimize(self) -> None:
-        """Compact the table (mirrors ``lancedb.AsyncTable.optimize``).
+    async def optimize(
+        self,
+        *,
+        cleanup_older_than: timedelta | None = None,
+        delete_unverified: bool = False,
+        retrain: bool = False,
+    ) -> None:
+        """Mirrors ``lancedb.AsyncTable.optimize`` (same keyword arguments).
 
-        Materializes deletion vectors into clean fragments — lance 0.32 reads
-        and merge_inserts can panic on tables carrying fresh deletion vectors,
-        so callers that bulk-delete (e.g. id migrations) compact afterwards."""
+        Materializes deletion vectors into clean fragments, which callers that
+        bulk-delete (e.g. id migrations) rely on. LanceDB's stats object is not
+        returned across the process boundary; nothing reads it."""
         await self._session.call_async(
-            Request(op=OP_TABLE_OPTIMIZE, handle_id=self.handle_id, args=())
+            Request(
+                op=OP_TABLE_OPTIMIZE,
+                handle_id=self.handle_id,
+                kwargs={
+                    "cleanup_older_than": cleanup_older_than,
+                    "delete_unverified": delete_unverified,
+                    "retrain": retrain,
+                },
+            )
         )
+
+    # The two halves of cognee's bounded compaction
+    # (``cognee_db_workers.lancedb_compaction``). Not lancedb methods: in local
+    # mode the adapter calls the helpers on ``to_lance()`` directly. Both are
+    # sent without a deadline: the work is bounded by ``max_tasks`` /
+    # ``max_versions``, and neither is safe to re-issue on a timeout while the
+    # first attempt is still running in the worker.
+
+    async def compact_fragments(self, *, target_rows_per_fragment: int, max_tasks: int) -> dict:
+        resp = await self._session.call_async(
+            Request(
+                op=OP_TABLE_COMPACT_FRAGMENTS,
+                handle_id=self.handle_id,
+                kwargs={
+                    "target_rows_per_fragment": target_rows_per_fragment,
+                    "max_tasks": max_tasks,
+                },
+            ),
+            timeout=None,
+        )
+        return resp.result
+
+    async def evolve_payload_schema(
+        self,
+        target: pa.StructType,
+        *,
+        defaults: dict,
+        required: frozenset[str],
+        batch_size: int | None = None,
+    ) -> dict:
+        """Mirrors ``lancedb_schema_evolution.evolve_payload_schema`` on the worker's handle.
+
+        The target struct travels as a one-field Arrow schema in IPC form, like the
+        schema of ``create_table``; ``defaults`` holds plain values only and
+        ``required`` goes as a sorted list of field names.
+        """
+        target_bytes = pa.schema([pa.field("payload", target)]).serialize().to_pybytes()
+        resp = await self._session.call_async(
+            Request(
+                op=OP_TABLE_EVOLVE_PAYLOAD,
+                handle_id=self.handle_id,
+                args=(target_bytes,),
+                kwargs={
+                    "defaults": defaults,
+                    "required": sorted(required),
+                    "batch_size": batch_size,
+                },
+            ),
+            timeout=None,
+        )
+        return resp.result
+
+    async def shorten_vectors(self, dimensions: int) -> None:
+        """Shorten vectors on the worker, waiting for the table rewrite to finish."""
+        await self._session.call_async(
+            Request(
+                op=OP_TABLE_SHORTEN_VECTORS,
+                handle_id=self.handle_id,
+                args=(dimensions,),
+            ),
+            timeout=None,
+        )
+
+    async def prune_versions(self, *, retention_seconds: int, max_versions: int) -> dict:
+        resp = await self._session.call_async(
+            Request(
+                op=OP_TABLE_PRUNE_VERSIONS,
+                handle_id=self.handle_id,
+                kwargs={
+                    "retention_seconds": retention_seconds,
+                    "max_versions": max_versions,
+                },
+            ),
+            timeout=None,
+        )
+        return resp.result
 
     def query(self) -> RemoteQuery:
         return RemoteQuery(self._session, self.handle_id, OP_TABLE_QUERY_EXECUTE, ())
@@ -344,10 +450,17 @@ class RemoteLanceDBConnection:
     API used by cognee's LanceDBAdapter is exposed.
     """
 
-    def __init__(self, session: LanceDBSubprocessSession, url: str, api_key: str | None):
+    def __init__(
+        self,
+        session: LanceDBSubprocessSession,
+        url: str,
+        api_key: str | None,
+        storage_options: dict[str, str] | None = None,
+    ):
         self._session = session
         self._url = url
         self._api_key = api_key
+        self._storage_options = storage_options
         self._connected = False
         # Serializes first-time connects so concurrent callers (e.g. via
         # ``asyncio.gather`` over multiple adapter operations) don't both
@@ -368,9 +481,7 @@ class RemoteLanceDBConnection:
         async with self._connect_lock:
             if self._connected:
                 return
-            await self._session.call_async(
-                Request(op=OP_CONNECT, kwargs={"url": self._url, "api_key": self._api_key})
-            )
+            await self._session.call_async(self._connect_request())
             self._connected = True
             # Replay step: on worker respawn, re-establish the underlying
             # lancedb connection before any other op fires. Registered
@@ -378,13 +489,19 @@ class RemoteLanceDBConnection:
             # idempotent against future flows that flip ``_connected``
             # back to False (none today, but defensive).
             if self._connect_replay_step is None:
-                self._connect_replay_step = ReplayStep(
-                    make_request=lambda: Request(
-                        op=OP_CONNECT,
-                        kwargs={"url": self._url, "api_key": self._api_key},
-                    ),
-                )
+                self._connect_replay_step = ReplayStep(make_request=self._connect_request)
                 self._session.add_replay_step(self._connect_replay_step)
+
+    def _connect_request(self) -> Request:
+        """The worker's connect request, sent on first use and replayed after a respawn."""
+        return Request(
+            op=OP_CONNECT,
+            kwargs={
+                "url": self._url,
+                "api_key": self._api_key,
+                "storage_options": self._storage_options,
+            },
+        )
 
     async def _ensure_connected(self) -> None:
         if not self._connected:

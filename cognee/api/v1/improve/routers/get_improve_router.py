@@ -18,16 +18,24 @@ from cognee.shared.utils import send_telemetry
 logger = get_logger()
 
 
+# Deprecated (SDK-1115) and removed in the next release: custom memify tasks
+# and the options scoping them. improve() runs the tasks as its custom_tasks
+# stage; without tasks, data and node_name are ignored.
+_LEGACY_IMPROVE_FIELDS = ("extraction_tasks", "enrichment_tasks", "data", "node_name")
+
+
 class ImprovePayloadDTO(InDTO):
-    extraction_tasks: list[str] | None = Field(default=None, examples=[[]])
-    enrichment_tasks: list[str] | None = Field(default=None, examples=[[]])
-    data: str | None = Field(default=None)
+    extraction_tasks: list[str] | None = Field(default=None, examples=[[]], deprecated=True)
+    enrichment_tasks: list[str] | None = Field(default=None, examples=[[]], deprecated=True)
+    data: str | None = Field(default=None, deprecated=True)
     dataset_name: str | None = Field(default=None)
     dataset_id: UUID | Literal[""] | None = Field(default=None, examples=[""])
-    node_name: list[str] | None = Field(default=None, examples=[[]])
+    node_name: list[str] | None = Field(default=None, examples=[[]], deprecated=True)
     run_in_background: bool | None = Field(default=False)
-    build_global_context_index: bool | None = Field(default=False)
+    # None follows the server's IMPROVE_GLOBAL_CONTEXT_INDEX (default true).
+    build_global_context_index: bool | None = Field(default=None)
     build_truth_subspace: bool | None = Field(default=False)
+    review_conflicts: bool | None = None
     # Learning rate for the feedback-weight stage. Omitted (None) means the
     # server's IMPROVE_FEEDBACK_ALPHA applies; the stage's formula is fixed,
     # only the rate is tunable.
@@ -37,6 +45,9 @@ class ImprovePayloadDTO(InDTO):
     # distillation, preferences, truth subspace) are skipped with
     # ``no_session_ids`` and only the graph-kind stages can run.
     session_ids: list[str] | None = Field(default=None, examples=[[]])
+    # Path of the project's checkout folder on the server, for the quality gate of
+    # coding lessons. Read only when the server accepts local file paths.
+    checkout: str | None = Field(default=None, examples=[None])
 
 
 def get_improve_router() -> APIRouter:
@@ -52,24 +63,31 @@ def get_improve_router() -> APIRouter:
         """
         Run the self-improvement loop over a dataset and report what each stage did.
 
-        The nine stages run in a fixed order; each first *gates* (declines work it
+        The ten stages run in a fixed order; each first *gates* (declines work it
         cannot do under the current settings, with no LLM calls) and only then runs:
         `feedback_weights`, `persist_session_qa`, `persist_agent_traces`,
         `extract_agent_context`, `distill_sessions`, `update_user_preferences`,
-        `build_truth_subspace`, `triplet_enrichment`, `global_context_index`.
-        Stages 1-7 need `sessionIds`; stages 7 and 9 are opt-in via the `build*` flags.
+        `build_truth_subspace`, `judge_stored_lessons`, `review_conflicts`,
+        `global_context_index`.
+        Stages 1-8 need `sessionIds`; stage 7 is opt-in via `build_truth_subspace`; stage 8
+        needs `checkout` and coding distillation; stages 9 and 10 run by default and can be
+        switched off per call.
 
         ## Request Parameters
-        - **extraction_tasks** (Optional[List[str]]): Tasks for graph/data extraction.
-        - **enrichment_tasks** (Optional[List[str]]): Tasks for graph enrichment.
-        - **data** (Optional[str]): Custom input data. Uses existing graph when omitted.
         - **dataset_name** (Optional[str]): Dataset name.
         - **dataset_id** (Optional[UUID]): Dataset UUID.
-        - **node_name** (Optional[List[str]]): Filter to specific named entities.
+        - **extraction_tasks**, **enrichment_tasks**, **data**, **node_name**: Deprecated and
+          removed in the next release. Built-in task names still run after the stages (result
+          stage `custom_tasks`); `data` and `node_name` scope them and are ignored without
+          tasks. Use a custom pipeline instead.
         - **run_in_background** (Optional[bool]): Run all stages as one background
           task and return immediately with `status == "running"` (default: False).
-        - **build_global_context_index** (Optional[bool]): Build the global context index
-          after enrichment (default: False).
+        - **build_global_context_index** (Optional[bool]): Build the global context index.
+          Omitted or null follows the server's `IMPROVE_GLOBAL_CONTEXT_INDEX` (default: true);
+          false skips the stage for this call.
+        - **review_conflicts** (Optional[bool]): Review conflicts using source documents and
+          dates. Omitted or null follows `IMPROVE_REVIEW_CONFLICTS` (default true); skipped
+          without an LLM.
         - **build_truth_subspace** (Optional[bool]): Build the truth subspace from the
           sessions' distilled learnings (default: False; needs `sessionIds` and a
           backend with truth state).
@@ -77,6 +95,11 @@ def get_improve_router() -> APIRouter:
           feedback-weight stage. Omitted means the server's `IMPROVE_FEEDBACK_ALPHA`.
         - **sessionIds** (Optional[List[str]]): Session identifiers whose cached memory
           is bridged into the permanent graph.
+        - **checkout** (Optional[str]): Path of the project's checkout folder on the server.
+          With `DISTILLATION_MODE=coding`, when enola can read it, the lessons of the run
+          are held to the quality gate and stored with stamps of the code they name, and
+          the `distill_sessions` stage reports the stored and rejected lessons in `lessons`.
+          Ignored when the server does not accept local file paths.
 
         Either dataset_name or dataset_id must be provided.
 
@@ -86,10 +109,14 @@ def get_improve_router() -> APIRouter:
         (`completed` / `already_completed` / `skipped` / `errored`), a `reason` when
         skipped, `counts`, `duration_ms` and the pipeline `run` when the stage is a
         pipeline. A non-fatal stage error is reported inside the body with a 200;
-        inspect `status`.
+        inspect `status`. A stage that fails because the LLM budget is exhausted
+        ends the run: the stages after it are `skipped` with reason
+        `budget_exhausted`.
 
         ## Error Codes
         - **400 Bad Request**: Neither dataset_id nor dataset_name provided
+        - **402 Payment Required**: The fatal `persist_session_qa` stage stopped
+          on an exhausted LLM budget. Same body as the 409 below.
         - **409 Conflict**: The fatal `persist_session_qa` stage failed — for a
           Cognee error the body carries the abort reason and the partial
           `improve_result` (what ran before the abort); a non-Cognee error
@@ -118,15 +145,26 @@ def get_improve_router() -> APIRouter:
             if payload.feedback_alpha is not None:
                 improve_kwargs["feedback_alpha"] = payload.feedback_alpha
 
+            # model_dump, not attribute access: reading a deprecated field warns.
+            legacy = {
+                key: value
+                for key, value in payload.model_dump(include=set(_LEGACY_IMPROVE_FIELDS)).items()
+                if value is not None
+            }
+            if legacy:
+                logger.warning(
+                    "POST /v1/improve: %s are deprecated and will be removed in the next release",
+                    ", ".join(sorted(legacy)),
+                )
+                improve_kwargs.update(legacy)
+
             improve_run = await cognee_improve(
-                extraction_tasks=payload.extraction_tasks,
-                enrichment_tasks=payload.enrichment_tasks,
-                data=payload.data,
                 dataset=payload.dataset_id if payload.dataset_id else payload.dataset_name,
-                node_name=payload.node_name,
                 session_ids=payload.session_ids,
-                build_global_context_index=bool(payload.build_global_context_index),
+                build_global_context_index=payload.build_global_context_index,
                 build_truth_subspace=bool(payload.build_truth_subspace),
+                review_conflicts=payload.review_conflicts,
+                checkout=payload.checkout,
                 user=user,
                 run_in_background=bool(payload.run_in_background),
                 **improve_kwargs,
@@ -138,10 +176,13 @@ def get_improve_router() -> APIRouter:
             if partial is not None:
                 # The fatal-stage abort (_abort_run attaches the partial result):
                 # the documented 409, with what ran before the abort in the body
-                # — the exception alone would reach clients as a bare 500.
+                # — the exception alone would reach clients as a bare 500. An
+                # abort on an exhausted LLM budget keeps its own 402, so a
+                # client can tell "pay" from "retry" by the status alone.
                 logger.exception("Improve run aborted by its fatal stage")
+                status_code = 402 if getattr(error, "status_code", None) == 402 else 409
                 return JSONResponse(
-                    status_code=409,
+                    status_code=status_code,
                     content={
                         "error": str(getattr(error, "message", None) or error),
                         "improve_result": partial.model_dump(mode="json"),

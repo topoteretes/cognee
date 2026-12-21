@@ -109,18 +109,34 @@ async def test_unresolvable_host_is_blocked(monkeypatch):
         await validate_outbound_url("http://nonexistent.invalid/")
 
 
+@pytest.mark.asyncio
+async def test_host_that_is_not_a_valid_idna_name_is_blocked(monkeypatch):
+    monkeypatch.setenv("ALLOW_HTTP_REQUESTS", "true")
+
+    # A DNS label is at most 63 characters; the resolver fails to encode a longer one
+    # with a UnicodeError rather than a resolution error.
+    with pytest.raises(SSRFProtectionError, match="resolve"):
+        await validate_outbound_url(f"http://{'a' * 64}.example/")
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        (None, True),  # unset -> default enabled
+        (None, True),  # unset -> SDK default enabled
+        ("", True),  # blank counts as unset
+        ("   ", True),
         ("true", True),
         ("True", True),
         ("1", True),
+        ("yes", True),
+        ("on", True),
         ("false", False),
         ("False", False),
         ("0", False),
         ("no", False),
         ("off", False),
+        ("flase", False),  # anything but a recognised true value disables
+        ("enabled ", False),
     ],
 )
 def test_is_http_requests_allowed_parsing(value, expected, monkeypatch):

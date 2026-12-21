@@ -24,6 +24,9 @@ from uuid import UUID
 from cognee.context_global_variables import session_user, set_database_global_context_variables
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.databases.vector import get_vector_engine_async
+from cognee.infrastructure.databases.vector.embeddings.EmbeddingGateway import (
+    EmbeddingGateway,
+)
 from cognee.infrastructure.databases.vector.embeddings.get_embedding_engine import (
     get_embedding_engine,
 )
@@ -31,6 +34,7 @@ from cognee.modules.chunking.models.DocumentChunk import DocumentChunk
 from cognee.modules.data.methods import get_authorized_existing_datasets
 from cognee.modules.engine.models import NodeSet
 from cognee.modules.improve.capabilities import probe_graph_capabilities
+from cognee.modules.operations.scrub_error import scrub_error_message
 from cognee.modules.users.methods import get_default_user
 from cognee.shared.logging_utils import get_logger
 
@@ -58,6 +62,11 @@ STATUS_ERRORED = "errored"
 
 # Skip reason when the graph adapter has no ``set_node_truth_state``.
 REASON_BACKEND_UNSUPPORTED = "backend_unsupported"
+
+
+def _failure_text(step: str, error: Exception) -> str:
+    """A step's error for the result: database errors keep only class and SQLSTATE."""
+    return f"{step} failed: {scrub_error_message(error)}"
 
 
 def _result(
@@ -260,14 +269,14 @@ async def build_truth_subspace(
                 error=error,
             )
 
-        embedding_engine = get_embedding_engine()
+        embedding_engine = EmbeddingGateway(get_embedding_engine())
         try:
             learning_vecs = await embedding_engine.embed_text(learning_texts)
         except Exception as error:
             logger.warning(
                 "truth_subspace: learning embedding failed open: %s", error, exc_info=True
             )
-            return live_epoch_result(error=f"learning embedding failed: {error}")
+            return live_epoch_result(error=_failure_text("learning embedding", error))
 
         updated_at = int(datetime.now(timezone.utc).timestamp() * 1000)
         learning_vectors = list(zip(learning_ids, learning_vecs))
@@ -327,7 +336,7 @@ async def build_truth_subspace(
                 logger.warning(
                     "truth_subspace: centroid upsert failed open: %s", error, exc_info=True
                 )
-                return f"centroid upsert failed: {error}"
+                return _failure_text("centroid upsert", error)
             return None
 
         # Step 3: LOAD nodes — ALL DocumentChunk nodes in the dataset (the chunk
@@ -342,7 +351,7 @@ async def build_truth_subspace(
             nodes, _edges = await graph_engine.get_graph_data()
         except Exception as error:
             logger.warning("truth_subspace: node load failed open: %s", error, exc_info=True)
-            return live_epoch_result(error=f"node load failed: {error}")
+            return live_epoch_result(error=_failure_text("node load", error))
 
         chunk_label = DocumentChunk.__name__
         node_ids: list[str] = []
@@ -412,7 +421,7 @@ async def build_truth_subspace(
                 "truth_subspace: persisting alignments failed open: %s", error, exc_info=True
             )
             return live_epoch_result(
-                nodes_skipped=nodes_skipped, error=f"persisting alignments failed: {error}"
+                nodes_skipped=nodes_skipped, error=_failure_text("persisting alignments", error)
             )
 
         nodes_scored = sum(1 for ok in write_result.values() if ok)

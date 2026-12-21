@@ -10,20 +10,25 @@ import numpy as np
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
 from cognee.infrastructure.databases.exceptions import EmbeddingException
-from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import EmbeddingEngine
+from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
+    EmbeddingEngine,
+    EmbeddingResult,
+)
 from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     init_input_limit,
     sane_limit,
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
+    embedding_retry_stop_condition,
 )
+from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
+    count_input_tokens,
     handle_embedding_response,
     sanitize_embedding_text_inputs,
 )
@@ -37,6 +42,22 @@ from cognee.shared.utils import create_secure_ssl_context
 logger = get_logger("OllamaEmbeddingEngine")
 
 observe = get_observe()
+
+
+class OllamaEmbeddingAPIError(RuntimeError):
+    """An error body from the Ollama embedding endpoint, with its HTTP status kept.
+
+    ``status_code`` lets overload detection see a 429 or 503 (Ollama's queue-full
+    reply).
+    """
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class OllamaEmbeddingCountError(ValueError):
+    """A reply with a different number of vectors than texts; final, not retried."""
 
 
 class OllamaEmbeddingEngine(EmbeddingEngine):
@@ -93,9 +114,23 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
         self.mock = enable_mocking in ("true", "1", "yes")
 
     @observe(as_type="embeddings")
-    async def embed_text(self, text: list[str]) -> list[list[float]]:
+    async def embed_text(self, text: list[str]) -> EmbeddingResult:
         """
-        Generate embedding vectors for a list of text prompts.
+        Embed a list of text prompts; returns their vectors and the input-token count.
+
+        A text longer than the model's input limit is embedded as consecutive token
+        windows, and its vector is their token-weighted mean
+        (embeddings/token_windows.py). A window Ollama still rejects, when the
+        tokenizer counts fewer tokens than the model does, is recovered by
+        :meth:`_embed_request`.
+        """
+        return await embed_in_windows(self, text, self._embed_request)
+
+    async def _embed_request(self, text: list[str]) -> EmbeddingResult:
+        """
+        Embed ``text`` (already cut into windows by :meth:`embed_text`) in requests of at
+        most ``batch_size`` prompts; a prompt Ollama still rejects as too long is split
+        further.
 
         If mocking is enabled, returns a list of zero vectors instead of actual embeddings.
 
@@ -107,20 +142,28 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
         Returns:
         --------
 
-            - List[List[float]]: A list of embedding vectors corresponding to the text prompts.
+            - EmbeddingResult: A vector per text prompt and the input tokens consumed.
         """
         original_texts = text if isinstance(text, list) else [text]
         sanitized_text = sanitize_embedding_text_inputs(original_texts)
 
         if self.mock:
             embeddings = [[0.0] * self.dimensions for _ in sanitized_text]
-            return handle_embedding_response(original_texts, embeddings, self.dimensions)
+            # No provider call, so nothing consumed.
+            return EmbeddingResult(
+                vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
+                tokens=0,
+            )
 
         try:
-            embeddings = await asyncio.gather(
-                *[self._get_embedding(prompt) for prompt in sanitized_text]
+            results = await asyncio.gather(
+                *[self._get_embeddings(batch) for batch in self._batches(sanitized_text)]
             )
-            return handle_embedding_response(original_texts, embeddings, self.dimensions)
+            embeddings = [vector for result in results for vector in result]
+            return EmbeddingResult(
+                vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
+                tokens=sum(result.tokens for result in results),
+            )
         except Exception as error:
             # A spend cap is terminal and is neither a context-window nor a
             # connectivity problem, so it must not fall through to the branches
@@ -140,12 +183,17 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
             if any(pattern in error_str for pattern in context_error_patterns):
                 if len(original_texts) > 1:
                     mid = math.ceil(len(original_texts) / 2)
-                    left_vecs, right_vecs = await asyncio.gather(
+                    left_result, right_result = await asyncio.gather(
                         self.embed_text(original_texts[:mid]),
                         self.embed_text(original_texts[mid:]),
                     )
-                    embeddings = left_vecs + right_vecs
-                    return handle_embedding_response(original_texts, embeddings, self.dimensions)
+                    embeddings = left_result + right_result
+                    return EmbeddingResult(
+                        vectors=handle_embedding_response(
+                            original_texts, embeddings, self.dimensions
+                        ),
+                        tokens=left_result.tokens + right_result.tokens,
+                    )
 
                 if len(original_texts) == 1:
                     s = original_texts[0]
@@ -155,52 +203,67 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
                             "Text is too short to split further but exceeds context window."
                         ) from error
                     left_part, right_part = s[: third * 2], s[third:]
-                    (left_vec,), (right_vec,) = await asyncio.gather(
+                    left_result, right_result = await asyncio.gather(
                         self.embed_text([left_part]),
                         self.embed_text([right_part]),
                     )
+                    (left_vec,), (right_vec,) = left_result, right_result
                     pooled = (np.array(left_vec) + np.array(right_vec)) / 2
                     embeddings = [pooled.tolist()]
-                    return handle_embedding_response(original_texts, embeddings, self.dimensions)
+                    return EmbeddingResult(
+                        vectors=handle_embedding_response(
+                            original_texts, embeddings, self.dimensions
+                        ),
+                        tokens=left_result.tokens + right_result.tokens,
+                    )
 
-                return handle_embedding_response(original_texts, embeddings, self.dimensions)
+                return EmbeddingResult(
+                    vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
+                    tokens=0,
+                )
 
             logger.error(f"Embedding error in OllamaEmbeddingEngine: {error!s}")
+            # Only cognee's own messages reach callers: another library's error text can
+            # hold the endpoint URL, credentials in its query string included.
+            cause = (
+                f": {error}"
+                if isinstance(error, (OllamaEmbeddingAPIError, OllamaEmbeddingCountError))
+                else ""
+            )
             raise EmbeddingException(
-                f"Failed to index data points using model {self.model}"
+                f"Failed to index data points using model {self.model}{cause}"
             ) from error
 
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(8, 128),
         # Budget exhaustion is terminal here too: EMBEDDING_ENDPOINT is not
         # validated for provider shape, and a proxy's OpenAI-shaped response
         # body is handled by the "data" branch below, so this engine can be
         # pointed at a LiteLLM proxy and reach its spend cap. The rejection
-        # arrives as a RuntimeError built from the error body, which no type
-        # tuple can match -- see embeddings/retry_config.py.
+        # arrives as an OllamaEmbeddingAPIError built from the error body, which
+        # no type tuple can match -- see embeddings/retry_config.py.
         #
-        # Not at parity with the other two engines: rebuilding the failure as a
-        # bare RuntimeError drops the status code and the response object, so
-        # only the message-text signal survives. A rejection whose body carries
+        # Not fully at parity with the other two engines: the error keeps the
+        # HTTP status (a 402 is classified) and the message, but not the parsed
+        # body, so a rejection with a non-402 status whose body carries
         # ``type: budget_exceeded`` but no budget sentence, or a reworded or
         # truncated sentence, is not classified here and runs the full ladder.
-        # Closing that means classifying inside ``_get_embedding``, while the
-        # status and the parsed body are still in hand.
         retry=embedding_retry_condition(
             litellm.exceptions.NotFoundError, ValueError, asyncio.CancelledError
         ),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
-    async def _get_embedding(self, prompt: str) -> list[float]:
+    async def _get_embeddings(self, prompts: list[str]) -> EmbeddingResult:
         """
-        Internal method to call the Ollama embeddings endpoint for a single prompt.
+        Call the Ollama embeddings endpoint once for ``prompts``; returns a vector per
+        prompt and the input-token count.
         """
 
         payload = {
             "model": self.model,
-            "input": prompt,
+            "input": prompts,
             "dimensions": self.dimensions,
         }
         if "/api/" in self.endpoint:
@@ -223,7 +286,18 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
             embedding_rate_limiter_context_manager(),
             session.post(self.endpoint, json=payload, headers=headers, timeout=60.0) as response,
         ):
-            data = await response.json()
+            try:
+                data = await response.json()
+            except (aiohttp.ContentTypeError, ValueError) as error:
+                # An error reply that is not JSON, such as a proxy's plain-text or HTML
+                # 429/503: keep its HTTP status, which overload detection reads. A broken
+                # success reply stays as it was, so it is not retried.
+                if response.status < 400:
+                    raise
+                raise OllamaEmbeddingAPIError(
+                    f"Ollama embedding API error: HTTP {response.status} with a non-JSON body",
+                    status_code=response.status,
+                ) from error
 
             if "error" in data:
                 # The body shape varies by server: Ollama sends a string,
@@ -243,16 +317,35 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
                     )
                     raise ValueError(f"Text too long for embedding model: {error_msg}")
                 logger.error(f"Ollama embedding error: {error_msg}")
-                raise RuntimeError(f"Ollama embedding API error: {error_msg}")
+                raise OllamaEmbeddingAPIError(
+                    f"Ollama embedding API error: {error_msg}",
+                    status_code=response.status,
+                )
 
             if "embeddings" in data:
-                return data["embeddings"][0]
+                vectors = data["embeddings"]
             elif "embedding" in data:
-                return data["embedding"]
+                vectors = [data["embedding"]]
             elif "data" in data and len(data["data"]) > 0:
-                return data["data"][0]["embedding"]
+                items = sorted(data["data"], key=lambda item: item.get("index", 0))
+                vectors = [item["embedding"] for item in items]
             else:
                 raise ValueError(f"Unexpected response format from Ollama: {data}")
+            if len(vectors) != len(prompts):
+                # A short reply cannot be matched to its texts; refuse it rather than
+                # store vectors against the wrong ones.
+                raise OllamaEmbeddingCountError(
+                    f"The embedding endpoint returned {len(vectors)} vectors for "
+                    f"{len(prompts)} texts. Point EMBEDDING_ENDPOINT at Ollama's /api/embed, "
+                    "which embeds a list of texts."
+                )
+            return EmbeddingResult(
+                vectors=vectors, tokens=count_input_tokens(data, prompts, self.tokenizer)
+            )
+
+    def _batches(self, texts: list[str]) -> list[list[str]]:
+        """``texts`` in requests of at most ``batch_size`` texts each."""
+        return [texts[i : i + self.batch_size] for i in range(0, len(texts), self.batch_size)]
 
     def get_vector_size(self) -> int:
         """
@@ -308,7 +401,11 @@ class OllamaEmbeddingEngine(EmbeddingEngine):
             return None
         for key, value in model_info.items():
             if key.endswith(".context_length"):
-                return sane_limit(value)
+                # The context length includes the special tokens the model adds
+                # (nomic-embed-text: 2048, of which 2 are [CLS] and [SEP]); text is
+                # counted without them, so a text of 2048 tokens is rejected.
+                limit = sane_limit(value)
+                return None if limit is None else sane_limit(limit - self.tokenizer.special_tokens)
         return None
 
     def get_tokenizer(self):

@@ -2,9 +2,13 @@ import asyncio
 import hashlib
 import os
 import time
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Union
+import warnings
+from contextlib import nullcontext
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any, Literal, Union
 from uuid import UUID
+
+from fastapi import UploadFile
 
 try:
     from typing import Unpack
@@ -15,7 +19,9 @@ from typing_extensions import TypedDict
 
 if TYPE_CHECKING:
     from cognee.modules.cognify.estimator import DryRunEstimate
+    from cognee.modules.data.models import Dataset
     from cognee.modules.improve import ImproveResult
+    from cognee.modules.migration.receipt import ImportReceipt
     from cognee.tasks.presort.models import PresortReport
 
 from cognee.infrastructure.background_tasks import register_background_task
@@ -38,11 +44,34 @@ from cognee.modules.observability import (
     new_span,
 )
 from cognee.modules.operations import record_operation
+from cognee.modules.pipelines.exceptions import AfterRunHookError
+from cognee.modules.pipelines.layers.resolve_authorized_user_dataset import (
+    resolve_authorized_user_dataset,
+)
 from cognee.modules.pipelines.layers.resolve_authorized_user_datasets import (
     resolve_authorized_user_datasets,
 )
+from cognee.modules.pipelines.operations.reserve_pipeline_run import (
+    ReservedPipelineRun,
+    fail_unstarted_runs,
+    reserve_pipeline_run,
+)
+from cognee.modules.pipelines.utils import iter_ingestion_entries
 from cognee.shared.logging_utils import get_logger
+from cognee.shared.pipeline_names import ADD_PIPELINE_NAME, COGNIFY_PIPELINE_NAME
+from cognee.shared.session_id import normalize_session_id
+from cognee.tasks.code_graph.config import (
+    CodeGraphConfig,
+    add_codegraph_options,
+    cognify_codegraph_options,
+    validate_codegraph_config,
+)
 from cognee.tasks.ingestion.data_item import DataItem
+from cognee.tasks.ingestion.save_data_item_to_storage import (
+    local_file_paths_accepted,
+    require_server_path_access,
+)
+from cognee.tasks.ingestion.screen_server_paths import screen_server_paths
 
 logger = get_logger("remember")
 
@@ -87,13 +116,99 @@ def _improve_error_text(improve_result: "ImproveResult") -> str | None:
     return "; ".join(errored) if errored else None
 
 
+async def _auto_improve_gate(
+    self_improvement: bool,
+    user,
+    dataset_id,
+    session_id: str | None = None,
+    session_ids: list[str] | None = None,
+) -> tuple[bool, str | None]:
+    """Whether the automatic improve runs, and why the host skipped it if it did.
+
+    IMPROVE_AUTO_ENABLED=false is the kill switch for automatic improves on
+    every path; an explicit self_improvement=True does not override it.
+    Fail-open on a bad IMPROVE_* value: this reads ImproveConfig, whose
+    validation raises on e.g. IMPROVE_FEEDBACK_ALPHA=0 — an improve-only knob
+    must never block ingestion, so the automatic improve is skipped instead.
+    Explicit improve() calls stay fail-loud on the same error.
+    """
+    from cognee.api.v1.remember.auto_improve_debounce import auto_improve_enabled
+
+    try:
+        auto_improve = bool(self_improvement) and auto_improve_enabled()
+    except Exception as config_error:
+        logger.warning(
+            "remember: invalid IMPROVE_* configuration, skipping automatic improve "
+            "(ingestion continues): %s",
+            config_error,
+            exc_info=True,
+        )
+        auto_improve = False
+    if self_improvement and not auto_improve:
+        logger.debug("remember: automatic improve disabled or unavailable")
+    if not auto_improve:
+        return False, None
+
+    # Host admission: the application embedding cognee may decline the
+    # automatic improve before it starts (a tenant with no LLM budget left
+    # would only fail at the first LLM call). The data is stored either way;
+    # the reason is reported on the result. The helper is fail-open and never
+    # raises.
+    from cognee.modules.improve.admission import auto_improve_skip_reason
+
+    skipped = await auto_improve_skip_reason(
+        user=user,
+        dataset_id=dataset_id,
+        session_id=session_id,
+        session_ids=[session_id] if session_id else list(session_ids or []),
+    )
+    if skipped:
+        logger.info("remember: automatic improve skipped by the host admission check (%s)", skipped)
+        return False, skipped
+    return True, None
+
+
+async def _run_auto_improve(result, dataset, user, session_ids: list[str] | None = None) -> None:
+    """Run the automatic improve after a cognify and record its outcome on ``result``.
+
+    The data is stored and cognified; a failed improve is reported on the
+    result, never as a failed remember (A5).
+    """
+    from cognee.api.v1.improve import improve
+
+    logger.info("remember: running self-improvement on dataset '%s'", dataset)
+    improve_kwargs = {"dataset": dataset, "user": user}
+    if session_ids:
+        improve_kwargs["session_ids"] = session_ids
+    try:
+        result.improve = await improve(**improve_kwargs)
+        result.improve_error = _improve_error_text(result.improve)
+    except Exception as exc:
+        result.improve_error = str(exc)
+        logger.warning("remember: self-improvement raised (non-fatal): %s", exc, exc_info=True)
+    else:
+        if result.improve_error:
+            logger.warning(
+                "remember: self-improvement reported errors (non-fatal): %s", result.improve_error
+            )
+
+
 class RememberKwargs(TypedDict, total=False):
-    """Power-user overrides for remember(). Most users never need these."""
+    """Power-user overrides for remember(). Most users never need these.
+
+    On the add+cognify path each option goes to ``add()``, ``cognify()``, or
+    both (``_ADD_ONLY`` / ``_COGNIFY_ONLY`` / ``_SHARED``), so callers tune
+    those steps without calling them directly. Skills and code options are
+    read only by their ``content_type`` routes (``index_vectors`` also by
+    ``MemorySource`` imports). Presort options are read only by the presort
+    routes and raise ``TypeError`` on the add+cognify path.
+    """
 
     graph_model: Any
     extractor: Literal["llm", "gliner_demo", "gliner"]
+    summary_method: Literal["llm", "from_extraction"]
     node_set: list[str]
-    preferred_loaders: list
+    preferred_loaders: dict[str, dict[str, Any]] | list[str | dict[str, dict[str, Any]]]
     incremental_loading: bool
     data_cache: bool
     data_per_batch: int
@@ -101,18 +216,30 @@ class RememberKwargs(TypedDict, total=False):
     user: object
     vector_db_config: dict
     graph_db_config: dict
+    # "code" is a deprecated spelling of
+    # codegraph_config={"treat_as_repository": True, "include_documents": False}.
     content_type: Literal["skills", "code"]
     skill_improvement: dict[str, Any]
+    # Options for code repositories, handed to add() and cognify().
+    codegraph_config: CodeGraphConfig
+    # content_type="code" only: its spellings of the codegraph_config keys of the
+    # same name. index_vectors also has its cogx-archive meaning.
     index_vectors: bool
     repo_credentials: str
+    branch: str
     skills_text: str
     skill_name: str
+    # DLT options: grouped in dlt_config (preferred), or the four bare spellings
+    # below kept for compatibility — see cognee.tasks.ingestion.dlt_config.
+    dlt_config: dict
     primary_key: str
     write_disposition: str
     query: str
     max_rows_per_table: int
     llm_config: Any
     embedding_config: Any
+    # May run this call's data items in other processes; see cognify().
+    data_item_executor: Any
     # presort options — consumed only by dry_run="presort" (analyze) and by
     # remember(report) (apply); rejected on normal remember paths.
     include_subdirectories: bool
@@ -138,14 +265,24 @@ _ADD_ONLY = frozenset(
         "node_set",
         "preferred_loaders",
         "importance_weight",
+        "dlt_config",
         "primary_key",
         "write_disposition",
         "query",
         "max_rows_per_table",
+        "branch",
     }
 )
 _COGNIFY_ONLY = frozenset(
-    {"graph_model", "extractor", "chunks_per_batch", "config", "temporal_cognify"}
+    {
+        "graph_model",
+        "extractor",
+        "summary_method",
+        "early_chunk_indexing",
+        "chunks_per_batch",
+        "config",
+        "data_item_executor",
+    }
 )
 _SHARED = frozenset(
     {
@@ -158,8 +295,232 @@ _SHARED = frozenset(
         "run_in_background",
         "llm_config",
         "embedding_config",
+        # add() reads include_documents, repo_credentials and treat_as_repository;
+        # cognify() reads index_vectors and batch_size.
+        "codegraph_config",
     }
 )
+
+# What content_type="code" means, as the codegraph_config it is a spelling of:
+# every item a repository spec, its README and docs left out.
+CODE_CONTENT_TYPE_CODEGRAPH_CONFIG = {"treat_as_repository": True, "include_documents": False}
+CODE_CONTENT_TYPE_DEPRECATION_MESSAGE = (
+    'remember(content_type="code") is deprecated: pass '
+    f"codegraph_config={CODE_CONTENT_TYPE_CODEGRAPH_CONFIG} instead (index_vectors and "
+    "repo_credentials are keys of the same dict). The call behaves the same."
+)
+# The result item kind of a repository built from a declared spec.
+CODE_REPOSITORY_ITEM_KIND = "code_repository"
+
+
+def _code_content_type_config(
+    codegraph_config: CodeGraphConfig, index_vectors, repo_credentials
+) -> CodeGraphConfig:
+    """The ``codegraph_config`` a ``content_type="code"`` call stands for.
+
+    ``index_vectors`` and ``repo_credentials`` are that call's own keywords. A
+    key the caller also set in ``codegraph_config`` to another value raises, so
+    neither spelling silently wins.
+    """
+    legacy: dict[str, Any] = dict(CODE_CONTENT_TYPE_CODEGRAPH_CONFIG)
+    if index_vectors is not None:
+        legacy["index_vectors"] = bool(index_vectors)
+    if repo_credentials is not None:
+        legacy["repo_credentials"] = repo_credentials
+    conflicting = [
+        key for key, value in legacy.items() if codegraph_config.get(key, value) != value
+    ]
+    if conflicting:
+        raise ValueError(
+            f"remember(): {', '.join(conflicting)} given both by content_type='code' and in "
+            "codegraph_config with different values. Pass codegraph_config alone."
+        )
+    return validate_codegraph_config({**legacy, **codegraph_config})
+
+
+async def _remember_repositories(
+    result: "RememberResult",
+    specs: list,
+    *,
+    dataset_name,
+    dataset_id,
+    codegraph_config: CodeGraphConfig,
+    add_kwargs: dict,
+    cognify_kwargs: dict,
+    isolate_failures: bool,
+    add_runs: list[ReservedPipelineRun],
+    cognify_run: ReservedPipelineRun,
+) -> None:
+    """Add each declared repository, then build the ones stored in one pipeline run.
+
+    ``add_runs`` (one per spec, in order) and ``cognify_run`` are the runs
+    ``remember()`` reserved before it answered: each add and the build continue
+    theirs. A run that is never reached (a repository that failed before its add
+    ran, a build with nothing stored) is closed here as not started, so none is
+    left showing as in progress.
+
+    What ``codegraph_config={"treat_as_repository": True}`` runs (and so
+    ``content_type="code"``): ``add()`` stores each repository's manifest row,
+    then one ``cognify(data=...)`` builds exactly the rows those adds
+    returned, so the repositories of the call are extracted together and the
+    edges between them arrive with this run. With ``isolate_failures`` (a
+    background run, or ``raise_on_error=False``) a repository that cannot be
+    cloned or stored becomes an errored item naming it and the rest are still
+    built; a build that fails is one run, so it fails every repository in it.
+    Otherwise every spec is checked before the first add, so a caller mistake
+    (an entry that is neither a path nor a git URL, say) stores nothing, and the
+    first failure raises.
+
+    Each repository is one item of ``result.items``: ``kind``, ``source`` (its
+    credential-free URL or path), then ``id`` (the Data row, for
+    ``forget(data_id=...)``), ``path`` and ``pipeline_run_id`` as they become
+    known, and ``status="errored"`` / ``error`` when it failed. An item that
+    errored after its row was stored still carries the ``id``.
+    """
+    from cognee.api.v1.add import add
+    from cognee.api.v1.cognify import cognify
+    from cognee.modules.data.methods import get_dataset_data
+    from cognee.modules.integrations.sync_progress import report_sync_progress
+    from cognee.modules.pipelines.models.PipelineRunInfo import get_errored_run_info
+    from cognee.tasks.code_graph.cluster import code_repo_path
+    from cognee.tasks.code_graph.code_repo import (
+        check_declared_repositories,
+        is_code_repo_sourced,
+        split_repository_spec,
+    )
+    from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError, redact_repo_spec
+
+    if not isolate_failures:
+        check_declared_repositories(specs, branch=add_kwargs.get("branch"))
+
+    # A code-only add makes no LLM or embedding call, so it must not demand a key;
+    # with index_vectors the code facts are embedded, so the checks stay on.
+    code_only = codegraph_config.get("include_documents", True) is False
+    skip_connection_test = code_only and not codegraph_config.get("index_vectors", False)
+
+    def fail(item: dict, error: BaseException) -> None:
+        item["status"] = "errored"
+        item["error"] = str(error)
+
+    await report_sync_progress(
+        phase="processing", completed=0, total=len(specs), unit="repositories"
+    )
+    stored: list[dict] = []
+    data_ids: list = []
+    for position, spec in enumerate(specs, start=1):
+        # Redacted: a spec may carry a token in its userinfo, which must not reach
+        # results or logs. The item exists before the add, so a failure after the
+        # repository's row was stored still reports that row's id.
+        item: dict[str, Any] = {
+            "kind": CODE_REPOSITORY_ITEM_KIND,
+            "source": redact_repo_spec(split_repository_spec(spec)[0]),
+        }
+        result.items.append(item)
+        try:
+            added = await add(
+                data=spec,
+                dataset_name=dataset_name,
+                dataset_id=dataset_id,
+                skip_connection_test=skip_connection_test,
+                reserved_run=add_runs[position - 1],
+                **add_kwargs,
+            )
+            # With RAISE_INCREMENTAL_LOADING_ERRORS=false a failed ingest returns
+            # an errored run instead of raising.
+            errored = get_errored_run_info(added)
+            if errored is not None:
+                raise CodeRepositoryError(
+                    message="Could not store the code repository: "
+                    f"{errored.error_message or errored.error_class or 'ingestion failed'}"
+                )
+            added_ids = list(added.data_ids or [])
+            repository = next(
+                (
+                    row
+                    for row in await get_dataset_data(added.dataset_id, data_ids=added_ids)
+                    if is_code_repo_sourced(row)
+                ),
+                None,
+            )
+            if repository is None:
+                # cognify(data=[]) is refused, and no row means nothing to build.
+                raise CodeRepositoryError(message="The code repository was added but not stored.")
+            item["id"] = str(repository.id)
+            repo_path = code_repo_path(repository)
+            if repo_path is not None:
+                item["path"] = str(repo_path)
+            stored.append(item)
+            data_ids.extend(added_ids)
+        except Exception as error:
+            if not isolate_failures:
+                raise
+            # Specs can embed URL credentials: never log spec-derived values.
+            logger.exception("Code repository %d of %d could not be added", position, len(specs))
+            fail(item, error)
+            await fail_unstarted_runs([add_runs[position - 1]], error)
+        await report_sync_progress(
+            phase="processing",
+            completed=position,
+            total=len(specs),
+            unit="repositories",
+            counts={"failed": len(result.items) - len(stored)},
+        )
+
+    after_run_hook_error: AfterRunHookError | None = None
+    if stored:
+        try:
+            try:
+                run = await cognify(
+                    datasets=[dataset_id],
+                    data=data_ids,
+                    run_in_background=False,
+                    reserved_run=cognify_run,
+                    **cognify_kwargs,
+                )
+            except AfterRunHookError as error:
+                # The repositories are built; only the step after their run failed.
+                after_run_hook_error = error
+                run = error.run_info
+            run_info = next(iter(run.values()), None) if isinstance(run, dict) else run
+            if after_run_hook_error is not None:
+                result.after_run_error = getattr(run_info, "after_run_error", None) or str(
+                    after_run_hook_error
+                )
+            run_id = getattr(run_info, "pipeline_run_id", None)
+            if run_id is not None:
+                result.pipeline_run_id = str(run_id)
+                for item in stored:
+                    item["pipeline_run_id"] = str(run_id)
+        except Exception as error:
+            if not isolate_failures:
+                raise
+            logger.exception("The build of %d code repositories failed", len(stored))
+            for item in stored:
+                fail(item, error)
+            await fail_unstarted_runs([cognify_run], error)
+    else:
+        await fail_unstarted_runs(
+            [cognify_run],
+            CodeRepositoryError(message="No code repository was stored, so none was built."),
+        )
+
+    errored_items = [entry for entry in result.items if entry.get("status") == "errored"]
+    result.items_processed = len(result.items) - len(errored_items)
+    await report_sync_progress(
+        phase="processing",
+        completed=len(specs),
+        total=len(specs),
+        unit="repositories",
+        counts={"processed": result.items_processed, "failed": len(errored_items)},
+    )
+    if errored_items:
+        result.status = "errored"
+        result.error = "; ".join(f"{entry['source']}: {entry['error']}" for entry in errored_items)
+    else:
+        result.status = "completed"
+    result.elapsed_seconds = time.monotonic() - result._started_at
+    if after_run_hook_error is not None and not isolate_failures:
+        raise after_run_hook_error
 
 
 PRESORT_FOLDERS_ENV = "PRESORT_FOLDERS_ENABLED"
@@ -175,8 +536,17 @@ def _should_auto_presort(data, dataset_name, dataset_id, session_id, kwargs) -> 
     """
     if os.environ.get(PRESORT_FOLDERS_ENV, "false").strip().lower() not in ("true", "1", "yes"):
         return False
-    if session_id is not None or dataset_id is not None or kwargs.get("content_type"):
+    if (
+        session_id is not None
+        or dataset_id is not None
+        or kwargs.get("content_type")
+        # The caller has said how to read the input; presorting it into per-file
+        # items would undo that.
+        or kwargs.get("codegraph_config")
+    ):
         return False
+    if not local_file_paths_accepted():
+        return False  # a server path: add() decides it without a lookup
 
     from cognee.modules.data.constants import DEFAULT_DATASET_NAME
 
@@ -219,7 +589,11 @@ def _maybe_presort_report(data) -> "PresortReport | None":
 
     if looks_like_presort_report(data):
         return PresortReport.from_json(data) if isinstance(data, dict) else data
-    if isinstance(data, (str, Path)) and str(data).endswith(REPORT_FILE_SUFFIX):
+    if (
+        isinstance(data, (str, Path))
+        and str(data).endswith(REPORT_FILE_SUFFIX)
+        and local_file_paths_accepted()  # else a server path, decided by add() unread
+    ):
         from cognee.modules.presort.local_paths import resolve_presort_path
 
         candidate = resolve_presort_path(data)
@@ -267,16 +641,46 @@ def _data_to_text(data) -> str:
 _SESSION_PLACEHOLDER_PREFIXES = ("[UploadFile]", "[file:", "[BinaryIO", "[SpooledTemporaryFile")
 
 
-async def _add_to_session(session_id: str, data, user):
+async def _add_to_session(
+    session_id: str,
+    data,
+    user,
+    node_set: list[str] | None = None,
+    dataset_id: UUID | None = None,
+):
     """Add a Q&A entry to the session cache.
+
+    ``dataset_id`` is the session's dataset, resolved from its binding by
+    ``_resolve_entry_dataset`` exactly as for a typed entry. Before anything is
+    written the session is bound to it (an unbound session is bound here, so the
+    first plain-text write binds it, like any other write). The write then runs
+    inside that dataset's database context, so the entry's Q&A vector lands in
+    the dataset's vector store, where a search turn writes and reads it; written
+    outside the context it would land in the global store and never be found.
+    With backend access control on, entering the context takes a dataset queue
+    slot (``DATASET_QUEUE_MAX_CONCURRENT``) and provisions the dataset's
+    databases on first use, so a session write waits behind busy datasets like a
+    search turn does, and fails when those databases cannot be bound.
 
     Sessions store chat-shaped content (prompts, assistant answers,
     Q&A turns). File-upload data coerces to placeholder strings like
     ``[UploadFile]`` / ``[file: name]`` — those are useless in the
     session cache and pollute recall results, so they're skipped.
-    """
-    from cognee.infrastructure.session.get_session_manager import get_session_manager
 
+    ``node_set`` is the call-level ``remember(..., node_set=[...])``: it pins the
+    session's node set before the entry is written, exactly as the field on a
+    typed entry does, and raises ``SessionNodeSetConflictError`` when the
+    session already carries a different set. It is validated first, by the same
+    rule as the field, so an invalid value fails even when nothing is written.
+    """
+    from cognee.context_global_variables import set_database_global_context_variables
+    from cognee.infrastructure.session.get_session_manager import get_session_manager
+    from cognee.infrastructure.session.session_node_set import (
+        normalize_node_set,
+        pin_session_node_set,
+    )
+
+    node_set = normalize_node_set(node_set)
     sm = get_session_manager()
     if not sm.is_available:
         logger.warning("remember: session cache not available (enable CACHING=true)")
@@ -301,34 +705,60 @@ async def _add_to_session(session_id: str, data, user):
         )
         return
 
-    await sm.add_qa(
-        user_id=user_id,
-        session_id=session_id,
-        question="",
-        context="",
-        answer=text,
+    if dataset_id is not None:
+        await _bind_session_dataset(
+            session_id=session_id, user_id=user.id, dataset_id=dataset_id, was_bound=False
+        )
+
+    database_context = (
+        set_database_global_context_variables(dataset_id, user.id)
+        if dataset_id is not None
+        else nullcontext()
     )
-    logger.info("remember: added entry to session '%s'", session_id)
+    async with database_context:
+        # Built inside the context: the manager binds to the dataset it finds there.
+        sm = get_session_manager()
+        if node_set:
+            await pin_session_node_set(sm, user_id, session_id, node_set)
+
+        await sm.add_qa(
+            user_id=user_id,
+            session_id=session_id,
+            question="",
+            context="",
+            answer=text,
+        )
+        logger.info("remember: added entry to session '%s'", session_id)
 
 
-async def _rearm_session_improve_debounce(session_id: str, user) -> None:
-    """Refund the debounce window a lock-held bridge spent without persisting."""
-    from cognee.api.v1.remember.auto_improve_debounce import (
-        debounce_active,
-        rearm_auto_improve_debounce,
-    )
+def _entry_with_node_set(entry: "MemoryEntry", node_set) -> "MemoryEntry":
+    """Apply the call-level ``node_set`` kwarg to a typed entry.
 
-    if not debounce_active():
-        return
-    user_id = str(user.id) if user is not None and hasattr(user, "id") else None
-    if not user_id:
-        return
+    The field on the entry and the kwarg are two spellings of one thing, and
+    both go through ``normalize_node_set``: the kwarg fills an empty field,
+    agrees with an equal one, and is an error against a different one or on an
+    entry type that cannot carry a node set. An empty kwarg means "no node set"
+    and changes nothing. The filled entry is rebuilt through validation, never
+    copied around it, so the field's rule always runs.
+    """
+    from cognee.infrastructure.session.session_node_set import normalize_node_set
 
-    from cognee.infrastructure.session.get_session_manager import get_session_manager
-
-    sm = get_session_manager()
-    if sm.is_available:
-        await rearm_auto_improve_debounce(sm, user_id, session_id)
+    requested = normalize_node_set(node_set)
+    if not requested:
+        return entry
+    if not isinstance(entry, (QAEntry, TraceEntry)):
+        raise TypeError(
+            f"node_set is not supported for {type(entry).__name__}; only QAEntry and "
+            "TraceEntry carry a session node_set"
+        )
+    if not entry.node_set:
+        return type(entry).model_validate({**entry.model_dump(), "node_set": requested})
+    if entry.node_set != requested:
+        raise ValueError(
+            f"node_set given twice with different values: entry.node_set={entry.node_set}, "
+            f"node_set={requested}; pass one of them"
+        )
+    return entry
 
 
 async def _session_improve_due(session_id: str, user) -> bool:
@@ -375,6 +805,7 @@ async def _remember_entry(
     entry,
     *,
     dataset_name: str,
+    dataset_id: UUID | None = None,
     session_id: str | None,
     user,
     skill_improvement: dict[str, Any] | None = None,
@@ -391,6 +822,7 @@ async def _remember_entry(
         payload = await client.remember_entry(
             entry,
             dataset_name=dataset_name,
+            dataset_id=dataset_id,
             session_id=session_id,
             skill_improvement=skill_improvement,
         )
@@ -417,16 +849,100 @@ async def _remember_entry(
     return await _dispatch_session_entry(
         entry,
         dataset_name=dataset_name,
+        dataset_id=dataset_id,
         session_id=session_id,
         user=user,
         skill_improvement=skill_improvement,
     )
 
 
+def _dataset_uuid(dataset_id) -> UUID | None:
+    """``dataset_id`` as a UUID: RememberResult.dataset_id is a str; accept it back as
+    the UUID it names, so it compares equal to a session's binding."""
+    if dataset_id is None or isinstance(dataset_id, UUID):
+        return dataset_id
+    try:
+        return UUID(str(dataset_id))
+    except ValueError:
+        raise ValueError(f"dataset_id must be a dataset UUID, got {dataset_id!r}") from None
+
+
+async def _resolve_entry_dataset(
+    *, session_id: str, dataset_name: str, dataset_id: UUID | None, user
+) -> tuple[Any, "Dataset", bool]:
+    """Pick the writable dataset a typed entry in ``session_id`` targets.
+
+    The session's binding decides the target dataset; only an unbound session
+    addressed by name may create one. A bound or explicit id is checked only,
+    so a refused entry leaves no dataset behind. The flag is True when the
+    session was already bound, which is then always to the returned dataset.
+    """
+    from cognee.modules.session_lifecycle.metrics import get_session_row
+
+    row = await get_session_row(session_id=session_id, user_id=user.id)
+    bound_dataset_id = row.dataset_id if row is not None else None
+
+    if dataset_id is not None and bound_dataset_id not in (None, dataset_id):
+        raise ValueError(
+            f"Session {session_id!r} is bound to dataset {bound_dataset_id}, not {dataset_id}"
+        )
+
+    target_dataset_id = dataset_id or bound_dataset_id
+    if target_dataset_id is None:
+        user, datasets = await resolve_authorized_user_datasets(dataset_name, user)
+        return user, datasets[0], False
+
+    from cognee.modules.data.methods import get_authorized_dataset
+
+    # A missing dataset is refused exactly like a forbidden one, for an explicit
+    # id and for a session's binding alike: a caller who lost access must not
+    # learn from the answer whether the dataset still exists.
+    dataset = await get_authorized_dataset(user, target_dataset_id, "write")
+    # get_authorized_dataset raises for an id the user cannot write, never returns None.
+    assert dataset is not None
+
+    from cognee.modules.data.constants import DEFAULT_DATASET_NAME
+
+    # An explicit id takes precedence over the name and already matched the binding.
+    if (
+        dataset_id is None
+        and bound_dataset_id is not None
+        and dataset_name not in (DEFAULT_DATASET_NAME, dataset.name)
+    ):
+        raise ValueError(
+            f"Session {session_id!r} is bound to dataset {dataset.name!r}, not {dataset_name!r}"
+        )
+    return user, dataset, bound_dataset_id is not None
+
+
+async def _bind_session_dataset(
+    *, session_id: str, user_id: UUID, dataset_id: UUID, was_bound: bool
+) -> None:
+    """Bind ``session_id`` to ``dataset_id`` (or keep its binding) before a session write.
+
+    Every write bumps the session's activity; the atomic upsert binds an unbound
+    session and preserves an existing binding. For a session that was unbound,
+    the row is re-read: a concurrent writer may have bound it to another dataset
+    first, and this write's vectors would then land in a store the session never
+    reads.
+    """
+    from cognee.modules.session_lifecycle.metrics import (
+        ensure_and_touch_session,
+        get_session_row,
+    )
+
+    await ensure_and_touch_session(session_id=session_id, user_id=user_id, dataset_id=dataset_id)
+    if not was_bound:
+        row = await get_session_row(session_id=session_id, user_id=user_id)
+        if row is None or row.dataset_id != dataset_id:
+            raise ValueError("Session is already bound to another dataset or cannot be bound")
+
+
 async def _dispatch_session_entry(
     entry: "MemoryEntry",
     *,
     dataset_name: str,
+    dataset_id: UUID | None = None,
     session_id: str | None,
     user,
     skill_improvement: dict[str, Any] | None = None,
@@ -437,13 +953,41 @@ async def _dispatch_session_entry(
     graph-backed and may be recorded without a session_id. Returns a
     RememberResult with entry_id/entry_type fields populated so callers
     can chain writes.
+
+    A session is bound to one dataset by its first write (``remember`` or a
+    ``recall`` that records activity). Later entries target that dataset:
+    ``dataset_name`` only creates-or-resolves a dataset for a session that is
+    not bound yet. On a bound session an explicit ``dataset_id`` that disagrees
+    with the binding is rejected, and so is a ``dataset_name`` other than the
+    default when no ``dataset_id`` is given (an id takes precedence over the
+    name); the ``"main_dataset"`` default is accepted because it cannot be told
+    apart from no name at all.
     """
+    dataset_id = _dataset_uuid(dataset_id)
+
+    from cognee.modules.engine.operations.setup import setup
+
+    await setup()
+
+    if user is None:
+        from cognee.modules.users.methods import get_default_user
+
+        user = await get_default_user()
+
     if isinstance(entry, SkillRunEntry):
         from cognee.modules.tools.skill_runs import remember_skill_run_entry
+
+        if session_id:
+            # A run recorded in a session follows the session's dataset binding.
+            user, dataset, _ = await _resolve_entry_dataset(
+                session_id=session_id, dataset_name=dataset_name, dataset_id=dataset_id, user=user
+            )
+            dataset_id = dataset.id
 
         run, dataset = await remember_skill_run_entry(
             entry,
             dataset_name=dataset_name,
+            dataset_id=dataset_id,
             session_id=session_id,
             user=user,
         )
@@ -485,114 +1029,103 @@ async def _dispatch_session_entry(
         return result
 
     from cognee.infrastructure.session.get_session_manager import get_session_manager
-    from cognee.modules.engine.operations.setup import setup
 
     if not session_id:
         raise ValueError(
             f"session_id is required for typed memory entries (got {type(entry).__name__})"
         )
 
-    await setup()
-
-    if user is None:
-        from cognee.modules.users.methods import get_default_user
-
-        user = await get_default_user()
-
     user_id = str(user.id) if user and hasattr(user, "id") else None
     if not user_id:
         raise ValueError("Could not resolve user for session entry")
 
-    sm = get_session_manager()
-    if not sm.is_available:
+    if not get_session_manager().is_available:
         raise RuntimeError("Session cache unavailable — set CACHING=true to enable session memory")
 
-    # Resolve the dataset UUID for this session so the session_records
-    # row carries dataset_id — otherwise downstream permission filtering
-    # (e.g. the dashboard listing) can't match the session via granted
-    # dataset reads. We backfill via ensure_and_touch_session, which
-    # upserts the row and only sets dataset_id when currently null.
-    try:
-        from uuid import UUID as _UUID
-
-        from cognee.modules.data.methods.get_authorized_dataset import get_authorized_dataset
-        from cognee.modules.session_lifecycle.metrics import ensure_and_touch_session
-
-        resolved_dataset = None
-        try:
-            ds = await get_authorized_dataset(user, dataset_name, "write")
-            if ds is not None:
-                resolved_dataset = ds.id
-        except Exception:
-            # Fall through with None — we still create the session row.
-            logger.debug("Ignoring exception in _dispatch_session_entry", exc_info=True)
-            resolved_dataset = None
-
-        await ensure_and_touch_session(
-            session_id=session_id,
-            user_id=_UUID(user_id),
-            dataset_id=resolved_dataset,
-        )
-    except Exception as exc:
-        logger.debug("remember: pre-upsert session_record failed (%s)", exc, exc_info=True)
-
-    result = RememberResult(
-        status="session_stored",
-        dataset_name=dataset_name,
-        session_ids=[session_id],
+    # Resolve write access before caching any content.
+    user, dataset, was_bound = await _resolve_entry_dataset(
+        session_id=session_id, dataset_name=dataset_name, dataset_id=dataset_id, user=user
     )
-    result.elapsed_seconds = time.monotonic() - result._started_at
-    result.entry_type = entry.type
+    from cognee.context_global_variables import set_database_global_context_variables
 
-    if isinstance(entry, QAEntry):
-        qa_id = await sm.add_qa(
-            user_id=user_id,
-            session_id=session_id,
-            question=entry.question,
-            context=entry.context,
-            answer=entry.answer,
-            feedback_text=entry.feedback_text,
-            feedback_score=entry.feedback_score,
-            used_graph_element_ids=entry.used_graph_element_ids,
-        )
-        result.entry_id = qa_id
-        if qa_id is None:
-            result.status = "errored"
-            result.error = "SessionManager.add_qa returned None"
-        return result
+    await _bind_session_dataset(
+        session_id=session_id, user_id=user.id, dataset_id=dataset.id, was_bound=was_bound
+    )
 
-    if isinstance(entry, TraceEntry):
-        trace_id = await sm.add_agent_trace_step(
-            user_id=user_id,
-            session_id=session_id,
-            origin_function=entry.origin_function,
-            status=entry.status,
-            generate_feedback_with_llm=entry.generate_feedback_with_llm,
-            memory_query=entry.memory_query,
-            memory_context=entry.memory_context,
-            method_params=entry.method_params,
-            method_return_value=entry.method_return_value,
-            error_message=entry.error_message,
-        )
-        result.entry_id = trace_id
-        if trace_id is None:
-            result.status = "errored"
-            result.error = "SessionManager.add_agent_trace_step returned None"
-        return result
+    # The entry's vectors go to the dataset's vector store, where the search
+    # turns of this session write and read them.
+    async with set_database_global_context_variables(dataset.id, user.id):
+        # Built inside the context: the manager binds to the dataset it finds there.
+        sm = get_session_manager()
+        if isinstance(entry, (QAEntry, TraceEntry)) and entry.node_set:
+            from cognee.infrastructure.session.session_node_set import pin_session_node_set
 
-    if isinstance(entry, FeedbackEntry):
-        ok = await sm.add_feedback(
-            user_id=user_id,
-            session_id=session_id,
-            qa_id=entry.qa_id,
-            feedback_text=entry.feedback_text,
-            feedback_score=entry.feedback_score,
+            # Pins the session's node_set before anything is written, or raises
+            # SessionNodeSetConflictError (HTTP 409) when the session already carries a
+            # different set.
+            await pin_session_node_set(sm, user_id, session_id, entry.node_set)
+
+        result = RememberResult(
+            status="session_stored",
+            dataset_name=dataset.name,
+            dataset_id=str(dataset.id),
+            session_ids=[session_id],
         )
-        result.entry_id = entry.qa_id
-        if not ok:
-            result.status = "errored"
-            result.error = f"add_feedback: QA {entry.qa_id} not found in session {session_id}"
-        return result
+        result.elapsed_seconds = time.monotonic() - result._started_at
+        result.entry_type = entry.type
+
+        if isinstance(entry, QAEntry):
+            qa_id = await sm.add_qa(
+                user_id=user_id,
+                session_id=session_id,
+                question=entry.question,
+                context=entry.context,
+                answer=entry.answer,
+                feedback_text=entry.feedback_text,
+                feedback_score=entry.feedback_score,
+                used_graph_element_ids=entry.used_graph_element_ids,
+                time=entry.time,
+                prompt_time=entry.prompt_time,
+            )
+            result.entry_id = qa_id
+            if qa_id is None:
+                result.status = "errored"
+                result.error = "SessionManager.add_qa returned None"
+            return result
+
+        if isinstance(entry, TraceEntry):
+            trace_id = await sm.add_agent_trace_step(
+                user_id=user_id,
+                session_id=session_id,
+                origin_function=entry.origin_function,
+                status=entry.status,
+                generate_feedback_with_llm=entry.generate_feedback_with_llm,
+                memory_query=entry.memory_query,
+                memory_context=entry.memory_context,
+                method_params=entry.method_params,
+                method_return_value=entry.method_return_value,
+                error_message=entry.error_message,
+                time=entry.time,
+            )
+            result.entry_id = trace_id
+            if trace_id is None:
+                result.status = "errored"
+                result.error = "SessionManager.add_agent_trace_step returned None"
+            return result
+
+        if isinstance(entry, FeedbackEntry):
+            ok = await sm.add_feedback(
+                user_id=user_id,
+                session_id=session_id,
+                qa_id=entry.qa_id,
+                feedback_text=entry.feedback_text,
+                feedback_score=entry.feedback_score,
+            )
+            result.entry_id = entry.qa_id
+            if not ok:
+                result.status = "errored"
+                result.error = f"add_feedback: QA {entry.qa_id} not found in session {session_id}"
+            return result
 
     raise TypeError(f"Unsupported memory entry type: {type(entry).__name__}")
 
@@ -609,22 +1142,44 @@ class RememberResult:
         dataset_name: Target dataset.
         dataset_id: Dataset UUID (str) when available.
         session_id: Session ID (session-only mode).
-        pipeline_run_id: Pipeline run UUID (str) when available.
+        pipeline_run_id: Pipeline run UUID (str) when available. An add + cognify
+            remember sets it, to its cognify run, before any work starts, so a
+            background result carries it at once.
         error: Error message if the pipeline failed.
         elapsed_seconds: Wall-clock time from start to completion.
         content_hash: Content hash of the processed data (first item).
-        items_processed: Number of data items processed.
+        items_processed: Number of data items processed in this run. Dataset-wide
+            incremental cognify counts pending rows only; re-remembering fully
+            processed content returns 0.
         items: List of dicts with per-item info (name, content_hash,
-            token_count) for each data item in the pipeline run.
+            token_count) for each data item in the pipeline run. Already-completed
+            rows excluded by incremental cognify are absent; a no-op returns [].
         raw_result: The original cognify() return value (dict of
             dataset_id -> PipelineRunInfo) for advanced inspection.
         improve: The ``ImproveResult`` of the automatic ``improve()`` that
             followed the remember (``self_improvement=True``), one entry per
             stage with its status. ``None`` when no improve ran — because it
-            was turned off, debounced, or is still running in the background.
+            was turned off, debounced, declined by the host (see
+            ``improve_skipped``), or is still running in the background.
         improve_error: Why the automatic improve failed, when it did. The
             remember itself succeeded in that case: ``status`` stays
             ``"completed"`` / ``"session_stored"`` and only this field is set.
+        after_run_error: Why the step after the completed cognify run failed
+            (``AfterRunHookError``: the vector store compaction or the document
+            structure pass), when it did. The data is stored and cognified and the
+            automatic improve still runs. A blocking remember then raises the
+            error; with ``raise_on_error=False`` or in the background it is only
+            reported here and ``status`` stays ``"completed"``. The step runs
+            again on the dataset's next cognify.
+        improve_skipped: Why the automatic improve was not started, when the
+            host application's admission check declined it
+            (``cognee.modules.improve.register_auto_improve_admission``): a
+            short machine-readable reason such as ``"insufficient_credits"``.
+            The data was stored as usual and ``improve`` stays ``None``; a
+            later improve covers what this one would have. ``None`` otherwise.
+        receipt: The ``ImportReceipt`` of an Open Memory Protocol import
+            (``remember(OMPSource(...))``): one outcome per tombstone and
+            memory of the payload. ``None`` for every other call.
 
     Example::
 
@@ -673,6 +1228,11 @@ class RememberResult:
         # (A5). An improve failure never flips `status`; it lands here.
         self.improve: ImproveResult | None = None
         self.improve_error: str | None = None
+        # A failed step after the completed cognify; never flips `status` either.
+        self.after_run_error: str | None = None
+        # The reason a host admission check gave for not starting it at all.
+        self.improve_skipped: str | None = None
+        self.receipt: ImportReceipt | None = None
         self._task: asyncio.Task | None = None
         self._started_at: float = time.monotonic()
 
@@ -706,6 +1266,10 @@ class RememberResult:
             parts.append(f"improve={getattr(self.improve, 'status', None)!r}")
         if self.improve_error:
             parts.append(f"improve_error={self.improve_error!r}")
+        if self.after_run_error:
+            parts.append(f"after_run_error={self.after_run_error!r}")
+        if self.improve_skipped:
+            parts.append(f"improve_skipped={self.improve_skipped!r}")
         return f"RememberResult({', '.join(parts)})"
 
     def __str__(self):
@@ -738,10 +1302,15 @@ class RememberResult:
             d["improve"] = dump(mode="json") if callable(dump) else self.improve
         if self.improve_error:
             d["improve_error"] = self.improve_error
+        if self.after_run_error:
+            d["after_run_error"] = self.after_run_error
+        if self.improve_skipped:
+            d["improve_skipped"] = self.improve_skipped
         return d
 
     def _attach_improve_payload(self, payload: dict) -> None:
-        """Rebuild ``improve`` / ``improve_error`` from a server's JSON response."""
+        """Rebuild ``improve`` / ``improve_error`` / ``after_run_error`` / ``improve_skipped``
+        from a server's JSON."""
         if not isinstance(payload, dict):
             return
         improve_payload = payload.get("improve")
@@ -755,6 +1324,10 @@ class RememberResult:
                 self.improve = improve_payload  # type: ignore[assignment]
         if payload.get("improve_error"):
             self.improve_error = str(payload["improve_error"])
+        if payload.get("after_run_error"):
+            self.after_run_error = str(payload["after_run_error"])
+        if payload.get("improve_skipped"):
+            self.improve_skipped = str(payload["improve_skipped"])
 
     def __bool__(self):
         """True if status is completed or session_stored."""
@@ -811,7 +1384,8 @@ class RememberResult:
             self.dataset_name = run_dataset_name
 
         if hasattr(run_info, "status"):
-            self.status = "errored" if "Errored" in run_info.status else "completed"
+            self.status = "errored" if run_info.status == "PipelineRunErrored" else "completed"
+            self.after_run_error = getattr(run_info, "after_run_error", None)
             if hasattr(run_info, "pipeline_run_id"):
                 self.pipeline_run_id = str(run_info.pipeline_run_id)
         else:
@@ -846,15 +1420,11 @@ class RememberResult:
             ingestion_info = getattr(run_info, "data_ingestion_info", None)
             if ingestion_info and isinstance(ingestion_info, list):
                 processed = 0
-                for entry in ingestion_info:
-                    if not isinstance(entry, dict):
-                        continue
-                    status = getattr(entry.get("run_info"), "status", "")
-                    if "Errored" in status:
+                for status, entry_data_ids in iter_ingestion_entries(ingestion_info):
+                    if status == "PipelineRunErrored":
                         continue
                     processed += 1
-                    if entry.get("data_id") is not None:
-                        self.items.append({"id": str(entry["data_id"])})
+                    self.items.extend({"id": str(data_id)} for data_id in entry_data_ids)
                 self.items_processed = processed
 
     def _fail(self, exc: BaseException):
@@ -866,10 +1436,10 @@ class RememberResult:
 
 async def remember(
     data: Union[
-        BinaryIO,
-        list[BinaryIO],
         str,
         list[str],
+        UploadFile,
+        list[UploadFile],
         DataItem,
         list[DataItem],
         "MemoryEntry",
@@ -891,48 +1461,82 @@ async def remember(
     raise_on_error: bool = True,
     **kwargs: Unpack[RememberKwargs],
 ) -> Union["RememberResult", "DryRunEstimate", "PresortReport", dict]:
-    """Store data in memory.
+    """Store data in memory with one call; ``recall()`` is the matching read side.
 
-    Two modes depending on whether ``session_id`` is provided:
+    ``remember()`` is the primary write entrypoint. It combines the low-level
+    steps a caller would otherwise sequence by hand, so one call leaves the data
+    searchable. It picks one of two modes depending on whether ``session_id`` is
+    provided:
 
-    **Without session_id (permanent memory):** Runs ``add()`` +
-    ``cognify()`` to ingest data and build the knowledge graph.
+    **Without session_id (permanent memory):** runs ``add()`` (loading,
+    storage, dataset creation and permission checks), then ``cognify()``
+    (chunking, graph extraction, embedding), then ``improve()`` when
+    ``self_improvement`` is True (the default). The result is a knowledge
+    graph and vector index that ``recall()`` / ``search()`` can query. The
+    target is exactly one dataset, created on first use. To cognify several
+    datasets at once, or to rebuild memory over data that is already
+    stored, call ``cognify()`` directly.
 
-    Because the graph is built through ``cognify()``, the cognify feature
-    flags apply here too. Notably, setting ``CONTRADICTION_DETECTION=true``
-    makes every ``remember()`` call check the facts it just stored against
-    the ones already in the graph and record each conflict as a
-    ``contradicts`` edge (see ``CognifyConfig``). Off by default.
+    **With session_id (session memory):** stores the text as a turn in the
+    session cache, for conversational or agent memory that should be
+    available right away without waiting for graph extraction. The session
+    is bound to one dataset by its first write, so later writes and the
+    session's searches use that dataset's stores. When ``self_improvement``
+    is True, ``improve()`` then bridges the session into the permanent
+    graph in the background. The call returns immediately; await the
+    result to wait for that bridge. ``IMPROVE_DEBOUNCE_ENTRIES`` /
+    ``IMPROVE_DEBOUNCE_SECONDS`` hold the bridge back until enough new
+    entries or enough time has accumulated. Session memory needs the
+    session cache (``CACHING=true``): without it, plain text is skipped
+    with a logged warning and typed session entries raise ``RuntimeError``.
 
-    **With session_id (session memory):** Stores the data in the
-    session cache for fast retrieval. When ``self_improvement`` is
-    True (default), also bridges the session data into the permanent
-    graph in the background via ``improve()``. The call returns
-    immediately — await the result to wait for the background sync.
-    ``IMPROVE_DEBOUNCE_ENTRIES`` / ``IMPROVE_DEBOUNCE_SECONDS`` hold that
-    bridge back until enough new entries or enough time accumulated, and
     ``IMPROVE_AUTO_ENABLED=false`` turns automatic improves off in both
     modes (see ``ImproveConfig``).
 
+    Other inputs take dedicated routes from the same entrypoint: typed
+    ``MemoryEntry`` objects (Q&A turns, agent trace steps, feedback, skill
+    runs) are written straight to the session or graph without add/cognify;
+    a ``MemorySource`` imports records from another memory system; a
+    ``PresortReport`` ingests its proposed dataset groups;
+    ``content_type="skills"`` builds skill nodes.
+    While ``cognee.serve(url=...)`` is active, typed entries and ordinary
+    remember calls are sent to that instance; ``MemorySource`` imports and
+    dry runs raise ``ValueError`` instead. Options the remote request would
+    drop (``extractor``, ``summary_method``, ``branch``,
+    ``early_chunk_indexing``, ``session_ids``) raise ``ValueError`` too.
+
     Args:
-        data: The data to store (text, file paths, binary streams, etc.).
+        data: The data to store: text, file paths, URLs, ``DataItem``s, typed memory
+            entries, or FastAPI ``UploadFile`` objects as ``POST /api/v1/remember`` hands
+            them in. Plain open file objects (``open(path, "rb")``, ``BytesIO``) are
+            not accepted: pass the file's path instead.
         dataset_name: Target dataset. Defaults to ``"main_dataset"``.
         dataset_id: UUID of an existing dataset to target directly. Takes
-            precedence over ``dataset_name``. Not supported for
-            ``MemorySource`` imports or typed ``MemoryEntry`` payloads,
-            which are dataset-name based.
-        session_id: Optional session ID. When set, stores data in the
-            session cache instead of the permanent graph.
-        chunk_size: Max tokens per chunk. Auto-calculated when *None*.
-        chunker: Text chunking strategy. Defaults to *TextChunker*.
+            precedence over ``dataset_name``. Typed ``MemoryEntry`` payloads
+            accept it too and require it for shared datasets; write access is
+            checked before anything is cached, and the session is bound to
+            that dataset. Not supported for ``MemorySource`` imports, which are
+            dataset-name based.
+        session_id: Optional session ID. When set to a non-blank id, stores data in
+            the session cache instead of the permanent graph. An empty or blank value
+            means no session, the same as ``None``; surrounding spaces are removed. A
+            value that is not a string raises ``CogneeValidationError``.
+        chunk_size: Max tokens per chunk. *None* uses DEFAULT_CHUNK_SIZE when it is
+            set, else 2048, or less where the models take less.
+        chunker: Text chunking strategy. None uses the chunker DEFAULT_CHUNKER
+                 names (TextChunker when unset).
         custom_prompt: Custom prompt for entity extraction.
-        run_in_background: If *True*, run as a background task.
+        run_in_background: If *True*, run as a background task. The add and the cognify
+            run are recorded as started before this call answers, so the dataset's
+            status shows them in progress at once and ``pipeline_run_id`` is set.
         self_improvement: If *True* (default), automatically runs
-            ``improve()`` after cognify to enrich the graph with
-            triplet embeddings and indexing. The outcome lands on
+            ``improve()`` after cognify to enrich the graph. The outcome lands on
             ``RememberResult.improve`` / ``.improve_error``; a failed
             improve never marks the remember itself as errored.
-            ``IMPROVE_AUTO_ENABLED=false`` overrides this to off.
+            ``IMPROVE_AUTO_ENABLED=false`` overrides this to off, and a
+            host admission check can decline a single run before it starts
+            (``cognee.modules.improve.register_auto_improve_admission``;
+            the reason lands on ``RememberResult.improve_skipped``).
         session_ids: Session IDs handed to that ``improve()`` call so
             their Q&A, agent traces and distilled lessons are bridged
             into the permanent graph in the same run. Only used when
@@ -965,29 +1569,66 @@ async def remember(
             deterministic scan runs, ``use_llm`` is downgraded, and apply
             stages files with ``add()`` only — each raised as a warning.
         content_type: Set to ``"skills"`` to explicitly ingest SKILL.md
-            files as dataset-scoped Skill nodes, or ``"code"`` to index a
-            code repository (local path or remote git URL, or a list of
-            them) as an architectural code graph via the enola-backed
-            pipeline. ``remember()`` does not auto-detect skill paths or
-            repositories. ``run_in_background=True`` is honored for code:
-            the call returns a ``running`` result with the dataset_id while
-            cloning and graph extraction continue server-side — poll the
-            dataset status for ``code_graph_pipeline`` or await the result.
-            Each repository is stored as one Data row in the dataset; its
-            ``id`` is on the repository's result item once its run has
-            finished (a background result's ``items`` fill in as its
-            repositories run), for ``forget(data_id=...)``. An item that errored after
-            its row was stored still carries the ``id``.
+            files as dataset-scoped Skill nodes; ``remember()`` does not
+            auto-detect skill paths. ``"code"`` is deprecated: it is a spelling
+            of ``codegraph_config={"treat_as_repository": True,
+            "include_documents": False}`` (its ``index_vectors=`` and
+            ``repo_credentials=`` keywords are keys of that dict), raises a
+            ``FutureWarning`` naming it, and behaves the same.
+        codegraph_config: Options for the code repositories of this call (see
+            ``CodeGraphConfig``), handed to both ``add()`` and ``cognify()``.
+            ``index_vectors`` also embeds the code facts, ``repo_credentials``
+            clones private repository URLs, and ``include_documents=False``
+            indexes the code graph only, leaving the README and docs out.
+            ``treat_as_repository=True`` takes ``data`` as a repository path or
+            git URL (or a list of them), also where ``add()`` detects none: an
+            ssh remote, a Bitbucket or self-hosted forge URL without ``.git``,
+            a source tree with no build manifest. Each such repository is then
+            added on its own and the ones stored are built together in one
+            pipeline run, which links them to each other. With
+            ``run_in_background=True`` or ``raise_on_error=False`` one that
+            cannot be cloned or stored is reported on its result item and the
+            rest are still built; a build that fails is reported on every
+            repository in it. Each is one Data row and one result item
+            (``kind="code_repository"``, ``source``, and its ``id`` for
+            ``forget(data_id=...)`` once stored, also when it then errored); a
+            background result's ``items`` fill in as its repositories run.
+            Without their documents the run needs no LLM key and no automatic
+            ``improve()`` follows. Not supported with ``session_id``,
+            ``content_type``, ``dry_run`` or typed entries. While connected to a
+            remote instance the options are sent to it, and declared
+            repositories travel as specs the server clones or reads itself.
         skill_improvement: Internal skill-improvement control dict used with
             ``SkillRunEntry`` or ``content_type="skills"``. ``apply=True``
             requires an existing ``proposal_id``.
-        **kwargs: Additional options -- see ``RememberKwargs``.
+        raise_on_error: If *True* (default), a blocking permanent remember raises
+            when the cognify run fails, and when the step after a completed run
+            fails (``AfterRunHookError``, raised only after the automatic
+            improve has run). If *False*, the failure is reported on the result
+            (``status="errored"`` / ``after_run_error``) instead. With *False*, a
+            call that declares its repositories (``codegraph_config``
+            ``treat_as_repository``) records a repository that could not be
+            added on its result item and builds the rest. Background runs
+            always report failures on the result.
+        **kwargs: Additional options -- see ``RememberKwargs``. On the
+            add+cognify path each option is forwarded to ``add()``,
+            ``cognify()``, or both, and an option outside that routing raises
+            ``TypeError``. ``branch`` (without ``content_type``) clones that branch
+            of a repository URL; see ``add()``.
 
     Returns:
-        RememberResult or DryRunEstimate: A promise-like object for normal
-        runs, or a token/cost estimate when ``dry_run=True``. Print it for a
-        summary, await it to block until background processing finishes, or
-        inspect ``.status``, ``.dataset_name``, ``.elapsed_seconds``, etc.
+        RememberResult, DryRunEstimate, PresortReport, or dict: a promise-like
+        ``RememberResult`` for normal runs; a token/cost estimate when
+        ``dry_run=True``; a ``PresortReport`` when ``dry_run="presort"``; and
+        ``{dataset_name: RememberResult}`` when a presort report is applied.
+        Print a ``RememberResult`` for a summary, await it to block until
+        background processing finishes, or inspect ``.status``,
+        ``.dataset_id``, ``.items`` (ids of this run's items, usable with
+        ``forget(data_id=...)``), ``.improve``, etc. Dataset-wide incremental
+        processing omits already-completed content: re-remembering it can return
+        ``items == []`` and ``items_processed == 0`` on a successful run. Retain
+        earlier item ids or query the dataset when addressing existing content.
+        Background start payloads and progress totals also cover pending rows only.
 
     Example::
 
@@ -1005,7 +1646,29 @@ async def remember(
         result.raw_result    # {dataset_id: PipelineRunInfo}
     """
     from cognee import __version__ as cognee_version
+    from cognee.api.v1.cognify.cognify import drop_deprecated_temporal_cognify
+    from cognee.shared.graph_model_utils import resolve_graph_model
     from cognee.shared.utils import send_telemetry
+
+    # Before any branch reads it: a blank session id is no session.
+    session_id = normalize_session_id(session_id)
+    drop_deprecated_temporal_cognify(kwargs)
+    if kwargs.get("content_type") == "code":
+        warnings.warn(CODE_CONTENT_TYPE_DEPRECATION_MESSAGE, FutureWarning, stacklevel=2)
+    if kwargs.get("codegraph_config") is not None and (
+        dry_run or isinstance(data, (MemorySource, *MEMORY_ENTRY_TYPES))
+    ):
+        # None of these reaches add() and cognify(), the only readers of the options.
+        raise ValueError(
+            "codegraph_config is supported only for permanent ingestion: not with dry_run, "
+            "memory entries or MemorySource imports."
+        )
+    # A graph_model schema is checked here, before add() stores anything: in background
+    # mode add() and cognify() run after this call returns. cognify() still receives the
+    # caller's graph_model as given and builds its own class from it. A typed MemoryEntry
+    # never reaches cognify(), so its graph_model is not read and not checked.
+    if not isinstance(data, MEMORY_ENTRY_TYPES):
+        graph_model_class = resolve_graph_model(kwargs.get("graph_model"))
 
     # Migration dispatch: a MemorySource streams COGX records from an external
     # memory system (Mem0, Zep/Graphiti, Letta, a COGX archive, ...). The
@@ -1073,13 +1736,12 @@ async def remember(
     if isinstance(data, MEMORY_ENTRY_TYPES):
         if dry_run:
             raise ValueError("dry_run is supported for add+cognify remember inputs only.")
-        if dataset_id is not None:
-            raise ValueError(
-                "dataset_id is not supported for typed memory entries; use dataset_name."
-            )
+        if kwargs.get("node_set") is not None:
+            data = _entry_with_node_set(data, kwargs["node_set"])
         return await _remember_entry(
             data,
             dataset_name=dataset_name,
+            dataset_id=dataset_id,
             session_id=session_id,
             user=kwargs.get("user"),
             skill_improvement=kwargs.get("skill_improvement"),
@@ -1159,6 +1821,8 @@ async def remember(
                 "dry_run='presort' scans the local filesystem and is not supported while "
                 "connected to a remote Cognee instance. Call cognee.disconnect() first."
             )
+        # A presort scans a server folder: the same gate as any server path.
+        require_server_path_access()
 
         from cognee.modules.presort import run_presort
 
@@ -1225,6 +1889,7 @@ async def remember(
             GLINER_DEMO_EXTRACTOR,
             get_cognify_config,
             resolve_extractor,
+            resolve_summary_method,
         )
 
         if (
@@ -1245,20 +1910,30 @@ async def remember(
             )
 
         from cognee.infrastructure.llm import resolve_chunk_size
-        from cognee.modules.chunking.TextChunker import TextChunker
+        from cognee.modules.chunking.chunker_registry import resolve_chunker
         from cognee.modules.cognify.estimator import estimate_remember_dry_run
-        from cognee.shared.data_models import KnowledgeGraph
 
         return await estimate_remember_dry_run(
             data,
-            chunker=chunker or TextChunker,
+            chunker=resolve_chunker(chunker),
             chunk_size=await resolve_chunk_size(chunk_size),
-            graph_model=kwargs.get("graph_model") or KnowledgeGraph,
+            graph_model=graph_model_class,
             custom_prompt=custom_prompt,
+            summary_method=resolve_summary_method(
+                kwargs.get("summary_method"), get_cognify_config()
+            ),
         )
 
     if session_id is not None and kwargs.get("extractor") is not None:
         raise ValueError("extractor is not supported when session_id is provided.")
+    if session_id is not None and kwargs.get("summary_method") is not None:
+        raise ValueError("summary_method is not supported when session_id is provided.")
+    if session_id is not None and kwargs.get("branch") is not None:
+        # The session path never calls add(), so the branch would be dropped silently.
+        raise ValueError("branch is not supported when session_id is provided.")
+    if session_id is not None and kwargs.get("data_item_executor") is not None:
+        # The session path runs no pipeline over data items.
+        raise ValueError("data_item_executor is not supported when session_id is provided.")
 
     data_size = _estimate_data_size(data)
     item_count = len(data) if isinstance(data, list) else 1
@@ -1365,6 +2040,10 @@ async def _remember_inner(
 ) -> "RememberResult":
     from cognee.api.v1.serve.state import get_remote_client
 
+    # Before any config or database access: a mistyped option fails here, not
+    # after add() stored the data.
+    codegraph_config = validate_codegraph_config(kwargs.pop("codegraph_config", None))
+
     client = get_remote_client()
     if client is not None:
         if kwargs.get("extractor") is not None:
@@ -1374,6 +2053,32 @@ async def _remember_inner(
                 "extractor is not supported while connected to a remote Cognee "
                 "instance. Call cognee.disconnect() to choose the extractor locally."
             )
+        if kwargs.get("summary_method") is not None:
+            # Same as extractor: client.remember() would drop it.
+            raise ValueError(
+                "summary_method is not supported while connected to a remote Cognee "
+                "instance. Call cognee.disconnect() to choose the summary method locally."
+            )
+        if kwargs.get("branch") is not None:
+            # Same as extractor: client.remember() would drop it.
+            raise ValueError(
+                "branch is not supported while connected to a remote Cognee instance. "
+                "Call cognee.disconnect() to clone the branch locally."
+            )
+        if kwargs.get("early_chunk_indexing") is not None:
+            # Same as extractor: the remote runs its own setting, and
+            # client.remember() would drop this one, as cognify() refuses it.
+            raise ValueError(
+                "early_chunk_indexing is not supported while connected to a remote Cognee "
+                "instance. Call cognee.disconnect() to choose it locally."
+            )
+        if kwargs.get("data_item_executor") is not None:
+            # Same as extractor: an executor is an object of this process, and
+            # client.remember() would drop it.
+            raise ValueError(
+                "data_item_executor is not supported while connected to a remote Cognee "
+                "instance. Call cognee.disconnect() to run the pipeline locally."
+            )
         if session_ids:
             # Same discipline as extractor: POST /remember carries no
             # session_ids field, so forwarding would silently drop them.
@@ -1382,6 +2087,14 @@ async def _remember_inner(
                 "instance. Call cognee.disconnect(), or call improve() with the "
                 "session ids after the remote remember finishes."
             )
+        if kwargs.get("content_type") == "code" and kwargs.get("repo_credentials") is not None:
+            # content_type "code" goes as itself, but client.remember() sends no
+            # repo_credentials field: the token rides in codegraph_config, where
+            # the server reads it, checked against the config as it is locally.
+            token = _code_content_type_config(
+                codegraph_config, None, kwargs.pop("repo_credentials")
+            )["repo_credentials"]
+            codegraph_config = {**codegraph_config, "repo_credentials": token}
         span.set_attribute(COGNEE_OPERATION_MODE, "cloud")
         return await client.remember(
             data,
@@ -1392,6 +2105,14 @@ async def _remember_inner(
             custom_prompt=custom_prompt,
             run_in_background=run_in_background,
             self_improvement=self_improvement,
+            # Only what the remote would do differently: the client refuses a
+            # server that predates the field, which a config restating the
+            # defaults must not trip. content_type "code" goes as itself and is
+            # read as its config there.
+            codegraph_config={
+                **add_codegraph_options(codegraph_config),
+                **cognify_codegraph_options(codegraph_config),
+            },
             **kwargs,
         )
 
@@ -1404,29 +2125,67 @@ async def _remember_inner(
         default_pipeline_needs_llm,
         get_cognify_config,
         resolve_extractor,
+        resolve_summary_method,
     )
     from cognee.modules.preflight import validate_provider_config
 
     if kwargs.get("content_type") == "code":
-        # The code route runs enola only: no LLM and no graph extractor, so it
-        # must not resolve one. Keyless installs without gliner2 would otherwise
-        # fail the extractor gate for a pipeline that never uses it.
+        # A deprecated spelling of codegraph_config (SDK-793): the call takes the
+        # path of a caller that passed the config itself.
+        if session_id is not None:
+            raise ValueError(
+                "session_id is not applicable to content_type='code'; code graphs are "
+                "stored in the permanent graph, not a session cache."
+            )
+        if kwargs.get("branch") is not None:
+            # Kept refused for the deprecated spelling; codegraph_config takes a branch.
+            raise ValueError(
+                "branch is supported only without content_type: pass the repository URL "
+                "to remember() directly."
+            )
+        kwargs.pop("content_type")
+        codegraph_config = _code_content_type_config(
+            codegraph_config,
+            kwargs.pop("index_vectors", None),
+            kwargs.pop("repo_credentials", None),
+        )
+    if codegraph_config and (session_id or kwargs.get("content_type")):
+        # Only add() and cognify() read it: the session cache and the skills
+        # route would drop it silently.
+        raise ValueError(
+            "codegraph_config is supported only for permanent ingestion, not with "
+            "session_id or content_type."
+        )
+    declared_repositories = bool(codegraph_config.get("treat_as_repository"))
+    code_only = declared_repositories and codegraph_config.get("include_documents") is False
+
+    if code_only:
+        # Declared repositories without their documents run enola only: no LLM and
+        # no graph extractor, so none is resolved. Keyless installs without gliner2
+        # would otherwise fail the extractor gate for a pipeline that never uses it.
         validate_provider_config(needs_llm=False)
     else:
         cognify_config = get_cognify_config()
+        # Like the extractor below, a misspelled summary_method raises before
+        # add() stores anything, not in cognify() after it.
+        resolve_summary_method(kwargs.get("summary_method"), cognify_config)
         validate_provider_config(
             needs_llm=default_pipeline_needs_llm(
-                resolve_extractor(kwargs.get("extractor"), cognify_config), cognify_config
+                resolve_extractor(kwargs.get("extractor"), cognify_config)
             )
         )
 
     # Run vector migrations lazily on the first local SDK call.
     # This ensures stale LanceDB schemas are migrated before any
     # writes, even when the API server was never started. Scoped to the
-    # dataset this call targets (dataset_id override, else dataset_name).
+    # dataset this call targets (dataset_id override, else dataset_name). A
+    # plain session write targets the session's bound dataset, known only once
+    # the binding is resolved, so it takes the gate there instead.
     from cognee.modules.migrations.startup import run_migrations_and_block
 
-    await run_migrations_and_block(dataset_id or dataset_name, kwargs.get("user"))
+    session_write = bool(session_id) and not kwargs.get("content_type")
+    if not session_write:
+        await run_migrations_and_block(dataset_id or dataset_name, kwargs.get("user"))
 
     # Normalize "" to None — HTML forms and Swagger UI submit untouched
     # optional fields as empty strings.
@@ -1437,11 +2196,8 @@ async def _remember_inner(
     # normal remember), so they must be consumed here regardless of content_type.
     skills_text = kwargs.pop("skills_text", None)
     skill_name = kwargs.pop("skill_name", None)
-    # code-only kwargs, consumed here for the same reason as the skills ones.
+    # content_type="code" consumed its own above; anywhere else they are refused.
     index_vectors = kwargs.pop("index_vectors", None)
-    # Out-of-band auth token for private https remotes (e.g. a GitHub App
-    # installation token). Kept out of the repo URLs so no secret ever rides
-    # a loggable string — see resolve_repo_source.
     repo_credentials = kwargs.pop("repo_credentials", None)
 
     def _requested_node_set(default: str) -> str:
@@ -1452,191 +2208,65 @@ async def _remember_inner(
             return requested_node_set[0]
         return default
 
-    if content_type not in (None, "skills", "code"):
+    if content_type not in (None, "skills"):
         raise ValueError("Unsupported remember content_type. Supported values: 'skills', 'code'.")
     if skill_improvement is not None and content_type != "skills":
         raise ValueError(
             "skill_improvement is supported only for SkillRunEntry or content_type='skills'."
         )
-    if index_vectors is not None and content_type != "code":
-        raise ValueError("index_vectors is supported only for content_type='code'.")
-    if repo_credentials is not None and content_type != "code":
-        raise ValueError("repo_credentials is supported only for content_type='code'.")
-    if content_type == "code" and session_id is not None:
+    if index_vectors is not None:
         raise ValueError(
-            "session_id is not applicable to content_type='code'; code graphs are "
-            "stored in the permanent graph, not a session cache."
+            "index_vectors is supported only for content_type='code'; pass "
+            "codegraph_config={'index_vectors': ...} instead."
         )
-
-    if content_type == "code":
-        from pathlib import Path as _Path
-
-        from cognee import __version__ as cognee_version
-        from cognee.infrastructure.locks.dataset_lock import dataset_lock
-        from cognee.modules.data.methods import mark_data_processed
-        from cognee.modules.run_custom_pipeline import run_custom_pipeline
-        from cognee.shared.utils import send_telemetry
-        from cognee.tasks.code_graph import get_code_graph_tasks
-        from cognee.tasks.code_graph.code_repo import add_code_repository
-        from cognee.tasks.code_graph.resolve_repo import (
-            is_remote_repo,
-            redact_repo_spec,
-            resolve_repo_source,
+    if repo_credentials is not None:
+        raise ValueError(
+            "repo_credentials is supported only for content_type='code'; pass "
+            "codegraph_config={'repo_credentials': ...} instead."
         )
+    if kwargs.get("branch") is not None and content_type is not None:
+        # Only the add() route reads it, so a content_type call would drop it silently.
+        raise ValueError(
+            "branch is supported only without content_type: pass the repository URL "
+            "to remember() directly."
+        )
+    if declared_repositories:
+        from cognee.tasks.code_graph.code_repo import (
+            require_access_for_declared_repositories,
+            split_repository_spec,
+        )
+        from cognee.tasks.code_graph.resolve_repo import is_remote_repo
 
+        # Each spec plain, or in a DataItem carrying the label, external_metadata
+        # and node_set for that repository.
         repo_specs = data if isinstance(data, list) else [data]
-        if not repo_specs or not all(isinstance(spec, (str, _Path)) for spec in repo_specs):
+        bare_specs = [split_repository_spec(spec)[0] for spec in repo_specs]
+        if not bare_specs or not all(isinstance(spec, (str, Path)) for spec in bare_specs):
             raise ValueError(
-                "content_type='code' expects a repository path or git URL "
-                "(or a list of them) as data."
+                "codegraph_config treat_as_repository (content_type='code') expects a "
+                "repository path or git URL (or a list of them, each plain or in a "
+                "DataItem) as data."
             )
 
-        send_telemetry(
-            "cognee.remember.code_graph",
-            kwargs.get("user", "sdk"),
-            additional_properties={
-                "dataset_name": dataset_name,
-                "repository_count": len(repo_specs),
-                "index_vectors": bool(index_vectors),
-                "run_in_background": run_in_background,
-                "cognee_version": cognee_version,
-            },
-        )
+        # Before the dataset is resolved below, so a refused local path creates none.
+        require_access_for_declared_repositories(bare_specs)
 
-        result = RememberResult(
-            status="completed",
-            dataset_name=dataset_name,
-            dataset_id=str(dataset_id) if dataset_id else None,
-            session_ids=None,
-        )
-        result.items = []
-
-        # Resolve (creating if needed) the dataset before any repo runs: every
-        # repository becomes a Data row in it, pinned to (user, dataset, repo),
-        # the response carries the dataset_id callers poll via
-        # GET /v1/datasets/status, and authorization errors surface here
-        # instead of mid-batch or inside the background task.
-        user, authorized_datasets = await resolve_authorized_user_datasets(
-            dataset_id or dataset_name, kwargs.get("user")
-        )
-        dataset = authorized_datasets[0]
-        result.dataset_id = str(dataset.id)
-        result.dataset_name = dataset.name
-
-        def _apply_code_run_info(item: dict, pipeline_result) -> None:
-            # Blocking run_custom_pipeline returns {dataset_id: PipelineRunInfo};
-            # lift the identifiers onto the result so callers can poll
-            # GET /v1/datasets/status?pipeline=code_graph_pipeline, and surface
-            # an errored run as an errored result instead of a false success.
-            if not isinstance(pipeline_result, dict) or not pipeline_result:
-                return
-            ds_id, run_info = next(iter(pipeline_result.items()))
-            result.dataset_id = str(ds_id)
-            run_dataset_name = getattr(run_info, "dataset_name", None)
-            if run_dataset_name:
-                result.dataset_name = run_dataset_name
-            run_id = getattr(run_info, "pipeline_run_id", None)
-            if run_id is not None:
-                item["pipeline_run_id"] = str(run_id)
-                result.pipeline_run_id = str(run_id)
-            if "Errored" in getattr(run_info, "status", ""):
-                item["status"] = "errored"
-                item["error"] = (
-                    getattr(run_info, "error_message", None) or "code_graph_pipeline errored"
-                )
-
-        async def _run_one_repo(spec, item: dict) -> None:
-            repo_path = await resolve_repo_source(spec, credentials=repo_credentials)
-            item["path"] = str(repo_path)
-            # The Data row's stamps are read-modify-written as a whole: holding
-            # the dataset lock from the row write to the final stamp keeps a
-            # concurrent add()/cognify() of the dataset from overwriting them.
-            # The lock is re-entrant, so add() and the pipeline run inside it.
-            async with dataset_lock(dataset.id):
-                # The default (graph-only) pipeline performs no LLM or embedding
-                # calls, so it must not demand an API key on first run. With
-                # index_vectors=True embeddings are used, so the checks stay on.
-                skip_connection_test = not bool(index_vectors)
-                # One Data row per repository gives the caller a data_id for
-                # forget() and lists the repo on the dataset. Running the pipeline
-                # over that row lets the graph writes record it as their owner, so
-                # forget(data_id=...) removes the nodes this row wrote. Code node
-                # ids are keyed on the repository name (its directory basename), so
-                # two rows whose repos share a name share nodes, and only the first
-                # writer owns the unchanged ones.
-                data = await add_code_repository(
-                    repo_path,
-                    user=user,
-                    dataset=dataset,
-                    source_url=item["source"] if is_remote_repo(spec) else None,
-                    skip_connection_test=skip_connection_test,
-                )
-                item["id"] = str(data.id)
-                pipeline_result = await run_custom_pipeline(
-                    tasks=get_code_graph_tasks(str(repo_path), index_vectors=bool(index_vectors)),
-                    data=[data],
-                    dataset=dataset.id,
-                    user=user,
-                    pipeline_name="code_graph_pipeline",
-                    skip_connection_test=skip_connection_test,
-                )
-                _apply_code_run_info(item, pipeline_result)
-                if item.get("status") != "errored":
-                    # The row's graph is built, exactly as the cognify CODE_REPO
-                    # route would build it: stamp cognify completion so a later
-                    # cognify() of the dataset does not rerun enola for it, and the
-                    # code graph pipeline's own slot for per-item status.
-                    await mark_data_processed(
-                        data.id,
-                        dataset.id,
-                        pipeline_names=("cognify_pipeline", "code_graph_pipeline"),
-                    )
-
-        async def _run_repos(isolate_failures: bool) -> None:
-            for position, spec in enumerate(repo_specs, start=1):
-                # redact: connector-supplied URLs may carry a token in the
-                # userinfo, which must not surface in results or logs. The
-                # item exists before the run so a failure after the repo's
-                # Data row was written still reports that row's id.
-                item = {"kind": "code_repository", "source": redact_repo_spec(spec)}
-                result.items.append(item)
-                try:
-                    await _run_one_repo(spec, item)
-                except Exception as exc:
-                    if not isolate_failures:
-                        raise
-                    # Isolating (background runs, and raise_on_error=False as
-                    # the HTTP router and the GitHub sync pass): one failing
-                    # repo must not abort the rest of the batch, so record the
-                    # failure per item and keep going.
-                    # Specs can embed URL credentials — never log spec-derived values.
-                    logger.exception(
-                        "Code-graph run failed for repo %d of %d", position, len(repo_specs)
-                    )
-                    item["status"] = "errored"
-                    item["error"] = str(exc)
-            result.items_processed = len(
-                [item for item in result.items if item.get("status") != "errored"]
+        # Before any clone starts, and before run_in_background hands the clones to a
+        # task: a refusal there would reach only the log, not the caller. ssh remotes
+        # are not URLs to the check every other input takes below.
+        if any(is_remote_repo(spec) for spec in bare_specs):
+            from cognee.tasks.code_graph.resolve_repo import CodeRepositoryError
+            from cognee.tasks.web_scraper.ssrf_protection import (
+                SSRFProtectionError,
+                require_http_requests_allowed,
             )
-            errored = [item for item in result.items if item.get("status") == "errored"]
-            if errored:
-                result.status = "errored"
-                result.error = "; ".join(f"{item['source']}: {item['error']}" for item in errored)
-            elif result.status == "running":
-                result.status = "completed"
-            result.elapsed_seconds = time.monotonic() - result._started_at
 
-        if run_in_background:
-            result.status = "running"
-            result._task = _anchor_background_task(
-                asyncio.create_task(_run_repos(isolate_failures=True))
-            )
-            return result
-
-        # raise_on_error=False (the HTTP router) reports a failed repo as an
-        # errored item of the result, the same as an errored pipeline run.
-        await _run_repos(isolate_failures=not raise_on_error)
-        return result
+            try:
+                require_http_requests_allowed()
+            except SSRFProtectionError as error:
+                raise CodeRepositoryError(
+                    message=error.message, status_code=error.status_code
+                ) from error
 
     if content_type == "skills":
         import shutil
@@ -1679,21 +2309,29 @@ async def _remember_inner(
         materialize_root: _Path | None = None
         if normalized_uploads or skills_text:
             root = _skill_materialize_root(dataset.id)
-            root.mkdir(parents=True, exist_ok=True)
             materialize_root = root
 
             if normalized_uploads:
+                # Resolve only the parent so a symlink at the dataset folder is checked too.
+                base = root.parent.resolve() / root.name
+                # A rejected batch must not leave files for the next upload to ingest.
+                destinations = []
                 for upload in normalized_uploads:
                     rel_name = (
                         getattr(upload, "filename", None)
                         or getattr(upload, "name", None)
                         or "SKILL.md"
                     )
-                    # Defensive: reject absolute paths / traversal in client-sent names.
-                    safe_rel = _Path(rel_name).as_posix().lstrip("/")
-                    if ".." in _Path(safe_rel).parts:
-                        raise ValueError(f"Invalid skill filename: {rel_name}")
-                    dest = root / safe_rel
+                    # Recognize both separators and Windows drive prefixes on every host.
+                    rel = PureWindowsPath(rel_name)
+                    if rel.anchor or not rel.parts or ".." in rel.parts or ":" in str(rel):
+                        raise ValueError("Invalid skill filename")
+                    dest = base.joinpath(*rel.parts).resolve()
+                    if base not in dest.parents:
+                        raise ValueError("Invalid skill filename")
+                    destinations.append((upload, dest))
+
+                for upload, dest in destinations:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     # UploadFile.read() is async; plain file-like .read() is sync.
                     read_result = upload.read()
@@ -1765,11 +2403,6 @@ async def _remember_inner(
     from cognee.api.v1.add import add
     from cognee.api.v1.cognify import cognify
 
-    if chunker is None:
-        from cognee.modules.chunking.TextChunker import TextChunker
-
-        chunker = TextChunker
-
     # Route kwargs to add(), cognify(), or both
     remaining = dict(kwargs)
     add_kwargs = {}
@@ -1786,6 +2419,17 @@ async def _remember_inner(
 
     if remaining:
         raise TypeError(f"Unexpected keyword arguments: {', '.join(remaining)}")
+
+    if codegraph_config:
+        shared_kwargs["codegraph_config"] = codegraph_config
+
+    if not session_id and not declared_repositories:
+        # Permanent memory: decide caller strings before anything is written, so a
+        # refused path leaves no dataset or operation record behind. add() screens
+        # again; a screened item passes through unchanged. Session memory stores
+        # text and never reads a path, and declared repository specs took their
+        # own gate above (an ssh remote is not a server path).
+        data = screen_server_paths(data)
 
     # Ensure database is initialized (same as add() does internally).
     # Must run before get_default_user() which queries the DB.
@@ -1804,40 +2448,52 @@ async def _remember_inner(
         operation_context.set_user(user)
 
         # Build the result object — starts as "running"
-        if not dataset_id and dataset_name:
+        if session_id and (dataset_id or dataset_name):
+            # A session write targets the session's dataset, by the same rule as a
+            # typed entry: a bound session keeps its dataset (a disagreeing
+            # dataset_id or non-default dataset_name is refused), an unbound one
+            # resolves or creates dataset_name. The session's search turns read
+            # its Q&A vectors from that dataset's store only.
+            user, session_dataset, _ = await _resolve_entry_dataset(
+                session_id=session_id,
+                dataset_name=dataset_name,
+                dataset_id=_dataset_uuid(dataset_id),
+                user=user,
+            )
+            dataset_id, dataset_name = session_dataset.id, session_dataset.name
+        elif declared_repositories:
+            # By id or by name, before the run starts: the result names the dataset
+            # a dataset_id-only call wrote to, and an id that does not exist or is
+            # not writable raises here, not inside a background task.
+            user, repository_datasets = await resolve_authorized_user_datasets(
+                dataset_id or dataset_name, user
+            )
+            dataset_id, dataset_name = repository_datasets[0].id, repository_datasets[0].name
+        elif not dataset_id and dataset_name:
             # Create dataset if it doesn't exist
             user, dataset_id = await resolve_authorized_user_datasets(dataset_name, user)
             dataset_id = dataset_id[0].id if dataset_id else None
 
+        if session_write:
+            # The migration gate, deferred from above: block on the dataset the
+            # session write actually targets, before anything is written to it.
+            await run_migrations_and_block(dataset_id, user)
+
         if dataset_id:
             operation_context.set_dataset(dataset_id)
 
-        # IMPROVE_AUTO_ENABLED=false is the kill switch for automatic improves
-        # on both paths; an explicit self_improvement=True does not override it.
-        # Fail-open on a bad IMPROVE_* value: this reads ImproveConfig, whose
-        # validation raises on e.g. IMPROVE_FEEDBACK_ALPHA=0 — an improve-only
-        # knob must never block ingestion, so remember() logs loudly and skips
-        # the auto-improve instead of raising before the data is stored.
-        # Explicit improve() calls stay fail-loud on the same error.
-        from cognee.api.v1.remember.auto_improve_debounce import auto_improve_enabled
-
-        try:
-            auto_improve = bool(self_improvement) and auto_improve_enabled()
-        except Exception as config_error:
-            logger.warning(
-                "remember: invalid IMPROVE_* configuration, skipping automatic improve "
-                "(ingestion continues): %s",
-                config_error,
-                exc_info=True,
-            )
-            auto_improve = False
-        if self_improvement and not auto_improve:
-            logger.debug("remember: automatic improve disabled or unavailable")
+        # Asked before the session debounce below is consulted: a bridge that
+        # never starts must not spend the debounce window.
+        auto_improve, improve_skipped = await _auto_improve_gate(
+            self_improvement, user, dataset_id, session_id or None, session_ids
+        )
 
         # Session memory: store in session cache, then optionally bridge to graph
         if session_id:
-            operation_context.set_session_id(session_id)
-            await _add_to_session(session_id, data, user)
+            operation_context.set_session_ids([session_id])
+            await _add_to_session(
+                session_id, data, user, node_set=add_kwargs.get("node_set"), dataset_id=dataset_id
+            )
             result = RememberResult(
                 status="session_stored",
                 dataset_name=dataset_name,
@@ -1845,6 +2501,7 @@ async def _remember_inner(
                 session_ids=[session_id],
             )
             result.elapsed_seconds = time.monotonic() - result._started_at
+            result.improve_skipped = improve_skipped
 
             # Debounce (B6): bridge only after enough new entries or enough time
             # since the last automatic improve for this session. The default
@@ -1876,26 +2533,6 @@ async def _remember_inner(
                                 "remember: session improve reported errors (non-fatal): %s",
                                 result.improve_error,
                             )
-                        elif result.improve.lock_held and result.improve.rerun_requested:
-                            # The holder of this session runs one more pass
-                            # before releasing, so this entry is bridged by it;
-                            # the debounce window stands.
-                            logger.info(
-                                "remember: session '%s' bridge deferred to the in-flight "
-                                "improve, which runs one more pass",
-                                session_id,
-                            )
-                        elif result.improve.lock_held:
-                            # Nothing was persisted — never log this as bridged.
-                            # Refund the debounce window so the next remember()
-                            # retries instead of waiting out a window this
-                            # bridge never used.
-                            await _rearm_session_improve_debounce(session_id, user)
-                            logger.info(
-                                "remember: session '%s' bridge skipped, another improve "
-                                "holds the lock; the next remember() retries",
-                                session_id,
-                            )
                         else:
                             logger.info(
                                 "remember: session '%s' bridged to permanent graph", session_id
@@ -1912,85 +2549,179 @@ async def _remember_inner(
 
             return result
 
+        from cognee.tasks.web_scraper.ssrf_protection import require_http_requests_allowed_for
+
+        # Before the run starts: add() checks too, but with run_in_background it runs
+        # inside the background task, where a refusal would never reach the caller.
+        require_http_requests_allowed_for(data)
+
+        # Before add() too: a DEFAULT_CHUNKER that names no registered chunker must
+        # not leave a stored document that cognify() then refuses to cut.
+        from cognee.modules.chunking.chunker_registry import resolve_chunker
+
+        chunker = resolve_chunker(chunker)
+
+        if run_in_background:
+            # Background runs must not depend on caller/request-scoped stream lifetimes.
+            # Materialize stream-like inputs into owned in-memory buffers up front,
+            # and before the runs are reserved: nothing that can fail comes after.
+            from cognee.tasks.ingestion.utils import materialize_stream_for_background
+
+            data = await materialize_stream_for_background(data)
+
+        # The add and the cognify run are recorded as started here, before either
+        # pipeline is reached: both run inside the task below, which in the
+        # background starts after this call has answered, and until each had written
+        # its own start a status poll showed the dataset's previous runs as its
+        # state. The rows are written for the dataset, so a dataset_id the caller
+        # passed is write-checked first, as add() checks it, behind the same
+        # migration gate as add()'s and cognify()'s first write. add(), cognify()
+        # and improve() are still handed the dataset as the caller named it; a
+        # reserved run refuses a pipeline over any other dataset.
+        from cognee.modules.migrations.startup import run_migrations_and_block
+
+        await run_migrations_and_block(dataset_id or dataset_name, user)
+        _, dataset = await resolve_authorized_user_dataset(
+            dataset_name=dataset_name, dataset_id=dataset_id, user=user
+        )
+        # Declared repositories are added one call per repository, so each gets an
+        # add run of its own; the build that follows is one cognify run.
+        add_count = len(repo_specs) if declared_repositories else 1
+        reserved_runs: list[ReservedPipelineRun] = []
+        try:
+            for pipeline_name in [ADD_PIPELINE_NAME] * add_count + [COGNIFY_PIPELINE_NAME]:
+                reserved_runs.append(await reserve_pipeline_run(pipeline_name, dataset.id, user))
+        except BaseException as error:
+            await fail_unstarted_runs(reserved_runs, error)
+            raise
+        *add_runs, cognify_run = reserved_runs
+
         result = RememberResult(
             status="running",
             dataset_name=dataset_name,
-            dataset_id=str(dataset_id) if dataset_id else None,
+            dataset_id=str(dataset.id),
             session_ids=session_ids,
         )
+        result.improve_skipped = improve_skipped
+        # The cognify run is the one callers follow; its id is known from here on.
+        result.pipeline_run_id = str(cognify_run.pipeline_run_id)
+
+        if declared_repositories:
+            from cognee import __version__ as cognee_version
+            from cognee.shared.utils import send_telemetry
+
+            send_telemetry(
+                "cognee.remember.code_graph",
+                user,
+                additional_properties={
+                    "dataset_name": dataset_name,
+                    "repository_count": len(repo_specs),
+                    "index_vectors": bool(codegraph_config.get("index_vectors")),
+                    "run_in_background": run_in_background,
+                    "cognee_version": cognee_version,
+                },
+            )
+
+        async def _run_repositories():
+            await _remember_repositories(
+                result,
+                repo_specs,
+                dataset_name=dataset_name,
+                dataset_id=dataset_id,
+                codegraph_config=codegraph_config,
+                add_kwargs={**shared_kwargs, **add_kwargs},
+                cognify_kwargs={
+                    "chunker": chunker,
+                    "chunk_size": chunk_size,
+                    "custom_prompt": custom_prompt,
+                    **shared_kwargs,
+                    **cognify_kwargs,
+                },
+                # A background run has nowhere to raise, and raise_on_error=False
+                # asks for failures on the result: either way one failing
+                # repository must not stop the rest.
+                isolate_failures=run_in_background or not raise_on_error,
+                add_runs=add_runs,
+                cognify_run=cognify_run,
+            )
+            # Declared repositories without their documents store no chunks,
+            # entities or sessions, so the improve stages have nothing to enrich.
+            if auto_improve and not code_only:
+                await _run_auto_improve(result, dataset_id or dataset_name, user, session_ids)
 
         # Permanent memory: add + cognify (+ optional improve)
         async def _run():
+            if declared_repositories:
+                await _run_repositories()
+                return
             await add(
                 data=data,
                 dataset_name=dataset_name,
                 dataset_id=dataset_id,
+                reserved_run=add_runs[0],
                 **shared_kwargs,
                 **add_kwargs,
             )
 
             datasets_arg = [dataset_name] if dataset_id is None else [dataset_id]
 
-            cognify_result = await cognify(
-                datasets=datasets_arg,
-                chunker=chunker,
-                chunk_size=chunk_size,
-                custom_prompt=custom_prompt,
-                run_in_background=False,
-                # Loud-by-default: a failed build raises CognifyFailedError
-                # (typed, classified, with a remedy) out of blocking remember()
-                # instead of returning a silently "errored" result nobody
-                # inspects. In background remember() a raise has nowhere to go
-                # and would skip _resolve(), losing pipeline_run_id/dataset_id/
-                # raw_result — so take the errored-run-info path there and let
-                # _resolve() record the failure on the result.
-                raise_on_error=raise_on_error and not run_in_background,
-                **shared_kwargs,
-                **cognify_kwargs,
-            )
+            after_run_hook_error: AfterRunHookError | None = None
+            try:
+                cognify_result = await cognify(
+                    datasets=datasets_arg,
+                    chunker=chunker,
+                    chunk_size=chunk_size,
+                    custom_prompt=custom_prompt,
+                    run_in_background=False,
+                    # Loud-by-default: a failed build raises CognifyFailedError
+                    # (typed, classified, with a remedy) out of blocking remember()
+                    # instead of returning a silently "errored" result nobody
+                    # inspects. In background remember() a raise has nowhere to go
+                    # and would skip _resolve(), losing pipeline_run_id/dataset_id/
+                    # raw_result — so take the errored-run-info path there and let
+                    # _resolve() record the failure on the result.
+                    raise_on_error=raise_on_error and not run_in_background,
+                    reserved_run=cognify_run,
+                    **shared_kwargs,
+                    **cognify_kwargs,
+                )
+            except AfterRunHookError as error:
+                # The data is stored and cognified; only the step after the run
+                # failed. The run is resolved and improve still runs, then the
+                # error is raised. _resolve reads the reason off the run
+                # (``after_run_error``), as it does when raise_on_error=False
+                # returned it instead of raising.
+                after_run_hook_error = error
+                cognify_result = error.run_info
 
             result._resolve(cognify_result)
 
             if auto_improve:
-                from cognee.api.v1.improve import improve
+                await _run_auto_improve(result, dataset_id or dataset_name, user, session_ids)
 
-                logger.info("remember: running self-improvement on dataset '%s'", dataset_name)
-                improve_kwargs = {"dataset": dataset_id or dataset_name, "user": user}
-                if session_ids:
-                    improve_kwargs["session_ids"] = session_ids
-                try:
-                    result.improve = await improve(**improve_kwargs)
-                    result.improve_error = _improve_error_text(result.improve)
-                except Exception as exc:
-                    # The data is stored and cognified; a failed improve is
-                    # reported on the result, never as a failed remember (A5).
-                    result.improve_error = str(exc)
-                    logger.warning(
-                        "remember: self-improvement raised (non-fatal): %s", exc, exc_info=True
-                    )
-                else:
-                    if result.improve_error:
-                        logger.warning(
-                            "remember: self-improvement reported errors (non-fatal): %s",
-                            result.improve_error,
-                        )
+            if after_run_hook_error is not None:
+                raise after_run_hook_error
+
+        async def _run_reserved():
+            """``_run``, closing with its failure whichever reserved run it never reached
+            (a failed add() leaves the cognify run unstarted)."""
+            try:
+                await _run()
+            except BaseException as error:
+                await fail_unstarted_runs(reserved_runs, error)
+                raise
 
         if session_ids:
-            operation_context.set_session_id(session_ids[0] if len(session_ids) == 1 else None)
+            operation_context.set_session_ids(session_ids)
 
         if run_in_background:
             # outcome="succeeded" on this row means "accepted and started"
             # (SDK-399: background launches record the launch, not the work).
             operation_context.set_background(True)
-            # Background runs must not depend on caller/request-scoped stream lifetimes.
-            # Materialize stream-like inputs into owned in-memory buffers up front.
-            from cognee.tasks.ingestion.utils import materialize_stream_for_background
-
-            data = await materialize_stream_for_background(data)
 
             async def _remember_background():
                 try:
-                    await _run()
+                    await _run_reserved()
                 except Exception as exc:
                     result._fail(exc)
                     logger.exception("Background remember failed")
@@ -2001,7 +2732,7 @@ async def _remember_inner(
         # Blocking mode
         operation_context.set_background(False)
         try:
-            await _run()
+            await _run_reserved()
         except Exception as exc:
             result._fail(exc)
             raise

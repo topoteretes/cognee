@@ -7,6 +7,7 @@ against the real functions.
 """
 
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
@@ -48,7 +49,7 @@ class _FakeChunker:
 
 @pytest.fixture
 def offline_estimator(monkeypatch):
-    monkeypatch.setattr(estimator, "_llm_tokenizer", lambda: _FakeTokenizer())
+    monkeypatch.setattr(estimator, "get_llm_tokenizer", lambda: _FakeTokenizer())
     monkeypatch.setattr(
         estimator,
         "get_llm_config",
@@ -59,13 +60,27 @@ def offline_estimator(monkeypatch):
     monkeypatch.setattr(
         estimator,
         "get_cognify_config",
-        lambda: SimpleNamespace(summarization_model=_TinySummary),
+        lambda: SimpleNamespace(summarization_model=_TinySummary, summary_method="llm"),
     )
 
 
 # --------------------------------------------------------------------------- #
 # Stage math
 # --------------------------------------------------------------------------- #
+def test_summaries_from_extraction_report_zero_chunk_summarization(offline_estimator):
+    estimate = estimator.estimate_chunks(
+        [SimpleNamespace(text="alpha beta gamma")],
+        operation="cognify",
+        graph_model=_TinyGraph,
+        summary_method="from_extraction",
+    )
+
+    summary = next(stage for stage in estimate.stages if stage.name == "chunk_summarization")
+    assert summary.calls == 0
+    assert summary.input_tokens == 0
+    assert summary.output_tokens == 0
+
+
 def test_estimate_chunks_reports_stage_tokens_and_cost(offline_estimator, monkeypatch):
     monkeypatch.setattr(
         estimator,
@@ -113,6 +128,8 @@ def test_estimate_chunks_warns_when_model_has_no_pricing(offline_estimator, monk
         ("gpt-5", True),
         ("gpt-5-nano", True),
         ("gpt-5.4", True),
+        ("openai/gpt-6-luna", True),
+        ("gpt-6.1-terra", True),
         ("o1", True),
         ("o3-mini", True),
         ("openai/o4-mini", True),
@@ -225,6 +242,55 @@ async def test_code_items_are_routed_out_before_any_read(offline_estimator):
     assert skipped_code == 1
 
 
+@pytest.mark.asyncio
+async def test_each_data_item_is_cut_by_the_chunker_its_type_names(tmp_path, monkeypatch):
+    """A dry run cuts each document with the chunker cognify would use for it."""
+    from cognee.infrastructure.files.utils.local_path_safety import ALLOWED_LOCAL_FILE_ROOTS_ENV
+    from cognee.modules.chunking import chunker_registry
+    from cognee.modules.chunking.chunker_registry import register_chunker
+    from cognee.modules.cognify.config import get_cognify_config
+
+    class HeadingChunker(TextChunker):
+        chunker_id = "heading_chunker_estimator_test"
+
+    monkeypatch.setattr(chunker_registry, "registered_chunkers", {"TextChunker": TextChunker})
+    monkeypatch.setattr(chunker_registry, "chunkers_by_type", {})
+    monkeypatch.delenv("DEFAULT_CHUNKER", raising=False)
+    monkeypatch.delenv("CHUNKER_BY_TYPE", raising=False)
+    monkeypatch.setenv(ALLOWED_LOCAL_FILE_ROOTS_ENV, str(tmp_path))
+    get_cognify_config.cache_clear()
+    register_chunker("HeadingChunker", HeadingChunker, for_types=["text/markdown"])
+
+    def data_item(name: str, extension: str, original_mime_type: str):
+        path = tmp_path / f"{name}.{extension}"
+        path.write_text(f"# {name}\n\nRun by Adaeze Wren.\n", encoding="utf-8")
+        return SimpleNamespace(
+            id=uuid4(),
+            name=name,
+            extension=extension,
+            raw_data_location=str(path),
+            mime_type="text/plain",
+            original_mime_type=original_mime_type,
+            external_metadata={},
+            importance_weight=None,
+            system_metadata={},
+        )
+
+    try:
+        chunks, *_ = await estimator._chunks_from_data_items(
+            [data_item("handbook", "md", "text/markdown"), data_item("notes", "txt", "text/plain")],
+            chunker=TextChunker,
+            chunk_size=512,
+        )
+    finally:
+        get_cognify_config.cache_clear()
+
+    ids: dict[str, set[str]] = {}
+    for chunk in chunks:
+        ids.setdefault(chunk.is_part_of.name, set()).add(chunk.chunker_id)
+    assert ids == {"handbook": {HeadingChunker.chunker_id}, "notes": {TextChunker.chunker_id}}
+
+
 def test_estimate_chunks_reports_skipped_code_items(offline_estimator):
     estimate = estimator.estimate_chunks(
         [SimpleNamespace(text="normal text")],
@@ -318,27 +384,28 @@ async def test_missing_absolute_path_is_raw_text():
 
 
 @pytest.mark.asyncio
-async def test_local_paths_are_rejected_when_gate_disabled(tmp_path, monkeypatch):
+async def test_local_paths_are_rejected_when_gate_disabled(
+    offline_estimator, tmp_path, monkeypatch
+):
     # ACCEPT_LOCAL_FILE_PATH=false must gate dry_run exactly like real ingestion.
+    from cognee.modules.ingestion.exceptions import IngestionError
     from cognee.tasks.ingestion.save_data_item_to_storage import settings
 
     monkeypatch.setattr(settings, "accept_local_file_path", False)
+    monkeypatch.chdir(tmp_path)
     file_path = tmp_path / "notes.txt"
     file_path.write_text("stored text")
 
-    # An existing local file is rejected, whether named by file:// URI or by an
-    # absolute path — the gate must reject exactly what a real run rejects.
-    with pytest.raises(ValueError, match="not accepted"):
-        await estimator._input_to_texts(file_path.as_uri())
-    with pytest.raises(ValueError, match="not accepted"):
-        await estimator._input_to_texts(str(file_path))
-    # A non-existent absolute path is raw text even with the gate off: a real run
-    # saves it as text because it is not an existing local file (see #3887).
-    assert await estimator._input_to_texts("/no/such/file.txt") == ["/no/such/file.txt"]
-    # A real run treats a relative path to an existing file as raw text when
-    # the gate is off.
-    monkeypatch.chdir(tmp_path)
-    assert await estimator._input_to_texts("notes.txt") == ["notes.txt"]
+    async def estimate(data):
+        return await estimator.estimate_remember_dry_run(data, chunker=_FakeChunker, chunk_size=128)
+
+    # The real run's refusal, decided by shape: nothing is looked up, so a
+    # missing path is refused just like an existing one.
+    for path in (file_path.as_uri(), str(file_path), "/no/such/file.txt", "./notes.txt"):
+        with pytest.raises(IngestionError, match="not accepted"):
+            await estimate(path)
+    # A bare name cannot be told from a word: text, though notes.txt exists here.
+    assert (await estimate("notes.txt")).chunks == 1
 
 
 @pytest.mark.asyncio
@@ -379,7 +446,9 @@ async def test_cognify_dry_run_does_not_create_missing_datasets(monkeypatch):
     )
 
     with pytest.raises(estimator.DatasetNotFoundError):
-        await estimator.estimate_cognify_dry_run(["typo-dataset"], chunk_size=128)
+        await estimator.estimate_cognify_dry_run(
+            ["typo-dataset"], chunker=TextChunker, chunk_size=128
+        )
 
     assert created == []
 

@@ -4,12 +4,17 @@ import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urldefrag, urlparse
 
 import httpx
 
 from cognee.shared.logging_utils import get_logger
-from cognee.tasks.web_scraper.ssrf_protection import validate_outbound_url
+from cognee.tasks.web_scraper.public_http_transport import PublicHTTPTransport
+from cognee.tasks.web_scraper.ssrf_protection import (
+    SSRFProtectionError,
+    require_http_requests_allowed,
+    validate_outbound_url,
+)
 from cognee.tasks.web_scraper.types import UrlsToHtmls
 
 logger = get_logger()
@@ -21,12 +26,114 @@ except ImportError:
     Protego = None
 
 try:
+    from playwright.async_api import Error as PlaywrightError
     from playwright.async_api import async_playwright
 except ImportError:
     logger.debug(
-        "Failed to import playwright, make sure to install using pip install playwright>=1.9.0"
+        "Failed to import playwright, make sure to install using pip install playwright>=1.48.0"
     )
     async_playwright = None
+
+# Chromium's own limit; past it the browser fails with ERR_TOO_MANY_REDIRECTS.
+MAX_REDIRECTS = 20
+# Chromium has no network of its own: every request it makes must be answered by
+# the route handler, which fetches it through PublicHTTPTransport. A request that
+# skips the handler (WebRTC, a worker, a feature not thought of) goes to a proxy
+# nothing listens on, loopback included, and Chromium cannot resolve any name.
+BROWSER_PROXY = {"server": "http://127.0.0.1:9"}
+BROWSER_ARGS = [
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--host-resolver-rules=MAP * ~NOTFOUND",
+    "--proxy-bypass-list=<-loopback>",
+]
+# Workers send WebSockets that context.route_web_socket() never sees, and their
+# requests can come from blob: scripts the route handler never sees either.
+# Removing the constructors in every frame stops pages from starting them.
+BLOCK_WORKERS_SCRIPT = "delete globalThis.Worker; delete globalThis.SharedWorker;"
+# Request headers HTTPX sets itself. Accept-Encoding is dropped so the server only
+# uses encodings HTTPX can decode.
+SKIPPED_REQUEST_HEADERS = frozenset({"host", "connection", "content-length", "accept-encoding"})
+# HTTPX has decoded the body, so its original framing no longer applies.
+SKIPPED_RESPONSE_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+
+
+async def _browser_http_client(
+    timeout: float, proxy_url: str | None = None, ca_bundle: str | None = None
+) -> httpx.AsyncClient:
+    """HTTP client for the browser's requests; every connection it opens is checked.
+
+    It follows redirects as a browser does (a 303, or a 301/302 after a POST,
+    becomes a GET), and each hop connects through the same check.
+    """
+    # Building the SSL context reads the CA store, which blocks.
+    transport = await asyncio.to_thread(
+        PublicHTTPTransport, proxy_url=proxy_url, ca_bundle=ca_bundle
+    )
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=timeout,
+        follow_redirects=True,
+        max_redirects=MAX_REDIRECTS,
+        trust_env=False,
+    )
+
+
+async def _fetch_for_browser(client: httpx.AsyncClient, request) -> httpx.Response:
+    """Fetch a routed browser request through ``client``, following redirects."""
+    headers = {
+        name: value
+        for name, value in (await request.all_headers()).items()
+        if name.lower() not in SKIPPED_REQUEST_HEADERS
+    }
+    return await client.request(
+        request.method, request.url, headers=headers, content=request.post_data_buffer
+    )
+
+
+def _fulfillment(response: httpx.Response) -> dict:
+    """Arguments for ``route.fulfill()`` that hand ``response`` to the browser."""
+    headers: dict[str, str] = {}
+    for name, value in response.headers.multi_items():
+        if name.lower() in SKIPPED_RESPONSE_HEADERS:
+            continue
+        # Repeated headers are joined with commas. Set-Cookie values contain commas,
+        # so they are joined with newlines, which Playwright splits into cookies. A
+        # newline in any other header stalls the request in Chromium.
+        separator = "\n" if name.lower() == "set-cookie" else ", "
+        headers[name] = f"{headers[name]}{separator}{value}" if name in headers else value
+    return {"status": response.status_code, "headers": headers, "body": response.content}
+
+
+def _is_main_frame_navigation(request, page) -> bool:
+    """Return whether ``request`` navigates the main frame of ``page``."""
+    if page is None or not request.is_navigation_request():
+        return False
+    try:
+        frame = request.frame
+    except PlaywrightError:
+        # A popup's first navigation is issued before its frame exists.
+        return False
+    return frame == page.main_frame
+
+
+def _navigation_key(url: str) -> str:
+    """Return ``url`` in a form that HTTPX's and Chromium's spellings of it share.
+
+    Chromium leaves the fragment out of a request's URL and percent-encodes
+    characters such as ``'`` that HTTPX keeps as they are.
+    """
+    return unquote(urldefrag(url).url)
+
+
+async def _refuse_websocket(websocket_route) -> None:
+    """Close a page's WebSocket before it connects.
+
+    WebSockets do not pass through ``context.route()``, and a page rendered for its
+    content has no use for them. Without ``connect_to_server()`` the socket never
+    reaches the network.
+    """
+    logger.warning(f"Blocked Playwright WebSocket to {websocket_route.url}")
+    await websocket_route.close()
 
 
 @dataclass
@@ -56,6 +163,8 @@ class DefaultUrlCrawler:
         retry_delay_factor: float = 0.5,
         headers: dict[str, str] | None = None,
         robots_cache_ttl: float = 3600.0,
+        proxy_url: str | None = None,
+        ca_bundle: str | None = None,
     ):
         """Initialize the DefaultUrlCrawler.
 
@@ -68,6 +177,12 @@ class DefaultUrlCrawler:
             retry_delay_factor: Multiplier for exponential backoff on retries.
             headers: HTTP headers for requests (defaults to User-Agent: Cognee-Scraper/1.0).
             robots_cache_ttl: Time-to-live for robots.txt cache in seconds.
+            proxy_url: Egress proxy for every fetch (defaults to WEB_SCRAPER_PROXY_URL).
+                The proxy resolves and connects, so it must enforce the destination
+                policy; URLs are still checked here first.
+            ca_bundle: PEM file of certificate authorities to trust (defaults to
+                WEB_SCRAPER_CA_BUNDLE), e.g. for a proxy that re-signs TLS. It
+                replaces the default trusted CAs.
         """
         self.concurrency = concurrency
         self._sem = asyncio.Semaphore(concurrency)
@@ -82,18 +197,42 @@ class DefaultUrlCrawler:
             "Accept-Language": "en-US,en;q=0.9",
         }
         self.robots_cache_ttl = robots_cache_ttl
+        self.proxy_url = proxy_url or os.getenv("WEB_SCRAPER_PROXY_URL") or None
+        self.ca_bundle = ca_bundle or os.getenv("WEB_SCRAPER_CA_BUNDLE") or None
+        if self.proxy_url:
+            logger.warning(
+                "Web scraper fetches go through the configured proxy, which resolves "
+                "and connects; it must block internal destinations itself."
+            )
         self._last_request_time_per_domain: dict[str, float] = {}
         self._robots_cache: dict[str, RobotsTxtCache] = {}
         self._client: httpx.AsyncClient | None = None
+        # fetch_urls runs its URLs concurrently; one of them creates the client.
+        self._client_lock = asyncio.Lock()
         self._robots_lock = asyncio.Lock()
 
     async def _ensure_client(self):
         """Initialize the HTTP client if not already created."""
-        if self._client is None:
+        async with self._client_lock:
+            if self._client is not None:
+                return
+            # Every connection goes to an address PublicHTTPTransport checked when it
+            # opened it, so a host that resolves differently after fetch_urls' check
+            # (DNS rebinding) cannot reach an internal address. Environment proxies
+            # are not used: a proxy would resolve the host itself, outside the check.
+            # An explicit proxy_url is used instead when configured.
             # follow_redirects stays disabled so a public URL cannot redirect the
             # server to an internal address, bypassing the SSRF host validation.
+            # Building the SSL context reads the CA store, which blocks.
+            transport = await asyncio.to_thread(
+                PublicHTTPTransport, proxy_url=self.proxy_url, ca_bundle=self.ca_bundle
+            )
             self._client = httpx.AsyncClient(
-                timeout=self.timeout, headers=self.headers, follow_redirects=False
+                transport=transport,
+                timeout=self.timeout,
+                headers=self.headers,
+                follow_redirects=False,
+                trust_env=False,
             )
 
     async def close(self):
@@ -313,6 +452,9 @@ class DefaultUrlCrawler:
                     f"Successfully fetched {url} (status={resp.status_code}, size={len(resp.text)} bytes)"
                 )
                 return resp.text
+            except SSRFProtectionError:
+                # A blocked target stays blocked; retrying would only repeat the request.
+                raise
             except Exception as exc:
                 attempt += 1
                 if attempt > self.max_retries:
@@ -352,24 +494,103 @@ class DefaultUrlCrawler:
             f"Rendering URL with Playwright (js_wait={js_wait}s, timeout={timeout_val}s): {url}"
         )
 
+        blocked_navigations: list[SSRFProtectionError] = []
+        # The last page navigation that redirected: its final URL and response.
+        redirected_navigation: tuple[str, dict] | None = None
+        # The response for the navigation to that final URL: (navigation key, fulfillment).
+        # It answers one navigation only, so a stale response is never served twice.
+        follow_up: tuple[str, dict] | None = None
+        page = None
+        client = None
+
+        async def guard_request(route) -> None:
+            # SSRF guard for every browser request: it is fetched through a client
+            # that checks the address of every connection, redirect hops included.
+            nonlocal redirected_navigation, follow_up
+            request = route.request
+            is_page_navigation = _is_main_frame_navigation(request, page)
+            if (
+                is_page_navigation
+                and follow_up is not None
+                and _navigation_key(request.url) == follow_up[0]
+            ):
+                fulfillment = follow_up[1]
+                follow_up = None
+                await route.fulfill(**fulfillment)
+                return
+            try:
+                response = await _fetch_for_browser(client, request)
+            except SSRFProtectionError as error:
+                logger.warning(f"Blocked Playwright request to {request.url}: {error}")
+                if is_page_navigation:
+                    blocked_navigations.append(error)
+                await route.abort("blockedbyclient")
+                return
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
+                # ValueError: a URL that cannot be parsed, e.g. a malformed Location
+                # header. An unanswered route would stall the page until it timed out.
+                logger.warning(f"Playwright request to {request.url} failed: {error}")
+                await route.abort()
+                return
+            fulfillment = _fulfillment(response)
+            if is_page_navigation and response.history:
+                # A response fulfilled onto the first URL would resolve the page's
+                # relative links and origin against it. Stop this navigation and
+                # navigate to the final URL, which is answered with this response.
+                redirected_navigation = (str(response.url), fulfillment)
+                await route.abort("aborted")
+                return
+            await route.fulfill(**fulfillment)
+
         attempt = 0
         while True:
+            blocked_navigations.clear()
+            redirected_navigation = None
+            follow_up = None
             try:
-                async with async_playwright() as p:
+                client = await _browser_http_client(timeout_val, self.proxy_url, self.ca_bundle)
+                async with client, async_playwright() as p:
                     logger.info(f"Launching headless Chromium browser for {url}")
-                    browser = await p.chromium.launch(headless=True)
+                    browser = await p.chromium.launch(
+                        headless=True, proxy=BROWSER_PROXY, args=BROWSER_ARGS
+                    )
                     try:
-                        context = await browser.new_context()
+                        # Service workers can answer requests without passing through
+                        # context.route(), so block them while the SSRF guard is active.
+                        context = await browser.new_context(service_workers="block")
+                        await context.route("**/*", guard_request)
+                        await context.route_web_socket("**/*", _refuse_websocket)
+                        await context.add_init_script(BLOCK_WORKERS_SCRIPT)
                         page = await context.new_page()
                         logger.info(f"Navigating to {url} and waiting for network idle")
-                        await page.goto(
-                            url,
-                            wait_until="networkidle",
-                            timeout=int(timeout_val * 1000),
-                        )
-                        if js_wait:
-                            logger.info(f"Waiting {js_wait}s for JavaScript to execute")
-                            await asyncio.sleep(js_wait)
+                        # guard_request stops a page navigation that redirects; follow it
+                        # here, including ones started by the page's own JavaScript, until
+                        # none is left or the render's timeout has passed.
+                        deadline = time.monotonic() + timeout_val
+                        target = url
+                        while True:
+                            try:
+                                await page.goto(
+                                    target,
+                                    wait_until="networkidle",
+                                    timeout=int(timeout_val * 1000),
+                                )
+                            except PlaywrightError as exc:
+                                if blocked_navigations:
+                                    raise blocked_navigations[0] from exc
+                                if redirected_navigation is None:
+                                    raise
+                            else:
+                                if js_wait:
+                                    logger.info(f"Waiting {js_wait}s for JavaScript to execute")
+                                    await asyncio.sleep(js_wait)
+                            # Drop a response the last navigation did not use.
+                            follow_up = None
+                            if redirected_navigation is None or time.monotonic() > deadline:
+                                break
+                            target, fulfillment = redirected_navigation
+                            redirected_navigation = None
+                            follow_up = (_navigation_key(target), fulfillment)
                         content = await page.content()
                         logger.info(
                             f"Successfully rendered {url} with Playwright (size={len(content)} bytes)"
@@ -377,6 +598,9 @@ class DefaultUrlCrawler:
                         return content
                     finally:
                         await browser.close()
+            except SSRFProtectionError:
+                # A blocked target stays blocked; retrying would only repeat the request.
+                raise
             except Exception as exc:
                 attempt += 1
                 if attempt > self.max_retries:
@@ -411,6 +635,7 @@ class DefaultUrlCrawler:
             ValueError: If extraction_rules are missing when required or if urls is invalid.
             Exception: If fetching or extraction fails.
         """
+        require_http_requests_allowed()
         if isinstance(urls, str):
             urls = [urls]
         elif not isinstance(urls, list):

@@ -17,6 +17,7 @@ def _make_data_item(extension):
         name="sample",
         extension=extension,
         mime_type="text/plain",
+        original_mime_type="text/markdown",
         raw_data_location="/tmp/sample",
         external_metadata={},
         importance_weight=0.5,
@@ -42,3 +43,12 @@ async def test_classify_documents_resolves_extensions(extension, expected_class)
 
     assert len(documents) == 1
     assert isinstance(documents[0], expected_class)
+
+
+@pytest.mark.asyncio
+async def test_a_document_keeps_its_uploaded_files_mime_type():
+    """A .md upload is stored as text/plain text; the chunker rules need the source type."""
+    (document,) = await classify_documents([_make_data_item("txt")])
+
+    assert document.mime_type == "text/plain"
+    assert document.source_mime_type == "text/markdown"

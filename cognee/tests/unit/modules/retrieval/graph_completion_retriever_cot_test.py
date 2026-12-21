@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
-from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge
+from cognee.modules.graph.cognee_graph.CogneeGraphElements import Edge, Node
 from cognee.modules.retrieval.graph_completion_cot_retriever import (
     GraphCompletionCotRetriever,
     _as_answer_text,
@@ -49,11 +49,14 @@ def _no_real_llm_calls():
         yield
 
 
+def _edge(source="n1", target="n2", text="mock edge"):
+    """A real edge: the conflict block reads its attributes and the ids of its nodes."""
+    return Edge(Node(source), Node(target), attributes={"edge_text": text})
+
+
 @pytest.fixture
 def mock_edge():
-    """Create a mock edge."""
-    edge = MagicMock(spec=Edge)
-    return edge
+    return _edge()
 
 
 @pytest.mark.asyncio
@@ -132,7 +135,7 @@ async def test_run_cot_completion_round_zero(mock_edge):
             "cognee.modules.retrieval.graph_completion_cot_retriever.read_query_prompt",
             return_value="System prompt",
         ),
-        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[[mock_edge]]),
+        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[mock_edge]),
         patch.object(
             LLMGateway,
             "acreate_structured_output",
@@ -190,7 +193,7 @@ async def test_run_cot_completion_multiple_rounds(mock_edge):
             "cognee.modules.retrieval.graph_completion_cot_retriever._as_answer_text",
             return_value="Generated answer",
         ),
-        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[[mock_edge]]),
+        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[mock_edge]),
     ):
         completion, context_text, triplets = await retriever._run_cot_completion(
             query_batch=["test query"]
@@ -219,7 +222,7 @@ async def test_run_cot_completion_with_session(mock_edge):
             "cognee.modules.retrieval.utils.completion.generate_completion",
             return_value="Generated answer",
         ) as mock_generate,
-        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[[mock_edge]]),
+        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[mock_edge]),
     ):
         completion, _context_text, _triplets = await retriever._run_cot_completion(
             query_batch=["test query"],
@@ -252,7 +255,7 @@ async def test_run_cot_completion_with_response_model(mock_edge):
             "cognee.modules.retrieval.utils.completion.generate_completion",
             return_value=TestModel(answer="Test answer"),
         ),
-        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[[mock_edge]]),
+        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[mock_edge]),
     ):
         completion, _context_text, _triplets = await retriever._run_cot_completion(
             query_batch=["test query"]
@@ -278,7 +281,7 @@ async def test_run_cot_completion_without_session(mock_edge):
             "cognee.modules.retrieval.utils.completion.generate_completion",
             return_value="Generated answer",
         ) as mock_generate,
-        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[[mock_edge]]),
+        patch.object(retriever, "get_triplets", new_callable=AsyncMock, return_value=[mock_edge]),
     ):
         completion, _context_text, _triplets = await retriever._run_cot_completion(
             query_batch=["test query"],
@@ -295,6 +298,7 @@ async def test_run_cot_completion_without_session(mock_edge):
 async def test_get_completion(mock_edge):
     """Test get_completion (CoT loop + final completion in get_completion_from_context)."""
     mock_graph_engine = AsyncMock()
+    mock_graph_engine.get_filtered_graph_data.return_value = ([], [])
     mock_graph_engine.is_empty = AsyncMock(return_value=False)
 
     unified_mock = AsyncMock()
@@ -310,7 +314,7 @@ async def test_get_completion(mock_edge):
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
-            return_value=[[mock_edge]],
+            return_value=[mock_edge],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -369,6 +373,7 @@ async def test_get_completion(mock_edge):
 async def test_get_completion_with_session(mock_edge):
     """Test get_completion with session (SessionManager path for final completion)."""
     mock_graph_engine = AsyncMock()
+    mock_graph_engine.get_filtered_graph_data.return_value = ([], [])
     mock_graph_engine.is_empty = AsyncMock(return_value=False)
 
     unified_mock = AsyncMock()
@@ -387,7 +392,7 @@ async def test_get_completion_with_session(mock_edge):
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
-            return_value=[[mock_edge]],
+            return_value=[mock_edge],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -459,6 +464,7 @@ async def test_get_completion_with_response_model(mock_edge):
         answer: str
 
     mock_graph_engine = AsyncMock()
+    mock_graph_engine.get_filtered_graph_data.return_value = ([], [])
     mock_graph_engine.is_empty = AsyncMock(return_value=False)
 
     unified_mock = AsyncMock()
@@ -474,7 +480,7 @@ async def test_get_completion_with_response_model(mock_edge):
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
-            return_value=[[mock_edge]],
+            return_value=[mock_edge],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -509,6 +515,7 @@ async def test_get_completion_with_response_model(mock_edge):
 async def test_get_completion_with_session_no_user_id(mock_edge):
     """Test get_completion with session config but no user ID."""
     mock_graph_engine = AsyncMock()
+    mock_graph_engine.get_filtered_graph_data.return_value = ([], [])
     mock_graph_engine.is_empty = AsyncMock(return_value=False)
 
     unified_mock = AsyncMock()
@@ -524,7 +531,7 @@ async def test_get_completion_with_session_no_user_id(mock_edge):
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
-            return_value=[[mock_edge]],
+            return_value=[mock_edge],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",
@@ -606,6 +613,7 @@ async def test_as_answer_text_with_basemodel():
 async def test_get_completion_batch_queries(mock_edge):
     """Test get_completion batch queries without provided context."""
     mock_graph_engine = AsyncMock()
+    mock_graph_engine.get_filtered_graph_data.return_value = ([], [])
     mock_graph_engine.is_empty = AsyncMock(return_value=False)
 
     unified_mock = AsyncMock()
@@ -663,6 +671,7 @@ async def test_get_completion_batch_queries_with_response_model(mock_edge):
         answer: str
 
     mock_graph_engine = AsyncMock()
+    mock_graph_engine.get_filtered_graph_data.return_value = ([], [])
     mock_graph_engine.is_empty = AsyncMock(return_value=False)
 
     unified_mock = AsyncMock()
@@ -715,6 +724,7 @@ async def test_get_completion_batch_queries_with_response_model(mock_edge):
 async def test_get_completion_batch_queries_duplicate_queries(mock_edge):
     """Test get_completion batch queries without provided context."""
     mock_graph_engine = AsyncMock()
+    mock_graph_engine.get_filtered_graph_data.return_value = ([], [])
     mock_graph_engine.is_empty = AsyncMock(return_value=False)
 
     unified_mock = AsyncMock()
@@ -730,7 +740,7 @@ async def test_get_completion_batch_queries_duplicate_queries(mock_edge):
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.brute_force_triplet_search",
-            return_value=[[mock_edge], [mock_edge]],
+            return_value=[mock_edge],
         ),
         patch(
             "cognee.modules.retrieval.graph_completion_retriever.resolve_edges_to_text",

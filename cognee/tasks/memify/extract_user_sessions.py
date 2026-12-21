@@ -1,7 +1,12 @@
 from cognee.context_global_variables import session_user
 from cognee.exceptions import CogneeSystemError
 from cognee.infrastructure.session.get_session_manager import get_session_manager
+from cognee.infrastructure.session.session_node_set import (
+    node_set_from_rows,
+    read_session_context_strict,
+)
 from cognee.infrastructure.session.session_persist_watermark import (
+    SESSION_PERSIST_WATERMARK,
     SessionPersistWindow,
     get_persisted_qa_count,
 )
@@ -55,31 +60,47 @@ async def extract_user_sessions(
         if session_ids:
             for session_id in session_ids:
                 try:
-                    qa_data = await session_manager.get_session(
-                        user_id=user_id,
-                        session_id=session_id,
-                        formatted=False,
-                    )
-                    if not qa_data:
-                        continue
-
-                    persisted_count = await get_persisted_qa_count(
+                    # Read the watermark before counting: a count captured first
+                    # can lag a concurrent persistence pass and make its newer
+                    # watermark look like state from a cleared/rebuilt session.
+                    context_rows = await read_session_context_strict(
                         session_manager, user_id, session_id
                     )
-                    if persisted_count > len(qa_data):
-                        # The session shrank below the watermark (cleared and
-                        # rebuilt): the watermark is stale, persist everything
-                        # currently in the session again.
-                        logger.warning(
-                            "Session %s has %d entries but watermark is %d; "
-                            "treating watermark as stale and persisting from the start",
-                            session_id,
-                            len(qa_data),
-                            persisted_count,
-                        )
-                        persisted_count = 0
-
-                    new_entries = qa_data[persisted_count:]
+                    stored_count = SESSION_PERSIST_WATERMARK.count_from_rows(context_rows)
+                    qa_count = await session_manager.get_qa_count(
+                        user_id=user_id, session_id=session_id
+                    )
+                    if not qa_count:
+                        continue
+                    persisted_count = SESSION_PERSIST_WATERMARK.resolve_effective(
+                        stored_count,
+                        qa_count,
+                        session_id=session_id,
+                    )
+                    if persisted_count == qa_count:
+                        continue
+                    new_entries = await session_manager.get_qa_entries_range(
+                        user_id=user_id,
+                        session_id=session_id,
+                        start=persisted_count,
+                        end=qa_count,
+                    )
+                    # Snapshot context after the payload read, as before: a node-set
+                    # pin written before a returned QA must be visible. Also honor
+                    # a watermark advanced by another successful persistence pass.
+                    context_rows = await read_session_context_strict(
+                        session_manager, user_id, session_id
+                    )
+                    covered_count = persisted_count + len(new_entries)
+                    latest_count = SESSION_PERSIST_WATERMARK.count_from_rows(context_rows)
+                    # Preserve the initial stale-session reset only if its state
+                    # did not change. A newer watermark beyond our snapshot means
+                    # another pass covered it, not that the session was rebuilt.
+                    if latest_count == stored_count:
+                        latest_count = persisted_count
+                    if latest_count >= covered_count:
+                        continue
+                    new_entries = new_entries[max(0, latest_count - persisted_count) :]
                     if not new_entries:
                         logger.info(
                             "Session %s already persisted up to entry %d, nothing new",
@@ -92,7 +113,7 @@ async def extract_user_sessions(
                         "Extracted session %s via SessionManager: %d new of %d total Q&A pairs",
                         session_id,
                         len(new_entries),
-                        len(qa_data),
+                        covered_count,
                     )
                     session_string = f"Session ID: {session_id}\n\n"
                     for qa_pair in new_entries:
@@ -104,7 +125,9 @@ async def extract_user_sessions(
                         user_id=user_id,
                         session_id=session_id,
                         text=session_string,
-                        persisted_qa_count=len(qa_data),
+                        persisted_qa_count=covered_count,
+                        node_set=node_set_from_rows(context_rows),
+                        last_entry_time=new_entries[-1].time,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to extract session {session_id}: {e!s}", exc_info=True)
@@ -133,12 +156,10 @@ async def has_new_session_qa(session_manager, user_id: str, session_ids: list[st
     everything is pending).
     """
     for session_id in session_ids:
-        qa_data = await session_manager.get_session(
-            user_id=user_id, session_id=session_id, formatted=False
-        )
-        if not qa_data:
+        qa_count = await session_manager.get_qa_count(user_id=user_id, session_id=session_id)
+        if not qa_count:
             continue
         persisted_count = await get_persisted_qa_count(session_manager, user_id, session_id)
-        if persisted_count != len(qa_data):
+        if persisted_count != qa_count:
             return True
     return False

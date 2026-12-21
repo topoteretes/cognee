@@ -1,10 +1,18 @@
-"""This module is used to set the configuration of the system."""
+"""Runtime configuration API exposed as ``cognee.config`` and ``cognee config`` in the CLI.
+
+The setters change Cognee's settings objects for the current process. These objects
+take their initial values from environment variables, including those loaded from
+``.env``. Cognee reads them when it builds LLM clients, embedding engines and database
+engines, and when it runs pipeline tasks. Graph and vector engines are cached per set of
+connection settings, so an engine requested after a change uses the new values. When
+backend access control gives a dataset its own databases, that dataset's stored
+connection details are used instead of the global graph and vector settings.
+"""
 
 import os
 
 from cognee.api.v1.exceptions.exceptions import InvalidConfigAttributeError
 from cognee.base_config import get_base_config
-from cognee.infrastructure.data.chunking.config import get_chunk_config
 from cognee.infrastructure.databases.graph.config import get_graph_config
 from cognee.infrastructure.databases.relational import get_migration_config, get_relational_config
 from cognee.infrastructure.databases.vector import get_vectordb_config
@@ -173,8 +181,15 @@ class config:
     Configuration namespace for Cognee's runtime settings.
 
     All methods are static and configure LLM providers, embedding providers,
-    database backends, chunking strategies, and storage paths at runtime
-    without requiring environment variable changes.
+    database backends, recall warm-up, and storage paths at
+    runtime without requiring environment variable changes. Changes are in-memory
+    for the current process unless ``set(..., persist=True)`` writes them to ``.env``.
+
+    Typed setters cover common keys. ``set()``/``get()``/``get_all()`` address
+    settings by key name, which the CLI uses, and ``set_*_config(dict)`` updates
+    several attributes of one settings object at once. The dict updaters, and the
+    setters whose docstrings say so, convert strings such as ``"true"`` or ``"4"`` to
+    the field's bool/int/float type. Unknown keys raise ``InvalidConfigAttributeError``.
 
     Example:
         ```python
@@ -285,7 +300,11 @@ class config:
         Parameters
         ----------
         graph_database_provider : str
-            The graph database provider name (e.g. 'networkx', 'neo4j').
+            Built-in names: 'kuzu'/'ladybug' (embedded, file-based), 'kuzu-remote'/
+            'ladybug-remote', 'neo4j', 'turso', and 'postgres_demo' or its alias 'postgres'
+            (not for production).
+            Names registered with ``use_graph_adapter`` are also accepted. An unknown name
+            raises ``OSError`` when the graph engine is created, not here.
         """
         graph_config = get_graph_config()
         graph_config.graph_database_provider = graph_database_provider
@@ -294,10 +313,11 @@ class config:
     def set_graph_database_subprocess_enabled(graph_database_subprocess_enabled):
         """Enable the subprocess-backed graph DB adapter.
 
-        When enabled, the native Kuzu client runs in a dedicated worker
-        process so its memory and file-lock state are isolated from the main
-        cognee process. Required for long-running services that otherwise
-        accumulate native memory in the embedded Kuzu engine.
+        Applies to the embedded 'kuzu'/'ladybug' providers. When enabled, the
+        native Kuzu client runs in a dedicated worker process so its memory and
+        file-lock state are isolated from the main cognee process. Useful for
+        long-running services that would otherwise accumulate native memory in
+        the embedded Kuzu engine.
 
         Accepts a ``bool`` or a truthy/falsy string (``"true"``/``"false"``,
         ``"1"``/``"0"``, ``"yes"``/``"no"``) — the generic ``config.set()``
@@ -313,9 +333,10 @@ class config:
     def set_kuzu_num_threads(kuzu_num_threads):
         """Set the maximum number of threads Kuzu uses per query.
 
-        ``0`` keeps Kuzu's internal default (one per CPU). Accepts ``int``
-        or a string of digits; the CLI path (``config set``) always passes
-        strings.
+        This and the other ``kuzu_*`` settings apply to the embedded 'kuzu'/'ladybug'
+        graph providers, in-process or in the subprocess worker. ``0`` keeps Kuzu's
+        internal default (one per CPU). Accepts ``int`` or a string of digits; the CLI
+        path (``config set``) always passes strings.
         """
         graph_config = get_graph_config()
         graph_config.kuzu_num_threads = _coerce_int(
@@ -353,7 +374,11 @@ class config:
         Parameters
         ----------
         llm_provider : str
-            The LLM provider name (e.g. 'openai', 'anthropic', 'litellm').
+            One of 'openai', 'azure', 'anthropic', 'gemini', 'mistral', 'bedrock',
+            'ollama', 'llama_cpp', 'custom' (a generic API at the URL set with
+            ``set_llm_endpoint``), or 'mcp-sampling' (completions are delegated to the
+            host MCP session, so no API key is needed). The name is checked when the
+            LLM client is created.
         """
         llm_config = get_llm_config()
         llm_config.llm_provider = llm_provider
@@ -532,8 +557,13 @@ class config:
             Valid keys include: embedding_provider, embedding_model,
             embedding_dimensions, embedding_endpoint, embedding_api_key,
             embedding_api_version, embedding_max_completion_tokens,
-            embedding_batch_size, embedding_max_concurrent_data_points,
-            huggingface_tokenizer.
+            embedding_batch_size, embedding_max_concurrent_requests,
+            embedding_rate_limit_enabled, embedding_rate_limit_requests,
+            embedding_rate_limit_interval, embedding_encoding_format,
+            huggingface_tokenizer. embedding_max_concurrent_requests of 0 means no
+            cap; a negative value raises ValueError. The older
+            embedding_max_concurrent_data_points is translated into a request cap
+            unless embedding_max_concurrent_requests is set, now or earlier.
 
         Example
         -------
@@ -545,58 +575,17 @@ class config:
             })
             ```
         """
+        # _update_config skips field validation, so check the cap here: 0 means no cap.
+        if "embedding_max_concurrent_requests" in config_dict:
+            _coerce_int(
+                config_dict["embedding_max_concurrent_requests"],
+                "embedding_max_concurrent_requests",
+                min_value=0,
+            )
         normalized_config = dict(config_dict)
         if "embedding_dimensions" in normalized_config:
             config.set_embedding_dimensions(normalized_config.pop("embedding_dimensions"))
         config._update_config(get_embedding_config(), normalized_config)
-
-    @staticmethod
-    def set_chunk_strategy(chunk_strategy: object):
-        """Set the chunking strategy.
-
-        Parameters
-        ----------
-        chunk_strategy : object
-            The chunking strategy to use.
-        """
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_strategy = chunk_strategy
-
-    @staticmethod
-    def set_chunk_engine(chunk_engine: object):
-        """Set the chunking engine.
-
-        Parameters
-        ----------
-        chunk_engine : object
-            The chunking engine to use.
-        """
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_engine = chunk_engine
-
-    @staticmethod
-    def set_chunk_overlap(chunk_overlap: object):
-        """Set the chunk overlap size.
-
-        Parameters
-        ----------
-        chunk_overlap : object
-            The number of overlapping tokens/characters between chunks.
-        """
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_overlap = chunk_overlap
-
-    @staticmethod
-    def set_chunk_size(chunk_size: object):
-        """Set the chunk size.
-
-        Parameters
-        ----------
-        chunk_size : object
-            The target size for each chunk.
-        """
-        chunk_config = get_chunk_config()
-        chunk_config.chunk_size = chunk_size
 
     @staticmethod
     def set_vector_db_provider(vector_db_provider: str):
@@ -605,8 +594,10 @@ class config:
         Parameters
         ----------
         vector_db_provider : str
-            The vector database provider name (e.g. 'lancedb', 'pgvector'). Additional
-            providers (e.g. 'chromadb', 'qdrant') are available as community adapters.
+            Built-in names: 'lancedb' (embedded, file-based), 'pgvector', and 'turso'.
+            Additional providers (e.g. 'chromadb', 'qdrant') are community adapters that
+            must be installed and registered with ``use_vector_adapter`` first. An unknown
+            name raises ``OSError`` when the vector engine is created, not here.
         """
         vector_db_config = get_vectordb_config()
         vector_db_config.vector_db_provider = vector_db_provider
@@ -810,10 +801,6 @@ class config:
         "vector_db_subprocess_enabled": "set_vector_db_subprocess_enabled",
         "vector_db_url": "set_vector_db_url",
         "vector_db_key": "set_vector_db_key",
-        "chunk_size": "set_chunk_size",
-        "chunk_overlap": "set_chunk_overlap",
-        "chunk_strategy": "set_chunk_strategy",
-        "chunk_engine": "set_chunk_engine",
         "classification_model": "set_classification_model",
         "summarization_model": "set_summarization_model",
         "graph_model": "set_graph_model",
@@ -848,10 +835,6 @@ class config:
         "vector_db_subprocess_enabled": (get_vectordb_config, "vector_db_subprocess_enabled"),
         "vector_db_url": (get_vectordb_config, "vector_db_url"),
         "vector_db_key": (get_vectordb_config, "vector_db_key"),
-        "chunk_size": (get_chunk_config, "chunk_size"),
-        "chunk_overlap": (get_chunk_config, "chunk_overlap"),
-        "chunk_strategy": (get_chunk_config, "chunk_strategy"),
-        "chunk_engine": (get_chunk_config, "chunk_engine"),
         "classification_model": (get_cognify_config, "classification_model"),
         "summarization_model": (get_cognify_config, "summarization_model"),
         "graph_model": (get_graph_config, "graph_model"),
@@ -929,10 +912,10 @@ class config:
         value : any
             The value to set.
         persist : bool
-            If True, also write the resulting value to the ``.env`` file in the
-            current working directory, so it survives past the current process
-            (used by the CLI; SDK callers default to the previous in-memory-only
-            behavior).
+            If True, also write the resulting value to the ``.env`` file this process
+            loaded, or to ``.env`` in the current working directory (created if missing)
+            when none was loaded. The value then survives past the current process.
+            The CLI uses this; SDK calls stay in-memory by default.
 
         Returns
         -------

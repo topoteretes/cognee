@@ -31,6 +31,7 @@ from cognee.modules.users.exceptions import PermissionDeniedError
 # ``from ... import get_activity_router`` yields the function, not the module
 # whose attributes these tests monkeypatch.
 router_module = importlib.import_module("cognee.api.v1.activity.routers.get_activity_router")
+run_sessions_module = importlib.import_module("cognee.modules.pipelines.operations.run_sessions")
 
 
 def _run(**overrides) -> PipelineRun:
@@ -53,10 +54,11 @@ def _run(**overrides) -> PipelineRun:
         "ended_at": None,
         "outcome": None,
         "error_class": None,
+        "error_message": None,
         "tokens_in": None,
         "tokens_out": None,
+        "embedding_tokens": None,
         "origin": None,
-        "session_id": None,
         "parent_operation_id": None,
         "background": None,
     }
@@ -102,10 +104,12 @@ class _FakeEngine:
         return _FakeSession(self._rows, self._statements)
 
 
-def _stub_engine(monkeypatch, rows) -> list:
+def _stub_engine(monkeypatch, rows, sessions=None) -> list:
     """Swap the router's lazily imported engine for the fake one.
 
-    Returns the list every executed statement is appended to.
+    ``sessions`` maps a row id to the sessions the session lookup reports for
+    it (none by default). Returns the list every executed statement is
+    appended to.
     """
     from cognee.infrastructure.databases import relational as relational_module
 
@@ -113,6 +117,11 @@ def _stub_engine(monkeypatch, rows) -> list:
     monkeypatch.setattr(
         relational_module, "get_relational_engine", lambda: _FakeEngine(rows, statements)
     )
+
+    async def fake_session_ids(row_ids):
+        return {row_id: sessions[row_id] for row_id in row_ids if row_id in (sessions or {})}
+
+    monkeypatch.setattr(run_sessions_module, "get_run_session_ids", fake_session_ids)
     return statements
 
 
@@ -185,6 +194,72 @@ def test_operation_row_without_dataset_is_visible_to_its_own_user(monkeypatch):
     }
 
 
+def test_an_improve_row_carries_its_lessons_only_for_a_readable_dataset(monkeypatch):
+    """SDK-2023: the lessons an improve run stored and rejected are the dataset's
+    content, so they follow the dataset's read permission."""
+    user_id, readable, unreadable = uuid4(), uuid4(), uuid4()
+    lessons = {
+        "stored": [
+            {"session_id": "s", "data_id": "d", "statement": "Use `x`.", "lesson_type": "other"}
+        ],
+        "rejected": [{"session_id": "s", "statement": "y", "reason": "names_nothing"}],
+    }
+    run_info = {"distill_sessions_lessons": lessons}
+    shown = _run(user_id=user_id, operation_name="improve", dataset_id=readable, run_info=run_info)
+    hidden = _run(
+        user_id=user_id, operation_name="improve", dataset_id=unreadable, run_info=run_info
+    )
+    plain = _run(user_id=user_id, operation_name="improve", dataset_id=readable, run_info=None)
+    other = _run(user_id=user_id, operation_name="recall", dataset_id=readable, run_info=run_info)
+    _stub_engine(monkeypatch, [_joined(run) for run in (shown, hidden, plain, other)])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[readable])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["lessons"] == lessons
+    assert "lessons" not in body[1]
+    assert body[2]["lessons"] is None
+    assert "lessons" not in body[3]
+
+
+def test_a_first_lessons_row_carries_its_lessons_only_for_a_readable_dataset(monkeypatch):
+    """The lessons written after cognify() are listed on their own run, as an improve
+    run's are, so the inspector can show them (cognee-integrations #687)."""
+    user_id, readable, unreadable = uuid4(), uuid4(), uuid4()
+    lessons = {
+        "stored": [
+            {
+                "data_id": "d",
+                "statement": "Run `make lint` before a commit, because CI runs it.",
+                "lesson_type": "convention",
+                "source_file": "CLAUDE.md",
+            }
+        ],
+        "rejected": [{"statement": "The shop sells things.", "reason": "names_nothing"}],
+    }
+    run_info = {"first_lessons": {"repo": "r", "project": [], "lessons": lessons}}
+    shown = _run(
+        user_id=user_id, operation_name="first_lessons", dataset_id=readable, run_info=run_info
+    )
+    hidden = _run(
+        user_id=user_id, operation_name="first_lessons", dataset_id=unreadable, run_info=run_info
+    )
+    skipped = _run(
+        user_id=user_id,
+        operation_name="first_lessons",
+        dataset_id=readable,
+        run_info={"first_lessons": {"repo": "r", "project": [], "skipped": "cloned_from_url"}},
+    )
+    _stub_engine(monkeypatch, [_joined(run) for run in (shown, hidden, skipped)])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[readable])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["lessons"] == lessons
+    assert "lessons" not in body[1]
+    assert body[2]["lessons"] is None
+
+
 def test_own_row_on_an_unreadable_dataset_hides_the_dataset_join_fields(monkeypatch):
     """The user_id term can surface a row whose dataset_id the caller cannot
     read (write-only permission, or a since-revoked read grant) — the row
@@ -208,6 +283,55 @@ def test_own_row_on_an_unreadable_dataset_hides_the_dataset_join_fields(monkeypa
     assert body[0]["dataset_name"] is None
     assert body[0]["owner_id"] is None
     assert body[0]["owner_email"] is None
+
+
+def test_a_failed_row_carries_its_error_message(monkeypatch):
+    """A failed run says why, not only which exception class: an enola
+    failure is a timeout, a crash, a bad path, a missing facts.jsonl or an
+    unsupported format, and only the message tells them apart."""
+    user_id = uuid4()
+    dataset_id = uuid4()
+    message = "enola timed out after 600.0 seconds on '/Users/[user]/repo'."
+    run = _run(
+        user_id=user_id,
+        pipeline_name="code_graph",
+        dataset_id=dataset_id,
+        outcome="failed",
+        error_class="EnolaSnapshotError",
+        error_message=message,
+    )
+    no_dataset = _run(
+        user_id=user_id, operation_name="recall", outcome="failed", error_message="boom"
+    )
+    _stub_engine(monkeypatch, [_joined(run, "repo"), _joined(no_dataset)])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[dataset_id])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["error_class"] == "EnolaSnapshotError"
+    assert body[0]["error_message"] == message
+    assert body[1]["error_message"] == "boom"
+
+
+def test_own_row_on_an_unreadable_dataset_hides_its_error_message(monkeypatch):
+    """The message can name the dataset's content, so it is read-gated like
+    dataset_name; the class stays, as it names no content."""
+    user_id = uuid4()
+    run = _run(
+        user_id=user_id,
+        pipeline_name="code_graph",
+        dataset_id=uuid4(),
+        outcome="failed",
+        error_class="EnolaSnapshotError",
+        error_message="Repository path '/secret/repo' is not a directory.",
+    )
+    _stub_engine(monkeypatch, [_joined(run, "secret-dataset")])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[uuid4()])
+
+    body = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert body[0]["error_class"] == "EnolaSnapshotError"
+    assert body[0]["error_message"] is None
 
 
 def test_visibility_is_user_only_when_no_dataset_is_readable(monkeypatch):
@@ -251,7 +375,9 @@ def test_zero_tokens_serialize_as_zero_not_null(monkeypatch):
     """NULL means "not measured" and 0 means "measured zero" (see
     PipelineRun.py). A truthiness check would collapse the two."""
     user_id = uuid4()
-    run = _run(user_id=user_id, operation_name="search", tokens_in=0, tokens_out=0)
+    run = _run(
+        user_id=user_id, operation_name="search", tokens_in=0, tokens_out=0, embedding_tokens=0
+    )
     _stub_engine(monkeypatch, [_joined(run)])
     _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[])
 
@@ -259,6 +385,7 @@ def test_zero_tokens_serialize_as_zero_not_null(monkeypatch):
 
     assert body[0]["tokens_in"] == 0
     assert body[0]["tokens_out"] == 0
+    assert body[0]["embedding_tokens"] == 0
 
 
 def test_legacy_row_returns_every_new_column_as_null(monkeypatch):
@@ -288,15 +415,17 @@ def test_legacy_row_returns_every_new_column_as_null(monkeypatch):
         "outcome",
         "background",
         "error_class",
+        "error_message",
         "tokens_in",
         "tokens_out",
+        "embedding_tokens",
         "started_at",
         "ended_at",
         "user_id",
-        "session_id",
         "parent_operation_id",
     ):
         assert body[0][column] is None, column
+    assert body[0]["session_ids"] == []
 
 
 def test_kind_distinguishes_pipeline_rows_from_operation_rows(monkeypatch):
@@ -411,3 +540,59 @@ def test_no_pipeline_name_leaves_the_filter_out(monkeypatch):
     _client(user_id).get("/activity/pipeline-runs")
 
     assert "pipeline_name" not in _where_terms(statements[0])
+
+
+def test_session_id_filters_through_the_session_table(monkeypatch):
+    """The session page asks for one session's improve runs (CLO-1105), including
+    runs of an improve over several sessions: the filter is row id IN the rows
+    pipeline_run_sessions lists for that session, not an equality on session_id."""
+    user_id = uuid4()
+    statements = _stub_engine(monkeypatch, [])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[])
+
+    response = _client(user_id).get(
+        "/activity/pipeline-runs",
+        params={"pipeline_name": "memify_pipeline", "session_id": "chat_1"},
+    )
+
+    assert response.status_code == 200
+    id_terms = [
+        clause
+        for clause in statements[0].whereclause.clauses
+        if getattr(clause, "left", None) is not None and clause.left.name == "id"
+    ]
+    assert len(id_terms) == 1
+    assert id_terms[0].operator is operators.in_op
+    compiled = str(id_terms[0].right.compile(compile_kwargs={"literal_binds": True}))
+    assert "FROM pipeline_run_sessions" in compiled
+    assert "pipeline_run_sessions.session_id = 'chat_1'" in compiled
+    assert "session_id" not in _where_terms(statements[0])
+
+
+def test_rows_list_every_session_they_belong_to(monkeypatch):
+    user_id = uuid4()
+    two = _run(user_id=user_id)
+    one = _run(user_id=user_id)
+    none = _run(user_id=user_id)
+    _stub_engine(
+        monkeypatch,
+        [_joined(two), _joined(one), _joined(none)],
+        sessions={two.id: ["chat_1", "chat_2"], one.id: ["chat_1"]},
+    )
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[])
+
+    rows = _client(user_id).get("/activity/pipeline-runs").json()
+
+    assert [r["session_ids"] for r in rows] == [["chat_1", "chat_2"], ["chat_1"], []]
+    assert all("session_id" not in r for r in rows)
+
+
+def test_no_session_id_leaves_the_filter_out(monkeypatch):
+    """Most rows carry no session id, so an always-applied filter would hide them."""
+    user_id = uuid4()
+    statements = _stub_engine(monkeypatch, [])
+    _stub_visibility(monkeypatch, visible_user_ids=[user_id], permitted_dataset_ids=[])
+
+    _client(user_id).get("/activity/pipeline-runs")
+
+    assert "session_id" not in _where_terms(statements[0])

@@ -18,8 +18,10 @@ from cognee.infrastructure.session.session_manager import SessionTurnPreparation
 from cognee.modules.retrieval.bm25_retriever import BM25ChunksRetriever
 from cognee.modules.retrieval.chunks_retriever import ChunksRetriever
 from cognee.modules.retrieval.completion_retriever import CompletionRetriever
+from cognee.modules.retrieval.cypher_search_retriever import CypherSearchRetriever
 from cognee.modules.retrieval.jaccard_retrival import JaccardChunksRetriever
 from cognee.modules.retrieval.lexical_retriever import LexicalRetriever
+from cognee.modules.retrieval.natural_language_retriever import NaturalLanguageRetriever
 from cognee.modules.retrieval.summaries_retriever import SummariesRetriever
 from cognee.modules.search.methods.get_retriever_output import get_retriever_output
 from cognee.modules.search.types import SearchType
@@ -37,6 +39,8 @@ NON_GENERATIVE_RETRIEVERS = [
     LexicalRetriever,
     BM25ChunksRetriever,
     JaccardChunksRetriever,
+    NaturalLanguageRetriever,
+    CypherSearchRetriever,
 ]
 
 
@@ -79,9 +83,7 @@ async def _search_with(retriever, search_type):
     Returns the mock standing in for `prepare_session_turn_for_retrieval`, so a test can
     assert whether the pre-retrieval LLM analysis ran.
     """
-    prepare = AsyncMock(
-        return_value=SessionTurnPreparation(should_answer=True, effective_query="q")
-    )
+    prepare = AsyncMock(return_value=SessionTurnPreparation(effective_query="q"))
     with (
         patch.object(type(retriever), "prepare_session_turn_for_retrieval", prepare),
         patch.object(type(retriever), "get_retrieved_objects", _stub_retrieved_objects),
@@ -120,6 +122,20 @@ async def test_summaries_search_does_not_prepare_a_session_turn():
 @pytest.mark.asyncio
 async def test_lexical_chunks_search_does_not_prepare_a_session_turn():
     prepare = await _search_with(BM25ChunksRetriever(), SearchType.CHUNKS_LEXICAL)
+    prepare.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_natural_language_search_does_not_prepare_a_session_turn():
+    """The caller gets graph rows, so an analysis could only rewrite the question."""
+    prepare = await _search_with(NaturalLanguageRetriever(), SearchType.NATURAL_LANGUAGE)
+    prepare.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cypher_search_does_not_prepare_a_session_turn():
+    """A Cypher statement is not a turn: analysing it rewrote the query or answered it."""
+    prepare = await _search_with(CypherSearchRetriever(), SearchType.CYPHER)
     prepare.assert_not_awaited()
 
 

@@ -17,6 +17,7 @@ from uuid import uuid4
 import pytest
 
 import cognee.modules.truth_subspace.build as build_module
+from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import EmbeddingResult
 from cognee.modules.truth_subspace.build import (
     REASON_BACKEND_UNSUPPORTED,
     STATUS_COMPLETED,
@@ -52,7 +53,7 @@ class RecordingEmbeddingEngine:
         self.calls.append(list(texts))
         if self.fail_on.intersection(texts):
             raise RuntimeError("embedding provider down")
-        return [VECTORS[text] for text in texts]
+        return EmbeddingResult(vectors=[VECTORS[text] for text in texts], tokens=0)
 
 
 def _graph_engine(chunks, *, supports_truth_state=None):
@@ -264,6 +265,30 @@ async def test_failed_chunk_write_leaves_epoch_n_live(monkeypatch):
     assert result["anchors"] == 0
     assert result["nodes_scored"] == 0
     vector_engine.upsert_raw_vectors.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_database_write_keeps_row_values_out_of_the_error(monkeypatch):
+    """SQL parameters and driver row detail never reach the result's error text."""
+    from sqlalchemy.exc import IntegrityError
+
+    driver_error = Exception("DETAIL: Failing row contains (private-row-value).")
+    driver_error.sqlstate = "23505"
+    graph_engine = _graph_engine(
+        [("chunk-1", {"type": "DocumentChunk", "text": "alpha corpus"})],
+    )
+    graph_engine.set_node_truth_state = AsyncMock(
+        side_effect=IntegrityError("INSERT ...", {"text": "private-row-value"}, driver_error)
+    )
+
+    result, _vector_engine = await _run_build(
+        monkeypatch, graph_engine=graph_engine, embedding_engine=RecordingEmbeddingEngine()
+    )
+
+    assert result["status"] == STATUS_ERRORED
+    assert "private-row-value" not in result["error"]
+    assert "IntegrityError" in result["error"]
+    assert "SQLSTATE 23505" in result["error"]
 
 
 @pytest.mark.asyncio

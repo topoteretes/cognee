@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import math
 import os
 import tempfile
 from pathlib import Path
@@ -20,24 +19,37 @@ from tenacity import (
     before_sleep_log,
     retry,
     retry_if_not_exception_type,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
-from cognee.infrastructure.databases.exceptions import (
-    EmbeddingContextWindowTooSmallError,
-    EmbeddingException,
+from cognee.infrastructure.databases.exceptions import EmbeddingException
+from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
+    EmbeddingEngine,
+    EmbeddingResult,
 )
-from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import EmbeddingEngine
+from cognee.infrastructure.databases.vector.embeddings.fastembed_models import (
+    fastembed_text_models,
+)
 from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     init_input_limit,
+    resolve_input_limit,
     sane_limit,
 )
+from cognee.infrastructure.databases.vector.embeddings.retry_config import (
+    embedding_retry_stop_condition,
+)
+from cognee.infrastructure.databases.vector.embeddings.token_windows import (
+    log_windows,
+    pool_windows,
+    windows_from_encoding,
+)
 from cognee.infrastructure.databases.vector.embeddings.utils import (
+    count_input_tokens,
     handle_embedding_response,
     sanitize_embedding_text_inputs,
 )
 from cognee.infrastructure.llm.tokenizer.resolver import resolve_embedding_tokenizer
+from cognee.infrastructure.utils.run_cpu_bound import run_cpu_bound
 from cognee.modules.observability.get_observe import get_observe
 from cognee.shared.logging_utils import get_logger
 from cognee.shared.model_download_notice import log_model_load
@@ -49,20 +61,65 @@ logger = get_logger("FastembedEmbeddingEngine")
 observe = get_observe()
 
 
-def fastembed_model_cached(model: str) -> tuple[bool, str, str | None]:
+def resolve_fastembed_cache_dir() -> str:
+    """The directory fastembed keeps its models in, created if it can be.
+
+    Precedence: ``FASTEMBED_CACHE_PATH`` (fastembed's own variable, taken as
+    given) over the Hugging Face hub cache (``HF_HUB_CACHE``, else
+    ``$HF_HOME/hub``, default ``~/.cache/huggingface/hub``), where the GLiNER
+    model is kept too. fastembed downloads through the hub in the same layout,
+    so both local models share one cache and one variable moves both. Left to
+    itself fastembed would use ``fastembed_cache`` under the system temp
+    directory, which is emptied on many hosts at every restart, so the model was
+    downloaded again each time. When the hub cache cannot be created or written
+    to (a read-only home, a sandbox) the temp location is used after all, with a
+    warning, so an embed never fails over where its model is kept.
+
+    Sharing the hub cache has one side effect: when a hub download fails,
+    fastembed falls back to its own bucket and unpacks into ``tmp/`` and
+    ``fast-<name>/`` at the cache root, which ``hf cache scan`` lists as invalid
+    repos. Both belong to fastembed and are safe to leave or delete.
+    """
+    explicit = os.getenv("FASTEMBED_CACHE_PATH")
+    if explicit:
+        return explicit
+
+    from huggingface_hub import constants
+
+    cache_dir = Path(constants.HF_HUB_CACHE)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if os.access(cache_dir, os.W_OK):
+            return str(cache_dir)
+        reason = "not writable"
+    except OSError as error:
+        reason = str(error)
+
+    fallback = os.path.join(tempfile.gettempdir(), "fastembed_cache")
+    logger.warning(
+        "fastembed model cache %s is unusable (%s); using %s instead. The model will be "
+        "downloaded again after a restart that clears the temp directory. Set HF_HOME "
+        "or FASTEMBED_CACHE_PATH to a writable location.",
+        cache_dir,
+        reason,
+        fallback,
+    )
+    return fallback
+
+
+def fastembed_model_cached(
+    model: str, cache_dir: str | None = None
+) -> tuple[bool, str, str | None]:
     """Whether fastembed already holds ``model`` locally, its cache dir, and a size hint.
 
-    fastembed resolves its cache the same way: ``FASTEMBED_CACHE_PATH`` or
-    ``fastembed_cache`` under the system temp dir. A model downloaded from the
-    hub lives under ``models--<repo>``; one fetched from fastembed's own
-    bucket under ``fast-<name>``. Zero-network; unknown models report a
-    download with no size.
+    ``cache_dir`` defaults to ``resolve_fastembed_cache_dir()``, the directory
+    the engine hands fastembed. A model downloaded from the hub lives under
+    ``models--<repo>``; one fetched from fastembed's own bucket under
+    ``fast-<name>``. Zero-network; unknown models report a download with no size.
     """
-    cache_dir = Path(
-        os.getenv("FASTEMBED_CACHE_PATH", os.path.join(tempfile.gettempdir(), "fastembed_cache"))
-    )
+    cache_dir = Path(cache_dir or resolve_fastembed_cache_dir())
     description = next(
-        (entry for entry in TextEmbedding.list_supported_models() if entry.get("model") == model),
+        (entry for entry in fastembed_text_models() if entry.get("model") == model),
         None,
     )
     size_gb = (description or {}).get("size_in_GB")
@@ -127,16 +184,22 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
         self.model = model
         self.dimensions = dimensions
         self.batch_size = batch_size
-        cached, cache_dir, size_hint = fastembed_model_cached(model)
+        cache_dir = resolve_fastembed_cache_dir()
+        cached, cache_dir, size_hint = fastembed_model_cached(model, cache_dir)
         log_model_load(
             logger,
             model=model,
             cached=cached,
             cache_dir=cache_dir,
             size_hint=size_hint,
-            location_var="FASTEMBED_CACHE_PATH",
+            # Name the variable that decided the location: HF_HOME has no effect
+            # while FASTEMBED_CACHE_PATH is set.
+            location_var=(
+                "FASTEMBED_CACHE_PATH" if os.getenv("FASTEMBED_CACHE_PATH") else "HF_HOME"
+            ),
         )
-        self.embedding_model = TextEmbedding(model_name=model)
+        # Passed explicitly: fastembed's own default is the system temp directory.
+        self.embedding_model = TextEmbedding(model_name=model, cache_dir=cache_dir)
         pad_to_batch_longest(self.embedding_model)
         # fastembed truncates input at the model's own limit without an error, so
         # chunks must never be sized past it: see input_limit().
@@ -150,21 +213,17 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
 
     @observe(as_type="embeddings")
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(8, 128),
         retry=retry_if_not_exception_type(
-            (
-                EmbeddingContextWindowTooSmallError,
-                litellm.exceptions.NotFoundError,
-                asyncio.CancelledError,
-            )
+            (litellm.exceptions.NotFoundError, asyncio.CancelledError)
         ),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
-    async def embed_text(self, text: list[str]) -> list[list[float]]:
+    async def embed_text(self, text: list[str]) -> EmbeddingResult:
         """
-        Embed the given text into numerical vectors.
+        Embed the given text into numerical vectors; returns them and the input-token count.
 
         This method generates embeddings for a list of text strings. If mocking is enabled, it
         returns zero vectors instead. It handles exceptions by logging the error and raising an
@@ -178,51 +237,58 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
         Returns:
         --------
 
-            - List[List[float]]: A list of embeddings, where each embedding is a list of floats
-              representing the vector form of the input text.
+            - EmbeddingResult: A vector per input text and the input tokens, counted with
+              the model's own tokenizer.
         """
         original_texts = text if isinstance(text, list) else [text]
         sanitized_text = sanitize_embedding_text_inputs(original_texts)
 
-        # fastembed cuts input past the model's limit without an error, so an
-        # over-length text is caught here and embedded in overlapping parts, the
-        # same recovery the other engines run when their provider rejects it.
-        if not self.mock and self._exceeds_model_limit(sanitized_text):
-            return await self._embed_in_parts(original_texts)
-
         try:
             if self.mock:
                 embeddings = [[0.0] * self.dimensions for _ in sanitized_text]
+                window_texts = sanitized_text
             else:
+                # fastembed cuts input past the model's limit without an error, so
+                # an over-length text is embedded as consecutive token windows whose
+                # vectors are pooled; every window of the batch goes to the model at once.
+                # The model's own truncation point, lowered to the configured cap;
+                # without it there is nothing to cut at.
+                model_limit = await self.input_limit()
+                limit = None if model_limit is None else await resolve_input_limit(self)
+                windows = self._windows(sanitized_text, limit)
+                window_texts = [window for text_windows in windows for window, _ in text_windows]
                 async with embedding_rate_limiter_context_manager():
-                    embeddings = self.embedding_model.embed(
-                        sanitized_text,
-                        batch_size=len(sanitized_text),
-                        parallel=None,
-                    )
-
-                embeddings = [e.tolist() for e in embeddings]
+                    vectors = await run_cpu_bound(self._run_model, window_texts)
+                embeddings = pool_windows(windows, vectors)
 
         except Exception as error:
-            error_str = str(error).lower()
-            context_error_patterns = (
-                "context length",
-                "context window",
-                "input length",
-                "too long",
-                "maximum context",
-                "maximum tokens",
-                "max tokens",
-            )
-            if any(pattern in error_str for pattern in context_error_patterns):
-                return await self._embed_in_parts(original_texts)
-
             logger.error(f"Embedding error in FastembedEmbeddingEngine: {error!s}")
             raise EmbeddingException(
                 f"Failed to index data points using model {self.model}"
             ) from error
 
-        return handle_embedding_response(original_texts, embeddings, self.dimensions)
+        return EmbeddingResult(
+            vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
+            # A mock embeds nothing; fastembed itself reports no usage. Windows are
+            # consecutive, so an over-length text is counted once.
+            tokens=0 if self.mock else count_input_tokens(None, window_texts, self.tokenizer),
+        )
+
+    def _run_model(self, texts: list[str]) -> list[list[float]]:
+        """Embed ``texts`` with the loaded model, in one call.
+
+        The model takes them :meth:`get_batch_size` at a time: an over-length text
+        adds a window per ``input_limit()`` tokens, so one batch of everything would
+        grow the model's memory with the length of the text.
+
+        Blocks for as long as the model runs (a second for a batch of chunks on a
+        small model, more than ten on a large one), so it is called through
+        ``run_cpu_bound`` and never on the event loop. Calls take turns there: the
+        model already uses every core, so two at once would be no faster and would
+        hold twice the memory.
+        """
+        vectors = self.embedding_model.embed(texts, batch_size=self.get_batch_size(), parallel=None)
+        return [vector.tolist() for vector in vectors]
 
     input_limit_source = "fastembed model tokenizer"
 
@@ -239,56 +305,50 @@ class FastembedEmbeddingEngine(EmbeddingEngine):
             return None
         return sane_limit(limit - tokenizer.num_special_tokens_to_add(False))
 
-    def _exceeds_model_limit(self, texts: list[str]) -> bool:
-        """Whether the model's tokenizer would truncate any of ``texts``.
+    def _windows(self, texts: list[str], limit: int | None) -> list[list[tuple[str, int]]]:
+        """Per text, the ``(window text, token count)`` pairs the model embeds for it.
 
-        The tokenizer keeps the cut-off part as ``overflowing`` pieces, so this
-        is the model's own verdict, not an estimate. A tokenizer that cannot
-        answer (an unexpected fastembed internals layout) means "no", which keeps
-        the pre-fix behaviour rather than raising.
+        A text within the limit is its own single window. An over-length one is
+        cut, from the model's own tokenizer output, into consecutive windows of at
+        most ``limit`` tokens (``windows_from_encoding``, embeddings/token_windows.py).
+        The tokenizer keeps the cut-off part as ``overflowing`` pieces, so the verdict
+        is the model's own, not an estimate. A tokenizer that cannot answer (an
+        unexpected fastembed internals layout, no readable limit, an encode failure)
+        means the texts are embedded as they are, with a warning: the model may then
+        drop text beyond its limit.
         """
         tokenizer = getattr(getattr(self.embedding_model, "model", None), "tokenizer", None)
         if tokenizer is None:
-            return False
+            self._warn_length_unchecked("fastembed does not expose its tokenizer")
+            return [[(text, 1)] for text in texts]
+        if limit is None:
+            self._warn_length_unchecked("its tokenizer states no truncation length")
+            return [[(text, 1)] for text in texts]
         try:
-            return any(encoding.overflowing for encoding in tokenizer.encode_batch(texts))
-        except Exception:
+            encodings = tokenizer.encode_batch(texts)
+        except Exception as error:
             logger.debug("Could not check input length with the fastembed tokenizer", exc_info=True)
-            return False
+            self._warn_length_unchecked(f"its tokenizer could not encode the texts: {error!r}")
+            return [[(text, 1)] for text in texts]
+        windows = [
+            windows_from_encoding(text, encoding, limit) for text, encoding in zip(texts, encodings)
+        ]
+        log_windows(self, texts, windows, limit)
+        return windows
 
-    async def _embed_in_parts(self, original_texts: list[str]) -> list[list[float]]:
-        """Embed over-length input in parts: a batch is split in two, a single text
-        into two overlapping halves whose embeddings are pooled. Each part goes back
-        through :meth:`embed_text`, which splits further while it is still too long.
-        """
-        if len(original_texts) > 1:
-            mid = math.ceil(len(original_texts) / 2)
-            left_vecs, right_vecs = await asyncio.gather(
-                self.embed_text(original_texts[:mid]),
-                self.embed_text(original_texts[mid:]),
-            )
-            return handle_embedding_response(
-                original_texts, left_vecs + right_vecs, self.dimensions
-            )
+    _length_unchecked_warned = False
 
-        s = original_texts[0]
-        third = len(s) // 3
-        if third == 0:
-            raise EmbeddingContextWindowTooSmallError
-        logger.debug(
-            "Text of %s characters exceeds what %s embeds at once (%s tokens); embedding "
-            "it as two overlapping parts.",
-            len(s),
+    def _warn_length_unchecked(self, reason: str) -> None:
+        """Warn, once per engine, that texts are embedded without the length check."""
+        if self._length_unchecked_warned:
+            return
+        self._length_unchecked_warned = True
+        logger.warning(
+            "Cannot check the length of texts for fastembed model %s (%s). They are embedded "
+            "as they are, and text beyond the model's limit may be dropped without an error.",
             self.model,
-            self.max_completion_tokens,
+            reason,
         )
-        left_part, right_part = s[: third * 2], s[third:]
-        (left_vec,), (right_vec,) = await asyncio.gather(
-            self.embed_text([left_part]),
-            self.embed_text([right_part]),
-        )
-        pooled = (np.array(left_vec) + np.array(right_vec)) / 2
-        return handle_embedding_response(original_texts, [pooled.tolist()], self.dimensions)
 
     def get_vector_size(self) -> int:
         """

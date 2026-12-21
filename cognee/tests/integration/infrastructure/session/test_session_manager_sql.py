@@ -122,6 +122,12 @@ async def test_add_agent_trace_step_and_get_trace_session(session_manager):
             new_callable=AsyncMock,
             return_value=AgentTraceFeedbackSummary(session_feedback="Plan created successfully."),
         ),
+        # The LLM is patched above; also report it as available so the run does
+        # not depend on an LLM key being configured (fork PRs run without one).
+        patch(
+            "cognee.infrastructure.session.session_agent_trace.llm_available",
+            return_value=True,
+        ),
     ):
         trace_id_1 = await session_manager.add_agent_trace_step(
             user_id="u1",
@@ -368,7 +374,6 @@ async def test_generate_completion_with_session_saves_qa(session_manager):
             system_prompt_path="sys.txt",
             used_graph_element_ids=used_ids,
             turn_preparation=SessionTurnPreparation(
-                should_answer=True,
                 effective_query="What is X?",
             ),
         )
@@ -382,15 +387,10 @@ async def test_generate_completion_with_session_saves_qa(session_manager):
 
 
 @pytest.mark.asyncio
-async def test_generate_completion_with_session_feedback_only_records_acknowledgement_qa(
+async def test_generate_completion_with_session_feedback_only_records_retrieval_qa(
     session_manager,
 ):
-    """When no query_to_answer is detected: acknowledgement returned and stored.
-
-    Feedback routing now happens pre-completion via analyze_turn_for_session_context. When the
-    analysis yields no query_to_answer (feedback only) and a previous answer exists, completion is
-    skipped but the acknowledgement turn remains recallable in the session history.
-    """
+    """Feedback classification never replaces the retrieved answer."""
     qa_id = await session_manager.add_qa(
         user_id="u1",
         question="What is X?",
@@ -430,14 +430,14 @@ async def test_generate_completion_with_session_feedback_only_records_acknowledg
             system_prompt_path="sys.txt",
         )
 
-    assert result == "Thanks for your feedback!"
+    assert result == "Generated answer"
     entries = await session_manager.get_session(user_id="u1", session_id="s1")
     assert len(entries) == 2
     assert entries[0].qa_id == qa_id
     assert entries[0].question == "What is X?"
     assert entries[1].question == "thanks, that was helpful!"
-    assert entries[1].answer == "Thanks for your feedback!"
-    mock_generate.assert_not_awaited()
+    assert entries[1].answer == "Generated answer"
+    mock_generate.assert_awaited_once()
 
 
 @pytest.mark.asyncio

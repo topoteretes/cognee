@@ -162,6 +162,7 @@ async def test_delete_data_old_graph_uses_legacy():
             "try_delete_data_by_graph_provenance",
             AsyncMock(return_value=None),
         ) as graph_delete,
+        patch.object(ddne_module, "has_data_related_nodes", AsyncMock(return_value=True)),
         patch.object(ddne_module, "backend_access_control_enabled", lambda: False),
         patch.object(ddne_module, "get_global_data_related_nodes", AsyncMock(return_value=[])),
         patch.object(
@@ -170,10 +171,12 @@ async def test_delete_data_old_graph_uses_legacy():
         patch.object(ddne_module, "delete_data_related_nodes", AsyncMock()) as del_rel_nodes,
         patch.object(ddne_module, "delete_data_related_edges", AsyncMock()),
     ):
-        await ddne_module.delete_data_nodes_and_edges(dataset_id, data_id, user_id)
+        result = await ddne_module.delete_data_nodes_and_edges(dataset_id, data_id, user_id)
 
     graph_delete.assert_awaited_once_with(dataset_id, data_id)
     del_rel_nodes.assert_awaited_once()  # legacy ledger cleanup ran
+    # Every owned node is shared, so nothing is hard-deleted, but the id owned them.
+    assert result == DeletedGraphElements(owned=True)
 
 
 async def test_api_delete_data_uses_graph_provenance_when_ledger_has_no_nodes():
@@ -184,7 +187,8 @@ async def test_api_delete_data_uses_graph_provenance_when_ledger_has_no_nodes():
 
     with (
         patch.object(datasets_module, "get_authorized_dataset", AsyncMock(return_value=dataset)),
-        patch.object(datasets_module, "get_dataset_data", AsyncMock(side_effect=[[data], [data]])),
+        patch.object(data_methods_module, "get_data", AsyncMock(return_value=data)),
+        patch.object(datasets_module, "has_data", AsyncMock(return_value=False)),
         patch.object(
             datasets_module,
             "set_database_global_context_variables",
@@ -198,7 +202,8 @@ async def test_api_delete_data_uses_graph_provenance_when_ledger_has_no_nodes():
         ) as graph_delete,
         patch.object(datasets_module, "delete_data_nodes_and_edges", AsyncMock()) as ledger_delete,
         patch.object(datasets_module, "legacy_delete", AsyncMock()) as legacy_delete,
-        patch.object(data_methods_module, "resolve_data_id", AsyncMock(return_value=None)),
+        patch.object(datasets_module, "retire_forgotten_decisions", AsyncMock(return_value=set())),
+        patch.object(datasets_module, "delete_edge_evidence", AsyncMock()),
         patch.object(
             datasets_module, "_invalidate_sessions_for_deleted_data_nonfatal", AsyncMock()
         ) as session_invalidate,
@@ -207,12 +212,12 @@ async def test_api_delete_data_uses_graph_provenance_when_ledger_has_no_nodes():
     ):
         result = await datasets_module.datasets.delete_data(dataset_id, data_id, user)
 
-    assert result == {"status": "success"}
+    assert result["status"] == "success"
     graph_delete.assert_awaited_once_with(dataset_id, data_id)
     ledger_delete.assert_not_called()
     legacy_delete.assert_not_called()
     session_invalidate.assert_awaited_once()
-    delete_data_row.assert_awaited_once_with(data, dataset_id)
+    delete_data_row.assert_awaited_once_with([data], dataset_id, user)
 
 
 async def test_api_delete_data_uses_legacy_when_no_ledger_nodes_and_unmarked_graph():
@@ -223,7 +228,8 @@ async def test_api_delete_data_uses_legacy_when_no_ledger_nodes_and_unmarked_gra
 
     with (
         patch.object(datasets_module, "get_authorized_dataset", AsyncMock(return_value=dataset)),
-        patch.object(datasets_module, "get_dataset_data", AsyncMock(side_effect=[[data], [data]])),
+        patch.object(data_methods_module, "get_data", AsyncMock(return_value=data)),
+        patch.object(datasets_module, "has_data", AsyncMock(return_value=False)),
         patch.object(
             datasets_module,
             "set_database_global_context_variables",
@@ -237,7 +243,15 @@ async def test_api_delete_data_uses_legacy_when_no_ledger_nodes_and_unmarked_gra
         ) as graph_delete,
         patch.object(datasets_module, "delete_data_nodes_and_edges", AsyncMock()) as ledger_delete,
         patch.object(datasets_module, "legacy_delete", AsyncMock()) as legacy_delete,
-        patch.object(data_methods_module, "resolve_data_id", AsyncMock(return_value=None)),
+        # The legacy branch asks the engine whether it can walk a document's subgraph;
+        # the real one would start Ladybug and, on a fresh runner, install its extension.
+        patch.object(
+            datasets_module,
+            "get_graph_engine",
+            AsyncMock(return_value=SimpleNamespace(get_document_subgraph=AsyncMock())),
+        ),
+        patch.object(datasets_module, "retire_forgotten_decisions", AsyncMock(return_value=set())),
+        patch.object(datasets_module, "delete_edge_evidence", AsyncMock()),
         patch.object(
             datasets_module, "_invalidate_sessions_for_deleted_data_nonfatal", AsyncMock()
         ),
@@ -246,11 +260,11 @@ async def test_api_delete_data_uses_legacy_when_no_ledger_nodes_and_unmarked_gra
     ):
         result = await datasets_module.datasets.delete_data(dataset_id, data_id, user)
 
-    assert result == {"status": "success"}
+    assert result["status"] == "success"
     graph_delete.assert_awaited_once_with(dataset_id, data_id)
     ledger_delete.assert_not_called()
     legacy_delete.assert_awaited_once_with(data, "soft")
-    delete_data_row.assert_awaited_once_with(data, dataset_id)
+    delete_data_row.assert_awaited_once_with([data], dataset_id, user)
 
 
 async def test_api_delete_data_uses_ledger_delete_when_ledger_has_nodes():
@@ -261,7 +275,8 @@ async def test_api_delete_data_uses_ledger_delete_when_ledger_has_nodes():
 
     with (
         patch.object(datasets_module, "get_authorized_dataset", AsyncMock(return_value=dataset)),
-        patch.object(datasets_module, "get_dataset_data", AsyncMock(side_effect=[[data], [data]])),
+        patch.object(data_methods_module, "get_data", AsyncMock(return_value=data)),
+        patch.object(datasets_module, "has_data", AsyncMock(return_value=False)),
         patch.object(
             datasets_module,
             "set_database_global_context_variables",
@@ -279,7 +294,8 @@ async def test_api_delete_data_uses_ledger_delete_when_ledger_has_nodes():
             AsyncMock(),
         ) as ledger_delete,
         patch.object(datasets_module, "legacy_delete", AsyncMock()) as legacy_delete,
-        patch.object(data_methods_module, "resolve_data_id", AsyncMock(return_value=None)),
+        patch.object(datasets_module, "retire_forgotten_decisions", AsyncMock(return_value=set())),
+        patch.object(datasets_module, "delete_edge_evidence", AsyncMock()),
         patch.object(
             datasets_module, "_invalidate_sessions_for_deleted_data_nonfatal", AsyncMock()
         ),
@@ -288,8 +304,153 @@ async def test_api_delete_data_uses_ledger_delete_when_ledger_has_nodes():
     ):
         result = await datasets_module.datasets.delete_data(dataset_id, data_id, user)
 
-    assert result == {"status": "success"}
+    assert result["status"] == "success"
     ledger_delete.assert_awaited_once_with(dataset_id, data_id, user.id)
     graph_delete.assert_not_called()
     legacy_delete.assert_not_called()
-    delete_data_row.assert_awaited_once_with(data, dataset_id)
+    delete_data_row.assert_awaited_once_with([data], dataset_id, user)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_full_dataset_delete_only_skips_confirmed_missing_storage(missing):
+    from sqlalchemy.exc import OperationalError
+
+    from cognee.infrastructure.databases.exceptions import DatasetStorageMissingError
+
+    dataset_id, user_id = uuid4(), uuid4()
+    error = (
+        DatasetStorageMissingError()
+        if missing
+        else OperationalError("SELECT", {}, Exception("offline"))
+    )
+    with (
+        patch.object(ddsne_module, "backend_access_control_enabled", return_value=True),
+        patch.object(ddsne_module, "get_user", AsyncMock(return_value=SimpleNamespace(id=user_id))),
+        patch.object(
+            ddsne_module,
+            "get_authorized_dataset",
+            AsyncMock(return_value=SimpleNamespace(id=dataset_id)),
+        ),
+        patch.object(ddsne_module, "_existing_dataset_database", AsyncMock(return_value=object())),
+        patch.object(
+            ddsne_module, "ensure_dataset_storage_exists", AsyncMock(side_effect=error)
+        ) as check,
+        patch.object(ddsne_module, "get_unified_engine", AsyncMock()) as engine,
+        patch.object(
+            ddsne_module,
+            "get_dataset_related_nodes",
+            AsyncMock(return_value=[SimpleNamespace(slug="node")]),
+        ),
+        patch.object(ddsne_module, "get_dataset_related_edges", AsyncMock(return_value=[])),
+        patch.object(ddsne_module, "delete_from_graph_and_vector", AsyncMock()) as payload_delete,
+        patch.object(ddsne_module, "delete_dataset_related_nodes", AsyncMock()) as node_ledger,
+        patch.object(ddsne_module, "delete_dataset_related_edges", AsyncMock()) as edge_ledger,
+    ):
+        if missing:
+            removed = await ddsne_module.delete_dataset_nodes_and_edges(
+                dataset_id, user_id, allow_missing_storage=True
+            )
+            assert removed.node_ids == {"node"}
+            node_ledger.assert_awaited_once_with(dataset_id)
+            edge_ledger.assert_awaited_once_with(dataset_id)
+            assert check.call_args.kwargs == {"use_cache": False}
+        else:
+            with pytest.raises(OperationalError):
+                await ddsne_module.delete_dataset_nodes_and_edges(
+                    dataset_id, user_id, allow_missing_storage=True
+                )
+            node_ledger.assert_not_awaited()
+            edge_ledger.assert_not_awaited()
+        engine.assert_not_awaited()
+        payload_delete.assert_not_awaited()
+
+
+async def test_api_delete_data_deletes_evidence_before_rereading_decisions():
+    """The Data row (deleted last) keeps the document's evidence readable, and conflict
+    review refuses evidence citing a chunk the graph delete removed: evidence left in
+    place would fail this delete and every retry."""
+    dataset_id, data_id, user_id = uuid4(), uuid4(), uuid4()
+    user = SimpleNamespace(id=user_id)
+    dataset = SimpleNamespace(id=dataset_id, owner_id=uuid4())
+    data = SimpleNamespace(id=data_id, dataset_id=dataset_id)
+    order = []
+
+    async def graph_delete(*args):
+        order.append("graph")
+        return DeletedGraphElements()
+
+    async def evidence(*args):
+        order.append("evidence")
+
+    async def retire(*args):
+        order.append("retire")
+        return set()
+
+    with (
+        patch.object(datasets_module, "get_authorized_dataset", AsyncMock(return_value=dataset)),
+        patch.object(data_methods_module, "get_data", AsyncMock(return_value=data)),
+        patch.object(datasets_module, "has_data", AsyncMock(return_value=False)),
+        patch.object(
+            datasets_module,
+            "set_database_global_context_variables",
+            lambda *_args, **_kwargs: _context(),
+        ),
+        patch.object(datasets_module, "has_data_related_nodes", AsyncMock(return_value=True)),
+        patch.object(datasets_module, "delete_data_nodes_and_edges", graph_delete),
+        patch.object(datasets_module, "delete_edge_evidence", evidence),
+        patch.object(datasets_module, "retire_forgotten_decisions", retire),
+        patch.object(
+            datasets_module, "_invalidate_sessions_for_deleted_data_nonfatal", AsyncMock()
+        ),
+        patch.object(data_methods_module, "delete_data", AsyncMock()),
+        patch.object(data_methods_module, "delete_dataset", AsyncMock()),
+    ):
+        await datasets_module.datasets.delete_data(dataset_id, data_id, user)
+
+    assert order == ["evidence", "graph", "retire"]
+
+
+async def test_api_delete_data_keeps_the_graph_when_the_evidence_delete_fails():
+    """A retry still finds the graph, so it gets the deleted elements its session
+    invalidation needs."""
+    dataset_id, data_id, user_id = uuid4(), uuid4(), uuid4()
+    user = SimpleNamespace(id=user_id)
+    dataset = SimpleNamespace(id=dataset_id, owner_id=uuid4())
+    data = SimpleNamespace(id=data_id, dataset_id=dataset_id)
+    order = []
+
+    async def graph_delete(*args):
+        order.append("graph")
+        return DeletedGraphElements()
+
+    async def evidence(*args):
+        order.append("evidence")
+        raise RuntimeError("relational down")
+
+    async def retire(*args):
+        order.append("retire")
+        return set()
+
+    with (
+        patch.object(datasets_module, "get_authorized_dataset", AsyncMock(return_value=dataset)),
+        patch.object(data_methods_module, "get_data", AsyncMock(return_value=data)),
+        patch.object(datasets_module, "has_data", AsyncMock(return_value=False)),
+        patch.object(
+            datasets_module,
+            "set_database_global_context_variables",
+            lambda *_args, **_kwargs: _context(),
+        ),
+        patch.object(datasets_module, "has_data_related_nodes", AsyncMock(return_value=True)),
+        patch.object(datasets_module, "delete_data_nodes_and_edges", graph_delete),
+        patch.object(datasets_module, "delete_edge_evidence", evidence),
+        patch.object(datasets_module, "retire_forgotten_decisions", retire),
+        patch.object(
+            datasets_module, "_invalidate_sessions_for_deleted_data_nonfatal", AsyncMock()
+        ),
+        patch.object(data_methods_module, "delete_data", AsyncMock()),
+        patch.object(data_methods_module, "delete_dataset", AsyncMock()),
+        pytest.raises(RuntimeError, match="relational down"),
+    ):
+        await datasets_module.datasets.delete_data(dataset_id, data_id, user)
+
+    assert order == ["evidence"]

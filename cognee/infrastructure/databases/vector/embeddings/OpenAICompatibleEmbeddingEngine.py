@@ -24,17 +24,24 @@ from openai import AsyncOpenAI
 from tenacity import (
     before_sleep_log,
     retry,
-    stop_after_delay,
     wait_exponential_jitter,
 )
 
 from cognee.infrastructure.databases.exceptions import (
     EmbeddingContextWindowTooSmallError,
     EmbeddingCredentialsError,
+    EmbeddingEncodingError,
     EmbeddingException,
 )
 from cognee.infrastructure.databases.vector.embeddings.EmbeddingEngine import (
     EmbeddingEngine,
+    EmbeddingResult,
+)
+from cognee.infrastructure.databases.vector.embeddings.encoding import (
+    EncodingFormat,
+    decode_embedding,
+    rejects_encoding_format,
+    validate_encoding_format,
 )
 from cognee.infrastructure.databases.vector.embeddings.input_limit import (
     init_input_limit,
@@ -43,8 +50,13 @@ from cognee.infrastructure.databases.vector.embeddings.input_limit import (
 )
 from cognee.infrastructure.databases.vector.embeddings.retry_config import (
     embedding_retry_condition,
+    embedding_retry_stop_condition,
+    embedding_timeout_message,
+    get_embedding_http_timeout,
 )
+from cognee.infrastructure.databases.vector.embeddings.token_windows import embed_in_windows
 from cognee.infrastructure.databases.vector.embeddings.utils import (
+    count_input_tokens,
     handle_embedding_response,
     sanitize_embedding_text_inputs,
 )
@@ -74,7 +86,7 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
     and response-parsing issues with custom endpoints.
 
     Public methods:
-    - embed_text: Embed a list of strings into vector representations.
+    - embed_text: Embed a list of strings; returns their vectors and the input-token count.
     - get_vector_size: Retrieve the size of the embedding vectors.
     - get_batch_size: Return the configured batch size.
     """
@@ -95,8 +107,9 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
         max_completion_tokens: int | None = None,
         endpoint: str | None = "http://localhost:8080",
         api_key: str | None = "no-key-required",
-        batch_size: int = 36,
+        batch_size: int = 32,
         input_type: str | None = None,
+        encoding_format: EncodingFormat | None = None,
     ):
         self.model = model or "default"
         self.dimensions = dimensions
@@ -108,6 +121,8 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
         # that isn't part of the OpenAI embeddings spec. Sent via extra_body
         # so it has no effect on servers that ignore unknown fields.
         self.input_type = input_type
+        # The servers behind this engine vary, so base64 is opt-in only.
+        self.encoding_format = validate_encoding_format(encoding_format) or "float"
         self.tokenizer = self.get_tokenizer()
         init_input_limit(self, max_completion_tokens)
 
@@ -121,11 +136,40 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
             base = base[: -len("/embeddings")]
         if not base.endswith("/v1"):
             base = base + "/v1"
-        self._client = AsyncOpenAI(api_key=self.api_key, base_url=base, timeout=120)
+        self.http_timeout = get_embedding_http_timeout()
+        self._client = AsyncOpenAI(
+            api_key=self.api_key,
+            base_url=base,
+            timeout=self.http_timeout,
+            max_retries=0,
+        )
 
     @observe(as_type="embeddings")
+    async def embed_text(self, text: list[str]) -> EmbeddingResult:
+        """
+        Embed a list of text strings; returns their vectors and the input-token count.
+
+        A text longer than the model's input limit is embedded as consecutive token
+        windows in the same request, and its vector is their token-weighted mean
+        (embeddings/token_windows.py). A window the provider still rejects, when the
+        tokenizer counts fewer tokens than the provider does, is recovered by
+        :meth:`_embed_request`, which also retries: each request by itself, so a
+        failure never sends again a request of the same call that already succeeded.
+
+        Parameters:
+        -----------
+
+            - text (List[str]): A list of strings to be embedded.
+
+        Returns:
+        --------
+
+            - EmbeddingResult: A vector per input text and the input tokens consumed.
+        """
+        return await embed_in_windows(self, text, self._embed_request)
+
     @retry(
-        stop=stop_after_delay(128),
+        stop=embedding_retry_stop_condition,
         wait=wait_exponential_jitter(2, 128),
         # Budget exhaustion is terminal too: this engine talks to any
         # OpenAI-compatible base URL, a LiteLLM proxy included. It is classified
@@ -133,17 +177,19 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
         retry=embedding_retry_condition(
             EmbeddingContextWindowTooSmallError,
             EmbeddingCredentialsError,
+            EmbeddingEncodingError,
             ValueError,
             asyncio.CancelledError,
         ),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
-    async def embed_text(self, text: list[str]) -> list[list[float]]:
+    async def _embed_request(self, text: list[str]) -> EmbeddingResult:
         """
-        Embed a list of text strings into vector representations.
+        Send ``text`` (already cut into windows by :meth:`embed_text`) in one request,
+        retried on a transient failure.
 
-        If the input exceeds the model's context window, the method will recursively
+        If the server still rejects the input as too long, the method will recursively
         split the input and combine the results.
 
         Parameters:
@@ -154,30 +200,38 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
         Returns:
         --------
 
-            - List[List[float]]: A list of vectors representing the embedded texts.
+            - EmbeddingResult: A vector per input text and the input tokens consumed.
         """
         original_texts = text if isinstance(text, list) else [text]
         sanitized_text = sanitize_embedding_text_inputs(original_texts)
 
         if self.mock:
             embeddings = [[0.0] * (self.dimensions or 1) for _ in sanitized_text]
-            return handle_embedding_response(original_texts, embeddings, self.dimensions)
+            # No provider call, so nothing consumed.
+            return EmbeddingResult(
+                vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
+                tokens=0,
+            )
 
         try:
             create_kwargs = {
                 "model": self.model,
                 "input": sanitized_text,
-                "encoding_format": "float",
+                "encoding_format": self.encoding_format,
             }
             if self.input_type:
                 create_kwargs["extra_body"] = {"input_type": self.input_type}
 
             async with embedding_rate_limiter_context_manager():
-                response = await asyncio.wait_for(
-                    self._client.embeddings.create(**create_kwargs),
-                    timeout=300.0,
-                )
-            embeddings = [item.embedding for item in response.data]
+                response = await self._client.embeddings.create(**create_kwargs)
+            embeddings = [
+                decode_embedding(item.embedding, self.encoding_format) for item in response.data
+            ]
+
+        except EmbeddingEncodingError:
+            # Terminal: the server answered in another format, so a retry gets the
+            # same answer. Reaches tenacity unwrapped, like EmbeddingCredentialsError.
+            raise
 
         except Exception as error:
             # A proxy spend cap is terminal, and none of the branches below can
@@ -199,12 +253,17 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
             if any(pattern in error_str for pattern in context_error_patterns):
                 if isinstance(original_texts, list) and len(original_texts) > 1:
                     mid = math.ceil(len(original_texts) / 2)
-                    left_vecs, right_vecs = await asyncio.gather(
+                    left_result, right_result = await asyncio.gather(
                         self.embed_text(original_texts[:mid]),
                         self.embed_text(original_texts[mid:]),
                     )
-                    embeddings = left_vecs + right_vecs
-                    return handle_embedding_response(original_texts, embeddings, self.dimensions)
+                    embeddings = left_result + right_result
+                    return EmbeddingResult(
+                        vectors=handle_embedding_response(
+                            original_texts, embeddings, self.dimensions
+                        ),
+                        tokens=left_result.tokens + right_result.tokens,
+                    )
 
                 if isinstance(original_texts, list) and len(original_texts) == 1:
                     s = original_texts[0]
@@ -212,24 +271,28 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                     if third == 0:
                         raise EmbeddingContextWindowTooSmallError from error
                     left_part, right_part = s[: third * 2], s[third:]
-                    (left_vec,), (right_vec,) = await asyncio.gather(
+                    left_result, right_result = await asyncio.gather(
                         self.embed_text([left_part]),
                         self.embed_text([right_part]),
                     )
+                    (left_vec,), (right_vec,) = left_result, right_result
                     pooled = (np.array(left_vec) + np.array(right_vec)) / 2
                     embeddings = [pooled.tolist()]
-                    return handle_embedding_response(original_texts, embeddings, self.dimensions)
+                    return EmbeddingResult(
+                        vectors=handle_embedding_response(
+                            original_texts, embeddings, self.dimensions
+                        ),
+                        tokens=left_result.tokens + right_result.tokens,
+                    )
 
-            if isinstance(error, asyncio.TimeoutError):
+            if isinstance(error, (openai.APITimeoutError, httpx.TimeoutException)):
                 logger.error(
                     "Embedding endpoint timed out. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,
                 )
-                raise EmbeddingException(
-                    "Embedding request timed out. Check EMBEDDING_ENDPOINT connectivity."
-                ) from error
+                raise EmbeddingException(embedding_timeout_message(self.http_timeout)) from error
 
-            if isinstance(error, (httpx.ConnectError, httpx.ReadTimeout)):
+            if isinstance(error, httpx.ConnectError):
                 logger.error(
                     "Failed to connect to embedding endpoint. EMBEDDING_ENDPOINT='%s'.",
                     self.endpoint,
@@ -268,11 +331,21 @@ class OpenAICompatibleEmbeddingEngine(EmbeddingEngine):
                 str(error),
                 self.endpoint,
             )
+            if (
+                self.encoding_format == "base64"
+                and isinstance(error, (openai.BadRequestError, openai.UnprocessableEntityError))
+                and rejects_encoding_format(error)
+            ):
+                # Terminal, like a list reply: the server said it will not do base64.
+                raise EmbeddingEncodingError(f"the server rejected the request: {error}") from error
             raise EmbeddingException(
                 "Embedding failed. Verify EMBEDDING_ENDPOINT and server status."
             ) from error
 
-        return handle_embedding_response(original_texts, embeddings, self.dimensions)
+        return EmbeddingResult(
+            vectors=handle_embedding_response(original_texts, embeddings, self.dimensions),
+            tokens=count_input_tokens(response, sanitized_text, self.tokenizer),
+        )
 
     def get_vector_size(self) -> int:
         """

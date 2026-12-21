@@ -41,6 +41,9 @@ def _incremental_run(monkeypatch, completed=True):
         }
         if completed
         else {},
+        name="row",
+        label=None,
+        external_metadata={},
     )
 
     session = MagicMock()
@@ -75,6 +78,7 @@ def _incremental_run(monkeypatch, completed=True):
             pipeline_run_id=uuid4(),
             ctx=None,
             user=SimpleNamespace(id=uuid4()),
+            pinned_data={data_id: data_point},
         ):
             events.append(event)
         return events

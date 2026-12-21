@@ -11,14 +11,13 @@ first). The predicate is stateless — it reads everything off the per-call retr
 state — so this single instance is safe to share across every retry decorator.
 
 Which failures are retried at all is a separate concern (``llm_retry_condition``):
-authentication, not-found, cancellation, payment/budget exhaustion, and
-quota/billing exhaustion are terminal, while transient provider failures remain
-retryable.
+authentication, not-found, cancellation, a parameter litellm will not send to the
+model, payment/budget exhaustion, and quota/billing exhaustion are terminal, while
+transient provider failures remain retryable.
 """
 
 import asyncio
 
-import litellm
 from tenacity import retry_if_exception, stop_after_attempt, stop_after_delay
 
 from cognee.infrastructure.llm.exceptions import (
@@ -69,12 +68,18 @@ def is_quota_or_billing_error(error: BaseException) -> bool:
 
 
 def should_retry_llm_exception(error: BaseException) -> bool:
+    # Imported here, not at module scope: this module is on the ``import cognee``
+    # path and litellm (with the OpenAI SDK behind it) is half of that import.
+    import litellm
+
     non_retryable: tuple[type[BaseException], ...] = (
         asyncio.CancelledError,
         LLMQuotaExceededError,
         LLMPaymentRequiredError,
         litellm.exceptions.NotFoundError,
         litellm.exceptions.AuthenticationError,
+        # Raised before any request is sent: the same call can never succeed.
+        litellm.exceptions.UnsupportedParamsError,
     )
     if isinstance(error, non_retryable):
         return False

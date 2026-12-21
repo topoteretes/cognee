@@ -10,6 +10,8 @@ from pathlib import Path
 
 import requests
 
+from cognee.tests.utils.ci_search_type import ci_llm_available, completion_or_chunks
+
 DEFAULT_USER_EMAIL = "default_user@example.com"
 # The default user has no password until a server started with
 # DEFAULT_USER_PASSWORD sets it once. This test logs in over HTTP, so it pins
@@ -87,7 +89,10 @@ class TestCogneeServerStart(unittest.TestCase):
 
         # Add request
         url = "http://127.0.0.1:8000/api/v1/add"
-        file_path = Path(os.path.join(Path(__file__).parent, "test_data/example.png"))
+        # Image ingestion needs an LLM to describe the image; without a key (fork
+        # PRs) the same flow runs on a text document.
+        test_file = "example.png" if ci_llm_available() else "Natural_language_processing.txt"
+        file_path = Path(os.path.join(Path(__file__).parent, "test_data", test_file))
         headers = {"Authorization": auth_var}
 
         dataset_name = f"test_{uuid.uuid4().hex[:8]}"
@@ -103,7 +108,9 @@ class TestCogneeServerStart(unittest.TestCase):
         ontology_key = f"test_ontology_{uuid.uuid4().hex[:8]}"
         payload = {"datasets": [dataset_name], "ontology_key": [ontology_key]}
 
-        add_response = requests.post(url, headers=headers, data=form_data, files=file, timeout=50)
+        # The upload waits for a vision model to describe the image: about 12 seconds in CI,
+        # now and then far longer. 50 seconds failed runs that had nothing wrong with them.
+        add_response = requests.post(url, headers=headers, data=form_data, files=file, timeout=120)
         if add_response.status_code not in [200, 201]:
             add_response.raise_for_status()
 
@@ -198,7 +205,7 @@ class TestCogneeServerStart(unittest.TestCase):
             "Content-Type": "application/json",
         }
 
-        payload = {"searchType": "GRAPH_COMPLETION", "query": "What's in the document?"}
+        payload = {"searchType": completion_or_chunks().value, "query": "What's in the document?"}
 
         search_response = requests.post(url, headers=headers, json=payload, timeout=50)
         if search_response.status_code not in [200, 201]:

@@ -1,97 +1,159 @@
-"""Schema definitions for the Postgres graph adapter (graph_node, graph_edge)."""
+"""Schema definitions for the Postgres graph adapter.
 
-from sqlalchemy import Column, DateTime, ForeignKey, Index, MetaData, String, Table, func, text
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+One row per node holds its text and its other properties; edges, source refs and
+lookups refer to nodes by integer id, and every uuid is stored once:
+
+``kg_node_type``  one row per node class as it was written: its name, its text field,
+                  its constant defaults (a class name written with other fields has
+                  a row for each set of them)
+``kg_stamp``      one row per distinct set of source stamps: the array of the five
+                  ``source_*`` values (pipeline, task, node set, user, content hash)
+``kg_run``        one row per pipeline run that attached a source ref
+                  (a run and a stamp row go once nothing uses them)
+``kg_source``     one row per source ref: dataset, document and, for a chunk ref, chunk
+``kg_node``       one row per node
+``kg_edge``       one row per edge, between two ``kg_node`` ids; ``rebuilt`` names
+                  the properties it was written with that are rebuilt on read
+``kg_node_ref``   one row per (node, source ref): three integers
+``kg_edge_ref``   one row per (edge, source ref): three integers
+``kg_metadata``   graph-level key/value markers
+
+``kg_current_layout`` is not among them: the adapter creates it, without columns or
+rows, to mark a schema whose graph is in this layout (``adapter._LAYOUT_TABLES``).
+
+The names do not clash with the tables of the previous layout (``graph_node`` and the
+rest, in ``previous_layout.tables`` with a metadata of their own) or with pgvector
+collections, which are named ``<Class>_<field>``: a database can hold the graph and the
+vectors of a dataset, and the previous tables while it is converted.
+"""
+
+from sqlalchemy import (
+    BigInteger,
+    Column,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    MetaData,
+    SmallInteger,
+    Table,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, UUID
 
 _meta = MetaData()
 
+_node_type_table = Table(
+    "kg_node_type",
+    _meta,
+    Column("id", Integer, Identity(always=True), primary_key=True),
+    Column("name", Text, nullable=False),
+    Column("text_field", Text),
+    Column("defaults", JSONB, nullable=False),
+)
 
-def _provenance_columns() -> list:
-    """Four graph-provenance columns shared by graph_node and graph_edge.
+_stamp_table = Table(
+    "kg_stamp",
+    _meta,
+    Column("id", Integer, Identity(always=True), primary_key=True),
+    Column("stamps", JSONB, nullable=False, unique=True),
+)
 
-    Stored as native ``text[]`` arrays (COG-5522 Part 1) so delete/rollback can
-    filter by source ref, dataset id, or pipeline run id with an array-membership
-    scan. Default ``'{}'`` keeps them non-NULL, so every node/edge always carries
-    an (initially empty) provenance vector. See the Ladybug adapter for the
-    delimiter-string equivalent; the contract is identical, only the storage
-    representation differs (Postgres has first-class arrays, Kuzu does not).
-    """
-    return [
-        Column("source_ref_keys", ARRAY(String), nullable=False, server_default=text("'{}'")),
-        Column("source_dataset_ids", ARRAY(String), nullable=False, server_default=text("'{}'")),
-        Column("source_run_ids", ARRAY(String), nullable=False, server_default=text("'{}'")),
-        Column("source_run_refs", ARRAY(String), nullable=False, server_default=text("'{}'")),
-    ]
+_run_table = Table(
+    "kg_run",
+    _meta,
+    Column("id", Integer, Identity(always=True), primary_key=True),
+    Column("pipeline_run_id", UUID, nullable=False, unique=True),
+)
 
+_source_table = Table(
+    "kg_source",
+    _meta,
+    Column("id", Integer, Identity(always=True), primary_key=True),
+    Column("dataset_id", UUID, nullable=False),
+    Column("data_id", UUID, nullable=False),
+    Column("chunk_id", UUID),
+)
 
 _node_table = Table(
-    "graph_node",
+    "kg_node",
     _meta,
-    Column("id", String, primary_key=True),
-    Column("name", String),
-    Column("type", String),
-    Column("properties", JSONB),
-    *_provenance_columns(),
-    Column("created_at", DateTime(timezone=True), server_default=func.now()),
-    Column("updated_at", DateTime(timezone=True), server_default=func.now()),
+    Column("id", BigInteger, Identity(always=True), primary_key=True),
+    Column("uid", Text, nullable=False, unique=True),
+    Column("type", Integer, ForeignKey("kg_node_type.id"), nullable=False),
+    Column("text", Text),
+    Column("props", JSONB),
+    Column("stamp", Integer, ForeignKey("kg_stamp.id")),
+    Column("created_at", BigInteger),
+    Column("updated_at", BigInteger),
 )
 
 _edge_table = Table(
-    "graph_edge",
+    "kg_edge",
     _meta,
-    Column(
-        "source_id",
-        String,
-        ForeignKey("graph_node.id", ondelete="CASCADE"),
-        primary_key=True,
-        nullable=False,
-    ),
-    Column(
-        "target_id",
-        String,
-        ForeignKey("graph_node.id", ondelete="CASCADE"),
-        primary_key=True,
-        nullable=False,
-    ),
-    Column("relationship_name", String, primary_key=True, nullable=False),
-    Column("properties", JSONB),
-    *_provenance_columns(),
-    Column("created_at", DateTime(timezone=True), server_default=func.now()),
-    Column("updated_at", DateTime(timezone=True), server_default=func.now()),
+    Column("id", BigInteger, Identity(always=True), primary_key=True),
+    Column("source_id", BigInteger, ForeignKey("kg_node.id", ondelete="CASCADE"), nullable=False),
+    Column("target_id", BigInteger, ForeignKey("kg_node.id", ondelete="CASCADE"), nullable=False),
+    Column("relationship_name", Text, nullable=False),
+    Column("props", JSONB),
+    Column("updated_at", TIMESTAMP(timezone=True, precision=0)),
+    Column("rebuilt", SmallInteger, nullable=False, server_default=text("0")),
+    # One edge per (source, target, relationship name), which edge writes upsert on.
+    UniqueConstraint("source_id", "target_id", "relationship_name"),
 )
 
-# Graph-level key/value metadata. Holds the graph-provenance delete-mode marker
-# (provenance_version / delete_mode) that routes an empty Postgres graph onto the
-# graph-native delete path instead of the relational ledger.
+
+def _ref_table(name: str, row_column: str, row_table: str) -> Table:
+    """A ref table: one row per (node or edge, source ref), with the run that attached it."""
+    return Table(
+        name,
+        _meta,
+        Column(
+            row_column,
+            BigInteger,
+            ForeignKey(f"{row_table}.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        ),
+        Column("source", Integer, ForeignKey("kg_source.id"), primary_key=True, nullable=False),
+        Column("run", Integer, ForeignKey("kg_run.id")),
+    )
+
+
+_node_ref_table = _ref_table("kg_node_ref", "node_id", "kg_node")
+_edge_ref_table = _ref_table("kg_edge_ref", "edge_id", "kg_edge")
+
 _metadata_table = Table(
-    "graph_metadata",
+    "kg_metadata",
     _meta,
-    Column("key", String, primary_key=True),
-    Column("value", String, nullable=False),
+    Column("key", Text, primary_key=True),
+    Column("value", Text, nullable=False),
 )
 
-Index("idx_edge_source", _edge_table.c.source_id)
-Index("idx_edge_target", _edge_table.c.target_id)
-Index("idx_node_type", _node_table.c.type)
-
-# Covering indexes: neighbor lookups without heap reads
+# One source row per document ref and one per chunk ref: a document ref has no chunk,
+# and a unique index treats every NULL as distinct.
 Index(
-    "idx_edge_source_cover",
-    _edge_table.c.source_id,
-    postgresql_include=["target_id", "relationship_name"],
+    "kg_source_document_idx",
+    _source_table.c.dataset_id,
+    _source_table.c.data_id,
+    unique=True,
+    postgresql_where=_source_table.c.chunk_id.is_(None),
 )
 Index(
-    "idx_edge_target_cover",
-    _edge_table.c.target_id,
-    postgresql_include=["source_id", "relationship_name"],
+    "kg_source_chunk_idx",
+    _source_table.c.dataset_id,
+    _source_table.c.data_id,
+    _source_table.c.chunk_id,
+    unique=True,
+    postgresql_where=_source_table.c.chunk_id.isnot(None),
 )
-
-# GIN indexes back the array-membership filters used by graph-provenance delete
-# (find_*_by_source_ref / _by_dataset / _by_pipeline_run): `:token = ANY(col)`
-# and `col @> ARRAY[:token]` become index scans instead of full table scans.
-Index("idx_node_source_ref_keys", _node_table.c.source_ref_keys, postgresql_using="gin")
-Index("idx_node_source_dataset_ids", _node_table.c.source_dataset_ids, postgresql_using="gin")
-Index("idx_node_source_run_ids", _node_table.c.source_run_ids, postgresql_using="gin")
-Index("idx_edge_source_ref_keys", _edge_table.c.source_ref_keys, postgresql_using="gin")
-Index("idx_edge_source_dataset_ids", _edge_table.c.source_dataset_ids, postgresql_using="gin")
-Index("idx_edge_source_run_ids", _edge_table.c.source_run_ids, postgresql_using="gin")
+Index("kg_node_type_idx", _node_table.c.type)
+# Which nodes use a stamp, so a forget can remove the stamps it left unused.
+Index("kg_node_stamp_idx", _node_table.c.stamp)
+Index("kg_edge_target_idx", _edge_table.c.target_id)
+Index("kg_node_ref_source_idx", _node_ref_table.c.source)
+Index("kg_node_ref_run_idx", _node_ref_table.c.run)
+Index("kg_edge_ref_source_idx", _edge_ref_table.c.source)
+Index("kg_edge_ref_run_idx", _edge_ref_table.c.run)

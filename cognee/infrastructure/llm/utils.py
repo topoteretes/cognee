@@ -1,9 +1,8 @@
 import asyncio
 import os
 
-import litellm
-
 from cognee.infrastructure.llm.LLMGateway import LLMGateway
+from cognee.infrastructure.llm.tokenizer.TikToken import TikTokenTokenizer
 from cognee.shared.logging_utils import get_logger
 
 logger = get_logger()
@@ -31,30 +30,14 @@ async def get_max_chunk_tokens() -> int:
     from cognee.infrastructure.databases.vector.embeddings.input_limit import (
         resolve_input_limit,
     )
-    from cognee.infrastructure.llm.config import get_llm_context_config
 
     # Calculate max chunk size based on the following formula
     embedding_engine = (await get_vector_engine_async()).embedding_engine
     await resolve_input_limit(embedding_engine)
 
-    # Resolve the LLM token ceiling from configuration alone — building an LLM
-    # client here would eagerly instantiate the legacy framework's adapter
-    # even when the litellm_native framework is active. Mirrors the resolution
-    # in get_llm_client()/get_native_client(): the lower of the model's hard
-    # limit and the user's configured ceiling, with the Ollama context-size
-    # special case.
-    llm_config = get_llm_context_config()
-    model_max = get_model_max_completion_tokens(llm_config.llm_model)
-    if model_max is not None:
-        llm_max_completion_tokens = min(model_max, llm_config.llm_max_completion_tokens)
-    elif llm_config.llm_provider == "ollama":
-        llm_max_completion_tokens = llm_config.ollama_num_ctx
-    else:
-        llm_max_completion_tokens = llm_config.llm_max_completion_tokens
-
     # We need to make sure chunk size won't take more than half of LLM max context token size
     # but it also can't be bigger than the embedding engine max token size
-    llm_cutoff_point = llm_max_completion_tokens // 2  # Round down the division
+    llm_cutoff_point = get_llm_token_ceiling() // 2
     max_chunk_tokens = min(embedding_engine.max_completion_tokens, llm_cutoff_point)
 
     return max_chunk_tokens
@@ -68,15 +51,28 @@ _chunk_size_warnings_issued: set[tuple[int, int]] = set()
 async def resolve_chunk_size(chunk_size: int | None) -> int:
     """The chunk size a pipeline runs with: the caller's, capped at what can be embedded.
 
-    ``None`` (or 0) means the automatic size from :func:`get_max_chunk_tokens`. An
-    explicit value is kept unless it exceeds the embedding engine's token limit --
-    the model's own input limit, or ``EMBEDDING_MAX_COMPLETION_TOKENS`` when that
-    is lower -- in which case it is lowered to that limit with a warning: text past
-    the limit would be dropped from the embedding, or rejected by the provider.
-    The LLM half-context rule only applies to the automatic size.
+    ``None`` (or 0) means the deployment's default: ``DEFAULT_CHUNK_SIZE`` when it is
+    set, else ``BUILT_IN_DEFAULT_CHUNK_SIZE``, or the automatic size from
+    :func:`get_max_chunk_tokens` where that is smaller (no warning: nobody chose the
+    built-in value). A given value, the caller's or ``DEFAULT_CHUNK_SIZE``, is kept
+    unless it exceeds the embedding engine's token limit -- the model's own input
+    limit, or ``EMBEDDING_MAX_COMPLETION_TOKENS`` when that is lower -- in which case
+    it is lowered to that limit with a warning: text past the limit would be dropped
+    from the embedding, or rejected by the provider. The LLM half-context rule only
+    applies to the built-in default.
     """
+    # Named in the warnings below, so an operator knows which value to change.
+    setting = "chunk_size"
     if not chunk_size:
-        return await get_max_chunk_tokens()
+        from cognee.modules.cognify.config import (
+            BUILT_IN_DEFAULT_CHUNK_SIZE,
+            get_cognify_config,
+        )
+
+        chunk_size = get_cognify_config().default_chunk_size
+        if chunk_size is None:
+            return min(BUILT_IN_DEFAULT_CHUNK_SIZE, await get_max_chunk_tokens())
+        setting = "DEFAULT_CHUNK_SIZE"
     if chunk_size < 0:
         raise ValueError(f"chunk_size must be a positive number of tokens, got {chunk_size}")
 
@@ -96,8 +92,9 @@ async def resolve_chunk_size(chunk_size: int | None) -> int:
     _chunk_size_warnings_issued.add((chunk_size, limit))
     if limit == model_limit:
         logger.warning(
-            "chunk_size=%s exceeds what embedding model %r accepts (%s tokens of text); using %s. "
+            "%s=%s exceeds what embedding model %r accepts (%s tokens of text); using %s. "
             "Text beyond the model's limit would be dropped from the embedding.",
+            setting,
             chunk_size,
             embedding_engine.model,
             model_limit,
@@ -105,8 +102,9 @@ async def resolve_chunk_size(chunk_size: int | None) -> int:
         )
     else:
         logger.warning(
-            "chunk_size=%s exceeds EMBEDDING_MAX_COMPLETION_TOKENS (%s); using %s. Raise "
+            "%s=%s exceeds EMBEDDING_MAX_COMPLETION_TOKENS (%s); using %s. Raise "
             "EMBEDDING_MAX_COMPLETION_TOKENS to allow larger chunks%s.",
+            setting,
             chunk_size,
             limit,
             limit,
@@ -135,6 +133,10 @@ def get_model_max_completion_tokens(model_name: str) -> int | None:
 
         Number of max tokens of model, or None if model is unknown
     """
+    # Imported here, not at module scope: this module is on the ``import cognee``
+    # path and litellm (with the OpenAI SDK behind it) is half of that import.
+    import litellm
+
     max_completion_tokens: int | None = None
 
     if model_name in litellm.model_cost:
@@ -151,20 +153,61 @@ def get_model_max_completion_tokens(model_name: str) -> int | None:
     return max_completion_tokens
 
 
+def get_llm_token_ceiling() -> int:
+    """The LLM token ceiling, resolved from configuration alone.
+
+    Building an LLM client here would eagerly instantiate the legacy framework's
+    adapter even when the litellm_native framework is active. Mirrors the
+    resolution in get_llm_client()/get_native_client(): the lower of the model's
+    hard limit and the user's configured ceiling, with the Ollama context-size
+    special case.
+    """
+    # NOTE: Import must be done in function to avoid circular import issue
+    from cognee.infrastructure.llm.config import get_llm_context_config
+
+    config = get_llm_context_config()
+    model_max = get_model_max_completion_tokens(config.llm_model)
+    if model_max is not None:
+        return min(model_max, config.llm_max_completion_tokens)
+    if config.llm_provider == "ollama":
+        return config.ollama_num_ctx
+    return config.llm_max_completion_tokens
+
+
+def get_llm_tokenizer() -> TikTokenTokenizer:
+    """Use the model's encoding, or the default for models unknown to tiktoken."""
+    # NOTE: Import must be done in function to avoid circular import issue
+    from cognee.infrastructure.llm.config import get_llm_config
+
+    model = get_llm_config().llm_model.split("/", 1)[-1]
+    try:
+        return TikTokenTokenizer(model=model)
+    except Exception:
+        logger.debug("Falling back to the default LLM tokenizer", exc_info=True)
+        return TikTokenTokenizer(model=None)
+
+
 async def test_llm_connection() -> None:
     """
     Test connectivity to the LLM endpoint using a simple completion call.
     """
+    from litellm.exceptions import AuthenticationError
+
+    # Imported here: this module loads during cognee's startup, before the
+    # context variables caller_scope depends on can be imported.
+    from cognee.infrastructure.llm.pipeline_stage import caller_scope
+
     try:
         logger.info("Testing connection to LLM endpoint...")
-        await asyncio.wait_for(
-            LLMGateway.acreate_structured_output(
-                text_input="test",
-                system_prompt='Respond to me with the following string: "test"',
-                response_model=str,
-            ),
-            timeout=CONNECTION_TEST_TIMEOUT_SECONDS,
-        )
+        with caller_scope("test_llm_connection"):
+            await asyncio.wait_for(
+                LLMGateway.acreate_structured_output(
+                    text_input="test",
+                    system_prompt='Respond to me with the following string: "test"',
+                    response_model=str,
+                ),
+                timeout=CONNECTION_TEST_TIMEOUT_SECONDS,
+            )
     except asyncio.TimeoutError:
         msg = (
             f"LLM connection test timed out after {CONNECTION_TEST_TIMEOUT_SECONDS}s. "
@@ -173,7 +216,7 @@ async def test_llm_connection() -> None:
         )
         logger.error(msg)
         raise TimeoutError(msg)
-    except litellm.exceptions.AuthenticationError:
+    except AuthenticationError:
         msg = (
             "LLM authentication failed. Check your LLM_API_KEY configuration. "
             "Set COGNEE_SKIP_CONNECTION_TEST=true to bypass this check."
@@ -247,6 +290,14 @@ async def determine_embedding_dimensions(detected_dimensions: int) -> None:
     from cognee.infrastructure.databases.vector.embeddings.config import get_embedding_config
 
     embedding_config = get_embedding_config()
+    if embedding_config.embedding_dimensions is None:
+        embedding_engine = (await get_vector_engine_async()).embedding_engine
+        if hasattr(embedding_engine, "configured_dimensions"):
+            # The engine learns its vector size itself (embedding_worker) and
+            # already holds it. Writing it into the config would make the next
+            # get_embedding_engine() build a second engine (it is cached by its
+            # arguments) that takes the learned size for EMBEDDING_DIMENSIONS.
+            return
     if embedding_config.embedding_dimensions != detected_dimensions:
         embedding_config.embedding_dimensions = detected_dimensions
 

@@ -31,14 +31,12 @@ from cognee.modules.retrieval.session_aware_completion import (
     run_session_aware_completion,
     should_run_concurrent,
 )
-from cognee.modules.retrieval.triplet_retriever import TripletRetriever
 from cognee.modules.search.types import SearchType
 
 SUPPORTED_RETRIEVERS = [
     CompletionRetriever,
     GraphCompletionRetriever,
     HybridRetriever,
-    TripletRetriever,
 ]
 
 PARTIAL_METHODS = [
@@ -144,7 +142,7 @@ def build_retriever(retriever_class, **kwargs):
     completion_mock.__signature__ = inspect.signature(retriever.get_completion_from_context)
     retriever.get_completion_from_context = completion_mock
     retriever.prepare_session_turn_for_retrieval = AsyncMock(
-        return_value=SessionTurnPreparation(should_answer=True, effective_query="question")
+        return_value=SessionTurnPreparation(effective_query="question")
     )
     retriever.append_references = AsyncMock(side_effect=lambda answers, objects: answers)
     return retriever
@@ -347,86 +345,91 @@ class TestTurnCost:
         assert len(concurrent_env.manager.qas) == 2
 
 
-class TestNoAnswerTurns:
-    """SDK-402: every session turn, answered or not, lands in QA history."""
+class TestStatementRecall:
+    """CLO-1807: statements and keywords are retrieval queries, never save acknowledgements."""
 
     @pytest.mark.asyncio
-    async def test_sequential_no_answer_turn_records_acknowledgement_qa(
-        self, concurrent_env, monkeypatch
+    @pytest.mark.parametrize("retriever_class", SUPPORTED_RETRIEVERS)
+    @pytest.mark.parametrize("query", ["I prefer dark mode", "retry timeout postgres", "thanks"])
+    async def test_sequential_retrieves_despite_feedback_only_analysis(
+        self, concurrent_env, retriever_class, query
     ):
         concurrent_env.mode = "sequential"
-        retriever = build_retriever(CompletionRetriever)
+        retriever = build_retriever(retriever_class)
         retriever.prepare_session_turn_for_retrieval = AsyncMock(
-            return_value=SessionTurnPreparation(should_answer=False, response_to_user="Got it.")
+            return_value=SessionTurnPreparation(
+                analysis=SessionTurnAnalysis(response_to_user="Got it.")
+            )
         )
-
         objects, context, completion = await run_session_aware_completion(
-            retriever, raw_query="thanks, that was helpful!"
+            retriever, raw_query=query
         )
+        assert objects
+        assert context == "context"
+        assert completion == ["answer"]
+        retriever.get_retrieved_objects.assert_awaited_once_with(query=query)
+        assert retriever.get_completion_from_context.await_args.kwargs["query"] == query
+        assert not concurrent_env.manager.qas  # no synthetic acknowledgement QA
 
-        assert objects is None
-        assert context is None
-        assert completion == ["Got it."]
-        retriever.get_retrieved_objects.assert_not_awaited()
-        assert len(concurrent_env.manager.qas) == 1
-        qa = concurrent_env.manager.qas[0]
-        assert qa["question"] == "thanks, that was helpful!"
-        assert qa["answer"] == "Got it."
-
-    @pytest.mark.parametrize(
-        "acknowledgement",
-        [
-            "Got it.",
-            "You're welcome — glad it helped! If you want more detail about TechCorp or anything else, tell me what you'd like to know.",
-        ],
-    )
     @pytest.mark.asyncio
-    async def test_concurrent_no_answer_turn_stores_and_returns_acknowledgement(
-        self, concurrent_env, monkeypatch, acknowledgement
+    @pytest.mark.parametrize("query", ["I prefer dark mode", "retry timeout postgres", "thanks"])
+    @pytest.mark.parametrize(
+        "analysis",
+        [
+            SessionTurnAnalysis(response_to_user="Got it.", previous_answer_rating=5),
+            SessionTurnAnalysis(query_to_answer="dark mode?", previous_answer_rating=5),
+        ],
+        ids=["read_as_feedback", "read_as_lookup"],
+    )
+    async def test_concurrent_keeps_answer_and_evidence_despite_analysis(
+        self, concurrent_env, monkeypatch, query, analysis
     ):
-        """The answer lane's generated text must not be returned or stored once the
-        analysis lane decides the turn is feedback-only."""
         monkeypatch.setattr(
             session_aware_completion,
             "load_turn_context",
-            AsyncMock(
-                return_value=SessionTurnContext(
-                    raw_message="thanks, that was helpful!",
-                    previous_qa_id="qa-1",
-                    previous_question="What is X?",
-                    previous_answer="X is Y.",
-                )
-            ),
+            AsyncMock(return_value=SessionTurnContext(raw_message=query, previous_qa_id="qa-1")),
         )
 
         async def fake_llm(text_input, system_prompt, response_model, **kwargs):
-            concurrent_env.llm_calls.append(response_model)
             if response_model is SessionTurnAnalysis:
-                return SessionTurnAnalysis(response_to_user=acknowledgement)
+                return analysis
             if response_model is str:
-                return "a generated answer that must be discarded"
-            return response_model(text="a generated answer that must be discarded")
+                return "The stored preference is dark mode."
+            return response_model(text="The stored preference is dark mode.")
 
         monkeypatch.setattr(LLMGateway, "acreate_structured_output", staticmethod(fake_llm))
         retriever = build_retriever(CompletionRetriever)
-
+        retriever.extract_context_object_ids = lambda objects: {"node_ids": ["n1"]}
         objects, context, completion = await run_session_aware_completion(
-            retriever, raw_query="thanks, that was helpful!"
+            retriever, raw_query=query
+        )
+        assert objects == [{"id": "n1", "text": "n1"}]
+        assert context == "context"
+        assert completion == ["The stored preference is dark mode."]
+        retriever.append_references.assert_awaited_once_with(completion, objects)
+        qa = concurrent_env.manager.qas[0]
+        assert qa["question"] == query
+        assert qa["answer"] == completion[0]
+        # Session invalidation matches this against deleted data, so it is recorded
+        # however the analysis read the message.
+        assert qa["used_graph_element_ids"] == {"node_ids": ["n1"]}
+        # Feedback still applies to the previous turn, without replacing this answer.
+        assert any(
+            entry.get("referenced_qa_rating") == 5 for entry in concurrent_env.manager.entries
         )
 
-        assert completion == [acknowledgement]
-        retriever.append_references.assert_not_awaited()
-        # Same return shape as the sequential runner: an acknowledged turn reports no
-        # retrieval, so include_references cannot cite the answer that was discarded.
-        assert objects is None
-        assert context is None
-        assert len(concurrent_env.manager.qas) == 1
-        qa = concurrent_env.manager.qas[0]
-        assert qa["question"] == "thanks, that was helpful!"
-        assert qa["answer"] == acknowledgement
-        # The next turn's analysis is handed these to rate. The user saw neither.
-        assert qa["used_graph_element_ids"] is None
-        assert qa["used_session_context_ids"] is None
+    @pytest.mark.asyncio
+    async def test_direct_graph_completion_also_retrieves_statement(self):
+        retriever = build_retriever(GraphCompletionRetriever)
+        retriever.prepare_session_turn_for_retrieval = AsyncMock(
+            return_value=SessionTurnPreparation(
+                analysis=SessionTurnAnalysis(response_to_user="Got it.")
+            )
+        )
+        assert await retriever.get_completion(query="I prefer dark mode") == ["answer"]
+        retriever.get_retrieved_objects.assert_awaited_once_with(
+            query="I prefer dark mode", query_batch=None
+        )
 
 
 def test_session_facade_stays_free_of_search_mode_state():
